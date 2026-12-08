@@ -54,6 +54,7 @@ def main(argv=None):
     serve = sub.add_parser('serve')
     serve.add_argument('--inbox', type=Path, required=True)
     serve.add_argument('--weekly-inbox', type=Path)
+    serve.add_argument('--quiet-desktop', action='store_true', help='关闭本地桌面通知')
     serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
     serve.add_argument('--mcp-replay-config', type=Path)
     serve.add_argument('--provider')
@@ -512,6 +513,11 @@ def main(argv=None):
             except ValueError as error:
                 chat.error(str(error))
     state = args.state.resolve()
+    development = (state / 'dev-model-budget').is_dir()
+    output_root = (state.parent / 'outputs' if development else Path.home() / 'personal-ai-data' / 'outputs')
+    if development and (destination := getattr(args, 'destination', None)) is not None and args.command.startswith(('export', 'runtime-export')):
+        if not destination.resolve().is_relative_to(output_root):
+            parser.error(f'开发验收的导出目标须位于 {output_root}')
     if args.command in {'doctor', 'backup', 'restore', 'clear-runtime-index'}:
         def new_path(path):
             return path.parent.resolve() / path.name
@@ -606,7 +612,7 @@ def main(argv=None):
         identity = f'{runner.provider}/{runner.model}' if runner else 'None/None'
         app = create_app(state, inbox, token_file.read_text(), runner, model_id=identity, model_catalog=model_catalog,
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
-                         desktop_notifications=DesktopNotifications(state, args.port))
+                         desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop))
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
                   file=sys.stderr)
@@ -1193,7 +1199,7 @@ def main(argv=None):
             runtime_chat(call_api, args.id, project_key=args.project_key, model_alias=args.model,
                          service_options=service_options, directory_project=str(Path.cwd()), resume=args.resume,
                          continue_latest=args.continue_latest, fork_session=args.fork_session,
-                         session_name=args.name)
+                         session_name=args.name, output_root=output_root)
             return
         try:
             payload = call_api(path, method=method, body=body, timeout=timeout)
@@ -1302,14 +1308,13 @@ def main(argv=None):
             sys.exit(f'续跑结果未确认（{failure}）。请先查询原评测，有 continued_by 时即为续跑评测编号。\n{lookup}')
         if args.command == 'export':
             today = date.today()
-            destination = args.destination or (Path.home() / 'personal-ai-data' / 'outputs'
-                                               / args.source / str(today.year) / today.isoformat())
+            destination = args.destination or (output_root / args.source / str(today.year) / today.isoformat())
             print(json.dumps({'output': str(export_ticket(payload, destination))},
                              ensure_ascii=False, indent=2))
             return
         if args.command == 'export-evaluation':
             try:
-                destination = args.destination or Path.home() / 'personal-ai-data' / 'outputs' / 'evaluations'
+                destination = args.destination or output_root / 'evaluations'
                 score_prefix = ('PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
                                 *service_options, '--source', args.source)
                 output = export_evaluation(payload, destination, score_prefix=score_prefix,
@@ -1327,7 +1332,7 @@ def main(argv=None):
             return
         if args.command == 'export-evaluation-report':
             try:
-                destination = args.destination or Path.home() / 'personal-ai-data' / 'outputs' / 'evaluations'
+                destination = args.destination or output_root / 'evaluations'
                 output = export_evaluation_report(payload, destination)
             except (OSError, ValueError) as failure:
                 sys.exit(f'无法导出评测对照报告：{failure}')
@@ -1337,7 +1342,7 @@ def main(argv=None):
             return
         if args.command in ('export-skill-revision', 'export-skill-publication'):
             try:
-                destination = args.destination or Path.home() / 'personal-ai-data' / 'outputs' / 'skill-revisions'
+                destination = args.destination or output_root / 'skill-revisions'
                 output = (export_skill_publication if args.command == 'export-skill-publication' else export_skill_revision)(payload, destination)
             except FileExistsError:
                 sys.exit('修订导出目录已存在，未覆盖。请指定其他输出目录。')
@@ -1347,7 +1352,7 @@ def main(argv=None):
             return
         if args.command == 'runtime-export':
             try:
-                destination = args.destination or Path.home() / 'personal-ai-data' / 'outputs' / 'runtime'
+                destination = args.destination or output_root / 'runtime'
                 output = export_runtime_artifact(payload, destination)
             except FileExistsError:
                 sys.exit('目标文件已存在，未覆盖。请指定其他输出目录。')

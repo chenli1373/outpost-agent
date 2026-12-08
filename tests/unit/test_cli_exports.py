@@ -28,8 +28,9 @@ from personal_ai import __main__ as cli
      {'task_id': 3, 'id': 4, 'format': 'text/plain', 'content': '工作结果'},
      ['runtime'], 'runtime-3-artifact-4.txt'),
 ])
+@pytest.mark.parametrize('development', [False, True])
 @pytest.mark.parametrize('explicit_destination', [False, True])
-def test_export_destination(tmp_path, monkeypatch, command, payload, folder, filename, explicit_destination):
+def test_export_destination(tmp_path, monkeypatch, command, payload, folder, filename, explicit_destination, development):
     class ExportDate(date):
         @classmethod
         def today(cls):
@@ -40,11 +41,13 @@ def test_export_destination(tmp_path, monkeypatch, command, payload, folder, fil
     state.mkdir()
     (state / 'api.token').write_text('fixture-token')
     monkeypatch.setattr(cli.Path, 'home', lambda: tmp_path)
-    root = tmp_path / 'personal-ai-data' / 'outputs'
+    if development:
+        (state / 'dev-model-budget').mkdir()
+    root = tmp_path / 'outputs' if development else tmp_path / 'personal-ai-data' / 'outputs'
     destination = root.joinpath(*folder)
     argv = ['personal-ai', '--state', str(state), *command]
     if explicit_destination:
-        destination = tmp_path / 'delivery'
+        destination = root / 'delivery' if development else tmp_path / 'delivery'
         argv.extend(['--destination', str(destination)])
     monkeypatch.setattr(sys, 'argv', argv)
 
@@ -56,7 +59,16 @@ def test_export_destination(tmp_path, monkeypatch, command, payload, folder, fil
     cli.main()
     assert (destination / filename).is_file()
     if explicit_destination:
-        assert not root.exists()
+        assert not root.joinpath(*folder).exists()
+
+
+def test_development_exports_reject_a_destination_outside_the_run(tmp_path, capsys):
+    state = tmp_path / 'run' / 'state'
+    (state / 'dev-model-budget').mkdir(parents=True)
+    with pytest.raises(SystemExit) as failure:
+        cli.main(['--state', str(state), 'runtime-export', '3', '4', '--destination', str(tmp_path / 'daily')])
+    assert failure.value.code == 2
+    assert '开发验收的导出目标须位于' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('available', [False, True])

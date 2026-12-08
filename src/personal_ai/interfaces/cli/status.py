@@ -156,6 +156,8 @@ def format_runtime_status(task):
             fields.append('模型服务鉴权失败，请检查当前供应商的 API 密钥')
         elif reason == ModelTimeout.reason:
             fields.append('模型回合超时，任务已停止')
+        elif reason == 'dev_model_budget':
+            fields.append('本轮开发验收的模型请求额度已用完或不可用')
         elif task.get('status') == 'failed' and reason in PI_LOCAL_FAILURE_REASONS:
             fields.append(f'Pi 运行失败（{reason}），请检查本地配置、进程及工具执行记录')
         elif task.get('status') == 'failed' and reason == 'provider_protocol':

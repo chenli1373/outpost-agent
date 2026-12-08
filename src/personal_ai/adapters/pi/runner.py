@@ -94,7 +94,19 @@ class PiRunner:
     async def __call__(self, prompt: str) -> str:
         return (await self.run(prompt)).text
 
+    def check_development_budget(self):
+        budget = self.state / 'dev-model-budget'
+        if budget.is_dir():
+            try:
+                limit = int((budget / 'limit').read_text())
+                available = limit > 0 and not (budget / str(limit)).exists()
+            except (OSError, ValueError):
+                available = False
+            if not available:
+                raise WorkerError('本轮开发验收已达到模型请求上限或额度记录不可用', reason='dev_model_budget')
+
     async def run(self, prompt, on_dispatch=None, *, extra_env=None, on_event=None):
+        self.check_development_budget()
         stdout = await self.exchange({'prompt': prompt}, on_dispatch, extra_env=extra_env, on_event=on_event)
         records = [line for line in stdout.splitlines() if line.strip()]
         if not records:
@@ -155,6 +167,9 @@ class PiRunner:
             'PI_OFFLINE': '1', 'PI_TELEMETRY': '0',
             'PERSONAL_AI_PROVIDER': self.provider, 'PERSONAL_AI_MODEL': self.model,
         }
+        budget = self.state / 'dev-model-budget'
+        if budget.is_dir():
+            env['PERSONAL_AI_DEV_MODEL_BUDGET'] = str(budget)
         if self.key:
             env[self.key[0]] = self.key[1]
         if self.default_thinking_level is not None:
@@ -299,6 +314,7 @@ class PiSession:
             raise WorkerError('Cannot start the local Pi session adapter; check npm dependencies') from error
 
     async def run(self, prompt, on_dispatch=None, *, on_event=None):
+        self.runner.check_development_budget()
         if self.closed:
             raise WorkerError('Pi session is closed', reason='session_closed')
         await self._start()

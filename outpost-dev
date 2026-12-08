@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -eu
+root=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")
+OUTPOST_LAUNCH_MODE=dev exec "$root/outpost" "$@"

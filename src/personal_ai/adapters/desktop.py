@@ -23,15 +23,16 @@ _TITLES = {
 
 
 class DesktopNotifications:
-    def __init__(self, state, port):
+    def __init__(self, state, port, *, enabled=True):
         self.state = state
         self.port = port
+        self.enabled = enabled
         self.jobs = set()
         self.proactive_jobs = set()
 
     @property
     def available(self):
-        return bool(os.environ.get('DBUS_SESSION_BUS_ADDRESS') or (
+        return self.enabled and bool(os.environ.get('DBUS_SESSION_BUS_ADDRESS') or (
             os.environ.get('XDG_SESSION_TYPE') == 'x11' and os.environ.get('DISPLAY')))
 
     def finished(self, event):

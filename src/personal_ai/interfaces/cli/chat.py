@@ -128,7 +128,8 @@ def _request_summary(composer, call_api, path, body):
 
 
 def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
-                 directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None):
+                 directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
+                 output_root=None):
     if resume and not resume.strip():
         print('请输入会话名称或 ID。')
         raise SystemExit(1)
@@ -1249,7 +1250,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 print('暂时无法读取产物，请稍后重试。')
                                 continue
                             if command == '/export':
-                                destination = Path.home() / 'personal-ai-data' / 'outputs' / 'runtime'
+                                destination = (output_root or Path.home() / 'personal-ai-data' / 'outputs') / 'runtime'
                                 output = export_runtime_artifact(artifact, destination)
                                 print(f'已导出到 {output}'.translate(_TERMINAL_CONTROLS))
                             else:

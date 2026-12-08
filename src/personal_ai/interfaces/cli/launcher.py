@@ -1,5 +1,6 @@
 """Run one terminal session with its own local service lifetime."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+from tempfile import mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -17,13 +19,13 @@ from ...__main__ import main as cli_main
 PORT = 8765
 
 
-def wait_for_runtime(service, state):
+def wait_for_runtime(service, state, port):
     fetch = build_opener(ProxyHandler({})).open
     deadline = monotonic() + 20
     while monotonic() < deadline and service.poll() is None:
         try:
             token = (state / 'api.token').read_text()
-            request = Request(f'http://127.0.0.1:{PORT}/runtime/doctor',
+            request = Request(f'http://127.0.0.1:{port}/runtime/doctor',
                               headers={'Authorization': f'Bearer {token}'})
             with fetch(request, timeout=0.5) as response:
                 if not json.load(response)['confirmed']['runtime_enabled']:
@@ -48,11 +50,36 @@ def stop_service(service):
         print('本地服务关闭超时，进程已终止。', file=sys.stderr)
 
 
-def main(root):
-    state = root / '.personal-ai'
-    inbox = root / 'inbox'
+def main(root, argv=(), *, development=False):
+    parser = argparse.ArgumentParser(prog='outpost-dev' if development else 'outpost', allow_abbrev=False, description='启动 Outpost 对话和本地服务')
+    parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
+    if development:
+        parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
+        parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
+    args = parser.parse_args(argv)
+    chat_options = ['--continue'] if args.continue_latest else []
+    port = PORT
+    run = None
+    if development:
+        if args.max_model_calls <= 0:
+            parser.error('--max-model-calls 必须为正整数')
+        base = root / '.acceptance' / 'dev-runtime'
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run = Path(mkdtemp(prefix='run-', dir=base))
+        state = run / 'state'
+        state.mkdir(mode=0o700)
+        budget = state / 'dev-model-budget'
+        budget.mkdir(mode=0o700)
+        (budget / 'limit').write_text(str(args.max_model_calls))
+        for name in ('workspace', 'outputs'):
+            (run / name).mkdir()
+        inbox = run / 'inbox'
+        os.chdir(run / 'workspace')
+        port = 0
+    else:
+        state = root / '.personal-ai'
+        inbox = root / 'inbox'
     inbox.mkdir(exist_ok=True)
-    options = ['--state', str(state), '--port', str(PORT)]
     service = None
     lifetime_read, lifetime_write = os.pipe()
 
@@ -65,18 +92,28 @@ def main(root):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                listener.bind(('127.0.0.1', PORT))
+                listener.bind(('127.0.0.1', port))
                 listener.listen()
             except OSError as error:
-                sys.exit(f'无法绑定本地端口 {PORT}（{error.strerror}）。')
+                sys.exit(f'无法绑定本地端口 {port}（{error.strerror}）。')
+            port = listener.getsockname()[1]
+            options = ['--state', str(state), '--port', str(port)]
+            service_flags = []
+            if run is not None:
+                service_flags = [] if args.desktop_notifications else ['--quiet-desktop']
+                (run / 'runtime.json').write_text(json.dumps({
+                    'port': port, 'model_call_limit': args.max_model_calls,
+                    'desktop_notifications': args.desktop_notifications,
+                }, indent=2) + '\n')
+                print(f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}', flush=True)
             fd = listener.fileno()
             service = subprocess.Popen(
                 [sys.executable, '-P', '-m', 'personal_ai', *options, 'serve',
-                 '--inbox', str(inbox), '--launcher-fds', str(fd), str(lifetime_read)],
+                 '--inbox', str(inbox), *service_flags, '--launcher-fds', str(fd), str(lifetime_read)],
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )
-        wait_for_runtime(service, state)
-        cli_main([*options, 'runtime-chat'])
+        wait_for_runtime(service, state, port)
+        cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:
         print()
     finally:
@@ -89,4 +126,5 @@ def main(root):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    root = Path(sys.argv[1])
+    main(root, sys.argv[3:], development=sys.argv[2] == 'dev')
