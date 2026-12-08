@@ -29,3 +29,7 @@ node_modules/
 /docs/development/
 /docs/research/
 /docs/handoff-*.md
+
+# 本地开发验收入口，不随源码分发
+/outpost-dev
+/outpost-dev.sh

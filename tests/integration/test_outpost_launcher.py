@@ -101,8 +101,7 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         daily = tmp_path / 'daily'
         daily.mkdir()
         repo = Path(__file__).resolve().parents[2]
-        for name in ('outpost', 'outpost-dev'):
-            shutil.copy2(repo / name, tmp_path)
+        shutil.copy2(repo / 'outpost.sh', tmp_path)
         for name in ('src', 'node_modules'):
             (tmp_path / name).symlink_to(repo / name, target_is_directory=True)
         (tmp_path / '.venv').symlink_to(Path(sys.prefix), target_is_directory=True)
@@ -126,7 +125,8 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
             while not (daily / '.personal-ai/tickets.sqlite3').exists():
                 assert service.poll() is None and monotonic() < deadline, '日常实例未就绪'
                 sleep(0.05)
-            result = subprocess.run([tmp_path / 'outpost-dev', '--max-model-calls', '1'], cwd=tmp_path, env=env,
+            result = subprocess.run([tmp_path / 'outpost.sh', '--max-model-calls', '1'], cwd=tmp_path,
+                                    env=dict(env, OUTPOST_LAUNCH_MODE='dev'),
                                     input='请回复测试结果\n/export 1\n第二次请求应被拦截\n/exit\n', text=True,
                                     capture_output=True, timeout=40)
             assert service.poll() is None
