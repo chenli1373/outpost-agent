@@ -1,0 +1,9 @@
+{
+  "name": "personal-ai-pi-adapter",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.x" },
+  "scripts": { "test": "node --test tests/pi/*.test.mjs" },
+  "dependencies": { "@earendil-works/pi-coding-agent": "0.99.2" },
+  "devDependencies": { "node": "24.x" }
+}

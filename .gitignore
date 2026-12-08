@@ -1,0 +1,31 @@
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+.env
+/models.json
+.personal-ai/
+/inbox/
+
+# 本地验收状态与产物不随源码分发
+/.acceptance/
+
+# 本机配置与生成文件
+/.aws/
+/.codex/
+/.env.*
+!/.env.example
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.log
+
+# 仅用于本地开发的指南、交接和历史记录
+/.agents/
+/AGENTS.md
+/个人协作指南.md
+/docs/product-spec.md
+/docs/development/
+/docs/research/
+/docs/handoff-*.md

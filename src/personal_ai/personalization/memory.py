@@ -1,0 +1,258 @@
+from datetime import datetime, timezone
+from hashlib import sha256
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel, Field
+
+from ..persistence.database import StateConflict, Store
+from .privacy import ensure_memory_safe
+from .retrieval import search_terms
+
+
+def canonical_memory_kind(kind):
+    return {'preference': 'user', 'project_fact': 'project',
+            'temporary_constraint': 'project'}.get(kind, kind)
+
+
+class MemoryValue(BaseModel):
+    key: str = Field(min_length=1, max_length=80, pattern=r'^[a-z][a-z0-9_-]*$')
+    text: str = Field(min_length=1, max_length=2000, pattern=r'\S')
+    scope: str = Field(min_length=1, max_length=4096)
+    kind: Literal[
+        'user', 'feedback', 'project', 'reference',
+        'preference', 'project_fact', 'temporary_constraint',
+    ]
+    expires_at: AwareDatetime | None = None
+
+
+class Memory:
+    def __init__(self, store: Store):
+        self.store = store
+        with store.session() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS memories (
+                    id INTEGER PRIMARY KEY,
+                    key TEXT NOT NULL, value TEXT NOT NULL,
+                    scope TEXT NOT NULL, kind TEXT NOT NULL,
+                    expires_at INTEGER, status TEXT NOT NULL,
+                    source_ticket INTEGER REFERENCES tickets(id),
+                    replaced_id INTEGER REFERENCES memories(id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS active_memory_key
+                ON memories(scope, key) WHERE status='confirmed';
+                CREATE UNIQUE INDEX IF NOT EXISTS ticket_memory_candidate_undeleted
+                ON memories(source_ticket, scope, key, value)
+                WHERE source_ticket IS NOT NULL AND replaced_id IS NULL AND status!='deleted';
+                DROP INDEX IF EXISTS ticket_memory_candidate;
+                CREATE TABLE IF NOT EXISTS memory_deletion_audit (
+                    id INTEGER PRIMARY KEY,
+                    memory_id INTEGER NOT NULL,
+                    key_digest TEXT NOT NULL,
+                    scope_digest TEXT NOT NULL,
+                    dependency_count INTEGER NOT NULL,
+                    deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            if 'source_batch' not in {column['name'] for column in db.execute('PRAGMA table_info(memories)')}:
+                db.execute('ALTER TABLE memories ADD COLUMN source_batch INTEGER REFERENCES skill_observation_batches(id)')
+
+    @staticmethod
+    def project_scope(inbox, project_digest):
+        return f'{inbox}:project:{project_digest}' if project_digest else str(inbox)
+
+    def propose_observation_preference(self, batch_id, key, text):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.store.require_observation_sources(batch_id, db=db)
+            batch = db.execute('''SELECT b.scope,b.project_key,b.task_type FROM skill_observation_batches b
+                JOIN skill_observation_trials t ON t.batch_id=b.id
+                WHERE b.id=? AND t.status='running'
+                ''', (batch_id,)).fetchone()
+            if batch is None:
+                raise StateConflict('当前批次不可登记偏好')
+            scope = self.project_scope(batch['scope'], batch['project_key'])
+            value = MemoryValue(key=key, text=text, scope=scope, kind='preference')
+            matching = db.execute("""SELECT id,status,source_batch FROM memories WHERE scope=? AND key=? AND value=?
+                AND status IN ('candidate','confirmed')""", (scope, key, text)).fetchall()
+            has_current_match = False
+            for row in matching:
+                if (row['status'] == 'candidate' and row['source_batch'] is not None
+                        and self.store.observation_sources_deleted(db, row['source_batch'])):
+                    db.execute("UPDATE memories SET status='disabled' WHERE id=?", (row['id'],))
+                else:
+                    has_current_match = True
+            if not has_current_match:
+                self.insert(db, value, 'candidate', None, source_batch=batch_id)
+            db.execute("""UPDATE skill_observation_trials SET status='no_change', diagnostic='preference_routed'
+                WHERE batch_id=?""", (batch_id,))
+            self.store.refresh_observation_batch(db, batch['scope'], batch['task_type'], batch['project_key'])
+
+    @staticmethod
+    def insert(db, value, status, source_ticket, replaced_id=None, *, source_batch=None):
+        ensure_memory_safe(value.key, value.text)
+        if value.kind == 'temporary_constraint' and value.expires_at is None:
+            raise StateConflict('Temporary memory requires an expiry')
+        expiry = int(value.expires_at.timestamp()) if value.expires_at else None
+        # 已删除编号仍可能存在于任务快照和审计中，不能分配给新记忆。
+        next_id = db.execute("""SELECT COALESCE(MAX(id),0)+1 FROM (
+            SELECT id FROM memories UNION ALL SELECT memory_id AS id FROM memory_deletion_audit
+        )""").fetchone()[0]
+        return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""", (next_id, value.key, value.text, value.scope, canonical_memory_kind(value.kind), expiry,
+                                             status, source_ticket, replaced_id, source_batch)).lastrowid
+
+    def propose(self, value: MemoryValue, source_ticket: int):
+        with self.store.session() as db:
+            ticket = db.execute('SELECT status,feedback FROM tickets WHERE id=?', (source_ticket,)).fetchone()
+            if ticket is None:
+                raise KeyError(source_ticket)
+            if ticket['status'] != 'accepted' and not (ticket['status'] == 'returned' and ticket['feedback']):
+                raise StateConflict('Memory proposals require accepted work or explicit feedback')
+            existing = db.execute("""SELECT id FROM memories WHERE source_ticket=? AND scope=? AND key=?
+                                     AND value=? AND replaced_id IS NULL AND status!='deleted'""",
+                                  (source_ticket, value.scope, value.key, value.text)).fetchone()
+            if existing:
+                return existing['id']
+            return self.insert(db, value, 'candidate', source_ticket)
+
+    def remember(self, value: MemoryValue):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
+                          (value.scope, value.key)).fetchone():
+                raise StateConflict('A confirmed value exists; correct or disable it explicitly')
+            return self.insert(db, value, 'confirmed', None)
+
+    def sharing(self, source, model):
+        with self.store.session() as db:
+            row = db.execute('SELECT value FROM settings WHERE key=?', ('memory_sharing:' + str(source),)).fetchone()
+            return row is not None and row[0] == model
+
+    def set_sharing(self, source, model, enabled):
+        with self.store.session() as db:
+            key = 'memory_sharing:' + str(source)
+            if enabled:
+                db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, model))
+            else:
+                db.execute('DELETE FROM settings WHERE key=?', (key,))
+
+    def list(self):
+        with self.store.session() as db:
+            return [dict(row) | {'category': canonical_memory_kind(row['kind']),
+                                'source': ('observation' if row['source_batch'] is not None else
+                                             'user' if row['source_ticket'] is None else 'ticket')}
+                    for row in db.execute('SELECT * FROM memories ORDER BY id')]
+
+    def search(self, query='', *, scope=None, kind=None, status=None):
+        """Search management history, including expired and disabled entries."""
+        terms = search_terms(query)
+        if query.strip() and not terms:
+            return []
+        category = canonical_memory_kind(kind) if kind is not None else None
+        rows = []
+        for item in self.list():
+            if scope is not None and item['scope'] != scope:
+                continue
+            if category is not None and item['category'] != category:
+                continue
+            if status is None and item['status'] == 'deleted':
+                continue
+            if status is not None and item['status'] != status:
+                continue
+            overlap = terms & search_terms(f"{item['key']} {item['value']}")
+            if terms and not overlap:
+                continue
+            item['match_terms'] = sorted(overlap)
+            rows.append(item)
+        if terms:
+            rows.sort(key=lambda row: (-len(row['match_terms']), row['id']))
+        return rows
+
+    def status(self, *, scope=None):
+        rows = [row for row in self.list() if scope is None or row['scope'] == scope]
+        counts = {state: 0 for state in ('candidate', 'confirmed', 'disabled', 'deleted')}
+        categories = {kind: 0 for kind in ('user', 'feedback', 'project', 'reference', 'legacy')}
+        for row in rows:
+            counts[row['status']] = counts.get(row['status'], 0) + 1
+            category = row['category'] if row['category'] in categories else 'legacy'
+            categories[category] += 1
+        return {'total': len(rows), 'by_status': counts, 'by_category': categories}
+
+    def active_for(self, project_scope: str, now: datetime | None = None):
+        now = int((now or datetime.now(timezone.utc)).timestamp())
+        with self.store.session() as db:
+            # A project-specific value wins over the same global key.
+            rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
+               AND scope IN ('global',?) AND (expires_at IS NULL OR expires_at>?)
+               ORDER BY (scope='global') DESC, id""", (project_scope, now))
+            return list({row['key']: dict(row) for row in rows}.values())
+
+    def confirm(self, memory_id: int):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone()
+            if row is None:
+                raise KeyError(memory_id)
+            if row['status'] != 'candidate':
+                raise StateConflict('Only candidate memories can be confirmed')
+            ensure_memory_safe(row['key'], row['value'])
+            if row['source_batch'] is not None:
+                self.store.require_observation_sources(row['source_batch'], db=db)
+            if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
+                          (row['scope'], row['key'])).fetchone():
+                raise StateConflict('A confirmed value exists; correct or disable it explicitly')
+            db.execute("UPDATE memories SET status='confirmed' WHERE id=?", (memory_id,))
+
+    def correct(self, memory_id: int, value: MemoryValue):
+        with self.store.session() as db:
+            row = db.execute("""UPDATE memories SET status='disabled' WHERE id=? AND status='confirmed'
+                RETURNING key,scope,source_ticket,source_batch""", (memory_id,)).fetchone()
+            if row is None:
+                raise StateConflict('Only a confirmed memory can be corrected')
+            if (value.key, value.scope) != (row['key'], row['scope']):
+                raise StateConflict('A correction must preserve the key and scope')
+            return self.insert(db, value, 'confirmed', row['source_ticket'], replaced_id=memory_id,
+                               source_batch=row['source_batch'])
+
+    def delete(self, memory_id: int):
+        with self.store.session() as db:
+            changed = db.execute("""UPDATE memories
+                SET status='deleted', value='[已逻辑删除]'
+                WHERE id=? AND status IN ('candidate','confirmed','disabled')""",
+                (memory_id,)).rowcount
+            if not changed:
+                raise StateConflict('没有可逻辑删除的记忆')
+
+    def purge(self, memory_id: int, confirmation: str):
+        expected = f'DELETE MEMORY {memory_id}'
+        if confirmation != expected:
+            raise StateConflict(f'物理删除需要输入：{expected}')
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT id,key,scope,status FROM memories WHERE id=?', (memory_id,)).fetchone()
+            if row is None:
+                raise KeyError(memory_id)
+            dependency_count = 0
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_memory_dependencies'").fetchone():
+                dependency_count = db.execute('SELECT COUNT(*) FROM skill_memory_dependencies WHERE memory=?', (memory_id,)).fetchone()[0]
+            replacement_count = db.execute('SELECT COUNT(*) FROM memories WHERE replaced_id=?', (memory_id,)).fetchone()[0]
+            if dependency_count or replacement_count:
+                raise StateConflict(f'无法物理删除：仍有 {dependency_count} 个 Skill 依赖和 {replacement_count} 条替代历史')
+            db.execute('''INSERT INTO memory_deletion_audit(memory_id,key_digest,scope_digest,dependency_count)
+                          VALUES (?,?,?,?)''', (memory_id, sha256(row['key'].encode()).hexdigest(),
+                                                  sha256(row['scope'].encode()).hexdigest(), dependency_count))
+            db.execute('DELETE FROM memories WHERE id=?', (memory_id,))
+            return {'id': memory_id, 'deleted': True, 'mode': 'physical', 'dependency_count': dependency_count,
+                    'status_before': row['status'], 'impact': {
+                        'memory_record': '正文已从 memories 删除',
+                        'tickets_wiki_evaluations': '不修改既有工单、Wiki 或评测记录',
+                        'skill_dependencies': '已检查；存在依赖时不会删除',
+                        'backups': '不清理既有备份副本',
+                        'external_model_data': '无法收回已经发送给外部模型的数据',
+                    }}
+
+    def disable(self, memory_id: int):
+        with self.store.session() as db:
+            if not db.execute("UPDATE memories SET status='disabled' WHERE id=? AND status IN ('candidate','confirmed')",
+                              (memory_id,)).rowcount:
+                raise StateConflict('No active or candidate memory to disable')

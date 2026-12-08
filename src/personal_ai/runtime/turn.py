@@ -1,0 +1,111 @@
+"""One model turn and its persistence boundary."""
+
+import asyncio
+from contextlib import nullcontext
+from dataclasses import dataclass
+from sqlite3 import Error as SQLiteError
+
+from ..domain.calls import ModelAdapter, ModelDispatchBlocked, ModelProviderError, ModelTurn
+from ..persistence.repositories.runtime import RuntimeStore
+from .context import ContextLimit
+from .hooks import RuntimeHooks, emit_observation
+
+
+MODEL_OBSERVER_TIMEOUT = 5.0
+
+
+class ReplyCommitError(RuntimeError):
+    reason = 'reply_commit_failed'
+
+
+@dataclass(frozen=True)
+class TurnExecution:
+    model_call_id: int
+    turn: ModelTurn
+    artifact: dict | None
+
+
+class ModelTurnRunner:
+    def __init__(self, adapter: ModelAdapter, runtime: RuntimeStore, *, registry,
+                 turn_slot=None, hooks=None, unfinished_text=None):
+        self.adapter = adapter
+        self.runtime = runtime
+        self.registry = registry
+        self.turn_slot = turn_slot
+        self.hooks = hooks or RuntimeHooks()
+        self.unfinished_text = unfinished_text
+
+    async def _observe(self, name, task_id, session_id, *, turn, model_call_id, stop_reason, tokens):
+        await asyncio.gather(*(
+            emit_observation(
+                self.hooks, self.runtime, task_id, session_id, name,
+                handler=handler, timeout=MODEL_OBSERVER_TIMEOUT, turn=turn,
+                model_call_id=model_call_id, stop_reason=stop_reason, tokens=tokens,
+            ) for handler in self.hooks.observers(name)
+        ))
+
+    async def run(self, task_id, session_id, turn_number, messages, *, context_compacted=False, finalize_reply=False, context_summary_through=None):
+        model_call_id = self.runtime.start_model_call(
+            task_id, session_id, turn_number, context_summary_through=context_summary_through,
+        )
+        try:
+            bind_model_call = getattr(self.adapter, 'bind_model_call', None)
+            if bind_model_call is not None:
+                bind_model_call(model_call_id)
+            await self.hooks.emit('before_model_call', task_id=task_id, session_id=session_id,
+                                  turn=turn_number, model_call_id=model_call_id)
+            async with self.turn_slot() if self.turn_slot else nullcontext():
+                reset_context = getattr(self.adapter, 'reset_context', None)
+                if context_compacted and reset_context is not None:
+                    await reset_context()
+                if context_summary_through is None:
+                    turn = await self.adapter.send(messages, self.registry.list())
+                else:
+                    summarize = getattr(self.adapter, 'send_context_summary', None)
+                    turn = await (summarize(messages) if summarize else self.adapter.send(messages, ()))
+        except asyncio.CancelledError:
+            text = self.unfinished_text(model_call_id, cancelled=True) if finalize_reply and self.unfinished_text else None
+            self.runtime.finish_model_call(model_call_id, status='cancelled', stop_reason='cancelled', interrupted_text=text)
+            raise
+        except ContextLimit:
+            self.runtime.finish_model_call(model_call_id, status='blocked', stop_reason='context_limit')
+            raise
+        except ModelDispatchBlocked as error:
+            self.runtime.finish_model_call(model_call_id, status='blocked', stop_reason=error.reason)
+            raise
+        except ModelProviderError as error:
+            provider_failure = error.reason.startswith('provider_') or error.reason == 'model_timeout'
+            text = self.unfinished_text(model_call_id) if finalize_reply and provider_failure and self.unfinished_text else None
+            self.runtime.finish_model_call(model_call_id, status='failed', stop_reason=error.reason,
+                                           tokens=error.tokens, tokens_partial=error.tokens_partial,
+                                           token_usage=error.token_usage, interrupted_text=text)
+            if context_summary_through is None and provider_failure:
+                await self._observe('after_model_failure', task_id, session_id, turn=turn_number,
+                                    model_call_id=model_call_id, stop_reason=error.reason, tokens=error.tokens)
+            raise
+        except Exception as error:
+            self.runtime.finish_model_call(model_call_id, status='failed', stop_reason=type(error).__name__)
+            raise
+        final_text = None
+        if finalize_reply and not turn.tool_calls and turn.stop_reason == 'stop' and turn.text:
+            if not self.runtime.reconcile_interrupted_tools(task_id, session_id):
+                final_text = turn.text
+        usage = {'tokens': turn.tokens, 'tokens_partial': turn.tokens_partial, 'token_usage': turn.token_usage}
+        try:
+            artifact = self.runtime.finish_model_call(
+                model_call_id, status='completed', stop_reason=turn.stop_reason, final_text=final_text,
+                partial_text=turn.text if turn.stop_reason == 'length' and context_summary_through is None else None, **usage,
+            )
+        except SQLiteError as error:
+            if final_text is None:
+                raise
+            self.runtime.finish_model_call(model_call_id, status='failed', stop_reason=ReplyCommitError.reason, **usage)
+            raise ReplyCommitError('无法保存最终回复') from error
+        observer = ('after_model_failure' if turn.stop_reason == 'length' and context_summary_through is None
+                    else 'after_model_call')
+        await self._observe(observer, task_id, session_id, turn=turn_number,
+                            model_call_id=model_call_id, stop_reason=turn.stop_reason, tokens=turn.tokens)
+        return TurnExecution(model_call_id, turn, artifact)
+
+
+__all__ = ['ModelTurnRunner', 'ReplyCommitError', 'TurnExecution']

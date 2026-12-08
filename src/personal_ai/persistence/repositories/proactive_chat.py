@@ -1,0 +1,264 @@
+"""固定日常会话、主动生成额度及可恢复触发状态。"""
+
+from contextlib import nullcontext
+from datetime import datetime, timedelta
+import random
+import time
+
+from ..database import StateConflict
+
+
+class ProactiveChatRecords:
+    def __init__(self, store, *, clock=None, interval=None):
+        self.store = store
+        self.clock = clock or (lambda: datetime.now().astimezone())
+        self.interval = interval or random.uniform
+        self._last_tick = None
+        with store.session() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS proactive_chat_state (
+                    id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL DEFAULT 0,
+                    paused INTEGER NOT NULL DEFAULT 0, last_user_at TEXT, next_due_at TEXT,
+                    last_generated_at TEXT, daily_date TEXT, generated_count INTEGER NOT NULL DEFAULT 0,
+                    sent_count INTEGER NOT NULL DEFAULT 0, unanswered_count INTEGER NOT NULL DEFAULT 0,
+                    task_id INTEGER, generation_status TEXT NOT NULL DEFAULT 'idle', updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS daily_chat_messages (
+                    id INTEGER PRIMARY KEY, role TEXT NOT NULL, source TEXT NOT NULL,
+                    content TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS daily_chat_generations (
+                    id INTEGER PRIMARY KEY, source TEXT NOT NULL, status TEXT NOT NULL,
+                    activity_at TEXT, started_at TEXT NOT NULL, message_id INTEGER,
+                    error TEXT
+                );
+            ''')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}
+            for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
+                                     'max_hours': 'REAL NOT NULL DEFAULT 4',
+                                     'pause_reason': "TEXT NOT NULL DEFAULT 'none'",
+                                     'activity_at': 'TEXT', 'activity_revision': 'INTEGER NOT NULL DEFAULT 0'}.items():
+                if name not in columns:
+                    db.execute(f'ALTER TABLE proactive_chat_state ADD COLUMN {name} {definition}')
+            generation_columns = {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_generations)')}
+            if 'activity_revision' not in generation_columns:
+                db.execute('ALTER TABLE daily_chat_generations ADD COLUMN activity_revision INTEGER NOT NULL DEFAULT 0')
+            db.execute('INSERT OR IGNORE INTO proactive_chat_state(id,updated_at) VALUES (1,?)',
+                       (self.clock().isoformat(),))
+            # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
+            db.execute("""UPDATE proactive_chat_state SET paused=1,
+                pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
+                WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
+
+    def get(self):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            state = dict(db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone())
+            today = self.clock().date().isoformat()
+            if state['daily_date'] != today:
+                state.update(daily_date=today, generated_count=0, sent_count=0)
+            state['cost'] = {'status': 'unknown', 'amount': None}
+            rows = [dict(row) for row in db.execute("SELECT * FROM model_calls WHERE kind='daily_chat' ORDER BY id")]
+            state['usage'] = self.store.call_usage(rows)
+            state['generations'] = [dict(row) for row in db.execute('SELECT * FROM daily_chat_generations ORDER BY id DESC LIMIT 32')]
+            return state
+
+    def _due(self, now, minimum, maximum):
+        return (now + timedelta(hours=self.interval(minimum, maximum))).isoformat()
+
+    def configure(self, *, enabled=None, paused=None, min_hours=None, max_hours=None):
+        now = self.clock()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            minimum = row['min_hours'] if min_hours is None else min_hours
+            maximum = row['max_hours'] if max_hours is None else max_hours
+            if not 2 <= minimum <= maximum <= 4:
+                raise StateConflict('主动聊天间隔须在 2～4 小时内，最小值不能大于最大值')
+            on = row['enabled'] if enabled is None else int(enabled)
+            reason = row['pause_reason']
+            if paused is True:
+                reason = 'manual'
+            elif paused is False:
+                reason = 'unanswered' if row['unanswered_count'] >= 2 else 'none'
+            stop = int(reason != 'none')
+            # 设置变更只作废当前的主动消息。
+            db.execute('''UPDATE proactive_chat_state SET enabled=?,paused=?,pause_reason=?,min_hours=?,max_hours=?,
+                next_due_at=?,activity_at=?,
+                activity_revision=activity_revision+CASE WHEN generation_status='generating' AND
+                    (SELECT source FROM daily_chat_generations ORDER BY id DESC LIMIT 1)='proactive' THEN 1 ELSE 0 END,
+                last_user_at=COALESCE(last_user_at,?),updated_at=? WHERE id=1''',
+                       (on, stop, reason, minimum, maximum, self._due(now, minimum, maximum),
+                        now.isoformat(), now.isoformat(), now.isoformat()))
+        return self.get()
+
+    def observe_tick(self, monotonic=None, *, boottime=None):
+        read_system_clocks = monotonic is None
+        before = time.monotonic() if read_system_clocks else monotonic
+        if read_system_clocks and hasattr(time, 'CLOCK_BOOTTIME'):
+            boottime = time.clock_gettime(time.CLOCK_BOOTTIME)
+        reading = boottime if boottime is not None else self.clock().timestamp()
+        after = time.monotonic() if read_system_clocks else before
+        previous = self._last_tick
+        has_boottime = boottime is not None
+        tolerance = 1 if has_boottime else 30
+        # 两次单调时钟读数给出差值范围，排除两次系统调用之间的进程调度延迟。
+        lower, upper = reading - after, reading - before
+        same_clock = previous is not None and previous[1] == has_boottime
+        resumed = same_clock and lower - previous[0] > tolerance
+        if resumed:
+            self.restart(after_suspend=True)
+        if resumed or not same_clock or after - before <= tolerance:
+            self._last_tick = (upper, has_boottime)
+        return resumed
+
+    def restart(self, *, after_suspend=False):
+        now = self.clock()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            interrupted = db.execute("""UPDATE daily_chat_generations SET status='interrupted',error=?
+                WHERE status='generating' AND (NOT ? OR source='proactive') RETURNING id,source,started_at""",
+                                     ('system_resumed' if after_suspend else 'service_stopped', after_suspend)).fetchall()
+            for generation in interrupted:
+                self._release_unstarted(db, generation)
+            status = row['generation_status'] if after_suspend and not interrupted else 'idle'
+            db.execute('''UPDATE proactive_chat_state SET generation_status=?,next_due_at=?,
+                activity_at=?,activity_revision=activity_revision+?,updated_at=? WHERE id=1''',
+                       (status, self._due(now, row['min_hours'], row['max_hours']), now.isoformat(),
+                        int(not after_suspend), now.isoformat()))
+
+    def invalidate_generation(self):
+        with self.store.session() as db:
+            db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
+
+    def user_activity(self, *, now=None, content=None, proactive_only=False):
+        now = now or self.clock()
+        if isinstance(now, str):
+            now = datetime.fromisoformat(now)
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            # 手动暂停保留；仅未回复造成的暂停由交流解除。
+            db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,unanswered_count=0,
+                activity_revision=activity_revision+CASE WHEN ? AND EXISTS (
+                    SELECT 1 FROM daily_chat_generations WHERE status='generating' AND source='reply'
+                ) THEN 0 ELSE 1 END,
+                paused=CASE WHEN pause_reason='unanswered' THEN 0 ELSE paused END,
+                pause_reason=CASE WHEN pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
+                next_due_at=?,updated_at=? WHERE id=1''',
+                       (now.isoformat(), now.isoformat(), proactive_only,
+                        self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
+            if content is not None:
+                db.execute("INSERT INTO daily_chat_messages(role,source,content,created_at) VALUES ('user','user',?,?)",
+                           (content, now.isoformat()))
+
+    @staticmethod
+    def _ready(row, now, count):
+        return (row['enabled'] and not row['paused'] and row['unanswered_count'] < 2 and count < 3
+                and row['generation_status'] != 'generating'
+                and row['next_due_at'] and datetime.fromisoformat(row['next_due_at']) <= now
+                and row['last_user_at'] and datetime.fromisoformat(row['last_user_at']) <= now - timedelta(minutes=30))
+
+    def ready(self):
+        now = self.clock()
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+        count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
+        return self._ready(row, now, count)
+
+    def reserve(self, *, now=None, has_runnable_work=False, source='proactive'):
+        now = now or self.clock()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            if row['generation_status'] == 'generating':
+                return None
+            count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
+            sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
+            if source == 'proactive':
+                if not self._ready(row, now, count):
+                    return None
+                if has_runnable_work:
+                    db.execute('UPDATE proactive_chat_state SET next_due_at=?,updated_at=? WHERE id=1',
+                               (self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
+            if has_runnable_work:
+                return None
+            generation = db.execute('''INSERT INTO daily_chat_generations(source,status,activity_at,started_at,activity_revision)
+                VALUES (?,'generating',?,?,?) RETURNING id''', (source, row['activity_at'], now.isoformat(), row['activity_revision'])).fetchone()[0]
+            db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
+                generated_count=?,sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
+                       (now.date().isoformat(), count + int(source == 'proactive'), sent, now.isoformat(),
+                        self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
+            return generation
+
+    def validate(self, generation, *, has_runnable_work=False):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM daily_chat_generations WHERE id=?', (generation,)).fetchone()
+            state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            if row is None or row['status'] != 'generating':
+                raise StateConflict('聊天生成已终止')
+            if (state['activity_revision'] != row['activity_revision'] or has_runnable_work
+                    or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
+                raise StateConflict('聊天触发条件已变化')
+
+    def complete(self, generation, text):
+        completed_at = self.clock()
+        now = completed_at.isoformat()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM daily_chat_generations WHERE id=?', (generation,)).fetchone()
+            state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            if (row is None or row['status'] != 'generating' or state['activity_revision'] != row['activity_revision']
+                    or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
+                raise StateConflict('聊天生成已过期，不发送原定消息')
+            message_id = db.execute("""INSERT INTO daily_chat_messages(role,source,content,created_at)
+                VALUES ('assistant',?,?,?) RETURNING id""", (row['source'], text, now)).fetchone()[0]
+            db.execute("UPDATE daily_chat_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
+            proactive = row['source'] == 'proactive'
+            same_day = state['daily_date'] == completed_at.date().isoformat()
+            generated = state['generated_count'] if same_day else 0
+            sent = state['sent_count'] if same_day else 0
+            next_due = (self._due(completed_at, state['min_hours'], state['max_hours'])
+                        if proactive else state['next_due_at'])
+            db.execute('''UPDATE proactive_chat_state SET generation_status='idle',daily_date=?,generated_count=?,sent_count=?,
+                next_due_at=?, unanswered_count=unanswered_count+?,
+                paused=CASE WHEN unanswered_count+?>=2 THEN 1 ELSE paused END,
+                pause_reason=CASE WHEN unanswered_count+?>=2 THEN 'unanswered' ELSE pause_reason END,
+                updated_at=? WHERE id=1''', (completed_at.date().isoformat(), generated, sent + int(proactive),
+                                           next_due, int(proactive), int(proactive), int(proactive), now))
+            return message_id
+
+    def fail(self, generation, reason, *, release_unstarted=False, db=None):
+        status = 'interrupted' if reason == 'interrupted' else 'failed'
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            if db is None:
+                connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute("""UPDATE daily_chat_generations SET status=?,error=?
+                WHERE id=? AND status='generating' RETURNING id,source,started_at""", (status, reason, generation)).fetchone()
+            if row is not None:
+                connection.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
+                if release_unstarted:
+                    self._release_unstarted(connection, row)
+
+    @staticmethod
+    def _release_unstarted(db, generation):
+        if generation['source'] != 'proactive':
+            return
+        dispatched = db.execute("SELECT 1 FROM model_calls WHERE kind='daily_chat' AND owner=? LIMIT 1",
+                                (generation['id'],)).fetchone()
+        if dispatched is None:
+            day = datetime.fromisoformat(generation['started_at']).date().isoformat()
+            db.execute("UPDATE proactive_chat_state SET generated_count=generated_count-1 WHERE id=1 AND daily_date=?",
+                       (day,))
+
+    def message(self, message_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM daily_chat_messages WHERE id=?', (message_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def messages(self, *, limit=None):
+        with self.store.session() as db:
+            if limit is None:
+                return [dict(row) for row in db.execute('SELECT * FROM daily_chat_messages ORDER BY id')]
+            return list(reversed([dict(row) for row in db.execute(
+                'SELECT * FROM daily_chat_messages ORDER BY id DESC LIMIT ?', (limit,))]))

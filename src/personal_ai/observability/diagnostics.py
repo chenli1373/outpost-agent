@@ -1,0 +1,540 @@
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+import shutil
+import sqlite3
+import stat
+
+from ..adapters.pi.runner import PI_AUTH_ERROR, PI_SETTINGS_ERROR, PI_THINKING_CHANGED, ROOT
+from ..domain.calls import TRANSIENT_PROVIDER_ERRORS
+from ..persistence.database import StateConflict
+from ..persistence.database import Store
+from ..persistence.repositories.runtime import RuntimeStore
+
+
+DATABASE = 'tickets.sqlite3'
+TABLES = ('tickets', 'memories', 'skill_versions', 'evaluations')
+REASONS = {
+    'Service stopped before completion': 'service_interrupted',
+    'Service stopped before the evaluation finished': 'service_interrupted',
+    'Authorization must be renewed after restore': 'authorization_required_after_restore',
+    'Inbox authorization was withdrawn': 'authorization_withdrawn',
+    '项目提炼与评测授权已变化': 'authorization_withdrawn',
+    'Pinned context or Skill dependencies are no longer authorized': 'context_not_authorized',
+    'Pinned memory is no longer active': 'memory_not_active',
+    'Worker output failed schema validation': 'invalid_model_output',
+    'Review: Worker output failed schema validation': 'invalid_review_output',
+    'Re-review: Worker output failed schema validation': 'invalid_review_output',
+    'Pi exceeded the per-call time limit': 'model_timeout',
+    'Pi reached the model output limit without completing the artifact': 'model_output_limit',
+    'Cannot start the local Pi adapter; check npm dependencies': 'pi_start_failed',
+    'Configured Pi model context limits are unavailable': 'missing_model_limits',
+    'Pi did not complete; check the configured provider and model': 'pi_did_not_complete',
+    '模型协议状态错误，请重新建立会话并核对工具调用 ID': 'provider_protocol',
+    PI_SETTINGS_ERROR: 'pi_settings',
+    PI_AUTH_ERROR: 'provider_authentication',
+    PI_THINKING_CHANGED: 'evaluation_thinking_level_changed',
+    'Configured inbox or model changed since submission': 'evaluation_configuration_changed',
+    'Evaluation versions changed since submission': 'evaluation_versions_changed',
+    '项目已绑定 Skill，须按当前项目基线重新评估': 'evaluation_versions_changed',
+    '项目当前基线与冻结版本不一致': 'evaluation_versions_changed',
+    '冻结的 Skill 基线已变化': 'evaluation_versions_changed',
+    'Evaluation context changed since submission; submit a new evaluation': 'evaluation_context_changed',
+    '整包对照已有派发但结果未保存，须先核对，不能自动重放': 'evaluation_dispatch_response_unavailable',
+    'Evaluation authorization or context changed during execution': 'evaluation_authorization_or_context_changed',
+    'Candidate or baseline is no longer eligible for evaluation': 'evaluation_candidate_ineligible',
+    'Evaluation material is no longer available': 'evaluation_material_unavailable',
+    '评测案例与历史工单材料重复': 'evaluation_holdout_duplicate',
+    '留出输入与历史回归文件快照重复': 'evaluation_holdout_duplicate',
+    '留出案例的文件快照与历史回归材料重复': 'evaluation_holdout_duplicate',
+    '留出案例使用了重复的文件快照': 'evaluation_holdout_duplicate',
+    '评测案例与历史 Runtime 用户输入重复': 'evaluation_holdout_duplicate',
+    '留出案例的后续输入与历史工单材料重复': 'evaluation_holdout_duplicate',
+    '留出案例的后续输入与历史 Runtime 用户输入重复': 'evaluation_holdout_duplicate',
+    '留出案例的文件快照与历史工单材料重复': 'evaluation_holdout_duplicate',
+    '留出案例的文件快照与历史 Runtime 用户输入重复': 'evaluation_holdout_duplicate',
+    '该批次的观察证据已删除': 'observation_evidence_changed',
+    '冻结批次包含重复输入，请使用独立材料重新分批': 'observation_evidence_changed',
+    '冻结的工单提炼证据已变化': 'observation_evidence_changed',
+    '冻结的工单回归材料已变化': 'observation_evidence_changed',
+    '候选预检工单已不属于当前项目的有效观察': 'observation_evidence_changed',
+    '冻结的 Runtime 回归产物版本已变化': 'observation_evidence_changed',
+    '冻结的 Runtime 提炼证据已变化': 'observation_evidence_changed',
+    'Evaluation model did not complete': 'evaluation_model_did_not_complete',
+    'Unexpected evaluation failure': 'unexpected_evaluation_failure',
+    '自动模型调用额度已用完': 'daily_automatic_limit',
+    'Cannot check the inbox': 'inbox_unavailable',
+}
+
+
+def private_directory(path):
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise StateConflict('Directory must be private and owned by the current user')
+
+
+def regular(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise StateConflict('Expected a regular file, not a symlink or special file')
+
+
+@contextmanager
+def readonly_database(directory):
+    path = directory / DATABASE
+    regular(path)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA query_only=ON')
+        yield db
+
+
+def verify_database(db):
+    if db.execute('PRAGMA quick_check').fetchone()[0] != 'ok' or db.execute('PRAGMA foreign_key_check').fetchone():
+        raise StateConflict('SQLite integrity check failed')
+    counts = {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in TABLES}
+    if db.execute('''SELECT 1 FROM evaluations WHERE NOT json_valid(payload) OR NOT json_valid(scores)
+                     UNION ALL SELECT 1 FROM skill_versions WHERE NOT json_valid(evidence) LIMIT 1''').fetchone():
+        raise StateConflict('Stored evaluation or Skill metadata is invalid')
+    return counts
+
+
+def wiki_pages(directory):
+    root = directory / 'wiki'
+    if root.is_symlink():
+        raise StateConflict('Wiki root must not be a symlink')
+    for file in sorted(root.glob('*/*/*.md')):
+        scope, slug, name = file.relative_to(root).parts
+        if not (re.fullmatch(r'[0-9a-f]{16}', scope) and re.fullmatch(r'[a-z][a-z0-9-]{0,59}', slug)
+                and re.fullmatch(r'[0-9]{8,}\.md', name)):
+            continue
+        if file.parent.is_symlink() or file.parent.parent.is_symlink():
+            raise StateConflict('Wiki version directories must not be symlinks')
+        regular(file)
+        with file.open(encoding='utf-8') as stream:
+            title, metadata, body = stream.read().split('\n', 2)
+        page = json.loads(metadata.removeprefix('<!-- ').removesuffix(' -->'))
+        if (not isinstance(page, dict) or not title.startswith('# ') or not body.strip()
+                or page.get('slug') != slug or page.get('version') != int(file.stem)):
+            raise StateConflict('Wiki version metadata is invalid')
+        yield file
+
+
+@contextmanager
+def new_directory(source, destination):
+    if destination.is_relative_to(source):
+        raise StateConflict('Destination must be outside the source directory')
+    destination.mkdir(mode=0o700)
+    try:
+        yield
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def copy_state(source, destination):
+    with readonly_database(source) as original, closing(sqlite3.connect(destination / DATABASE)) as copy:
+        verify_database(original)
+        has_previews = original.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_edit_previews' "
+                                         "AND type='table'").fetchone()
+        if has_previews and original.execute('SELECT 1 FROM runtime_edit_previews LIMIT 1').fetchone():
+            # Keep file bodies out of the archive and its disk journal.
+            with closing(sqlite3.connect(':memory:')) as sanitized:
+                sanitized.execute('PRAGMA temp_store=MEMORY')
+                original.backup(sanitized)
+                with sanitized:
+                    sanitized.execute('DELETE FROM runtime_edit_snapshots')
+                    sanitized.execute("UPDATE runtime_edit_previews SET preview=json_remove("
+                                      "preview, '$.diff', '$.snapshot_artifact_id')")
+                sanitized.execute('VACUUM')
+                sanitized.backup(copy)
+        else:
+            original.backup(copy)
+    with readonly_database(source) as original:
+        tables = {row[0] for row in original.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'skill_installations' in tables:
+            from ..skills.library import read_installed_package
+
+            # Old backups still carry their original package bytes in SQLite.
+            for digest, in original.execute("""SELECT DISTINCT i.digest FROM skill_installations i
+                WHERE NOT EXISTS (SELECT 1 FROM skill_package_files f WHERE f.version=i.version)"""):
+                package = read_installed_package(source, digest)
+                for file in package.files:
+                    target = destination / 'skill-resources' / digest / file.path
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    target.write_bytes(file.content)
+                    target.chmod(0o400)
+        if 'runtime_events' in tables:
+            from ..runtime.skill_invocation import invocation_path
+
+            for digest, in original.execute("""SELECT DISTINCT json_extract(detail, '$.digest')
+                    FROM runtime_events WHERE type='skill_invocation_rendered'"""):
+                file = invocation_path(source, digest)
+                invocation_path(destination, digest, content=file.read_bytes())
+    pages = 0
+    for file in wiki_pages(source):
+        target = destination / file.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, target)
+        pages += 1
+    return pages
+
+
+def backup(state, destination):
+    private_directory(state)
+    lock = state / 'service.lock'
+    regular(lock)
+    with lock.open('rb') as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StateConflict('Stop the service before making an offline backup') from error
+        with new_directory(state, destination):
+            pages = copy_state(state, destination)
+            with readonly_database(destination) as db:
+                counts = verify_database(db)
+    return {'backup': str(destination), 'records': counts, 'wiki_versions': pages}
+
+
+def clear_runtime_history_index(state, *, observation_scope=None, project_digest=None,
+                                reason='manual', before=None, dry_run=False):
+    """Remove only derived Runtime history metadata while the service is stopped."""
+    private_directory(state)
+    lock = state / 'service.lock'
+    regular(lock)
+    with lock.open('rb') as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise StateConflict('Stop the service before clearing the Runtime history index') from error
+        runtime = RuntimeStore(Store(state / DATABASE))
+        return runtime.clear_history_index(observation_scope=observation_scope,
+                                           project_digest=project_digest, reason=reason,
+                                           before=before, dry_run=dry_run)
+
+
+def restore(source, destination):
+    private_directory(source)
+    lock = source / 'service.lock'
+    if lock.exists() or lock.is_symlink():
+        raise StateConflict('Restore requires a backup directory, not a service state directory')
+    with new_directory(source, destination):
+        pages = copy_state(source, destination)
+        with closing(sqlite3.connect(destination / DATABASE)) as db, db:
+            db.execute('UPDATE inbox_policies SET model=NULL,paused=1,epoch=epoch+1')
+            db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing') "
+                       "OR key GLOB 'memory_sharing:*'")
+            reason = 'Authorization must be renewed after restore'
+            if 'review_resume' in {row[1] for row in db.execute('PRAGMA table_info(tickets)')}:
+                pending = db.execute("""UPDATE tickets SET status='failed',auto_queued=0,review_resume=NULL,error=?
+                                        WHERE status='queued' AND review_resume IS NOT NULL RETURNING id""",
+                                     (reason,)).fetchall()
+                db.executemany("INSERT INTO events(ticket_id,status,detail) VALUES (?,'failed',?)",
+                               [(ticket_id, reason) for (ticket_id,) in pending])
+                db.execute('UPDATE tickets SET review_resume=NULL WHERE review_resume IS NOT NULL')
+            for before, after in [('queued', 'observed'), ('running', 'interrupted')]:
+                changed = db.execute('''UPDATE tickets SET status=?,auto_queued=0,error=? WHERE status=? RETURNING id''',
+                                     (after, reason, before)).fetchall()
+                db.executemany('INSERT INTO events(ticket_id,status,detail) VALUES (?,?,?)',
+                               [(ticket_id, after, reason) for (ticket_id,) in changed])
+            db.execute('''UPDATE evaluations SET status=CASE WHEN status='queued' THEN 'not_run' ELSE 'interrupted' END,
+                          error=? WHERE status IN ('queued','running','cancelling')''', (reason,))
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            now = datetime.now(timezone.utc).isoformat()
+            if 'model_authorized' in {row[1] for row in db.execute('PRAGMA table_info(discovery_suggestions)')}:
+                db.execute('UPDATE discovery_suggestions SET model_authorized=0 WHERE model_authorized=1')
+                if {'runtime_tasks', 'runtime_events'} <= tables:
+                    db.execute("""INSERT INTO runtime_events(task_id,type,detail,created_at)
+                                  SELECT t.id,'discovery_recovery_required',?,? FROM runtime_tasks t
+                                  JOIN discovery_suggestions d ON d.task_id=t.id WHERE t.status='running'
+                                  AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id
+                                                  AND e.type IN ('task_started','discovery_recovery_required'))""",
+                               (json.dumps({'reason': 'state_restored'}), now))
+            if 'proactive_chat_state' in tables:
+                db.execute('UPDATE proactive_chat_state SET enabled=0,next_due_at=NULL WHERE id=1')
+            if 'skill_observation_trials' in tables and 'status' in {row[1] for row in db.execute(
+                    'PRAGMA table_info(skill_observation_trials)')}:
+                db.execute("""UPDATE skill_observation_trials SET status='interrupted',
+                              diagnostic='authorization_required_after_restore' WHERE status IN ('queued','running')""")
+            if 'skill_observation_policies' in tables:
+                db.execute('UPDATE skill_observation_policies SET extract_enabled=0,publish_enabled=0')
+            if 'installed_skill_revision_policies' in tables:
+                db.execute('UPDATE installed_skill_revision_policies SET enabled=0,revision=revision+1 WHERE enabled=1')
+            if 'skill_package_revision_controls' in tables:
+                db.execute('''UPDATE skill_package_revision_controls SET authorized=0,epoch=epoch+1,
+                    state=CASE WHEN state IN ('queued','running') THEN 'waiting' ELSE state END,
+                    error='authorization_required_after_restore' WHERE authorized=1''')
+            if 'skill_auto_revisions' in tables:
+                db.execute("""UPDATE settings SET value=json_set(value, '$.enabled', json('false'),
+                              '$.epoch', json_extract(value, '$.epoch') + 1)
+                              WHERE key GLOB 'skill_auto_revision:*' AND json_extract(value, '$.enabled')=1""")
+                db.execute("""UPDATE skill_auto_revisions SET status='waiting',
+                              diagnostic='authorization_required_after_restore'
+                              WHERE status IN ('queued','running')""")
+            if 'repair_runs' in tables:
+                Store.interrupt_repairs(db, 'authorization_required_after_restore')
+            if 'model_calls' in tables:
+                db.execute("UPDATE model_calls SET stop_reason='interrupted' WHERE stop_reason='pending'")
+            columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_permissions)')}
+            if columns:
+                expiry = ',expires_at=NULL' if 'expires_at' in columns else ''
+                file_scope = ',read_files=NULL' if 'read_files' in columns else ''
+                write_scope = ',write_roots=NULL' if 'write_roots' in columns else ''
+                revoked = db.execute(f'''UPDATE runtime_permissions
+                                          SET state='revoked',capabilities='[]',updated_at=?{expiry}{file_scope}{write_scope}
+                                          WHERE state='authorized' RETURNING task_id''', (now,)).fetchall()
+                db.executemany('''INSERT INTO runtime_events(task_id,type,detail,created_at)
+                                  VALUES (?,'permission_revoked',?,?)''',
+                               [(task_id, json.dumps({'reason': 'state_restored'}), now) for task_id, in revoked])
+            if {'runtime_model_calls', 'runtime_events'} <= tables:
+                sessions = db.execute("""SELECT DISTINCT task_id,session_id FROM runtime_model_calls
+                                         WHERE status='started'""").fetchall()
+                for task_id, session_id in sessions:
+                    RuntimeStore.reconcile_interrupted_model_calls(db, task_id, session_id)
+        with readonly_database(destination) as db:
+            counts = verify_database(db)
+        (destination / 'service.lock').touch(mode=0o600, exist_ok=False)
+    return {'restored': str(destination), 'records': counts, 'wiki_versions': pages,
+            'automatic_intake': 'off', 'model_sharing': 'off'}
+
+
+def reason_code(error):
+    if error in REASONS:
+        return REASONS[error]
+    if error and re.fullmatch(r'(Execution|Review|Revision|Re-review|Model request): context limit exceeded.*', error):
+        return 'context_limit'
+    if error and error.startswith('dispatch_budget_exhausted（'):
+        return 'dispatch_budget_exhausted'
+    if error and error.startswith('daily_dispatch_budget_exhausted（'):
+        return 'daily_dispatch_budget_exhausted'
+    if error == '候选历史案例预检未通过':
+        return 'candidate_preflight_failed'
+    if error and error.startswith('Daily automatic model call limit reached;'):
+        return 'daily_automatic_limit'
+    return 'unclassified' if error else None
+
+
+def evaluation_diagnostic(db, evaluation_id, status, error):
+    diagnostic = {'reason': 'evaluation_cancelled' if status == 'cancelled' else reason_code(error)}
+    if diagnostic['reason'] == 'invalid_review_output':
+        diagnostic['failure_stage'] = error.partition(':')[0]
+    columns = {column['name'] for column in db.execute('PRAGMA table_info(model_calls)')}
+    if columns:
+        diagnostic['last_dispatched_case'] = db.execute('''SELECT MAX(attempt) FROM model_calls
+            WHERE kind='evaluation' AND owner=?''', (evaluation_id,)).fetchone()[0]
+    if status == 'failed' and {'stage', 'stop_reason'} <= columns:
+        diagnostic['failed_dispatches'] = [dict(call) for call in db.execute('''
+            SELECT DISTINCT attempt AS "case",stage,stop_reason FROM model_calls
+            WHERE kind='evaluation' AND owner=? AND stop_reason NOT IN ('completed','pending')
+            ORDER BY attempt,stage,stop_reason''', (evaluation_id,))]
+        reasons = {call['stop_reason'] for call in diagnostic['failed_dispatches']}
+        if diagnostic['reason'] == 'unclassified' and len(reasons) == 1:
+            reason, = reasons
+            if reason.startswith(('provider_', 'replay_')) or reason in {'timeout', 'output_limit'}:
+                diagnostic['reason'] = reason
+        elif (diagnostic['reason'] == 'unclassified' and len(reasons) > 1
+              and reasons <= TRANSIENT_PROVIDER_ERRORS | {'timeout'}):
+            diagnostic['reason'] = 'evaluation_transient_failure'
+        if 'replay_tool_failed' in reasons:
+            detail = re.fullmatch(r'文件回放工具 ([a-zA-Z0-9_:-]{1,80}) 未成功（([a-z][a-z0-9_]{0,79})）', error or '')
+            if detail is not None:
+                tool, reason = detail.groups()
+                diagnostic['replay_tool_failure'] = {'tool': tool, 'reason': reason}
+    return diagnostic
+
+
+
+def package_output_diagnostic(db, revision, *, context_budget=None):
+    """最近一次修订派发的已保存用量及本地 Pi 预算。"""
+    call = db.execute("""SELECT id,stage,stop_reason,tokens_partial,token_usage FROM model_calls
+        WHERE kind='skill_package_revision' AND owner=? ORDER BY id DESC LIMIT 1""", (revision,)).fetchone()
+    if call is None or call['stop_reason'] != 'output_limit':
+        return None
+    usage = json.loads(call['token_usage']) if call['token_usage'] is not None else {}
+    output, reasoning = usage.get('output'), usage.get('reasoning')
+    complete = (not call['tokens_partial'] and output is not None and reasoning is not None
+                and not {'output', 'reasoning'}.intersection(usage.get('partial_fields', [])))
+    all_reasoning = bool(complete and output > 0 and reasoning == output)
+    frozen_budget = None
+    if context_budget is not None:
+        window, reserve, thinking = context_budget
+        frozen_budget = {'context_window': window, 'output_reserve': reserve, 'thinking_level': thinking}
+    return {'reason': 'output_limit', 'call_id': call['id'], 'stage': call['stage'],
+            'frozen_pi_budget': frozen_budget,
+            'reported_output_tokens': output, 'reported_reasoning_tokens': reasoning,
+            'usage_complete': complete, 'reported_output_all_reasoning': all_reasoning if complete else None,
+            'summary': ('供应商报告本次输出额度全部用于推理，当前阶段未完成。' if all_reasoning else
+                        '模型达到输出上限，当前阶段未完成；不能据此判断全部额度用于推理。'),
+            'next_action': '先核对冻结模型的输出上限、推理能力声明和实际请求参数。'
+                           'Pi 内的思考档位与供应商收到的请求字段需分别核对。追加派发次数不会提高单次输出额度。'
+                           '更改模型配置会改变冻结身份，不能在原请求中静默切换。'}
+
+
+PI_PROTOCOLS = {'openai-completions', 'openai-responses', 'anthropic-messages'}
+
+
+def model_configuration_diagnostic(value):
+    """Inspect the local Pi catalog without contacting a provider or revealing secrets."""
+    providers = value.get('providers') if isinstance(value, dict) else None
+    if not isinstance(providers, dict) or not providers:
+        return {'status': 'invalid', 'providers': []}
+
+    details = []
+    for name, definition in providers.items():
+        item = {'name': str(name), 'status': 'ready'}
+        if not isinstance(definition, dict):
+            item['status'] = 'invalid_provider'
+            details.append(item)
+            continue
+
+        protocol = definition.get('api')
+        item['protocol'] = protocol if isinstance(protocol, str) else None
+        item['protocol_status'] = ('supported' if protocol in PI_PROTOCOLS else 'unsupported')
+        base_url = definition.get('baseUrl')
+        parsed = urlsplit(base_url) if isinstance(base_url, str) else None
+        if not parsed or parsed.scheme not in {'http', 'https'} or not parsed.hostname:
+            item['status'] = 'invalid_base_url'
+        elif item['protocol_status'] == 'unsupported':
+            item['status'] = 'unsupported_protocol'
+
+        credential = definition.get('apiKey')
+        if isinstance(credential, str) and credential.startswith('$') and len(credential) > 1:
+            credential_env = credential[1:]
+            item['credential_env'] = credential_env
+            item['credential'] = 'configured' if os.getenv(credential_env) else 'missing'
+            if item['credential'] == 'missing' and item['status'] == 'ready':
+                item['status'] = 'missing_credential'
+        elif isinstance(credential, str) and credential:
+            item['credential'] = 'inline'
+        else:
+            item['credential'] = 'missing'
+            if item['status'] == 'ready':
+                item['status'] = 'missing_credential'
+
+        models = definition.get('models')
+        valid_models = (isinstance(models, list) and bool(models)
+                        and all(isinstance(model, dict) and isinstance(model.get('id'), str)
+                                and bool(model['id'].strip()) for model in models))
+        item['model_count'] = len(models) if isinstance(models, list) else 0
+        if not valid_models and item['status'] == 'ready':
+            item['status'] = 'invalid_models'
+        details.append(item)
+
+    statuses = {item['status'] for item in details}
+    if any(status.startswith('invalid') or status == 'unsupported_protocol' for status in statuses):
+        status = 'invalid'
+    elif 'missing_credential' in statuses:
+        status = 'missing_credentials'
+    else:
+        status = 'ready'
+    return {'status': status, 'providers': details}
+
+
+def model_configuration_paths(state):
+    direct = state / 'pi/models.json'
+    paths = [direct] if direct.exists() or direct.is_symlink() else []
+    generated = state / 'configured-models'
+    if generated.is_symlink() or not generated.is_dir():
+        return paths
+    try:
+        children = sorted(generated.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return []
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        candidate = child / 'models.json'
+        if candidate.exists() or candidate.is_symlink():
+            paths.append(candidate)
+    return paths
+
+
+def doctor(state: Path, *, ticket=None, evaluation=None):
+    result = {'confirmed': {}, 'limitations': [
+        '持有锁不能证明 HTTP 服务正在响应。',
+        'Pi 静态检查不能验证凭据、网络连通性或模型调用是否成功。',
+    ]}
+    checks = result['confirmed']
+    try:
+        private_directory(state)
+        checks['state'] = 'private'
+    except (OSError, StateConflict):
+        checks['state'] = 'missing_or_not_private'
+        return result
+
+    lock = state / 'service.lock'
+    try:
+        regular(lock)
+        with lock.open('rb') as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                checks['service_lock'] = 'free'
+            except BlockingIOError:
+                checks['service_lock'] = 'held'
+    except (OSError, StateConflict):
+        checks['service_lock'] = 'unavailable'
+
+    pi = {'adapter_present': (ROOT / 'src/pi/adapter.mts').is_file(),
+          'node_executable': os.access(ROOT / 'node_modules/.bin/node', os.X_OK),
+          'rpc_package_present': (ROOT / 'node_modules/@earendil-works/pi-coding-agent/package.json').is_file()}
+    configurations = []
+    for config in model_configuration_paths(state):
+        relative = str(config.relative_to(state))
+        item = {'path': relative}
+        try:
+            regular(config)
+            with config.open(encoding='utf-8') as stream:
+                value = json.load(stream)
+            item['status'] = ('readable' if isinstance(value, dict)
+                              and isinstance(value.get('providers', {}), dict) else 'invalid')
+            if item['status'] == 'readable':
+                item['diagnostic'] = model_configuration_diagnostic(value)
+        except (OSError, ValueError, StateConflict):
+            item['status'] = 'invalid_or_unreadable'
+        configurations.append(item)
+
+    if not configurations:
+        pi['custom_models'] = 'not_configured'
+    elif all(item['status'] == 'readable' for item in configurations):
+        pi['custom_models'] = 'readable'
+    else:
+        pi['custom_models'] = 'invalid_or_unreadable'
+    pi['model_configurations'] = configurations
+    if len(configurations) == 1 and configurations[0]['status'] == 'readable':
+        pi['model_configuration'] = configurations[0]['diagnostic']
+    checks['pi'] = pi
+
+    try:
+        with readonly_database(state) as db:
+            checks['database'] = {'status': 'readable', 'records': verify_database(db)}
+            if ticket is not None:
+                row = db.execute('''SELECT status,attempts,error,draft IS NOT NULL AS has_draft,
+                                 revision IS NOT NULL AS has_revision,review IS NOT NULL AS has_review
+                                 FROM tickets WHERE id=?''', (ticket,)).fetchone()
+                if row:
+                    stage = ('final_review_saved' if row['has_review'] and row['status'] == 'ready'
+                             else 'revision_saved' if row['has_revision'] else 'initial_review_saved' if row['has_review']
+                             else 'draft_saved' if row['has_draft'] else None)
+                    checks['ticket'] = {'id': ticket, 'status': row['status'], 'attempts': row['attempts'],
+                                        'last_saved_stage': stage, 'reason': reason_code(row['error'])}
+                    if any(column['name'] == 'stage' for column in db.execute('PRAGMA table_info(model_calls)')):
+                        call = db.execute('''SELECT stage,stop_reason FROM model_calls
+                            WHERE kind='ticket' AND owner=? AND attempt=? ORDER BY id DESC LIMIT 1''',
+                            (ticket, row['attempts'])).fetchone()
+                        checks['ticket']['last_dispatch'] = dict(call) if call else None
+                else:
+                    checks['ticket'] = {'id': ticket, 'status': 'not_found'}
+            if evaluation is not None:
+                row = db.execute('SELECT status,progress,error FROM evaluations WHERE id=?', (evaluation,)).fetchone()
+                if row:
+                    checks['evaluation'] = {'id': evaluation, 'status': row['status'], 'completed_cases': row['progress'],
+                                            **evaluation_diagnostic(db, evaluation, row['status'], row['error'])}
+                else:
+                    checks['evaluation'] = {'id': evaluation, 'status': 'not_found'}
+    except (OSError, sqlite3.Error, StateConflict):
+        checks['database'] = {'status': 'missing_invalid_or_unreadable'}
+    return result

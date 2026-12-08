@@ -1,0 +1,2967 @@
+import json
+import base64
+import re
+from collections import defaultdict, deque
+from contextlib import nullcontext
+from dataclasses import asdict
+from hashlib import sha256
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from ..database import StateConflict, Store, comparable_packet
+from ...personalization.retrieval import search_terms
+from ...personalization.privacy import ensure_memory_safe
+from ...domain.session import Message
+from ...domain.calls import is_completed_read_error
+from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
+                             initialize_history_index, search_history_index)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _tighter_runtime_limit(source, service):
+    return min((limit for limit in (source, service) if limit is not None), default=None)
+
+
+class RuntimeStore:
+    """Persistence for interactive/runtime state alongside the existing SQLite store."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        with store.session() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS runtime_output_continuations (
+                    source_call_id INTEGER PRIMARY KEY REFERENCES runtime_model_calls(id),
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    prefix TEXT NOT NULL,
+                    target_call_id INTEGER UNIQUE REFERENCES runtime_model_calls(id)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_tasks (
+                    id INTEGER PRIMARY KEY,
+                    goal TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    skill_version TEXT,
+                    skill_scope TEXT,
+                    observation_scope TEXT,
+                    classification_attempted INTEGER NOT NULL DEFAULT 0,
+                    project_digest TEXT,
+                    worktree_location TEXT,
+                    model_call_limit INTEGER,
+                    tool_calls INTEGER NOT NULL DEFAULT 0,
+                    tool_call_limit INTEGER,
+                    tool_proposals INTEGER NOT NULL DEFAULT 0,
+                    tool_proposal_limit INTEGER,
+                    context_chars_used INTEGER,
+                    context_chars_limit INTEGER,
+                    memory_chars_used INTEGER,
+                    memory_token_estimate INTEGER,
+                    notify_completion INTEGER NOT NULL DEFAULT 1,
+                    previous_task_id INTEGER REFERENCES runtime_tasks(id),
+                    model_selection TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_task_classifications (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(id),
+                    authorized_scope TEXT NOT NULL,
+                    candidate TEXT NOT NULL,
+                    automatic INTEGER NOT NULL DEFAULT 0,
+                    confirmed TEXT
+                );
+                CREATE TABLE IF NOT EXISTS runtime_permissions (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(id),
+                    state TEXT NOT NULL,
+                    capabilities TEXT NOT NULL,
+                    expires_at TEXT,
+                    read_files TEXT,
+                    read_roots TEXT NOT NULL DEFAULT '[]',
+                    write_roots TEXT,
+                    skill_scripts INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_attempts (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    number INTEGER NOT NULL,
+                    skill_version TEXT,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    reason TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(task_id, number)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_sessions (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    attempt INTEGER NOT NULL,
+                    attempt_id INTEGER REFERENCES runtime_attempts(id),
+                    role TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_messages (
+                    id INTEGER PRIMARY KEY,
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    name TEXT,
+                    tool_call_id TEXT,
+                    input_text TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_context_views (
+                    session_id INTEGER PRIMARY KEY REFERENCES runtime_sessions(id),
+                    through_message_id INTEGER NOT NULL REFERENCES runtime_messages(id),
+                    projection TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_hook_context_files (
+                    message_id INTEGER NOT NULL REFERENCES runtime_messages(id) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    sha256 TEXT,
+                    PRIMARY KEY (message_id, path)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_context_checkpoints (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    through_message_id INTEGER NOT NULL REFERENCES runtime_messages(id),
+                    projection TEXT NOT NULL,
+                    projection_digest TEXT NOT NULL,
+                    manual INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS runtime_context_checkpoints_session
+                    ON runtime_context_checkpoints(session_id,id);
+                CREATE TABLE IF NOT EXISTS runtime_events (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    session_id INTEGER REFERENCES runtime_sessions(id),
+                    type TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_model_calls (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    turn INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'started',
+                    stop_reason TEXT,
+                    tokens INTEGER,
+                    tokens_partial INTEGER NOT NULL DEFAULT 0,
+                    model_selection TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS runtime_tool_calls (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    model_call_id INTEGER REFERENCES runtime_model_calls(id),
+                    call_id TEXT NOT NULL,
+                    tool TEXT NOT NULL,
+                    argument_keys TEXT NOT NULL,
+                    arguments_digest TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed',
+                    reason TEXT,
+                    side_effect TEXT,
+                    resolution TEXT,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    UNIQUE(session_id, call_id)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_edit_previews (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
+                    preview TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_artifacts (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
+                    skill_version TEXT,
+                    loaded_skills TEXT NOT NULL DEFAULT '[]',
+                    kind TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    content_ref TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_reply_reviews (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
+                    verdict TEXT NOT NULL,
+                    findings TEXT NOT NULL,
+                    evidence TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS runtime_file_snapshots (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
+                    tool_record_id INTEGER NOT NULL UNIQUE REFERENCES runtime_tool_calls(id),
+                    path TEXT NOT NULL, sha256 TEXT NOT NULL, content BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_file_reviews (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_file_snapshots(artifact_id),
+                    result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_file_review_comparisons (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_file_reviews(artifact_id),
+                    result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_read_evidence (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
+                    path TEXT NOT NULL, sha256 TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_script_inputs (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
+                    manifest TEXT NOT NULL, content BLOB, sha256 TEXT, failure TEXT
+                );
+                CREATE TABLE IF NOT EXISTS runtime_script_workspaces (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
+                    manifest TEXT NOT NULL, content BLOB, sha256 TEXT, failure TEXT
+                );
+                CREATE TABLE IF NOT EXISTS runtime_script_runtime_bindings (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(id),
+                    binding TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_script_environments (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
+                    environment TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_script_snapshots (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
+                    tool_record_id INTEGER NOT NULL UNIQUE REFERENCES runtime_tool_calls(id),
+                    manifest TEXT NOT NULL, sha256 TEXT NOT NULL, content BLOB NOT NULL,
+                    delivery_root TEXT
+                );
+                CREATE TABLE IF NOT EXISTS runtime_edit_snapshots (
+                    artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
+                    original BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS runtime_message_session ON runtime_messages(session_id, id);
+                CREATE INDEX IF NOT EXISTS runtime_attempt_task ON runtime_attempts(task_id, number);
+                CREATE INDEX IF NOT EXISTS runtime_event_task ON runtime_events(task_id, id);
+                CREATE INDEX IF NOT EXISTS runtime_model_call_task ON runtime_model_calls(task_id, id);
+                CREATE INDEX IF NOT EXISTS runtime_tool_call_task ON runtime_tool_calls(task_id, id);
+                CREATE INDEX IF NOT EXISTS runtime_artifact_task ON runtime_artifacts(task_id, id);
+            ''')
+            db.execute('BEGIN IMMEDIATE')
+            reply_review_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_reply_reviews)')}
+            if 'evidence' not in reply_review_columns:
+                db.execute("ALTER TABLE runtime_reply_reviews ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'")
+            classification_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_task_classifications)')}
+            if 'automatic' not in classification_columns:
+                db.execute('ALTER TABLE runtime_task_classifications ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tasks)')}
+            if 'model_call_limit' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN model_call_limit INTEGER')
+            db.execute('CREATE TABLE IF NOT EXISTS runtime_schema_migrations (name TEXT PRIMARY KEY)')
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='optional_model_limit'").fetchone():
+                # Older missing limits inherited the former service default; preserve that boundary.
+                db.execute('UPDATE runtime_tasks SET model_call_limit=8 WHERE model_call_limit IS NULL')
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('optional_model_limit')")
+            hook_file_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_hook_context_files)')}
+            if 'sha256' not in hook_file_columns:
+                db.execute('ALTER TABLE runtime_hook_context_files ADD COLUMN sha256 TEXT')
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='legacy_hook_context_files'").fetchone():
+                self._migrate_hook_context_files(db)
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('legacy_hook_context_files')")
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='legacy_hook_context_forks'").fetchone():
+                self._migrate_hook_context_forks(db)
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('legacy_hook_context_forks')")
+            if 'skill_scope' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN skill_scope TEXT')
+            if 'observation_scope' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN observation_scope TEXT')
+            if 'classification_attempted' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN classification_attempted INTEGER NOT NULL DEFAULT 0')
+            if 'preference_ids' not in columns:
+                db.execute("ALTER TABLE runtime_tasks ADD COLUMN preference_ids TEXT NOT NULL DEFAULT '[]'")
+            if 'worktree_location' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN worktree_location TEXT')
+            if 'project_digest' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN project_digest TEXT')
+            if 'session_name' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_name TEXT')
+            if 'tool_calls' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0')
+            if 'tool_call_limit' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN tool_call_limit INTEGER')
+            if 'tool_proposals' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN tool_proposals INTEGER NOT NULL DEFAULT 0')
+            if 'tool_proposal_limit' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN tool_proposal_limit INTEGER')
+            if 'context_chars_used' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN context_chars_used INTEGER')
+            if 'context_chars_limit' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN context_chars_limit INTEGER')
+            if 'memory_chars_used' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN memory_chars_used INTEGER')
+            if 'memory_token_estimate' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN memory_token_estimate INTEGER')
+            if 'notify_completion' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN notify_completion INTEGER NOT NULL DEFAULT 1')
+            if 'previous_task_id' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN previous_task_id INTEGER REFERENCES runtime_tasks(id)')
+            if 'model_selection' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN model_selection TEXT')
+            attempt_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_attempts)')}
+            if 'skill_version' not in attempt_columns:
+                db.execute('ALTER TABLE runtime_attempts ADD COLUMN skill_version TEXT')
+            artifact_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_artifacts)')}
+            if 'skill_version' not in artifact_columns:
+                db.execute('ALTER TABLE runtime_artifacts ADD COLUMN skill_version TEXT')
+            if 'loaded_skills' not in artifact_columns:
+                db.execute("ALTER TABLE runtime_artifacts ADD COLUMN loaded_skills TEXT NOT NULL DEFAULT '[]'")
+                for row in db.execute("""SELECT a.id,a.task_id,a.session_id,m.id AS message_id
+                    FROM runtime_artifacts a JOIN runtime_messages m ON m.session_id=a.session_id
+                      AND a.content_ref='runtime-message://' || m.id
+                    WHERE a.kind='runtime_response' AND EXISTS (SELECT 1 FROM runtime_messages t
+                        WHERE t.session_id=a.session_id AND t.id<m.id AND t.role='tool' AND t.name='skill')"""):
+                    loaded = self._loaded_skills(db, row['task_id'], session_id=row['session_id'],
+                                                 through_message_id=row['message_id'])
+                    if loaded:
+                        db.execute('UPDATE runtime_artifacts SET loaded_skills=? WHERE id=?',
+                                   (json.dumps(loaded), row['id']))
+            script_snapshot_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_script_snapshots)')}
+            if 'delivery_root' not in script_snapshot_columns:
+                db.execute('ALTER TABLE runtime_script_snapshots ADD COLUMN delivery_root TEXT')
+            permission_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_permissions)')}
+            if 'expires_at' not in permission_columns:
+                db.execute('ALTER TABLE runtime_permissions ADD COLUMN expires_at TEXT')
+            if 'read_files' not in permission_columns:
+                db.execute('ALTER TABLE runtime_permissions ADD COLUMN read_files TEXT')
+            if 'read_roots' not in permission_columns:
+                db.execute("ALTER TABLE runtime_permissions ADD COLUMN read_roots TEXT NOT NULL DEFAULT '[]'")
+            if 'skill_scripts' not in permission_columns:
+                db.execute('ALTER TABLE runtime_permissions ADD COLUMN skill_scripts INTEGER NOT NULL DEFAULT 0')
+            if 'write_roots' not in permission_columns:
+                db.execute('ALTER TABLE runtime_permissions ADD COLUMN write_roots TEXT')
+            tool_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tool_calls)')}
+            model_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_model_calls)')}
+            if 'tokens_partial' not in model_columns:
+                db.execute('ALTER TABLE runtime_model_calls ADD COLUMN tokens_partial INTEGER NOT NULL DEFAULT 0')
+            if 'token_usage' not in model_columns:
+                db.execute('ALTER TABLE runtime_model_calls ADD COLUMN token_usage TEXT')
+            if 'model_selection' not in model_columns:
+                db.execute('ALTER TABLE runtime_model_calls ADD COLUMN model_selection TEXT')
+            if 'resolution' not in tool_columns:
+                db.execute('ALTER TABLE runtime_tool_calls ADD COLUMN resolution TEXT')
+            if not any(row['name'] == 'input_text' for row in db.execute('PRAGMA table_info(runtime_messages)')):
+                db.execute('ALTER TABLE runtime_messages ADD COLUMN input_text TEXT')
+            session_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_sessions)')}
+            if 'attempt_id' not in session_columns:
+                db.execute('ALTER TABLE runtime_sessions ADD COLUMN attempt_id INTEGER')
+            existing_attempts = db.execute(
+                'SELECT DISTINCT task_id,attempt FROM runtime_sessions').fetchall()
+            for row in existing_attempts:
+                db.execute('''INSERT OR IGNORE INTO runtime_attempts(
+                                task_id,number,skill_version,created_at,updated_at)
+                              SELECT id,?,skill_version,?,? FROM runtime_tasks WHERE id=?''',
+                           (row['attempt'], _now(), _now(), row['task_id']))
+            db.execute('''UPDATE runtime_sessions
+                          SET attempt_id=(SELECT id FROM runtime_attempts
+                                          WHERE task_id=runtime_sessions.task_id
+                                            AND number=runtime_sessions.attempt)
+                          WHERE attempt_id IS NULL''')
+
+            # Legacy attempts and artifacts used their task's immutable Skill pin.
+            if 'skill_version' not in attempt_columns:
+                db.execute('''UPDATE runtime_attempts AS a SET skill_version=(
+                                  SELECT t.skill_version FROM runtime_tasks t WHERE t.id=a.task_id)''')
+            if 'skill_version' not in artifact_columns:
+                db.execute('''UPDATE runtime_artifacts AS a SET skill_version=(
+                                  SELECT r.skill_version FROM runtime_sessions s
+                                  JOIN runtime_attempts r ON r.id=s.attempt_id
+                                  WHERE s.id=a.session_id AND s.task_id=a.task_id)''')
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='fork_installed_skill_selection'").fetchone():
+                for fork in db.execute('''SELECT task_id,session_id,created_at,
+                        json_extract(detail,'$.source_task_id') AS source_task_id
+                    FROM runtime_events WHERE type='conversation_forked' ORDER BY id''').fetchall():
+                    self._copy_fork_skill_selection(db, fork['source_task_id'], fork['task_id'],
+                                                    fork['session_id'], fork['created_at'])
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('fork_installed_skill_selection')")
+
+        with store.session() as db:
+            initialize_history_index(db)
+
+    def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
+                          permission=None, start_paused=False,
+                          input_text=None, reference_entries=(), discovery_submission=None, skill_trial=None, skill_selection=None,
+                          skill_catalog=None, skill_project_root=None, **task_options):
+        with self.store.session() as db:
+            if discovery_submission is not None:
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT status,task_id,version FROM discovery_suggestions WHERE id=?',
+                                     (discovery_submission['id'],)).fetchone()
+                if (current is None or current['status'] != 'pending' or current['task_id'] is not None
+                        or current['version'] != discovery_submission['version']):
+                    raise StateConflict('建议已变化或已经受理，请查询原任务')
+            task_id = self.create_task(goal, db=db, **task_options)
+            session_id = self.create_session(task_id, db=db)
+            now = _now()
+            if prepare_messages is None:
+                system = system_messages(task_id)
+            else:
+                system, prompt, permission, invocation = prepare_messages(task_id, session_id)
+                if isinstance(invocation, dict):
+                    self._event(db, task_id, session_id, 'skill_invocation_inline', invocation)
+                elif invocation is not None:
+                    self._event(db, task_id, session_id, 'skill_invocation_rendered', {'digest': invocation})
+            for content in system:
+                self._append_message(db, session_id, Message('system', content), now)
+            self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
+            self._input_event(db, task_id, session_id, prompt, reference_entries)
+            if skill_catalog:
+                project_key = task_options.get('project_key')
+                if project_key and len(skill_catalog) > 1:
+                    loads = self._skill_invocation_counts(db, sha256(project_key.encode()).hexdigest())
+                    skill_catalog = dict(sorted(skill_catalog.items(),
+                                                key=lambda item: -loads.get(item[1]['version'], 0)))
+                self._event(db, task_id, session_id, 'skill_catalog_frozen', skill_catalog)
+                if skill_project_root is not None:
+                    self._event(db, task_id, session_id, 'skill_project_root_frozen', {'path': skill_project_root})
+            if skill_selection is not None:
+                self._event(db, task_id, session_id, 'installed_skill_selected', skill_selection)
+            if skill_trial is not None:
+                self._event(db, task_id, session_id, 'skill_trial_authorized', skill_trial)
+            if permission is not None:
+                self.set_permission(task_id, permission, db=db)
+            if start_paused:
+                self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
+            if discovery_submission is not None:
+                db.execute("UPDATE discovery_suggestions SET status='accepted',task_id=?,model_authorized=? WHERE id=?",
+                           (task_id, discovery_submission['model_authorized'], discovery_submission['id']))
+                self._event(db, task_id, session_id, 'discovery_accepted', {
+                    'suggestion_id': discovery_submission['id'], 'version': discovery_submission['version'],
+                    'snapshot_digest': discovery_submission['snapshot_digest'],
+                })
+            return task_id, session_id
+
+    def create_task(self, goal, *, mode='interactive', skill_version=None, skill_scope=None,
+                    model_call_limit=None, tool_call_limit=None,
+                    tool_proposal_limit=None, context_chars_limit=None, memory_chars_used=None,
+                    memory_token_estimate=None, observation_scope=None,
+                    project_key=None, preference_ids=(), notify_completion=True, previous_task_id=None,
+                    model_selection=None, worktree_location=None, session_name=None, db=None):
+        if model_call_limit is not None and model_call_limit < 0:
+            raise ValueError('model_call_limit must be non-negative')
+        if tool_call_limit is not None and tool_call_limit < 0:
+            raise ValueError('tool_call_limit must be non-negative')
+        if tool_proposal_limit is not None and tool_proposal_limit < 0:
+            raise ValueError('tool_proposal_limit must be non-negative')
+        if context_chars_limit is not None and context_chars_limit < 1:
+            raise ValueError('context_chars_limit must be positive')
+        if memory_chars_used is not None and memory_chars_used < 0:
+            raise ValueError('memory_chars_used must be non-negative')
+        if memory_token_estimate is not None and memory_token_estimate < 0:
+            raise ValueError('memory_token_estimate must be non-negative')
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            task_id = db.execute('''INSERT INTO runtime_tasks(
+                                        goal,mode,skill_version,skill_scope,model_call_limit,tool_call_limit,
+                                        tool_proposal_limit,context_chars_limit,memory_chars_used,memory_token_estimate,created_at,updated_at,
+                                        observation_scope,project_digest,preference_ids,notify_completion,previous_task_id,
+                                        model_selection,worktree_location,session_name)
+                                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                                 (goal, mode, skill_version, skill_scope, model_call_limit, tool_call_limit,
+                                  tool_proposal_limit, context_chars_limit, memory_chars_used, memory_token_estimate, now, now, observation_scope,
+                                  sha256(project_key.encode()).hexdigest() if project_key else None,
+                                  json.dumps(preference_ids), notify_completion, previous_task_id,
+                                  json.dumps(model_selection) if model_selection else None,
+                                  json.dumps(worktree_location) if worktree_location else None, session_name)).fetchone()[0]
+            db.execute('INSERT INTO runtime_permissions(task_id,state,capabilities,updated_at) VALUES (?,?,?,?)',
+                       (task_id, 'declared', '[]', now))
+            attempt_id = db.execute('''INSERT INTO runtime_attempts(
+                                        task_id,number,skill_version,created_at,updated_at)
+                                      VALUES (?,?,?,?,?) RETURNING id''',
+                                    (task_id, 1, skill_version, now, now)).fetchone()[0]
+            self._event(db, task_id, None, 'task_created', {
+                'mode': mode, 'attempt': 1, 'attempt_id': attempt_id,
+            })
+            return task_id
+
+    def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
+                     validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if validate_retry is not None:
+                validate_retry(db=db)
+            task = db.execute('SELECT status FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            if task['status'] not in {'failed', 'cancelled', 'context_limit', 'output_limit', 'blocked'}:
+                return None
+            if db.execute('''SELECT 1 FROM runtime_tool_calls WHERE task_id=?
+                             AND (status='unknown' OR (status='dispatched' AND side_effect IS NOT 'none'))
+                             LIMIT 1''', (task_id,)).fetchone():
+                return None
+            permission = self.permission_broker(task_id, db=db)
+            # A declared task can retry with its original empty grant.
+            if require_authorized and permission.effective_state not in {'declared', 'authorized'}:
+                return None
+            previous = db.execute('''SELECT id,attempt_id FROM runtime_sessions WHERE task_id=? AND role='executor'
+                                     ORDER BY attempt DESC,id DESC LIMIT 1''', (task_id,)).fetchone()
+            if previous is None:
+                return None
+            if expected_attempt_id is not None and previous['attempt_id'] != expected_attempt_id:
+                raise StateConflict('任务失败轮次已变化，请查看当前状态后重新确认。')
+            overwrite = None
+            if overwrite_record_id is not None:
+                pending = self.background_write_approvals(task_id=task_id, db=db)
+                if not pending or pending[0]['tool_record_id'] != overwrite_record_id:
+                    return None
+                row = db.execute('''SELECT c.arguments_digest,p.preview FROM runtime_tool_calls c
+                    JOIN runtime_edit_previews p ON p.tool_record_id=c.id
+                    WHERE c.id=? AND c.session_id=? AND c.task_id=? AND c.tool='write'
+                    AND c.status='denied' AND c.reason='overwrite_requires_explicit_authorization'
+                    AND c.resolution IS NULL ''',
+                                 (overwrite_record_id, previous['id'], task_id)).fetchone()
+                if (task['status'] != 'blocked' or row is None or permission.effective_state != 'authorized'
+                        or 'artifact.write' not in permission.capabilities):
+                    return None
+                overwrite = json.loads(row['preview'])
+                overwrite = {key: overwrite[key] for key in ('path', 'before_sha256', 'after_sha256')}
+                overwrite['arguments_digest'] = row['arguments_digest']
+            source = db.execute('''SELECT role,content,name,tool_call_id,input_text FROM runtime_messages
+                                   WHERE session_id=? AND role IN ('system','user')
+                                   AND name IS NOT 'output_continuation' ORDER BY id''',
+                                (previous['id'],)).fetchall()
+            if not any(row['role'] == 'user' for row in source):
+                return None
+            if preserve_initial_pause:
+                first_user = next(i for i, row in enumerate(source) if row['role'] == 'user')
+                source = source[:first_user + 1]
+            attempt = self.create_attempt(task_id, reason='manual_retry', db=db)
+            session_id = self.create_session(task_id, attempt=attempt['number'], db=db)
+            now = _now()
+            for row in source:
+                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'])
+                self._append_message(db, session_id, message, now, input_text=row['input_text'])
+            self.start_attempt(task_id, session_id, db=db)
+            if preserve_initial_pause:
+                first_control = db.execute("""SELECT type FROM runtime_events
+                    WHERE session_id=? AND type IN ('task_paused', 'task_started')
+                    ORDER BY id LIMIT 1""", (previous['id'],)).fetchone()
+                if first_control is not None and first_control['type'] == 'task_paused':
+                    self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
+            self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
+            if record_retry is not None:
+                record_retry(task_id, attempt['id'], db=db)
+            if overwrite is not None:
+                self._event(db, task_id, session_id, 'write_overwrite_approved', {'tool_record_id': overwrite_record_id})
+                return session_id, attempt['id'], permission, overwrite
+            return session_id, attempt['id'], permission
+
+    def create_attempt(self, task_id, *, reason=None, db=None):
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            task = db.execute('SELECT id,skill_version FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            number = db.execute(
+                'SELECT COALESCE(MAX(number), 0) + 1 FROM runtime_attempts WHERE task_id=?',
+                (task_id,),
+            ).fetchone()[0]
+            attempt_id = db.execute('''INSERT INTO runtime_attempts(
+                                        task_id,number,skill_version,reason,created_at,updated_at)
+                                      VALUES (?,?,?,?,?,?) RETURNING id''',
+                                    (task_id, number, task['skill_version'], reason, now, now)).fetchone()[0]
+            self._event(db, task_id, None, 'attempt_started', {
+                'attempt': number, 'attempt_id': attempt_id, 'reason': reason,
+            })
+            return self.attempt(task_id, number, db=db)
+
+    def start_attempt(self, task_id, session_id, *, db=None):
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute('''SELECT s.attempt_id,s.attempt
+                               FROM runtime_sessions AS s
+                               WHERE s.id=? AND s.task_id=?''', (session_id, task_id)).fetchone()
+            if row is None or row['attempt_id'] is None:
+                raise KeyError((task_id, session_id))
+            db.execute('UPDATE runtime_tasks SET status=?,context_chars_used=NULL,updated_at=? WHERE id=?',
+                       ('running', now, task_id))
+            db.execute('''UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=?
+                          WHERE id=?''', (now, row['attempt_id']))
+            db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?',
+                       ('running', now, session_id))
+            self._event(db, task_id, session_id, 'attempt_restarted', {
+                'attempt': row['attempt'], 'attempt_id': row['attempt_id'],
+            })
+
+    def cap_tool_budgets(self, task_id, calls, proposals, *, db=None):
+        if calls is None and proposals is None:
+            return
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            db.execute('''UPDATE runtime_tasks SET
+                           tool_call_limit=COALESCE(MIN(tool_call_limit, ?), tool_call_limit, ?),
+                           tool_proposal_limit=COALESCE(MIN(tool_proposal_limit, ?), tool_proposal_limit, ?)
+                          WHERE id=?''', (calls, calls, proposals, proposals, task_id))
+
+    def reserve_tool_call(self, task_id, *, db=None):
+        """Atomically reserve one executable tool call for a task."""
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            changed = db.execute('''UPDATE runtime_tasks
+                                    SET tool_calls=tool_calls + 1, updated_at=?
+                                    WHERE id=? AND (tool_call_limit IS NULL OR tool_calls < tool_call_limit)''',
+                                 (now, task_id)).rowcount
+            return bool(changed)
+
+    def reserve_tool_proposal(self, task_id):
+        with self.store.session() as db:
+            changed = db.execute('''UPDATE runtime_tasks SET tool_proposals=tool_proposals + 1
+                                    WHERE id=? AND (tool_proposal_limit IS NULL
+                                                  OR tool_proposals < tool_proposal_limit)''',
+                                 (task_id,)).rowcount
+            return bool(changed)
+
+    def record_context_usage(self, task_id, used_chars, limit_chars, *, persist_limit=True):
+        if used_chars < 0 or limit_chars < 1 or used_chars > limit_chars:
+            raise ValueError('context usage must fit a positive context limit')
+        with self.store.session() as db:
+            changed = db.execute(
+                '''UPDATE runtime_tasks
+                   SET context_chars_used=?,context_chars_limit=COALESCE(?, context_chars_limit),updated_at=?
+                   WHERE id=?''',
+                (used_chars, limit_chars if persist_limit else None, _now(), task_id),
+            ).rowcount
+            if not changed:
+                raise KeyError(task_id)
+
+    def start_model_call(self, task_id, session_id, turn, *, context_summary_through=None):
+        now = _now()
+        with self.store.session() as db:
+            call_id = db.execute('''INSERT INTO runtime_model_calls(
+                                    task_id,session_id,turn,started_at,model_selection)
+                                VALUES (?,?,?,?,(SELECT model_selection FROM runtime_tasks WHERE id=?))
+                                RETURNING id''', (task_id, session_id, turn, now, task_id)).fetchone()[0]
+
+            if context_summary_through is None:
+                db.execute('UPDATE runtime_output_continuations SET target_call_id=? WHERE session_id=? AND target_call_id IS NULL',
+                           (call_id, session_id))
+            else:
+                self._event(db, task_id, session_id, 'context_summary_started', {
+                    'model_call_id': call_id, 'through_message_id': context_summary_through,
+                })
+            return call_id
+
+    def has_context_summary_attempt_for_user_turn(self, task_id, session_id):
+        with self.store.session() as db:
+            return db.execute('''SELECT 1 FROM runtime_events
+                                 WHERE task_id=? AND session_id=? AND type='context_summary_started'
+                                 AND json_extract(detail, '$.through_message_id') >= COALESCE((
+                                     SELECT MAX(id) FROM runtime_messages WHERE session_id=? AND role='user'
+                                 ), 0) LIMIT 1''', (task_id, session_id, session_id)).fetchone() is not None
+
+    def model_call_progress(self, session_id, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.model_call_progress(session_id, db=connection)
+        row = db.execute('SELECT COUNT(*), COALESCE(MAX(turn), 0) FROM runtime_model_calls WHERE session_id=?',
+                         (session_id,)).fetchone()
+        return tuple(row)
+
+    def extend_model_budget(self, task_id, *, expected_total, total_limit, service_limit):
+        if (any(type(value) is not int or value < 0 for value in (expected_total, total_limit))
+                or total_limit <= expected_total or (service_limit is not None and total_limit > service_limit)):
+            raise StateConflict('目标回合总额须高于期望当前总额，且不超过服务上限')
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute('SELECT mode,status,model_call_limit FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            current = task['model_call_limit'] if task['model_call_limit'] is not None else service_limit
+            receipt = db.execute("""SELECT detail FROM runtime_events WHERE task_id=?
+                AND type='model_budget_extended' AND json_extract(detail,'$.expected_total')=?
+                AND json_extract(detail,'$.total_limit')=? ORDER BY id DESC LIMIT 1""",
+                (task_id, expected_total, total_limit)).fetchone()
+            if receipt is not None:
+                return dict(json.loads(receipt['detail']), task_id=task_id, current_total=current)
+            if task['mode'] != 'interactive' or task['status'] not in {
+                'completed', 'interrupted', 'iteration_limit', 'blocked', 'context_limit', 'output_limit',
+            }:
+                raise StateConflict('仅可为已停止的交互任务追加回合额度')
+            if current != expected_total:
+                raise StateConflict('任务总额度已变化，请查询当前值后重提')
+            session = db.execute("SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1",
+                                 (task_id,)).fetchone()
+            used, _ = self.model_call_progress(session['id'], db=db)
+            if used < current:
+                raise StateConflict('当前任务回合额度尚未用完，无需追加')
+            detail = {'expected_total': expected_total, 'total_limit': total_limit,
+                      'added_calls': total_limit - expected_total, 'used': used}
+            db.execute('UPDATE runtime_tasks SET model_call_limit=?,updated_at=? WHERE id=?',
+                       (total_limit, _now(), task_id))
+            self._event(db, task_id, session['id'], 'model_budget_extended', detail)
+            return dict(detail, task_id=task_id, current_total=total_limit)
+
+    def context_recovery_call(self, task_id, session_id, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.context_recovery_call(task_id, session_id, db=connection)
+        call = db.execute('''SELECT c.id,c.status,c.stop_reason FROM runtime_model_calls c
+            WHERE c.session_id=? AND c.task_id=? AND NOT EXISTS (
+                SELECT 1 FROM runtime_events e WHERE e.session_id=c.session_id
+                AND e.type='context_summary_started' AND json_extract(e.detail,'$.model_call_id')=c.id
+            ) AND NOT EXISTS (
+                SELECT 1 FROM runtime_messages m WHERE m.session_id=c.session_id
+                AND m.role='user' AND m.created_at>c.started_at
+            ) ORDER BY c.id DESC LIMIT 1''', (session_id, task_id)).fetchone()
+        if (call is None or (call['status'], call['stop_reason']) not in {
+                ('blocked', 'context_limit'), ('failed', 'provider_context_limit'),
+            }
+                or db.execute("SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND status IN ('unknown','dispatched') LIMIT 1",
+                              (task_id,)).fetchone()):
+            return None
+        return call['id']
+
+    def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
+                        tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=()):
+        now = _now()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.store.active_multiturn_replay(db, task_id) != harness_replay:
+                raise StateConflict('当前追问由原任务逐轮复验管理')
+            task = db.execute('SELECT mode,status,model_call_limit FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            if task['mode'] != 'interactive' or task['status'] not in ('completed', 'interrupted', 'context_limit'):
+                return None
+            session = db.execute('''SELECT id,attempt_id,status FROM runtime_sessions
+                                    WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1''',
+                                 (task_id,)).fetchone()
+            if session is None or session['status'] != task['status']:
+                return None
+            session_id = session['id']
+            if task['status'] == 'context_limit' and self.context_recovery_call(task_id, session_id, db=db) is None:
+                return None
+            used, _ = self.model_call_progress(session_id, db=db)
+            limit = task['model_call_limit']
+            limit = max_turns if limit is None else limit
+            if limit is not None and used >= limit:
+                return None
+            if permission is not None:
+                self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
+            db.execute("INSERT INTO runtime_messages(session_id,role,content,created_at,input_text) VALUES (?,'user',?,?,?)",
+                       (session_id, prompt, now, input_text))
+            db.execute("UPDATE runtime_sessions SET status='running',updated_at=? WHERE id=?", (now, session_id))
+            db.execute("UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=? WHERE id=?",
+                       (now, session['attempt_id']))
+            db.execute("UPDATE runtime_tasks SET status='running',updated_at=? WHERE id=?", (now, task_id))
+            self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True)
+            self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
+            if start_paused:
+                self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
+            return session_id
+
+    def _input_event(self, db, task_id, session_id, prompt, reference_entries, *, followup=False):
+        detail = {'chars': len(prompt)}
+        if followup:
+            detail['followup'] = True
+        if any(preview is not None for _, preview in reference_entries):
+            detail['reference_entries'] = reference_entries
+        self._event(db, task_id, session_id, 'user_message', detail)
+
+    def finish_model_call(self, model_call_id, *, status, stop_reason=None, tokens=None, tokens_partial=False,
+                          token_usage=None, final_text=None, partial_text=None, interrupted_text=None):
+        with self.store.session() as db:
+            call = db.execute('''UPDATE runtime_model_calls
+                                 SET status=?,stop_reason=?,tokens=?,tokens_partial=?,finished_at=?,token_usage=?
+                                 WHERE id=? RETURNING task_id,session_id,turn''',
+                              (status, stop_reason, tokens, tokens_partial, _now(),
+                               token_usage.model_dump_json() if token_usage is not None else None, model_call_id)).fetchone()
+            if call is None:
+                raise KeyError(model_call_id)
+            if stop_reason == 'tool_calls':
+                db.execute('UPDATE runtime_output_continuations SET target_call_id=NULL WHERE target_call_id=?',
+                           (model_call_id,))
+            if partial_text:
+                if stop_reason != 'length' or final_text is not None:
+                    raise ValueError('未完成正文只属于输出上限，不能同时保存为最终回复')
+                message_id = self._append_message(db, call['session_id'],
+                                                  Message('assistant', partial_text, 'output_limit_reply'), _now())
+                self._event(db, call['task_id'], call['session_id'], 'partial_response_saved',
+                            {'model_call_id': model_call_id, 'message_id': message_id, 'chars': len(partial_text)})
+            if interrupted_text:
+                self._append_message(db, call['session_id'], Message('assistant', interrupted_text, 'interrupted_reply'), _now())
+            if final_text is not None:
+                continuation = db.execute('SELECT prefix,source_call_id FROM runtime_output_continuations WHERE target_call_id=?',
+                                          (model_call_id,)).fetchone()
+                if continuation is not None:
+                    final_text = continuation['prefix'] + final_text
+                    self._event(db, call['task_id'], call['session_id'], 'output_continuation_completed',
+                                {'source_call_id': continuation['source_call_id'], 'model_call_id': model_call_id,
+                                 'prefix_chars': len(continuation['prefix'])})
+                detail = {'turn': call['turn'], 'tool_calls': 0, 'stop_reason': stop_reason, 'tokens': tokens}
+                return self.complete_reply(call['task_id'], call['session_id'], final_text, turn_detail=detail, db=db)
+
+    @staticmethod
+    def _partial_response(db, task_id, *, latest_only=False):
+        return db.execute('''SELECT c.id AS model_call_id,c.session_id,s.attempt_id,
+                COALESCE(o.prefix,'') || m.content AS content
+            FROM runtime_events e JOIN runtime_model_calls c
+                ON c.id=json_extract(e.detail,'$.model_call_id') AND c.task_id=e.task_id
+            JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=c.task_id
+            JOIN runtime_messages m ON m.id=json_extract(e.detail,'$.message_id')
+                AND m.session_id=c.session_id AND m.role='assistant'
+            LEFT JOIN runtime_output_continuations o ON o.target_call_id=c.id
+            WHERE e.task_id=? AND e.type='partial_response_saved' AND c.stop_reason='length'
+                AND (NOT ? OR c.id=(SELECT MAX(id) FROM runtime_model_calls WHERE task_id=e.task_id))
+            ORDER BY e.id DESC LIMIT 1''', (task_id, latest_only)).fetchone()
+
+    def partial_response(self, task_id, *, latest_only=False):
+        self.task(task_id)
+        with self.store.session() as db:
+            row = self._partial_response(db, task_id, latest_only=latest_only)
+        return {'task_id': task_id, 'available': row is not None, 'complete': False,
+                **(dict(row) if row is not None else {})}
+
+    def output_continuation_fragments(self, session_id, *, target_call_id=None):
+        with self.store.session() as db:
+            return [row['content'] for row in db.execute('''WITH RECURSIVE chain(id) AS (
+                SELECT source_call_id FROM runtime_output_continuations WHERE session_id=? AND target_call_id IS ?
+                UNION ALL SELECT o.source_call_id FROM runtime_output_continuations o JOIN chain c ON o.target_call_id=c.id
+                ) SELECT m.content FROM chain c JOIN runtime_events e
+                    ON e.type='partial_response_saved' AND json_extract(e.detail,'$.model_call_id')=c.id
+                JOIN runtime_messages m ON m.id=json_extract(e.detail,'$.message_id')''', (session_id, target_call_id))]
+
+    def continue_output(self, task_id, expected_call, *, max_turns, require_authorized, tool_budget_caps, harness_replay=False):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            if self.store.active_multiturn_replay(db, task_id) != harness_replay:
+                raise StateConflict('当前续写由原任务逐轮复验管理')
+            if task['status'] != 'output_limit':
+                raise StateConflict('仅输出上限中断的任务可续写，请查看原任务状态')
+            partial = self._partial_response(db, task_id)
+            latest = db.execute('''SELECT c.id,c.session_id,s.status FROM runtime_model_calls c
+                JOIN runtime_sessions s ON s.id=c.session_id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1''',
+                (task_id,)).fetchone()
+            if (partial is None or latest is None or latest['status'] != 'output_limit'
+                    or partial['model_call_id'] != expected_call or latest['id'] != expected_call):
+                raise StateConflict('最新截断正文缺失或调用编号已变化，不能猜测续写位置')
+            permission = self.permission_broker(task_id, db=db)
+            if require_authorized and permission.effective_state not in {'declared', 'authorized'}:
+                raise StateConflict('原任务授权已失效，不能续写')
+            if db.execute("SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND status IN ('unknown','dispatched')",
+                          (task_id,)).fetchone():
+                raise StateConflict('工具结果尚未确认，不能续写')
+            used, _ = self.model_call_progress(partial['session_id'], db=db)
+            limit = task['model_call_limit'] if task['model_call_limit'] is not None else max_turns
+            if limit is not None and used >= limit:
+                raise StateConflict('原会话模型额度已耗尽，续写不能重置预算')
+            if db.execute('SELECT 1 FROM runtime_output_continuations WHERE source_call_id=?', (expected_call,)).fetchone():
+                raise StateConflict('此截断已提交续写，请查询原任务，不重复派发')
+            session_id = partial['session_id']
+            db.execute('INSERT INTO runtime_output_continuations(source_call_id,session_id,prefix) VALUES (?,?,?)',
+                       (expected_call, session_id, partial['content']))
+            boundary = json.dumps(partial['content'][-160:], ensure_ascii=False)
+            self._append_message(db, session_id, Message('user',
+                '继续上一条因输出上限中断的回复。已保存的正文将原样作为前缀。'
+                '只输出紧接截断位置的剩余正文，不重复开头、不复述已保存章节、不添加续写说明。'
+                '如果截断在句子、代码行或代码块内，先接完该处，再进入下一节。'
+                '保留拼接所需的空格和换行。沿用原任务和已有证据，不重新执行已完成的操作，不编造未核实内容。\n'
+                f'已保存正文的末尾字符（JSON 字符串，仅用于定位，不要重复输出）：{boundary}',
+                'output_continuation'), _now(), input_text='继续')
+            self.start_attempt(task_id, session_id, db=db)
+            self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
+            self._event(db, task_id, session_id, 'output_continuation_requested', {'source_call_id': expected_call})
+            return session_id, partial['attempt_id'], permission
+
+    @staticmethod
+    def reconcile_interrupted_model_calls(db, task_id, session_id):
+        db.execute('''UPDATE runtime_output_continuations SET target_call_id=NULL
+                      WHERE session_id=? AND target_call_id IN (
+                          SELECT id FROM runtime_model_calls
+                          WHERE task_id=? AND session_id=? AND status='started'
+                      )''', (session_id, task_id, session_id))
+        count = db.execute('''UPDATE runtime_model_calls
+                              SET status='interrupted',stop_reason='interrupted',finished_at=?
+                              WHERE task_id=? AND session_id=? AND status='started' ''',
+                           (_now(), task_id, session_id)).rowcount
+        if count:
+            RuntimeStore._event(db, task_id, session_id, 'model_calls_interrupted', {'count': count})
+
+    @staticmethod
+    def arguments_digest(arguments):
+        encoded = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        return sha256(encoded.encode()).hexdigest()
+
+    def record_tool_call(self, task_id, session_id, call, *, model_call_id=None,
+                         status='proposed', side_effect=None, reason=None, edit_preview=None, edit_snapshot=None, script_environment=None, script_workspace=None, script_inputs=None):
+        arguments = call.arguments if isinstance(call.arguments, dict) else {}
+        now = _now()
+        with self.store.session() as db:
+            if status == 'dispatched' and not self.reserve_tool_call(task_id, db=db):
+                return None
+            record_id = db.execute('''INSERT INTO runtime_tool_calls(
+                                    task_id,session_id,model_call_id,call_id,tool,
+                                    argument_keys,arguments_digest,created_at,status,side_effect,reason,finished_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                              (task_id, session_id, model_call_id, call.id, call.name,
+                               json.dumps(sorted(arguments), ensure_ascii=False),
+                               self.arguments_digest(arguments), now, status, side_effect, reason,
+                               now if status == 'denied' else None)).fetchone()[0]
+            self._save_edit_preview(db, record_id, edit_preview, edit_snapshot)
+            if script_environment is not None:
+                db.execute('INSERT INTO runtime_script_environments VALUES (?,?)',
+                           (record_id, json.dumps(script_environment, ensure_ascii=False, sort_keys=True)))
+            if script_workspace is not None:
+                raw, manifest, failure = script_workspace
+                db.execute('INSERT INTO runtime_script_workspaces VALUES (?,?,?,?,?)',
+                           (record_id, json.dumps(manifest, ensure_ascii=False, sort_keys=True), raw,
+                            sha256(raw).hexdigest() if raw is not None else None, failure))
+            if script_inputs is not None:
+                raw, manifest, failure = script_inputs
+                db.execute('INSERT INTO runtime_script_inputs VALUES (?,?,?,?,?)',
+                           (record_id, json.dumps(manifest, ensure_ascii=False, sort_keys=True), raw,
+                            sha256(raw).hexdigest() if raw is not None else None, failure))
+            return record_id
+
+    def dispatch_tool_call(self, tool_record_id, *, side_effect, edit_preview=None, edit_snapshot=None):
+        with self.store.session() as db:
+            row = db.execute("SELECT task_id FROM runtime_tool_calls WHERE id=? AND status='proposed'",
+                             (tool_record_id,)).fetchone()
+            if row is None:
+                raise KeyError(tool_record_id)
+            if not self.reserve_tool_call(row['task_id'], db=db):
+                return False
+            changed = db.execute('''UPDATE runtime_tool_calls SET status='dispatched',side_effect=?
+                                     WHERE id=? AND status='proposed' ''', (side_effect, tool_record_id)).rowcount
+            if not changed:
+                raise KeyError(tool_record_id)
+            self._save_edit_preview(db, tool_record_id, edit_preview, edit_snapshot)
+            return True
+
+    @staticmethod
+    def _save_edit_preview(db, record_id, preview, snapshot):
+        if preview is not None:
+            if snapshot is not None:
+                call = db.execute('SELECT task_id,session_id FROM runtime_tool_calls WHERE id=?',
+                                  (record_id,)).fetchone()
+                artifact = RuntimeStore._record_artifact(
+                    db, call['task_id'], call['session_id'], 'runtime_edit_snapshot', 'text/plain',
+                    f'runtime-edit-snapshot://{record_id}', 1, _now())
+                db.execute('INSERT INTO runtime_edit_snapshots VALUES (?,?)', (artifact['id'], snapshot))
+                preview = preview | {'snapshot_artifact_id': artifact['id']}
+            db.execute('INSERT INTO runtime_edit_previews VALUES (?,?)',
+                       (record_id, json.dumps(preview, ensure_ascii=False)))
+
+    def reconcile_startup_calls(self):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            sessions = db.execute('''SELECT t.id AS task_id,s.id AS session_id FROM runtime_tasks t
+                JOIN runtime_sessions s ON s.id=(SELECT latest.id FROM runtime_sessions latest
+                    WHERE latest.task_id=t.id AND latest.role='executor'
+                    ORDER BY latest.attempt DESC,latest.id DESC LIMIT 1)
+                WHERE t.status IN ('running','paused') AND (
+                    EXISTS (SELECT 1 FROM runtime_model_calls m WHERE m.session_id=s.id AND m.status='started')
+                    OR EXISTS (SELECT 1 FROM runtime_tool_calls c WHERE c.session_id=s.id
+                        AND (c.status IN ('proposed','dispatched') OR (c.status='unknown' AND c.resolution IS NULL)))
+                    OR (SELECT m.stop_reason FROM runtime_model_calls m WHERE m.session_id=s.id
+                        ORDER BY m.id DESC LIMIT 1)='length'
+                )''').fetchall()
+            for task_id, session_id in sessions:
+                if self.reconcile_interrupted_session(task_id, session_id, db=db):
+                    continue
+                output_limit = db.execute('''SELECT 1 FROM runtime_model_calls c WHERE c.id=(
+                        SELECT id FROM runtime_model_calls WHERE session_id=? ORDER BY id DESC LIMIT 1
+                    ) AND c.status='completed' AND c.stop_reason='length'
+                    AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.session_id=c.session_id
+                        AND e.type='context_summary_started' AND json_extract(e.detail,'$.model_call_id')=c.id)
+                    AND NOT EXISTS (SELECT 1 FROM runtime_output_continuations o WHERE o.source_call_id=c.id)
+                    ''', (session_id,)).fetchone()
+                if output_limit:
+                    self._finish(db, task_id, session_id, 'output_limit', 'output_limit', _now())
+
+    def reconcile_interrupted_session(self, task_id, session_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            self.reconcile_interrupted_model_calls(connection, task_id, session_id)
+            return self.reconcile_interrupted_tools(task_id, session_id, db=connection)
+
+    def reconcile_interrupted_tools(self, task_id, session_id, *, db=None):
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            rows = db.execute('''UPDATE runtime_tool_calls
+                                 SET status=CASE WHEN status='proposed' OR side_effect='none'
+                                                 THEN 'cancelled' ELSE 'unknown' END,
+                                     reason=CASE status WHEN 'proposed' THEN 'tool_dispatch_interrupted'
+                                                        ELSE 'tool_result_missing' END,
+                                     finished_at=?
+                                 WHERE task_id=? AND session_id=? AND status IN ('proposed','dispatched')
+                                 RETURNING id,tool,call_id,status''', (now, task_id, session_id)).fetchall()
+            for row in rows:
+                self._event(db, task_id, session_id, 'tool_interrupted', dict(row))
+            pending = db.execute('''SELECT 1 FROM runtime_tool_calls
+                                    WHERE task_id=? AND session_id=? AND status='unknown' AND resolution IS NULL
+                                    LIMIT 1''', (task_id, session_id)).fetchone()
+            if pending:
+                self._finish(db, task_id, session_id, 'awaiting_user', 'tool_result_missing', now)
+            return pending is not None
+
+    def finish_tool_call(self, tool_call_id, *, status, reason=None, side_effect=None, content=None,
+                         edit_preview=None, script_output_root=None, project_file=None, skill_activations=(),
+                         native_read_path=None, replay_file_path=None):
+        replay_write_output = None
+        now = _now()
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = db.execute('SELECT status FROM runtime_tool_calls WHERE id=?', (tool_call_id,)).fetchone()
+            if previous is None:
+                raise KeyError(tool_call_id)
+            if previous['status'] in {'ok', 'failed', 'cancelled', 'denied'}:
+                if previous['status'] != status:
+                    raise ValueError(f"tool_result_conflict: {tool_call_id}: {previous['status']} -> {status}")
+                return
+            call = db.execute('''UPDATE runtime_tool_calls
+                                 SET status=?,reason=?,side_effect=?,finished_at=?
+                                 WHERE id=? RETURNING task_id,session_id,tool,call_id''',
+                              (status, reason, side_effect, now, tool_call_id)).fetchone()
+            self._save_edit_preview(db, tool_call_id, edit_preview, None)
+            if (status == 'ok' and previous['status'] == 'dispatched' and project_file is not None
+                    and call['tool'] in {'read', 'edit', 'write'}):
+                self._record_skill_directories(db, call, project_file, tool_call_id)
+                if skill_activations:
+                    self._event(db, call['task_id'], call['session_id'], 'skill_paths_matched', {
+                        'names': sorted(skill_activations), 'tool_record_id': tool_call_id,
+                    }, created_at=now)
+            if (status == 'ok' and previous['status'] == 'dispatched' and call['tool'] == 'read'
+                    and native_read_path is not None and content is not None):
+                from ...artifacts.file_evidence import capture_verified_file
+                from ...capabilities.registry import ToolRegistry
+                from ...domain.calls import ToolCall
+
+                permission = self.permission_broker(call['task_id'], db=db)
+                read = ToolCall(call['call_id'], 'read', {'path': native_read_path})
+                if permission.review(read, ToolRegistry().get('read'), replay_output=replay_file_path is not None).allowed:
+                    digest = sha256(json.loads(content)['summary'].encode('utf-8')).hexdigest()
+                    raw, _ = capture_verified_file({'path': replay_file_path or native_read_path, 'after_sha256': digest})
+                    if raw is not None:
+                        db.execute('INSERT INTO runtime_read_evidence VALUES (?,?,?)',
+                                   (tool_call_id, native_read_path, digest))
+            if status == 'ok' and previous['status'] == 'dispatched' and call['tool'] in ('write', 'edit'):
+                row = db.execute('SELECT preview FROM runtime_edit_previews WHERE tool_record_id=?',
+                                 (tool_call_id,)).fetchone()
+                preview = json.loads(row['preview']) if row else None
+                if preview and 'after_sha256' in preview:
+                    from ...artifacts.file_evidence import capture_verified_file
+                    from ...capabilities.registry import ToolRegistry
+                    from ...runtime.contracts import ToolCall
+
+                    binding = ToolRegistry().get(call['tool'])
+                    grant = self.permission_broker(call['task_id'], db=db).review(
+                        ToolCall(call['call_id'], call['tool'], {'path': preview['path']}), binding)
+                    capture = preview if replay_file_path is None else preview | {'path': replay_file_path}
+                    raw, failure = capture_verified_file(capture) if grant.allowed else (None, grant.reason)
+                    if raw is not None:
+                        if replay_file_path is not None:
+                            replay_write_output = raw
+                        suffix = preview['path'].rsplit('.', 1)[-1].lower()
+                        format = {'md': 'text/markdown', 'html': 'text/html'}.get(suffix, 'text/plain')
+                        artifact = self._record_artifact(db, call['task_id'], call['session_id'], 'runtime_file',
+                            format, f'runtime-file-snapshot://{tool_call_id}', 1, now)
+                        db.execute('INSERT INTO runtime_file_snapshots VALUES (?,?,?,?,?)',
+                                   (artifact['id'], tool_call_id, preview['path'], preview['after_sha256'], raw))
+                        self._event(db, call['task_id'], call['session_id'], 'artifact_written', {
+                            'artifact_id': artifact['id'], 'tool_record_id': tool_call_id,
+                            'kind': 'runtime_file', 'sha256': preview['after_sha256'], 'bytes': len(raw)})
+                    else:
+                        self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
+                            'tool_record_id': tool_call_id, 'reason': failure})
+                else:
+                    self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
+                        'tool_record_id': tool_call_id, 'reason': 'file_evidence_expected_hash_missing'})
+            if (status == 'ok' and previous['status'] == 'dispatched' and call['tool'] == 'bash'
+                    and script_output_root is not None):
+                from ...artifacts.script_outputs import capture_script_outputs
+
+                permission = self.permission_broker(call['task_id'], db=db)
+                if (permission.effective_state == 'authorized' and permission.skill_scripts
+                        and 'shell.command' in permission.capabilities):
+                    raw, manifest, failure = capture_script_outputs(script_output_root)
+                else:
+                    raw, manifest, failure = None, [], 'script_output_permission_inactive'
+                if raw is not None:
+                    digest = sha256(raw).hexdigest()
+                    artifact = self._record_artifact(db, call['task_id'], call['session_id'],
+                        'runtime_script_bundle', 'application/zip', f'runtime-script-snapshot://{tool_call_id}', 1, now)
+                    db.execute('''INSERT INTO runtime_script_snapshots
+                        (artifact_id,tool_record_id,manifest,sha256,content,delivery_root) VALUES (?,?,?,?,?,?)''',
+                        (artifact['id'], tool_call_id, json.dumps(manifest, ensure_ascii=False), digest, raw,
+                         str(script_output_root)))
+                    self._event(db, call['task_id'], call['session_id'], 'artifact_written', {
+                        'artifact_id': artifact['id'], 'tool_record_id': tool_call_id,
+                        'kind': 'runtime_script_bundle', 'sha256': digest, 'bytes': len(raw), 'files': len(manifest)})
+                elif failure is not None:
+                    self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
+                        'tool_record_id': tool_call_id, 'reason': failure})
+            if content is not None:
+                self._append_message(db, call['session_id'],
+                                     Message('tool', content, call['tool'], call['call_id']), now)
+                self._event(db, call['task_id'], call['session_id'], 'tool_finished', {
+                    'tool': call['tool'], 'call_id': call['call_id'], 'status': status, 'side_effect': side_effect,
+                })
+        return replay_write_output
+
+    def _record_skill_directories(self, db, call, path, tool_record_id):
+        task = db.execute("SELECT project_digest FROM runtime_tasks WHERE id=? AND mode='interactive'",
+                          (call['task_id'],)).fetchone()
+        if task is None or not task['project_digest']:
+            return
+        parents = tuple(path.parents)
+        project = next((parent for parent in parents
+                        if sha256(str(parent).encode()).hexdigest() == task['project_digest']), None)
+        if project is None:
+            return
+        directories = []
+        try:
+            for parent in parents:
+                if parent == project:
+                    break
+                if (parent / '.git').exists():
+                    return
+                # Discovery refresh checks the filesystem, including skills added after this access.
+                directories.append(parent.relative_to(project).as_posix())
+        except OSError:
+            return
+        for relative in directories:
+            db.execute("""INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+                SELECT ?,?,'skill_directory_seen',json_object('directory',?,'tool_record_id',?),? WHERE NOT EXISTS (
+                    SELECT 1 FROM runtime_events WHERE task_id=? AND type='skill_directory_seen'
+                    AND json_extract(detail,'$.directory')=?)""",
+                       (call['task_id'], call['session_id'], relative, tool_record_id, _now(), call['task_id'], relative))
+
+    def seen_skill_directories(self, task_id, project_key):
+        digest = sha256(project_key.encode()).hexdigest()
+        with self.store.session() as db:
+            return [row['directory'] for row in self._seen_skill_directories(db, task_id, digest)]
+
+    @staticmethod
+    def _seen_skill_directories(db, task_id, digest, *, through=None):
+        return db.execute('''
+            WITH RECURSIVE tasks(id, previous_task_id) AS (
+                SELECT id, previous_task_id FROM runtime_tasks
+                WHERE id=:task_id AND project_digest=:digest AND mode='interactive'
+                UNION ALL SELECT t.id, t.previous_task_id FROM runtime_tasks t
+                JOIN tasks next ON t.id=next.previous_task_id
+                WHERE t.project_digest=:digest AND t.mode='interactive'
+            )
+            SELECT directory, detail, seen_at FROM (
+                SELECT json_extract(e.detail, '$.directory') AS directory, e.detail, e.created_at AS seen_at,
+                       ROW_NUMBER() OVER (PARTITION BY json_extract(e.detail, '$.directory')
+                                          ORDER BY e.created_at, e.id) AS position
+                FROM runtime_events e JOIN tasks t ON t.id=e.task_id
+                LEFT JOIN runtime_tool_calls call ON :message_id IS NOT NULL
+                    AND call.id=json_extract(e.detail,'$.tool_record_id')
+                LEFT JOIN runtime_messages result ON result.session_id=e.session_id
+                    AND result.role='tool' AND result.tool_call_id=call.call_id
+                WHERE e.type='skill_directory_seen' AND (:replied_at IS NULL OR
+                    CASE WHEN result.id IS NOT NULL THEN result.id<:message_id ELSE e.created_at<=:replied_at END)
+            ) WHERE position=1 ORDER BY directory
+        ''', {'task_id': task_id, 'digest': digest,
+              'message_id': through['message_id'] if through is not None else None,
+              'replied_at': through['replied_at'] if through is not None else None}).fetchall()
+
+    def resolve_unknown_tool(self, task_id, resolution, *, tool_record_id=None, tool_budget_caps=(None, None),
+                             validate_resume=None):
+        now = _now()
+        status = {'succeeded': 'running', 'failed': 'blocked', 'cancelled': 'cancelled'}[resolution]
+        reason = None if status == 'running' else f'user_confirmed_{resolution}'
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                '''SELECT c.id,c.session_id,c.reason,c.tool,c.call_id FROM runtime_tool_calls AS c
+                   JOIN runtime_tasks AS t ON t.id=c.task_id
+                   WHERE t.id=? AND t.status='awaiting_user' AND c.status='unknown' AND c.resolution IS NULL
+                   ORDER BY c.id DESC LIMIT 1''', (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if tool_record_id is None:
+                if row['reason'] == 'tool_result_missing':
+                    return None
+            elif tool_record_id != row['id']:
+                return None
+            session_id = row['session_id']
+            if status == 'running':
+                if db.execute('''SELECT 1 FROM runtime_tool_calls
+                        WHERE session_id=? AND status='unknown' AND resolution IS NULL AND id!=? LIMIT 1''',
+                              (session_id, row['id'])).fetchone():
+                    status = 'awaiting_user'
+                elif validate_resume is not None:
+                    validate_resume(task_id)
+            db.execute('UPDATE runtime_tool_calls SET resolution=? WHERE id=?', (resolution, row['id']))
+            db.execute('UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=?', (status, now, task_id))
+            db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?', (status, now, session_id))
+            db.execute('''UPDATE runtime_attempts SET status=?,reason=?,updated_at=?
+                          WHERE id=(SELECT attempt_id FROM runtime_sessions WHERE id=?)''',
+                       (status, reason, now, session_id))
+            if resolution == 'succeeded':
+                content = json.dumps({
+                    'tool_record_id': row['id'], 'tool': row['tool'], 'tool_call_id': row['call_id'],
+                    'resolution': resolution, 'summary': '用户确认该操作成功。这是人工确认，不是工具输出。不要重复执行。',
+                }, ensure_ascii=False)
+                self._append_message(db, session_id, Message('confirmation', content), now)
+            self._event(db, task_id, session_id, 'confirmation_resolved', {
+                'resolution': resolution, 'tool_record_id': row['id'], 'resume': status == 'running',
+            })
+            if reason is not None:
+                self._event(db, task_id, session_id, 'session_finished', {'status': status, 'reason': reason})
+            if status == 'running':
+                db.execute('''UPDATE runtime_output_continuations SET target_call_id=NULL
+                              WHERE session_id=? AND target_call_id=(
+                                  SELECT MAX(id) FROM runtime_model_calls WHERE session_id=?
+                              )''', (session_id, session_id))
+                self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
+            return session_id
+
+    def repeats_unknown_tool(self, tool_record_id):
+        with self.store.session() as db:
+            return db.execute('''SELECT 1 FROM runtime_tool_calls AS prior
+                                 JOIN runtime_tool_calls AS current
+                                   ON prior.task_id=current.task_id AND prior.tool=current.tool
+                                   AND prior.arguments_digest=current.arguments_digest
+                                 WHERE current.id=? AND prior.id<current.id AND prior.status='unknown'
+                                 LIMIT 1''', (tool_record_id,)).fetchone() is not None
+
+    def repeats_unknown_tool_call(self, task_id, call):
+        with self.store.session() as db:
+            return db.execute('''SELECT 1 FROM runtime_tool_calls
+                                 WHERE task_id=? AND tool=? AND arguments_digest=? AND status='unknown'
+                                 LIMIT 1''', (task_id, call.name, self.arguments_digest(call.arguments))).fetchone() is not None
+
+    def record_artifact(self, task_id, session_id, *, kind, format, content_ref, version=1):
+        if not kind or not format or not content_ref or version < 1:
+            raise ValueError('Artifact kind, format, content reference and version are required')
+        with self.store.session() as db:
+            return self._record_artifact(db, task_id, session_id, kind, format, content_ref, version, _now())
+
+    @staticmethod
+    def _record_artifact(db, task_id, session_id, kind, format, content_ref, version, now):
+        attempt = db.execute('''SELECT a.id,a.skill_version FROM runtime_sessions s
+                               JOIN runtime_attempts a ON a.id=s.attempt_id AND a.task_id=s.task_id
+                               WHERE s.id=? AND s.task_id=?''', (session_id, task_id)).fetchone()
+        if attempt is None:
+            raise KeyError((task_id, session_id))
+        row = db.execute('''INSERT INTO runtime_artifacts(
+                                    task_id,session_id,skill_version,loaded_skills,kind,format,version,content_ref,created_at)
+                                VALUES (?,?,?,?,?,?,?,?,?) RETURNING id,task_id,session_id,skill_version,loaded_skills,
+                                    kind,format,version,content_ref,created_at''',
+                         (task_id, session_id, attempt['skill_version'],
+                          json.dumps(RuntimeStore._loaded_skills(db, task_id, session_id=session_id)),
+                          kind, format, version, content_ref, now)).fetchone()
+        return RuntimeStore._artifact_row(row) | {'attempt_id': attempt['id']}
+
+    @staticmethod
+    def _artifact_row(row):
+        return dict(row) | {'loaded_skills': json.loads(row['loaded_skills'])}
+
+
+    def complete_reply(self, task_id, session_id, text, *, turn_detail, db=None):
+        now = _now()
+        with self.store.session() if db is None else nullcontext(db) as db:
+            message_id = db.execute('''INSERT INTO runtime_messages(session_id,role,content,created_at)
+                                       VALUES (?,'assistant',?,?) RETURNING id''',
+                                    (session_id, text, now)).fetchone()[0]
+            artifact = self._record_artifact(db, task_id, session_id, 'runtime_response', 'text/plain',
+                                             f'runtime-message://{message_id}', 1, now)
+            self._event(db, task_id, session_id, 'model_turn', turn_detail)
+            self._event(db, task_id, session_id, 'artifact_written', {'artifact_id': artifact['id']})
+            self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
+            self._observe_reply(db, artifact, text)
+            return artifact
+
+    def _observe_reply(self, db, artifact, text):
+        task_id = artifact['task_id']
+        task = db.execute('SELECT observation_scope,project_digest,skill_scope FROM runtime_tasks WHERE id=?',
+                          (task_id,)).fetchone()
+        scope, project_digest, task_type = task
+        if (not scope or not project_digest or task_type not in {'research', 'weekly'}
+                or not self.store.observation_enabled(db, scope, project_digest)):
+            return
+        initial = db.execute("""SELECT m.content FROM runtime_messages m JOIN runtime_sessions s ON s.id=m.session_id
+                              WHERE s.task_id=? AND m.role='user' ORDER BY m.id LIMIT 1""", (task_id,)).fetchone()[0]
+        session_id = artifact['session_id']
+        evidence = {
+            'attempt_id': artifact['attempt_id'], 'artifact_version': artifact['version'],
+            'input_structure': 'runtime_dialogue', 'output_format': artifact['format'],
+            'input_comparison_digest': sha256(comparable_packet(initial).encode()).hexdigest(),
+            'model_call_ids': [row['id'] for row in db.execute(
+                'SELECT id FROM runtime_model_calls WHERE session_id=? ORDER BY id', (session_id,))],
+            'tools': [{key: row[key] for key in row.keys() if key != 'reason' or row[key] is not None} for row in db.execute(
+                'SELECT tool,status,reason FROM runtime_tool_calls WHERE session_id=? ORDER BY id', (session_id,))],
+        }
+        db.execute("""INSERT INTO skill_observations(id,scope,task_type,project_key,runtime_task_id,runtime_artifact_id,
+                       input_digest,output_digest,skill_version,status,steps,evidence,expires_at)
+            VALUES (?,?,?,?,?,?,?,?,?,'unreviewed',json_array('execution'),?,datetime('now','+90 days'))
+            ON CONFLICT DO UPDATE SET runtime_artifact_id=excluded.runtime_artifact_id,
+                output_digest=excluded.output_digest,skill_version=excluded.skill_version,accepted=0,
+                status=excluded.status,steps=excluded.steps,evidence=excluded.evidence,expires_at=excluded.expires_at""",
+                   (self.store.next_observation_id(db), scope, task_type, project_digest, task_id, artifact['id'],
+                    sha256(initial.encode()).hexdigest(),
+                    sha256(text.encode()).hexdigest(), artifact['skill_version'], json.dumps(evidence)))
+
+    def artifacts(self, task_id):
+        with self.store.session() as db:
+            return [self._artifact_row(row) for row in db.execute(
+                '''SELECT a.*,s.attempt_id FROM runtime_artifacts a
+                   LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+                   WHERE a.task_id=? ORDER BY a.id''', (task_id,))]
+
+    def accepted_artifact_ids(self, task_id):
+        with self.store.session() as db:
+            return [row[0] for row in db.execute('''SELECT json_extract(detail,'$.artifact_id') FROM runtime_events
+                WHERE task_id=? AND type='artifact_accepted' ORDER BY id''', (task_id,))]
+
+    @staticmethod
+    def _copy_fork_skill_selection(db, source_id, branch_id, session_id, created_at):
+        db.execute('''INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+            SELECT branch.id,?,selection.type,selection.detail,?
+            FROM runtime_tasks branch JOIN runtime_tasks source ON source.id=?
+            JOIN runtime_events selection ON selection.task_id=source.id
+            WHERE branch.id=? AND branch.skill_scope='installed' AND source.skill_scope=branch.skill_scope
+              AND source.project_digest IS branch.project_digest AND source.skill_version=branch.skill_version
+              AND selection.type='installed_skill_selected'
+              AND json_extract(selection.detail,'$.version')=branch.skill_version
+              AND NOT EXISTS (SELECT 1 FROM runtime_events WHERE task_id=branch.id
+                              AND type IN ('installed_skill_selected','skill_trial_authorized'))
+            ORDER BY selection.id DESC LIMIT 1''', (session_id, created_at, source_id, branch_id))
+
+    def fork_interactive(self, task_id, artifact_id, *, model_call_limit, tool_call_limit,
+                         tool_proposal_limit, context_chars_limit, name=None, background=False, prompt=None,
+                         source_session_id=None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            source = db.execute("SELECT * FROM runtime_tasks WHERE id=? AND mode='interactive'", (task_id,)).fetchone()
+            if source is None:
+                raise KeyError(task_id)
+            reply = db.execute('''SELECT a.id,a.session_id,m.id AS message_id,m.created_at AS replied_at
+                FROM runtime_artifacts a JOIN runtime_messages m
+                ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
+                WHERE a.task_id=? AND a.kind='runtime_response' AND m.role='assistant'
+                  AND (? IS NULL OR a.id=?) AND (? IS NULL OR a.session_id=?)
+                ORDER BY a.id DESC LIMIT 1''',
+                (task_id, artifact_id, artifact_id, source_session_id, source_session_id)).fetchone()
+            if reply is None:
+                if source_session_id is not None and artifact_id is None:
+                    raise StateConflict('指定会话没有可用于分支的完整回复')
+                raise StateConflict('请选择当前任务中已完成的回复编号作为分支起点')
+
+            if background:
+                model_call_limit = _tighter_runtime_limit(source['model_call_limit'], model_call_limit)
+                tool_call_limit = _tighter_runtime_limit(source['tool_call_limit'], tool_call_limit)
+                tool_proposal_limit = _tighter_runtime_limit(source['tool_proposal_limit'], tool_proposal_limit)
+                context_chars_limit = _tighter_runtime_limit(source['context_chars_limit'], context_chars_limit)
+                if prompt is not None and model_call_limit == 0:
+                    raise StateConflict('后台分支没有模型调用额度')
+
+            branch = self.create_task(
+                source['goal'], skill_version=source['skill_version'], skill_scope=source['skill_scope'],
+                preference_ids=json.loads(source['preference_ids']),
+                memory_chars_used=source['memory_chars_used'], memory_token_estimate=source['memory_token_estimate'],
+                notify_completion=source['notify_completion'],
+                model_selection=json.loads(source['model_selection']) if source['model_selection'] else None,
+                model_call_limit=model_call_limit, tool_call_limit=tool_call_limit,
+                tool_proposal_limit=tool_proposal_limit, context_chars_limit=context_chars_limit,
+                observation_scope=source['observation_scope'], db=db,
+            )
+            db.execute('UPDATE runtime_tasks SET project_digest=?, session_name=?, worktree_location=? WHERE id=?',
+                       (source['project_digest'], name, source['worktree_location'], branch))
+            source_view = db.execute('''SELECT through_message_id,projection
+                FROM runtime_context_views
+                WHERE session_id=? AND through_message_id<=?''',
+                (reply['session_id'], reply['message_id'])).fetchone()
+            source_checkpoints = db.execute('''SELECT through_message_id,projection,projection_digest,manual,created_at
+                FROM runtime_context_checkpoints
+                WHERE session_id=? AND through_message_id<=? ORDER BY id''',
+                (reply['session_id'], reply['message_id'])).fetchall()
+            if source_view is None and source_checkpoints:
+                source_view = source_checkpoints[-1]
+            session = self.create_session(branch, db=db)
+            now = _now()
+            self._copy_fork_skill_selection(db, task_id, branch, session, now)
+            message_ids = {}
+            checkpoint_boundaries = {row['through_message_id'] for row in source_checkpoints}
+            if source_view is not None:
+                checkpoint_boundaries.add(source_view['through_message_id'])
+            for row in db.execute('''SELECT m.id,m.role,m.content,m.name,m.tool_call_id,m.input_text,m.created_at,a.format AS reply_format
+                FROM runtime_messages m LEFT JOIN runtime_artifacts a ON a.session_id=m.session_id
+                  AND a.content_ref='runtime-message://' || m.id AND a.kind='runtime_response'
+                WHERE m.session_id=? AND m.id<=? ORDER BY m.id''', (reply['session_id'], reply['message_id'])):
+                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'])
+                number = self._append_message(db, session, message, row['created_at'], input_text=row['input_text'])
+                if message.role == 'hook_context':
+                    db.execute('''INSERT INTO runtime_hook_context_files(message_id,path,sha256)
+                        SELECT ?,path,sha256 FROM runtime_hook_context_files WHERE message_id=?''', (number, row['id']))
+                if row['id'] in checkpoint_boundaries:
+                    message_ids[row['id']] = number
+                if row['reply_format'] is not None:
+                    self._record_artifact(db, branch, session, 'runtime_response', row['reply_format'],
+                                          f'runtime-message://{number}', 1, now)
+            if source_view is not None:
+                db.execute('''INSERT INTO runtime_context_views(session_id,through_message_id,projection)
+                    VALUES (?,?,?)''', (session, message_ids[source_view['through_message_id']], source_view['projection']))
+            for checkpoint in source_checkpoints:
+                db.execute('''INSERT INTO runtime_context_checkpoints
+                    (task_id,session_id,through_message_id,projection,projection_digest,manual,created_at)
+                    VALUES (?,?,?,?,?,?,?)''',
+                    (branch, session, message_ids[checkpoint['through_message_id']], checkpoint['projection'],
+                     checkpoint['projection_digest'], checkpoint['manual'], checkpoint['created_at']))
+            if background:
+                self._event(db, branch, session, 'chat_detached', {'fork': True})
+            if prompt is None:
+                self._finish(db, branch, session, 'completed', 'conversation_fork', now)
+            else:
+                self._append_message(db, session, Message('user', prompt), now)
+                self._event(db, branch, session, 'user_message', {'chars': len(prompt), 'followup': True})
+            digest = self.skill_invocation_digest(task_id, db=db)
+            if digest is not None:
+                self._event(db, branch, session, 'skill_invocation_rendered', {'digest': digest})
+            db.execute("""INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+                          SELECT ?,?,type,detail,? FROM runtime_events
+                          WHERE task_id=? AND type='skill_invocation_inline'""",
+                       (branch, session, now, task_id))
+            catalog = self.skill_catalog(task_id, db=db)
+            if catalog:
+                self._event(db, branch, session, 'skill_catalog_frozen', catalog)
+                project_root = self.skill_project_root(task_id, db=db)
+                if project_root is not None:
+                    self._event(db, branch, session, 'skill_project_root_frozen', {'path': project_root})
+                db.execute('''INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+                    SELECT ?,?,e.type,e.detail,e.created_at FROM runtime_events e
+                    LEFT JOIN runtime_tool_calls call ON call.id=json_extract(e.detail,'$.tool_record_id')
+                    LEFT JOIN runtime_messages result ON result.session_id=e.session_id
+                        AND result.role='tool' AND result.tool_call_id=call.call_id
+                    WHERE e.session_id=? AND e.type='skill_paths_matched'
+                      AND CASE WHEN result.id IS NOT NULL THEN result.id<? ELSE e.created_at<=? END
+                    ORDER BY e.id''',
+                    (branch, session, reply['session_id'], reply['message_id'], reply['replied_at']))
+            for discovery in self._seen_skill_directories(db, task_id, source['project_digest'], through=reply):
+                self._event(db, branch, session, 'skill_directory_seen', json.loads(discovery['detail']),
+                            created_at=discovery['seen_at'])
+            self._event(db, branch, session, 'conversation_forked', {'source_task_id': task_id, 'source_artifact_id': reply['id']})
+            return branch, session, reply['session_id']
+
+    def proposed_workflow(self, project_digest):
+        key = 'runtime_project_workflow:' + project_digest
+        with self.store.session() as db:
+            row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+            return row['value'] if row else None
+
+    def claim_classification(self, scopes):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            budget = self.store.daily_budget(db)
+            if budget['limit'] is None or budget['used'] >= budget['limit']:
+                return None
+            tasks = db.execute("""SELECT t.id,t.project_digest FROM runtime_tasks t
+                WHERE t.status='completed' AND t.skill_scope IS NULL AND t.project_digest IS NOT NULL
+                AND NOT t.classification_attempted
+                AND NOT EXISTS (SELECT 1 FROM settings
+                    WHERE key='runtime_project_workflow:' || t.project_digest)
+                AND NOT EXISTS (SELECT 1 FROM runtime_task_classifications c WHERE c.task_id=t.id)
+                ORDER BY t.id""").fetchall()
+            pending_projects = {item['project_digest'] for item in self.pending_classifications(db=db)}
+            for task in tasks:
+                if task['project_digest'] in pending_projects:
+                    continue
+                for scope in scopes:
+                    key = self.store._observation_policy_key(scope, task['project_digest'])
+                    if db.execute('SELECT 1 FROM skill_observation_policies WHERE scope=? AND observe_enabled AND extract_enabled',
+                                  (key,)).fetchone():
+                        db.execute('UPDATE runtime_tasks SET classification_attempted=1 WHERE id=?', (task['id'],))
+                        return task['id'], scope
+            return None
+
+    def pending_classifications(self, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.pending_classifications(db=connection)
+        return [dict(row) for row in db.execute("""WITH latest AS (
+            SELECT c.task_id,c.authorized_scope,c.candidate,c.automatic,t.project_digest,
+                   row_number() OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS rank,
+                   lead(c.candidate) OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS previous
+            FROM runtime_task_classifications c JOIN runtime_tasks t ON t.id=c.task_id
+            WHERE c.confirmed IS NULL AND t.status='completed'
+            AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
+        ) SELECT task_id,authorized_scope,candidate,project_digest FROM latest
+          WHERE rank=1 AND (NOT automatic OR candidate=previous) ORDER BY task_id""")]
+
+    def classification_input(self, task_id, scope, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.classification_input(task_id, scope, db=connection)
+        task = db.execute('SELECT project_digest,status,skill_scope FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+        if task is None:
+            raise KeyError(task_id)
+        digest = task['project_digest']
+        if not digest or task['status'] != 'completed' or task['skill_scope'] is not None:
+            raise StateConflict('仅对已完成且尚无任务类型的项目任务提议分类')
+        if not self.store.observation_enabled(db, scope, digest):
+            raise StateConflict('项目已关闭观察')
+        if db.execute('SELECT 1 FROM settings WHERE key=?', ('runtime_project_workflow:' + digest,)).fetchone():
+            raise StateConflict('项目已有确认的任务类型')
+        if db.execute('SELECT 1 FROM runtime_task_classifications WHERE task_id=?', (task_id,)).fetchone():
+            raise StateConflict('该任务已有分类记录')
+        if any(row['project_digest'] == digest for row in self.pending_classifications(db=db)):
+            raise StateConflict('项目已有待确认的任务分类')
+        prompt = db.execute("""SELECT m.content FROM runtime_messages m JOIN runtime_sessions s ON s.id=m.session_id
+                              WHERE s.task_id=? AND m.role='user' ORDER BY m.id LIMIT 1""", (task_id,)).fetchone()[0]
+        return digest, prompt
+
+    def propose_workflow(self, task_id, scope, candidate, *, automatic=False):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.classification_input(task_id, scope, db=db)
+            db.execute('''INSERT INTO runtime_task_classifications(task_id,authorized_scope,candidate,automatic)
+                          VALUES (?,?,?,?)''', (task_id, str(scope), candidate, automatic))
+            ready = any(row['task_id'] == task_id for row in self.pending_classifications(db=db))
+        return {'task_id': task_id, 'candidate': candidate,
+                'status': 'awaiting_confirmation' if ready else 'observing'}
+
+    def confirm_workflow(self, task_id, scope, workflow):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute("""SELECT t.project_digest,t.status FROM runtime_tasks t
+                JOIN runtime_task_classifications c ON c.task_id=t.id
+                WHERE t.id=? AND c.confirmed IS NULL""", (task_id,)).fetchone()
+            if task is None or not any(row['task_id'] == task_id for row in self.pending_classifications(db=db)):
+                raise StateConflict('没有可确认的任务分类')
+            digest = task['project_digest']
+            if not self.store.observation_enabled(db, scope, digest):
+                raise StateConflict('项目已关闭观察')
+            db.execute('UPDATE runtime_task_classifications SET confirmed=? WHERE task_id=?', (workflow, task_id))
+            key = 'runtime_project_workflow:' + digest
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, workflow))
+            db.execute('UPDATE runtime_tasks SET skill_scope=?,observation_scope=? WHERE id=?',
+                       (workflow, str(scope), task_id))
+            row = db.execute("""SELECT a.*,s.attempt_id,m.content FROM runtime_artifacts a
+                JOIN runtime_sessions s ON s.id=a.session_id
+                JOIN runtime_messages m ON m.session_id=s.id AND a.content_ref='runtime-message://' || m.id
+                WHERE a.task_id=? AND a.kind='runtime_response' ORDER BY a.id DESC LIMIT 1""", (task_id,)).fetchone()
+            if row:
+                self._observe_reply(db, row, row['content'])
+        return {'task_id': task_id, 'workflow': workflow, 'status': 'confirmed'}
+
+    def accept_artifact(self, task_id, artifact_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            artifact = db.execute("""SELECT a.id,a.version,a.session_id,s.attempt_id,t.mode,t.status,s.status AS session_status
+                FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
+                JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_response'""", (task_id, artifact_id)).fetchone()
+            if artifact is None:
+                raise KeyError((task_id, artifact_id))
+            decision = {'artifact_id': artifact_id, 'artifact_version': artifact['version'],
+                        'attempt_id': artifact['attempt_id']}
+            accepted = db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='artifact_accepted'
+                AND json_extract(detail,'$.artifact_id')=?""", (task_id, artifact_id)).fetchone()
+            if accepted is None:
+                if (artifact['mode'] != 'interactive' or artifact['status'] != 'completed'
+                        or artifact['session_status'] != 'completed'):
+                    raise StateConflict('仅可接受已完成交互任务的回复产物')
+                self._event(db, task_id, artifact['session_id'], 'artifact_accepted', decision)
+                observation = db.execute('''SELECT scope,project_key FROM skill_observations
+                    WHERE runtime_task_id=? AND runtime_artifact_id=? AND expires_at>datetime('now')''',
+                                         (task_id, artifact_id)).fetchone()
+                if observation and self.store.observation_enabled(db, *observation):
+                    db.execute('UPDATE skill_observations SET accepted=1 WHERE runtime_task_id=? AND runtime_artifact_id=?',
+                               (task_id, artifact_id))
+                    task_type = db.execute('SELECT skill_scope FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()[0]
+                    self.store.refresh_observation_batch(db, observation['scope'], task_type, observation['project_key'])
+            return {'task_id': task_id, **decision, 'accepted': True}
+
+    def regression_inputs(self, scope, project_digest, observation_ids, *, read_snapshots=(), output_files=(), mcp_tools=frozenset()):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT o.id,o.input_digest,a.session_id,reply.id AS reply_id
+                FROM json_each(?) requested JOIN skill_observations o ON o.id=requested.value
+                JOIN runtime_tasks t ON t.id=o.runtime_task_id
+                JOIN runtime_artifacts a ON a.task_id=t.id AND a.id=o.runtime_artifact_id
+                JOIN runtime_messages reply ON reply.session_id=a.session_id
+                    AND a.content_ref='runtime-message://' || reply.id
+                WHERE o.scope=? AND o.project_key=? AND t.status='completed' AND o.status='completed' AND o.accepted
+                AND o.expires_at>datetime('now')
+                ORDER BY requested.key""", (json.dumps(observation_ids), str(scope), project_digest)).fetchall()
+            if len(rows) != len(observation_ids):
+                raise StateConflict('回归案例须为本项目未过期、已接受且通过独立审查的不同对话')
+            inputs = []
+            for row in rows:
+                tools = db.execute('SELECT tool,status,reason FROM runtime_tool_calls WHERE session_id=?',
+                                   (row['session_id'],)).fetchall()
+                if any(tool['tool'] not in ({'read', 'edit', 'write', 'bash'} | mcp_tools) or (tool['status'] != 'ok' and not is_completed_read_error(
+                        tool['tool'], tool['status'], tool['reason'])) for tool in tools):
+                    raise StateConflict('该回归案例的工具流程尚未支持隔离回放')
+                tool_names = frozenset(tool['tool'] for tool in tools)
+                writes = bool(tool_names & {'edit', 'write'})
+                if writes != (row['id'] in output_files):
+                    raise StateConflict('回归案例须按历史工具记录声明输出文件')
+                if not writes and (('read' in tool_names and row['id'] not in read_snapshots) or (
+                        not tool_names & ({'read'} | mcp_tools) and row['id'] in read_snapshots)):
+                    raise StateConflict('无工具对话及仅运行 Shell 的案例无需文件快照，带文件读取的回归案例须提供文件快照')
+                turns = [message[0] for message in db.execute("""SELECT content FROM runtime_messages
+                    WHERE session_id=? AND id<? AND role='user'
+                        AND name IS NOT 'output_continuation' ORDER BY id""", (row['session_id'], row['reply_id']))]
+                if not 1 <= len(turns) <= 8 or sha256(turns[0].encode()).hexdigest() != row['input_digest']:
+                    raise StateConflict('Runtime 回归须有与观察匹配的首轮输入，最多支持八轮')
+                inputs.append((row['id'], turns, tool_names))
+            if len({comparable_packet(turns[0]) for _, turns, _ in inputs}) != len(rows):
+                raise StateConflict('回归案例须使用不同的首轮输入')
+        return inputs
+
+    @staticmethod
+    def _latest_reply_artifact_id(db, task_id):
+        row = db.execute("""SELECT id FROM runtime_artifacts
+            WHERE task_id=? AND kind='runtime_response' AND session_id=(
+                SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor'
+                ORDER BY attempt DESC,id DESC LIMIT 1
+            ) ORDER BY id DESC LIMIT 1""", (task_id, task_id)).fetchone()
+        return row['id'] if row is not None else None
+
+    def current_observation(self, task_id):
+        with self.store.session() as db:
+            artifact_id = self._latest_reply_artifact_id(db, task_id)
+            row = db.execute("""SELECT o.scope,o.project_key,o.status,o.runtime_artifact_id,
+                r.artifact_id IS NOT NULL AS has_saved_review
+                FROM skill_observations o LEFT JOIN runtime_reply_reviews r ON r.artifact_id=o.runtime_artifact_id
+                WHERE o.runtime_task_id=? AND o.runtime_artifact_id=? AND o.expires_at>datetime('now')""",
+                             (task_id, artifact_id)).fetchone()
+            if row is not None and self.store.observation_enabled(db, row['scope'], row['project_key']):
+                return dict(row)
+
+    def latest_reply_review(self, task_id):
+        with self.store.session() as db:
+            artifact_id = self._latest_reply_artifact_id(db, task_id)
+            row = db.execute('SELECT artifact_id,verdict FROM runtime_reply_reviews WHERE artifact_id=?',
+                             (artifact_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def observation_review_packet(self, task_id, artifact_id, scope, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.observation_review_packet(task_id, artifact_id, scope, db=connection)
+        artifact = db.execute("""SELECT o.project_key,o.task_type,o.status,m.content,m.id AS message_id,a.session_id,o.evidence
+            FROM skill_observations o JOIN runtime_tasks t ON t.id=o.runtime_task_id
+            JOIN runtime_artifacts a ON a.id=o.runtime_artifact_id AND a.task_id=t.id
+            JOIN runtime_messages m ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
+            WHERE t.id=? AND a.id=? AND o.scope=? AND t.status='completed' AND o.expires_at>datetime('now')""",
+                              (task_id, artifact_id, str(scope))).fetchone()
+        if artifact is None and db.execute("""SELECT 1 FROM runtime_artifacts a
+            JOIN runtime_tasks t ON t.id=a.task_id
+            WHERE t.id=? AND a.id=? AND t.observation_scope=? AND t.status='completed'
+                AND t.skill_scope='installed' AND a.kind='runtime_response'""",
+                                           (task_id, artifact_id, str(scope))).fetchone():
+            raise StateConflict('installed 任务的对话回复不进入观察审查。'
+                                '如有已登记的文件产物，可用 --file 指定文件产物及该轮的读取证据。')
+        if (artifact is None or artifact_id != self._latest_reply_artifact_id(db, task_id)
+                or not self.store.observation_enabled(db, scope, artifact['project_key'])):
+            raise StateConflict('当前项目没有这份可审查的观察产物')
+        if artifact['status'] != 'unreviewed':
+            raise StateConflict('这份产物已有独立审查结论')
+        unresolved = any(not is_completed_read_error(row['tool'], row['status'], row['reason'])
+                         for row in db.execute("""SELECT tool,status,reason FROM runtime_tool_calls WHERE task_id=? AND
+            ((status='unknown' AND resolution IS NOT 'succeeded') OR status IN ('proposed','dispatched') OR
+             (session_id=? AND status NOT IN ('ok','unknown')))""",
+                                (task_id, artifact['session_id'])))
+        if unresolved:
+            raise StateConflict('任务存在未通过检查的工具记录')
+        inputs = [row[0] for row in db.execute("""SELECT content FROM runtime_messages
+            WHERE session_id=? AND id<? AND role='user'
+            AND name IS NOT 'output_continuation' ORDER BY id""", (artifact['session_id'], artifact['message_id']))]
+        packet = dict(artifact)
+        packet['tool_outcomes'] = json.loads(packet.pop('evidence') or '{}').get('tools', [])
+        return packet | {'inputs': inputs}
+
+    def observation_read_results(self, task_id, artifact_id, scope, tool_record_ids, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.observation_read_results(task_id, artifact_id, scope, tool_record_ids, db=connection)
+        artifact = self.observation_review_packet(task_id, artifact_id, scope, db=db)
+        if len(set(tool_record_ids)) != len(tool_record_ids):
+            raise StateConflict('读取证据编号不能重复')
+        results = []
+        for number in tool_record_ids:
+            rows = db.execute("""SELECT c.id AS tool_record_id,c.call_id,c.status,c.reason,
+                m.id AS message_id,m.content,r.sha256 AS verified_full_sha256
+                FROM runtime_tool_calls c LEFT JOIN runtime_read_evidence r ON r.tool_record_id=c.id AND c.status='ok'
+                JOIN runtime_messages m
+                ON m.session_id=c.session_id AND m.tool_call_id=c.call_id
+                AND m.created_at=c.finished_at AND m.role='tool' AND m.name='read'
+                WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.tool='read' AND m.id<?""",
+                              (number, task_id, artifact['session_id'], artifact['message_id'])).fetchall()
+            if len(rows) != 1:
+                raise StateConflict('读取证据必须来自本产物之前的原会话工具完成记录')
+            row = rows[0]
+            if row['status'] != 'ok' and not is_completed_read_error('read', row['status'], row['reason']):
+                raise StateConflict('读取证据状态不可用于审查')
+            try:
+                content = json.loads(row['content'])
+            except json.JSONDecodeError as error:
+                raise StateConflict('历史读取文本格式无法核验') from error
+            if (not isinstance(content, dict) or content.get('status') != row['status']
+                    or not isinstance(content.get('summary'), str)
+                    or (not content['summary'] and row['status'] != 'ok')):
+                raise StateConflict('历史读取结果缺少匹配状态的文本')
+            full_digest = row['verified_full_sha256']
+            if full_digest is not None and sha256(content['summary'].encode()).hexdigest() != full_digest:
+                raise StateConflict('冻结原材料摘要不匹配')
+            results.append({key: row[key] for key in ('tool_record_id', 'call_id', 'status', 'reason', 'message_id')} | {
+                'sha256': sha256(row['content'].encode()).hexdigest(), 'summary': content['summary'],
+                **({'verified_full_sha256': full_digest} if full_digest is not None else {}),
+            })
+        return results
+
+    def file_review_packet(self, task_id, artifact_id, scope, read_ids, *, compare_saved=False, db=None):
+        from ...agents.executor import runtime_skill_prompt
+
+        if db is None:
+            with self.store.session() as connection:
+                return self.file_review_packet(task_id, artifact_id, scope, read_ids, compare_saved=compare_saved, db=connection)
+        artifact = db.execute("""SELECT a.session_id,a.skill_version,a.loaded_skills,t.skill_scope,
+            t.project_digest AS project_key,f.path,f.sha256,f.content,w.id AS write_id,m.id AS message_id
+            FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
+            JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+            JOIN runtime_tool_calls w ON w.id=f.tool_record_id AND w.task_id=t.id AND w.session_id=a.session_id
+            JOIN runtime_messages m ON m.session_id=w.session_id AND m.tool_call_id=w.call_id
+                AND m.role='tool' AND m.name=w.tool AND m.created_at=w.finished_at
+            JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=t.id
+            WHERE t.id=? AND a.id=? AND t.observation_scope=? AND t.status='completed'
+                AND s.status='completed' AND a.kind='runtime_file' AND w.status='ok'
+                AND (t.skill_scope IN ('research','weekly','installed') OR t.skill_scope IS NULL)""",
+                              (task_id, artifact_id, str(scope))).fetchall()
+        if (len(artifact) != 1 or not artifact[0]['project_key']
+                or not self.store.observation_enabled(db, scope, artifact[0]['project_key'])):
+            raise StateConflict('当前项目没有这份可独立审查的冻结文件。'
+                                '请用 runtime-show 核对任务的审查来源和已登记的文件产物编号，并确认该项目开启观察。')
+        artifact = artifact[0]
+        saved = db.execute('SELECT result FROM runtime_file_reviews WHERE artifact_id=?', (artifact_id,)).fetchone()
+        if compare_saved:
+            if saved is None:
+                raise StateConflict('同稿对照需要已保存的首次文件审查')
+            baseline = json.loads(saved['result'])
+        elif saved is not None:
+            raise StateConflict('这份文件已有独立审查结论')
+        if not 1 <= len(read_ids) <= 8 or len(set(read_ids)) != len(read_ids):
+            raise StateConflict('文件审查须指定 1 至 8 条不重复的完整读取证据')
+        if sha256(artifact['content']).hexdigest() != artifact['sha256']:
+            raise StateConflict('冻结交付文件摘要不匹配')
+        loaded = json.loads(artifact['loaded_skills'])
+        is_installed = artifact['skill_scope'] == 'installed'
+        is_dynamic = artifact['skill_scope'] is None and loaded
+        invocation_user = None
+        if is_installed:
+            if loaded:
+                raise StateConflict('安装 Skill 与按需 Skill 混用，缺少唯一的冻结调用规则')
+            rules, invocation_user = self._installed_file_review_rules(db, task_id, artifact)
+        elif is_dynamic:
+            from ...skills.model_invocation import frozen_skill_invocations
+
+            pages = db.execute("""SELECT m.content FROM runtime_messages m
+                JOIN runtime_tool_calls c ON c.session_id=m.session_id AND c.call_id=m.tool_call_id
+                    AND c.finished_at=m.created_at AND c.tool='skill' AND c.status='ok'
+                WHERE m.session_id=? AND m.role='tool' AND m.name='skill' AND m.id<? ORDER BY m.id""",
+                               (artifact['session_id'], artifact['message_id']))
+            rules = frozen_skill_invocations((row[0] for row in pages), loaded)
+        else:
+            prefix = runtime_skill_prompt(artifact['skill_version'], '')
+            matches = [row[0][len(prefix):] for row in db.execute("""SELECT content FROM runtime_messages
+                WHERE session_id=? AND role='system' AND id<?""", (artifact['session_id'], artifact['message_id']))
+                       if row[0].startswith(prefix)]
+            if loaded or not artifact['skill_version'] or len(matches) != 1 or not matches[0].strip():
+                raise StateConflict('缺少该轮执行时的冻结 Skill 规则')
+            rules = matches[0]
+        user = db.execute("""SELECT id,COALESCE(input_text,content) AS content FROM runtime_messages
+            WHERE session_id=? AND id<? AND role='user'
+            AND name IS NOT 'output_continuation' ORDER BY id DESC LIMIT 1""",
+                          (artifact['session_id'], artifact['message_id'])).fetchone()
+        if user is None:
+            raise StateConflict('缺少该轮用户请求')
+        results = []
+        state = Path(self.store.path).resolve().parent
+        for number in read_ids:
+            rows = db.execute("""SELECT r.path,r.sha256,m.content FROM runtime_read_evidence r
+                JOIN runtime_tool_calls c ON c.id=r.tool_record_id
+                JOIN runtime_messages m ON m.session_id=c.session_id AND m.tool_call_id=c.call_id
+                    AND m.created_at=c.finished_at AND m.role='tool' AND m.name='read'
+                WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.tool='read' AND c.status='ok'
+                    AND m.id>? AND m.id<? AND c.id<? AND r.path<>?
+                    AND NOT EXISTS (SELECT 1 FROM runtime_file_snapshots f
+                        JOIN runtime_tool_calls w ON w.id=f.tool_record_id
+                        WHERE w.task_id=c.task_id AND w.id<c.id AND f.path=r.path)""",
+                              (number, task_id, artifact['session_id'], user['id'], artifact['message_id'],
+                               artifact['write_id'], artifact['path'])).fetchall()
+            if len(rows) != 1:
+                raise StateConflict('原材料须是本轮交付前已核验的完整读取，不能选择交付文件或其他轮次的结果')
+            row = rows[0]
+            if any(Path(row['path']).is_relative_to(state / directory)
+                   for directory in ('skill-invocations', 'skill-resources', 'skills')):
+                raise StateConflict('Skill 正文或配套资源属于规则证据')
+            data = json.loads(row['content'])
+            text = data['summary']
+            if sha256(text.encode()).hexdigest() != row['sha256']:
+                raise StateConflict('冻结原材料摘要不匹配')
+            results.append({'tool_record_id': number, 'sha256': row['sha256'], 'content': text})
+        return {'project_key': artifact['project_key'], 'session_id': artifact['session_id'],
+                'skill_version': artifact['skill_version'], 'rules': rules,
+                'user_input': invocation_user[1] if invocation_user and user['id'] == invocation_user[0] else user['content'],
+                'loaded_skills': loaded, 'installed': is_installed,
+                'sha256': artifact['sha256'], 'content': artifact['content'].decode('utf-8'), 'sources': results,
+                **({'baseline_review': baseline} if compare_saved else {})}
+
+    def _installed_file_review_rules(self, db, task_id, artifact):
+        from ...agents.executor import SKILL_INVOCATION_SEPARATOR, runtime_skill_prompt
+        from ...runtime.skill_invocation import read_invocation
+
+        session, version = artifact['session_id'], artifact['skill_version']
+        selection = db.execute("""SELECT 1 FROM runtime_events WHERE task_id=?
+            AND type IN ('installed_skill_selected','skill_trial_authorized')
+            AND json_extract(detail,'$.version')=?""", (task_id, version)).fetchone()
+        prefix = runtime_skill_prompt(version, '')
+        instructions = [row[0][len(prefix):] for row in db.execute("""SELECT content FROM runtime_messages
+            WHERE session_id=? AND role='system' AND id<?""", (session, artifact['message_id']))
+                        if row[0].startswith(prefix)]
+        if selection is None or len(instructions) != 1:
+            raise StateConflict('缺少交付时的安装 Skill 版本或冻结指令')
+        if digest := self.skill_invocation_digest(task_id, db=db):
+            state = Path(self.store.path).resolve().parent
+            body = read_invocation(state, digest).decode('utf-8')
+            return instructions[0] + '\n\n' + body, None
+        rows = db.execute("""SELECT detail FROM runtime_events WHERE task_id=?
+            AND type='skill_invocation_inline'""", (task_id,)).fetchall()
+        initial = db.execute("""SELECT id,content FROM runtime_messages WHERE session_id=? AND role='user'
+            AND id<? ORDER BY id LIMIT 1""", (session, artifact['message_id'])).fetchone()
+        if len(rows) != 1 or initial is None:
+            raise StateConflict('缺少交付时的内联 Skill 正文摘要')
+        marker = json.loads(rows[0]['detail'])
+        start = len(initial['content']) - marker['body_chars']
+        body = initial['content'][start:]
+        request = initial['content'][:start]
+        if not request.endswith(SKILL_INVOCATION_SEPARATOR) or sha256(body.encode()).hexdigest() != marker['digest']:
+            raise StateConflict('交付时的内联 Skill 正文摘要不匹配')
+        return instructions[0] + '\n\n' + body, (initial['id'], request.removesuffix(SKILL_INVOCATION_SEPARATOR))
+
+    def save_file_review(self, task_id, artifact_id, scope, packet, result, *, checks, compare_saved=False):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            read_ids = [item['tool_record_id'] for item in packet['sources']]
+            if self.file_review_packet(task_id, artifact_id, scope, read_ids, compare_saved=compare_saved, db=db) != packet:
+                raise StateConflict('审查期间冻结证据已变化')
+            table = 'runtime_file_review_comparisons' if compare_saved else 'runtime_file_reviews'
+            archived = result if compare_saved else result | {'review_checks': checks}
+            db.execute(f'INSERT INTO {table} VALUES (?,?)',
+                       (artifact_id, json.dumps(archived, ensure_ascii=False)))
+
+    def saved_file_review(self, task_id, artifact_id, scope, *, compare_saved=False, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            table = 'runtime_file_review_comparisons' if compare_saved else 'runtime_file_reviews'
+            row = db.execute(f"""SELECT r.result FROM {table} r
+                JOIN runtime_artifacts a ON a.id=r.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
+                WHERE t.id=? AND a.id=? AND t.observation_scope=?""", (task_id, artifact_id, str(scope))).fetchone()
+            if row is None:
+                raise KeyError(artifact_id)
+            result = json.loads(row['result'])
+            result.pop('review_checks', None)
+            return result
+
+    def review_dispatch_failures(self, task_id, scope, *, artifact_kind):
+        review_kinds = {
+            'runtime_file': ('runtime_file_review', 'runtime_file_review_comparison'),
+            'runtime_response': ('runtime_observation_review', 'runtime_observation_review'),
+        }[artifact_kind]
+        with self.store.session() as db:
+            rows = db.execute("""SELECT a.id AS artifact_id, c.id AS model_call_id,
+                c.kind='runtime_file_review_comparison' AS compare_saved,
+                c.stop_reason, c.tokens, c.tokens_partial
+                FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
+                JOIN model_calls c ON c.owner=a.id
+                WHERE t.id=? AND t.observation_scope=? AND a.kind=?
+                AND c.kind IN (?, ?) AND c.stop_reason != 'completed'
+                ORDER BY c.id""", (task_id, str(scope), artifact_kind, *review_kinds))
+            failures = []
+            for row in rows:
+                failure = dict(row)
+                comparison = failure.pop('compare_saved')
+                if artifact_kind == 'runtime_file':
+                    failure['compare_saved'] = bool(comparison)
+                failure['tokens_partial'] = bool(failure['tokens_partial'])
+                failures.append(failure)
+            return failures
+
+    def file_reviews_needing_attention(self, task_id, scope):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute("""SELECT a.id AS artifact_id,
+                json_extract(r.result, '$.verdict') AS verdict
+                FROM runtime_file_reviews r JOIN runtime_artifacts a ON a.id=r.artifact_id
+                JOIN runtime_tasks t ON t.id=a.task_id
+                WHERE t.id=? AND t.observation_scope=?
+                AND json_extract(r.result, '$.verdict') IN ('revise', 'missing_evidence')
+                ORDER BY a.id""", (task_id, str(scope)))]
+
+    def file_review_comparisons(self, task_id, scope):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT a.id AS artifact_id,
+                json_extract(r.result, '$.verdict') AS baseline_verdict,
+                json_extract(c.result, '$.verdict') AS comparison_verdict,
+                json_extract(r.result, '$.prompt_sha256') = json_extract(c.result, '$.prompt_sha256') AS same_prompt
+                FROM runtime_file_review_comparisons c JOIN runtime_file_reviews r ON r.artifact_id=c.artifact_id
+                JOIN runtime_artifacts a ON a.id=r.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
+                WHERE t.id=? AND t.observation_scope=?
+                ORDER BY a.id""", (task_id, str(scope)))
+            return [dict(row) | {'same_prompt': None if row['same_prompt'] is None else bool(row['same_prompt'])}
+                    for row in rows]
+
+    def saved_observation_review(self, task_id, artifact_id, scope):
+        with self.store.session() as db:
+            row = db.execute("""SELECT r.verdict,r.findings,r.evidence FROM runtime_reply_reviews r
+                JOIN runtime_artifacts a ON a.id=r.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
+                WHERE t.id=? AND a.id=? AND t.observation_scope=?""", (task_id, artifact_id, str(scope))).fetchone()
+            if row is None:
+                raise KeyError(artifact_id)
+            review = {'verdict': row['verdict'], 'findings': json.loads(row['findings'])}
+            evidence = json.loads(row['evidence'])
+            if evidence:
+                review['evidence'] = evidence
+            return review
+
+    def record_observation_review(self, task_id, artifact_id, scope, verdict, *, model, findings=None, read_results=(),
+                                  evidence=()):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            artifact = self.observation_review_packet(task_id, artifact_id, scope, db=db)
+            review_evidence = {'verdict': verdict, 'model': model, 'reviewed_kind': 'runtime_response'}
+            if read_results:
+                current = self.observation_read_results(task_id, artifact_id, scope,
+                    [item['tool_record_id'] for item in read_results], db=db)
+                if current != read_results:
+                    raise StateConflict('审查期间读取证据已变化')
+                review_evidence['read_results'] = [{key: value for key, value in item.items() if key != 'summary'}
+                                                   for item in read_results]
+            accepted = db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='artifact_accepted'
+                AND json_extract(detail,'$.artifact_id')=?""", (task_id, artifact_id)).fetchone()
+            db.execute("""UPDATE skill_observations SET status=?,accepted=?,steps=json_array('execution','review'),
+                          evidence=json_set(evidence,'$.review',json(?))
+                          WHERE runtime_task_id=? AND runtime_artifact_id=?""",
+                       ('completed' if verdict == 'pass' else verdict, bool(accepted),
+                        json.dumps(review_evidence),
+                        task_id, artifact_id))
+            if findings is not None:
+                db.execute('INSERT INTO runtime_reply_reviews(artifact_id,verdict,findings,evidence) VALUES (?,?,?,?)',
+                           (artifact_id, verdict, json.dumps(findings, ensure_ascii=False),
+                            json.dumps(evidence, ensure_ascii=False)))
+            self.store.refresh_observation_batch(db, str(scope), artifact['task_type'], artifact['project_key'])
+
+    def read_artifact(self, task_id, artifact_id):
+        with self.store.session() as db:
+            bundle = db.execute("""SELECT a.*,s.attempt_id,p.tool_record_id,p.manifest,p.sha256,p.content
+                FROM runtime_artifacts a JOIN runtime_script_snapshots p ON p.artifact_id=a.id
+                JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_script_bundle'""", (task_id, artifact_id)).fetchone()
+            if bundle is not None:
+                result = self._artifact_row(bundle)
+                manifest = json.loads(result.pop('manifest'))
+                raw = result.pop('content')
+                return result | {'files': manifest, 'archive_base64': base64.b64encode(raw).decode('ascii'),
+                    'content': '脚本交付目录快照；导出 ZIP 后解压查看文件。\n' + '\n'.join(
+                        f"- {item['path']}（{item['bytes']} 字节）" for item in manifest)}
+            file = db.execute('''SELECT a.*,s.attempt_id,p.tool_record_id,p.path,p.sha256,p.content
+                FROM runtime_artifacts a JOIN runtime_file_snapshots p ON p.artifact_id=a.id
+                JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_file' ''', (task_id, artifact_id)).fetchone()
+            if file is not None:
+                return self._artifact_row(file) | {'content': file['content'].decode('utf-8')}
+            row = db.execute('''SELECT a.*,s.attempt_id,m.content
+                                FROM runtime_artifacts AS a
+                                JOIN runtime_sessions AS s ON s.id=a.session_id AND s.task_id=a.task_id
+                                JOIN runtime_messages AS m ON m.session_id=s.id AND m.role='assistant'
+                                  AND a.content_ref='runtime-message://' || m.id
+                                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_response' ''',
+                             (task_id, artifact_id)).fetchone()
+            if row is not None:
+                return self._artifact_row(row)
+            row = db.execute('''SELECT a.*,s.attempt_id,p.original AS content
+                                FROM runtime_artifacts a JOIN runtime_edit_snapshots p ON p.artifact_id=a.id
+                                LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+                                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_edit_snapshot' ''',
+                             (task_id, artifact_id)).fetchone()
+            if row is None:
+                raise KeyError((task_id, artifact_id))
+            return self._artifact_row(row) | {'content': row['content'].decode('utf-8')}
+
+    def attempts(self, task_id):
+        with self.store.session() as db:
+            return [dict(row) | {'loaded_skills': self._loaded_skills(db, task_id, attempt_id=row['id'])}
+                    for row in db.execute(
+                '''SELECT id,task_id,number,skill_version,status,reason,created_at,updated_at
+                   FROM runtime_attempts WHERE task_id=? ORDER BY number''', (task_id,))]
+
+    def attempt(self, task_id, number, *, db=None):
+        def read(connection):
+            row = connection.execute(
+                '''SELECT id,task_id,number,skill_version,status,reason,created_at,updated_at
+                   FROM runtime_attempts WHERE task_id=? AND number=?''',
+                (task_id, number),
+            ).fetchone()
+            if row is None:
+                raise KeyError((task_id, number))
+            return dict(row) | {'loaded_skills': self._loaded_skills(connection, task_id, attempt_id=row['id'])}
+
+        if db is not None:
+            return read(db)
+        with self.store.session() as connection:
+            return read(connection)
+
+    def model_calls(self, task_id):
+        with self.store.session() as db:
+            return [dict(row) | {'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None}
+                    for row in db.execute(
+                'SELECT * FROM runtime_model_calls WHERE task_id=? ORDER BY id', (task_id,))]
+
+    def script_input_snapshot(self, task_id, tool_record_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT i.* FROM runtime_script_inputs i
+                JOIN runtime_tool_calls t ON t.id=i.tool_record_id
+                WHERE t.task_id=? AND t.id=?""", (task_id, tool_record_id)).fetchone()
+            return dict(row) | {'manifest': json.loads(row['manifest'])} if row is not None else None
+
+    def script_initial_workspace(self, task_id, tool_record_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT w.* FROM runtime_script_workspaces w
+                JOIN runtime_tool_calls t ON t.id=w.tool_record_id
+                WHERE t.task_id=? AND t.id=?""", (task_id, tool_record_id)).fetchone()
+            if row is None:
+                return None
+            return dict(row) | {'manifest': json.loads(row['manifest'])}
+
+    def script_runtime_binding(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT binding FROM runtime_script_runtime_bindings WHERE task_id=?',
+                             (task_id,)).fetchone()
+            return json.loads(row['binding']) if row is not None else None
+
+    def has_unfrozen_script_history(self, task_id):
+        with self.store.session() as db:
+            return bool(db.execute("""SELECT 1 FROM runtime_script_environments e
+                JOIN runtime_tool_calls t ON t.id=e.tool_record_id WHERE t.task_id=? LIMIT 1""",
+                (task_id,)).fetchone()) and not db.execute(
+                    'SELECT 1 FROM runtime_script_runtime_bindings WHERE task_id=?', (task_id,)).fetchone()
+
+    def bind_script_runtime(self, task_id, binding):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task = db.execute('SELECT status FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            permission = self.permission_broker(task_id, db=db)
+            if (task is None or task['status'] not in {'running', 'paused'} or permission.effective_state != 'authorized'
+                    or not permission.skill_scripts or 'shell.command' not in permission.capabilities):
+                raise StateConflict('任务已停止或脚本授权已失效，不能绑定运行环境')
+            current = db.execute('SELECT binding FROM runtime_script_runtime_bindings WHERE task_id=?',
+                                 (task_id,)).fetchone()
+            if current is not None:
+                if json.loads(current['binding']) != binding:
+                    raise StateConflict('任务已有固定脚本环境，不能替换')
+                return
+            if db.execute("""SELECT 1 FROM runtime_script_environments e
+                JOIN runtime_tool_calls t ON t.id=e.tool_record_id WHERE t.task_id=? LIMIT 1""",
+                (task_id,)).fetchone():
+                raise StateConflict('旧脚本执行没有冻结运行环境，不能补造原环境')
+            db.execute('INSERT INTO runtime_script_runtime_bindings VALUES (?,?)',
+                       (task_id, json.dumps(binding, ensure_ascii=False, sort_keys=True)))
+
+    def script_execution_environment(self, task_id, tool_record_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT e.environment FROM runtime_script_environments e
+                JOIN runtime_tool_calls t ON t.id=e.tool_record_id
+                WHERE t.task_id=? AND t.id=?""", (task_id, tool_record_id)).fetchone()
+            return json.loads(row['environment']) if row is not None else None
+
+    def tool_call_record(self, session_id, call_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT id,status FROM runtime_tool_calls WHERE session_id=? AND call_id=?',
+                             (session_id, call_id)).fetchone()
+            return dict(row) if row is not None else None
+
+    def resolved_tool_batch(self, session_id, model_call_id, call_ids):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT c.call_id AS tool_call_id, c.tool, c.status, c.reason, c.side_effect
+                FROM json_each(?) ids JOIN runtime_tool_calls c ON c.call_id=ids.value
+                WHERE c.session_id=? AND c.model_call_id IS ? AND c.finished_at IS NOT NULL
+                ORDER BY ids.key''', (json.dumps(call_ids), session_id, model_call_id)).fetchall()
+            return [dict(row) for row in rows] if len(rows) == len(call_ids) else None
+
+    def tool_calls(self, task_id):
+        with self.store.session() as db:
+            return [dict(row) | {'argument_keys': json.loads(row['argument_keys'])} for row in db.execute(
+                'SELECT * FROM runtime_tool_calls WHERE task_id=? ORDER BY id', (task_id,))]
+
+    def call_trace(self, task_id, *, attempt_id=None):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            if db.execute('SELECT 1 FROM runtime_tasks WHERE id=?', (task_id,)).fetchone() is None:
+                raise KeyError(task_id)
+            if attempt_id is not None and db.execute(
+                'SELECT 1 FROM runtime_attempts WHERE task_id=? AND id=?', (task_id, attempt_id),
+            ).fetchone() is None:
+                raise KeyError(attempt_id)
+            params = (task_id, attempt_id, attempt_id)
+            model_calls = db.execute('''SELECT c.id,c.session_id,s.attempt_id,c.turn,c.status,c.stop_reason,
+                                            c.tokens,c.tokens_partial,c.token_usage,c.started_at,c.finished_at,c.model_selection
+                                      FROM runtime_model_calls c JOIN runtime_sessions s ON s.id=c.session_id
+                                      WHERE c.task_id=? AND (? IS NULL OR s.attempt_id=?)
+                                      ORDER BY c.id''', params).fetchall()
+            tool_calls = db.execute('''SELECT c.id,c.session_id,s.attempt_id,c.model_call_id,c.call_id,c.tool,
+                                           c.status,c.reason,c.side_effect,c.resolution,c.created_at,c.finished_at,
+                                           r.sha256 AS read_evidence_sha256
+                                     FROM runtime_tool_calls c JOIN runtime_sessions s ON s.id=c.session_id
+                                     LEFT JOIN runtime_read_evidence r ON r.tool_record_id=c.id
+                                     WHERE c.task_id=? AND (? IS NULL OR s.attempt_id=?)
+                                      ORDER BY c.id''', params).fetchall()
+            retries = db.execute('''SELECT e.id,e.session_id,e.created_at,
+                                           json_extract(e.detail, '$.model_call_id') AS model_call_id,
+                                           json_extract(e.detail, '$.reason') AS reason
+                                    FROM runtime_events e LEFT JOIN runtime_sessions s ON s.id=e.session_id
+                                    WHERE e.task_id=? AND e.type='model_provider_retry'
+                                        AND (? IS NULL OR s.attempt_id=?)
+                                    ORDER BY e.id''', params).fetchall()
+        return {'task_id': task_id, 'model_calls': [dict(row) | {
+                    'model_selection': json.loads(row['model_selection']) if row['model_selection'] else None,
+                    'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None,
+                } for row in model_calls],
+                'tool_calls': [{key: row[key] for key in row.keys()
+                                if key != 'read_evidence_sha256' or row[key] is not None} for row in tool_calls],
+                'provider_retry_events': [dict(row) for row in retries]} | (
+                    {'attempt_id': attempt_id} if attempt_id is not None else {})
+
+    def edit_previews(self, task_id, *, tool='edit'):
+        with self.store.session() as db:
+            return [dict(tool_record_id=row['id'], call_id=row['call_id'], status=row['status'],
+                         **json.loads(row['preview'])) for row in db.execute('''
+                SELECT c.id,c.call_id,c.status,p.preview FROM runtime_tool_calls c
+                JOIN runtime_edit_previews p ON p.tool_record_id=c.id
+                WHERE c.task_id=? AND c.tool IN (?, ?) ORDER BY c.id''', (task_id, tool, f'artifact.{tool}'))]
+
+    def pending_confirmation(self, task_id):
+        with self.store.session() as db:
+            row = db.execute(
+                '''SELECT id,task_id,session_id,call_id,tool,status,reason,side_effect,resolution,created_at,finished_at
+                   FROM runtime_tool_calls
+                   WHERE task_id=? AND status='unknown' AND resolution IS NULL
+                   ORDER BY id DESC LIMIT 1''', (task_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def recovery_candidates(self, *, task_id=None, background_only=False):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute('''
+                SELECT t.id AS task_id, t.status FROM runtime_tasks AS t
+                WHERE (:task_id IS NULL OR t.id=:task_id)
+                  AND (NOT :background_only OR t.mode='background' OR EXISTS (
+                      SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                  ))
+                  AND t.status IN ('running', 'paused')
+                  AND EXISTS (
+                    SELECT 1 FROM runtime_messages AS m WHERE m.role='user' AND m.session_id=(
+                        SELECT s.id FROM runtime_sessions AS s
+                        WHERE s.task_id=t.id AND s.role='executor'
+                        ORDER BY s.attempt DESC, s.id DESC LIMIT 1
+                    )
+                  )
+                ORDER BY t.id
+            ''', {'task_id': task_id, 'background_only': background_only})]
+
+    def pending_initial_authorizations(self, *, task_id=None, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT t.id AS task_id, c.id AS tool_record_id, c.tool
+                FROM runtime_tasks t JOIN runtime_permissions p ON p.task_id=t.id
+                JOIN runtime_tool_calls c ON c.id=(
+                    SELECT MAX(tc.id) FROM runtime_tool_calls tc
+                    WHERE tc.task_id=t.id AND tc.status='denied' AND tc.reason='permission_not_authorized'
+                    AND tc.tool IN ('read','edit','write','bash') AND tc.session_id=(
+                        SELECT s.id FROM runtime_sessions s WHERE s.task_id=t.id AND s.role='executor'
+                        ORDER BY s.attempt DESC,s.id DESC LIMIT 1
+                    )
+                )
+                WHERE t.mode='interactive' AND t.status='blocked' AND p.state='declared'
+                AND (t.id=:task_id OR (:task_id IS NULL AND EXISTS (
+                    SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                )))
+                ORDER BY t.id
+            """, {'task_id': task_id})]
+
+    def background_write_approvals(self, *, task_id=None, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT t.id AS task_id, c.id AS tool_record_id
+                FROM runtime_tasks AS t
+                JOIN runtime_tool_calls AS c ON c.id=(
+                    SELECT MAX(p.id) FROM runtime_tool_calls AS p
+                    JOIN runtime_edit_previews AS v ON v.tool_record_id=p.id
+                    WHERE p.task_id=t.id AND p.tool='write' AND p.status='denied'
+                      AND p.reason='overwrite_requires_explicit_authorization'
+                      AND p.session_id=(
+                          SELECT s.id FROM runtime_sessions AS s
+                          WHERE s.task_id=t.id AND s.role='executor'
+                          ORDER BY s.attempt DESC, s.id DESC LIMIT 1
+                      )
+                )
+                WHERE t.status='blocked' AND c.resolution IS NULL AND (
+                    t.id=:task_id OR (:task_id IS NULL AND (t.mode='background' OR EXISTS (
+                        SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                    )))
+                )
+                ORDER BY t.id
+            """, {'task_id': task_id})]
+
+    def reject_overwrite(self, task_id, tool_record_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            pending = self.background_write_approvals(task_id=task_id, db=db)
+            if not pending or pending[0]['tool_record_id'] != tool_record_id:
+                return False
+            session = db.execute("""UPDATE runtime_tool_calls SET resolution='rejected' WHERE id=?
+                                    RETURNING session_id""", (tool_record_id,)).fetchone()
+            self._event(db, task_id, session['session_id'], 'write_overwrite_rejected', {'tool_record_id': tool_record_id})
+            return True
+
+    def claim_pending_desktop_reminders(self):
+        claimed = []
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for status, items in (
+                ('awaiting_user', self.background_confirmations(db=db)),
+                ('write_approval', self.background_write_approvals(db=db)),
+                ('initial_authorization', self.pending_initial_authorizations(db=db)),
+            ):
+                for item in items:
+                    task_id = item['task_id']
+                    detail = json.dumps({'tool_record_id': item['tool_record_id']})
+                    inserted = db.execute('''
+                        INSERT INTO runtime_events(task_id,type,detail,created_at)
+                        SELECT ?, 'desktop_reminder_queued', ?, ?
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM runtime_events
+                            WHERE task_id=? AND type='desktop_reminder_queued' AND detail=?
+                        )
+                        RETURNING id
+                    ''', (task_id, detail, _now(), task_id, detail)).fetchone()
+                    if inserted is not None:
+                        claimed.append({'task_id': task_id, 'status': status})
+        return claimed
+
+    def claim_desktop_outcome(self, task_id, session_id, status):
+        if status == 'cancelled':
+            return False
+        with self.store.session() as db:
+            return db.execute('''
+                WITH outcome AS (
+                    SELECT e.id FROM runtime_tasks t JOIN runtime_events e ON e.task_id=t.id
+                    WHERE t.id=:task_id AND t.status=:status AND e.type='session_finished'
+                      AND e.session_id=:session_id AND e.session_id=(
+                          SELECT s.id FROM runtime_sessions s WHERE s.task_id=t.id AND s.role='executor'
+                          ORDER BY s.attempt DESC,s.id DESC LIMIT 1
+                      )
+                    ORDER BY e.id DESC LIMIT 1
+                )
+                INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+                SELECT :task_id,:session_id,'desktop_reminder_queued',json_object('outcome_event_id',outcome.id),:now
+                FROM outcome WHERE EXISTS (
+                    SELECT 1 FROM runtime_events e WHERE e.id=outcome.id AND json_extract(e.detail,'$.status')=:status
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM runtime_events e WHERE e.task_id=:task_id AND e.type='desktop_reminder_queued'
+                    AND e.detail=json_object('outcome_event_id',outcome.id)
+                )
+                RETURNING id
+            ''', {'task_id': task_id, 'session_id': session_id, 'status': status, 'now': _now()}).fetchone() is not None
+
+    def background_confirmations(self, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return [dict(row) for row in db.execute('''
+                SELECT t.id AS task_id, c.id AS tool_record_id, c.tool, c.side_effect
+                FROM runtime_tasks AS t
+                JOIN runtime_tool_calls AS c ON c.id=(
+                    SELECT MAX(p.id) FROM runtime_tool_calls AS p
+                    WHERE p.task_id=t.id AND p.status='unknown' AND p.resolution IS NULL
+                )
+                WHERE t.status='awaiting_user' AND (t.mode='background' OR EXISTS (
+                    SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                ))
+                ORDER BY t.id
+            ''')]
+
+    def create_session(self, task_id, *, role='executor', attempt=1, db=None):
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            attempt_row = db.execute(
+                'SELECT id FROM runtime_attempts WHERE task_id=? AND number=?',
+                (task_id, attempt),
+            ).fetchone()
+            if attempt_row is None:
+                db.execute('''INSERT INTO runtime_attempts(
+                                task_id,number,skill_version,created_at,updated_at)
+                              SELECT id,?,skill_version,?,? FROM runtime_tasks WHERE id=?''',
+                           (attempt, now, now, task_id))
+                attempt_row = db.execute(
+                    'SELECT id FROM runtime_attempts WHERE task_id=? AND number=?',
+                    (task_id, attempt),
+                ).fetchone()
+            session_id = db.execute('''INSERT INTO runtime_sessions(
+                                       task_id,attempt,attempt_id,role,created_at,updated_at)
+                                       VALUES (?,?,?,?,?,?) RETURNING id''',
+                                    (task_id, attempt, attempt_row['id'], role, now, now)).fetchone()[0]
+            self._event(db, task_id, session_id, 'session_started', {
+                'role': role, 'attempt': attempt, 'attempt_id': attempt_row['id'],
+            })
+            return session_id
+
+    def append_message(self, session_id, message: Message):
+        with self.store.session() as db:
+            return self._append_message(db, session_id, message, _now())
+
+    def append_hook_context(self, session_id, text, files):
+        with self.store.session() as db:
+            message_id = self._append_message(db, session_id, Message('hook_context', text), _now())
+            db.executemany('INSERT INTO runtime_hook_context_files(message_id,path,sha256) VALUES (?,?,?)',
+                           ((message_id, str(path), digest) for path, digest in files))
+
+    def has_hook_context_file(self, session_id, path):
+        with self.store.session() as db:
+            return db.execute('''SELECT 1 FROM runtime_hook_context_files f
+                JOIN runtime_messages m ON m.id=f.message_id
+                WHERE m.session_id=? AND f.path=? LIMIT 1''', (session_id, str(path))).fetchone() is not None
+
+    def _migrate_hook_context_files(self, db):
+        reminder = re.compile(
+            r'<system-reminder>\n工具批次 Hook 附加上下文：\n完整附加上下文已保存至 '
+            r'([^\n]+)。以下为开头预览。\n(.*?)\n</system-reminder>', re.DOTALL,
+        )
+        rows = db.execute('''SELECT m.id,m.session_id,m.content FROM runtime_messages m
+            WHERE m.role='hook_context' AND m.name IS NULL AND m.content LIKE '%完整附加上下文已保存至 %'
+            AND NOT EXISTS (SELECT 1 FROM runtime_hook_context_files f WHERE f.message_id=m.id)''')
+        for row in rows:
+            directory = self.hook_context_root / str(row['session_id'])
+            for value, preview in reminder.findall(row['content']):
+                path = Path(value)
+                if path.parent != directory or re.fullmatch(r'tmp[a-z0-9_]{8}\.txt', path.name) is None:
+                    continue
+                try:
+                    if path.resolve(strict=True) != path or not path.is_file():
+                        continue
+                    with path.open(encoding='utf-8', newline='') as stream:
+                        prefix = stream.read(10_001)
+                except (OSError, UnicodeError, ValueError, RuntimeError):
+                    continue
+                expected = prefix[:2_000].replace('<system-reminder>', '&lt;system-reminder>').replace(
+                    '</system-reminder>', '&lt;/system-reminder>')
+                if len(prefix) > 10_000 and preview == expected:
+                    db.execute('INSERT OR IGNORE INTO runtime_hook_context_files(message_id,path) VALUES (?,?)', (row['id'], value))
+
+    def _migrate_hook_context_forks(self, db):
+        # A parent branch needs its inherited references before descendants can reuse them.
+        forks = db.execute('''SELECT event.session_id AS branch_session, reply.session_id, reply.id AS cutoff
+            FROM runtime_events event JOIN runtime_artifacts artifact
+                ON artifact.id=json_extract(event.detail, '$.source_artifact_id')
+                AND artifact.task_id=json_extract(event.detail, '$.source_task_id')
+                AND artifact.kind='runtime_response'
+            JOIN runtime_messages reply ON reply.session_id=artifact.session_id
+                AND artifact.content_ref='runtime-message://' || reply.id AND reply.role='assistant'
+            WHERE event.type='conversation_forked' ORDER BY event.id''')
+        for fork in forks:
+            db.execute('''INSERT OR IGNORE INTO runtime_hook_context_files(message_id,path,sha256)
+                SELECT copied.id, file.path, file.sha256 FROM runtime_messages original
+                JOIN runtime_hook_context_files file ON file.message_id=original.id
+                JOIN runtime_messages copied ON copied.session_id=:branch_session
+                    AND copied.role='hook_context' AND copied.name IS NULL
+                    AND copied.content=original.content AND copied.created_at=original.created_at
+                WHERE original.session_id=:session_id AND original.id<:cutoff
+                    AND original.role='hook_context' AND original.name IS NULL''', dict(fork))
+
+    @property
+    def hook_context_root(self):
+        return self.store.path.resolve().parent / 'hook-context'
+
+    def save_hook_context_file(self, session_id, content: bytes):
+        directory = self.hook_context_root / str(session_id)
+        directory.parent.mkdir(mode=0o700, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = None
+        try:
+            with NamedTemporaryFile(dir=directory, suffix='.txt', delete=False) as stream:
+                path = Path(stream.name)
+                stream.write(content)
+        except OSError:
+            if path is not None:
+                path.unlink(missing_ok=True)
+            raise
+        return path
+
+    @staticmethod
+    def _append_message(db, session_id, message: Message, now, *, input_text=None):
+        message_id = db.execute('''INSERT INTO runtime_messages(session_id,role,content,name,tool_call_id,created_at,input_text)
+                                   VALUES (?,?,?,?,?,?,?) RETURNING id''',
+                                (session_id, message.role, message.content, message.name, message.tool_call_id, now, input_text)).fetchone()[0]
+        db.execute('UPDATE runtime_sessions SET updated_at=? WHERE id=?', (now, session_id))
+        return message_id
+
+    def messages(self, session_id):
+        with self.store.session() as db:
+            return [Message(row['role'], row['content'], row['name'], row['tool_call_id'])
+                    for row in db.execute('''SELECT role,content,name,tool_call_id FROM runtime_messages
+                                             WHERE session_id=? ORDER BY id''', (session_id,))]
+
+    def batch_hook_stop_message(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('''WITH latest_session AS (
+                SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1
+            ) SELECT content FROM runtime_messages AS message
+                WHERE message.session_id=(SELECT id FROM latest_session)
+                AND message.role='hook_context' AND message.name='tool_batch_hook_blocked'
+                AND message.id > COALESCE((SELECT MAX(id) FROM runtime_messages
+                    WHERE session_id=message.session_id AND role='user'), 0)
+                ORDER BY message.id DESC LIMIT 1''', (task_id,)).fetchone()
+            return row['content'] if row else None
+
+    def auto_compaction_block_reason(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('''SELECT json_extract(detail, '$.hook_reason') AS reason FROM runtime_events
+                WHERE task_id=? AND type='context_compaction_blocked' AND json_extract(detail, '$.trigger')='auto'
+                ORDER BY id DESC LIMIT 1''', (task_id,)).fetchone()
+            return row['reason'] if row else None
+
+    def model_messages(self, session_id, *, from_transcript=False):
+        with self.store.session() as db:
+            view = None
+            if not from_transcript:
+                view = db.execute('SELECT through_message_id,projection FROM runtime_context_views WHERE session_id=?',
+                                  (session_id,)).fetchone()
+            through = view['through_message_id'] if view else 0
+            messages = [Message(**message) for message in json.loads(view['projection'])] if view else []
+            for row in db.execute('''SELECT id,role,content,name,tool_call_id FROM runtime_messages
+                                     WHERE session_id=? AND id>? ORDER BY id''', (session_id, through)):
+                through = row['id']
+                messages.append(Message(row['role'], row['content'], row['name'], row['tool_call_id']))
+            return messages, through
+
+    def save_context_view(self, task_id, session_id, through, messages, detail, *, manual=True):
+        projection = json.dumps([asdict(message) for message in messages], ensure_ascii=False)
+        digest = sha256(projection.encode()).hexdigest()
+        with self.store.session() as db:
+            checkpoint_id = db.execute('''INSERT INTO runtime_context_checkpoints
+                (task_id,session_id,through_message_id,projection,projection_digest,manual,created_at)
+                VALUES (?,?,?,?,?,?,?)''',
+                (task_id, session_id, through, projection, digest, int(manual), _now())).lastrowid
+            db.execute('''INSERT INTO runtime_context_views(session_id,through_message_id,projection) VALUES (?,?,?)
+                          ON CONFLICT(session_id) DO UPDATE SET through_message_id=excluded.through_message_id,
+                          projection=excluded.projection''', (session_id, through, projection))
+            self._event(db, task_id, session_id, 'context_compacted', detail | {
+                'manual': manual, 'through_message_id': through,
+                'projection_digest': digest, 'checkpoint_id': checkpoint_id,
+            })
+
+    def context_checkpoints(self, session_id):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT * FROM runtime_context_checkpoints
+                                 WHERE session_id=? ORDER BY id''', (session_id,)).fetchall()
+        return [dict(row) | {'projection': json.loads(row['projection']), 'manual': bool(row['manual'])}
+                for row in rows]
+
+    def context_checkpoint_metadata(self, session_id):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT id,task_id,session_id,through_message_id,projection,projection_digest,manual,created_at
+                                 FROM runtime_context_checkpoints
+                                 WHERE session_id=? ORDER BY id''', (session_id,)).fetchall()
+        result = []
+        for row in rows:
+            projection = json.loads(row['projection'])
+            result.append({key: row[key] for key in ('id', 'task_id', 'session_id', 'through_message_id',
+                                                      'projection_digest', 'created_at')} | {
+                'manual': bool(row['manual']),
+                'message_count': len(projection),
+                'chars': sum(len(message['content']) for message in projection),
+            })
+        return result
+
+    def last_reply(self, session_id):
+        with self.store.session() as db:
+            return db.execute("""SELECT content FROM runtime_messages WHERE session_id=? AND role='assistant'
+                                 ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()[0]
+
+    def has_active_tasks(self):
+        with self.store.session() as db:
+            # 已拒绝的覆盖提议保留 blocked 以便诊断或重试，用户已完成该提议的处理。
+            return db.execute("""
+                SELECT 1 FROM runtime_tasks AS t
+                WHERE t.status IN ('running', 'paused', 'awaiting_user')
+                   OR (t.status='blocked' AND NOT EXISTS (
+                       SELECT 1 FROM runtime_sessions AS s
+                       JOIN runtime_attempts AS a ON a.id=s.attempt_id
+                       JOIN runtime_tool_calls AS c ON c.id=(
+                           SELECT MAX(p.id) FROM runtime_tool_calls AS p
+                           JOIN runtime_edit_previews AS v ON v.tool_record_id=p.id
+                           WHERE p.task_id=t.id AND p.session_id=s.id AND p.tool='write'
+                             AND p.status='denied' AND p.reason='overwrite_requires_explicit_authorization'
+                       )
+                       WHERE s.id=(
+                           SELECT latest.id FROM runtime_sessions AS latest
+                           WHERE latest.task_id=t.id AND latest.role='executor'
+                           ORDER BY latest.attempt DESC, latest.id DESC LIMIT 1
+                       ) AND a.reason='overwrite_requires_explicit_authorization' AND c.resolution='rejected'
+                   ))
+                LIMIT 1
+            """).fetchone() is not None
+
+    def task(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            return dict(row) | {'model_selection': json.loads(row['model_selection']) if row['model_selection'] else None,
+                                'worktree_location': json.loads(row['worktree_location']) if row['worktree_location'] else None,
+                                'loaded_skills': self._loaded_skills(db, task_id)}
+
+    def select_model(self, task_id, expected, selection):
+        with self.store.session() as db:
+            row = db.execute('''UPDATE runtime_tasks SET model_selection=?,context_chars_used=NULL,
+                                    context_chars_limit=NULL,updated_at=?
+                                WHERE id=? AND mode='interactive' AND status='completed' AND model_selection IS ?
+                                RETURNING id''', (json.dumps(selection), _now(), task_id,
+                                                  json.dumps(expected) if expected else None)).fetchone()
+            if row is None:
+                return False
+            self._event(db, task_id, None, 'model_selected', selection)
+            return True
+
+    def session(self, session_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM runtime_sessions WHERE id=?', (session_id,)).fetchone()
+            if row is None:
+                raise KeyError(session_id)
+            return dict(row)
+
+    def rename_interactive(self, task_id, name):
+        with self.store.session() as db:
+            changed = db.execute("UPDATE runtime_tasks SET session_name=? WHERE id=? AND mode='interactive'",
+                                 (name, task_id)).rowcount
+            if not changed:
+                raise KeyError(task_id)
+
+    def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
+                             worktree_digests=(), branch_digest=None):
+        project_filter = json.dumps(project_digests) if project_digests is not None else None
+        worktree_filter = json.dumps(worktree_digests) if worktree_digests else None
+        with self.store.session() as db:
+            rows = db.execute('''
+                SELECT s.id AS session_id, t.id AS task_id, t.status,
+                       coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+                       EXISTS (SELECT 1 FROM runtime_events e
+                               WHERE e.task_id=t.id AND e.type='chat_detached') AS chat_detached
+                FROM runtime_tasks t JOIN runtime_sessions s ON s.id = (
+                    SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
+                    ORDER BY attempt DESC, id DESC LIMIT 1
+                ) WHERE t.mode='interactive' AND ((? IS NULL AND ? IS NULL)
+                  OR t.project_digest IN (SELECT value FROM json_each(?))
+                  OR json_extract(t.worktree_location, '$.root_digest') IN (SELECT value FROM json_each(?)))
+                  AND (? IS NULL OR t.session_name=?)
+                  AND (? IS NULL OR instr(lower(coalesce(t.session_name, substr(t.goal, 1, 100))), lower(?)) > 0)
+                  AND (? IS NULL OR json_extract(t.worktree_location, '$.branch_digest')=?)
+                ORDER BY t.updated_at DESC, t.id DESC LIMIT 20
+            ''', (project_filter, worktree_filter, project_filter, worktree_filter,
+                  name, name, title_contains, title_contains, branch_digest, branch_digest))
+            return [dict(row) | {'chat_detached': bool(row['chat_detached'])} for row in rows]
+
+    def background_tasks(self, *, recovery_ids=()):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            pending = {
+                str(item['task_id']): action
+                for action, items in (
+                    ('confirm_tool', self.background_confirmations(db=db)),
+                    ('approve_write', self.background_write_approvals(db=db)),
+                    ('authorize_tool', self.pending_initial_authorizations(db=db)),
+                )
+                for item in items
+            }
+            for task_id in recovery_ids:
+                pending.setdefault(str(task_id), 'recover')
+            return [dict(row) for row in db.execute('''
+                SELECT t.id, t.status, coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+                       coalesce(p.value, CASE WHEN t.status='completed' AND EXISTS (
+                           SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                               AND json_extract(e.detail, '$.fork')=1
+                       ) AND NOT EXISTS (
+                           SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='user_message'
+                       ) THEN 'first_prompt' END) AS pending_action
+                FROM runtime_tasks AS t LEFT JOIN json_each(?) AS p ON p.key=CAST(t.id AS TEXT)
+                WHERE t.mode='background' OR EXISTS (
+                    SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
+                ) ORDER BY (p.value IS NOT NULL) DESC, t.updated_at DESC, t.id DESC LIMIT 20
+            ''', (json.dumps(pending),))]
+
+    def mark_chat_detached(self, task_id):
+        self.task(task_id)
+        with self.store.session() as db:
+            db.execute('''INSERT INTO runtime_events(task_id,type,detail,created_at)
+                SELECT ?, 'chat_detached', '{}', ? WHERE NOT EXISTS (
+                    SELECT 1 FROM runtime_events WHERE task_id=? AND type='chat_detached'
+                )''', (task_id, _now(), task_id))
+
+    def is_chat_detached(self, task_id):
+        with self.store.session() as db:
+            return db.execute("SELECT 1 FROM runtime_events WHERE task_id=? AND type='chat_detached' LIMIT 1",
+                              (task_id,)).fetchone() is not None
+
+    @staticmethod
+    def _transcript_message(message):
+        result = {'role': message['role'], 'content': message['content']}
+        if message['role'] == 'user' and message.get('name') == 'output_continuation':
+            result['content'] = '继续'
+        if message['role'] == 'assistant' and (
+            message.get('name') in ('interrupted_reply', 'output_limit_reply') or message.get('legacy_output_limit')
+        ):
+            result['interrupted'] = True
+        return result
+
+    def interactive_transcript(self, task_id, *, session_id=None):
+        with self.store.session() as db:
+            return [self._transcript_message(dict(row)) for row in db.execute('''
+                WITH RECURSIVE tasks(id, previous_task_id) AS (
+                    SELECT id, previous_task_id FROM runtime_tasks WHERE id=? AND mode='interactive'
+                    UNION ALL SELECT t.id, t.previous_task_id FROM runtime_tasks t
+                    JOIN tasks next ON t.id=next.previous_task_id AND t.mode='interactive'
+                ), partials AS (
+                    SELECT DISTINCT e.session_id,json_extract(e.detail,'$.message_id') AS message_id
+                    FROM tasks t JOIN runtime_events e ON e.task_id=t.id WHERE e.type='partial_response_saved'
+                )
+                SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
+                       p.message_id IS NOT NULL AS legacy_output_limit FROM tasks t
+                JOIN runtime_messages m ON m.session_id=COALESCE(CASE WHEN t.id=? THEN ? END, (
+                    SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
+                    ORDER BY attempt DESC, id DESC LIMIT 1
+                )) LEFT JOIN partials p ON p.session_id=m.session_id AND p.message_id=m.id
+                WHERE m.role IN ('user','assistant') ORDER BY t.id,m.id
+            ''', (task_id, task_id, session_id))]
+
+    def compacted_transcript(self, session_id):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            view = db.execute('SELECT through_message_id,projection FROM runtime_context_views WHERE session_id=?',
+                              (session_id,)).fetchone()
+            if view is None:
+                return None
+            through = view['through_message_id']
+            inputs = defaultdict(deque)
+            for row in db.execute('''
+                SELECT content, COALESCE(input_text,content) AS input_text,name FROM runtime_messages
+                WHERE session_id=? AND id<=? AND role='user' ORDER BY id
+            ''', (session_id, through)):
+                inputs[row['content']].append('继续' if row['name'] == 'output_continuation' else row['input_text'])
+            messages = []
+            for message in json.loads(view['projection']):
+                role, content = message['role'], message['content']
+                if role == 'assistant':
+                    messages.append(self._transcript_message(message))
+                elif role == 'user' and inputs.get(content):
+                    messages.append({'role': role, 'content': inputs[content].popleft()})
+            messages.extend(self._transcript_message(dict(row)) for row in db.execute('''
+                WITH partials AS (
+                    SELECT DISTINCT json_extract(e.detail,'$.message_id') AS message_id
+                    FROM runtime_sessions s JOIN runtime_events e ON e.task_id=s.task_id AND e.session_id=s.id
+                    WHERE s.id=? AND e.type='partial_response_saved'
+                )
+                SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
+                       p.message_id IS NOT NULL AS legacy_output_limit FROM runtime_messages m
+                LEFT JOIN partials p ON p.message_id=m.id
+                WHERE m.session_id=? AND m.id>? AND m.role IN ('user','assistant') ORDER BY m.id
+            ''', (session_id, session_id, through)))
+            return messages
+
+    def search_interactive_sessions(self, query='', *, observation_scope=None, project_digest=None, limit=20):
+        """Search user/assistant history and return metadata only, without changing state."""
+        terms = search_terms(query)
+        if query.strip() and not terms:
+            return []
+        with self.store.session() as db:
+            clauses = ["t.mode='interactive'", "s.role='executor'", "m.role IN ('user','assistant')"]
+            args = []
+            if observation_scope is not None:
+                clauses.append('t.observation_scope=?')
+                args.append(observation_scope)
+            if project_digest is not None:
+                clauses.append('t.project_digest=?')
+                args.append(project_digest)
+            rows = db.execute(f"""SELECT t.id AS task_id, t.status, t.goal, t.observation_scope,
+                                         t.project_digest, s.id AS session_id, m.id AS message_id,
+                                         m.role, COALESCE(m.input_text,m.content) AS content, m.created_at
+                                  FROM runtime_tasks t
+                                  JOIN runtime_sessions s ON s.task_id=t.id AND s.role='executor'
+                                  JOIN runtime_messages m ON m.session_id=s.id
+                                  WHERE {' AND '.join(clauses)}
+                                  ORDER BY m.id DESC""", args).fetchall()
+        results = []
+        for row in rows:
+            try:
+                ensure_memory_safe('history', row['goal'] + '\n' + row['content'])
+            except StateConflict:
+                continue
+            overlap = terms & search_terms(row['content'])
+            if terms and not overlap:
+                continue
+            results.append({
+                'task_id': row['task_id'], 'session_id': row['session_id'],
+                'message_id': row['message_id'], 'role': row['role'],
+                'status': row['status'], 'title': row['goal'][:100],
+                'created_at': row['created_at'], 'match_terms': sorted(overlap),
+            })
+        if terms:
+            results.sort(key=lambda row: (-len(row['match_terms']), -row['message_id']))
+        return results[:limit]
+
+    def interactive_history_index(self, query='', *, observation_scope=None, project_digest=None, limit=20):
+        return search_history_index(self.store, query, observation_scope=observation_scope,
+                                    project_digest=project_digest, limit=limit)
+
+    def history_index_status(self, *, observation_scope, project_digest):
+        return history_index_status(self.store, observation_scope=observation_scope, project_digest=project_digest)
+
+    def clear_history_index(self, *, observation_scope=None, project_digest=None, reason='manual',
+                            before=None, dry_run=False):
+        return clear_history_index(self.store, observation_scope=observation_scope,
+                                   project_digest=project_digest, reason=reason, before=before, dry_run=dry_run)
+
+    def history_index_maintenance(self, *, observation_scope, project_digest, limit=20):
+        return history_index_maintenance(self.store, observation_scope=observation_scope,
+                                         project_digest=project_digest, limit=limit)
+
+    def latest_session(self, task_id, *, role='executor'):
+        with self.store.session() as db:
+            row = db.execute(
+                'SELECT * FROM runtime_sessions WHERE task_id=? AND role=? ORDER BY attempt DESC, id DESC LIMIT 1',
+                (task_id, role),
+            ).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            return dict(row)
+
+    def permission(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute('SELECT * FROM runtime_permissions WHERE task_id=?', (task_id,)).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            return dict(row) | {'skill_scripts': bool(row['skill_scripts']),
+                                'capabilities': json.loads(row['capabilities']),
+                                'read_files': json.loads(row['read_files']) if row['read_files'] is not None else None,
+                                'read_roots': json.loads(row['read_roots']),
+                                'write_roots': json.loads(row['write_roots']) if row['write_roots'] is not None else None}
+
+    def permission_broker(self, task_id, *, db=None):
+        from ...policy import PermissionBroker
+
+        return PermissionBroker.from_record(self.permission(task_id, db=db))
+
+    def set_permission(self, task_id, broker, *, session_id=None, event_type=None, db=None):
+        now = _now()
+        capabilities = sorted(broker.capabilities)
+        expires_at = broker.expires_at.isoformat() if broker.expires_at else None
+        read_files = json.dumps(sorted(broker.read_files), ensure_ascii=False) if broker.read_files is not None else None
+        write_roots = json.dumps(sorted(broker.write_roots), ensure_ascii=False) if broker.write_roots is not None else None
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            changed = db.execute(
+                '''UPDATE runtime_permissions SET state=?,capabilities=?,expires_at=?,read_files=?,read_roots=?,
+                      write_roots=?,skill_scripts=?,updated_at=? WHERE task_id=?''',
+                (broker.state, json.dumps(capabilities, ensure_ascii=False), expires_at, read_files,
+                 json.dumps(sorted(broker.read_roots), ensure_ascii=False), write_roots, int(broker.skill_scripts), now, task_id),
+            ).rowcount
+            if not changed:
+                raise KeyError(task_id)
+            if event_type:
+                self._event(db, task_id, session_id, event_type, {
+                    'capabilities': capabilities, 'expires_at': expires_at,
+                    **({'skill_scripts': True} if broker.skill_scripts else {}),
+                    **({'read_file_count': len(broker.read_files)} if broker.read_files is not None else {}),
+                })
+
+    def event(self, task_id, session_id, event_type, detail):
+        with self.store.session() as db:
+            self._event(db, task_id, session_id, event_type, detail)
+
+    @staticmethod
+    def _event(db, task_id, session_id, event_type, detail, *, created_at=None):
+        db.execute('''INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+                      VALUES (?,?,?,?,?)''', (task_id, session_id, event_type,
+                                               json.dumps(detail, ensure_ascii=False), created_at or _now()))
+
+    def finish(self, task_id, session_id, status, *, reason=None, context_preflight=None):
+        with self.store.session() as db:
+            self._finish(db, task_id, session_id, status, reason, _now(), context_preflight=context_preflight)
+
+    def mark_interrupted(self, task_id, session_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('''SELECT 1 FROM runtime_tasks t JOIN runtime_sessions s ON s.task_id=t.id
+                                WHERE t.id=? AND t.mode='interactive' AND t.status='cancelled'
+                                  AND s.id=? AND s.status='cancelled' ''', (task_id, session_id)).fetchone()
+            if row is not None:
+                self._finish(db, task_id, session_id, 'interrupted', 'user_interrupted', _now())
+
+    def _finish(self, db, task_id, session_id, status, reason, now, *, context_preflight=None):
+        db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?', (status, now, session_id))
+        db.execute('''UPDATE runtime_attempts SET status=?,reason=?,updated_at=?
+                      WHERE id=(SELECT attempt_id FROM runtime_sessions WHERE id=?)''', (status, reason, now, session_id))
+        db.execute('UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=?', (status, now, task_id))
+        detail = {'status': status, 'reason': reason}
+        if context_preflight is not None:
+            detail['context_preflight'] = context_preflight
+        evidence = self.store.runtime_replay_snapshot(db, task_id, session_id, status)
+        if evidence is not None:
+            detail['replay_evidence'] = evidence
+        self._event(db, task_id, session_id, 'session_finished', detail)
+
+    def pause(self, task_id, session_id):
+        return self._set_control_state(task_id, session_id, 'paused', 'task_paused')
+
+    def resume(self, task_id, session_id):
+        return self._set_control_state(task_id, session_id, 'running', 'task_resumed')
+
+    def _set_control_state(self, task_id, session_id, status, event_type, *, db=None):
+        now = _now()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            changed = db.execute(
+                'UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=? AND status=?',
+                (status, now, task_id, 'running' if status == 'paused' else 'paused'),
+            ).rowcount
+            if changed:
+                db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?',
+                           (status, now, session_id))
+                self._event(db, task_id, session_id, event_type, {'status': status})
+            return bool(changed)
+
+    def mcp_identities(self, task_id):
+        with self.store.session() as db:
+            return {item['server']: item['identity'] for item in (
+                json.loads(row['detail']) for row in db.execute("""SELECT detail FROM runtime_events
+                    WHERE task_id=? AND type='mcp_runtime_identity' ORDER BY id""", (task_id,)))}
+
+    def latest_pi_context_view(self, task_id, model_call_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT id,detail,created_at FROM runtime_events
+                WHERE task_id=? AND type='pi_context_view' ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+            if row is None:
+                return None
+            detail = json.loads(row['detail'])
+            if detail['model_call_id'] != model_call_id:
+                return None
+            listing = db.execute("""SELECT detail FROM runtime_events
+                WHERE task_id=? AND type='pi_skill_listing' AND id>?
+                  AND json_extract(detail,'$.model_call_id')=? ORDER BY id DESC LIMIT 1""",
+                                 (task_id, row['id'], model_call_id)).fetchone()
+        if listing is not None:
+            sizes = json.loads(listing['detail'])
+            detail['skill_listing'] = {key: sizes[key] for key in ('chars', 'utf8_bytes')}
+        return detail | {'observed_at': row['created_at']}
+
+    @staticmethod
+    def _loaded_skills(db, task_id, *, session_id=None, attempt_id=None, through_message_id=None):
+        rows = db.execute("""SELECT CASE WHEN json_type(m.content,'$.skill')='object' THEN json_extract(m.content,'$.skill')
+                          WHEN json_type(m.content,'$.data')='object' THEN json_extract(m.content,'$.data') END AS skill
+              FROM runtime_sessions s JOIN runtime_messages m ON m.session_id=s.id
+              WHERE s.task_id=? AND (? IS NULL OR s.id=?) AND (? IS NULL OR s.attempt_id=?)
+              AND (? IS NULL OR m.id<=?) AND m.role='tool' AND m.name='skill' AND json_valid(m.content)
+              AND json_extract(m.content,'$.status')='ok'
+              AND json_type(skill,'$.version')='text' AND json_type(skill,'$.digest')='text'
+              ORDER BY m.id""", (task_id, session_id, session_id, attempt_id, attempt_id,
+                                     through_message_id, through_message_id))
+        records = {}
+        for row in rows:
+            skill = json.loads(row['skill'])
+            record = {key: skill[key] for key in ('version', 'digest', 'rules_digest') if key in skill}
+            records.setdefault(tuple(record.items()), record)
+        return list(records.values())
+
+    @staticmethod
+    def _skill_invocation_counts(db, project_digest):
+        return dict(db.execute('''WITH tool_loads AS (
+                SELECT COALESCE(json_extract(m.content,'$.skill.version'),
+                                json_extract(m.content,'$.data.version')) AS version,
+                       COALESCE(json_extract(m.content,'$.skill.offset'),
+                                json_extract(m.content,'$.data.offset')) AS page_offset
+                FROM runtime_tasks t JOIN runtime_tool_calls c ON c.task_id=t.id
+                JOIN runtime_messages m ON m.session_id=c.session_id AND m.tool_call_id=c.call_id
+                WHERE t.project_digest=:project AND c.tool='skill' AND c.status='ok'
+                  AND m.role='tool' AND m.name='skill' AND json_valid(m.content)
+            ), invocations AS (
+                SELECT version FROM tool_loads WHERE page_offset=0 AND typeof(version)='text'
+                UNION ALL
+                SELECT t.skill_version FROM runtime_tasks t
+                WHERE t.project_digest=:project AND t.mode='interactive' AND t.skill_scope='installed'
+                  AND EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id
+                              AND e.type='installed_skill_selected'
+                              AND json_extract(e.detail,'$.version')=t.skill_version)
+                  AND EXISTS (SELECT 1 FROM runtime_artifacts a WHERE a.task_id=t.id
+                              AND a.kind='runtime_response' AND a.skill_version=t.skill_version)
+                  AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id
+                                  AND e.type='conversation_forked')
+            ) SELECT version, COUNT(*) FROM invocations GROUP BY version''', {'project': project_digest}))
+
+    def loaded_skill_versions(self, session_id, digest):
+        with self.store.session() as db:
+            return {row['version'] for row in db.execute("""SELECT DISTINCT json_extract(skill,'$.version') AS version
+                FROM (SELECT CASE WHEN json_type(content,'$.skill')='object' THEN json_extract(content,'$.skill')
+                                  WHEN json_type(content,'$.data')='object' THEN json_extract(content,'$.data') END AS skill
+                      FROM runtime_messages WHERE session_id=? AND role='tool' AND name='skill' AND json_valid(content)
+                      AND json_extract(content,'$.status')='ok')
+                WHERE json_type(skill,'$.version')='text' AND json_extract(skill,'$.digest')=?""",
+                (session_id, digest))}
+
+    def has_skill_first_page(self, session_id, version, invocation_digest):
+        with self.store.session() as db:
+            return db.execute("""SELECT 1
+                FROM (SELECT CASE WHEN json_type(content,'$.skill')='object' THEN json_extract(content,'$.skill')
+                                  WHEN json_type(content,'$.data')='object' THEN json_extract(content,'$.data') END AS skill
+                      FROM runtime_messages WHERE session_id=? AND role='tool' AND name='skill' AND json_valid(content)
+                      AND json_extract(content,'$.status')='ok')
+                WHERE json_extract(skill,'$.version')=? AND json_extract(skill,'$.invocation_digest')=?
+                  AND json_type(skill,'$.offset')='integer' AND json_extract(skill,'$.offset')=0 LIMIT 1""",
+                (session_id, version, invocation_digest)).fetchone() is not None
+
+    def fork_source_sessions(self, session_id):
+        with self.store.session() as db:
+            rows = db.execute("""WITH RECURSIVE ancestry(session_id) AS (
+                SELECT ?
+                UNION SELECT a.session_id FROM ancestry
+                    JOIN runtime_events e ON e.session_id=ancestry.session_id AND e.type='conversation_forked'
+                    JOIN runtime_artifacts a ON a.id=json_extract(e.detail,'$.source_artifact_id')
+            ) SELECT session_id FROM ancestry WHERE session_id!=?""", (session_id, session_id))
+            return [row['session_id'] for row in rows]
+
+    def skill_catalog(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='skill_catalog_frozen' "
+                             'ORDER BY id LIMIT 1', (task_id,)).fetchone()
+            return json.loads(row['detail']) if row else {}
+
+    def activated_skill_names(self, session_id):
+        with self.store.session() as db:
+            return {row[0] for row in db.execute('''SELECT DISTINCT names.value
+                FROM runtime_events e, json_each(e.detail,'$.names') names
+                WHERE e.session_id=? AND e.type='skill_paths_matched' ''', (session_id,))}
+
+    def skill_project_root(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='skill_project_root_frozen' "
+                             'ORDER BY id LIMIT 1', (task_id,)).fetchone()
+            return json.loads(row['detail'])['path'] if row else None
+
+    def skill_invocation_digest(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='skill_invocation_rendered' "
+                             'ORDER BY id DESC LIMIT 1', (task_id,)).fetchone()
+            return json.loads(row['detail'])['digest'] if row is not None else None
+
+    def events(self, task_id):
+        with self.store.session() as db:
+            return [dict(row) | {'detail': json.loads(row['detail'])} for row in db.execute(
+                'SELECT id,session_id,type,detail,created_at FROM runtime_events WHERE task_id=? ORDER BY id',
+                (task_id,))]

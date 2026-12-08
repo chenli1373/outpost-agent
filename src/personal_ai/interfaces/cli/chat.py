@@ -1,0 +1,1783 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from http.client import IncompleteRead
+import json
+import os
+import re
+from shlex import join as shell_join
+from pathlib import Path
+from shutil import get_terminal_size
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+
+from ...adapters.git_worktrees import git_branch_digest, worktree_roots
+from ...artifacts.exports import export_runtime_artifact
+from ...capabilities.registry import PI_TOOL_BINDINGS
+from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
+from . import http_error_detail
+from .memory import format_memories, memory_query
+from .skill_management import authorize_skill_management
+from .status import format_account_balance, format_context_usage, format_runtime_status
+from .terminal import Composer
+
+
+# Model output is text, not terminal control sequences.
+_TERMINAL_CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
+_SKILL_REFRESH_SECONDS = 5
+_LOOKUP_ERRORS = (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError)
+_SKILL_SOURCE_SCOPES = {'local-source', 'project-source'}
+_REFERENCE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s@"]+))')
+_COMMANDS = {
+    '/help': '查看命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
+    '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
+    '/model': '查看可用模型，或用 /model <别名> 切换',
+    '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
+    '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
+    '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
+    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '查看任务授权', '/mcp': '查看已登记的本地 MCP',
+    '/doctor': '查看本地诊断',
+    '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
+    '/trace': '展开当前任务的工具调用状态和原因',
+    '/artifacts': '列出产物，或用 /artifacts <编号> 预览',
+    '/export': '用 /export <产物编号> 导出',
+    '/accept': '用 /accept <产物编号> 接受',
+    '/revise': '用 /revise <修改意见> 修订当前产物',
+    '/learn': '用 /learn <长期要求> 提交项目周报 Skill 修订',
+    '/resolve': '查看待确认的工具结果并记录处理决定',
+    '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录> 或 bash；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
+    '/skill-manage': '核对并授权安装操作：local / list / detail；approve 确认提案，status 查询，run 执行已授权任务',
+    '/retry': '确认后重新执行当前受阻任务',
+    '/approve': '查看覆盖文件的预览并决定是否批准本次操作',
+    '/branch': '从最近完成的回复建立并打开分支，可用 /branch <名称> 命名',
+    '/fork': '将当前会话复制到后台，可加提示开始执行，用 /fork <产物编号> 打开指定回复的分支',
+    '/rename': '用 /rename <名称> 重命名当前会话，无参数时从对话生成名称',
+}
+
+
+def _history_speaker(message):
+    if message['role'] == 'user':
+        return '你'
+    return 'Agent（未完成）' if message.get('interrupted') else 'Agent'
+
+
+def _worktree_projects(directory, *, roots=None):
+    if roots is None:
+        roots = worktree_roots(directory)
+    current = Path(directory)
+    candidates = [root for root in roots if current.is_relative_to(root)]
+    if not candidates:
+        return []
+    relative = current.relative_to(max(candidates, key=lambda root: len(root.parts)))
+    keys = dict.fromkeys(str(path) for root in roots for path in (root, root / relative))
+    return [key for key in keys if len(key) <= 512 and not re.search('[\udc80-\udcff]', key)]
+
+
+def _worktree_query(directory, *, include_start=False, roots=None):
+    if roots is None:
+        roots = worktree_roots(directory)
+    projects = _worktree_projects(directory, roots=roots)
+    starts = [directory] if include_start else []
+    return {'project_key': list(dict.fromkeys([*starts, *projects])),
+            'worktree_digest': [sha256(os.fsencode(root)).hexdigest() for root in roots]}
+
+
+def _resume_worktree_project(task, roots):
+    digest = task['project_digest']
+    location = task.get('worktree_location')
+    if location is None:
+        return None
+    for root in roots:
+        if sha256(os.fsencode(root)).hexdigest() == location['root_digest']:
+            candidate = root / location['relative_directory']
+            key = str(candidate)
+            if sha256(os.fsencode(candidate)).hexdigest() != digest:
+                return None
+            try:
+                if candidate.resolve(strict=True) == candidate and candidate.is_dir():
+                    return key
+            except (OSError, RuntimeError):
+                pass
+            return None
+    return None
+
+
+def _request_summary(composer, call_api, path, body):
+    if not composer.available:
+        return call_api(f'{path}/compact', method='POST', body=body, timeout=90)
+    print('正在生成摘要，按 Esc 中断。', flush=True)
+    with ThreadPoolExecutor(max_workers=1) as executor, composer.active():
+        request = executor.submit(call_api, f'{path}/compact', method='POST', body=body, timeout=90)
+        while not request.done():
+            if composer.key(0.1) != 'escape' or request.done():
+                continue
+            try:
+                call_api(f'{path}/interrupt?compaction=true', method='POST', timeout=3)
+            except HTTPError as error:
+                if error.code == 409:
+                    continue
+                if error.code != 429 and not 500 <= error.code < 600:
+                    raise
+                print('停止请求结果待确认。', flush=True)
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                print('停止请求结果待确认。', flush=True)
+            else:
+                break
+        return request.result()
+
+
+def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
+                 directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None):
+    if resume and not resume.strip():
+        print('请输入会话名称或 ID。')
+        raise SystemExit(1)
+    session_project = project_key or directory_project
+    opened_history = False
+    draft = ''
+    pending_session_name = session_name
+    active_project = session_project
+    skill_task_id = None
+    composer = Composer()
+    available_skills = {}
+    watched_tasks = set()
+    input_histories = {}
+    detached_drafts = {}
+    resumed_task = None
+    next_task_check = 0.0
+    next_skill_check = 0.0
+    startup_skill_notice_pending = composer.available
+
+    def check_watched_tasks():
+        nonlocal next_task_check
+        if not watched_tasks or monotonic() < next_task_check:
+            return
+        next_task_check = monotonic() + 5
+        for number in tuple(watched_tasks):
+            try:
+                current = call_api(f'/runtime/tasks/{number}')
+            except HTTPError as error:
+                if error.code == 404:
+                    watched_tasks.discard(number)
+                continue
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                continue
+            status = current['status']
+            if current.get('recovery_required'):
+                outcome = '等待接管'
+            elif status in ('running', 'paused'):
+                continue
+            elif (current.get('pending_confirmation') or current.get('pending_write_approval')
+                    or current.get('pending_initial_authorization')):
+                outcome = '需要你处理'
+            else:
+                outcome = '已完成' if status == 'completed' else f'状态为 {status}'
+            composer.clear()
+            print(f'后台任务 #{number} {outcome}。用 /tasks {number} 查看。', flush=True)
+            watched_tasks.discard(number)
+
+    composer.on_idle = check_watched_tasks
+
+    def skill_scope_path(path, **params):
+        if active_project:
+            params['project_key'] = active_project
+            if task_id is not None:
+                params['task_id'] = task_id
+        return path + '?' + urlencode(params) if params else path
+
+    def skill_worktree_available():
+        nonlocal unavailable_worktree, available_skills
+        if unavailable_worktree:
+            return False
+        if active_project and task is not None and task.get('worktree_location'):
+            roots = worktree_roots(active_project)
+            if _resume_worktree_project(task, roots) != active_project:
+                unavailable_worktree = True
+                available_skills = {}
+                return False
+        return True
+
+    def refresh_skills(*, check_source_updates=False):
+        nonlocal available_skills, next_skill_check
+        if not skill_worktree_available():
+            return {}
+        try:
+            options = {'check_source_updates': 'true'} if check_source_updates else {}
+            skills = call_api(skill_scope_path('/runtime/skills', **options))
+        except _LOOKUP_ERRORS:
+            available_skills = {}
+            raise
+        finally:
+            next_skill_check = monotonic() + _SKILL_REFRESH_SECONDS
+        choices = skill_choices(skills)
+        available_skills = {alias: argument_hint(skill) for alias, skill in skill_menu(choices)}
+        return choices
+
+    def argument_hint(skill):
+        return ' '.join(skill.get('argument-hint', '').translate(_TERMINAL_CONTROLS).split())[:120]
+
+    def skill_menu(choices):
+        named_versions = {skill['version'] for alias, skill in choices.items()
+                          if skill.get('storage_alias') and alias != skill['storage_alias']}
+        return ((alias, skill) for alias, skill in choices.items()
+                if alias != skill.get('storage_alias') or skill['version'] not in named_versions)
+
+    def skill_choices(skills):
+        skills = [item for item in skills if item.get('user_invocable', True)]
+        installed = {item['alias']: item for item in skills if item.get('scope') not in _SKILL_SOURCE_SCOPES}
+        sources, alternates = {}, {}
+        for item in skills:
+            if item.get('scope') in _SKILL_SOURCE_SCOPES:
+                if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,99}', item['alias']):
+                    continue
+                invocation_alias = item.get('invocation_alias', item['alias'])
+                sources.setdefault(invocation_alias, []).append(item)
+            elif not item.get('personal_source') and (name := item.get('invocation_alias')):
+                alternates.setdefault(name, []).append(item)
+            for field in ('alternate_alias', 'qualified_alias'):
+                if alternate := item.get(field):
+                    alternates.setdefault(alternate, []).append(item)
+        personal_aliases = {alias for group in (sources, alternates) for alias, matches in group.items()
+                            if any(item.get('personal_source') for item in matches)}
+        personal_names = {}
+        for alias, item in installed.items():
+            if item.get('personal_source'):
+                personal_aliases.add(alias)
+                if name := item.get('invocation_alias'):
+                    personal_aliases.add(name)
+                    personal_names.setdefault(name, []).append(item)
+        installed = {alias: item for alias, item in installed.items()
+                     if alias not in personal_aliases or not item.get('project_source')}
+        for alias, matches in personal_names.items():
+            if len(matches) == 1:
+                installed.setdefault(alias, matches[0])
+        for group in (sources, alternates):
+            for alias, matches in group.items():
+                if alias in personal_aliases:
+                    matches = [item for item in matches
+                               if item.get('scope') != 'project-source' and not item.get('project_source')]
+                if group is alternates and len(matches) > 1:
+                    directory_owners = [item for item in matches if item.get('directory_alias') == alias]
+                    if directory_owners:
+                        matches = directory_owners
+                if len(matches) == 1:
+                    installed.setdefault(alias, matches[0])
+        return installed
+
+    def source_install_alias(choice, alias, skills):
+        if 'install_alias' in choice:
+            return choice['install_alias']
+        if alias == choice.get('alternate_alias') and skills.get(choice['alias']) is not choice:
+            return alias
+        return choice['alias']
+
+    def candidates(text):
+        match = re.search(r'(?<!\S)@("[^"\n]*|[^\s@"]*)$', text)
+        if match:
+            prefix = match[1].removeprefix('"')
+            base = Path(prefix or '.').expanduser()
+            folder, partial = (base, '') if not prefix or prefix.endswith('/') else (base.parent, base.name)
+            try:
+                paths = sorted(path for path in folder.iterdir() if path.name.startswith(partial)
+                               and path.name.isprintable() and '"' not in path.name and '@' not in path.name
+                               and (partial.startswith('.') or not path.name.startswith('.')))[:8]
+            except OSError:
+                return []
+            options = []
+            for path in paths:
+                resolved = str(path.absolute()) + ('/' if path.is_dir() else '')
+                reference = '@"' + resolved + '" ' if any(char.isspace() for char in resolved) else '@' + resolved + ' '
+                line = text[:match.start()] + reference
+                options.append((line, len(line)))
+            return options
+        if any(char.isspace() for char in text):
+            return []
+        if not text.startswith(('/', '$')):
+            return []
+        prefix = text[0]
+        options = [(name + ' ', len(name) + 1) for name in _COMMANDS if name.startswith(text)]
+        if monotonic() >= next_skill_check:
+            try:
+                refresh_skills()
+            except _LOOKUP_ERRORS:
+                return options
+        for alias, hint in available_skills.items():
+            name = prefix + alias
+            if name.startswith(text) and name not in _COMMANDS:
+                option = (name + ' ', len(name) + 1)
+                options.append((*option, hint) if hint else option)
+        return options
+
+    def confirm_references(prompt, task, alias):
+        references = []
+        for quoted, plain in _REFERENCE.findall(prompt):
+            path = Path(quoted or plain).expanduser()
+            try:
+                references.append(str(path.resolve(strict=True)))
+            except (OSError, ValueError, RuntimeError):
+                print(f'找不到引用材料 {path}。'.translate(_TERMINAL_CONTROLS))
+                return None
+        if not references:
+            return {}
+        choices = call_api('/runtime/models' if task is None else f"/runtime/tasks/{task['id']}/models")
+        model = choices['current'] or {}
+        if task is None and alias:
+            model = next((item for item in choices['models'] if item['alias'] == alias), model)
+        if model.get('supports_tools') is False:
+            print('当前模型仅支持聊天，请切换到支持工具的模型后引用文件。')
+            return None
+        print(f"模型端点 {model.get('endpoint', '未知')}。本任务申请读取以下材料，授权最长 30 分钟。".translate(_TERMINAL_CONTROLS))
+        if task is not None and task.get('permission', {}).get('state') == 'authorized':
+            print('本任务现有工具授权也将使用更新后的截止时间。')
+        for name in dict.fromkeys(references):
+            print(f'  {name}'.translate(_TERMINAL_CONTROLS))
+        if input('确认只读授权？[y/N] ').strip().lower() != 'y':
+            return None
+        return {'references': list(dict.fromkeys(references))} | (
+            {'reference_configuration': model['configuration']} if 'configuration' in model else {}
+        )
+
+    def authorize_tool(path, args):
+        tool, _, raw_path = args.partition(' ')
+        if tool == 'revoke' and not raw_path.strip():
+            permission = call_api(path)['permission']
+            if permission['state'] == 'revoked':
+                print('当前任务授权已撤销。')
+                return
+            scope = {key: permission.get(key) for key in ('state', 'capabilities', 'read_files', 'read_roots', 'write_roots', 'skill_scripts')}
+            print((f'任务 #{task_id} 撤销工具授权\n' + json.dumps(scope, ensure_ascii=False, indent=2))
+                  .translate(_TERMINAL_CONTROLS))
+            if input('确认撤销？[y/N] ').strip().lower() != 'y':
+                return
+            call_api(f'{path}/revoke', method='POST')
+            print('工具授权已撤销；后续工具调用将被阻止，已发出的调用无法撤回。')
+            return
+        if tool == 'renew' and not raw_path.strip():
+            permission = call_api(path)['permission']
+            if permission['state'] not in {'authorized', 'expired'} or not permission.get('expires_at'):
+                print('当前没有可续期的原授权。用 /permissions 查看授权状态。')
+                return
+            expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0)
+            body = {'renew': True, 'capabilities': permission['capabilities'], 'expires_at': expires_at.isoformat()}
+            body.update({key: permission[key] for key in ('read_files', 'write_roots', 'skill_scripts')
+                         if permission.get(key) is not None})
+            scope = {key: permission.get(key) for key in ('capabilities', 'read_files', 'read_roots', 'write_roots', 'skill_scripts')}
+            print((f'任务 #{task_id} 延长原授权，能力和范围不变\n'
+                   f'{json.dumps(scope, ensure_ascii=False, indent=2)}\n'
+                   f'有效至 {expires_at.astimezone().isoformat()}').translate(_TERMINAL_CONTROLS))
+            if input('确认续期？[y/N] ').strip().lower() != 'y':
+                return
+            call_api(f'{path}/authorize', method='POST', body=body)
+            print('续期已保存；任务尚未重新执行。可继续追问，受阻任务可用 /retry。')
+            return
+        binding = next((item for item in PI_TOOL_BINDINGS if item.pi_name == tool), None)
+        script_request = tool == 'bash' and raw_path.strip() == 'scripts'
+        if binding is None or (not script_request and bool(raw_path.strip()) != (tool != 'bash')):
+            print(_COMMANDS['/authorize'])
+            return
+        if call_api(path)['permission']['state'] != 'declared':
+            print('当前任务已处理首次授权。用 /permissions 查看授权状态。')
+            return
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0)
+        body = {'initial': True, 'capabilities': [binding.capability], 'expires_at': expires_at.isoformat()}
+        if tool == 'bash':
+            scope = '工作区内通过策略审查的命令（' + '、'.join(sorted(RUNTIME_SHELL_COMMANDS)) + '）'
+            if script_request:
+                body['skill_scripts'] = True
+                scope += '；当前固定 Skill 的隔离脚本，只使用获准材料和独立临时输出目录，不开放宿主网络或原件写入'
+        else:
+            try:
+                target = Path(raw_path.strip()).expanduser().resolve(strict=True)
+                if not (target.is_file() if tool == 'read' else target.is_dir()):
+                    raise ValueError
+            except (OSError, RuntimeError, ValueError):
+                print('读取授权需要现有文件，编辑和写入授权需要现有目录。')
+                return
+            scope = str(target)
+            body['read_files' if tool == 'read' else 'write_roots'] = [scope]
+        print(f'任务 #{task_id} 申请 {tool}\n范围 {scope}\n有效至 {expires_at.astimezone().isoformat()}'
+              .translate(_TERMINAL_CONTROLS))
+        if input('确认授权？[y/N] ').strip().lower() != 'y':
+            return
+        call_api(f'{path}/authorize', method='POST', body=body)
+        print('授权已保存。受阻任务可用 /retry 重新执行。')
+
+    def create_branch(source_task, body):
+        try:
+            return call_api(f'/runtime/tasks/{source_task}/fork', method='POST', body=body)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+            if isinstance(error, HTTPError) and error.code == 422 and 'name' in body:
+                print('请输入最多 200 个字符的非空名称，避免使用纯数字或恢复选项。')
+            elif isinstance(error, HTTPError) and error.code in (404, 409, 422):
+                detail = http_error_detail(error)
+                print((detail if isinstance(detail, str) else '无法建立分支。').translate(_TERMINAL_CONTROLS))
+            elif isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                raise
+            else:
+                if body.get('background'):
+                    print('后台分支结果未确认，请先用 /tasks 核对。')
+                else:
+                    print('分支结果未确认，请先用 /resume 核对会话记录。')
+            return None
+
+    def rename_session(path, task, name):
+        try:
+            result = call_api(f'{path}/session-name', method='PUT', body={'name': name})
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+            if isinstance(error, HTTPError) and error.code == 422:
+                print('请输入可与会话 ID 和选项区分的非空名称。')
+            elif isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                raise
+            else:
+                print('重命名结果未确认，请用 /resume 核对会话标题。')
+            return False
+        task['session_name'] = result['name']
+        print(f"会话已命名为 {result['name']}。")
+        return True
+
+    def preview_session(session_id):
+        try:
+            history = call_api(f'/runtime/sessions/{session_id}')
+        except _LOOKUP_ERRORS as error:
+            if isinstance(error, HTTPError) and error.code not in (404, 429) and not 500 <= error.code < 600:
+                raise
+            print('暂时无法预览会话。')
+            return
+        print(f'会话 #{session_id} 预览')
+        if 'resume_messages' in history:
+            print('对话已压缩。')
+        for message in history.get('resume_messages', history['messages'])[-6:]:
+            speaker = _history_speaker(message)
+            content = ' '.join(message['content'].translate(_TERMINAL_CONTROLS).split())
+            excerpt = content[:300] + ('…' if len(content) > 300 else '')
+            print(f'{speaker} > {excerpt}')
+        with composer.active():
+            print('按 Esc 或回车返回选择器。', flush=True)
+            while composer.key(None) not in ('escape', 'enter', 'eof'):
+                pass
+
+    def pick_session(sessions, *, filter_term=None, worktrees=False, git_branch=False, plain_search=False):
+        interactive = composer.available
+
+        def label(item):
+            badge = '  [后台]' if interactive and item.get('chat_detached') else ''
+            return f"#{item['session_id']}  {item['status']}{badge}  {item['title']}".translate(_TERMINAL_CONTROLS)
+
+        for item in sessions:
+            print(label(item))
+        if not interactive:
+            if not sessions:
+                print('没有匹配的会话。')
+            ids = {str(item['session_id']) for item in sessions}
+            prompt = ('输入列表中的会话 ID 或新的搜索词，回车取消 > ' if plain_search
+                      else '输入会话 ID 或 /搜索词，回车取消 > ')
+            while True:
+                choice = input(prompt).strip()
+                if not choice or choice in ids:
+                    return choice
+                if plain_search and not (choice.isascii() and choice.isdecimal()):
+                    search = choice
+                elif not plain_search and choice.startswith('/'):
+                    search = choice[1:].strip()
+                else:
+                    print('请从当前列表选择会话 ID。')
+                    continue
+                if len(search) <= 200:
+                    return '/' + search
+                print('搜索词最多 200 个字符。')
+
+        escape_hint = 'Esc 清除搜索' if filter_term else 'Esc 关闭列表'
+        print(f'↑/↓ 选择，Ctrl+R 重命名，空格预览，回车打开，{escape_hint}。也可输入列表中的会话 ID。')
+        print('按 / 搜索会话，Ctrl+A 切换所有项目。'
+              + (' Ctrl+W 切换关联工作树。' if worktrees else '')
+              + (' Ctrl+B 切换当前 Git 分支筛选。' if git_branch else ''))
+        ids = {str(item['session_id']): index for index, item in enumerate(sessions)}
+        index = 0
+        while True:
+            number = ''
+            search_draft = None
+            with composer.active():
+                try:
+                    while True:
+                        current = sessions[index] if sessions else None
+                        selected = f'> {label(current)}' if current else '没有匹配的会话。'
+                        print('\r\x1b[2K' + (f'会话 ID 或搜索词 > {number}' if number else selected),
+                              end='', flush=True)
+                        key = composer.key(None)
+                        if key == 'paste_start':
+                            composer.edit(key)
+                            search_draft = ''
+                            break
+                        if key == 'escape':
+                            return '/' if filter_term else None
+                        if key == 'eof':
+                            return None
+                        if (key == 'all_projects' or (key == 'all_worktrees' and worktrees)
+                                or (key == 'current_branch' and git_branch)):
+                            return key
+                        if key == 'enter':
+                            if current and (not number or number in ids):
+                                return number or str(current['session_id'])
+                            if number:
+                                return '/' + number
+                        elif key in ('up', 'down', ('text', 'k'), ('text', 'j')):
+                            step = -1 if key in ('up', ('text', 'k')) else 1
+                            if sessions:
+                                index = (index + step) % len(sessions)
+                            number = ''
+                        elif key == ('text', '/'):
+                            search_draft = filter_term or ''
+                            break
+                        elif key in ('rename', 'preview', ('text', ' ')) and current:
+                            if not number or number in ids:
+                                index = ids[number] if number else index
+                                break
+                            number = ''
+                        elif key == 'backspace':
+                            number = number[:-1]
+                        elif isinstance(key, tuple):
+                            text = key[1]
+                            if text.isascii() and text.isdecimal():
+                                if len(number) == 19:
+                                    search_draft = number + text
+                                    break
+                                number += text
+                            elif text.isprintable() and not text.isspace():
+                                search_draft = number + text
+                                break
+                finally:
+                    print('\r\x1b[2K', end='', flush=True)
+            if search_draft is not None:
+                search = composer.read('搜索会话 > ', search_draft, lambda _: [], cancel_on_escape=True)
+                if search is None:
+                    continue
+                search = search.strip()
+                if 0 < len(search) <= 200 or (not search and filter_term):
+                    return '/' + search
+                if search:
+                    print('搜索词最多 200 个字符。')
+                continue
+            item = sessions[index]
+            if key in ('preview', ('text', ' ')):
+                preview_session(item['session_id'])
+                continue
+            name = composer.read('新会话名称，留空取消 > ', '', lambda _: [])
+            if name.strip() and rename_session(f"/runtime/tasks/{item['task_id']}", item, name):
+                item['title'] = item['session_name']
+
+    def default_picker_query(roots=None):
+        project_query = {'project_key': [session_project]} if session_project else {}
+        if directory_project and not project_key:
+            if roots is None:
+                roots = worktree_roots(directory_project)
+            current = Path(directory_project)
+            current_root = max((root for root in roots if current.is_relative_to(root)),
+                               key=lambda root: len(root.parts), default=None)
+            if current_root is not None:
+                return _worktree_query(directory_project, include_start=True, roots=[current_root])
+        return project_query
+
+    def browse_sessions(sessions, query, *, scope=None, worktree_query=None, plain_search=False):
+        can_expand_worktrees = False
+        branch_digest = None
+        if composer.available:
+            directory = directory_project or str(Path.cwd())
+            roots = worktree_roots(directory)
+            project_query = default_picker_query(roots)
+            if worktree_query is None:
+                worktree_query = _worktree_query(directory, roots=roots)
+            worktree_digests = worktree_query.get('worktree_digest', ())
+            can_expand_worktrees = len(worktree_digests) > 1
+            branch_digest = git_branch_digest(directory) if worktree_digests else None
+            if sessions is None:
+                query = project_query
+        while True:
+            if sessions is None:
+                sessions = call_api('/runtime/sessions' + ('?' + urlencode(query, doseq=True) if query else ''))
+            selection = pick_session(sessions, filter_term=query.get('title_contains'),
+                                     worktrees=can_expand_worktrees, git_branch=bool(branch_digest), plain_search=plain_search)
+            next_scope = scope
+            if selection in ('all_projects', 'all_worktrees'):
+                previous_filter = {key: value for key, value in query.items()
+                                   if key in ('name', 'title_contains', 'branch_digest')}
+                next_scope = None if selection == scope else selection
+                scope_query = {'all_projects': {}, 'all_worktrees': worktree_query, None: project_query}[next_scope]
+                next_query = scope_query | previous_filter
+                notice = {'all_projects': '范围为所有项目。', 'all_worktrees': '范围为当前仓库的所有工作树。',
+                          None: '已返回默认范围。'}[next_scope]
+            elif selection == 'current_branch':
+                next_query = query.copy()
+                if next_query.pop('branch_digest', None):
+                    notice = '显示所有 Git 分支的会话。'
+                else:
+                    next_query['branch_digest'] = branch_digest
+                    notice = '仅显示当前 Git 分支的会话。'
+            elif selection and selection.startswith('/'):
+                next_query = {key: value for key, value in query.items() if key not in ('name', 'title_contains')}
+                if search := selection[1:]:
+                    next_query['title_contains'] = search
+                    notice = f'搜索会话：{search}'.translate(_TERMINAL_CONTROLS)
+                else:
+                    notice = '已清除会话搜索。'
+            else:
+                return selection
+            try:
+                path = '/runtime/sessions' + ('?' + urlencode(next_query, doseq=True) if next_query else '')
+                refreshed = call_api(path)
+            except _LOOKUP_ERRORS as error:
+                if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                    raise
+                print('暂时无法刷新会话列表，可在当前列表重试。')
+                continue
+            sessions, query, scope = refreshed, next_query, next_scope
+            print(notice)
+
+    def load_input_history(history):
+        input_histories[history['task_id']] = [
+            message['content'].translate(_TERMINAL_CONTROLS)
+            for message in history['messages'] if message['role'] == 'user'
+        ]
+
+    def show_status(task, *, refresh=False):
+        if task is None:
+            options = {'alias': model_alias} if model_alias else {}
+            if not refresh:
+                options['refresh'] = 'false'
+            status_path = '/runtime/model-balance'
+            if options:
+                status_path += '?' + urlencode(options)
+        else:
+            status_path = f"/runtime/tasks/{task['id']}"
+            if refresh:
+                status_path += '?refresh_balance=true'
+        try:
+            current = call_api(status_path)
+        except HTTPError as error:
+            if task is None and error.code == 404:
+                print('尚未提交任务。 | 账户余额：不可查询（当前模型未配置或运行时未启用）')
+                return
+            if error.code != 429 and not 500 <= error.code < 600:
+                raise
+            print('暂时无法查询任务状态，可再次输入 /status。')
+            return
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+            print('暂时无法查询任务状态，可再次输入 /status。')
+            return
+        if task is None:
+            status_line = '尚未提交任务。 | ' + format_account_balance(current)
+        else:
+            status_line = format_runtime_status(current)
+        print(status_line.translate(_TERMINAL_CONTROLS))
+
+    try:
+        while True:
+            task = None
+            queue = ''
+            if task_id is not None:
+                path = f'/runtime/tasks/{task_id}'
+                task = resumed_task if resumed_task is not None else call_api(path)
+                resumed_task = None
+                if pending_session_name:
+                    if task['mode'] != 'interactive':
+                        print('会话名称需要交互任务。')
+                        raise SystemExit(1)
+                    if task['status'] == 'running' and task.get('chat_detached'):
+                        print(f'会话 #{task_id} 正在后台运行。请在交互终端用 /tasks {task_id} 接管。')
+                        raise SystemExit(1)
+                    if not rename_session(path, task, pending_session_name):
+                        raise SystemExit(1)
+                    pending_session_name = None
+                if task_id not in input_histories and task.get('session_id') is not None:
+                    load_input_history(call_api(f"/runtime/sessions/{task['session_id']}"))
+                composer.history = input_histories.setdefault(task_id, [])
+                streamed = ''
+                if (task['status'] == 'running' and not task.get('recovery_required')
+                        and task['mode'] == 'interactive' and not opened_history):
+                    print(format_runtime_status(task).translate(_TERMINAL_CONTROLS), flush=True)
+                    if composer.available:
+                        print('Ctrl+G 离开当前轮，任务在后台继续。', flush=True)
+                    sequence = 0
+                    in_line = False
+                    next_progress_check = 0.0
+                    progress_disconnected = False
+                    composer.reset(draft)
+                    draft = ''
+                    with composer.active():
+                        try:
+                            while task['status'] == 'running' and not task.get('recovery_required'):
+                                key = composer.key(0.25)
+                                composer.clear()
+                                if key == 'detach':
+                                    try:
+                                        call_api(f'{path}/detach', method='POST')
+                                    except (URLError, TimeoutError, ConnectionError) as error:
+                                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                            raise
+                                        watched_tasks.add(task_id)
+                                        detached_drafts[task_id] = composer.text or queue
+                                        print(f'\n后台标记未确认，任务 #{task_id} 已加入后台跟进。用 /tasks {task_id} 核对。', flush=True)
+                                        task_id = None
+                                        break
+                                    watched_tasks.add(task_id)
+                                    detached_drafts[task_id] = composer.text or queue
+                                    print(f'\n任务 #{task_id} 继续运行。用 /tasks {task_id} 返回。')
+                                    task_id = None
+                                    break
+                                if key == 'escape':
+                                    draft = composer.text.strip() or queue
+                                    queue = ''
+                                    try:
+                                        task = call_api(f'{path}/interrupt', method='POST')
+                                    except (URLError, TimeoutError, ConnectionError) as error:
+                                        if (isinstance(error, HTTPError) and error.code not in (409, 429)
+                                                and not 500 <= error.code < 600):
+                                            raise
+                                        draft = ''
+                                        next_progress_check = 0.0
+                                        if not isinstance(error, HTTPError) or error.code != 409:
+                                            print('\n停止请求结果未确认，输入已保留，将读取任务状态。', flush=True)
+                                            in_line = False
+                                    continue
+                                if key == 'enter':
+                                    queue = composer.text.strip()
+                                    composer.reset(queue)
+                                elif key == 'up' and queue:
+                                    queue = ''
+                                elif key is not None:
+                                    if key in ('up', 'down'):
+                                        continue
+                                    composer.edit(key)
+                                    if queue and composer.text != queue:
+                                        queue = ''
+                                events = ()
+                                if monotonic() >= next_progress_check:
+                                    try:
+                                        task = call_api(f'{path}?progress_after={sequence}')
+                                    except (URLError, TimeoutError, ConnectionError) as error:
+                                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                            raise
+                                        next_progress_check = monotonic() + 5
+                                        if not progress_disconnected:
+                                            if in_line:
+                                                print()
+                                                in_line = False
+                                            print('状态连接暂时中断，输入已保留，将重试读取任务状态。', flush=True)
+                                            progress_disconnected = True
+                                    else:
+                                        if progress_disconnected:
+                                            print('状态连接已恢复。', flush=True)
+                                            progress_disconnected = False
+                                        events = task.get('progress', ())
+                                for event in events:
+                                    sequence = event['sequence']
+                                    if event['type'] == 'text':
+                                        streamed += event['text']
+                                        print(event['text'].translate(_TERMINAL_CONTROLS), end='', flush=True)
+                                        in_line = True
+                                    else:
+                                        if in_line:
+                                            print()
+                                            in_line = False
+                                        if event['type'] == 'preparation':
+                                            print(f"{event['name']} {event['status']}".translate(_TERMINAL_CONTROLS), flush=True)
+                                        elif event['type'] == 'retry':
+                                            print(f"模型请求暂时失败，正在重试（{event['reason']}）。", flush=True)
+                                        else:
+                                            summary = f" · {event['summary']}" if event.get('summary') else ''
+                                            print(f"工具 {event['name']} {event['status']}{summary}"
+                                                  .translate(_TERMINAL_CONTROLS), flush=True)
+                                if task['status'] == 'running' and not task.get('recovery_required') and composer.text:
+                                    if in_line:
+                                        print()
+                                        in_line = False
+                                    composer.render('排队中 > ' if queue else '待发送 > ')
+                        finally:
+                            composer.clear()
+                    if task_id is None:
+                        continue
+                    draft = draft or composer.text.strip()
+                    if in_line and (task['status'] != 'completed' or not task['result'].startswith(streamed)):
+                        print()
+                if task['status'] == 'completed' and not opened_history:
+                    result = task['result']
+                    print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
+                elif streamed:
+                    print('以上为未完成的输出。')
+                print(format_runtime_status(task).translate(_TERMINAL_CONTROLS))
+                if task.get('recovery_required'):
+                    command = shell_join(('PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
+                                          *service_options, 'runtime-recover', str(task_id)))
+                    print(f'请在另一终端运行 {command} 接管原任务。'.translate(_TERMINAL_CONTROLS))
+                elif task.get('pending_write_approval'):
+                    print('用 /approve 查看覆盖文件的预览。')
+                elif task.get('pending_confirmation'):
+                    print('用 /resolve 查看并处理待确认的工具结果。')
+                elif grant := task.get('pending_initial_authorization'):
+                    print(f"工具 {grant['tool']} 需要授权。用 /authorize 指定授权范围。".translate(_TERMINAL_CONTROLS))
+                elif task['status'] == 'output_limit' and task['mode'] == 'interactive':
+                    print('如有已保存的正文，可输入 continue 或 继续 接续。')
+                elif (task['status'] not in ('completed', 'interrupted', 'failed', 'cancelled',
+                                               'blocked', 'context_limit', 'paused')
+                      and task['mode'] == 'interactive' and not opened_history and not draft):
+                    return
+            else:
+                composer.history = []
+                if composer.available:
+                    show_status(task)
+            resolved_project = session_project
+            unresolved_project = False
+            unavailable_worktree = False
+            if task is not None and 'project_digest' in task:
+                digest = task['project_digest']
+                matches_start = session_project and sha256(session_project.encode()).hexdigest() == digest
+                directory = directory_project or str(Path.cwd())
+                if digest is None:
+                    resolved_project = None
+                elif task.get('worktree_location'):
+                    roots = worktree_roots(session_project if matches_start else directory)
+                    resolved_project = _resume_worktree_project(task, roots)
+                    unavailable_worktree = resolved_project is None
+                elif not matches_start:
+                    resolved_project = next((key for key in _worktree_projects(directory)
+                                             if sha256(key.encode()).hexdigest() == digest), None)
+                unresolved_project = digest is not None and resolved_project is None
+            if active_project != resolved_project or skill_task_id != task_id:
+                if unavailable_worktree:
+                    print('原工作树目录不可用或不在当前仓库清单中。已打开会话历史。')
+                    if session_id := task.get('session_id'):
+                        print(f'要使用该会话的 Skill，请从原项目目录运行 runtime-chat --resume {session_id}。')
+                active_project = resolved_project
+                skill_task_id = task_id
+                available_skills = {}
+                next_skill_check = 0.0
+            while True:
+                check_watched_tasks()
+                open_latest, continue_latest = continue_latest, False
+                startup_resume = resume is not None or open_latest
+                if startup_resume:
+                    raw_prompt = f'/resume {resume or ""}'
+                    resume = None
+                elif queue and task['status'] == 'completed' and not queue.startswith(('/', '$')) and not _REFERENCE.search(queue):
+                    raw_prompt, queue = queue, ''
+                else:
+                    if startup_skill_notice_pending:
+                        startup_skill_notice_pending = False
+                        try:
+                            diagnostics = call_api(skill_scope_path('/runtime/skills/diagnostics'))
+                        except _LOOKUP_ERRORS:
+                            pass
+                        else:
+                            count = len(diagnostics['skill_directories_with_invalid_names'])
+                            if count:
+                                print(f'{count} 个 Skill 目录因名称无效而未加载。用 /doctor 查看路径。', flush=True)
+                            count = len(diagnostics.get('skill_entries_with_invalid_declared_names', ()))
+                            if count:
+                                print(f'{count} 个 Skill 声明名无效。用 /doctor 查看入口文件。', flush=True)
+                            count = len(diagnostics.get('skill_entries_with_invalid_metadata', ()))
+                            if count:
+                                print(f'{count} 个 Skill 因元数据无效而未加载。用 /doctor 查看入口文件。', flush=True)
+                    name = task.get('session_name') if task else pending_session_name
+                    if name and composer.available:
+                        name_limit = max(1, (get_terminal_size().columns - 12) // 4)
+                        if len(name) > name_limit:
+                            name = name[:name_limit - 1] + '…'
+                    label = f'[{name}] 你 > ' if name else '你 > '
+                    raw_prompt = composer.read(label, draft, candidates)
+                    queue = ''
+                prompt = raw_prompt.strip()
+                previous_draft, draft = draft, ''
+                if not prompt:
+                    continue
+                command, *args = prompt.split(maxsplit=1)
+                if command == '/exit' and not args:
+                    return
+                if (task is not None and task['mode'] == 'interactive' and task['status'] == 'output_limit'
+                        and prompt.lower() in ('continue', '继续')):
+                    try:
+                        partial = call_api(f'{path}/partial-response?latest_only=true')
+                        if not partial['available']:
+                            print('最近一次调用没有已保存的截断正文。用 /status 查看任务。')
+                            draft = previous_draft
+                            continue
+                        expected_call = partial['model_call_id']
+                        call_api(f'{path}/continue-output?expected_model_call_id={expected_call}', method='POST')
+                    except _LOOKUP_ERRORS as error:
+                        if isinstance(error, HTTPError) and error.code in (404, 409, 422):
+                            detail = http_error_detail(error)
+                            print((detail if isinstance(detail, str) else '暂时无法续写，请查看 /status。')
+                                  .translate(_TERMINAL_CONTROLS))
+                        elif isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                            raise
+                        else:
+                            print('续写请求结果未确认，请先用 /status 核对当前任务。')
+                        draft = previous_draft
+                        continue
+                    draft = previous_draft
+                    composer.history.append('继续')
+                    opened_history = False
+                    break
+                if command == '/clear' or (command == '/new' and not args):
+                    if command == '/clear' and args:
+                        if task is None or task['mode'] != 'interactive':
+                            print('请先打开要命名的旧会话。')
+                            draft = previous_draft
+                            continue
+                        if not rename_session(path, task, args[0]):
+                            draft = previous_draft
+                            continue
+                        pending_session_name = None
+                    elif command == '/new':
+                        pending_session_name = None
+                    elif task is not None:
+                        pending_session_name = task.get('session_name')
+                    task_id, opened_history = None, False
+                    print('已打开空白对话。')
+                    break
+                if command == '/help' and not args:
+                    for name, description in _COMMANDS.items():
+                        print(f'{name}  {description}')
+                    continue
+                if command == '/status' and not args:
+                    draft = previous_draft
+                    show_status(task, refresh=True)
+                    continue
+                if command == '/memory':
+                    try:
+                        query = memory_query(args[0] if args else '', task_id=task_id, project_key=project_key)
+                        print(format_memories(call_api(query)).translate(_TERMINAL_CONTROLS))
+                    except ValueError:
+                        print(_COMMANDS['/memory'])
+                    except HTTPError as error:
+                        if error.code not in (404, 409, 422):
+                            raise
+                        print('无法查询此范围的记忆，请核对当前任务和筛选条件。')
+                    except (URLError, TimeoutError, ConnectionError):
+                        print('记忆查询连接中断或超时，可再次输入 /memory。')
+                    continue
+                if command == '/tasks':
+                    number = args[0] if args else None
+                    if number is not None and (not number.isascii() or not number.isdecimal() or len(number) > 19
+                                               or not 0 < int(number) < 2**63):
+                        print('请输入有效的任务编号。')
+                        draft = previous_draft
+                        continue
+                    try:
+                        result = call_api(f'/runtime/tasks/{number}' if number is not None else '/runtime/tasks')
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                            if error.code != 404 or number is None:
+                                raise
+                            print('未找到该任务。')
+                        else:
+                            print('暂时无法查询任务，可再次输入 /tasks。')
+                        draft = previous_draft
+                        continue
+                    if number is None:
+                        groups = {'需要处理': [], '进行中': [], '已结束': []}
+                        action_labels = {'confirm_tool': '确认工具结果', 'approve_write': '审批文件覆盖',
+                                         'authorize_tool': '授权工具', 'first_prompt': '等待首次指令',
+                                         'recover': '等待接管'}
+                        for item in result:
+                            action = action_labels.get(item.get('pending_action'))
+                            status = item['status']
+                            if action or status == 'awaiting_user':
+                                group = '需要处理'
+                            elif status in ('running', 'paused'):
+                                group = '进行中'
+                                if item['id'] != task_id:
+                                    watched_tasks.add(item['id'])
+                            else:
+                                group = '已结束'
+                            groups[group].append(f"#{item['id']}  {action or status}  {item['title']}")
+                        for group, rows in groups.items():
+                            if rows:
+                                print(group)
+                                for row in rows:
+                                    print(row.translate(_TERMINAL_CONTROLS))
+                        if not result:
+                            print('暂无后台任务。')
+                        draft = previous_draft
+                        continue
+                    selected = result
+                    current_draft = previous_draft if selected['id'] == task_id else ''
+                    task_id = selected['id']
+                    pending_session_name = None
+                    watched_tasks.discard(task_id)
+                    detached_draft = detached_drafts.pop(task_id, '')
+                    draft = current_draft or detached_draft
+                    opened_history = selected['status'] not in ('completed', 'running')
+                    break
+                if command == '/trace' and not args:
+                    try:
+                        calls = call_api(f'{path}/trace')['tool_calls'] if task is not None else []
+                    except _LOOKUP_ERRORS as error:
+                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                            raise
+                        print('暂时无法查询工具调用，请再次输入 /trace。')
+                        continue
+                    for call in calls:
+                        reason = f" · {call['reason']}" if call['reason'] else ''
+                        print(f"#{call['id']} {call['tool']} {call['status']}{reason}".translate(_TERMINAL_CONTROLS))
+                    if not calls:
+                        print('暂无工具调用。')
+                    continue
+                if command == '/permissions' and not args:
+                    data = call_api(path)['permission'] if task is not None else None
+                    print(json.dumps(data, ensure_ascii=False, indent=2).translate(_TERMINAL_CONTROLS)
+                          if data else '尚未提交任务。')
+                    continue
+                if command == '/learn':
+                    scope = task.get('skill_scope') if task else None
+                    loaded = (scope is None and task and any(artifact.get('loaded_skills') for artifact in task.get('artifacts', ())))
+                    if not args or task is None or (scope not in ('weekly', 'installed') and not loaded) or task['status'] != 'completed':
+                        print('请打开已完成的周报或个人安装 Skill 任务，再用 /learn <长期要求> 提交反馈。')
+                        continue
+                    installed = scope == 'installed' or loaded
+                    project = project_key or input('输入此任务的项目标识，回车取消 > ').strip()
+                    if not project:
+                        draft = prompt
+                        continue
+                    ticket = '' if installed else input('已验收周报的工单编号，回车可稍后补验证材料 > ').strip()
+                    if ticket and (not ticket.isascii() or not ticket.isdecimal() or len(ticket) > 19
+                                   or not 0 < int(ticket) < 2**63):
+                        print('请输入有效的周报工单编号。')
+                        draft = prompt
+                        continue
+                    feedback = {'feedback': args[0], 'task_id': task_id}
+                    if ticket:
+                        feedback['ticket'] = int(ticket)
+                    replies = [item['id'] for item in task.get('artifacts', ()) if item['kind'] in ('runtime_response', 'runtime_file')]
+                    if replies:
+                        selected = input(f'关联回复或已核验文件编号 {replies}，仅供诊断、不读取提及路径；回车跳过 > ').strip()
+                        if selected:
+                            if not selected.isascii() or not selected.isdecimal() or len(selected) > 19 or int(selected) not in replies:
+                                print('请选择上述回复或已核验文件编号。')
+                                draft = prompt
+                                continue
+                            feedback['artifact_id'] = int(selected)
+                    params = urlencode({'source': 'weekly', 'project_key': project})
+                    route = f'/skills/auto-revisions?{params}'
+                    if installed:
+                        if 'artifact_id' not in feedback:
+                            print('个人安装 Skill 反馈必须明确关联原回复或已核验文件；已保留草稿。')
+                            draft = prompt
+                            continue
+                        route = f'/runtime/tasks/{task_id}/skill-revisions'
+                        if loaded:
+                            artifact = next(item for item in task['artifacts'] if item['id'] == feedback['artifact_id'])
+                            versions = list(dict.fromkeys(item['version'] for item in artifact.get('loaded_skills', ())))
+                            if len(versions) > 1:
+                                version = input(f'选择修订版本 {versions} > ').strip()
+                                if version not in versions:
+                                    print('请选择该产物实际加载的 Skill 版本。')
+                                    draft = prompt
+                                    continue
+                                feedback['skill_version'] = version
+                        feedback.pop('task_id')
+                        feedback.update(project_key=project, editable_paths=['SKILL.md'])
+                        print('本次只冻结反馈，允许编辑 SKILL.md；尚不调用模型或发布。参考文件范围请用 revise-skill --installed 明确指定。')
+                    try:
+                        revision = call_api(route, method='POST', body=feedback)
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+                        if isinstance(error, HTTPError) and error.code in (404, 409, 422):
+                            detail = http_error_detail(error)
+                            print((detail if isinstance(detail, str) else '无法提交反馈，请检查项目标识和反馈内容。')
+                                  .translate(_TERMINAL_CONTROLS))
+                        elif not isinstance(error, HTTPError) or error.code == 429 or 500 <= error.code < 600:
+                            command = shell_join((
+                                'PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
+                                *service_options, *(['skill-revisions', '--task-id', str(task_id)] if installed else
+                                                    ['--source', 'weekly', 'skill-revisions', '--project-key', project]),
+                            ))
+                            print(f'反馈提交结果未确认。已保留反馈草稿，请用 {command} 核对修订。'
+                                  .translate(_TERMINAL_CONTROLS))
+                        else:
+                            raise
+                        draft = prompt
+                        continue
+                    print(f"已提交长期反馈，Skill 修订 #{revision['id']}，状态 {revision['status']}。"
+                          .translate(_TERMINAL_CONTROLS))
+                    continue
+                if command == '/skill-manage':
+                    if task is None or task['mode'] != 'interactive':
+                        print('请先打开内置 skill-installer 交互任务。')
+                        continue
+                    try:
+                        if authorize_skill_management(call_api, path, args[0] if args else ''):
+                            opened_history = False
+                            break
+                    except HTTPError as error:
+                        if error.code not in (404, 409, 422) and error.code != 429 and error.code < 500:
+                            raise
+                        if error.code in (404, 409, 422):
+                            detail = http_error_detail(error)
+                            print((detail if isinstance(detail, str) else '请核对任务状态和安装参数。')
+                                  .translate(_TERMINAL_CONTROLS))
+                        else:
+                            print('管理请求结果未确认，请先用 /skill-manage status 查询，不要重复提交。')
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                        print('管理请求结果未确认，请先用 /skill-manage status 查询，不要重复提交。')
+                    draft = previous_draft
+                    continue
+                if command in ('/authorize', '/retry'):
+                    if task is None or task['mode'] != 'interactive':
+                        print('请先打开交互任务。')
+                        continue
+                    try:
+                        if command == '/authorize':
+                            authorize_tool(path, args[0] if args else '')
+                        else:
+                            current = call_api(path) if not args else None
+                            if current is None or current['status'] not in {
+                                'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'
+                            }:
+                                print('当前任务无法用 /retry 重新执行。')
+                                continue
+                            if input('重新执行此任务？[y/N] ').strip().lower() == 'y':
+                                attempt_id = current['attempts'][-1]['id']
+                                call_api(f'{path}/retry?expected_attempt_id={attempt_id}', method='POST')
+                                opened_history = False
+                                break
+                    except HTTPError as error:
+                        if error.code == 429 or 500 <= error.code < 600:
+                            print('重试结果未确认，请先用 /status 核对当前任务。' if command == '/retry'
+                                  else '授权结果未确认，请先用 /permissions 核对当前授权。')
+                            draft = previous_draft
+                            continue
+                        if error.code not in (404, 409, 422):
+                            raise
+                        detail = http_error_detail(error)
+                        print((detail if isinstance(detail, str) else '任务状态或授权范围已变化。')
+                              .translate(_TERMINAL_CONTROLS))
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                        print('重试结果未确认，请先用 /status 核对当前任务。' if command == '/retry'
+                              else '授权结果未确认，请先用 /permissions 核对当前授权。')
+                        draft = previous_draft
+                    continue
+                if command in ('/artifacts', '/export', '/accept', '/resolve', '/approve'):
+                    if task is None:
+                        print('尚未提交任务。')
+                        continue
+                    try:
+                        current = call_api(path)
+                        if command == '/approve':
+                            proposal = current.get('pending_write_approval')
+                            if args:
+                                print('输入 /approve 查看当前待审批的覆盖操作。')
+                                continue
+                            if proposal is None:
+                                print('当前没有待审批的覆盖操作。')
+                                draft = previous_draft
+                                continue
+                            print(f"覆盖文件 {proposal['path']}\n{proposal['diff']}".translate(_TERMINAL_CONTROLS))
+                            decision = input('输入 y 批准、n 拒绝，回车返回 > ').strip().lower()
+                            if decision not in ('y', 'n'):
+                                draft = previous_draft
+                                continue
+                            action = 'approve-write' if decision == 'y' else 'reject-write'
+                            try:
+                                call_api(f"{path}/{action}/{proposal['tool_record_id']}", method='POST')
+                            except (URLError, TimeoutError, ConnectionError) as error:
+                                if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                    raise
+                                print('覆盖审批结果未收到，请再次输入 /approve 核对当前待审批记录。')
+                                draft = previous_draft
+                                continue
+                            if decision == 'n':
+                                print('已拒绝本次覆盖。')
+                                continue
+                            opened_history = False
+                            break
+                        if command == '/resolve':
+                            if args:
+                                print('请输入 /resolve，按提示核实结果。')
+                                continue
+                            pending = current.get('pending_confirmation')
+                            if pending is None:
+                                print('当前没有待确认的工具结果。')
+                                continue
+                            print(json.dumps(pending, ensure_ascii=False, indent=2).translate(_TERMINAL_CONTROLS))
+                            choice = input('核实结果后输入 succeeded、failed 或 cancelled，回车返回 > ').strip()
+                            if not choice:
+                                continue
+                            if choice not in ('succeeded', 'failed', 'cancelled'):
+                                print('处理决定无效。')
+                                continue
+                            try:
+                                call_api(f'{path}/resolve', method='POST', body={
+                                    'resolution': choice, 'tool_record_id': pending['id'],
+                                })
+                            except (URLError, TimeoutError, ConnectionError) as error:
+                                if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                    raise
+                                print('确认结果未收到，请再次输入 /resolve 核对当前待确认记录。')
+                                draft = previous_draft
+                                continue
+                            opened_history = False
+                            break
+                        if command == '/artifacts' and not args:
+                            artifacts = current.get('artifacts', ())
+                            accepted = set(current.get('accepted_artifact_ids', ()))
+                            for item in artifacts:
+                                label = f"#{item['id']}  {item['kind']}  {item['format']}  {item['content_ref']}"
+                                if item['id'] in accepted:
+                                    label += '  已接受'
+                                print(label.translate(_TERMINAL_CONTROLS))
+                            if not artifacts:
+                                print('暂无产物。')
+                            continue
+                        number = args[0] if args else ''
+                        if not number.isascii() or not number.isdecimal() or len(number) > 19:
+                            print('请输入有效的产物编号。')
+                            continue
+                        artifact_path = f'{path}/artifacts/{number}'
+                        if command == '/accept':
+                            try:
+                                call_api(f'{artifact_path}/accept', method='POST')
+                            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+                                if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                    raise
+                                print(f'产物 #{number} 的接受结果未确认，请用 /artifacts 核对。')
+                                continue
+                            print(f'已接受产物 #{number}。')
+                        else:
+                            try:
+                                artifact = call_api(artifact_path)
+                            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+                                if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                    raise
+                                print('暂时无法读取产物，请稍后重试。')
+                                continue
+                            if command == '/export':
+                                destination = Path.home() / 'personal-ai-data' / 'outputs' / 'runtime'
+                                output = export_runtime_artifact(artifact, destination)
+                                print(f'已导出到 {output}'.translate(_TERMINAL_CONTROLS))
+                            else:
+                                print(artifact['content'].translate(_TERMINAL_CONTROLS))
+                    except HTTPError as error:
+                        if error.code not in (404, 409, 422):
+                            raise
+                        detail = http_error_detail(error)
+                        print((detail if isinstance(detail, str) else '无法完成操作。').translate(_TERMINAL_CONTROLS))
+                    except FileExistsError:
+                        print('目标文件已存在，原文件保持原样。可用 runtime-export 的 --destination 指定其他目录。')
+                    except (OSError, ValueError) as error:
+                        print(f'导出失败：{error}'.translate(_TERMINAL_CONTROLS))
+                    continue
+                if command in ('/mcp', '/doctor') and not args:
+                    path = '/runtime' + command
+                    data = call_api(skill_scope_path(path) if command == '/doctor' else path)
+                    output = json.dumps(data, ensure_ascii=False, indent=2)
+                    if command == '/doctor':
+                        output = ''.join(char if char.isprintable() or char == '\n' else json.dumps(char)[1:-1]
+                                         for char in output)
+                    print(output.translate(_TERMINAL_CONTROLS))
+                    if command == '/doctor' and data.get('skill_directories_with_invalid_names'):
+                        print('请重命名这些 Skill 目录，移除尖括号、无效空格或不可打印字符。')
+                    if command == '/doctor' and data.get('skill_entries_with_invalid_declared_names'):
+                        print('请修改这些 SKILL.md 的 name 字段，移除尖括号、无效空格或不可打印字符。')
+                    if command == '/doctor' and data.get('skill_entries_with_invalid_metadata'):
+                        print('请修复这些 SKILL.md 的元数据，再运行 /reload-skills。')
+                    continue
+                if command == '/model':
+                    model_command = prompt
+                    try:
+                        choices = call_api('/runtime/models' if task is None else f'{path}/models')
+                        options = {item['alias']: item for item in choices['models']}
+                        if not options:
+                            print('暂无可切换的模型。')
+                            continue
+                        current = model_alias if task is None and model_alias else choices['current']['alias']
+                        if args:
+                            alias = args[0]
+                        else:
+                            for item in options.values():
+                                marker = '（当前）' if item['alias'] == current else ''
+                                if item.get('supports_tools') is False:
+                                    marker += '（仅聊天）'
+                                print(f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}".translate(_TERMINAL_CONTROLS))
+                            alias = input('输入模型别名，回车取消 > ').strip()
+                            if not alias:
+                                continue
+                        if alias not in options:
+                            print('当前范围内没有这个模型。')
+                            continue
+                        model_command = f'/model {alias}'
+                        if task is None:
+                            model_alias = alias
+                        else:
+                            try:
+                                task['model_selection'] = call_api(f'{path}/model', method='PUT', body={'alias': alias})
+                            except HTTPError as error:
+                                if error.code not in (404, 409, 422):
+                                    raise
+                                detail = http_error_detail(error)
+                                print((detail if isinstance(detail, str) else '当前无法切换模型。').translate(_TERMINAL_CONTROLS))
+                                continue
+                        print(f'下一轮使用 {alias}。')
+                        if composer.available:
+                            show_status(task)
+                        continue
+                    except (URLError, TimeoutError, ConnectionError) as error:
+                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                            raise
+                        print('模型查询或切换结果未确认，输入已保留。请用 /model 核对当前选择。')
+                        draft = model_command
+                        continue
+                if command in ('/skills', '/reload-skills') and not args:
+                    try:
+                        skills = refresh_skills(check_source_updates=command == '/reload-skills')
+                    except _LOOKUP_ERRORS:
+                        print(f'Skill 列表刷新失败，请稍后重试 {command}。')
+                        continue
+                    if unavailable_worktree:
+                        print('原工作树目录不可用，无法列出该会话的 Skill。')
+                        continue
+                    shown = set()
+                    for alias, skill in skill_menu(skills):
+                        if id(skill) in shown:
+                            continue
+                        shown.add(id(skill))
+                        hint = argument_hint(skill)
+                        suffix = ' ' + hint if hint else ''
+                        if skill.get('scope') in _SKILL_SOURCE_SCOPES:
+                            install = ['install-skill', skill['directory']]
+                            install_alias = source_install_alias(skill, alias, skills)
+                            if 'install_alias' in skill or install_alias != skill['alias']:
+                                install.extend(('--alias', install_alias))
+                            label = f'{alias}{suffix}  待导入（{shell_join(install)}）'
+                        else:
+                            label = f"${alias}{suffix}  {skill['version']}"
+                            if update := skill.get('source_entry_update'):
+                                install = ['install-skill', update['directory']]
+                                if update['personal']:
+                                    install.append('--personal')
+                                label += f'  SKILL.md 已更新（{shell_join(install)}）'
+                        if description := skill.get('description'):
+                            description = ' '.join(description.split()).replace('<', '&lt;').replace('>', '&gt;')
+                            label += '  ' + description
+                        print(label.translate(_TERMINAL_CONTROLS))
+                    if not skills:
+                        print('暂无可用 Skill。')
+                    continue
+                if command == '/context' and not args:
+                    if task is None:
+                        print('尚未提交任务。')
+                    else:
+                        print(format_context_usage(task))
+                    continue
+                if command == '/checkpoints' and not args:
+                    if task is None:
+                        print('尚未提交任务。')
+                    else:
+                        try:
+                            checkpoints = call_api(f'{path}/checkpoints')
+                        except _LOOKUP_ERRORS as error:
+                            if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                                raise
+                            print('暂时无法查询压缩检查点，请再次输入 /checkpoints。')
+                            continue
+                        if not checkpoints:
+                            print('暂无上下文压缩检查点。')
+                        for checkpoint in checkpoints:
+                            mode = '手动' if checkpoint['manual'] else '自动'
+                            print(f"#{checkpoint['id']} {mode} · {checkpoint['chars']}字符 · "
+                                  f"{checkpoint['message_count']}条消息 · 到消息#{checkpoint['through_message_id']} · "
+                                  f"{checkpoint['created_at']}")
+                    continue
+                if command == '/compact':
+                    if task is None:
+                        print('尚无可压缩的对话。')
+                        continue
+                    local = args == ['--local']
+                    try:
+                        if local:
+                            result = call_api(f'{path}/compact', method='POST')
+                        else:
+                            body = {'focus': args[0]} if args else {}
+                            result = _request_summary(composer, call_api, path, body)
+                    except HTTPError as error:
+                        if error.code == 429 or 500 <= error.code < 600:
+                            print('压缩结果待确认，请用 /checkpoints 核对。')
+                            continue
+                        if error.code not in (409, 422):
+                            raise
+                        detail = http_error_detail(error)
+                        print((detail if isinstance(detail, str) else '当前无法压缩，请检查摘要重点或任务状态。')
+                              .translate(_TERMINAL_CONTROLS))
+                        continue
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                        print('压缩结果待确认，请用 /checkpoints 核对。')
+                        continue
+                    if result['changed']:
+                        print(f"上下文 {result['chars_before']} → {result['chars_after']} 字符，"
+                              f"压缩工具结果 {result['tool_results_compacted']} 条。")
+                    elif result.get('summary_status') == 'interrupted':
+                        print('已中断摘要，继续使用原上下文。')
+                    elif not local:
+                        reason = result.get('summary_reason')
+                        if reason == 'summary_byte_limit':
+                            print('摘要超过字节上限。可缩小摘要重点后重试。')
+                        elif reason == 'length':
+                            print('摘要达到模型输出上限。可缩小摘要重点后重试。')
+                        elif reason == 'empty_summary':
+                            print('模型返回空摘要。')
+                        elif reason == 'summary_tool_calls':
+                            print('模型提出了工具调用，摘要未生效。')
+                        elif reason == 'incomplete_summary':
+                            print('模型未正常结束摘要，继续使用原上下文。')
+                        else:
+                            print('本次摘要未生效。')
+                    else:
+                        print('无需压缩。')
+                    continue
+                if command == '/resume':
+                    choice = args[0] if args else None
+                    explicit_startup_target = startup_resume and choice not in (None, '--all', '--worktrees')
+                    branch = None
+                    selected_startup_session = False
+                    picker_scope = None
+                    worktree_query = None
+                    try:
+                        if choice in (None, '--all', '--worktrees'):
+                            use_default_picker = choice is None and not open_latest and composer.available
+                            query = {'project_key': [session_project]} if choice is None and session_project else {}
+                            if choice is None and not open_latest and not composer.available:
+                                query = default_picker_query()
+                            if choice == '--all':
+                                picker_scope = 'all_projects'
+                            if choice == '--worktrees':
+                                picker_scope = 'all_worktrees'
+                                worktree_query = query = _worktree_query(directory_project or str(Path.cwd()))
+                                if not query['project_key']:
+                                    print('无法从当前目录找到 Git 工作树。')
+                                    draft = previous_draft
+                                    continue
+                            choice = None
+                            route = '/runtime/sessions'
+                            if query:
+                                route += '?' + urlencode(query, doseq=True)
+                            sessions = None if use_default_picker else call_api(route)
+                            if not sessions and (open_latest or not composer.available):
+                                print('暂无可恢复的交互会话。')
+                                if startup_resume and fork_session:
+                                    raise SystemExit(1)
+                                draft = previous_draft
+                                continue
+                            if open_latest:
+                                choice = str(sessions[0]['session_id'])
+                        elif not (choice.isascii() and choice.isdecimal()):
+                            if len(choice) > 200:
+                                print('会话名称最多 200 个字符。')
+                                if startup_resume:
+                                    raise SystemExit(1)
+                                draft = previous_draft
+                                continue
+                            query = {'name': choice}
+                            if project_key:
+                                query['project_key'] = [project_key]
+                            elif directory_project:
+                                query.update(_worktree_query(directory_project, include_start=True))
+                            matches = call_api('/runtime/sessions?' + urlencode(query, doseq=True))
+                            if len(matches) == 1:
+                                choice = str(matches[0]['session_id'])
+                            elif startup_resume:
+                                search = query.pop('name')
+                                print(f'搜索会话：{search}'.translate(_TERMINAL_CONTROLS))
+                                query['title_contains'] = search
+                                sessions = call_api('/runtime/sessions?' + urlencode(query, doseq=True))
+                                choice = None
+                            else:
+                                if matches:
+                                    ids = '、'.join(str(item['session_id']) for item in matches)
+                                    print(f'有多个同名会话，请用 /resume <ID> 选择。会话 ID 为 {ids}。')
+                                else:
+                                    print('未找到该交互会话。')
+                                draft = previous_draft
+                                continue
+                        if choice is None:
+                            choice = browse_sessions(sessions, query, scope=picker_scope, worktree_query=worktree_query,
+                                                     plain_search=startup_resume and 'title_contains' in query)
+                            if not choice:
+                                draft = previous_draft
+                                continue
+                        selected_startup_session = startup_resume
+                        if not choice.isascii() or not choice.isdecimal() or len(choice) > 19:
+                            print('请输入有效的会话 ID。')
+                            if selected_startup_session:
+                                raise SystemExit(1)
+                            draft = previous_draft
+                            continue
+                        history = call_api(f'/runtime/sessions/{choice}')
+                        startup_fork = startup_resume and fork_session
+                        if open_latest:
+                            source_task = call_api(f"/runtime/tasks/{history['task_id']}")
+                            if (source_task['status'] == 'running' and source_task.get('chat_detached')
+                                    and not source_task.get('recovery_required')):
+                                print(f"最近会话 #{history['task_id']} 正在后台运行。请打开聊天并用 /tasks {history['task_id']} 接管。")
+                                raise SystemExit(1)
+                        if startup_fork:
+                            fork_session = False
+                            branch_options = {'name': pending_session_name} if pending_session_name else {}
+                            branch_options['source_session_id'] = history['session_id']
+                            pending_session_name = None
+                            branch = create_branch(history['task_id'], branch_options)
+                            if branch is None:
+                                raise SystemExit(1)
+                            history = call_api(f"/runtime/sessions/{branch['session_id']}")
+                        selected_task = (source_task if open_latest and branch is None
+                                         else call_api(f"/runtime/tasks/{history['task_id']}"))
+                        current_session = history.get('current_session_id')
+                        historical = current_session is not None and current_session != history['session_id']
+                        attach_live = (not historical and selected_task['status'] == 'running'
+                                       and selected_task.get('chat_detached')
+                                       and not selected_task.get('recovery_required'))
+                        if attach_live and (not composer.available or (startup_resume and (model_alias or pending_session_name))):
+                            print(f"会话 #{history['task_id']} 正在后台运行。请在交互终端用 /tasks {history['task_id']} 接管。")
+                            if startup_resume:
+                                raise SystemExit(1)
+                            draft = previous_draft
+                            continue
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
+                        if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
+                            if error.code != 404 or choice is None:
+                                raise
+                        if branch is not None:
+                            branch_session = branch['session_id']
+                            print(f'已创建分支会话 #{branch_session}，请用 /resume {branch_session} 打开。')
+                            raise SystemExit(1) from None
+                        elif isinstance(error, HTTPError) and error.code == 404:
+                            print('未找到该交互会话。')
+                            if explicit_startup_target or open_latest or selected_startup_session:
+                                raise SystemExit(1)
+                        else:
+                            if explicit_startup_target or open_latest or selected_startup_session:
+                                print('暂时无法查询会话，请重试原启动命令。')
+                                raise SystemExit(1) from None
+                            print('暂时无法查询会话，可再次输入 /resume。')
+                        draft = previous_draft
+                        continue
+                    if startup_resume and pending_session_name and branch is None and not historical:
+                        if not rename_session(f"/runtime/tasks/{history['task_id']}", selected_task, pending_session_name):
+                            raise SystemExit(1)
+                    if branch is not None:
+                        print(f"已打开分支会话 #{branch['session_id']}，原会话 #{branch['source_session_id']}。")
+                    resume_messages = history['messages']
+                    if not historical and 'resume_messages' in history:
+                        print('对话已压缩。')
+                        resume_messages = history['resume_messages']
+                    for message in resume_messages:
+                        speaker = _history_speaker(message)
+                        print(f"{speaker} > {message['content']}".translate(_TERMINAL_CONTROLS))
+                    if historical:
+                        print(f"执行会话 #{history['session_id']} 已结束，仅可查看。"
+                              f"可用 /resume {current_session} 恢复当前会话，"
+                              f"或用 runtime-chat --resume {history['session_id']} --fork-session 创建分支。")
+                        if startup_resume:
+                            raise SystemExit(1)
+                        draft = previous_draft
+                        continue
+                    load_input_history(history)
+                    if history['task_id'] == task_id:
+                        draft = previous_draft
+                    task_id, opened_history = history['task_id'], not attach_live
+                    pending_session_name = None
+                    resumed_task = selected_task
+                    if attach_live:
+                        watched_tasks.discard(task_id)
+                        detached_draft = detached_drafts.pop(task_id, '')
+                        draft = draft or detached_draft
+                    break
+                if task is not None and task['mode'] == 'background':
+                    print('当前查看后台任务。用 /new 打开对话或 /tasks 切换任务。')
+                    continue
+                if command == '/rename':
+                    draft = previous_draft
+                    if task is None:
+                        print('请先打开已有会话。')
+                        continue
+                    rename_session(path, task, args[0] if args else None)
+                    continue
+                if command in ('/branch', '/fork'):
+                    if task is None:
+                        print('请先打开含已完成回复的对话。')
+                        continue
+                    body = {}
+                    argument = args[0] if args else ''
+                    if command == '/branch':
+                        if argument:
+                            body['name'] = argument
+                    elif argument.isascii() and argument.isdecimal():
+                        if len(argument) > 19 or not 0 < int(argument) < 2**63:
+                            print('请输入有效的产物编号。')
+                            continue
+                        body['artifact_id'] = int(argument)
+                    else:
+                        body['background'] = True
+                        if argument:
+                            body['prompt'] = argument
+                    if 'artifact_id' not in body:
+                        source_session = task.get('session_id')
+                        if source_session is None:
+                            print('当前会话没有可用于分支的完整回复。')
+                            draft = previous_draft
+                            continue
+                        body['source_session_id'] = source_session
+                    branch = create_branch(task_id, body)
+                    if branch is None:
+                        draft = previous_draft
+                        continue
+                    if body.get('background'):
+                        number = branch['task_id']
+                        if argument:
+                            watched_tasks.add(number)
+                        status = '已提交' if argument else '等待首次指令'
+                        print(f'后台分支 #{number} {status}。用 /tasks {number} 打开。')
+                        draft = previous_draft
+                        continue
+                    task_id, opened_history = branch['task_id'], True
+                    print(f"已打开分支会话 #{branch['session_id']}，原会话 #{branch['source_session_id']}。")
+                    break
+                slash_skill = (command.startswith('/') and command not in _COMMANDS
+                               and ('/' not in command[1:] or ':' in command))
+                if command.startswith('$') or slash_skill:
+                    prompt = raw_prompt
+                    alias = command[1:]
+                    if unresolved_project and not unavailable_worktree:
+                        print('请从原项目启动 CLI，或指定原会话的 --project-key 后再使用 Skill。')
+                        draft = prompt
+                        continue
+                    try:
+                        skills = refresh_skills()
+                    except _LOOKUP_ERRORS:
+                        print('暂时无法读取 Skill 列表，草稿已保留。')
+                        draft = prompt
+                        continue
+                    if unavailable_worktree:
+                        print('原工作树目录不可用，无法调用该会话的 Skill。')
+                        draft = prompt
+                        continue
+                    choice = skills.get(alias)
+                    if choice is None or (not args and choice.get('scope') not in {'installed', *_SKILL_SOURCE_SCOPES}):
+                        print('请输入可用的 Skill 和任务说明。输入 /skills 查看列表。')
+                        draft = prompt
+                        continue
+                    skill_prompt = args[0] if args else command
+                    if args and choice.get('scope') in {'installed', *_SKILL_SOURCE_SCOPES}:
+                        skill_prompt = raw_prompt.split(maxsplit=1)[1]
+                    references = confirm_references(skill_prompt, task, model_alias)
+                    if references is None:
+                        draft = prompt
+                        continue
+                    if choice.get('scope') in _SKILL_SOURCE_SCOPES:
+                        directory = choice['directory']
+                        print(f'首次调用将导入外部 Skill {directory}。'.translate(_TERMINAL_CONTROLS))
+                        if input('确认导入并提交任务？[y/N] ').strip().lower() != 'y':
+                            draft = prompt
+                            continue
+                        if not skill_worktree_available():
+                            print('原工作树目录不可用，无法导入该会话的 Skill。')
+                            draft = prompt
+                            continue
+                        install_alias = source_install_alias(choice, alias, skills)
+                        install_request = {'directory': directory, 'alias': install_alias, 'for_invocation': True}
+                        if entry_sha256 := choice.get('entry_sha256'):
+                            install_request['expected_entry_sha256'] = entry_sha256
+                        next_skill_check = 0.0
+                        try:
+                            installed = call_api('/skill-library/local', method='POST', body=install_request)
+                        except HTTPError as error:
+                            if error.code in (404, 409, 422):
+                                detail = http_error_detail(error)
+                                print((detail if isinstance(detail, str) else '无法导入 Skill。').translate(_TERMINAL_CONTROLS))
+                            else:
+                                print('导入结果未确认，请先用 /skills 核对。')
+                            draft = prompt
+                            continue
+                        except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                            print('导入结果未确认，请先用 /skills 核对。')
+                            draft = prompt
+                            continue
+                        choice = {'scope': 'installed', 'version': installed['version']}
+                    if not skill_worktree_available():
+                        print('原工作树目录不可用，无法提交该会话的 Skill 任务。')
+                        draft = prompt
+                        continue
+                    body = {'prompt': skill_prompt, 'skill_scope': choice.get('scope', alias),
+                            'skill_version': choice['version'], **references}
+                    if not args:
+                        body['skill_no_arguments'] = True
+                    if task_id is not None:
+                        body['previous_task_id'] = task_id
+                    elif model_alias:
+                        body['model_alias'] = model_alias
+                    if active_project:
+                        body['project_key'] = active_project
+                    if pending_session_name:
+                        body['session_name'] = pending_session_name
+                    try:
+                        task_id = call_api('/runtime/tasks', method='POST', body=body)['task_id']
+                        pending_session_name = None
+                    except HTTPError as error:
+                        if error.code in (404, 409, 422):
+                            detail = http_error_detail(error)
+                            print((detail if isinstance(detail, str) else '无法提交 Skill 任务。').translate(_TERMINAL_CONTROLS))
+                        else:
+                            print(f'提交结果未确认（HTTP {error.code}）。草稿已保留，请先用 /resume 核对会话记录。')
+                        draft = prompt
+                        continue
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                        print('提交结果未确认。草稿已保留，请先用 /resume 核对会话记录。')
+                        draft = prompt
+                        continue
+                    opened_history = False
+                    break
+                user_input = prompt
+                if command == '/revise':
+                    if task is None or not task.get('artifacts') or not args:
+                        print('请先生成产物，再用 /revise <修改意见> 提交反馈。')
+                        continue
+                    prompt = '请按这次反馈修订当前产物并给出完整版本：\n' + args[0]
+                elif command.startswith('/') and '/' not in command[1:]:
+                    print('命令或参数无效。输入 /help 查看可用命令。')
+                    continue
+                references = confirm_references(prompt, task, model_alias)
+                if references is None:
+                    draft = user_input
+                    continue
+                try:
+                    body = {'prompt': prompt} | references
+                    if task is None:
+                        if model_alias:
+                            body['model_alias'] = model_alias
+                        if session_project:
+                            body['project_key'] = session_project
+                        if pending_session_name:
+                            body['session_name'] = pending_session_name
+                        task_id = call_api('/runtime/tasks', method='POST', body=body)['task_id']
+                        pending_session_name = None
+                    else:
+                        followup_states = ('completed', 'interrupted', 'context_limit')
+                        if task['status'] not in followup_states and call_api(path)['status'] not in followup_states:
+                            print(f'任务 #{task_id} 尚不能追问。用 /status 查看当前状态。')
+                            draft = user_input
+                            continue
+                        call_api(f'{path}/followup', method='POST', body=body)
+                        next_skill_check = 0.0
+                        composer.history.append(user_input.translate(_TERMINAL_CONTROLS))
+                except HTTPError as error:
+                    if error.code in (404, 409, 422):
+                        detail = http_error_detail(error)
+                        print((detail if isinstance(detail, str) else '无法提交消息。').translate(_TERMINAL_CONTROLS))
+                    else:
+                        print(f'提交结果未确认（HTTP {error.code}）。草稿已保留，请先用 /resume 核对会话记录。')
+                    draft = user_input
+                    continue
+                except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                    print('提交结果未确认。草稿已保留，请先用 /resume 核对会话记录。')
+                    draft = user_input
+                    continue
+                opened_history = False
+                break
+    except (EOFError, KeyboardInterrupt):
+        print()

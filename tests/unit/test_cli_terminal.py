@@ -1,0 +1,76 @@
+from io import StringIO
+import os
+import pty
+from threading import Thread
+
+from personal_ai.interfaces.cli import terminal
+
+
+def test_composer_reads_fragmented_bracketed_paste_and_utf8_from_pty(monkeypatch):
+    master, slave = pty.openpty()
+    with os.fdopen(master, 'rb', buffering=0) as output, os.fdopen(slave, 'rb', buffering=0) as keyboard:
+        monkeypatch.setattr(terminal.sys, 'stdin', keyboard)
+        monkeypatch.setattr(terminal.Composer, 'available', True)
+        composer = terminal.Composer()
+        with composer.active():
+            os.write(output.fileno(), b'\x1b[20')
+            writer = Thread(target=os.write, args=(output.fileno(), '0~第一行\n\x02\x1b[D第二行\x1b[201~\n'.encode()))
+            # Force the first escape sequence to span two terminal reads.
+            real_read = os.read
+
+            def read(fd, size):
+                data = real_read(fd, size)
+                if data == b'\x1b[20':
+                    writer.start()
+                return data
+
+            monkeypatch.setattr(terminal.os, 'read', read)
+            for _ in range(80):
+                key = composer.key(0.2)
+                assert key is not None
+                if key == 'enter':
+                    break
+                composer.edit(key)
+            else:
+                raise AssertionError('缺少提交键')
+            writer.join(timeout=1)
+        assert composer.text == '第一行\n[D第二行'
+
+
+def test_completion_hint_is_displayed_but_tab_inserts_only_skill_name(monkeypatch):
+    open_stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', open_stdout)
+    monkeypatch.setattr(open_stdout, 'fileno', lambda: 1)
+    monkeypatch.setattr(terminal.os, 'get_terminal_size', lambda _: os.terminal_size((80, 24)))
+    composer = terminal.Composer()
+    composer.matches = [('$reader ', 8, '[文件] [格式]')]
+    composer.render('你 > ')
+    assert '$reader [文件] [格式]' in open_stdout.getvalue()
+    composer.edit('tab')
+    assert (composer.text, composer.cursor) == ('$reader ', 8)
+
+
+def test_idle_completion_refresh_redraws_before_tab_can_select_changed_skill(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(terminal.os, 'get_terminal_size', lambda _: os.terminal_size((80, 24)))
+    monkeypatch.setattr(terminal.sys.stdout, 'fileno', lambda: 1)
+    composer = terminal.Composer()
+    options = [('/read-old ', 10, '旧说明')]
+    keys = iter([None, 'tab', 'enter'])
+
+    def key(_timeout):
+        event = next(keys)
+        if event is None:
+            assert '/read-old 旧说明' in capsys.readouterr().out
+            options[:] = [('/read-new ', 10, '新说明')]
+        if event == 'tab':
+            refreshed = capsys.readouterr().out
+            assert '\r\x1b[2K\x1b[J' in refreshed
+            assert '/read-new 新说明' in refreshed
+        return event
+
+    monkeypatch.setattr(composer, 'key', key)
+    assert composer.read('你 > ', '/read', lambda _: options) == '/read-new '

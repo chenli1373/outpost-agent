@@ -1,0 +1,427 @@
+import asyncio
+from contextlib import suppress
+from copy import copy
+import json
+import os
+from pathlib import Path
+import re
+import signal
+from time import monotonic
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ...domain.usage import TokenUsage
+from ...runtime.context import ContextBudget, ContextLimit
+from ...persistence.database import StateConflict, Store
+
+ROOT = Path(__file__).resolve().parents[4]
+# An edit can carry two 256 KiB strings, each expanded up to sixfold by JSON escaping.
+PI_FRAME_LIMIT = 4 * 1024 * 1024
+PI_CALL_TIMEOUT = 180
+PI_THINKING_CHANGED = '冻结的评测推理级别已变化，请恢复原配置后续跑'
+PI_SETTINGS = {'retry': {'provider': {'maxRetries': 0}}, 'cacheWarming': 'off', 'transport': 'sse'}
+PI_SETTINGS_ERROR = '请将 Pi 的 settings.json 配置为关闭 provider 重试和缓存预热，并使用 SSE 传输'
+PI_AUTH_ERROR = '模型服务鉴权失败（HTTP 401）；请检查当前供应商的 API 密钥'
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, message, *, reason='failed', tokens=None, tokens_partial=False, token_usage=None, partial_text=None):
+        super().__init__(message)
+        self.reason = reason
+        self.partial_text = partial_text
+        self.tokens = tokens
+        self.tokens_partial = tokens_partial
+        self.token_usage = TokenUsage.model_validate(token_usage) if token_usage is not None else None
+
+
+def _provider_failure(record):
+    code = record['error']
+    usage = {key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record}
+    if code == 'provider_authentication':
+        return WorkerError(PI_AUTH_ERROR, reason=code, **usage)
+    messages = {
+        'provider_error': '模型请求失败，Pi 未提供 HTTP 状态码',
+        'provider_connection': '模型服务连接失败或响应流中断',
+        'provider_timeout': '模型服务客户端请求超时',
+        'provider_quota_exhausted': '模型供应商额度已耗尽',
+        'provider_overloaded': '模型服务在响应流中报告过载',
+        'provider_protocol': '模型协议状态错误，请重新建立会话并核对工具调用 ID',
+        'provider_context_limit': '模型服务拒绝了超出上下文上限的请求',
+    }
+    if code in messages:
+        return WorkerError(messages[code], reason=code, **usage)
+    if match := re.fullmatch(r'provider_http_([45][0-9]{2})', code):
+        return WorkerError(f'模型服务返回 HTTP {match[1]}', reason=code, **usage)
+
+
+class WorkerResult(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: str = Field(min_length=1, max_length=100_000)
+    tokens: int | None = Field(default=None, gt=0, strict=True)
+    tokens_partial: bool = False
+    token_usage: TokenUsage | None = None
+
+
+
+def _output_limit(record):
+    partial = record.get('partial_text')
+    if partial is not None:
+        partial = WorkerResult(text=partial).text if partial != '' else None
+    return WorkerError('Pi reached the model output limit without completing the artifact',
+                       reason='output_limit', tokens=record['tokens'], tokens_partial=record['tokens_partial'],
+                       token_usage=record.get('token_usage'), partial_text=partial)
+
+
+class PiRunner:
+    def __init__(self, state: Path, provider: str, model: str, key: tuple[str, str] | None, *,
+                 session_cwd: Path | None = None, replay_shell: bool = False, expected_thinking_level: str | None = None,
+                 agent_dir: Path | None = None, default_thinking_level: str | None = None):
+        self.state = state
+        self.session_cwd = session_cwd
+        self.replay_shell = replay_shell
+        self.expected_thinking_level = expected_thinking_level
+        self.provider = provider
+        self.model = model
+        self.key = key
+        self.agent_dir = agent_dir or state / 'pi'
+        self.default_thinking_level = default_thinking_level
+
+    def for_evaluation(self, thinking_level):
+        runner = copy(self)
+        runner.expected_thinking_level = thinking_level
+        return runner
+
+    async def __call__(self, prompt: str) -> str:
+        return (await self.run(prompt)).text
+
+    async def run(self, prompt, on_dispatch=None, *, extra_env=None, on_event=None):
+        stdout = await self.exchange({'prompt': prompt}, on_dispatch, extra_env=extra_env, on_event=on_event)
+        records = [line for line in stdout.splitlines() if line.strip()]
+        if not records:
+            raise WorkerError('Pi returned no structured result')
+        return WorkerResult.model_validate_json(records[-1])
+
+    async def open_session(self, *, extra_env=None):
+        return PiSession(self, self._prepare_environment(extra_env))
+
+    async def budget(self, *, switch_to=None):
+        request = {'probe': True}
+        if switch_to is not None:
+            request['switch_to'] = switch_to
+        model = json.loads(await self.exchange(request))['model']
+        if (not model or (model['provider'], model['id']) != (self.provider, switch_to or self.model)
+                or model['context_window'] <= 0 or model['output_reserve'] <= 0):
+            raise WorkerError('Configured Pi model context limits are unavailable')
+        return ContextBudget(model['context_window'], model['output_reserve'], model['thinking_level'])
+
+    async def exchange(self, request, on_dispatch=None, *, extra_env=None, on_event=None):
+        bin_dir = ROOT / 'node_modules/.bin'
+        env = self._prepare_environment(extra_env)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                bin_dir / 'node', ROOT / 'src/pi/adapter.mts', cwd=self.state, env=env,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=PI_FRAME_LIMIT,
+            )
+        except OSError as error:
+            raise WorkerError('Cannot start the local Pi adapter; check npm dependencies') from error
+
+        return await self._exchange_process(process, request, on_dispatch, on_event)
+
+    def _prepare_environment(self, extra_env=None):
+        bin_dir = ROOT / 'node_modules/.bin'
+        settings = self.agent_dir / 'settings.json'
+        try:
+            settings.parent.mkdir(mode=0o700, exist_ok=True)
+            try:
+                with settings.open('x', encoding='utf-8') as stream:
+                    config = PI_SETTINGS.copy()
+                    if self.default_thinking_level is not None:
+                        config['defaultThinkingLevel'] = self.default_thinking_level
+                    json.dump(config, stream)
+            except FileExistsError:
+                pass
+            with settings.open(encoding='utf-8') as stream:
+                config = json.load(stream)
+            retries = config['retry']['provider']['maxRetries']
+            if (type(retries) is not int or retries != 0 or config['cacheWarming'] != 'off'
+                    or config['transport'] != 'sse'):
+                raise ValueError(PI_SETTINGS_ERROR)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise WorkerError(PI_SETTINGS_ERROR, reason='pi_settings') from error
+        env = {
+            'PATH': f'{bin_dir}{os.pathsep}{os.defpath}',
+            'HOME': str(self.state), 'PI_CODING_AGENT_DIR': str(self.agent_dir),
+            'PI_OFFLINE': '1', 'PI_TELEMETRY': '0',
+            'PERSONAL_AI_PROVIDER': self.provider, 'PERSONAL_AI_MODEL': self.model,
+        }
+        if self.key:
+            env[self.key[0]] = self.key[1]
+        if self.default_thinking_level is not None:
+            env['PERSONAL_AI_THINKING_LEVEL'] = self.default_thinking_level
+        if self.expected_thinking_level is not None:
+            env['PERSONAL_AI_EXPECTED_THINKING_LEVEL'] = self.expected_thinking_level
+        if self.replay_shell:
+            env['PERSONAL_AI_REPLAY_SHELL'] = '1'
+        if extra_env:
+            env.update({key: str(value) for key, value in extra_env.items()})
+        return env
+
+    async def _exchange_process(self, process, request, on_dispatch, on_event):
+
+        stopping = False
+
+        async def communicate():
+            try:
+                process.stdin.write(json.dumps(request).encode() + b'\n')
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                # Exit status below is the source of truth for a child that closed early.
+                pass
+            blocked = None
+
+            async def read_frame():
+                nonlocal blocked
+                try:
+                    return await process.stdout.readline()
+                except ValueError:
+                    blocked = blocked or WorkerError('Pi 输出帧超过大小上限')
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+                    await process.stdout.read()
+                    return b''
+
+            async def read_output():
+                nonlocal blocked
+                first = await read_frame()
+                if first == b'{"ready_to_dispatch":true}\n':
+                    first = b''
+                    if not stopping:
+                        try:
+                            if on_dispatch is not None:
+                                on_dispatch()
+                        except Exception as error:
+                            blocked = error
+                            process.stdin.close()
+                        else:
+                            process.stdin.write(b'{"dispatch":true}\n')
+                if on_event is None:
+                    return first + await process.stdout.read()
+                output = bytearray()
+                line = first or await read_frame()
+                while line:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        record = {}
+                    if 'event' in record:
+                        if not stopping and blocked is None:
+                            try:
+                                on_event(record['event'])
+                            except Exception as error:
+                                blocked = error
+                                with suppress(ProcessLookupError):
+                                    process.terminate()
+                    else:
+                        output.extend(line)
+                    line = await read_frame()
+                return bytes(output)
+
+            stdout, _ = await asyncio.gather(read_output(), process.stderr.read())
+            await process.wait()
+            if blocked is not None and not stopping:
+                raise blocked
+            return stdout
+
+        exchange = asyncio.create_task(communicate())
+        try:
+            stdout = await asyncio.wait_for(asyncio.shield(exchange), PI_CALL_TIMEOUT)
+        except (asyncio.CancelledError, TimeoutError) as error:
+            stopping = True
+            if process.returncode is None:
+                process.terminate()
+            try:
+                stdout = await asyncio.wait_for(asyncio.shield(exchange), 2)
+            except TimeoutError:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout = await exchange
+            if isinstance(error, TimeoutError):
+                raise WorkerError('Pi exceeded the per-call time limit', reason='timeout') from error
+            raise
+        finally:
+            process.stdin.close()
+        records = [line for line in stdout.splitlines() if line.strip()]
+        last = records[-1] if records else b''
+        if process.returncode:
+            if last.startswith(b'{"error":"provider_'):
+                if failure := _provider_failure(json.loads(last)):
+                    raise failure
+            if last == b'{"error":"thinking_level_changed"}':
+                raise StateConflict(PI_THINKING_CHANGED)
+            if last == b'{"error":"context_limit"}':
+                raise ContextLimit('Model request')
+            if last.startswith(b'{"error":"worker_incomplete",'):
+                record = json.loads(last)
+                raise WorkerError('Pi did not complete; check the configured provider and model',
+                                  **{key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record})
+            if last.startswith(b'{"error":"output_limit",'):
+                raise _output_limit(json.loads(last))
+            raise WorkerError('Pi did not complete; check the configured provider and model')
+        return b'\n'.join(records)
+
+
+class PiSession:
+    """A short-lived in-process Pi session shared by sequential model turns."""
+
+    def __init__(self, runner: PiRunner, env):
+        self.runner = runner
+        self.env = env
+        self.process = None
+        self._stderr_task = None
+        self.closed = False
+
+    async def _start(self):
+        if self.process is not None:
+            return
+        bin_dir = ROOT / 'node_modules/.bin'
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                bin_dir / 'node', ROOT / 'src/pi/session-adapter.mts',
+                cwd=self.runner.session_cwd or self.runner.state, env=self.env,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=PI_FRAME_LIMIT,
+            )
+            self._stderr_task = asyncio.create_task(self.process.stderr.read())
+        except OSError as error:
+            raise WorkerError('Cannot start the local Pi session adapter; check npm dependencies') from error
+
+    async def run(self, prompt, on_dispatch=None, *, on_event=None):
+        if self.closed:
+            raise WorkerError('Pi session is closed', reason='session_closed')
+        await self._start()
+        process = self.process
+        try:
+            async with asyncio.timeout(PI_CALL_TIMEOUT):
+                process.stdin.write(json.dumps({'prompt': prompt, 'enable_tools': bool(
+                    self.env.get('PERSONAL_AI_TOOL_PORT'))}).encode() + b'\n')
+                await process.stdin.drain()
+                while True:
+                    line = await process.stdout.readline()
+                    if not line:
+                        raise WorkerError('Pi session closed before completing the request')
+                    record = json.loads(line)
+                    if record.get('ready_to_dispatch'):
+                        if on_dispatch is not None:
+                            on_dispatch()
+                        process.stdin.write(b'{"dispatch":true}\n')
+                        await process.stdin.drain()
+                    elif 'event' in record:
+                        if on_event is not None:
+                            on_event(record['event'])
+                    elif 'error' in record:
+                        if failure := _provider_failure(record):
+                            raise failure
+                        if record['error'] == 'thinking_level_changed':
+                            raise StateConflict(PI_THINKING_CHANGED)
+                        if record['error'] == 'context_limit':
+                            raise ContextLimit('Model request')
+                        if record['error'] == 'output_limit':
+                            raise _output_limit(record)
+                        raise WorkerError(str(record['error']),
+                                          **{key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record})
+                    elif 'text' in record:
+                        return WorkerResult.model_validate(record)
+        except asyncio.CancelledError:
+            await self.close()
+            raise
+        except TimeoutError as error:
+            await self.close()
+            raise WorkerError('Pi exceeded the per-call time limit', reason='timeout') from error
+
+    async def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        process = self.process
+        if process is None:
+            return
+        try:
+            if process.returncode is None:
+                process.stdin.write(b'{"close":true}\n')
+                await process.stdin.drain()
+                process.stdin.close()
+                await asyncio.wait_for(process.wait(), 2)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            if process.returncode is None:
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except TimeoutError:
+                if process.returncode is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+        if self._stderr_task is not None:
+            stderr_task, self._stderr_task = self._stderr_task, None
+            try:
+                await asyncio.wait_for(asyncio.shield(stderr_task), 2)
+            except TimeoutError:
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+
+
+async def authorized_call(runner, prompt, before_dispatch):
+    if isinstance(runner, PiRunner):
+        return (await runner.run(prompt, before_dispatch)).text
+    before_dispatch()
+    return await runner(prompt)
+
+
+async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
+                        dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None,
+                        authorize_in_transaction=None, validate_result=None):
+    call_id = started = None
+    reason, tokens, tokens_partial = 'failed', None, False
+    token_usage = None
+
+    def dispatch():
+        nonlocal call_id, started
+        authorize()
+        started = monotonic()
+        call_id = store.start_call(kind, owner, attempt, arm, model, stage, budget=dispatch_budget,
+                                   automatic=automatic, authorize=authorize_in_transaction)
+
+    try:
+        if isinstance(runner, PiRunner):
+            result = await runner.run(prompt, dispatch)
+            text = result.text
+            tokens, tokens_partial = result.tokens, result.tokens_partial
+            token_usage = result.token_usage
+        else:
+            dispatch()
+            text = await runner(prompt)
+        if validate_result is not None:
+            validate_result()
+        reason = 'completed'
+        return text
+    except asyncio.CancelledError:
+        reason = 'cancelled'
+        raise
+    except WorkerError as error:
+        reason = error.reason
+        tokens, tokens_partial = error.tokens, error.tokens_partial
+        token_usage = error.token_usage
+        raise
+    finally:
+        if call_id is not None:
+            persist = None
+            if reason == 'completed' and save_result is not None:
+                persist = lambda db: save_result(db, text)
+            elif reason == 'cancelled':
+                persist = save_cancelled
+            store.finish_call(call_id, reason, tokens, round(monotonic() - started, 3),
+                              tokens_partial=tokens_partial, token_usage=token_usage, save_result=persist)
+
+

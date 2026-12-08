@@ -1,0 +1,17 @@
+{
+  "repository": "vercel-labs/skills",
+  "path": "skills/find-skills",
+  "commit": "6de9f49a6025650df82d05dabae7a0a5c3f254ad",
+  "license": "MIT",
+  "retrieved_at": "2026-12-01",
+  "upstream_sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
+  "license_sha256": "661142e53c313d2bb5e1b055f5c0a39001450ff1b5e27b89dc4bc7de9a6352ca",
+  "adapted": true,
+  "changes": [
+    "中文提示",
+    "核对当前安装库与用户提供的本地材料",
+    "热度仅辅助判断，不复制示例数字",
+    "明确选择后交统一安装入口",
+    "禁用上游全局安装、批量更新和自动初始化"
+  ]
+}

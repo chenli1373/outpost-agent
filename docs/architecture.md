@@ -1,0 +1,288 @@
+# Personal AI 最终架构基线
+
+本文规定 Personal AI 在 V4 及后续版本中逐步演进的代码组织方式。它不是把目录机械改成某个现有 Agent 的样子，而是吸收 Codex、Claude Code、Linger、Hermes Agent 和 Pi 中与本项目需求相符的职责边界。
+
+本文说明模块职责、依赖方向和迁移顺序，包含后续版本的目标设计。当前用户入口与使用方式见 [README](../README.md)，已经完成的代码迁移见本文的「当前代码迁移映射」。
+
+## 设计原则
+
+### 1. 一个 Core，多种入口
+
+CLI、FastAPI、本地后台调度和未来前端都只负责接收输入、查询状态和展示结果。任务状态、Runtime、权限、Skill、评测和恢复由同一套 Python Core 负责。
+
+这借鉴了 Codex 的长期运行 Core 与薄客户端思路，但不复制 Codex 的会话协议或客户端功能。Personal AI 仍然是单机、单用户、SQLite 和 Pi 适配器架构。
+
+### 2. 控制平面和执行平面分离
+
+```text
+接口层
+  -> 应用服务
+    -> 业务工作流
+      -> Runtime / Agent Role
+        -> Policy
+          -> Capability Adapter
+            -> Pi / MCP / 本地能力
+```
+
+- 控制平面：Task、Attempt、授权、预算、审批、恢复、Skill 版本和用户反馈。
+- 执行平面：模型回合、上下文构造、工具调用和结果接收。
+- 模型只能提出动作，不能自行授权、发布 Skill、修改评分器或扩大任务范围。
+
+### 3. 相邻能力一起设计
+
+研究某个功能时，必须同时检查同一机制下的相邻能力。例如研究上下文压缩时，还要检查工具结果、旧中间状态、元数据、事件和可回溯引用的压缩方式；研究后台任务时，还要检查取消、暂停、恢复、确认和资源释放。
+
+不能只复制一个孤立功能。每项重要设计都要记录采用、拒绝和原因，避免把某个 Agent 的局部实现误认为适合本项目的完整方案。
+
+### 4. 一个主 Skill 承载完整 SOP
+
+Skill 是按需加载的任务工作流，不是权限声明，也不是把一个流程拆成大量微型规则。一个任务类型使用一个主 Skill，必要的参考资料作为资源；工具权限、预算和安全规则由 Policy 独立管理。
+
+### 5. 原始记录和模型视图分离
+
+SQLite 中的输入、消息、工具结果和事件是审计记录，不能因为上下文压缩而被覆盖。Runtime 可以为模型构造压缩视图，但必须记录压缩事件、保留必要摘要和原始引用。
+
+## 最终目录
+
+目标目录如下。迁移期间可以暂时保留旧路径，但新功能不得继续扩大旧模块的职责。
+
+```text
+src/personal_ai/
+├── domain/                    # 不依赖数据库、模型或网络的领域对象
+│   ├── task.py                # Task、Attempt 和状态转换
+│   ├── session.py             # Session、Message
+│   ├── calls.py               # ModelCall、ToolCall、ToolResult
+│   ├── artifacts.py           # 产物引用和版本
+│   └── events.py              # 领域事件类型
+│
+├── application/               # 面向用例的服务编排
+│   ├── task_service.py
+│   ├── runtime_service.py
+│   ├── intake.py              # 输入接收
+│   ├── feedback_service.py
+│   ├── evaluation_service.py
+│   └── repair_service.py
+│
+├── runtime/                   # 共享的 Agent 执行内核
+│   ├── engine.py              # Agent Loop
+│   ├── turn.py                # 单次模型回合和 Model Call 持久化边界
+│   ├── context/
+│   │   ├── builder.py         # 模型可见上下文
+│   │   ├── compactor.py       # 消息和工具结果压缩
+│   │   ├── limits.py          # 上下文和输出预算
+│   │   └── provenance.py      # 上下文来源
+│   ├── recovery.py            # 持久化任务恢复计划和重启接管
+│   └── contracts.py           # Runtime 接口
+│
+├── agents/                    # 角色配置和角色用例，不复制 Agent Loop
+│   ├── executor.py
+│   ├── reviewer.py
+│   ├── experience.py
+│   ├── repair.py
+│   └── coordinator.py
+│
+├── policy/                    # 执行前判断，不执行工具
+│   ├── permissions.py         # Capability 授权
+│   ├── budget.py              # 模型和工具预算
+│   ├── approvals.py           # 用户确认
+│   ├── tool_review.py         # 参数、路径和风险审查
+│   └── risk.py
+│
+├── capabilities/              # 工具注册、schema、网关和外部能力
+│   ├── registry.py
+│   ├── schemas.py
+│   ├── gateway.py
+│   ├── pi/
+│   │   ├── native_tools.py
+│   │   └── tool_bridge.py
+│   └── mcp/
+│       ├── adapter.py
+│       └── registry.py
+│
+├── skills/                    # Skill 加载、匹配、版本和候选发布
+│   ├── loader.py
+│   ├── matcher.py
+│   ├── registry.py
+│   ├── snapshots.py
+│   ├── proposals.py
+│   └── builtins/
+│
+├── personalization/           # Persona、记忆和用户习惯
+│   ├── persona.py
+│   ├── memory.py
+│   └── preferences.py
+│
+├── knowledge/                 # Wiki、来源和检索
+│   ├── wiki.py
+│   ├── sources.py
+│   └── retrieval.py
+│
+├── workflows/                 # 业务类型的差异
+│   ├── research/
+│   └── weekly/
+│
+├── evaluation/                # 盲评、评分、审批和发布门禁
+│   ├── runner.py
+│   ├── scoring.py
+│   └── approval.py
+│
+├── artifacts/                 # 文件产物导出
+│   └── exports.py
+│
+├── persistence/               # SQLite、迁移、Repository 和事件存储
+│   ├── database.py
+│   ├── migrations/
+│   ├── repositories/
+│   │   └── runtime.py         # RuntimeStore
+│   └── event_store.py
+│
+├── adapters/                  # Pi、模型和进程适配器
+│   ├── pi/
+│   └── model/
+│
+├── interfaces/                # 用户入口，不直接访问数据库
+│   ├── cli/
+│   ├── http/
+│   └── schemas.py
+│
+└── observability/             # 用量、诊断、结构化日志和事件查询
+    ├── usage.py
+    ├── diagnostics.py
+    └── logging.py
+```
+
+`src/pi/` 继续保持薄 TypeScript 适配层，只负责调用 Pi 官方 API、扩展事件和工具桥接，不把业务状态机搬到 TypeScript。Runtime Pi 入口复用同一进程内 `RpcClient` Session 处理一个 Task 的连续回合；Task 重启或服务重启后重新建立进程，并依靠 Personal AI 持久化消息恢复上下文。
+
+Runtime 任务提交已支持显式 `skill_scope + skill_version`：Application 通过 Skill Registry 校验当前有效版本，创建 Task 后将 Skill 文本作为会话系统消息固化；Skill 依赖和工具权限仍由独立 Registry/Policy 管理。
+
+## 模块职责和禁止依赖
+
+| 模块 | 负责 | 不负责 |
+| --- | --- | --- |
+| `domain` | 领域对象、状态和不变量 | 数据库、模型、HTTP、文件副作用 |
+| `application` | 编排一个完整用例 | 具体工具实现和 Prompt 细节 |
+| `runtime` | 模型回合、上下文、恢复和工具循环 | 授予权限、发布 Skill、直接决定业务验收 |
+| `agents` | 角色的 Skill、上下文和交接 | 复制 Runtime、绕过 Policy |
+| `policy` | 授权、预算、风险、参数审查和确认 | 执行工具、生成业务产物 |
+| `capabilities` | 工具 schema、注册和适配器 | 自行扩大任务权限 |
+| `skills` | 读取、匹配、冻结、评测和发布 Skill | 赋予工具权限 |
+| `workflows` | 周报、技术研读等任务差异 | 直接管理 HTTP 或 SQLite 连接 |
+| `persistence` | 数据库、迁移、查询和事件保存 | 业务判断和模型调用 |
+| `interfaces` | 解析请求、调用应用服务、展示结果 | 直接读写数据库 |
+| `adapters` | 外部模型、Pi 和进程通信 | 改变任务状态机或授权边界 |
+
+依赖方向应保持为：
+
+```text
+interfaces -> application -> workflows / agents -> runtime -> policy -> capabilities -> adapters
+                                      \-> skills / personalization / knowledge
+application / runtime -> persistence interfaces
+```
+
+领域对象不反向依赖这些基础设施。测试替身通过接口注入，不在生产代码中判断“当前是不是测试”。
+
+## 当前代码迁移映射
+
+| 当前路径 | 目标位置 | 迁移策略 |
+| --- | --- | --- |
+| `runtime/loop.py` | `runtime/engine.py` | AgentLoop 已迁移；旧文件已删除 |
+| `runtime/context.py` | `runtime/context/` | 已迁移到上下文包；原始消息仍由 Persistence 提供 |
+| `runtime/contracts.py` | `domain/session.py`、`domain/calls.py`、`runtime/contracts.py` | 领域契约已拆分，Runtime 保留面向执行层的导出 |
+| `runtime/session.py` | `persistence/repositories/runtime.py` | RuntimeStore 已迁移；旧文件已删除 |
+| `runtime/service.py` | `application/runtime_service.py` | RuntimeService 已迁移；Runtime 包只做惰性导出 |
+| `runtime/pi.py` | `adapters/pi/model.py`、`adapters/pi/runner.py` | Pi 模型和进程适配器已迁移；旧文件已删除 |
+| `policy/review.py` | `policy/permissions.py`、`policy/tool_review.py`、`policy/budget.py` | 授权、静态审查和持久化预算已拆开；旧混合文件已删除 |
+| `tools/registry.py` | `capabilities/registry.py` | 已迁移；旧 `tools` 目录已删除 |
+| `orchestration/api.py` | `interfaces/http/`、`application/`、`workflows/` | HTTP 路由、任务编排和 Workflow 已迁移；旧目录已删除 |
+| `experience.py`、HTTP 内联修复编排 | `agents/experience.py`、`application/repair_service.py` | 经验角色负责补丁生成与校验，应用服务负责候选修复记录和入库 |
+| `memory.py`、`persona.py` | `personalization/` | 已迁移；旧顶层文件已删除 |
+| `wiki.py` | `knowledge/wiki.py` | 保持 Markdown Wiki 文件格式和来源引用 |
+| `evaluation.py` | `evaluation/` | 保持 V2/V3 评测数据格式和盲评边界 |
+| `skills/<内置版本>/SKILL.md` | `skills/builtins/<内置版本>/SKILL.md` | 只移动源码；版本 ID、内容和状态目录不变 |
+| `storage/store.py` | `persistence/database.py` | SQLite Store 已迁移；Repository 进一步拆分留待后续切片 |
+
+旧顶层转发文件、`orchestration/`、`storage/` 和 `tools/` 目录已删除。当前不再维护两套实现；新代码必须直接依赖目标目录。`artifacts/exports.py`、`application/intake.py` 和 `persistence/repositories/runtime.py` 分别承担产物导出、输入接收和 Runtime 持久化职责，不作为兼容层。
+
+## 配置和规则的边界
+
+### Codex 开发规则
+
+根目录和子目录的 `AGENTS.md` 面向 Codex 等开发 Agent，描述如何修改代码、运行测试、遵守需求和研究外部 Agent。它不是 Personal AI 运行时的 Persona，也不作为用户任务的模型提示词。
+
+### Personal AI 运行配置
+
+Personal AI 的状态、SQLite、Pi 配置、凭据引用、Skill 活跃版本和运行产物继续放在私有状态目录，例如 `$HOME/personal-ai-data` 或 CLI 的 `--state` 路径。它们不放进 `docs/`，也不与 `AGENTS.md` 混用。
+
+### 模型可见控制内容
+
+模型提示词按优先级由 Runtime 组装：系统安全规则 → 当前用户指令 → 任务 Skill 与专业标准 → 项目约束 → Persona → 适用的历史偏好。Skill、Persona、Memory、Wiki 和工具说明分别加载，不能拼成不可审计的大字符串后再保存。
+
+### 生命周期 Hook
+
+Hook 是确定性程序边界，不是模型建议。Runtime 已提供可注入的 `RuntimeHooks`，默认为空实现，不改变既有事件持久化；当前统一使用以下事件接口：
+
+- `before_model_call` / `after_model_call`
+- `before_tool_call` / `after_tool_call`
+- `before_compact` / `after_compact`
+- `task_paused` / `task_resumed` / `task_finished`
+- `artifact_written`
+
+Hook 只观察或执行已确定的边界逻辑，不授予能力、不替代 Policy，也不把原始内容复制到新的长期存储中。
+
+工具前 Hook 必须在 Policy 之后、真实执行之前完成；压缩 Hook 只改变模型视图，不覆盖原始记录。
+
+## 迁移顺序
+
+### 阶段 0：冻结边界
+
+保留现有 V1–V4 需求、测试和公共入口，记录新目录与旧路径的映射。此阶段不创建空模块，不改变运行逻辑。
+
+### 阶段 1：抽取领域和持久化接口
+
+先建立 Task、Attempt、Session、ModelCall、ToolCall、Artifact 和 Event 的窄接口，再把 `RuntimeStore` 的查询写入 Repository。当前已增加独立 `runtime_attempts` 记录，Session 通过 `attempt_id` 关联 Attempt；受限 `runtime-retry` 可创建新 Attempt，旧 Runtime 数据库打开时会增量补齐 Attempt，不覆盖历史 Session。Model Call 和 Tool Call 继续保留参数键和摘要哈希而不是完整参数；`domain/session.py`、`domain/calls.py` 和 `runtime/contracts.py` 已完成首批契约拆分。数据库采用增量迁移，旧表和旧 CLI 保持可读；SQLite 主 Store 已迁移到 `persistence/database.py`。
+
+### 阶段 2：拆 Runtime
+
+把上下文构造、消息压缩、工具结果压缩、模型回合和恢复拆为独立组件。当前 `runtime/context/` 已按 `builder.py`、`limits.py`、`provenance.py` 和 `compactor.py` 分开，`runtime/turn.py` 负责一次模型调用及其 Model Call 持久化边界，`runtime/recovery.py` 负责判断持久化 Task 是否可接管并生成恢复计划；原始消息仍由 Persistence 提供，模型只使用独立视图。当前已先接入任务级持久化工具预算：RuntimeStore 提供 SQLite 原子计数，Policy 通过预算接口预留额度，确保暂停、恢复和重启不会重置计数。RuntimeStore 已迁入 `persistence/repositories/runtime.py`；Policy 的静态审查和预算进一步拆分仍待后续切片完成。
+
+### 阶段 3：拆 Policy 和 Capability
+
+分离授权、预算、参数审查、风险和用户确认；再把 Pi 原生工具桥从 Runtime 移到 Capability Adapter。Policy 拒绝和 schema 拒绝保持不同事件和计数语义。
+
+### 阶段 4：拆角色和工作流
+
+将执行、审查、经验、修复角色和周报、技术研读工作流迁出大文件。当前执行提示词契约已迁移到 `agents/executor.py`，审查角色位于 `agents/reviewer.py`，工单执行编排已迁移到 `application/task_service.py`，Pi 适配器不再承载这两部分业务流程；角色共享 Runtime，不共享不应共享的权限和评测上下文。周报和技术研读已分别拥有 `WorkflowSpec`，`workflows.Workflow` 负责把规格、Wiki、上下文选择和接收配置绑定成工作流对象，入口层不再直接拼装这些规则。
+
+### 阶段 5：拆入口和观测
+
+将 FastAPI 和 CLI 变成薄入口，统一通过 Application Service 访问；FastAPI 已迁移到 `interfaces/http/api.py`，SQLite 诊断、备份和恢复已迁移到 `observability/diagnostics.py`。Runtime 用量摘要由 `observability/usage.py` 统一提供，`interfaces/cli/status.py` 提供不访问供应商的紧凑状态栏，CLI 通过 `runtime-status ID` 查询；上下文状态使用 Runtime 实际模型视图的字符预算，账户余额和缺少预算时明确显示未知或不可查询。
+
+### 阶段 6：后续能力
+
+项目级和任务级 Persona 绑定已接入 `personalization/persona.py`：绑定只引用不可变版本，Runtime 按 `global → project → task` 解析并在任务会话创建时固化提示；更高质量的上下文摘要仍待后续切片。本地 MCP 的最小适配器已放入 `capabilities/mcp/`，并通过共享 ToolRegistry、PermissionBroker、PolicyReview 和 Gateway 做了离线验证；Runtime 最终回复的 Artifact 引用已持久化到 `runtime_artifacts`，完整业务产物、版本发布和外部交付仍需后续切片；远程 MCP、插件市场和外部自主操作仍不属于当前版本目标。
+
+每个阶段都必须运行 V1–V3 回归、Runtime 并发/取消/恢复测试、Pi 适配器测试和相关真实流程；目录迁移通过不等于真实周报或真实模型质量验收通过。
+
+## 测试组织
+
+目标测试目录为：
+
+```text
+tests/
+├── unit/                       # 领域、Policy、Context、Skill 等纯逻辑
+├── runtime/                    # Runtime 回合、压缩、恢复、并发
+├── integration/                # SQLite、Application、Pi 桥接
+├── workflows/                  # 技术研读和周报流程
+├── acceptance/                 # 真实流程和人工验收材料，不冒充单元测试
+└── pi/                         # TypeScript 适配层
+```
+
+自动化测试已按职责归入上述目录；依赖同一套工单与评测夹具的测试集中在 `tests/workflows/`。真实业务验收记录由运行者在本地保管。
+
+## 不采用的组织方式
+
+- 不建立多个各自实现模型循环的 Agent 子系统。
+- 不把所有功能改成独立微服务或引入消息队列。
+- 不为模仿 Claude Code/Codex 引入插件市场、自动安装 Server 或远程 MCP。
+- 不把 `AGENTS.md`、Persona、Skill 和系统安全规则合并为同一种配置文件。
+- 不用目录数量或类数量衡量架构完成度；最终标准是职责边界、可恢复性、权限审查和真实流程证据。

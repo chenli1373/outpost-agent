@@ -1,0 +1,104 @@
+"""Ubuntu desktop notifications for committed Runtime outcomes."""
+
+import asyncio
+from contextlib import suppress
+import logging
+import os
+from pathlib import Path
+import sys
+
+
+logger = logging.getLogger(__name__)
+_TITLES = {
+    'completed': '任务已完成',
+    'failed': '任务失败',
+    'blocked': '任务需要处理',
+    'awaiting_user': '任务等待确认',
+    'write_approval': '任务等待覆盖审批',
+    'initial_authorization': '任务等待工具授权',
+    'output_limit': '任务达到输出上限',
+    'context_limit': '任务达到上下文上限',
+    'iteration_limit': '任务达到运行上限',
+}
+
+
+class DesktopNotifications:
+    def __init__(self, state, port):
+        self.state = state
+        self.port = port
+        self.jobs = set()
+        self.proactive_jobs = set()
+
+    @property
+    def available(self):
+        return bool(os.environ.get('DBUS_SESSION_BUS_ADDRESS') or (
+            os.environ.get('XDG_SESSION_TYPE') == 'x11' and os.environ.get('DISPLAY')))
+
+    def finished(self, event):
+        status = event['status']
+        if not self.available or status not in _TITLES:
+            return
+        command = 'runtime-chat' if status in {'awaiting_user', 'write_approval', 'initial_authorization'} else 'runtime-show'
+        self._queue(self._send(event['task_id'], _TITLES[status], command))
+
+    def proactive(self, task_id):
+        if self.available:
+            job = self._queue(self._send(task_id, '有一条新的日常消息', 'daily-chat'))
+            self.proactive_jobs.add(job)
+
+    def withdraw_proactive(self):
+        for job in tuple(self.proactive_jobs):
+            if not job.cancelling():
+                job.cancel()
+
+    def discovered(self, number):
+        if self.available:
+            self._queue(self._send(number, '发现一项待处理建议', 'discovery-show'))
+
+    def _queue(self, send):
+        job = asyncio.create_task(send)
+        self.jobs.add(job)
+        job.add_done_callback(self._remember_job)
+        return job
+
+    def _remember_job(self, job):
+        self.jobs.discard(job)
+        self.proactive_jobs.discard(job)
+        if not job.cancelled() and (error := job.exception()) is not None:
+            logger.warning('桌面通知后台任务失败 (%s)', type(error).__name__)
+
+    async def _send(self, number, title, command):
+        process = None
+        startup = asyncio.create_task(asyncio.create_subprocess_exec(
+            '/usr/bin/python3', str(Path(__file__).with_name('desktop_worker.py')), title, str(number),
+            sys.executable, str(self.state), str(self.port), command,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        ))
+        try:
+            try:
+                process = await asyncio.shield(startup)
+            except asyncio.CancelledError:
+                # 先取得已在启动的进程句柄，再由 finally 终止并回收。
+                process = await startup
+                raise
+            if await process.wait():
+                logger.warning('%s #%s 的桌面通知发送失败', command, number)
+        except OSError as error:
+            logger.warning('桌面通知进程失败 (%s)', type(error).__name__)
+        finally:
+            if process is not None and process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=4)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+
+    async def close(self):
+        jobs = tuple(self.jobs)
+        for job in jobs:
+            if not job.cancelling():
+                job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
