@@ -6,6 +6,7 @@ from http.client import IncompleteRead
 from pathlib import Path
 from secrets import token_urlsafe
 from shlex import join as shell_join
+import socket
 import sqlite3
 import sys
 from urllib import error as url_error, parse, request
@@ -44,7 +45,7 @@ def read_evaluation_json(path: Path, label: str):
         sys.exit(f'{label} {path} 的 JSON 格式有误，请检查第 {failure.lineno} 行、第 {failure.colno} 列。')
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(prog='personal-ai')
     parser.add_argument('--state', type=Path, default=Path('.personal-ai'))
     parser.add_argument('--port', type=int, default=8765)
@@ -53,6 +54,7 @@ def main():
     serve = sub.add_parser('serve')
     serve.add_argument('--inbox', type=Path, required=True)
     serve.add_argument('--weekly-inbox', type=Path)
+    serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
     serve.add_argument('--mcp-replay-config', type=Path)
     serve.add_argument('--provider')
     serve.add_argument('--model')
@@ -500,7 +502,7 @@ def main():
     export_revision.add_argument('id', type=int)
     export_revision.add_argument('--destination', type=Path,
                                  help='默认导出到 ~/personal-ai-data/outputs/skill-revisions/')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == 'runtime-chat':
         if args.fork_session and args.resume is None and not args.continue_latest:
             chat.error('--fork-session 需要搭配 --resume 或 --continue')
@@ -608,7 +610,25 @@ def main():
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
                   file=sys.stderr)
-        uvicorn.run(app, host='127.0.0.1', port=args.port)
+        if args.launcher_fds is None:
+            uvicorn.run(app, host='127.0.0.1', port=args.port)
+        else:
+            import signal
+            from threading import Thread
+
+            listen_fd, lifetime_fd = args.launcher_fds
+
+            def stop_after_launcher_exit():
+                with os.fdopen(lifetime_fd, 'rb') as lifetime:
+                    lifetime.read(1)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with socket.socket(fileno=listen_fd) as listener:
+                if listener.family != socket.AF_INET or listener.getsockname() != ('127.0.0.1', args.port):
+                    serve.error('服务套接字必须绑定到指定的本地端口。')
+                config = uvicorn.Config(app, host='127.0.0.1', port=args.port, log_level='warning')
+                Thread(target=stop_after_launcher_exit, daemon=True).start()
+                uvicorn.Server(config).run(sockets=[listener])
         return
 
     method, path, body, timeout = 'GET', '', None, 15

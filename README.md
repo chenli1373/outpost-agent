@@ -5,7 +5,7 @@
 ## 当前功能
 
 - **命令行对话**。流式回答、恢复历史会话，支持模型直连和中转。
-- **后台任务**。退出聊天后，运行中的任务可在服务端继续。查看任务进展、处理授权并导出结果。
+- **后台任务**。聊天期间可在后台运行任务、查看进展、处理授权和导出结果。
 - **主动建议与提醒**。从指定的本地来源发现可办事项，确认后建立任务。开启主动聊天后，空闲时可以发起对话。
 - **本地 Skill**。导入和使用 Skill，通过任务反馈生成修订候选，支持评测、审批和版本回退。
 
@@ -17,22 +17,13 @@
 uv sync --locked
 npm ci
 cp .env.example .env
-mkdir -p inbox
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/outpost" "$HOME/.local/bin/outpost"
 ```
 
-在 `.env` 中填写模型 API Key，例如 `DEEPSEEK_API_KEY`，然后运行以下命令启动服务。
+在 `.env` 中填写模型 API Key，例如 `DEEPSEEK_API_KEY`，并确保 `~/.local/bin` 在 `PATH` 中。然后在想工作的目录打开终端，运行 `outpost`。
 
-```bash
-PYTHONPATH=src uv run --locked --env-file .env python -m personal_ai serve --inbox inbox
-```
-
-另开一个终端，在项目目录里开始对话。
-
-```bash
-PYTHONPATH=src uv run --locked python -m personal_ai runtime-chat
-```
-
-聊天中输入 `/help` 查看命令。会话和任务状态默认保存在本地 `.personal-ai/` 目录。
+`Ctrl+C` 或 `/exit` 会结束对话和本次启动的本地服务，取消仍在运行的任务并保留已保存的记录和产物。聊天中输入 `/help` 查看命令。会话和任务数据保存在安装目录的 `.personal-ai/` 中。
 
 ## 许可证
 
