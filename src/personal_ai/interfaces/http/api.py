@@ -1954,17 +1954,29 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     aliases[identity] = alias
             return aliases
 
+        def display_thinking_level(selection):
+            if selection and model_catalog:
+                alias = selection['alias']
+                if alias in model_catalog.models and model_catalog.selection(alias) == selection:
+                    return model_catalog.models[alias].effective_thinking_level
+            if isinstance(runner, PiRunner) and selection == native_selection():
+                return context_budget.thinking_level if context_budget else runner.default_thinking_level
+            return None
+
         def model_options(task=None):
             current = task['model_selection'] if task else None
             if model_catalog is None:
-                return {'current': current or native_selection(), 'models': []}
+                display = current or native_selection()
+                return {'current': display, 'models': [], 'thinking_level': display_thinking_level(display)}
             display = current or model_catalog.selection(model_catalog.default)
             visible = set(preferred_model_aliases().values()) | {display['alias']}
             models = [model_catalog.selection(alias) | registered_model_limits.get(alias, {})
                       | {'official_directory': official(profile.base_url)}
                       for alias, profile in model_catalog.models.items()
                       if alias in visible and os.getenv(profile.credential_env) and (task is None or profile.endpoint == display['endpoint'])]
-            return {'current': display, 'models': models, 'model_directory': True}
+            return {'current': display, 'models': models, 'model_directory': True,
+                    'thinking_level': display_thinking_level(display),
+                    'thinking_levels': {alias: model_catalog.models[alias].effective_thinking_level for alias in visible}}
 
         catalog_cache = {}
 
@@ -2517,6 +2529,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             task = runtime_service.status(task_id) if progress_after is None else runtime_service.status(task_id, after=progress_after)
             if model_catalog is not None:
                 task['usage']['account_balance'] = await model_balance(task.get('model_selection'), refresh=refresh_balance)
+            task['thinking_level'] = display_thinking_level(task.get('model_selection'))
             return task
 
         @app.get('/runtime/tasks/{task_id}/checkpoints')
@@ -3414,6 +3427,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
         return {'messages': proactive.messages(limit=limit, session_id=session_id), 'status': proactive.get(),
+                'session_title': proactive.current_session_title() if session_id is None else None,
                 'memory_sharing': {'enabled': memory.sharing('daily-chat', memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
 
@@ -3493,7 +3507,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 usage['token_status'] = 'partial'
             return {'message_id': message_id, 'messages': proactive.messages(), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
-                    'context_window': selection.get('context_window') if selection else None, 'usage': usage}
+                    'context_window': selection.get('context_window') if selection else None, 'usage': usage,
+                    'session_title': proactive.current_session_title()}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

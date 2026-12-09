@@ -319,6 +319,13 @@ class ProactiveChatRecords:
                 FROM daily_chat_sessions s JOIN daily_chat_messages m ON m.session_id=s.id
                 WHERE s.archived=? GROUP BY s.id ORDER BY updated_at DESC,s.id DESC''', (archived,))]
 
+    def current_session_title(self):
+        with self.store.session() as db:
+            row = db.execute('''SELECT substr(content,1,80) FROM daily_chat_messages
+                WHERE session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)
+                ORDER BY role!='user',id LIMIT 1''').fetchone()
+            return row[0] if row else None
+
     def message(self, message_id):
         with self.store.session() as db:
             row = db.execute('''SELECT id,role,source,content,created_at FROM daily_chat_messages

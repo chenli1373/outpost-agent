@@ -77,6 +77,8 @@ class Composer:
         self.drawn = False
         self.on_idle = None
         self.status = None
+        self.session_status = ''
+        self.command_input = False
         self.footer = False
         self.preview = ''
         self.background = None
@@ -320,8 +322,8 @@ class Composer:
             else:
                 status_row = combined
         status_lines.append(status_row)
-        status_lines = status_lines[:min(4, rows - 2 - bool(self.matches))]
-        hints = self.matches[:min(8, rows - len(status_lines) - 2)]
+        status_lines = status_lines[:min(4, rows - 2 - bool(self.matches) - bool(self.session_status))]
+        hints = self.matches[:min(8, rows - len(status_lines) - 2 - bool(self.session_status))]
         footer = []
         for index, (candidate, _, *details) in enumerate(hints):
             marker = '›' if index == self.index else ' '
@@ -331,6 +333,9 @@ class Composer:
             footer.append(option)
         footer.extend(Text(line, style='dim') for line in status_lines)
         footer.append(Text(label + visual, style=background))
+        input_row = rows - bool(self.session_status)
+        if self.session_status:
+            footer.append(Text(self.session_status, style='dim', overflow='ellipsis'))
         top = rows - len(footer) + 1
         preview = []
         if self.preview and top > 2:
@@ -349,7 +354,7 @@ class Composer:
                 line.truncate(width, pad=True)
                 console.print(line, end='')
             output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
-        output.append(f'\x1b[{rows};{cursor}H')
+        output.append(f'\x1b[{input_row};{cursor}H')
         print(''.join(output), end='', flush=True)
         self.footer = True
         self.drawn = True
@@ -383,6 +388,13 @@ class Composer:
                 self.clear()
                 self.reset()
 
+    def read_prompt(self, label, draft, candidates):
+        self.command_input = True
+        try:
+            return self.read(label, draft, candidates)
+        finally:
+            self.command_input = False
+
     def read(self, label, draft, candidates, *, cancel_on_escape=False):
         if not self.available:
             return input(label)
@@ -407,6 +419,12 @@ class Composer:
                     if key == 'enter':
                         text = self.text
                         self.clear()
+                        if self.command_input:
+                            token = text.lstrip().split(maxsplit=1)[0] if text.strip() else ''
+                            if not token or token.startswith('$') or (
+                                token.startswith('/') and ('/' not in token[1:] or ':' in token)
+                            ):
+                                return text
                         if self.status is not None and text.strip():
                             self.message(label.rstrip(), text)
                         else:
