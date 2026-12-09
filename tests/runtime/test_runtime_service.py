@@ -2767,7 +2767,7 @@ def test_installation_confirmation_requires_accepted_exact_trial_and_keeps_bindi
         installed = library.install_local(source, personal=True)
         rules = tmp_path / 'rules.md'
         rules.write_text('说明入口和调用链')
-        library.attach_acceptance_rules(installed['version'], rules)
+        installed = library.attach_acceptance_rules(installed['version'], rules)
         runtime = RuntimeStore(library.store)
         service = RuntimeService(runtime, ImmediateAdapter,
                                  skill_resolver=lambda scope, version: library.trial_document(version))
