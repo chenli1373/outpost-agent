@@ -307,7 +307,7 @@ class Composer:
             else:
                 status_row = combined
         status_lines.append(status_row)
-        status_lines = status_lines[:min(4, rows - 2)]
+        status_lines = status_lines[:min(4, rows - 2 - bool(self.matches))]
         hints = self.matches[:min(8, rows - len(status_lines) - 2)]
         footer = []
         for index, (candidate, _, *details) in enumerate(hints):
@@ -337,6 +337,35 @@ class Composer:
         print(''.join(output), end='', flush=True)
         self.footer = True
         self.drawn = True
+
+    def choose(self, label, options, selected):
+        self.reset()
+        with self.active():
+            try:
+                while True:
+                    rows = self.size().lines
+                    # The footer can reserve four status lines, one input line, and one transcript line.
+                    visible = min(8, max(1, rows - (6 if self.status is not None else 1)))
+                    start = max(0, selected - visible + 1)
+                    self.matches = [(option, 0) for option in options[start:start + visible]]
+                    self.index = selected - start
+                    self.render(label)
+                    while (key := self.key(1)) is None and self.drawn_size == self.size():
+                        if self.on_idle is not None:
+                            self.on_idle()
+                        if not self.drawn:
+                            break
+                    if key == 'enter':
+                        return selected
+                    if key in ('escape', 'eof'):
+                        return None
+                    if key in ('up', 'down'):
+                        selected = (selected + (-1 if key == 'up' else 1)) % len(options)
+                    if key in ('paste_start', 'paste_end'):
+                        self.edit(key)
+            finally:
+                self.clear()
+                self.reset()
 
     def read(self, label, draft, candidates, *, cancel_on_escape=False):
         if not self.available:

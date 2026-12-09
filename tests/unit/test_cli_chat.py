@@ -2133,7 +2133,7 @@ def test_model_command_preserves_input_and_queries_selection_after_transport_fai
 
     prompt = '/model' if menu else '/model second'
     inputs = iter([prompt, '/model', '/exit'])
-    selections = iter(['second', ''] if menu and stage.startswith('switch') else [''])
+    selections = iter(['2', ''] if menu and stage.startswith('switch') else [''])
     drafts, mutations = [], []
     models = [{'alias': 'first', 'endpoint': 'relay', 'model': 'm1'},
               {'alias': 'second', 'endpoint': 'relay', 'model': 'm2'}]

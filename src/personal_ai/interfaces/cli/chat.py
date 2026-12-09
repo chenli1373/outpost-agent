@@ -48,7 +48,7 @@ _COMMANDS = {
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
     '/periodic': '定时跟进：/periodic <间隔秒数> <次数>，也可查看或用 /periodic cancel 取消',
     '/briefings': '查看各项目最近的简报和归档文件',
-    '/model': '查看可用模型，或用 /model <别名> 切换',
+    '/model': '打开模型选择列表，或用 /model <别名> 切换',
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
@@ -1507,18 +1507,34 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if not options:
                             print('暂无可切换的模型。')
                             continue
-                        current = model_alias if task is None and model_alias else choices['current']['alias']
+                        current = model_alias if task is None and model_alias else (choices['current'] or {}).get('alias')
                         if args:
                             alias = args[0]
                         else:
+                            aliases = list(options)
+                            labels = []
                             for item in options.values():
                                 marker = '（当前）' if item['alias'] == current else ''
                                 if item.get('supports_tools') is False:
                                     marker += '（仅聊天）'
-                                print(f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}".translate(_TERMINAL_CONTROLS))
-                            alias = input('输入模型别名，回车取消 > ').strip()
-                            if not alias:
-                                continue
+                                labels.append(f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}".translate(_TERMINAL_CONTROLS))
+                            if styled_chat:
+                                selection = composer.choose('模型  ↑/↓ 选择 · 回车确认 · Esc 取消', labels,
+                                                            aliases.index(current) if current in options else 0)
+                                if selection is None:
+                                    continue
+                            else:
+                                for number, label in enumerate(labels, 1):
+                                    print(f'{number}. {label}')
+                                choice = input('输入模型编号，回车取消 > ').strip()
+                                if not choice:
+                                    continue
+                                numbers = {str(number): number - 1 for number in range(1, len(aliases) + 1)}
+                                if choice not in numbers:
+                                    print('请选择列表中的模型编号。')
+                                    continue
+                                selection = numbers[choice]
+                            alias = aliases[selection]
                         if alias not in options:
                             print('当前范围内没有这个模型。')
                             continue

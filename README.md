@@ -45,6 +45,16 @@ ln -s "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 `Ctrl+C` 或 `/exit` 会结束对话和本次启动的本地服务，取消仍在运行的任务并保留已保存的记录和产物。聊天中输入 `/help` 查看命令。会话和任务数据保存在安装目录的 `.personal-ai/` 中。
 
+输入 `/model` 打开模型选择列表。用上下方向键选择、回车确认、Esc 取消。也可以直接输入 `/model <别名>`。
+
+人格 JSON 是导入文件。保持 `outpost` 运行，在另一个终端进入安装目录，先用 `persona` 查看当前版本，再用 `set-persona` 确认应用文件。应用后开启新会话体验，已有任务沿用创建时的人格。
+
+```bash
+cd ~/outpost-agent
+PYTHONPATH=src .venv/bin/python -m personal_ai persona
+PYTHONPATH=src .venv/bin/python -m personal_ai set-persona persona.json
+```
+
 ## 许可证
 
 [MIT](LICENSE)

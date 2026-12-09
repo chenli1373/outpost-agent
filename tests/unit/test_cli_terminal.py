@@ -1,9 +1,24 @@
 from io import StringIO
+from contextlib import nullcontext
 import os
 import pty
 from threading import Thread
 
 from personal_ai.interfaces.cli import terminal
+
+
+def test_model_picker_scrolls_confirms_and_cancels(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 10))))
+    composer = terminal.Composer()
+    options = [f'model-{number}' for number in range(12)]
+    keys = iter(['down', 'enter', 'escape'])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    assert composer.choose('选择模型', options, 9) == 10
+    output = capsys.readouterr().out
+    assert '› model-9' in output and '› model-10' in output
+    assert composer.choose('选择模型', options, 10) is None
+    assert not composer.drawn and not composer.matches
 
 
 def test_composer_reads_fragmented_bracketed_paste_and_utf8_from_pty(monkeypatch):
