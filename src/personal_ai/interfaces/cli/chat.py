@@ -221,6 +221,39 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     def display_history_message(message):
         display_message(message['content'], user=message['role'] == 'user', interrupted=message.get('interrupted', False))
 
+    def request_daily_reply(body):
+        nonlocal draft
+        if not styled_chat:
+            return call_api('/daily-chat', method='POST', body=body, timeout=90), ''
+        composer.reset()
+        pending_message = ''
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            with composer.active():
+                response = executor.submit(call_api, '/daily-chat', method='POST', body=body, timeout=90)
+                while not response.done():
+                    composer.status = ('等待回复  ·  该消息将在回复结束后发送  ·  Esc 取回草稿' if pending_message
+                                       else '等待回复  ·  回车排队发送')
+                    if not composer.drawn or composer.drawn_size != composer.size():
+                        composer.render('排队中 > ' if pending_message else '待发送 > ')
+                    key = composer.key(0.1)
+                    if key is None:
+                        continue
+                    composer.clear()
+                    if key == 'enter':
+                        pending_message = composer.text.strip()
+                    elif key == 'escape':
+                        pending_message = ''
+                    else:
+                        composer.edit(key)
+                        if composer.text.strip() != pending_message:
+                            pending_message = ''
+                draft = composer.text
+                return response.result(), pending_message
+        finally:
+            composer.clear()
+            executor.shutdown(wait=False)
+
     def choose_model_menu(labels, selected=0):
         if styled_chat:
             return composer.choose('模型  ↑/↓ 选择 · 回车确认 · Esc 取消', labels, selected)
@@ -2378,7 +2411,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             body = {'prompt': prompt}
                             if model_alias:
                                 body['model_alias'] = model_alias
-                            result = call_api('/daily-chat', method='POST', body=body, timeout=90)
+                            result, pending_message = request_daily_reply(body)
                             daily_title, daily_title_loaded = result.get('session_title'), True
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
@@ -2389,9 +2422,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         'model_selection': {'alias': result.get('model_alias'),
                                                             'context_window': result.get('context_window')},
                                     }, model_alias)
+                            if reply is not None and pending_message:
+                                draft = ''
+                                routed_input = pending_message
+                                if not pending_message.startswith(('/', '$')):
+                                    display_message(pending_message, user=True)
                         except HTTPError as error:
                             daily_title_loaded = False
                             print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                        except _LOOKUP_ERRORS:
+                            daily_title_loaded = False
+                            print('未收到回复结果。可用 /resume 核对聊天记录。')
                         task_id, opened_history = None, False
                         break
                     elif task is None:
