@@ -1,6 +1,8 @@
 """Persistent, user-controlled presentation preferences for Personal AI."""
 
 import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,8 +40,9 @@ PersonaScope = tuple[Literal['project', 'task'], str]
 
 
 class PersonaStore:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, path: Path | None = None):
         self.store = store
+        self.path = path if path is not None else store.path.parent / 'persona.json'
         with store.session() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS persona_versions (
@@ -72,21 +75,71 @@ class PersonaStore:
             raise KeyError(version)
         return dict(row) | {'profile': PersonaProfile.model_validate_json(row['profile'])}
 
+    def _read_file(self):
+        try:
+            return PersonaChange.model_validate_json(self.path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as error:
+            raise StateConflict(f'无法读取人格配置 {self.path}，请检查 JSON 格式、字段和文件权限。') from error
+
+    def _write_file(self, profile, reason, *, create=False):
+        change = PersonaChange(profile=profile, reason=reason)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(change.model_dump_json(indent=2) + '\n')
+            if create:
+                self.path.hardlink_to(temporary)
+            else:
+                temporary.replace(self.path)
+        except FileExistsError:
+            if not create:
+                raise
+        except OSError as error:
+            raise StateConflict(f'无法保存人格配置 {self.path}，请检查文件权限。') from error
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _record(self, db, change):
+        version = db.execute('INSERT INTO persona_versions(profile,reason) VALUES (?,?)',
+                             (change.profile.model_dump_json(), change.reason)).lastrowid
+        self._mark_current(db, version)
+        return self._row(db, version) | {'active': True}
+
+    @staticmethod
+    def _mark_current(db, version):
+        db.execute('INSERT OR REPLACE INTO persona_settings VALUES (?,?)', ('active_version', str(version)))
+
+    def _archive(self, db, change, previous):
+        if change.profile == previous['profile'] and change.reason == previous['reason']:
+            return previous | {'profile': change.profile, 'active': True}
+        return self._record(db, change)
+
+    def _current(self, db):
+        previous = self._row(db, self._active_version(db))
+        change = self._read_file()
+        if change is None:
+            self._write_file(previous['profile'], previous['reason'], create=True)
+            change = self._read_file()
+            if change is None:
+                raise StateConflict(f'人格配置 {self.path} 已被移除，请重试。')
+        return self._archive(db, change, previous)
+
     def current(self):
         with self.store.session() as db:
-            setting = db.execute('SELECT value FROM persona_settings WHERE key=?',
-                                 ('active_version',)).fetchone()
-            if setting is None:
-                raise StateConflict('Active persona is not configured')
-            result = self._row(db, int(setting['value']))
-            result['active'] = True
-            return result
+            db.execute('BEGIN IMMEDIATE')
+            return self._current(db)
 
     def versions(self):
         with self.store.session() as db:
-            active = db.execute('SELECT value FROM persona_settings WHERE key=?',
-                                ('active_version',)).fetchone()
-            active_id = int(active['value']) if active else None
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                active_id = self._current(db)['id']
+            except StateConflict:
+                active_id = None  # History must remain available for recovery.
             return [dict(row) | {'active': row['id'] == active_id}
                     for row in db.execute(
                         'SELECT id,reason,created_at FROM persona_versions ORDER BY id DESC')]
@@ -94,23 +147,26 @@ class PersonaStore:
     def save(self, change: PersonaChange):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            active = db.execute("SELECT value FROM persona_settings WHERE key='active_version'").fetchone()
-            if change.base_version is not None and change.base_version != int(active['value']):
+            active = self._current(db)
+            if change.base_version is not None and change.base_version != active['id']:
                 raise StateConflict('当前人格已变化，请重新查看或生成提案')
-            version = db.execute(
-                'INSERT INTO persona_versions(profile,reason) VALUES (?,?)',
-                (change.profile.model_dump_json(), change.reason)).lastrowid
-            db.execute('INSERT OR REPLACE INTO persona_settings VALUES (?,?)',
-                       ('active_version', str(version)))
-            return self._row(db, version) | {'active': True}
+            result = self._record(db, change)
+            self._write_file(change.profile, change.reason)
+            return result
 
     def rollback(self, version):
         with self.store.session() as db:
-            if db.execute('SELECT 1 FROM persona_versions WHERE id=?', (version,)).fetchone() is None:
-                raise KeyError(version)
-            db.execute('INSERT OR REPLACE INTO persona_settings VALUES (?,?)',
-                       ('active_version', str(version)))
-            return self._row(db, version) | {'active': True}
+            db.execute('BEGIN IMMEDIATE')
+            restored = self._row(db, version)
+            try:
+                change = self._read_file()
+            except StateConflict:
+                change = None  # An explicit rollback can recover a malformed file.
+            if change is not None:
+                self._archive(db, change, self._row(db, self._active_version(db)))
+            self._mark_current(db, version)
+            self._write_file(restored['profile'], restored['reason'])
+            return restored | {'active': True}
 
     def bind(self, scope_type: str, scope_key: str, version: int):
         if scope_type not in {'project', 'task'}:
@@ -138,10 +194,12 @@ class PersonaStore:
             return [dict(row) for row in db.execute(
                 'SELECT scope_type,scope_key,version FROM persona_bindings ORDER BY scope_type,scope_key')]
 
-    def resolve(self, scopes: Iterable[PersonaScope] = ()):
+    def resolve(self, scopes: Iterable[PersonaScope] = (), *, global_persona=None):
         """Resolve the most specific bound version, falling back to global."""
+        if global_persona is None:
+            global_persona = self.current()
         with self.store.session() as db:
-            selected = self._row(db, self._active_version(db)) | {'scope_type': 'global', 'scope_key': None}
+            selected = global_persona | {'scope_type': 'global', 'scope_key': None}
             for scope_type, scope_key in scopes:
                 if scope_type not in {'project', 'task'} or not scope_key:
                     continue
@@ -155,15 +213,15 @@ class PersonaStore:
             selected['active'] = selected['scope_type'] == 'global'
             return selected
 
-    def prompt_for(self, scopes: Iterable[PersonaScope] = ()):
-        profile = self.resolve(scopes)['profile']
-        return self._prompt(profile)
+    def prompt_for(self, scopes: Iterable[PersonaScope] = (), *, global_persona=None):
+        profile = self.resolve(scopes, global_persona=global_persona)['profile']
+        return self.render_prompt(profile)
 
     def prompt(self):
         return self.prompt_for()
 
     @staticmethod
-    def _prompt(profile: PersonaProfile):
+    def render_prompt(profile: PersonaProfile):
         lines = [
             '以下是 Personal AI 的人格与表达偏好。它只影响表达方式，不得覆盖当前用户明确要求、任务 Skill、专业标准、权限或强制审查规则。',
             f'名称：{profile.name}',

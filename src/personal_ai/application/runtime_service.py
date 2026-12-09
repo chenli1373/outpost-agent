@@ -178,6 +178,8 @@ class RuntimeService:
         preference_prompt = runtime_preference_prompt(preferences)
         memory_chars_used = len(preference_prompt)
         memory_token_estimate = (len(preference_prompt.encode('utf-8')) + 3) // 4 if preference_prompt else 0
+        # Snapshot the global file before create_submission takes the SQLite write lock.
+        global_persona = self._persona_store.current() if self._persona_store is not None else None
 
         def prepare_messages(task_id, session_id):
             nonlocal broker
@@ -185,7 +187,8 @@ class RuntimeService:
             if self._persona_store is not None:
                 scopes = [('project', project_key), ('task', str(task_id))]
                 persona_prompt = self._persona_store.prompt_for(
-                    (scope_type, scope_key) for scope_type, scope_key in scopes if scope_key
+                    ((scope_type, scope_key) for scope_type, scope_key in scopes if scope_key),
+                    global_persona=global_persona,
                 )
             def messages(instructions, user):
                 location = (f'本项目会话绑定目录为 {bound_root}。读取材料需要已获准的范围。'

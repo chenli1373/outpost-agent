@@ -574,7 +574,7 @@ class PersonaBindingRequest(BaseModel):
 
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
                context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
-               work_rules_root=None, launch_directory=None, project_archive_root=None):
+               work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None):
     registered_mcp_tools = frozenset(f'mcp:{spec.name}:{tool}' for spec in mcp_registry.list() if spec.replay_mounts
                                      for tool, _ in spec.tool_risks) if mcp_registry is not None else frozenset()
     active: dict[int, asyncio.Task] = {}
@@ -1631,7 +1631,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             for number in reviewed_packages:
                 package_comparisons.advance_sample_repair(number)
             auto_revisions = AutoRevisions(store)
-            persona = PersonaStore(store)
+            persona = PersonaStore(store, persona_file)
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
 
@@ -3249,11 +3249,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if current != selection:
                 raise StateConflict('日常聊天模型配置已变化，请重新发送')
         async with auxiliary:
-            return await generate_proactive_chat(
-                proactive, selected, model=identity, persona=persona.prompt(), busy=occupied,
+            profile = persona.current()['profile']
+            message_id = await generate_proactive_chat(
+                proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
                 budget=context_budget, source=source, memory=memory, memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick,
                 notify=desktop_notifications.proactive if desktop_notifications is not None and source == 'proactive' else None)
+            return message_id, profile.name
 
     @app.put('/daily-chat/memories/sharing')
     async def share_daily_chat_memory(policy: DailyChatMemorySharing):
@@ -3302,7 +3304,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             try:
-                message_id = await run_daily_chat(source='reply')
+                message_id, persona_name = await run_daily_chat(source='reply')
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except StateConflict as error:
@@ -3320,7 +3322,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。日常聊天回复失败，{detail}。') from error
-            return {'message_id': message_id, 'messages': proactive.messages()}
+            return {'message_id': message_id, 'messages': proactive.messages(), 'persona_name': persona_name}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

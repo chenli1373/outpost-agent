@@ -101,6 +101,9 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
             daily_port = probe.getsockname()[1]
         daily = tmp_path / 'daily'
         daily.mkdir()
+        persona_document = json.dumps({'profile': {'name': '日常版文件人格'}, 'reason': '测试直接读取'})
+        (daily / 'persona.json').write_text(persona_document, encoding='utf-8')
+        (tmp_path / 'persona.json').write_text(persona_document, encoding='utf-8')
         repo = Path(__file__).resolve().parents[2]
         shutil.copy2(repo / 'outpost.sh', tmp_path)
         for name in ('src', 'node_modules'):
@@ -131,8 +134,9 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
                                     input='请回复测试结果\n/export 1\n第二次请求应被拦截\n/exit\n', text=True,
                                     capture_output=True, timeout=40)
             assert service.poll() is None
-            daily_output, _ = service.communicate('请回复日常实例测试\n/exit\n', timeout=15)
+            daily_output, _ = service.communicate('介绍一下你自己\n/exit\n', timeout=15)
             assert service.returncode == 0 and 'fixture-model-result' in daily_output, daily_output
+            assert '日常版文件人格 > fixture-model-result' in daily_output
         finally:
             if service.poll() is None:
                 service.terminate()
@@ -146,7 +150,10 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         assert runtime['model_call_limit'] == 1 and not runtime['desktop_notifications']
         assert len(received) == 2, log
         assert '请回复测试结果' in str(received[0])
-        assert '请回复日常实例测试' in str(received[1])
+        assert '介绍一下你自己' in str(received[1])
+        assert '日常版文件人格' not in str(received[0])
+        assert '日常版文件人格' in str(received[1])
+        assert (daily / 'persona.json').read_text(encoding='utf-8') == persona_document
         assert (daily / '.personal-ai/api.token').read_text() != (run / 'state/api.token').read_text()
         assert 'fixture-model-result' in log, log
         assert '模型请求额度已用完' in log, log

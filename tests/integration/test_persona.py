@@ -5,11 +5,84 @@ from fastapi.testclient import TestClient
 
 from personal_ai.interfaces.http.api import create_app
 from personal_ai.runtime import Message, ModelTurn, RuntimeService, RuntimeStore
+from personal_ai.runtime.context import ContextBudget
 from personal_ai.persistence.database import Store
 from personal_ai.personalization.persona import PersonaChange, PersonaProfile, PersonaStore
 
 
 AUTH = {'Authorization': 'Bearer test-token'}
+
+
+def write_persona(path, name):
+    path.write_text(PersonaChange(profile=PersonaProfile(name=name), reason='手工修改').model_dump_json(),
+                    encoding='utf-8')
+
+
+def test_persona_file_is_live_archived_and_recoverable(tmp_path):
+    inbox, state = tmp_path / 'inbox', tmp_path / 'state'
+    inbox.mkdir()
+    state.mkdir()
+    path = tmp_path / 'persona.json'
+    write_persona(path, '文件中的初始人格')
+    original = path.read_bytes()
+    prompts = []
+
+    async def runner(prompt):
+        prompts.append(prompt)
+        return '日常聊天测试回复'
+
+    with TestClient(create_app(state, inbox, 'test-token', runner=runner, persona_file=path,
+                              context_budget=ContextBudget(20000, 1000))) as client:
+        first = client.get('/persona', headers=AUTH).raise_for_status().json()
+        assert first['profile']['name'] == '文件中的初始人格'
+        assert path.read_bytes() == original
+
+        write_persona(path, '运行中改过的人格')
+        reply = client.post('/daily-chat', headers=AUTH, json={'prompt': '介绍自己'})
+        assert reply.status_code == 200, reply.json()
+        assert reply.json()['persona_name'] == '运行中改过的人格'
+        assert '名称：运行中改过的人格' in prompts[-1]
+        before = client.get('/persona/versions', headers=AUTH).raise_for_status().json()
+        assert before[0]['active'] and before[0]['id'] != first['id']
+        assert client.get('/persona/versions', headers=AUTH).json() == before
+
+        path.write_text('{ broken', encoding='utf-8')
+        error = client.get('/persona', headers=AUTH)
+        assert error.status_code == 409 and str(path) in error.json()['detail']
+        versions = client.get('/persona/versions', headers=AUTH).raise_for_status().json()
+        assert [item['id'] for item in versions] == [item['id'] for item in before]
+        assert not any(item['active'] for item in versions)
+        client.post(f"/persona/rollback/{first['id']}", headers=AUTH).raise_for_status()
+        assert json.loads(path.read_text())['profile']['name'] == '文件中的初始人格'
+        assert client.get('/persona', headers=AUTH).json()['id'] == first['id']
+
+
+def test_runtime_freezes_file_persona_for_existing_sessions(tmp_path):
+    store = Store(tmp_path / 'tickets.sqlite3')
+    persona = PersonaStore(store)
+    runtime = RuntimeStore(store)
+    prompts = []
+
+    class Adapter:
+        async def send(self, messages, tools):
+            prompts.append(messages[0].content)
+            return ModelTurn(text='完成', stop_reason='stop')
+
+    service = RuntimeService(runtime, Adapter, persona_store=persona)
+
+    async def run():
+        write_persona(persona.path, '建会话时的人格')
+        first = await service.submit('第一次')
+        assert (await service.wait(first.task_id)).status == 'completed'
+        write_persona(persona.path, '修改后的人格')
+        await service.followup(first.task_id, '追问')
+        assert (await service.wait(first.task_id)).status == 'completed'
+        second = await service.submit('新的会话')
+        assert (await service.wait(second.task_id)).status == 'completed'
+
+    asyncio.run(run())
+    assert prompts[0] == prompts[1] and '名称：建会话时的人格' in prompts[0]
+    assert '名称：修改后的人格' in prompts[2]
 
 
 def test_persona_can_be_saved_and_rolled_back(tmp_path):
@@ -30,6 +103,9 @@ def test_persona_can_be_saved_and_rolled_back(tmp_path):
         }).raise_for_status().json()
         assert changed['id'] != original['id']
         assert changed['profile']['tone'].startswith('直接')
+        (tmp_path / 'persona.json').unlink()
+        assert client.get('/persona', headers=AUTH).json() == changed
+        assert json.loads((tmp_path / 'persona.json').read_text())['profile'] == changed['profile']
 
         versions = client.get('/persona/versions', headers=AUTH).raise_for_status().json()
         assert len(versions) == 2

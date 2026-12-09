@@ -57,6 +57,7 @@ def main(argv=None):
     serve.add_argument('--quiet-desktop', action='store_true', help='关闭本地桌面通知')
     serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
     serve.add_argument('--work-rules-root', type=Path, help=argparse.SUPPRESS)
+    serve.add_argument('--persona-file', type=Path, help='当前全局人格 JSON 的路径，默认在状态目录内')
     serve.add_argument('--launch-directory', type=Path, help=argparse.SUPPRESS)
     serve.add_argument('--mcp-replay-config', type=Path)
     serve.add_argument('--provider')
@@ -617,7 +618,7 @@ def main(argv=None):
         app = create_app(state, inbox, token_file.read_text(), runner, model_id=identity, model_catalog=model_catalog,
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
                          work_rules_root=args.work_rules_root, launch_directory=args.launch_directory,
-                         project_archive_root=output_root,
+                         project_archive_root=output_root, persona_file=args.persona_file,
                          desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop))
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',

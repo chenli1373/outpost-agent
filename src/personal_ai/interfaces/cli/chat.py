@@ -2021,7 +2021,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             result = call_api('/daily-chat', method='POST', body={'prompt': prompt}, timeout=90)
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
-                                display_message('周予安', reply['content'], markdown=True)
+                                name = ' '.join(result.get('persona_name', 'Personal AI').translate(_TERMINAL_CONTROLS).split())
+                                display_message(name or 'Personal AI', reply['content'], markdown=True)
                         except HTTPError as error:
                             print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                         task_id, opened_history = None, False

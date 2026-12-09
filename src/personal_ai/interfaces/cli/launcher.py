@@ -109,6 +109,8 @@ def main(root, argv=(), *, development=False):
                     'desktop_notifications': args.desktop_notifications,
                 }, indent=2) + '\n')
                 print(f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}', flush=True)
+            else:
+                service_flags = ['--persona-file', str(root / 'persona.json')]
             fd = listener.fileno()
             service = subprocess.Popen(
                 [sys.executable, '-P', '-m', 'personal_ai', *options, 'serve',

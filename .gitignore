@@ -4,6 +4,7 @@ __pycache__/
 node_modules/
 .env
 /models.json
+/persona.json
 .personal-ai/
 /inbox/
 

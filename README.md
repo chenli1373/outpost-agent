@@ -47,12 +47,17 @@ ln -s "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 输入 `/model` 打开模型选择列表。用上下方向键选择、回车确认、Esc 取消。也可以直接输入 `/model <别名>`。
 
-人格 JSON 是导入文件。保持 `outpost` 运行，在另一个终端进入安装目录，先用 `persona` 查看当前版本，再用 `set-persona` 确认应用文件。应用后开启新会话体验，已有任务沿用创建时的人格。
+安装目录下的 `persona.json` 是当前全局人格。保存文件后，新会话和日常聊天会直接读取，已有任务沿用创建时的人格。文件缺失时，Outpost 用最近保存的人格生成文件。已读取到的变更会加入历史，回滚会把选中的版本写回文件。开发验收默认使用隔离状态目录中的人格文件。
+
+离线状态备份包含数据库里已记录的人格历史。若要保留刚保存、尚未读取的编辑，请也备份 `persona.json`。
+
+保持 `outpost` 运行，在另一个终端查看当前人格、历史版本，或恢复某一版。
 
 ```bash
 cd ~/outpost-agent
 PYTHONPATH=src .venv/bin/python -m personal_ai persona
-PYTHONPATH=src .venv/bin/python -m personal_ai set-persona persona.json
+PYTHONPATH=src .venv/bin/python -m personal_ai persona-versions
+PYTHONPATH=src .venv/bin/python -m personal_ai rollback-persona 1
 ```
 
 ## 许可证
