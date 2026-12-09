@@ -1321,6 +1321,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         last_progress_task = None
                     task_id, opened_history, pending_session_name = None, False, None
                     last_daily_reply, pending_intent = None, None
+                    if styled_chat:
+                        print('\x1b[2J\x1b[H', end='')
                     print('已删除当前会话，已打开空白对话。')
                     break
                 if command == '/clear' or (command == '/new' and not args):
