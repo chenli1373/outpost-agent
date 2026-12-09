@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
+from .terminal import print_terminal_block
 
 
 PORT = 8765
@@ -108,7 +109,11 @@ def main(root, argv=(), *, development=False):
                     'port': port, 'model_call_limit': args.max_model_calls,
                     'desktop_notifications': args.desktop_notifications,
                 }, indent=2) + '\n')
-                print(f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}', flush=True)
+                banner = f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}'
+                if sys.stdout.isatty() and os.environ.get('TERM') != 'dumb':
+                    print_terminal_block(banner, flush=True)
+                else:
+                    print(banner, flush=True)
             else:
                 service_flags = ['--persona-file', str(root / 'persona.json')]
             model_config = root / 'models.json'

@@ -8,6 +8,7 @@ import sys
 import termios
 import tty
 from contextlib import contextmanager
+from textwrap import indent
 from time import monotonic, sleep
 
 from rich.cells import cell_len, set_cell_size
@@ -15,6 +16,7 @@ from pygments.token import Comment, Keyword, Name, Number, Operator, String, Tok
 from rich.align import Align
 from rich.console import Console
 from rich.markdown import Heading, Markdown
+from rich.padding import Padding
 from rich.style import Style
 from rich.syntax import ANSISyntaxTheme
 from rich.text import Text
@@ -31,6 +33,10 @@ _BACKGROUND_REPLY = re.compile(rb'\x1b\]11;rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2
 # Codex selects Catppuccin Mocha or Latte based on the terminal background.
 _MOCHA = '#f38ba8 #eba0ac #fab387 #f9e2af #a6e3a1 #94e2d5 #74c7ec #89b4fa #b4befe #cba6f7 #9399b2'
 _LATTE = '#d20f39 #e64553 #fe640b #df8e1d #40a02b #179299 #209fb5 #1e66f5 #7287fd #8839ef #7c7f93'
+
+
+def print_terminal_block(text, *, flush=False):
+    print(indent(text.strip('\n'), '  '), end='\n\n', flush=flush)
 
 
 class TranscriptHeading(Heading):
@@ -245,8 +251,9 @@ class Composer:
         return Console(file=sys.stdout, width=width, theme=theme, safe_box=True), code, fills
 
     def markdown(self, console, code, speaker, text):
-        console.print(Text(speaker, style='bold'))
-        console.print(TranscriptMarkdown(text, code_theme=code, hyperlinks=False))
+        console.print(Padding(Text(speaker, style='bold'), (0, 2)))
+        markdown = TranscriptMarkdown(text, code_theme=code, hyperlinks=False)
+        console.print(Padding(markdown, (0, 2)))
 
     def message(self, speaker, text, *, markdown=False):
         console, code, (_, background) = self.transcript_console(self.size().columns)
@@ -254,7 +261,7 @@ class Composer:
             self.markdown(console, code, speaker, text)
         else:
             label = speaker if speaker.endswith('>') else f'{speaker} >'
-            console.print(Align.left(Text(f'{label} {text}'), style=background))
+            console.print(Align.left(Padding(Text(f'{label} {text}'), (0, 2)), style=background))
         console.print()
 
     def clear(self):

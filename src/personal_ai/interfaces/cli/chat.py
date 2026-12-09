@@ -1,3 +1,4 @@
+from builtins import print as plain_print
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,7 @@ from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management
 from .status import (format_account_balance, format_chat_status, format_context_usage, format_runtime_status,
                      runtime_status_fields, runtime_status_guidance)
-from .terminal import Composer
+from .terminal import Composer, print_terminal_block
 
 
 # Model output is text, not terminal control sequences.
@@ -151,7 +152,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                  directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
                  output_root=None, workspace_chat=False):
     if resume and not resume.strip():
-        print('请输入会话名称或 ID。')
+        plain_print('请输入会话名称或 ID。')
         raise SystemExit(1)
     session_project = project_key or directory_project
     opened_history = False
@@ -171,6 +172,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
     if styled_chat:
         composer.status = format_chat_status(None, model_alias)
+
+    def print(text='', *, end='\n', flush=False):
+        if styled_chat and text and end == '\n':
+            print_terminal_block(text, flush=flush)
+        else:
+            plain_print(text, end=end, flush=flush)
 
     def update_session_status(task, project=None):
         nonlocal footer_models, daily_title, daily_title_loaded
@@ -244,16 +251,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if tools == 'y':
             body['supports_tools'] = True
         return body
-
-    def show_registered_model(item):
-        labels = {'api': '接口', 'preset': '预设', 'manual': '手动', 'temporary': '临时值'}
-        sources = item.get('limit_sources')
-        if sources:
-            window, output = item['context_window'], item['max_output_tokens']
-            print(f"窗口 {window:,} Token（{labels[sources['context_window']]}） · "
-                  f"输出 {output:,} Token（{labels[sources['max_output_tokens']]}）")
-            if item['output_target'] != output:
-                print(f"配置的输出上限为 {item['output_target']:,} Token，实际请求上限为 {output:,} Token。")
 
     def confirm_project_rules(**target):
         preview = call_api('/runtime/project-rules?' + urlencode(target))
@@ -1788,6 +1785,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print('暂无可切换的模型。')
                             continue
                         current = model_alias if task is None and model_alias else (choices['current'] or {}).get('alias')
+                        discovered_model = None
                         if args:
                             alias = args[0]
                             if alias not in options:
@@ -1814,7 +1812,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     marker += '（仅聊天）'
                                 if 'temporary' in item.get('limit_sources', {}).values():
                                     marker += '（临时额度）'
-                                label = f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}"
+                                label = f"{item['model']}  ·  {item['endpoint']}{marker}"
                                 labels.append(label.translate(_TERMINAL_CONTROLS))
                             labels.extend(f"{item['model']}（官方候选）" for item in directory_models)
                             if directory:
@@ -1852,7 +1850,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     print((detail if isinstance(detail, str) else '模型参数无效。').translate(_TERMINAL_CONTROLS))
                                     continue
                                 alias = registered['alias']
-                                show_registered_model(registered)
+                                discovered_model = registered.get('model') or body['model']
+                        model_name = discovered_model or options[alias].get('model') or alias
                         model_command = f'/model {alias}'
                         if task is None:
                             model_alias = alias
@@ -1868,7 +1867,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 detail = http_error_detail(error)
                                 print((detail if isinstance(detail, str) else '当前无法切换模型。').translate(_TERMINAL_CONTROLS))
                                 continue
-                        print(f'下一轮使用 {alias}。')
+                        print(f'你已切换到 {model_name}'.translate(_TERMINAL_CONTROLS))
                         continue
                     except (URLError, TimeoutError, ConnectionError) as error:
                         if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
