@@ -425,6 +425,10 @@ class RuntimePrompt(BaseModel):
     reference_configuration: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
+class DailyChatPrompt(RuntimePrompt):
+    model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
+
+
 class ObservationApproval(BaseModel):
     evaluation_id: int = Field(gt=0, strict=True)
 
@@ -3222,12 +3226,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
-    async def run_daily_chat(source='proactive'):
+    async def run_daily_chat(source='proactive', *, model_alias=None):
         selected = runner
         identity = model_id
         selection = native_selection()
         if model_catalog is not None:
-            selection = model_choice(model_catalog.default)
+            selection = model_choice(model_alias or model_catalog.default)
             selected, _ = frozen_runner(selection)
             identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
@@ -3245,7 +3249,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.runtime.has_active_tasks()
             return False
         def validate_chat_model():
-            current = (model_choice(model_catalog.default) if model_catalog is not None else native_selection())
+            current = (model_choice(model_alias or model_catalog.default)
+                       if model_catalog is not None else native_selection())
             if current != selection:
                 raise StateConflict('日常聊天模型配置已变化，请重新发送')
         async with auxiliary:
@@ -3291,10 +3296,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return message
 
     @app.post('/daily-chat')
-    async def reply_daily_chat(request: RuntimePrompt):
+    async def reply_daily_chat(request: DailyChatPrompt):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '日常聊天不接受外部材料引用，请通过正式任务入口办理')
+        if request.model_alias is not None:
+            choice = model_choice(request.model_alias)
+            if choice['endpoint'] != model_catalog.selection(model_catalog.default)['endpoint']:
+                raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         async with daily_reply_lock:
             proactive.user_activity(content=request.prompt)
             if desktop_notifications is not None:
@@ -3304,7 +3313,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             try:
-                message_id, persona_name = await run_daily_chat(source='reply')
+                message_id, persona_name = await run_daily_chat(source='reply', model_alias=request.model_alias)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except StateConflict as error:

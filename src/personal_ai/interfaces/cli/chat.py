@@ -2018,7 +2018,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     elif _DISCUSSION.match(prompt) or task is None and not _WORK_ORDER.match(prompt):
                         pending_intent = None
                         try:
-                            result = call_api('/daily-chat', method='POST', body={'prompt': prompt}, timeout=90)
+                            body = {'prompt': prompt}
+                            if model_alias:
+                                body['model_alias'] = model_alias
+                            result = call_api('/daily-chat', method='POST', body=body, timeout=90)
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 name = ' '.join(result.get('persona_name', 'Personal AI').translate(_TERMINAL_CONTROLS).split())

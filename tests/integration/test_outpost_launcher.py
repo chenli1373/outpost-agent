@@ -87,7 +87,7 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         def do_POST(self):
             received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
             chunk = {'id': 'fixture', 'object': 'chat.completion.chunk', 'created': 0,
-                     'model': 'deepseek-flash', 'choices': [{'index': 0, 'finish_reason': 'stop',
+                     'model': received[-1]['model'], 'choices': [{'index': 0, 'finish_reason': 'stop',
                      'delta': {'role': 'assistant', 'content': 'fixture-model-result'}}]}
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -116,7 +116,8 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), PYTHONUNBUFFERED='1')
         daily_env = dict(env, PYTHONPATH=str(repo / 'src'), DEEPSEEK_API_KEY='fixture',
                          DEEPSEEK_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',
-                         DEEPSEEK_MODEL='deepseek-flash', PERSONAL_AI_DEFAULT_MODEL='deepseek')
+                         DEEPSEEK_MODEL='deepseek-flash', DEEPSEEK_MODEL_2='deepseek-alternate',
+                         PERSONAL_AI_DEFAULT_MODEL='deepseek')
         daily_command = [sys.executable, '-P', '-c',
                          'from pathlib import Path; import sys; '
                          'from personal_ai.interfaces.cli import launcher; '
@@ -134,8 +135,9 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
                                     input='请回复测试结果\n/export 1\n第二次请求应被拦截\n/exit\n', text=True,
                                     capture_output=True, timeout=40)
             assert service.poll() is None
-            daily_output, _ = service.communicate('介绍一下你自己\n/exit\n', timeout=15)
+            daily_output, _ = service.communicate('/model\n2\n介绍一下你自己\n/exit\n', timeout=15)
             assert service.returncode == 0 and 'fixture-model-result' in daily_output, daily_output
+            assert '下一轮使用 deepseek-2。' in daily_output
             assert '日常版文件人格 > fixture-model-result' in daily_output
         finally:
             if service.poll() is None:
@@ -151,6 +153,7 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         assert len(received) == 2, log
         assert '请回复测试结果' in str(received[0])
         assert '介绍一下你自己' in str(received[1])
+        assert [request['model'] for request in received] == ['deepseek-flash', 'deepseek-alternate']
         assert '日常版文件人格' not in str(received[0])
         assert '日常版文件人格' in str(received[1])
         assert (daily / 'persona.json').read_text(encoding='utf-8') == persona_document
