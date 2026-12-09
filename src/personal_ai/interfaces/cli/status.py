@@ -126,6 +126,10 @@ def format_chat_status(task, model_alias=None, *, responding=False):
 
 
 def format_runtime_status(task):
+    return ' | '.join(runtime_status_fields(task))
+
+
+def runtime_status_fields(task):
     """Render local Runtime state without making provider calls or estimates."""
     usage = task.get('usage') or {}
     token_status = usage.get('token_status', 'unknown')
@@ -174,7 +178,7 @@ def format_runtime_status(task):
         fields.append(f"待确认：{pending.get('tool', '未知')}（调用{pending.get('call_id', '未知')}）")
     if task.get('recovery_required'):
         fields.append('等待接管')
-    return ' | '.join([*fields, *runtime_status_guidance(task)])
+    return [*fields, *runtime_status_guidance(task)]
 
 
 def runtime_status_guidance(task):

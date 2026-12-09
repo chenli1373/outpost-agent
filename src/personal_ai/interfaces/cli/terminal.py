@@ -325,7 +325,10 @@ class Composer:
         footer = []
         for index, (candidate, _, *details) in enumerate(hints):
             marker = '›' if index == self.index else ' '
-            footer.append(Text(f"{marker} {candidate.rstrip()} {' '.join(details)}", style='dim'))
+            option = Text(f'{marker} {candidate.rstrip()}', style='bold' if index == self.index else '')
+            if details:
+                option.append('  ' + ' '.join(details), style='dim')
+            footer.append(option)
         footer.extend(Text(line, style='dim') for line in status_lines)
         footer.append(Text(label + visual, style=background))
         top = rows - len(footer) + 1

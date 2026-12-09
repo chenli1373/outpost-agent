@@ -23,7 +23,7 @@ from . import http_error_detail
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management
 from .status import (format_account_balance, format_chat_status, format_context_usage, format_runtime_status,
-                     runtime_status_guidance)
+                     runtime_status_fields, runtime_status_guidance)
 from .terminal import Composer
 
 
@@ -43,7 +43,7 @@ _PERIODIC_ORDER = re.compile(r'^(?:请)?每(?:隔)?\s*([0-9]{1,6})\s*(秒|分钟
                              r'[，, ]*(?:共|持续)\s*([0-9]{1,3})\s*次[。！!]?$')
 _CHAT_BACK = frozenset({'先聊聊', '先聊聊，任务暂停', '先聊聊,任务暂停'})
 _COMMANDS = {
-    '/help': '查看命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
+    '/help': '查找命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
     '/delete': '确认后删除当前会话并回到空白对话',
     '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
@@ -394,7 +394,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if not text.startswith(('/', '$')):
             return []
         prefix = text[0]
-        options = [(name + ' ', len(name) + 1) for name in _COMMANDS if name.startswith(text)]
+        options = [(name + ' ', len(name) + 1, description)
+                   for name, description in _COMMANDS.items() if name.startswith(text)]
         if monotonic() >= next_skill_check:
             try:
                 refresh_skills()
@@ -853,11 +854,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
             print('暂时无法查询任务状态，可再次输入 /status。')
             return
-        if task is None:
-            status_line = '尚未提交任务。 | ' + format_account_balance(current)
+        if styled_chat:
+            print('当前会话状态')
+            fields = (['尚未提交任务。', format_account_balance(current)] if task is None
+                      else runtime_status_fields(current))
+            for field in fields:
+                print('  ' + field.translate(_TERMINAL_CONTROLS))
         else:
-            status_line = format_runtime_status(current)
-        print(status_line.translate(_TERMINAL_CONTROLS))
+            status_line = ('尚未提交任务。 | ' + format_account_balance(current) if task is None
+                           else format_runtime_status(current))
+            print(status_line.translate(_TERMINAL_CONTROLS))
 
     try:
         while True:
@@ -1333,8 +1339,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     print('已打开空白对话。')
                     break
                 if command == '/help' and not args:
-                    for name, description in _COMMANDS.items():
-                        print(f'{name}  {description}')
+                    if styled_chat:
+                        labels = [f'{name}  {description}' for name, description in _COMMANDS.items()]
+                        selection = composer.choose('命令  ↑/↓ 选择 · 回车填入 · Esc 返回', labels, 0)
+                        draft = previous_draft if selection is None else list(_COMMANDS)[selection] + ' '
+                    else:
+                        for name, description in _COMMANDS.items():
+                            print(f'{name}  {description}')
                     continue
                 if command == '/status' and not args:
                     draft = previous_draft
@@ -1387,14 +1398,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     watched_tasks.add(item['id'])
                             else:
                                 group = '已结束'
-                            groups[group].append(f"#{item['id']}  {action or status}  {item['title']}")
-                        for group, rows in groups.items():
-                            if rows:
-                                print(group)
-                                for row in rows:
-                                    print(row.translate(_TERMINAL_CONTROLS))
+                            groups[group].append((item['id'], action or status, item['title']))
                         if not result:
-                            print('暂无后台任务。')
+                            print('暂无后台任务。可用 /work 交办项目任务。')
+                        elif styled_chat:
+                            rows = [(number, f'{group}  #{number}  {state}  {title}')
+                                    for group, items in groups.items() for number, state, title in items]
+                            selection = composer.choose('后台任务  ↑/↓ 选择 · 回车打开 · Esc 返回',
+                                                        [label.translate(_TERMINAL_CONTROLS) for _, label in rows], 0)
+                            if selection is not None:
+                                routed_input = f'/tasks {rows[selection][0]}'
+                        else:
+                            for group, items in groups.items():
+                                if items:
+                                    print(group)
+                                    for number, state, title in items:
+                                        print(f'#{number}  {state}  {title}'.translate(_TERMINAL_CONTROLS))
                         draft = previous_draft
                         continue
                     selected = result
@@ -1783,6 +1802,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('原工作树目录不可用，无法列出该会话的 Skill。')
                         continue
                     shown = set()
+                    picker_rows = []
                     for alias, skill in skill_menu(skills):
                         if id(skill) in shown:
                             continue
@@ -1805,8 +1825,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if description := skill.get('description'):
                             description = ' '.join(description.split()).replace('<', '&lt;').replace('>', '&gt;')
                             label += '  ' + description
-                        print(label.translate(_TERMINAL_CONTROLS))
-                    if not skills:
+                        label = label.translate(_TERMINAL_CONTROLS)
+                        if command == '/skills' and styled_chat and skill.get('scope') not in _SKILL_SOURCE_SCOPES:
+                            picker_rows.append((alias, label.replace('\n', ' ').replace('\t', ' ')))
+                        else:
+                            print(label)
+                    if picker_rows:
+                        choice = composer.choose('Skill  ↑/↓ 选择 · 回车填入 · Esc 返回',
+                                                 [label for _, label in picker_rows], 0)
+                        draft = previous_draft if choice is None else f'${picker_rows[choice][0]} '
+                    elif not skills:
                         print('暂无可用 Skill。')
                     continue
                 if command == '/context' and not args:
