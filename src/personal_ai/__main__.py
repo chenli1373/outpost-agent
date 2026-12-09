@@ -19,6 +19,7 @@ from .artifacts import (
 )
 from .adapters.desktop import DesktopNotifications
 from .adapters.pi.profiles import ModelCatalog
+from .adapters.pi.model_discovery import discover_default
 from .observability.diagnostics import backup, clear_runtime_history_index, doctor, restore
 from .adapters.pi.runner import PI_CALL_TIMEOUT, PiRunner
 from .application.repair_service import SKILL_REPAIR_MAX_ROUNDS
@@ -563,7 +564,7 @@ def main(argv=None):
             parser.error('Specify both --provider and --model to run Pi')
         if not args.model_config and not args.model:
             try:
-                model_catalog = ModelCatalog.from_environment()
+                model_catalog = ModelCatalog.from_environment(discover_default=discover_default)
             except ValueError as error:
                 parser.error(str(error))
         key = None

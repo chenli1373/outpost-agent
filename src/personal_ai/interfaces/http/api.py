@@ -18,6 +18,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
+from ...adapters.pi.profiles import ModelProfile
+from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
 from ...skills.package_revision import PackageCandidates
 from ...application.package_evaluation import PackageComparisons
@@ -527,6 +529,13 @@ class RuntimeTaskRequest(RuntimePrompt):
 
 class RuntimeModelChoice(BaseModel):
     alias: str = Field(max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
+
+
+class RuntimeModelRegistration(BaseModel):
+    model: str = Field(min_length=1, max_length=256)
+    context_window: int | None = Field(default=None, gt=0, lt=2**53, strict=True)
+    max_output_tokens: int | None = Field(default=None, gt=0, lt=2**53, strict=True)
+    supports_tools: bool | None = Field(default=None, strict=True)
 
 
 class RuntimeSessionName(BaseModel):
@@ -1605,6 +1614,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(wake_task, scan_task, return_exceptions=True)
             wake.clear()
 
+    registered_model_limits = {}
+
+    def load_registered_models():
+        if model_catalog is None:
+            return
+        connections = {(item.endpoint, item.endpoint_config) for item in model_catalog.models.values()}
+        with store.session() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS registered_cli_models (
+                alias TEXT PRIMARY KEY, profile TEXT NOT NULL, limits TEXT NOT NULL)""")
+            for row in db.execute('SELECT alias,profile,limits FROM registered_cli_models ORDER BY rowid'):
+                profile = ModelProfile.model_validate_json(row['profile'])
+                if (profile.endpoint, profile.endpoint_config) in connections and row['alias'] not in model_catalog.models:
+                    model_catalog.models[row['alias']] = profile
+                    registered_model_limits[row['alias']] = json.loads(row['limits'])
+
     @asynccontextmanager
     async def lifespan(app):
         nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons
@@ -1614,6 +1638,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except BlockingIOError as error:
                 raise RuntimeError('Another service is already using this state directory') from error
             store = Store(state / 'tickets.sqlite3')
+            load_registered_models()
             discovery = DiscoveryRecords(store)
             proactive = ProactiveChatRecords(store)
             proactive.restart()
@@ -1916,14 +1941,89 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return [{'name': spec.name, 'version': spec.version, 'tools': [tool for tool, _ in spec.tool_risks]}
                     for spec in mcp_registry.list()] if mcp_registry is not None else []
 
+        def preferred_model_aliases():
+            aliases = {}
+            for alias, profile in model_catalog.models.items():
+                identity = profile.endpoint, profile.model
+                if aliases.get(identity) is None or aliases[identity] in registered_model_limits:
+                    aliases[identity] = alias
+            return aliases
+
         def model_options(task=None):
             current = task['model_selection'] if task else None
             if model_catalog is None:
                 return {'current': current or native_selection(), 'models': []}
             display = current or model_catalog.selection(model_catalog.default)
-            return {'current': display, 'models': [model_catalog.selection(alias)
-                for alias, profile in model_catalog.models.items()
-                if os.getenv(profile.credential_env) and (task is None or profile.endpoint == display['endpoint'])]}
+            visible = set(preferred_model_aliases().values()) | {display['alias']}
+            models = [model_catalog.selection(alias) | registered_model_limits.get(alias, {})
+                      | {'official_directory': official(profile.base_url)}
+                      for alias, profile in model_catalog.models.items()
+                      if alias in visible and os.getenv(profile.credential_env) and (task is None or profile.endpoint == display['endpoint'])]
+            return {'current': display, 'models': models, 'model_directory': True}
+
+        catalog_cache = {}
+
+        def directory_connection(alias, task_id=None):
+            if model_catalog is None:
+                raise HTTPException(404, '尚未配置模型连接')
+            task = runtime_service.runtime.task(task_id) if task_id is not None else None
+            current = task['model_selection'] if task else None
+            alias = alias or (current['alias'] if current else model_catalog.default)
+            selection = model_choice(alias)
+            if current and current['endpoint'] != selection['endpoint']:
+                raise HTTPException(409, '请在新会话中选择其他 API 端点')
+            profile = model_catalog.models[alias]
+            key = os.getenv(profile.credential_env)
+            return profile, key, (profile.endpoint_config, sha256(key.encode()).digest())
+
+        @app.get('/runtime/model-directory')
+        async def list_model_directory(alias: str | None = None, task_id: int | None = None):
+            connection, key, cache_key = directory_connection(alias, task_id)
+            catalog_cache.pop(cache_key, None)
+            try:
+                items = await asyncio.to_thread(fetch_models, connection.base_url, connection.protocol, key)
+            except DirectoryUnavailable as error:
+                return {'models': [], 'message': str(error)}
+            catalog_cache[cache_key] = items
+            existing = preferred_model_aliases()
+            return {'models': [{'model': name, **details} for name, details in items.items()
+                               if existing.get((connection.endpoint, name)) is None
+                               or existing[connection.endpoint, name] in registered_model_limits]}
+
+        @app.post('/runtime/model-directory')
+        async def register_catalog_model(request: RuntimeModelRegistration, alias: str | None = None, task_id: int | None = None):
+            connection, _, cache_key = directory_connection(alias, task_id)
+            if not valid_model_id(request.model):
+                raise HTTPException(422, '模型 ID 不能包含空白或控制字符')
+            previous_alias = preferred_model_aliases().get((connection.endpoint, request.model))
+            previous = registered_model_limits.get(previous_alias)
+            if previous_alias and previous is None:
+                return model_catalog.selection(previous_alias)
+            connection_fields = connection.model_dump(include={'endpoint', 'base_url', 'protocol', 'credential_env'})
+            previous_tools = previous.get('manual_tools') if previous else None
+            metadata = catalog_cache.get(cache_key, {}).get(request.model, {}).copy()
+            if previous and metadata.get('supports_tools') is None:
+                metadata['supports_tools'] = model_catalog.models[previous_alias].supports_tools
+            try:
+                profile, limits = discovered_profile(connection_fields, request.model, metadata,
+                                                     previous=previous, previous_tools=previous_tools,
+                                                     **request.model_dump(exclude={'model'}))
+            except ValueError:
+                raise HTTPException(422, '上下文窗口或输出上限无效') from None
+            if request.supports_tools is not None or previous_tools is not None:
+                limits['manual_tools'] = profile.supports_tools
+            name = sha256(json.dumps([profile.fingerprint, limits], sort_keys=True).encode()).hexdigest()
+            alias = 'auto-' + name[:24]
+            if alias in registered_model_limits:
+                return model_catalog.selection(alias) | registered_model_limits[alias]
+            if alias in model_catalog.models:
+                raise HTTPException(409, '模型别名已被占用')
+            with store.session() as db:
+                db.execute('INSERT INTO registered_cli_models(alias,profile,limits) VALUES(?,?,?) ON CONFLICT(alias) DO NOTHING',
+                           (alias, profile.model_dump_json(), json.dumps(limits)))
+            model_catalog.models[alias] = profile
+            registered_model_limits[alias] = limits
+            return model_catalog.selection(alias) | limits
 
         balance_cache = {}
         balance_refreshes = count(1)

@@ -47,6 +47,10 @@ ln -s "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 输入 `/model` 打开模型选择列表。用上下方向键选择、回车确认、Esc 取消。也可以直接输入 `/model <别名>`。
 
+官方连接会在菜单中发现候选。中转站先显示已配置和已选过的模型，进入「查看全部候选」查询当前连接的模型目录。选中才保存到 Outpost 本地状态。有参数缺失时，Outpost 会标明「临时额度」，并从 32,000 输出 Token 起算，按上下文窗口为输入留空间。可在「手动添加模型」中填写明确的额度，或给确认支持工具的模型启用工具。
+
+新接入 DeepSeek 官方时可只设置 `DEEPSEEK_API_KEY`。新接入中转站时设置 `RELAY_BASE_URL` 和 `RELAY_API_KEY`，必要时指定 `RELAY_PROTOCOL`。没指定 `RELAY_MODEL` 时启动器会通过模型目录选择初始模型。首次接入的中转站没有模型目录时，在 `.env` 填一个 `RELAY_MODEL` 作为初始模型。
+
 Outpost 启动时读取安装目录下的 `models.json`。在 `default` 中填默认别名，在 `models` 中按别名登记端点、实际请求的模型 ID 和 Token 额度。`credential_env` 填 `.env` 里的凭据变量名。把 Key 保存在 `.env`，只登记这个 Key 有权使用的模型。修改后重启 Outpost。
 
 ```json

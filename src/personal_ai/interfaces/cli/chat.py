@@ -172,6 +172,46 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         else:
             print(f'{speaker} > {content}')
 
+    def choose_model_menu(labels, selected=0):
+        if styled_chat:
+            return composer.choose('模型  ↑/↓ 选择 · 回车确认 · Esc 取消', labels, selected)
+        for number, label in enumerate(labels, 1):
+            print(f'{number}. {label}')
+        choice = input('输入模型编号，回车取消 > ').strip()
+        for index in range(len(labels)):
+            if choice == str(index + 1):
+                return index
+        if choice:
+            print('请选择列表中的模型编号。')
+        return None
+
+    def manual_model_entry():
+        name = composer.read('模型 ID（回车取消） > ', '', lambda _: []).strip()
+        if not name:
+            return None
+        body = {'model': name}
+        for field, label in (('context_window', '上下文窗口'), ('max_output_tokens', '最大输出')):
+            value = composer.read(f'{label}（留空自动配置） > ', '', lambda _: []).strip()
+            if value:
+                if not value.isascii() or not value.isdecimal() or len(value) > 16 or not 0 < int(value) < 2**53:
+                    print('请输入正整数 Token 数。')
+                    return None
+                body[field] = int(value)
+        tools = composer.read('确认支持工具调用？（输入 y 启用） > ', '', lambda _: []).strip().lower()
+        if tools == 'y':
+            body['supports_tools'] = True
+        return body
+
+    def show_registered_model(item):
+        labels = {'api': '接口', 'preset': '预设', 'manual': '手动', 'temporary': '临时值'}
+        sources = item.get('limit_sources')
+        if sources:
+            window, output = item['context_window'], item['max_output_tokens']
+            print(f"窗口 {window:,} Token（{labels[sources['context_window']]}） · "
+                  f"输出 {output:,} Token（{labels[sources['max_output_tokens']]}）")
+            if item['output_target'] != output:
+                print(f"配置的输出上限为 {item['output_target']:,} Token，实际请求上限为 {output:,} Token。")
+
     def confirm_project_rules(**target):
         preview = call_api('/runtime/project-rules?' + urlencode(target))
         if preview is None:
@@ -1512,34 +1552,69 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         current = model_alias if task is None and model_alias else (choices['current'] or {}).get('alias')
                         if args:
                             alias = args[0]
+                            if alias not in options:
+                                print('当前范围内没有这个模型。')
+                                continue
                         else:
-                            aliases = list(options)
+                            directory = None
+                            if choices.get('model_directory'):
+                                query = {'alias': current} if current else {}
+                                if task is not None:
+                                    query['task_id'] = task['id']
+                                directory = '/runtime/model-directory?' + urlencode(query)
+                            directory_models = []
+                            if directory and options.get(current, {}).get('official_directory'):
+                                result = call_api(directory)
+                                displayed = {item['model'] for item in options.values() if item['endpoint'] == options[current]['endpoint']}
+                                directory_models = [item for item in result['models'] if item['model'] not in displayed]
+                                if result.get('message'):
+                                    print(result['message'])
                             labels = []
                             for item in options.values():
                                 marker = '（当前）' if item['alias'] == current else ''
                                 if item.get('supports_tools') is False:
                                     marker += '（仅聊天）'
-                                labels.append(f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}".translate(_TERMINAL_CONTROLS))
-                            if styled_chat:
-                                selection = composer.choose('模型  ↑/↓ 选择 · 回车确认 · Esc 取消', labels,
-                                                            aliases.index(current) if current in options else 0)
-                                if selection is None:
-                                    continue
+                                if 'temporary' in item.get('limit_sources', {}).values():
+                                    marker += '（临时额度）'
+                                label = f"{item['alias']}  {item['endpoint']}/{item['model']}{marker}"
+                                labels.append(label.translate(_TERMINAL_CONTROLS))
+                            labels.extend(f"{item['model']}（官方候选）" for item in directory_models)
+                            if directory:
+                                labels.append('查看全部候选')
+                            aliases = list(options)
+                            selection = choose_model_menu(labels, aliases.index(current) if current in options else 0)
+                            if selection is None:
+                                continue
+                            if selection < len(aliases):
+                                alias = aliases[selection]
                             else:
-                                for number, label in enumerate(labels, 1):
-                                    print(f'{number}. {label}')
-                                choice = input('输入模型编号，回车取消 > ').strip()
-                                if not choice:
+                                if selection - len(aliases) < len(directory_models):
+                                    entry = directory_models[selection - len(aliases)]
+                                else:
+                                    result = call_api(directory)
+                                    if result.get('message'):
+                                        print(result['message'])
+                                    directory_models = result['models']
+                                    index = choose_model_menu([item['model'] for item in directory_models] + ['手动添加模型'])
+                                    if index is None:
+                                        continue
+                                    entry = directory_models[index] if index < len(directory_models) else None
+                                if entry is None:
+                                    body = manual_model_entry()
+                                    if body is None:
+                                        continue
+                                else:
+                                    body = {'model': entry['model']}
+                                try:
+                                    registered = call_api(directory, method='POST', body=body)
+                                except HTTPError as error:
+                                    if error.code not in (404, 409, 422):
+                                        raise
+                                    detail = http_error_detail(error)
+                                    print((detail if isinstance(detail, str) else '模型参数无效。').translate(_TERMINAL_CONTROLS))
                                     continue
-                                numbers = {str(number): number - 1 for number in range(1, len(aliases) + 1)}
-                                if choice not in numbers:
-                                    print('请选择列表中的模型编号。')
-                                    continue
-                                selection = numbers[choice]
-                            alias = aliases[selection]
-                        if alias not in options:
-                            print('当前范围内没有这个模型。')
-                            continue
+                                alias = registered['alias']
+                                show_registered_model(registered)
                         model_command = f'/model {alias}'
                         if task is None:
                             model_alias = alias

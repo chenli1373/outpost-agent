@@ -130,13 +130,19 @@ class ModelCatalog(BaseModel):
     models: Annotated[dict[Alias, ModelProfile], Field(min_length=1)]
 
     @classmethod
-    def from_environment(cls) -> Self | None:
+    def from_environment(cls, discover_default=None) -> Self | None:
         models = {}
         for alias, (url, _, model, _, _) in ENV_ENDPOINTS.items():
             prefix = alias.upper().replace('-', '_')
             if not os.getenv(f'{prefix}_API_KEY', '').strip():
                 continue
-            if not (os.getenv(f'{prefix}_BASE_URL') or url) or not (os.getenv(f'{prefix}_MODEL') or model):
+            base_url = os.getenv(f'{prefix}_BASE_URL') or url
+            if not base_url and discover_default and alias == 'deepseek' and not os.getenv('DEEPSEEK_MODEL'):
+                base_url = 'https://api.deepseek.com'
+            if discover_default and base_url and not (os.getenv(f'{prefix}_MODEL') or model):
+                models[alias] = discover_default(alias, base_url, prefix, ENV_ENDPOINTS[alias][1])
+                continue
+            if not base_url or not (os.getenv(f'{prefix}_MODEL') or model):
                 raise ValueError(f'请同时设置 {prefix}_BASE_URL 和 {prefix}_MODEL')
             try:
                 output_source = os.getenv(f'{prefix}_OUTPUT_PROFILE') if alias in ('relay', 'relay-messages') else None
@@ -218,11 +224,11 @@ class ModelCatalog(BaseModel):
         if not key and require_credential:
             raise ValueError(f'请设置凭据环境变量 {profile.credential_env}')
         provider = f'personal-{profile.endpoint}'
-        group = sorted((item for item in self.models.values() if item.endpoint == profile.endpoint),
-                       key=lambda item: item.model)
+        group = {item.model: item for item in self.models.values() if item.endpoint == profile.endpoint}
+        group[profile.model] = profile
         registry = {'providers': {provider: {
             'baseUrl': profile.base_url, 'api': profile.protocol, 'apiKey': '$' + profile.credential_env,
-            'models': [item.pi_model() for item in group],
+            'models': [group[name].pi_model() for name in sorted(group)],
         }}}
         content = json.dumps(registry)
         agent_dir = state / 'configured-models' / hashlib.sha256((content + (profile.effective_thinking_level or '')).encode()).hexdigest()
