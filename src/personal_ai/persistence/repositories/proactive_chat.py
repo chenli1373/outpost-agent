@@ -251,6 +251,12 @@ class ProactiveChatRecords:
             db.execute("UPDATE proactive_chat_state SET generated_count=generated_count-1 WHERE id=1 AND daily_date=?",
                        (day,))
 
+    def reply_usage(self, message_id):
+        with self.store.session() as db:
+            generation = db.execute("SELECT id FROM daily_chat_generations WHERE message_id=? AND source='reply'",
+                                    (message_id,)).fetchone()
+            return self.store.usage(db, 'daily_chat', generation['id'] if generation else None, reveal=False)
+
     def message(self, message_id):
         with self.store.session() as db:
             row = db.execute('SELECT * FROM daily_chat_messages WHERE id=?', (message_id,)).fetchone()

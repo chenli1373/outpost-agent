@@ -3260,7 +3260,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 budget=context_budget, source=source, memory=memory, memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick,
                 notify=desktop_notifications.proactive if desktop_notifications is not None and source == 'proactive' else None)
-            return message_id, profile.name
+            return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
     async def share_daily_chat_memory(policy: DailyChatMemorySharing):
@@ -3313,7 +3313,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             try:
-                message_id, persona_name = await run_daily_chat(source='reply', model_alias=request.model_alias)
+                message_id, persona_name, selection = await run_daily_chat(source='reply', model_alias=request.model_alias)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except StateConflict as error:
@@ -3331,7 +3331,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。日常聊天回复失败，{detail}。') from error
-            return {'message_id': message_id, 'messages': proactive.messages(), 'persona_name': persona_name}
+            usage = proactive.reply_usage(message_id)
+            if usage['reported_tokens'] is not None and usage['tokens'] is None:
+                usage['token_status'] = 'partial'
+            return {'message_id': message_id, 'messages': proactive.messages(), 'persona_name': persona_name,
+                    'model_alias': selection['alias'] if selection else None,
+                    'context_window': selection.get('context_window') if selection else None, 'usage': usage}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

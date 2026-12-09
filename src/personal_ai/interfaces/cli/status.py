@@ -78,16 +78,20 @@ def format_chat_status(task, model_alias=None, *, responding=False):
     task = task or {}
     usage = task.get('usage') or {}
     token = usage.get('reported_tokens')
-    token_status = '—' if token is None else f'{token:,}'
+    daily = task.get('status') == 'daily_reply'
+    selection = task.get('model_selection') or {}
+    token_status = '未知' if daily else '—'
+    if token is not None:
+        token_status = f'{token:,}'
     if token is not None and usage.get('token_status') == 'partial':
         token_status += '（部分）'
     phase = {'running': '生成中' if responding else '处理中', 'completed': '已完成',
              'interrupted': '已中断', 'paused': '已暂停', 'cancelled': '已取消',
              'failed': '失败', 'blocked': '受阻', 'awaiting_user': '待确认',
              'context_limit': '上下文超限', 'output_limit': '输出达上限',
-             'iteration_limit': '回合达上限'}.get(task.get('status'), task.get('status') or '就绪')
+             'iteration_limit': '回合达上限', 'daily_reply': '闲聊上轮'}.get(task.get('status'), task.get('status') or '就绪')
     fields = [phase, f'Token {token_status}']
-    if model := (task.get('model_selection') or {}).get('alias') or model_alias:
+    if model := selection.get('alias') or model_alias:
         fields.insert(1, model)
     breakdown = usage.get('token_breakdown') or {}
     counts = []
@@ -106,6 +110,9 @@ def format_chat_status(task, model_alias=None, *, responding=False):
     remaining, limit = usage.get('context_chars_remaining'), usage.get('context_chars_limit')
     if remaining is not None and limit:
         fields.append(f'上下文余 {remaining:,}/{limit:,} 字符')
+    elif daily:
+        if (window := selection.get('context_window')) is not None:
+            fields.append(f'模型窗口 {window:,} Token')
     elif task:
         fields.append('上下文余量未知')
     if (calls := usage.get('tool_calls')) is not None:

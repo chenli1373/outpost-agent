@@ -157,6 +157,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     skill_task_id = None
     last_progress_task = None
     pending_intent = None
+    last_daily_reply = None
     shown_briefings = set()
     routed_input = None
     composer = Composer()
@@ -985,7 +986,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             name = name[:name_limit - 1] + '…'
                     label = f'[{name}] 你 > ' if name else '你 > '
                     if styled_chat:
-                        composer.status = format_chat_status(task, model_alias).translate(_TERMINAL_CONTROLS)
+                        status = format_chat_status(task, model_alias) if task or last_daily_reply is None else last_daily_reply
+                        composer.status = status.translate(_TERMINAL_CONTROLS)
                     raw_prompt = composer.read(label, draft, candidates)
                     queue = ''
                 prompt = raw_prompt.strip()
@@ -1541,6 +1543,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         model_command = f'/model {alias}'
                         if task is None:
                             model_alias = alias
+                            last_daily_reply = None
                         else:
                             try:
                                 task['model_selection'] = call_api(f'{path}/model', method='PUT', body={'alias': alias})
@@ -2026,6 +2029,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             if reply is not None:
                                 name = ' '.join(result.get('persona_name', 'Personal AI').translate(_TERMINAL_CONTROLS).split())
                                 display_message(name or 'Personal AI', reply['content'], markdown=True)
+                                if 'usage' in result:
+                                    last_daily_reply = format_chat_status({
+                                        'status': 'daily_reply', 'usage': result['usage'],
+                                        'model_selection': {'alias': result.get('model_alias'),
+                                                            'context_window': result.get('context_window')},
+                                    }, model_alias)
                         except HTTPError as error:
                             print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                         task_id, opened_history = None, False
