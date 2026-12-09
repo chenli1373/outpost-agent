@@ -152,3 +152,18 @@ def test_context_limit_status_offers_clear_only_for_interactive_sessions():
     task = {'id': 13, 'status': 'context_limit', 'mode': 'interactive'}
     assert '可用 /clear 开始新对话' in format_runtime_status(task)
     assert '/clear' not in format_runtime_status(task | {'mode': 'batch'})
+
+
+def test_chat_status_reports_known_usage_and_budgets_without_balance():
+    from personal_ai.interfaces.cli.status import format_chat_status
+
+    status = format_chat_status({'status': 'running', 'model_selection': {'alias': 'deepseek'}, 'usage': {
+        'reported_tokens': 1234, 'token_status': 'partial', 'model_turns': 2,
+        'model_turn_limit': 8, 'model_turns_remaining': 6, 'tool_calls': 0, 'tool_call_limit': 4,
+        'context_chars_remaining': 25000, 'context_chars_limit': 50000,
+        'token_breakdown': {'input': {'tokens': 1000, 'status': 'partial'}, 'output': {'tokens': 234}},
+    }}, responding=True)
+    assert '生成中' in status and 'deepseek' in status and 'Token 1,234（部分）' in status
+    assert '输入 1,000（部分） / 输出 234' in status
+    assert '回合 2/8（余 6）' in status and '工具 0/4' in status
+    assert '上下文余 25,000/50,000 字符' in status and '余额' not in status

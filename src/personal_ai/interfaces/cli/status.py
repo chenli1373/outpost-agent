@@ -88,12 +88,31 @@ def format_chat_status(task, model_alias=None, *, responding=False):
              'iteration_limit': '回合达上限'}.get(task.get('status'), task.get('status') or '就绪')
     fields = [phase, f'Token {token_status}']
     if model := (task.get('model_selection') or {}).get('alias') or model_alias:
-        fields.append(model)
-    used, limit = usage.get('context_chars_used'), usage.get('context_chars_limit')
-    if used is not None and limit:
-        fields.append(f'上下文 {used / limit:.0%}')
-    if calls := usage.get('tool_calls'):
-        fields.append(f'工具 {calls}')
+        fields.insert(1, model)
+    breakdown = usage.get('token_breakdown') or {}
+    counts = []
+    for key, label in (('input', '输入'), ('output', '输出'), ('cache_read', '缓存读'),
+                       ('cache_write', '缓存写'), ('reasoning', '其中推理')):
+        item = breakdown.get(key) or {}
+        if (value := item.get('tokens')) is not None:
+            suffix = '（部分）' if item.get('status') == 'partial' else ''
+            counts.append(f'{label} {value:,}{suffix}')
+    if counts:
+        fields.append(' / '.join(counts))
+    if (limit := usage.get('model_turn_limit')) is not None:
+        fields.append(f"回合 {usage['model_turns']}/{limit}（余 {usage['model_turns_remaining']}）")
+    elif (calls := usage.get('model_turns')) is not None:
+        fields.append(f'回合 {calls}')
+    remaining, limit = usage.get('context_chars_remaining'), usage.get('context_chars_limit')
+    if remaining is not None and limit:
+        fields.append(f'上下文余 {remaining:,}/{limit:,} 字符')
+    elif task:
+        fields.append('上下文余量未知')
+    if (calls := usage.get('tool_calls')) is not None:
+        if (limit := usage.get('tool_call_limit')) is not None:
+            fields.append(f'工具 {calls}/{limit}')
+        else:
+            fields.append(f'工具 {calls}')
     if task.get('status') == 'running':
         fields.append('Ctrl+G 后台 · Esc 停止')
     return '  ·  '.join(fields)

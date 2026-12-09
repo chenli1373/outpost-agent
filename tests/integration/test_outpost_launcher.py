@@ -202,7 +202,9 @@ def test_outpost_dev_renders_streaming_markdown_in_terminal(tmp_path):
             f'DEEPSEEK_API_KEY=fixture\nDEEPSEEK_BASE_URL=http://127.0.0.1:{provider.server_port}/v1\n'
             'DEEPSEEK_MODEL=deepseek-flash\nPERSONAL_AI_DEFAULT_MODEL=deepseek\n')
         env = {k: v for k, v in os.environ.items() if not (k.endswith('_API_KEY') or k.startswith('PERSONAL_AI_'))}
-        env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), TERM='xterm-256color', OUTPOST_LAUNCH_MODE='dev')
+        env.pop('NO_COLOR', None)
+        env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), TERM='xterm-256color',
+                   COLORTERM='truecolor', OUTPOST_LAUNCH_MODE='dev')
         master, terminal = pty.openpty()
         termios.tcsetwinsize(terminal, (24, 80))
         original_terminal = termios.tcgetattr(terminal)
@@ -219,12 +221,22 @@ def test_outpost_dev_renders_streaming_markdown_in_terminal(tmp_path):
             with subprocess.Popen([tmp_path / launcher, '--max-model-calls', '1'],
                                   cwd=tmp_path, env=env, stdin=terminal, stdout=terminal, stderr=terminal) as chat:
                 try:
+                    read_until('\x1b]11;?\x1b\\')
+                    os.write(master, b'\x1b]11;rgb:3000/0a00/2400\x1b\\')
                     read_until('你 > ')
                     os.write(master, '检查 Markdown 样式\r'.encode())
                     read_until('无换行的流式预览')
                     read_until('待发送 > ')
                     assert '你 > 检查 Markdown 样式'.encode() in output
                     assert '验收标题'.encode() in output and '项目'.encode() in output
+                    assert b'48;2;73;39;62m' in output  # Composer shade, 12% white.
+                    assert b'48;2;81;49;71m' in output  # Submitted prompt shade, 16% white.
+                    assert b'38;2;250;179;135m' in output  # Mocha heading.
+                    assert b'38;2;235;160;172m' in output  # Mocha strong text.
+                    # Text follows the saved transcript cursor directly, before any bottom-row positioning.
+                    before_text = output[:output.index('无换行的流式预览'.encode())]
+                    assert b'\x1b[24;' not in before_text.rsplit(b'\x1b7', 1)[-1]
+                    assert b'\x1b[2K' not in before_text.rsplit(b'\x1b7', 1)[-1]
                     assert b'## ' not in output and b'**' not in output
                     finish.set()
                     read_until('最终正文')

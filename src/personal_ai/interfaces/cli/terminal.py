@@ -2,23 +2,63 @@
 
 import codecs
 import os
+import re
 import select
 import sys
 import termios
 import tty
 from contextlib import contextmanager
-from time import sleep
+from time import monotonic, sleep
 
 from rich.cells import cell_len, set_cell_size
+from pygments.token import Comment, Keyword, Name, Number, Operator, String, Token
+from rich.align import Align
 from rich.console import Console
-from rich.markdown import Markdown
+from rich.markdown import Heading, Markdown
+from rich.style import Style
+from rich.syntax import ANSISyntaxTheme
 from rich.text import Text
+from rich.theme import Theme
 
 
 _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
                 b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
+
+
+_BACKGROUND_REPLY = re.compile(rb'\x1b\]11;rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})(?:\x07|\x1b\\)')
+# Codex selects Catppuccin Mocha or Latte based on the terminal background.
+_MOCHA = '#f38ba8 #eba0ac #fab387 #f9e2af #a6e3a1 #94e2d5 #74c7ec #89b4fa #b4befe #cba6f7 #9399b2'
+_LATTE = '#d20f39 #e64553 #fe640b #df8e1d #40a02b #179299 #209fb5 #1e66f5 #7287fd #8839ef #7c7f93'
+
+
+class TranscriptHeading(Heading):
+    LEVEL_ALIGN = {}
+
+
+class TranscriptMarkdown(Markdown):
+    elements = {**Markdown.elements, 'heading_open': TranscriptHeading}
+
+
+def transcript_theme(light):
+    red, maroon, peach, yellow, green, teal, sapphire, blue, lavender, mauve, muted = (
+        _LATTE if light else _MOCHA).split()
+    markdown = Theme({
+        'markdown.h1': f'bold underline {red}', 'markdown.h2': f'bold {peach}',
+        'markdown.h3': f'bold italic {yellow}', 'markdown.h4': f'italic {green}',
+        'markdown.h5': f'italic {sapphire}', 'markdown.h6': f'italic {lavender}',
+        'markdown.strong': f'bold {maroon}', 'markdown.em': f'italic {maroon}',
+        'markdown.code': green, 'markdown.block_quote': green,
+        'markdown.list': 'none', 'markdown.item.bullet': teal, 'markdown.item.number': blue,
+        'markdown.link': f'underline {blue}', 'markdown.link_url': f'underline {blue}',
+        'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
+    })
+    code = ANSISyntaxTheme({Token: Style(), Comment: Style(color=muted, italic=True),
+                          Keyword: Style(color=mauve), Name.Function: Style(color=blue),
+                          Name.Builtin: Style(color=red), Name.Class: Style(color=yellow),
+                          String: Style(color=green), Number: Style(color=peach), Operator: Style(color=teal)})
+    return markdown, code
 
 
 class Composer:
@@ -37,8 +77,11 @@ class Composer:
         self.drawn = False
         self.on_idle = None
         self.status = None
-        self.footer = None
+        self.footer = False
         self.preview = ''
+        self.background = None
+        self.palette_checked = False
+        self.palette = None
         self.drawn_size = None
 
     @property
@@ -62,8 +105,10 @@ class Composer:
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
         tty.setcbreak(fd, termios.TCSANOW)
-        print('\x1b[?2004h', end='', flush=True)
         try:
+            if self.status is not None and not self.palette_checked:
+                self.read_background(fd)
+            print('\x1b[?2004h', end='', flush=True)
             yield
         finally:
             print('\x1b[?2004l', end='', flush=True)
@@ -80,6 +125,10 @@ class Composer:
             self.waiting = os.read(fd, 4096)
             if not self.waiting:
                 raise EOFError
+        if self.palette_checked and (match := _BACKGROUND_REPLY.match(self.waiting)):
+            self.update_background(match.groups())
+            self.waiting = self.waiting[match.end():]
+            return None
         if self.waiting.startswith(b'\x1b'):
             escape_keys = _PASTE_ESCAPE_KEYS if self.pasting else _ESCAPE_KEYS
             while (self.waiting not in escape_keys
@@ -141,22 +190,63 @@ class Composer:
         elif key == 'eof' and not self.text:
             raise EOFError
 
+    def read_background(self, fd):
+        self.palette_checked = True
+        print('\x1b]11;?\x1b\\', end='', flush=True)
+        deadline = monotonic() + 0.08
+        received = b''
+        while monotonic() < deadline and select.select([fd], [], [], max(0, deadline - monotonic()))[0]:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            received += chunk
+            if match := _BACKGROUND_REPLY.search(received):
+                self.update_background(match.groups())
+                received = received[:match.start()] + received[match.end():]
+                break
+        self.waiting += received
+
+    def update_background(self, components):
+        self.background = tuple(round(int(part, 16) * 255 / (16 ** len(part) - 1)) for part in components)
+        self.palette = None
+        self.drawn_size = None
+
+    def transcript_console(self, width):
+        if self.palette is None:
+            background = self.background
+            if background is None:
+                # Some terminals report light/dark via COLORFGBG but do not answer OSC 11.
+                light = os.environ.get('COLORFGBG', '').split(';')[-1] in {'7', '15'}
+                background = (255, 255, 255) if light else (30, 30, 30)
+            light = sum(channel * weight for channel, weight in zip(background, (299, 587, 114))) >= 128_000
+            # Codex gives the composer and submitted messages slightly different shades.
+            foreground = 0 if light else 255
+            fills = []
+            for alpha in ((0.04, 0.02) if light else (0.12, 0.16)):
+                shade = tuple(round(value + (foreground - value) * alpha) for value in background)
+                fills.append(Style(bgcolor='#%02x%02x%02x' % shade))
+            self.palette = transcript_theme(light), fills
+        (theme, code), fills = self.palette
+        return Console(file=sys.stdout, width=width, theme=theme, safe_box=True), code, fills
+
+    def markdown(self, console, code, speaker, text):
+        console.print(Text(speaker, style='bold'))
+        console.print(TranscriptMarkdown(text, code_theme=code, hyperlinks=False))
+
     def message(self, speaker, text, *, markdown=False):
-        console = Console(file=sys.stdout, safe_box=True)
+        console, code, (_, background) = self.transcript_console(self.size().columns)
         if markdown:
-            console.print(Text(speaker, style='bold cyan'))
-            console.print(Markdown(text, hyperlinks=False))
+            self.markdown(console, code, speaker, text)
         else:
             label = speaker if speaker.endswith('>') else f'{speaker} >'
-            console.print(Text(f'{label} {text}', style='bold reverse'))
+            console.print(Align.left(Text(f'{label} {text}'), style=background))
         console.print()
 
     def clear(self):
         if self.footer:
-            top, rows = self.footer
-            print(''.join(f'\x1b[{row};1H\x1b[2K' for row in range(top, rows + 1)) + '\x1b8',
-                  end='', flush=True)
-            self.footer = None
+            # The saved cursor is the transcript position before both the live reply and footer.
+            print('\x1b8\r\x1b[J', end='', flush=True)
+            self.footer = False
             self.drawn = False
         if self.drawn:
             print('\r\x1b[2K\x1b[J', end='', flush=True)
@@ -206,30 +296,46 @@ class Composer:
             start -= 1
         visual = text[start:self.cursor + available]
         cursor = cell_len(label) + cell_len(text[start:self.cursor]) + 1
-        hints = self.matches[:min(8, rows - 3)]
-        lines = []
-        if self.preview:
-            console = Console(file=sys.stdout, width=width)
-            with console.capture() as capture:
-                console.print(Markdown(self.preview, hyperlinks=False))
-            preview_lines = capture.get().rstrip().splitlines()
-            max_lines = max(0, rows // 2 - len(hints) - 2)
-            if max_lines:
-                lines.append(('Agent', '1;36'))
-                lines.extend((line, None) for line in preview_lines[-max_lines:])
+        console, code, (background, _) = self.transcript_console(width)
+        status_lines = []
+        status_row = ''
+        for field in self.status.split('  ·  '):
+            combined = f'{status_row}  ·  {field}' if status_row else field
+            if status_row and cell_len(combined) > width:
+                status_lines.append(status_row)
+                status_row = field
+            else:
+                status_row = combined
+        status_lines.append(status_row)
+        status_lines = status_lines[:min(4, rows - 2)]
+        hints = self.matches[:min(8, rows - len(status_lines) - 2)]
+        footer = []
         for index, (candidate, _, *details) in enumerate(hints):
             marker = '›' if index == self.index else ' '
-            lines.append((f"{marker} {candidate.rstrip()} {' '.join(details)}", '2'))
-        lines.extend(((self.status, '2'), (label + visual, '1')))
-        top = rows - len(lines) + 1
-        self.footer = top, rows
-        # Reserve rows for the footer before saving the transcript cursor.
-        output = ['\r', '\n' * len(lines), f'\x1b[{len(lines)}A', '\x1b7']
-        for row, (value, style) in enumerate(lines, top):
-            content = value if style is None else f'\x1b[{style}m{set_cell_size(value, width)}'
-            output.append(f'\x1b[{row};1H\x1b[2K{content}\x1b[0m')
+            footer.append(Text(f"{marker} {candidate.rstrip()} {' '.join(details)}", style='dim'))
+        footer.extend(Text(line, style='dim') for line in status_lines)
+        footer.append(Text(label + visual, style=background))
+        top = rows - len(footer) + 1
+        preview = []
+        if self.preview and top > 2:
+            with console.capture() as capture:
+                self.markdown(console, code, 'Agent', self.preview)
+            preview = capture.get().rstrip().splitlines()
+            if len(preview) > top - 2:
+                preview = preview[-(top - 2):]
+        # Allocate space before drawing, so only empty rows can enter scrollback during redraw.
+        # The reply starts at the current transcript cursor and reaches the bottom only when it grows.
+        reserve = len(preview) + len(footer)
+        output = ['\r', '\n' * reserve, f'\x1b[{reserve}A', '\x1b7']
+        output.extend(line + '\n' for line in preview)
+        for row, line in enumerate(footer, top):
+            with console.capture() as capture:
+                line.truncate(width, pad=True)
+                console.print(line, end='')
+            output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
         output.append(f'\x1b[{rows};{cursor}H')
         print(''.join(output), end='', flush=True)
+        self.footer = True
         self.drawn = True
 
     def read(self, label, draft, candidates, *, cancel_on_escape=False):

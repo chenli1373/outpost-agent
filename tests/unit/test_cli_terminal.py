@@ -76,7 +76,7 @@ def test_idle_completion_refresh_redraws_before_tab_can_select_changed_skill(mon
     assert composer.read('你 > ', '/read', lambda _: options) == '/read-new '
 
 
-def test_footer_renders_latest_visible_markdown_beyond_first_screen(monkeypatch):
+def test_live_reply_renders_latest_visible_markdown_beyond_first_screen(monkeypatch):
     stdout = StringIO()
     monkeypatch.setattr(terminal.sys, 'stdout', stdout)
     monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((50, 20))))
