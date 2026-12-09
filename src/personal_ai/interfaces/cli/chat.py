@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import IncompleteRead
@@ -11,6 +12,8 @@ from shutil import get_terminal_size
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
+
+from rich.cells import cell_len, set_cell_size
 
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
@@ -554,15 +557,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             while composer.key(None) not in ('escape', 'enter', 'eof'):
                 pass
 
-    def pick_session(sessions, *, filter_term=None, worktrees=False, git_branch=False, plain_search=False):
+    def pick_session(sessions, *, filter_term=None, worktrees=False, git_branch=False, plain_search=False,
+                     full_screen=False, notice=''):
         interactive = composer.available
 
         def label(item):
             badge = '  [后台]' if interactive and item.get('chat_detached') else ''
             return f"#{item['session_id']}  {item['status']}{badge}  {item['title']}".translate(_TERMINAL_CONTROLS)
 
-        for item in sessions:
-            print(label(item))
+        if not full_screen:
+            for item in sessions:
+                print(label(item))
         if not interactive:
             if not sessions:
                 print('没有匹配的会话。')
@@ -585,10 +590,78 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 print('搜索词最多 200 个字符。')
 
         escape_hint = 'Esc 清除搜索' if filter_term else 'Esc 关闭列表'
-        print(f'↑/↓ 选择，Ctrl+R 重命名，空格预览，回车打开，{escape_hint}。也可输入列表中的会话 ID。')
-        print('按 / 搜索会话，Ctrl+A 切换所有项目。'
-              + (' Ctrl+W 切换关联工作树。' if worktrees else '')
-              + (' Ctrl+B 切换当前 Git 分支筛选。' if git_branch else ''))
+        if full_screen:
+            groups = {}
+            for item in sessions:
+                groups.setdefault(item.get('directory'), []).append(item)
+            sessions = [item for group in groups.values() for item in group]
+        else:
+            print(f'↑/↓ 选择，Ctrl+R 重命名，空格预览，回车打开，{escape_hint}。也可输入列表中的会话 ID。')
+            print('按 / 搜索会话，Ctrl+A 切换所有项目。'
+                  + (' Ctrl+W 切换关联工作树。' if worktrees else '')
+                  + (' Ctrl+B 切换当前 Git 分支筛选。' if git_branch else ''))
+        start = 0
+
+        def render_page(index, number, size):
+            nonlocal start
+            title = f'恢复会话  {index + 1 if sessions else 0}/{len(sessions)}'
+            if filter_term:
+                title += f'  搜索 {filter_term}'
+            keys = f'↑↓ 选择   Enter 打开   空格预览   / 搜索   {escape_hint}'
+            filters = 'Ctrl+R 重命名   Ctrl+A 切换目录范围'
+            if worktrees:
+                filters += '   Ctrl+W 工作树'
+            if git_branch:
+                filters += '   Ctrl+B 分支'
+            footer = [number and f'会话 ID  {number}' or notice or filters, keys]
+            available = max(1, size.lines - 4)
+
+            def directory_at(row):
+                return sessions[row].get('directory')
+
+            start = min(start, index)
+            if sessions:
+                # Keep the selected row visible, including the directory heading above it.
+                used = 2
+                first_visible = index
+                while first_visible > start:
+                    cost = 1 + (directory_at(first_visible) != directory_at(first_visible - 1))
+                    if used + cost > available:
+                        break
+                    used += cost
+                    first_visible -= 1
+                start = first_visible
+            lines = []
+            for row in range(start, min(len(sessions), start + available)):
+                item = sessions[row]
+                directory = directory_at(row)
+                heading = row == start or directory != directory_at(row - 1)
+                if len(lines) + 1 + heading > available:
+                    if row == index and not lines:
+                        heading = False
+                    else:
+                        break
+                if heading:
+                    lines.append(('1', f'  {directory or "未记录目录"}'))
+                badge = ' · 后台' if item.get('chat_detached') else ''
+                updated = item.get('updated_at')
+                timestamp = datetime.fromisoformat(updated).astimezone().strftime('%Y-%m-%d %H:%M') if updated else ''
+                status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
+                          'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断'}.get(item['status'], item['status'])
+                selected = row == index
+                text = f"{'›' if selected else ' '} #{item['session_id']}  {timestamp}  {status}{badge}  {item['title']}"
+                lines.append(('7' if selected else '', text))
+            if not lines:
+                lines = [('', '没有匹配的会话。')]
+            styled = [('1', title), ('', ''), *lines, *[('2', line) for line in footer]]
+            width = max(1, size.columns - 1)
+            output = []
+            for style, text in styled[:size.lines]:
+                text = ' '.join(text.translate(_TERMINAL_CONTROLS).splitlines()).replace('\t', ' ')
+                if cell_len(text) > width:
+                    text = set_cell_size(text, width - 1) + '…'
+                output.append(f'\x1b[{style}m{text}\x1b[0m' if style else text)
+            print('\x1b[H\x1b[J' + '\n'.join(output), end='', flush=True)
         ids = {str(item['session_id']): index for index, item in enumerate(sessions)}
         index = 0
         while True:
@@ -599,9 +672,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     while True:
                         current = sessions[index] if sessions else None
                         selected = f'> {label(current)}' if current else '没有匹配的会话。'
-                        print('\r\x1b[2K' + (f'会话 ID 或搜索词 > {number}' if number else selected),
-                              end='', flush=True)
-                        key = composer.key(None)
+                        if full_screen:
+                            size = composer.size()
+                            render_page(index, number, size)
+                        else:
+                            print('\r\x1b[2K' + (f'会话 ID 或搜索词 > {number}' if number else selected),
+                                  end='', flush=True)
+                        key = composer.key(0.25 if full_screen else None)
+                        if key is None and full_screen:
+                            # Poll for a resize even when no key is pressed.
+                            while key is None and size == composer.size():
+                                key = composer.key(0.25)
+                            if key is None:
+                                continue
                         if key == 'paste_start':
                             composer.edit(key)
                             search_draft = ''
@@ -644,7 +727,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 search_draft = number + text
                                 break
                 finally:
-                    print('\r\x1b[2K', end='', flush=True)
+                    print('\x1b[H\x1b[J' if full_screen else '\r\x1b[2K', end='', flush=True)
             if search_draft is not None:
                 search = composer.read('搜索会话 > ', search_draft, lambda _: [], cancel_on_escape=True)
                 if search is None:
@@ -653,7 +736,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if 0 < len(search) <= 200 or (not search and filter_term):
                     return '/' + search
                 if search:
-                    print('搜索词最多 200 个字符。')
+                    if full_screen:
+                        notice = '搜索词最多 200 个字符。'
+                    else:
+                        print('搜索词最多 200 个字符。')
                 continue
             item = sessions[index]
             if key in ('preview', ('text', ' ')):
@@ -675,7 +761,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 return _worktree_query(directory_project, include_start=True, roots=[current_root])
         return project_query
 
-    def browse_sessions(sessions, query, *, scope=None, worktree_query=None, plain_search=False):
+    def browse_sessions(sessions, query, *, scope=None, worktree_query=None, plain_search=False, full_screen=False):
         can_expand_worktrees = False
         branch_digest = None
         if composer.available:
@@ -687,13 +773,21 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             worktree_digests = worktree_query.get('worktree_digest', ())
             can_expand_worktrees = len(worktree_digests) > 1
             branch_digest = git_branch_digest(directory) if worktree_digests else None
-            if sessions is None:
+            if sessions is None and not full_screen:
                 query = project_query
+        notice = ''
+
+        def fetch(query):
+            if full_screen:
+                query = query | {'picker': 'true'}
+            return call_api('/runtime/sessions' + ('?' + urlencode(query, doseq=True) if query else ''))
+
         while True:
             if sessions is None:
-                sessions = call_api('/runtime/sessions' + ('?' + urlencode(query, doseq=True) if query else ''))
+                sessions = fetch(query)
             selection = pick_session(sessions, filter_term=query.get('title_contains'),
-                                     worktrees=can_expand_worktrees, git_branch=bool(branch_digest), plain_search=plain_search)
+                                     worktrees=can_expand_worktrees, git_branch=bool(branch_digest), plain_search=plain_search,
+                                     full_screen=full_screen, notice=notice)
             next_scope = scope
             if selection in ('all_projects', 'all_worktrees'):
                 previous_filter = {key: value for key, value in query.items()
@@ -720,15 +814,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             else:
                 return selection
             try:
-                path = '/runtime/sessions' + ('?' + urlencode(next_query, doseq=True) if next_query else '')
-                refreshed = call_api(path)
+                refreshed = fetch(next_query)
             except _LOOKUP_ERRORS as error:
                 if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
                     raise
-                print('暂时无法刷新会话列表，可在当前列表重试。')
+                notice = '暂时无法刷新会话列表，可在当前列表重试。'
+                if not full_screen:
+                    print(notice)
                 continue
             sessions, query, scope = refreshed, next_query, next_scope
-            print(notice)
+            if not full_screen:
+                print(notice)
 
     def load_input_history(history):
         input_histories[history['task_id']] = [
@@ -1791,14 +1887,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     selected_startup_session = False
                     picker_scope = None
                     worktree_query = None
+                    full_screen = (not startup_resume and composer.available and os.environ.get('TERM') != 'dumb'
+                                   and choice in (None, '--all', '--worktrees'))
                     try:
                         if choice in (None, '--all', '--worktrees'):
                             use_default_picker = choice is None and not open_latest and composer.available
                             query = {'project_key': [session_project]} if choice is None and session_project else {}
                             if choice is None and not open_latest and not composer.available:
                                 query = default_picker_query()
-                            if choice == '--all':
-                                picker_scope = 'all_projects'
+                            if choice == '--all' or (full_screen and choice is None):
+                                picker_scope, query = 'all_projects', {}
                             if choice == '--worktrees':
                                 picker_scope = 'all_worktrees'
                                 worktree_query = query = _worktree_query(directory_project or str(Path.cwd()))
@@ -1810,7 +1908,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             route = '/runtime/sessions'
                             if query:
                                 route += '?' + urlencode(query, doseq=True)
-                            sessions = None if use_default_picker else call_api(route)
+                            sessions = None if use_default_picker or full_screen else call_api(route)
                             if not sessions and (open_latest or not composer.available):
                                 print('暂无可恢复的交互会话。')
                                 if startup_resume and fork_session:
@@ -1849,8 +1947,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 draft = previous_draft
                                 continue
                         if choice is None:
-                            choice = browse_sessions(sessions, query, scope=picker_scope, worktree_query=worktree_query,
-                                                     plain_search=startup_resume and 'title_contains' in query)
+                            with composer.alternate_screen() if full_screen else nullcontext():
+                                choice = browse_sessions(sessions, query, scope=picker_scope, worktree_query=worktree_query,
+                                                         plain_search=startup_resume and 'title_contains' in query,
+                                                         full_screen=full_screen)
                             if not choice:
                                 draft = previous_draft
                                 continue

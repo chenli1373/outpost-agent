@@ -2787,28 +2787,34 @@ class RuntimeStore:
                 raise KeyError(task_id)
 
     def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
-                             worktree_digests=(), branch_digest=None):
+                             worktree_digests=(), branch_digest=None, picker=False):
         project_filter = json.dumps(project_digests) if project_digests is not None else None
         worktree_filter = json.dumps(worktree_digests) if worktree_digests else None
         with self.store.session() as db:
             rows = db.execute('''
                 SELECT s.id AS session_id, t.id AS task_id, t.status,
                        coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+                       p.directory AS directory, t.updated_at,
                        EXISTS (SELECT 1 FROM runtime_events e
                                WHERE e.task_id=t.id AND e.type='chat_detached') AS chat_detached
                 FROM runtime_tasks t JOIN runtime_sessions s ON s.id = (
                     SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                     ORDER BY attempt DESC, id DESC LIMIT 1
-                ) WHERE t.mode='interactive' AND t.session_deleted_at IS NULL AND ((? IS NULL AND ? IS NULL)
+                ) LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
+                WHERE t.mode='interactive' AND t.session_deleted_at IS NULL AND ((? IS NULL AND ? IS NULL)
                   OR t.project_digest IN (SELECT value FROM json_each(?))
                   OR json_extract(t.worktree_location, '$.root_digest') IN (SELECT value FROM json_each(?)))
                   AND (? IS NULL OR t.session_name=?)
                   AND (? IS NULL OR instr(lower(coalesce(t.session_name, substr(t.goal, 1, 100))), lower(?)) > 0)
                   AND (? IS NULL OR json_extract(t.worktree_location, '$.branch_digest')=?)
-                ORDER BY t.updated_at DESC, t.id DESC LIMIT 20
+                ORDER BY t.updated_at DESC, t.id DESC LIMIT ?
             ''', (project_filter, worktree_filter, project_filter, worktree_filter,
-                  name, name, title_contains, title_contains, branch_digest, branch_digest))
-            return [dict(row) | {'chat_detached': bool(row['chat_detached'])} for row in rows]
+                  name, name, title_contains, title_contains, branch_digest, branch_digest, -1 if picker else 20))
+            results = [dict(row) | {'chat_detached': bool(row['chat_detached'])} for row in rows]
+            if not picker:
+                for item in results:
+                    del item['directory'], item['updated_at']
+            return results
 
     def background_tasks(self, *, recovery_ids=()):
         with self.store.session() as db:

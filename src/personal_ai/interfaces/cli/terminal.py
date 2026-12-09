@@ -98,6 +98,19 @@ class Composer:
         self.dismissed = None
 
     @contextmanager
+    def alternate_screen(self):
+        self.clear()
+        print('\x1b[?1049h', end='', flush=True)
+        status, on_idle = self.status, self.on_idle
+        self.status, self.on_idle = None, None
+        try:
+            yield
+        finally:
+            self.clear()
+            self.status, self.on_idle = status, on_idle
+            print('\x1b[?1049l', end='', flush=True)
+
+    @contextmanager
     def active(self):
         if not self.available:
             yield

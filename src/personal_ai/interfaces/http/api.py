@@ -2108,11 +2108,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             title_contains: str | None = Query(default=None, min_length=1, max_length=200),
             worktree_digest: Annotated[list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] | None, Query()] = None,
             branch_digest: str | None = Query(default=None, pattern=r'^[0-9a-f]{64}$'),
+            picker: bool = False,
         ):
             project_digests = [sha256(key.encode()).hexdigest() for key in project_key] if project_key is not None else None
             return runtime_service.interactive_sessions(project_digests=project_digests, name=name,
                                                         title_contains=title_contains, worktree_digests=worktree_digest or (),
-                                                        branch_digest=branch_digest)
+                                                        branch_digest=branch_digest, picker=picker)
 
         @app.get('/runtime/sessions/search')
         async def search_runtime_sessions(inbox: Inbox,

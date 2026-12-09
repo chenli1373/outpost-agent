@@ -1527,10 +1527,10 @@ class RuntimeService:
         return self.runtime.background_tasks(recovery_ids=[item['task_id'] for item in self.background_recoveries()])
 
     def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
-                             worktree_digests=(), branch_digest=None):
+                             worktree_digests=(), branch_digest=None, picker=False):
         return self.runtime.interactive_sessions(project_digests=project_digests, name=name,
                                                  title_contains=title_contains, worktree_digests=worktree_digests,
-                                                 branch_digest=branch_digest)
+                                                 branch_digest=branch_digest, picker=picker)
 
     def rename_interactive(self, task_id, name):
         if self.runtime.task(task_id)['mode'] != 'interactive':
