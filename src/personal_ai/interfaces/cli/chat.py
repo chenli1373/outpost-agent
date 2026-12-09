@@ -538,14 +538,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         return True
 
     def preview_session(session_id):
+        daily = session_id == 'daily-chat'
         try:
-            history = call_api(f'/runtime/sessions/{session_id}')
+            history = call_api('/daily-chat?limit=6' if daily else f'/runtime/sessions/{session_id}')
         except _LOOKUP_ERRORS as error:
             if isinstance(error, HTTPError) and error.code not in (404, 429) and not 500 <= error.code < 600:
                 raise
             print('暂时无法预览会话。')
             return
-        print(f'会话 #{session_id} 预览')
+        print('总会话预览' if daily else f'会话 #{session_id} 预览')
         if 'resume_messages' in history:
             print('对话已压缩。')
         for message in history.get('resume_messages', history['messages'])[-6:]:
@@ -591,10 +592,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 print('搜索词最多 200 个字符。')
 
         escape_hint = 'Esc 清除搜索' if filter_term else 'Esc 关闭列表'
+
+        def directory_label(item):
+            return '日常聊天' if item['session_id'] == 'daily-chat' else item.get('directory')
+
         if full_screen:
             groups = {}
             for item in sessions:
-                groups.setdefault(item.get('directory'), []).append(item)
+                groups.setdefault(directory_label(item), []).append(item)
             sessions = [item for group in groups.values() for item in group]
         else:
             print(f'↑/↓ 选择，Ctrl+R 重命名，空格预览，回车打开，{escape_hint}。也可输入列表中的会话 ID。')
@@ -618,7 +623,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             available = max(1, size.lines - 4)
 
             def directory_at(row):
-                return sessions[row].get('directory')
+                return directory_label(sessions[row])
 
             start = min(start, index)
             if sessions:
@@ -650,7 +655,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
                           'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断'}.get(item['status'], item['status'])
                 selected = row == index
-                text = f"{'›' if selected else ' '} #{item['session_id']}  {timestamp}  {status}{badge}  {item['title']}"
+                identifier = '' if item['session_id'] == 'daily-chat' else f"#{item['session_id']}  "
+                text = f"{'›' if selected else ' '} {identifier}{timestamp}  {status}{badge}  {item['title']}"
                 lines.append(('7' if selected else '', text))
             if not lines:
                 lines = [('', '没有匹配的会话。')]
@@ -746,6 +752,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             if key in ('preview', ('text', ' ')):
                 preview_session(item['session_id'])
                 continue
+            if item['session_id'] == 'daily-chat':
+                notice = '总会话使用固定名称。'
+                continue
             name = composer.read('新会话名称，留空取消 > ', '', lambda _: [])
             if name.strip() and rename_session(f"/runtime/tasks/{item['task_id']}", item, name):
                 item['title'] = item['session_name']
@@ -781,6 +790,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         def fetch(query):
             if full_screen:
                 query = query | {'picker': 'true'}
+                if workspace_chat:
+                    query['include_daily_chat'] = 'true'
             return call_api('/runtime/sessions' + ('?' + urlencode(query, doseq=True) if query else ''))
 
         while True:
@@ -1949,6 +1960,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 continue
                             if open_latest:
                                 choice = str(sessions[0]['session_id'])
+                        elif workspace_chat and not startup_resume and choice == '总会话':
+                            choice = 'daily-chat'
                         elif not (choice.isascii() and choice.isdecimal()):
                             if len(choice) > 200:
                                 print('会话名称最多 200 个字符。')
@@ -1987,6 +2000,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 draft = previous_draft
                                 continue
                         selected_startup_session = startup_resume
+                        if choice == 'daily-chat':
+                            messages = call_api('/daily-chat')['messages']
+                            if not messages:
+                                print('总会话暂无聊天记录。')
+                                draft = previous_draft
+                                continue
+                            print('已打开总会话。')
+                            for message in messages:
+                                display_message(_history_speaker(message), message['content'],
+                                                markdown=message['role'] != 'user')
+                            task_id, opened_history, pending_session_name = None, False, None
+                            pending_intent = None
+                            break
                         if not choice.isascii() or not choice.isdecimal() or len(choice) > 19:
                             print('请输入有效的会话 ID。')
                             if selected_startup_session:

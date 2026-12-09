@@ -2109,11 +2109,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             worktree_digest: Annotated[list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] | None, Query()] = None,
             branch_digest: str | None = Query(default=None, pattern=r'^[0-9a-f]{64}$'),
             picker: bool = False,
+            include_daily_chat: bool = False,
         ):
             project_digests = [sha256(key.encode()).hexdigest() for key in project_key] if project_key is not None else None
-            return runtime_service.interactive_sessions(project_digests=project_digests, name=name,
-                                                        title_contains=title_contains, worktree_digests=worktree_digest or (),
-                                                        branch_digest=branch_digest, picker=picker)
+            sessions = runtime_service.interactive_sessions(project_digests=project_digests, name=name,
+                                                            title_contains=title_contains, worktree_digests=worktree_digest or (),
+                                                            branch_digest=branch_digest, picker=picker)
+            if (picker and include_daily_chat and proactive is not None and project_key is None
+                    and not (name or worktree_digest or branch_digest)
+                    and (not title_contains or title_contains in '总会话 闲聊 日常聊天')):
+                if latest := proactive.messages(limit=1):
+                    sessions.insert(0, {'session_id': 'daily-chat', 'title': '总会话', 'status': '闲聊',
+                                        'directory': None, 'updated_at': latest[0]['created_at']})
+            return sessions
 
         @app.get('/runtime/sessions/search')
         async def search_runtime_sessions(inbox: Inbox,
@@ -3385,12 +3393,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity}
 
     @app.get('/daily-chat')
-    async def daily_chat_history():
+    async def daily_chat_history(limit: int | None = Query(default=None, ge=1, le=100)):
         selection = (model_catalog.selection(model_catalog.default)
                      if model_catalog is not None else native_selection())
         identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
-        return {'messages': proactive.messages(), 'status': proactive.get(),
+        return {'messages': proactive.messages(limit=limit), 'status': proactive.get(),
                 'memory_sharing': {'enabled': memory.sharing('daily-chat', memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
 
