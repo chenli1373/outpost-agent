@@ -71,14 +71,19 @@ def test_cli_background_watch_notifies_other_task_after_missing_detail(tmp_path)
         thread = Thread(target=api.serve_forever, daemon=True)
         thread.start()
         master, terminal = pty.openpty()
+        termios.tcsetwinsize(terminal, (24, 80))
         command = [sys.executable, '-m', 'personal_ai', '--state', str(tmp_path),
                    '--port', str(api.server_port), 'runtime-chat']
         try:
-            with subprocess.Popen(command, env={**os.environ, 'PYTHONPATH': str(root / 'src')},
+            with subprocess.Popen(command, env={**os.environ, 'PYTHONPATH': str(root / 'src'), 'TERM': 'xterm-256color'},
                                   cwd=tmp_path, stdin=terminal, stdout=terminal, stderr=terminal) as cli:
                 try:
                     output = bytearray()
-                    _read_terminal_until(master, output, '\x1b[?2004h你 > ')
+                    _read_terminal_until(master, output, '你 > ')
+                    assert b'\x1b[23;1H' in output and b'\x1b[24;1H' in output
+                    assert 'Token —'.encode() in output and '余额'.encode() not in output
+                    termios.tcsetwinsize(terminal, (12, 42))
+                    _read_terminal_until(master, output, '\x1b[12;1H')
                     os.write(master, b'/tasks\r')
                     _read_terminal_until(master, output, ' 已完成。用 /tasks ')
                     assert set(polls) == {7, 8} and len(polls) == 2
@@ -406,7 +411,7 @@ def test_cli_service_and_real_pi_survive_client_exit(tmp_path, legacy_personal_s
         settings.write_text(valid_settings)
 
         command = [sys.executable, '-m', 'personal_ai', '--state', str(state), '--port', str(port)]
-        env = {**os.environ, 'PYTHONPATH': str(root / 'src')}
+        env = {**os.environ, 'PYTHONPATH': str(root / 'src'), 'TERM': 'xterm-256color'}
         env.pop('DBUS_SESSION_BUS_ADDRESS', None)
 
         def cli(*args, input_text=None, cwd=None, timeout=5):
@@ -1056,7 +1061,7 @@ main()
                                           stdin=terminal, stdout=terminal, stderr=terminal) as chat:
                         try:
                             output = bytearray()
-                            _read_terminal_until(master, output, 'Ctrl+G 离开当前轮')
+                            _read_terminal_until(master, output, 'Ctrl+G 后台')
                             _read_terminal_until(master, output, '已经显示的流式正文')
                             os.write(master, b'edit\r')
                             _read_terminal_until(master, bytearray(), '排队中 > edit')
@@ -1066,7 +1071,7 @@ main()
                             os.write(master, b'\x1b')
                             interrupted = wait('runtime-show', interrupted_id, status='interrupted')
                             assert interrupted['attempts'][-1]['reason'] == 'user_interrupted'
-                            _read_terminal_until(master, output, 'interrupted')
+                            _read_terminal_until(master, output, '已中断')
                             os.write(master, b'/exit\r')
                             assert chat.wait(timeout=5) == 0
                         finally:
@@ -2848,7 +2853,7 @@ main()
                                 marker = f'\x1b[?2004h\r\x1b[2K> #{background_session}  running  [后台]'
                                 _read_terminal_until(master, output, marker)
                                 os.write(master, b'\r')
-                                _read_terminal_until(master, output, 'Ctrl+G 离开当前轮')
+                                _read_terminal_until(master, output, 'Ctrl+G 后台')
                                 _read_terminal_until(master, output, '你 > 核对运行中的后台会话')
                                 os.write(master, b'\x07')
                                 _read_terminal_until(master, output, f'任务 #{fork_id} 继续运行。')

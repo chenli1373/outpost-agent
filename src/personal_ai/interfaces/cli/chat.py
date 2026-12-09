@@ -19,7 +19,8 @@ from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management
-from .status import format_account_balance, format_context_usage, format_runtime_status
+from .status import (format_account_balance, format_chat_status, format_context_usage, format_runtime_status,
+                     runtime_status_guidance)
 from .terminal import Composer
 
 
@@ -140,6 +141,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     active_project = session_project
     skill_task_id = None
     composer = Composer()
+    styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
+    if styled_chat:
+        composer.status = format_chat_status(None, model_alias)
+
+    def display_message(speaker, content, *, markdown=False):
+        content = content.translate(_TERMINAL_CONTROLS)
+        if styled_chat:
+            composer.message(speaker, content, markdown=markdown)
+        else:
+            print(f'{speaker} > {content}')
+
     available_skills = {}
     watched_tasks = set()
     input_histories = {}
@@ -639,18 +651,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             for message in history['messages'] if message['role'] == 'user'
         ]
 
-    def show_status(task, *, refresh=False):
+    def show_status(task):
         if task is None:
             options = {'alias': model_alias} if model_alias else {}
-            if not refresh:
-                options['refresh'] = 'false'
             status_path = '/runtime/model-balance'
             if options:
                 status_path += '?' + urlencode(options)
         else:
-            status_path = f"/runtime/tasks/{task['id']}"
-            if refresh:
-                status_path += '?refresh_balance=true'
+            status_path = f"/runtime/tasks/{task['id']}?refresh_balance=true"
         try:
             current = call_api(status_path)
         except HTTPError as error:
@@ -694,9 +702,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 streamed = ''
                 if (task['status'] == 'running' and not task.get('recovery_required')
                         and task['mode'] == 'interactive' and not opened_history):
-                    print(format_runtime_status(task).translate(_TERMINAL_CONTROLS), flush=True)
-                    if composer.available:
-                        print('Ctrl+G 离开当前轮，任务在后台继续。', flush=True)
+                    if styled_chat:
+                        composer.status = format_chat_status(task, model_alias).translate(_TERMINAL_CONTROLS)
+                    else:
+                        print(format_runtime_status(task).translate(_TERMINAL_CONTROLS), flush=True)
                     sequence = 0
                     in_line = False
                     next_progress_check = 0.0
@@ -706,8 +715,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     with composer.active():
                         try:
                             while task['status'] == 'running' and not task.get('recovery_required'):
+                                label = '排队中 > ' if queue else '待发送 > '
+                                if styled_chat and (not composer.drawn or composer.drawn_size != composer.size()):
+                                    composer.render(label)
                                 key = composer.key(0.25)
-                                composer.clear()
+                                if key is not None or not styled_chat:
+                                    composer.clear()
                                 if key == 'detach':
                                     try:
                                         call_api(f'{path}/detach', method='POST')
@@ -759,6 +772,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                             raise
                                         next_progress_check = monotonic() + 5
                                         if not progress_disconnected:
+                                            composer.clear()
                                             if in_line:
                                                 print()
                                                 in_line = False
@@ -766,6 +780,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                             progress_disconnected = True
                                     else:
                                         if progress_disconnected:
+                                            composer.clear()
                                             print('状态连接已恢复。', flush=True)
                                             progress_disconnected = False
                                         events = task.get('progress', ())
@@ -773,9 +788,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     sequence = event['sequence']
                                     if event['type'] == 'text':
                                         streamed += event['text']
-                                        print(event['text'].translate(_TERMINAL_CONTROLS), end='', flush=True)
-                                        in_line = True
+                                        if not styled_chat:
+                                            print(event['text'].translate(_TERMINAL_CONTROLS), end='', flush=True)
+                                            in_line = True
                                     else:
+                                        composer.clear()
                                         if in_line:
                                             print()
                                             in_line = False
@@ -787,13 +804,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                             summary = f" · {event['summary']}" if event.get('summary') else ''
                                             print(f"工具 {event['name']} {event['status']}{summary}"
                                                   .translate(_TERMINAL_CONTROLS), flush=True)
-                                if task['status'] == 'running' and not task.get('recovery_required') and composer.text:
+                                if styled_chat:
+                                    status = format_chat_status(task, model_alias, responding=bool(streamed))
+                                    status = status.translate(_TERMINAL_CONTROLS)
+                                    # Render the current Markdown document and show its last screenful.
+                                    # Keeping earlier text preserves the context of open lists and fences.
+                                    preview = streamed.translate(_TERMINAL_CONTROLS)
+                                    if (status, preview) != (composer.status, composer.preview):
+                                        composer.clear()
+                                        composer.status, composer.preview = status, preview
+                                elif task['status'] == 'running' and not task.get('recovery_required') and composer.text:
                                     if in_line:
                                         print()
                                         in_line = False
                                     composer.render('排队中 > ' if queue else '待发送 > ')
                         finally:
                             composer.clear()
+                            composer.preview = ''
                     if task_id is None:
                         continue
                     draft = draft or composer.text.strip()
@@ -801,10 +828,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print()
                 if task['status'] == 'completed' and not opened_history:
                     result = task['result']
-                    print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
+                    if styled_chat:
+                        display_message('Agent', result, markdown=True)
+                    else:
+                        print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
                 elif streamed:
-                    print('以上为未完成的输出。')
-                print(format_runtime_status(task).translate(_TERMINAL_CONTROLS))
+                    if styled_chat:
+                        display_message('Agent（未完成）', streamed, markdown=True)
+                    else:
+                        print('以上为未完成的输出。')
+                if styled_chat:
+                    for guidance in runtime_status_guidance(task):
+                        print(guidance.translate(_TERMINAL_CONTROLS))
+                else:
+                    print(format_runtime_status(task).translate(_TERMINAL_CONTROLS))
                 if task.get('recovery_required'):
                     command = shell_join(('PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
                                           *service_options, 'runtime-recover', str(task_id)))
@@ -823,8 +860,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     return
             else:
                 composer.history = []
-                if composer.available:
-                    show_status(task)
             resolved_project = session_project
             unresolved_project = False
             unavailable_worktree = False
@@ -860,6 +895,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     resume = None
                 elif queue and task['status'] == 'completed' and not queue.startswith(('/', '$')) and not _REFERENCE.search(queue):
                     raw_prompt, queue = queue, ''
+                    if styled_chat:
+                        display_message('你', raw_prompt)
                 else:
                     if startup_skill_notice_pending:
                         startup_skill_notice_pending = False
@@ -883,6 +920,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if len(name) > name_limit:
                             name = name[:name_limit - 1] + '…'
                     label = f'[{name}] 你 > ' if name else '你 > '
+                    if styled_chat:
+                        composer.status = format_chat_status(task, model_alias).translate(_TERMINAL_CONTROLS)
                     raw_prompt = composer.read(label, draft, candidates)
                     queue = ''
                 prompt = raw_prompt.strip()
@@ -940,7 +979,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if command == '/status' and not args:
                     draft = previous_draft
-                    show_status(task, refresh=True)
+                    show_status(task)
                     continue
                 if command == '/memory':
                     try:
@@ -1316,8 +1355,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 print((detail if isinstance(detail, str) else '当前无法切换模型。').translate(_TERMINAL_CONTROLS))
                                 continue
                         print(f'下一轮使用 {alias}。')
-                        if composer.available:
-                            show_status(task)
                         continue
                     except (URLError, TimeoutError, ConnectionError) as error:
                         if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
@@ -1569,7 +1606,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         resume_messages = history['resume_messages']
                     for message in resume_messages:
                         speaker = _history_speaker(message)
-                        print(f"{speaker} > {message['content']}".translate(_TERMINAL_CONTROLS))
+                        display_message(speaker, message['content'], markdown=message['role'] != 'user')
                     if historical:
                         print(f"执行会话 #{history['session_id']} 已结束，仅可查看。"
                               f"可用 /resume {current_session} 恢复当前会话，"

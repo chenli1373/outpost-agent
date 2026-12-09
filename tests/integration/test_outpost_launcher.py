@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
 from time import monotonic, sleep
 
 import pytest
@@ -155,3 +156,91 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         assert export.read_text() == 'fixture-model-result'
         with socket.socket() as probe:
             assert probe.connect_ex(('127.0.0.1', runtime['port'])) != 0
+
+
+def test_outpost_dev_renders_streaming_markdown_in_terminal(tmp_path):
+    import json
+    import shutil
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+
+    finish = Event()
+    first_text = '## 验收标题\n\n- **项目**\n\n无换行的流式预览'
+    last_text = '\n\n```python\nprint(42)\n```\n\n最终正文'
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for text, reason in ((first_text, None), (last_text, 'stop')):
+                chunk = {'id': 'fixture', 'object': 'chat.completion.chunk', 'created': 0,
+                         'model': 'deepseek-flash', 'choices': [{'index': 0, 'finish_reason': reason,
+                         'delta': {'role': 'assistant', 'content': text}}]}
+                self.wfile.write(f'data: {json.dumps(chunk)}\n\n'.encode())
+                self.wfile.flush()
+                if reason is None:
+                    finish.wait(12)
+            self.wfile.write(b'data: [DONE]\n\n')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider:
+        thread = Thread(target=provider.serve_forever, daemon=True)
+        thread.start()
+        repo = Path(__file__).resolve().parents[2]
+        launcher = 'outpost-dev.sh' if (repo / 'outpost-dev.sh').is_file() else 'outpost.sh'
+        shutil.copy2(repo / 'outpost.sh', tmp_path)
+        if launcher != 'outpost.sh':
+            shutil.copy2(repo / launcher, tmp_path)
+        for name in ('src', 'node_modules'):
+            (tmp_path / name).symlink_to(repo / name, target_is_directory=True)
+        (tmp_path / '.venv').symlink_to(Path(sys.prefix), target_is_directory=True)
+        (tmp_path / '.env').write_text(
+            f'DEEPSEEK_API_KEY=fixture\nDEEPSEEK_BASE_URL=http://127.0.0.1:{provider.server_port}/v1\n'
+            'DEEPSEEK_MODEL=deepseek-flash\nPERSONAL_AI_DEFAULT_MODEL=deepseek\n')
+        env = {k: v for k, v in os.environ.items() if not (k.endswith('_API_KEY') or k.startswith('PERSONAL_AI_'))}
+        env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), TERM='xterm-256color', OUTPOST_LAUNCH_MODE='dev')
+        master, terminal = pty.openpty()
+        termios.tcsetwinsize(terminal, (24, 80))
+        original_terminal = termios.tcgetattr(terminal)
+        output = bytearray()
+
+        def read_until(text):
+            deadline = monotonic() + 10
+            while text.encode() not in output:
+                remaining = deadline - monotonic()
+                assert remaining > 0 and select.select([master], [], [], remaining)[0], output.decode(errors='replace')
+                output.extend(os.read(master, 8192))
+
+        try:
+            with subprocess.Popen([tmp_path / launcher, '--max-model-calls', '1'],
+                                  cwd=tmp_path, env=env, stdin=terminal, stdout=terminal, stderr=terminal) as chat:
+                try:
+                    read_until('你 > ')
+                    os.write(master, '检查 Markdown 样式\r'.encode())
+                    read_until('无换行的流式预览')
+                    read_until('待发送 > ')
+                    assert '你 > 检查 Markdown 样式'.encode() in output
+                    assert '验收标题'.encode() in output and '项目'.encode() in output
+                    assert b'## ' not in output and b'**' not in output
+                    finish.set()
+                    read_until('最终正文')
+                    read_until('已完成')
+                    assert b'42' in output and b'```' not in output
+                    assert output.count('最终正文'.encode()) == 1
+                    assert '余额'.encode() not in output
+                    os.write(master, b'/exit\r')
+                    assert chat.wait(timeout=10) == 0
+                    assert termios.tcgetattr(terminal) == original_terminal
+                finally:
+                    finish.set()
+                    if chat.poll() is None:
+                        chat.terminate()
+        finally:
+            os.close(terminal)
+            os.close(master)
+            provider.shutdown()
+            thread.join()

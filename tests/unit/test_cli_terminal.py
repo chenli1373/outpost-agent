@@ -74,3 +74,19 @@ def test_idle_completion_refresh_redraws_before_tab_can_select_changed_skill(mon
 
     monkeypatch.setattr(composer, 'key', key)
     assert composer.read('你 > ', '/read', lambda _: options) == '/read-new '
+
+
+def test_footer_renders_latest_visible_markdown_beyond_first_screen(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((50, 20))))
+    composer = terminal.Composer()
+    composer.status = '生成中 · Token 24'
+    composer.preview = '段首标记\n\n' + ('旧段落\n\n' * 2500) + '| 标题 | 值 |\n| --- | --- |\n| 新行 | **粗体** |\n'
+
+    composer.render('待发送 > ')
+
+    output = stdout.getvalue()
+    assert '新行' in output and '粗体' in output
+    assert '段首标记' not in output and '**' not in output and '|' not in output
+    assert '\x1b[19;1H' in output and '\x1b[20;1H' in output

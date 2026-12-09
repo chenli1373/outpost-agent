@@ -497,6 +497,7 @@ def test_terminal_session_picker_searches_outside_recent_rows_within_scope(monke
 
 
 def test_session_picker_previews_the_same_compacted_history_it_opens(monkeypatch, capsys):
+    monkeypatch.setenv('TERM', 'xterm-256color')
     from contextlib import nullcontext
 
     from personal_ai.interfaces.cli.terminal import Composer
@@ -527,8 +528,10 @@ def test_session_picker_previews_the_same_compacted_history_it_opens(monkeypatch
     output = capsys.readouterr().out
     assert '压缩前正文' not in output
     assert output.count('对话已压缩。') == 2
-    assert output.count('Agent > 已保存的摘要') == 2
-    assert output.count('Agent（未完成） > 未完成的新正文') == 2
+    assert 'Agent > 已保存的摘要' in output  # compact picker preview
+    assert 'Agent\n已保存的摘要' in output  # opened transcript
+    assert 'Agent（未完成） > 未完成的新正文' in output
+    assert 'Agent（未完成）\n未完成的新正文' in output
 
 
 @pytest.mark.parametrize('startup_target', ['', '模糊查询', '同名会话'])
@@ -2446,12 +2449,9 @@ def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_a
 
     runtime_chat(call_api, model_alias=initial_alias)
     initial_path = '/runtime/model-balance'
-    initial_cache_path = initial_path + '?refresh=false'
     if initial_alias:
         initial_path += '?alias=relay'
-        initial_cache_path = initial_path + '&refresh=false'
-    assert calls == [initial_cache_path, initial_path, '/runtime/models',
-                     '/runtime/model-balance?alias=kimi&refresh=false', '/runtime/model-balance?alias=kimi']
+    assert calls == [initial_path, '/runtime/models', '/runtime/model-balance?alias=kimi']
     output = capsys.readouterr().out
     assert '账户余额：0 CNY' in output
     assert 'API Key 额度：不限额' in output

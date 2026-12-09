@@ -9,6 +9,11 @@ import tty
 from contextlib import contextmanager
 from time import sleep
 
+from rich.cells import cell_len, set_cell_size
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.text import Text
+
 
 _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
@@ -31,6 +36,10 @@ class Composer:
         self.dismissed = None
         self.drawn = False
         self.on_idle = None
+        self.status = None
+        self.footer = None
+        self.preview = ''
+        self.drawn_size = None
 
     @property
     def available(self):
@@ -132,14 +141,43 @@ class Composer:
         elif key == 'eof' and not self.text:
             raise EOFError
 
+    def message(self, speaker, text, *, markdown=False):
+        console = Console(file=sys.stdout, safe_box=True)
+        if markdown:
+            console.print(Text(speaker, style='bold cyan'))
+            console.print(Markdown(text, hyperlinks=False))
+        else:
+            label = speaker if speaker.endswith('>') else f'{speaker} >'
+            console.print(Text(f'{label} {text}', style='bold reverse'))
+        console.print()
+
     def clear(self):
+        if self.footer:
+            top, rows = self.footer
+            print(''.join(f'\x1b[{row};1H\x1b[2K' for row in range(top, rows + 1)) + '\x1b8',
+                  end='', flush=True)
+            self.footer = None
+            self.drawn = False
         if self.drawn:
             print('\r\x1b[2K\x1b[J', end='', flush=True)
             self.drawn = False
 
+    @staticmethod
+    def size():
+        try:
+            size = os.get_terminal_size(sys.stdout.fileno())
+        except OSError:
+            size = os.terminal_size((80, 24))
+        return os.terminal_size((size.columns or 80, size.lines or 24))
+
     def render(self, label):
         self.clear()
-        width = max(8, os.get_terminal_size(sys.stdout.fileno()).columns // 2 - len(label) - 2)
+        size = self.size()
+        self.drawn_size = size
+        if self.status is not None and size.lines >= 4 and size.columns >= 12:
+            self.render_footer(label, size)
+            return
+        width = max(8, size.columns // 2 - len(label) - 2)
         start = max(0, self.cursor - width + 2)
         visual = self.text[start:start + width].replace('\n', '↵').replace('\t', ' ')
         print(label + visual, end='', flush=True)
@@ -157,6 +195,43 @@ class Composer:
         print(f'\r\x1b[{columns}C', end='', flush=True)
         self.drawn = True
 
+    def render_footer(self, label, size):
+        columns, rows = size
+        width = columns - 1
+        label = set_cell_size(label, min(cell_len(label), width - 4))
+        text = self.text.replace('\n', '↵').replace('\t', ' ')
+        available = width - cell_len(label)
+        start = self.cursor
+        while start and cell_len(text[start - 1:self.cursor]) < available:
+            start -= 1
+        visual = text[start:self.cursor + available]
+        cursor = cell_len(label) + cell_len(text[start:self.cursor]) + 1
+        hints = self.matches[:min(8, rows - 3)]
+        lines = []
+        if self.preview:
+            console = Console(file=sys.stdout, width=width)
+            with console.capture() as capture:
+                console.print(Markdown(self.preview, hyperlinks=False))
+            preview_lines = capture.get().rstrip().splitlines()
+            max_lines = max(0, rows // 2 - len(hints) - 2)
+            if max_lines:
+                lines.append(('Agent', '1;36'))
+                lines.extend((line, None) for line in preview_lines[-max_lines:])
+        for index, (candidate, _, *details) in enumerate(hints):
+            marker = '›' if index == self.index else ' '
+            lines.append((f"{marker} {candidate.rstrip()} {' '.join(details)}", '2'))
+        lines.extend(((self.status, '2'), (label + visual, '1')))
+        top = rows - len(lines) + 1
+        self.footer = top, rows
+        # Reserve rows for the footer before saving the transcript cursor.
+        output = ['\r', '\n' * len(lines), f'\x1b[{len(lines)}A', '\x1b7']
+        for row, (value, style) in enumerate(lines, top):
+            content = value if style is None else f'\x1b[{style}m{set_cell_size(value, width)}'
+            output.append(f'\x1b[{row};1H\x1b[2K{content}\x1b[0m')
+        output.append(f'\x1b[{rows};{cursor}H')
+        print(''.join(output), end='', flush=True)
+        self.drawn = True
+
     def read(self, label, draft, candidates, *, cancel_on_escape=False):
         if not self.available:
             return input(label)
@@ -171,9 +246,9 @@ class Composer:
                         if matches != self.matches:
                             self.clear()
                             self.matches, self.index = matches, 0
-                    if not self.drawn:
+                    if not self.drawn or (self.status is not None and self.drawn_size != self.size()):
                         self.render(label)
-                    key = self.key(1 if self.on_idle is not None else None)
+                    key = self.key(1 if self.on_idle is not None or self.status is not None else None)
                     if key is None:
                         continue
                     if key == 'escape' and cancel_on_escape and not self.pasting:
@@ -181,7 +256,10 @@ class Composer:
                     if key == 'enter':
                         text = self.text
                         self.clear()
-                        print(label + text)
+                        if self.status is not None and text.strip():
+                            self.message(label.rstrip(), text)
+                        else:
+                            print(label + text)
                         return text
                     self.clear()
                     self.edit(key)

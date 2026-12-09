@@ -74,6 +74,31 @@ def format_context_usage(task):
     return '\n'.join(lines)
 
 
+def format_chat_status(task, model_alias=None, *, responding=False):
+    task = task or {}
+    usage = task.get('usage') or {}
+    token = usage.get('reported_tokens')
+    token_status = '—' if token is None else f'{token:,}'
+    if token is not None and usage.get('token_status') == 'partial':
+        token_status += '（部分）'
+    phase = {'running': '生成中' if responding else '处理中', 'completed': '已完成',
+             'interrupted': '已中断', 'paused': '已暂停', 'cancelled': '已取消',
+             'failed': '失败', 'blocked': '受阻', 'awaiting_user': '待确认',
+             'context_limit': '上下文超限', 'output_limit': '输出达上限',
+             'iteration_limit': '回合达上限'}.get(task.get('status'), task.get('status') or '就绪')
+    fields = [phase, f'Token {token_status}']
+    if model := (task.get('model_selection') or {}).get('alias') or model_alias:
+        fields.append(model)
+    used, limit = usage.get('context_chars_used'), usage.get('context_chars_limit')
+    if used is not None and limit:
+        fields.append(f'上下文 {used / limit:.0%}')
+    if calls := usage.get('tool_calls'):
+        fields.append(f'工具 {calls}')
+    if task.get('status') == 'running':
+        fields.append('Ctrl+G 后台 · Esc 停止')
+    return '  ·  '.join(fields)
+
+
 def format_runtime_status(task):
     """Render local Runtime state without making provider calls or estimates."""
     usage = task.get('usage') or {}
@@ -123,6 +148,11 @@ def format_runtime_status(task):
         fields.append(f"待确认：{pending.get('tool', '未知')}（调用{pending.get('call_id', '未知')}）")
     if task.get('recovery_required'):
         fields.append('等待接管')
+    return ' | '.join([*fields, *runtime_status_guidance(task)])
+
+
+def runtime_status_guidance(task):
+    fields = []
     if task.get('status') == 'context_limit':
         if 'auto_compaction_block_reason' in task:
             fields.append('自动压缩已由前置 Hook 阻止')
@@ -167,7 +197,7 @@ def format_runtime_status(task):
         elif task.get('status') == 'blocked' and reason in {'tool_policy_timeout', 'tool_policy_unavailable'}:
             issue = '超时' if reason == 'tool_policy_timeout' else '连接不可用'
             fields.append(f'Pi 工具审查{issue}，任务已停止')
-    return ' | '.join(fields)
+    return fields
 
 
 __all__ = ['format_runtime_status']
