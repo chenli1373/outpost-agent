@@ -297,6 +297,20 @@ class PiSession:
         self.process = None
         self._stderr_task = None
         self.closed = False
+        self.steering_ready = False
+        self.pending_steer = None
+
+    def steer(self, steer_id, text):
+        if not self.steering_ready or self.closed or self.process.stdin.is_closing():
+            return False
+        if self.pending_steer is not None:
+            return self.pending_steer == (steer_id, text)
+        try:
+            self.process.stdin.write(json.dumps({'steer_id': steer_id, 'steer': text}).encode() + b'\n')
+        except (ConnectionError, OSError):
+            return False
+        self.pending_steer = (steer_id, text)
+        return True
 
     async def _start(self):
         if self.process is not None:
@@ -334,9 +348,22 @@ class PiSession:
                             on_dispatch()
                         process.stdin.write(b'{"dispatch":true}\n')
                         await process.stdin.drain()
+                    elif record.get('steering_ready'):
+                        self.steering_ready = True
+                    elif 'steer_rejected' in record:
+                        if self.pending_steer and self.pending_steer[0] == record['steer_rejected']:
+                            self.pending_steer = None
+                            if on_event is not None:
+                                on_event({'type': 'steering_rejected', 'id': record['steer_rejected']})
                     elif 'event' in record:
+                        event = record['event']
+                        if event['type'] == 'steering_applied':
+                            if not self.pending_steer or event['id'] != self.pending_steer[0]:
+                                raise WorkerError('Pi returned an unexpected steering message')
+                            event['text'] = self.pending_steer[1]
+                            self.pending_steer = None
                         if on_event is not None:
-                            on_event(record['event'])
+                            on_event(event)
                     elif 'error' in record:
                         if failure := _provider_failure(record):
                             raise failure
@@ -356,6 +383,9 @@ class PiSession:
         except TimeoutError as error:
             await self.close()
             raise WorkerError('Pi exceeded the per-call time limit', reason='timeout') from error
+        finally:
+            self.steering_ready = False
+            self.pending_steer = None
 
     async def close(self):
         if self.closed:

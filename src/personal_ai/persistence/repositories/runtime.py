@@ -2532,6 +2532,16 @@ class RuntimeStore:
         with self.store.session() as db:
             return self._append_message(db, session_id, message, _now())
 
+    def record_steering(self, task_id, session_id, steer_id, text):
+        with self.store.session() as db:
+            message_id = self._append_message(db, session_id, Message('user', text), _now())
+            self._event(db, task_id, session_id, 'steering_applied', {'id': steer_id, 'message_id': message_id})
+
+    def steering_applied(self, task_id, steer_id):
+        with self.store.session() as db:
+            return db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='steering_applied'
+                                 AND json_extract(detail,'$.id')=? LIMIT 1""", (task_id, steer_id)).fetchone() is not None
+
     def append_hook_context(self, session_id, text, files):
         with self.store.session() as db:
             message_id = self._append_message(db, session_id, Message('hook_context', text), _now())

@@ -35,11 +35,14 @@ process.once('SIGTERM', cancel);
 
 const inputLines = createInterface({ input: process.stdin });
 const requests = inputLines[Symbol.asyncIterator]();
-const nextRequest = async () => {
-  const { value, done } = await requests.next();
-  if (done) throw new Error('Session input closed');
-  return JSON.parse(value);
-};
+let pendingLine: ReturnType<typeof requests.next> | undefined;
+const peekLine = () => pendingLine ??= requests.next();
+function readRequest(line: Awaited<ReturnType<typeof requests.next>>) {
+  pendingLine = undefined;
+  if (line.done) throw new Error('Session input closed');
+  return JSON.parse(line.value);
+}
+const nextRequest = async () => readRequest(await peekLine());
 
 function output(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -59,12 +62,27 @@ async function runPrompt(input, model) {
   }
 
   const settled = Promise.withResolvers<void>();
+  let initialUserSeen = false;
+  let steering: { id: string, text: string } | undefined;
   const usage = trackUsage();
   const unsubscribe = client.onEvent(event => {
     usage.onEvent(event);
     if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') output({ event });
     if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
       output({ event: { type: 'text_delta', text: event.assistantMessageEvent.delta } });
+    }
+    if (event.type === 'message_end' && event.message.role === 'user') {
+      if (!initialUserSeen) {
+        initialUserSeen = true;
+        return;
+      }
+      if (!steering) return;
+      const content = event.message.content;
+      const text = typeof content === 'string' ? content : content.map(part => part.type === 'text' ? part.text : '').join('');
+      if (text === steering.text) {
+        output({ event: { type: 'steering_applied', id: steering.id } });
+        steering = undefined;
+      }
     }
     if (event.type === 'agent_settled') settled.resolve();
   });
@@ -74,7 +92,28 @@ async function runPrompt(input, model) {
     if (cancelling || permission.dispatch !== true) throw new Error('Model dispatch was not authorized');
     const disposition = await client.prompt(input.prompt);
     if (disposition === 'handled') throw new Error('Pi handled prompt without starting a run');
-    await settled.promise;
+    output({ steering_ready: true });
+    for (;;) {
+      const line = await Promise.race([settled.promise, peekLine()]);
+      if (line === undefined) break;
+      const request = readRequest(line);
+      if (request.close === true) { await cancel(); return; }
+      if (typeof request.steer_id !== 'string' || typeof request.steer !== 'string') {
+        throw new Error('Unexpected input while Pi is running');
+      }
+      if (steering) {
+        output({ steer_rejected: request.steer_id });
+        continue;
+      }
+      steering = { id: request.steer_id, text: request.steer };
+      try {
+        if (await client.steer(request.steer) !== 'queued') throw new Error('Steering was not queued');
+      } catch {
+        steering = undefined;
+        output({ steer_rejected: request.steer_id });
+      }
+    }
+    if (steering) await client.clearQueue();
     const last = (await client.getMessages()).at(-1);
     const failure = last?.role === 'assistant' ? providerError(last.stopReason, last.errorMessage) : undefined;
     if (failure) {
@@ -108,6 +147,10 @@ try {
   while (!cancelling) {
     const input = await nextRequest();
     if (input.close === true) break;
+    if (typeof input.steer_id === 'string') {
+      output({ steer_rejected: input.steer_id });
+      continue;
+    }
     if (input.probe === true) {
       output({ ready: true, sessionId: state.sessionId, model: model ? {
         provider: model.provider, id: model.id, context_window: model.contextWindow, output_reserve: model.maxTokens,

@@ -427,6 +427,14 @@ class RuntimePrompt(BaseModel):
     reference_configuration: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
+SteeringId = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
+
+
+class RuntimeSteerRequest(BaseModel):
+    id: SteeringId
+    prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+
+
 class DailyChatSessionChange(BaseModel):
     action: Literal['new', 'open', 'archive']
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -2525,11 +2533,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.get('/runtime/tasks/{task_id}')
         async def runtime_task_status(task_id: int, progress_after: Annotated[int | None, Query(ge=0)] = None,
-                                      refresh_balance: bool = False):
+                                      refresh_balance: bool = False, steer_id: SteeringId | None = None):
             task = runtime_service.status(task_id) if progress_after is None else runtime_service.status(task_id, after=progress_after)
             if model_catalog is not None:
                 task['usage']['account_balance'] = await model_balance(task.get('model_selection'), refresh=refresh_balance)
             task['thinking_level'] = display_thinking_level(task.get('model_selection'))
+            if steer_id is not None:
+                task['steering_applied'] = runtime_service.runtime.steering_applied(task_id, steer_id)
             return task
 
         @app.get('/runtime/tasks/{task_id}/checkpoints')
@@ -2543,15 +2553,27 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return await runtime_service.summarize(task_id, focus=focus)
             return await runtime_service.compact(task_id)
 
+        @app.post('/runtime/tasks/{task_id}/steer')
+        async def steer_runtime_task(task_id: int, request: RuntimeSteerRequest):
+            prompt = request.prompt.strip()
+            if prompt.startswith(('/', '$')):
+                raise HTTPException(422, '轮内补充仅接受普通消息')
+            if not runtime_service.steer(task_id, request.id, prompt):
+                raise StateConflict('当前轮暂不能接收补充')
+            return {'queued': True}
+
         @app.post('/runtime/tasks/{task_id}/interrupt')
-        async def interrupt_runtime_task(task_id: int, compaction: bool = False):
+        async def interrupt_runtime_task(task_id: int, compaction: bool = False, steer_id: SteeringId | None = None):
             if compaction:
                 if not await runtime_service.interrupt(task_id, compaction=True):
                     raise StateConflict('当前没有运行中的手动摘要')
                 return {'interrupt_requested': True}
-            if not await runtime_service.interrupt(task_id):
+            if not await runtime_service.interrupt(task_id) and steer_id is None:
                 raise StateConflict('当前没有运行中的交互轮')
-            return runtime_service.status(task_id)
+            task = runtime_service.status(task_id)
+            if steer_id is not None:
+                task['steering_applied'] = runtime_service.runtime.steering_applied(task_id, steer_id)
+            return task
 
         @app.post('/runtime/tasks/{task_id}/detach')
         async def detach_runtime_chat(task_id: int):

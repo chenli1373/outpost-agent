@@ -108,6 +108,7 @@ class RuntimeService:
         self._sessions: dict[int, int] = {}
         self._permissions: dict[int, object] = {}
         self._progress: dict[int, deque] = {}
+        self._steering_adapters: dict[int, PiModelAdapter] = {}
         self._finished_progress: dict[int, deque] = {}
         self._persona_prompt = ''
         self._persona_store = persona_store
@@ -661,6 +662,7 @@ class RuntimeService:
             policy = await self._task_policy(task, permission, session_id=session_id)
             with self.runtime.store.session() as db:
                 replay_files = self.runtime.store.runtime_replay_round_files(db, task_id, session_id)
+                replay = self.runtime.store.active_multiturn_replay(db, task_id)
             if replay_files is not None:
                 if policy is None or permission is None:
                     raise StateConflict('逐轮文件复验需要工具审查')
@@ -719,6 +721,8 @@ class RuntimeService:
             if bind is not None:
                 bind(task_id=task_id, session_id=session_id, runtime=self.runtime,
                      gateway=gateway, policy=policy, permission=self._permissions.get(task_id))
+            if task['mode'] == 'interactive' and isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
+                self._steering_adapters[task_id] = adapter
             loop = AgentLoop(
                 adapter, self.runtime, registry=management_registry,
                 gateway=gateway,
@@ -768,6 +772,7 @@ class RuntimeService:
                                   status=result.status, reason=result.reason)
             return result
         finally:
+            self._steering_adapters.pop(task_id, None)
             close = locals().get('adapter')
             if close is not None:
                 close_adapter = getattr(close, 'close', None)
@@ -1028,6 +1033,16 @@ class RuntimeService:
             return False
         await asyncio.shield(cleanup)
         return True
+
+    def steer(self, task_id, steer_id, text):
+        task = self.runtime.task(task_id)
+        adapter = self._steering_adapters.get(task_id)
+        job = self._jobs.get(task_id)
+        if task['status'] != 'running' or adapter is None or job is None or job.cancelling():
+            return False
+        if self.runtime.steering_applied(task_id, steer_id):
+            return True
+        return adapter.steer(steer_id, text)
 
     async def interrupt(self, task_id, *, compaction=False):
         if compaction:
@@ -1807,6 +1822,9 @@ class RuntimeService:
                         task['pending_initial_authorization'] = {'tool': item['tool'], 'tool_record_id': item['tool_record_id']}
             if task['status'] == 'completed':
                 task['result'] = self.runtime.last_reply(session_id)
+        adapter = self._steering_adapters.get(task_id)
+        if adapter is not None and adapter.steering_ready:
+            task['steering_ready'] = True
         if after is not None:
             progress = self._progress.get(task_id, self._finished_progress.get(task_id, ()))
             task['progress'] = [event for event in progress if event['sequence'] > after]

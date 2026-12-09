@@ -470,6 +470,13 @@ class PiModelAdapter:
             server.close()
             await server.wait_closed()
 
+    @property
+    def steering_ready(self):
+        return bool(self._session is not None and getattr(self._session, 'steering_ready', False))
+
+    def steer(self, steer_id, text):
+        return self.steering_ready and self._session.steer(steer_id, text)
+
     async def _send_reused(self, messages, on_dispatch):
         if self._active_tools and self._runtime is None:
             raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
@@ -964,6 +971,14 @@ class PiModelAdapter:
         if not isinstance(event, dict):
             return
         event_type = event.get('type')
+        if event_type in ('steering_applied', 'steering_rejected'):
+            if event_type == 'steering_applied':
+                # A retry from the original context would omit the applied instruction.
+                self._turn_started_output = True
+                self._runtime.record_steering(self._task_id, self._session_id, event['id'], event['text'])
+            if self.progress is not None:
+                self.progress({'type': event_type, 'id': event['id']})
+            return
         if event_type in {'tool_execution_start', 'tool_execution_end'}:
             call_id = event.get('toolCallId')
             if (call_id and call_id not in self._observed_tool_calls and self._tool_hooks is not None
