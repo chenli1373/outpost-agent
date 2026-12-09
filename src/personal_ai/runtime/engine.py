@@ -30,7 +30,7 @@ class AgentLoop:
                  policy=None, permission=None,
                  max_turns=None, max_context_chars=None, before_turn=None, start_slot=None, turn_slot=None,
                  preserve_on_cancel=None, cancellation_outcome=None, unfinished_text=None,
-                 hooks=None, tool_hook_timeout=5.0, model_budget_factory=None):
+                 hooks=None, tool_hook_timeout=5.0, model_budget_factory=None, round_model_ceiling=None):
         self.adapter = adapter
         self.runtime = runtime
         self.registry = registry or ToolRegistry()
@@ -38,6 +38,7 @@ class AgentLoop:
         self.policy = policy
         self.permission = permission
         self.max_turns = max_turns
+        self.round_model_ceiling = round_model_ceiling
         self.max_context_chars = max_context_chars
         self.model_budget_factory = model_budget_factory
         self.preserve_on_cancel = preserve_on_cancel
@@ -163,6 +164,8 @@ class AgentLoop:
             used, last_turn = self.runtime.model_call_progress(session_id)
             limit = task['model_call_limit']
             limit = self.max_turns if limit is None else limit
+            if self.round_model_ceiling is not None:
+                limit = min(limit, self.round_model_ceiling) if limit is not None else self.round_model_ceiling
             remaining = None if limit is None else max(0, limit - used)
             reset_after_summary = False
             context_recovery_reason = None

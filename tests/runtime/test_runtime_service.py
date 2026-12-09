@@ -17,6 +17,83 @@ class ImmediateAdapter:
         return ModelTurn(text='完成')
 
 
+def test_global_work_rules_are_frozen_by_round_and_replaced_after_compaction(tmp_path):
+    async def run():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        seen = []
+
+        class Adapter:
+            async def send(self, messages, tools):
+                seen.append([message.content for message in messages if message.name == 'global_work_rules'])
+                if len(seen) == 1:
+                    started.set()
+                    await finish.wait()
+                return ModelTurn(text='完成')
+
+        runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+        root = tmp_path / 'installation'
+        root.mkdir()
+        rules = root / 'AGENTS.md'
+        rules.write_text('全局旧版', encoding='utf-8')
+        service = RuntimeService(runtime, Adapter, work_rules_root=root)
+        service.set_persona('我是周予安')
+        original = await service.submit('第一次任务')
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert not original.global_rules_updated
+
+        rules.write_text('全局新版', encoding='utf-8')
+        current = await service.submit('另一项任务')
+        assert current.global_rules_updated
+        await service.wait(current.task_id)
+        messages, _ = runtime.model_messages(original.session_id)
+        assert any('全局旧版' in message.content for message in messages)
+        assert all('全局新版' not in message.content for message in messages)
+        finish.set()
+        await service.wait(original.task_id)
+
+        messages, through = runtime.model_messages(original.session_id)
+        runtime.save_context_view(original.task_id, original.session_id, through, messages, {})
+        followup = await service.followup(original.task_id, '继续原任务')
+        assert followup.global_rules_updated
+        await service.wait(original.task_id)
+        assert [len(rules) for rules in seen] == [1, 1, 1]
+        assert [rules[0].splitlines()[-1] for rules in seen] == ['全局旧版', '全局新版', '全局新版']
+
+        rules.unlink()
+        followup = await service.followup(original.task_id, '继续原任务')
+        assert followup.global_rules_updated
+        await service.wait(original.task_id)
+        assert seen[-1] == []
+        assert all(message.name != 'global_work_rules' for message in
+                   runtime.model_messages(original.session_id, from_transcript=True)[0])
+
+    asyncio.run(run())
+
+
+def test_global_rules_reject_indirect_or_special_files_before_creating_tasks(tmp_path):
+    async def run():
+        runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+        root = tmp_path / 'installation'
+        root.mkdir()
+        target = tmp_path / 'outside.md'
+        target.write_text('outside', encoding='utf-8')
+        rules = root / 'AGENTS.md'
+        rules.symlink_to(target)
+        service = RuntimeService(runtime, ImmediateAdapter, work_rules_root=root)
+        with pytest.raises(StateConflict, match='无法载入工作规则'):
+            await service.submit('首次任务')
+        rules.unlink()
+        import os
+        os.mkfifo(rules)
+        with pytest.raises(StateConflict, match='需要普通文件'):
+            await service.submit('首次任务')
+        with runtime.store.session() as db:
+            assert db.execute('SELECT count(*) FROM runtime_tasks').fetchone()[0] == 0
+
+    asyncio.run(run())
+
+
 def test_submission_freezes_catalog_by_successful_skill_invocations_in_its_project(tmp_path):
     runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
     catalog = {'first': {'version': 'v1'}, 'popular': {'version': 'v2'}}

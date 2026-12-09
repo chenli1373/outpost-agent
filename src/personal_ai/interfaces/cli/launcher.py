@@ -57,7 +57,10 @@ def main(root, argv=(), *, development=False):
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
     args = parser.parse_args(argv)
-    chat_options = ['--continue'] if args.continue_latest else []
+    launch_directory = Path.cwd()
+    chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
+    if args.continue_latest:
+        chat_options.append('--continue')
     port = PORT
     run = None
     if development:
@@ -109,6 +112,7 @@ def main(root, argv=(), *, development=False):
             fd = listener.fileno()
             service = subprocess.Popen(
                 [sys.executable, '-P', '-m', 'personal_ai', *options, 'serve',
+                 '--work-rules-root', str(root), '--launch-directory', str(launch_directory),
                  '--inbox', str(inbox), *service_flags, '--launcher-fds', str(fd), str(lifetime_read)],
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )

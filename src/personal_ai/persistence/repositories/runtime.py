@@ -26,6 +26,10 @@ def _tighter_runtime_limit(source, service):
     return min((limit for limit in (source, service) if limit is not None), default=None)
 
 
+GLOBAL_WORK_RULES = 'global_work_rules'
+PROJECT_WORK_RULES = 'project_work_rules'
+
+
 class RuntimeStore:
     """Persistence for interactive/runtime state alongside the existing SQLite store."""
 
@@ -118,6 +122,26 @@ class RuntimeStore:
                     session_id INTEGER PRIMARY KEY REFERENCES runtime_sessions(id),
                     through_message_id INTEGER NOT NULL REFERENCES runtime_messages(id),
                     projection TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_project_sessions (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(id) ON DELETE CASCADE,
+                    directory TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS runtime_project_session_directory ON runtime_project_sessions(directory);
+                CREATE TABLE IF NOT EXISTS runtime_project_aliases (
+                    name TEXT PRIMARY KEY,
+                    directory TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_project_read_roots (
+                    task_id INTEGER NOT NULL REFERENCES runtime_project_sessions(task_id) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    PRIMARY KEY(task_id, path)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_project_schedules (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_project_sessions(task_id) ON DELETE CASCADE,
+                    interval_seconds INTEGER NOT NULL,
+                    due_at REAL NOT NULL,
+                    remaining INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS runtime_hook_context_files (
                     message_id INTEGER NOT NULL REFERENCES runtime_messages(id) ON DELETE CASCADE,
@@ -390,7 +414,8 @@ class RuntimeStore:
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
                           input_text=None, reference_entries=(), discovery_submission=None, skill_trial=None, skill_selection=None,
-                          skill_catalog=None, skill_project_root=None, **task_options):
+                          skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
+                          project_rules=None, project_progress=False, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -401,6 +426,11 @@ class RuntimeStore:
                     raise StateConflict('建议已变化或已经受理，请查询原任务')
             task_id = self.create_task(goal, db=db, **task_options)
             session_id = self.create_session(task_id, db=db)
+            if project_directory is not None:
+                db.execute('INSERT INTO runtime_project_sessions(task_id,directory) VALUES (?,?)',
+                           (task_id, project_directory))
+                if project_progress:
+                    self._event(db, task_id, session_id, 'project_progress_started', {})
             now = _now()
             if prepare_messages is None:
                 system = system_messages(task_id)
@@ -412,8 +442,10 @@ class RuntimeStore:
                     self._event(db, task_id, session_id, 'skill_invocation_rendered', {'digest': invocation})
             for content in system:
                 self._append_message(db, session_id, Message('system', content), now)
+            rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now, new_session=True)
+            self._snapshot_project_rules(db, session_id, project_rules, now)
             self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
-            self._input_event(db, task_id, session_id, prompt, reference_entries)
+            self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated)
             if skill_catalog:
                 project_key = task_options.get('project_key')
                 if project_key and len(skill_catalog) > 1:
@@ -720,7 +752,8 @@ class RuntimeStore:
         return call['id']
 
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
-                        tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=()):
+                        tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
+                        work_rules=None, project_rules=None, scheduled_due=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -744,24 +777,181 @@ class RuntimeStore:
             limit = max_turns if limit is None else limit
             if limit is not None and used >= limit:
                 return None
+            if scheduled_due is not None:
+                claimed = db.execute('''UPDATE runtime_project_schedules
+                    SET remaining=remaining-1,due_at=due_at+interval_seconds WHERE task_id=?
+                    AND due_at=? AND remaining>0 RETURNING task_id''', (task_id, scheduled_due)).fetchone()
+                if claimed is None:
+                    return None
+                self._event(db, task_id, session_id, 'project_schedule_dispatched', {'due_at': scheduled_due})
             if permission is not None:
                 self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
+            rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
+            self._snapshot_project_rules(db, session_id, project_rules, now)
             db.execute("INSERT INTO runtime_messages(session_id,role,content,created_at,input_text) VALUES (?,'user',?,?,?)",
                        (session_id, prompt, now, input_text))
             db.execute("UPDATE runtime_sessions SET status='running',updated_at=? WHERE id=?", (now, session_id))
             db.execute("UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=? WHERE id=?",
                        (now, session['attempt_id']))
             db.execute("UPDATE runtime_tasks SET status='running',updated_at=? WHERE id=?", (now, task_id))
-            self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True)
+            self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True,
+                              rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
             if start_paused:
                 self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
             return session_id
 
-    def _input_event(self, db, task_id, session_id, prompt, reference_entries, *, followup=False):
+    def project_directory(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT directory FROM runtime_project_sessions WHERE task_id=?', (task_id,)).fetchone()
+        return row['directory'] if row else None
+
+    def project_alias(self, name):
+        with self.store.session() as db:
+            row = db.execute('SELECT directory FROM runtime_project_aliases WHERE name=?', (name,)).fetchone()
+        return row['directory'] if row else None
+
+    def set_project_alias(self, name, directory):
+        with self.store.session() as db:
+            db.execute('''INSERT INTO runtime_project_aliases(name,directory) VALUES (?,?)
+                ON CONFLICT(name) DO UPDATE SET directory=excluded.directory''', (name, directory))
+
+    def project_sessions(self, directory, *, progress_only=False):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT t.id AS task_id, s.id AS session_id, t.status,
+                coalesce(t.session_name, substr(t.goal, 1, 100)) AS title
+                FROM runtime_project_sessions AS p JOIN runtime_tasks AS t ON t.id=p.task_id
+                JOIN runtime_sessions AS s ON s.id=(SELECT id FROM runtime_sessions
+                    WHERE task_id=t.id AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1)
+                WHERE p.directory=? AND (NOT ? OR EXISTS(SELECT 1 FROM runtime_events e
+                    WHERE e.task_id=t.id AND e.type='project_progress_started'))
+                ORDER BY t.updated_at DESC,t.id DESC LIMIT 20''', (directory, progress_only))
+            return [dict(row) for row in rows]
+
+    def project_briefings(self):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT t.id AS task_id, a.session_id, a.id AS artifact_id, p.directory,
+                coalesce(t.session_name, substr(t.goal, 1, 100)) AS title, substr(m.content, 1, 240) AS summary
+                FROM runtime_artifacts a JOIN runtime_project_sessions p ON p.task_id=a.task_id
+                JOIN runtime_tasks t ON t.id=a.task_id
+                JOIN runtime_messages m ON a.content_ref='runtime-message://' || m.id
+                WHERE a.kind='runtime_response' AND a.id=(SELECT max(x.id) FROM runtime_artifacts x
+                    WHERE x.task_id=t.id AND x.kind='runtime_response') ORDER BY a.id DESC LIMIT 20''').fetchall()
+        return [dict(row) | {'files': self.project_archives(row['task_id'])} for row in rows]
+
+    def project_read_roots(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return frozenset(row['path'] for row in db.execute(
+                'SELECT path FROM runtime_project_read_roots WHERE task_id=?', (task_id,)))
+
+    def set_project_schedule(self, task_id, *, interval_seconds, due_at, repetitions):
+        with self.store.session() as db:
+            db.execute('''INSERT INTO runtime_project_schedules(task_id,interval_seconds,due_at,remaining)
+                VALUES (?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET interval_seconds=excluded.interval_seconds,
+                due_at=excluded.due_at,remaining=excluded.remaining''', (task_id, interval_seconds, due_at, repetitions))
+            self._event(db, task_id, None, 'project_schedule_saved', {'interval_seconds': interval_seconds,
+                        'due_at': due_at, 'repetitions': repetitions})
+
+    def remove_project_schedule(self, task_id):
+        with self.store.session() as db:
+            db.execute('DELETE FROM runtime_project_schedules WHERE task_id=?', (task_id,))
+            self._event(db, task_id, None, 'project_schedule_cancelled', {})
+
+    def project_schedule(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM runtime_project_schedules WHERE task_id=?', (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def due_project_schedules(self, now):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute('''SELECT * FROM runtime_project_schedules
+                WHERE remaining>0 AND due_at<=? ORDER BY due_at LIMIT 20''', (now,))]
+
+    def skip_project_schedule(self, task_id, due, now, reason):
+        with self.store.session() as db:
+            row = db.execute('''SELECT interval_seconds,remaining FROM runtime_project_schedules
+                WHERE task_id=? AND due_at=? AND remaining>0''', (task_id, due)).fetchone()
+            if row is None:
+                return
+            interval = row['interval_seconds']
+            missed = min(row['remaining'], int((now - due) // interval) + 1)
+            changed = db.execute('''UPDATE runtime_project_schedules SET remaining=remaining-?,due_at=due_at+?
+                WHERE task_id=? AND due_at=?''', (missed, missed * interval, task_id, due)).rowcount
+            if changed:
+                self._event(db, task_id, None, 'project_schedule_skipped', {'due_at': due, 'count': missed, 'reason': reason})
+
+    def project_archives(self, task_id):
+        with self.store.session() as db:
+            return {detail['artifact_id']: detail['path'] for row in db.execute(
+                "SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,))
+                    if (detail := json.loads(row['detail']))}
+
+    def record_project_archive(self, task_id, artifact_id, path):
+        self.event(task_id, None, 'project_artifact_archived', {'artifact_id': artifact_id, 'path': path})
+
+    def remember_project_read_roots(self, task_id, paths):
+        with self.store.session() as db:
+            db.executemany('INSERT OR IGNORE INTO runtime_project_read_roots(task_id,path) VALUES (?,?)',
+                           ((task_id, path) for path in paths))
+            self._event(db, task_id, None, 'project_read_roots_remembered', {'paths': sorted(paths)})
+
+    def forget_project_read_roots(self, task_id, *, broker=None, session_id=None):
+        with self.store.session() as db:
+            db.execute('DELETE FROM runtime_project_read_roots WHERE task_id=?', (task_id,))
+            if broker is not None:
+                self.set_permission(task_id, broker, session_id=session_id, db=db)
+            self._event(db, task_id, session_id, 'project_read_roots_forgotten', {})
+
+    @staticmethod
+    def _last_work_rules(db, session_id, name):
+        row = db.execute('''SELECT content FROM runtime_messages
+            WHERE session_id=? AND role='system' AND name=? ORDER BY id DESC LIMIT 1''',
+            (session_id, name)).fetchone()
+        return row['content'] if row is not None else None
+
+    def project_rules(self, task_id):
+        session_id = self.latest_session(task_id)['id']
+        with self.store.session() as db:
+            return self._last_work_rules(db, session_id, PROJECT_WORK_RULES) or ''
+
+    def _snapshot_project_rules(self, db, session_id, content, now):
+        if content is not None and content != self._last_work_rules(db, session_id, PROJECT_WORK_RULES):
+            self._append_message(db, session_id, Message('system', content, PROJECT_WORK_RULES), now)
+
+    def _snapshot_global_rules(self, db, task_id, session_id, content, now, *, new_session=False):
+        if content is None:
+            return False
+        previous = self._last_work_rules(db, session_id, GLOBAL_WORK_RULES)
+        if previous == content:
+            return False
+        digest = sha256(content.encode()).hexdigest()
+        latest = db.execute('''SELECT detail FROM runtime_events
+            WHERE type=? ORDER BY id DESC LIMIT 1''', (GLOBAL_WORK_RULES,)).fetchone()
+        self._append_message(db, session_id, Message('system', content, GLOBAL_WORK_RULES), now)
+        if latest is None or json.loads(latest['detail'])['digest'] != digest:
+            self._event(db, task_id, session_id, GLOBAL_WORK_RULES, {'digest': digest})
+        if new_session:
+            return latest is not None and json.loads(latest['detail'])['digest'] != digest
+        return previous is not None or bool(content)
+
+    def latest_input_detail(self, session_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT detail FROM runtime_events WHERE session_id=? AND type='user_message'
+                ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()
+        return json.loads(row['detail']) if row else {}
+
+    def global_rules_updated(self, session_id):
+        return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
+
+    def _input_event(self, db, task_id, session_id, prompt, reference_entries, *, followup=False, rules_updated=False,
+                     round_model_ceiling=None):
         detail = {'chars': len(prompt)}
         if followup:
             detail['followup'] = True
+        if rules_updated:
+            detail['global_rules_updated'] = True
+        if round_model_ceiling is not None:
+            detail['round_model_ceiling'] = round_model_ceiling
         if any(preview is not None for _, preview in reference_entries):
             detail['reference_entries'] = reference_entries
         self._event(db, task_id, session_id, 'user_message', detail)
@@ -1384,6 +1574,8 @@ class RuntimeStore:
             if source_view is None and source_checkpoints:
                 source_view = source_checkpoints[-1]
             session = self.create_session(branch, db=db)
+            db.execute('''INSERT INTO runtime_project_sessions(task_id,directory)
+                          SELECT ?,directory FROM runtime_project_sessions WHERE task_id=?''', (branch, task_id))
             now = _now()
             self._copy_fork_skill_selection(db, task_id, branch, session, now)
             message_ids = {}
@@ -2443,7 +2635,20 @@ class RuntimeStore:
                                      WHERE session_id=? AND id>? ORDER BY id''', (session_id, through)):
                 through = row['id']
                 messages.append(Message(row['role'], row['content'], row['name'], row['tool_call_id']))
-            return messages, through
+            # The transcript and old checkpoints retain rule history. Only the newest
+            # snapshot belongs in the effective context for the current round.
+            rules = {}
+            effective = []
+            for message in messages:
+                if message.role == 'system' and message.name in (GLOBAL_WORK_RULES, PROJECT_WORK_RULES):
+                    rules[message.name] = message
+                else:
+                    effective.append(message)
+            if rules:
+                first_turn = next((i for i, message in enumerate(effective) if message.role != 'system'), len(effective))
+                effective[first_turn:first_turn] = [rules[name] for name in (GLOBAL_WORK_RULES, PROJECT_WORK_RULES)
+                                                     if name in rules and rules[name].content]
+            return effective, through
 
     def save_context_view(self, task_id, session_id, through, messages, detail, *, manual=True):
         projection = json.dumps([asdict(message) for message in messages], ensure_ascii=False)

@@ -30,9 +30,24 @@ _SKILL_REFRESH_SECONDS = 5
 _LOOKUP_ERRORS = (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError)
 _SKILL_SOURCE_SCOPES = {'local-source', 'project-source'}
 _REFERENCE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s@"]+))')
+_PROGRESS = re.compile(r'^(?:请(?:帮我)?)?跟进(.+?)(?:的)?项目进度[。！!]?$')
+_WORK_ORDER = re.compile(r'^(?:请(?:你|帮我)?\s*)?(?:执行|跟进|生成|整理|写|修改|分析|检查|测试|创建|处理|做|回复)')
+_DISCUSSION = re.compile(r'^(?:怎么|如何|你觉得|我想聊|你好|嗨|早上好|晚上好|我们聊|先讨论|聊聊|哈哈|辛苦了|谢谢)')
+_UNCLEAR = re.compile(r'^(?:看看|看一下|看下|能不能|可不可以)')
+_DIRECTED_ORDER = re.compile(r'^(?:请)?在[「“]?([^\s」”]+)[」”]?[，,:：\s]+(.+)$', re.DOTALL)
+_WORK_TARGET = re.compile(r'^(?:"([^"\n]+)"|(\S+))\s+(\S.*)$', re.DOTALL)
+_PERIODIC_ORDER = re.compile(r'^(?:请)?每(?:隔)?\s*([0-9]{1,6})\s*(秒|分钟|小时|天)(?:自动)?跟进(?:本|当前)?(?:项目)?进度'
+                             r'[，, ]*(?:共|持续)\s*([0-9]{1,3})\s*次[。！!]?$')
+_CHAT_BACK = frozenset({'先聊聊', '先聊聊，任务暂停', '先聊聊,任务暂停'})
 _COMMANDS = {
     '/help': '查看命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
+    '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
+    '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
+    '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
+    '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
+    '/periodic': '定时跟进：/periodic <间隔秒数> <次数>，也可查看或用 /periodic cancel 取消',
+    '/briefings': '查看各项目最近的简报和归档文件',
     '/model': '查看可用模型，或用 /model <别名> 切换',
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
@@ -130,7 +145,7 @@ def _request_summary(composer, call_api, path, body):
 
 def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
                  directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
-                 output_root=None):
+                 output_root=None, workspace_chat=False):
     if resume and not resume.strip():
         print('请输入会话名称或 ID。')
         raise SystemExit(1)
@@ -140,6 +155,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     pending_session_name = session_name
     active_project = session_project
     skill_task_id = None
+    last_progress_task = None
+    pending_intent = None
+    shown_briefings = set()
+    routed_input = None
     composer = Composer()
     styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
     if styled_chat:
@@ -151,6 +170,28 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             composer.message(speaker, content, markdown=markdown)
         else:
             print(f'{speaker} > {content}')
+
+    def confirm_project_rules(**target):
+        preview = call_api('/runtime/project-rules?' + urlencode(target))
+        if preview is None:
+            return {}
+        action = '首次加载' if preview['first_use'] else ('停用' if preview['removed'] else '采用新版')
+        print(f"项目工作规则 {preview['path']}。是否{action}？".translate(_TERMINAL_CONTROLS))
+        answer = composer.read('输入 y 确认，回车保留当前状态 > ', '', lambda _: []).lower().strip()
+        return {'project_rules_choice': preview['revision'] if answer == 'y' else 'keep'}
+
+    def show_briefings(*, recent_only=False):
+        for item in call_api('/runtime/project-briefings'):
+            number = item['artifact_id']
+            if recent_only and number in shown_briefings:
+                continue
+            files = item['files']
+            paths = [files[str(number)]] if str(number) in files else []
+            paths += [file for key, file in reversed(list(files.items())) if key != str(number)][:4]
+            text = (f"简报 · {item['title']}（/resume {item['session_id']}）\n{item['summary']}"
+                    + (f"\n归档文件\n" + '\n'.join(paths) if paths else ''))
+            print(text.translate(_TERMINAL_CONTROLS), flush=True)
+            shown_briefings.add(number)
 
     available_skills = {}
     watched_tasks = set()
@@ -321,10 +362,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 options.append((*option, hint) if hint else option)
         return options
 
-    def confirm_references(prompt, task, alias):
+    def confirm_references(prompt, task, alias, *, project_root=None):
         references = []
         for quoted, plain in _REFERENCE.findall(prompt):
             path = Path(quoted or plain).expanduser()
+            if project_root is not None and not path.is_absolute():
+                path = Path(project_root) / path
             try:
                 references.append(str(path.resolve(strict=True)))
             except (OSError, ValueError, RuntimeError):
@@ -754,6 +797,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     continue
                                 if key == 'enter':
                                     queue = composer.text.strip()
+                                    switch = workspace_chat and (queue in _CHAT_BACK or queue.startswith('/work ')
+                                        or _DIRECTED_ORDER.fullmatch(queue) or _PROGRESS.fullmatch(queue)
+                                        or _DISCUSSION.match(queue))
+                                    if switch:
+                                        pause = queue in _CHAT_BACK and '任务暂停' in queue
+                                        try:
+                                            call_api(f"{path}/{'pause' if pause else 'detach'}", method='POST')
+                                        except _LOOKUP_ERRORS:
+                                            print('任务状态正在更新，请核对后重试。', flush=True)
+                                        else:
+                                            if not pause:
+                                                watched_tasks.add(task_id)
+                                            print(f"任务 #{task_id} {'已暂停' if pause else '在后台继续'}。", flush=True)
+                                            routed_input = queue
+                                            task_id, queue = None, ''
+                                            composer.reset('')
+                                            break
                                     composer.reset(queue)
                                 elif key == 'up' and queue:
                                     queue = ''
@@ -863,7 +923,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             resolved_project = session_project
             unresolved_project = False
             unavailable_worktree = False
-            if task is not None and 'project_digest' in task:
+            if task is not None and task.get('project_directory'):
+                resolved_project = task['project_directory']
+            elif task is not None and 'project_digest' in task:
                 digest = task['project_digest']
                 matches_start = session_project and sha256(session_project.encode()).hexdigest() == digest
                 directory = directory_project or str(Path.cwd())
@@ -893,6 +955,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if startup_resume:
                     raw_prompt = f'/resume {resume or ""}'
                     resume = None
+                elif routed_input is not None:
+                    raw_prompt, routed_input = routed_input, None
                 elif queue and task['status'] == 'completed' and not queue.startswith(('/', '$')) and not _REFERENCE.search(queue):
                     raw_prompt, queue = queue, ''
                     if styled_chat:
@@ -929,8 +993,124 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if not prompt:
                     continue
                 command, *args = prompt.split(maxsplit=1)
+                if workspace_chat and (periodic := _PERIODIC_ORDER.fullmatch(prompt)):
+                    count, unit, repeats = periodic.groups()
+                    seconds = int(count) * {'秒': 1, '分钟': 60, '小时': 3600, '天': 86400}[unit]
+                    command, args = '/periodic', [f'{seconds} {repeats}']
                 if command == '/exit' and not args:
                     return
+                if workspace_chat and prompt in _CHAT_BACK:
+                    if task is not None and task['status'] == 'running':
+                        action = 'pause' if '任务暂停' in prompt else 'detach'
+                        call_api(f'{path}/{action}', method='POST')
+                        if action == 'detach':
+                            watched_tasks.add(task_id)
+                    task_id, opened_history = None, False
+                    print('已回到总会话。')
+                    show_briefings(recent_only=True)
+                    break
+                if workspace_chat and command == '/briefings' and not args:
+                    show_briefings()
+                    continue
+                if workspace_chat and command == '/project':
+                    parts = args[0].split(maxsplit=1) if args else []
+                    try:
+                        if len(parts) == 2:
+                            result = call_api('/runtime/project-alias', method='PUT',
+                                              body={'name': parts[0], 'path': parts[1]})
+                            print(f"已登记 {result['name']} → {result['directory']}".translate(_TERMINAL_CONTROLS))
+                        elif parts:
+                            result = call_api('/runtime/project-sessions?' + urlencode({'project_path': parts[0]}))
+                            for item in result['sessions']:
+                                print(f"/resume {item['session_id']}  {item['title']}  {item['status']}"
+                                      .translate(_TERMINAL_CONTROLS))
+                            if not result['sessions']:
+                                print('该目录暂无项目会话。')
+                        else:
+                            print(_COMMANDS['/project'])
+                    except HTTPError as error:
+                        print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    continue
+                if workspace_chat and task is None and not args and not command.startswith('/') and len(command) <= 50:
+                    try:
+                        target = call_api('/runtime/project-short-name?' + urlencode({'name': command}))
+                    except _LOOKUP_ERRORS:
+                        target = None
+                    if target is not None:
+                        candidates_for_resume = target['sessions']
+                        if len(candidates_for_resume) == 1:
+                            resume = str(candidates_for_resume[0]['session_id'])
+                        elif candidates_for_resume:
+                            print('有多个会话，请用 /resume 加编号选择。')
+                            for item in candidates_for_resume:
+                                print(f"/resume {item['session_id']}  {item['title']}".translate(_TERMINAL_CONTROLS))
+                        else:
+                            print(f'暂无会话，可用 /work {command} 交办新任务。'.translate(_TERMINAL_CONTROLS))
+                        continue
+                if workspace_chat and command == '/reads':
+                    if task is None or not task.get('project_directory'):
+                        print('请先打开一个项目会话。')
+                        continue
+                    endpoint = f'{path}/project-reads'
+                    action, _, selection = (args[0] if args else '').partition(' ')
+                    try:
+                        if action == 'remember' and selection:
+                            target = (Path(task['project_directory']) / selection).expanduser().resolve()
+                            print(f'为此会话记住只读授权 {target}，后续续办时复用。'.translate(_TERMINAL_CONTROLS))
+                            if composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() != 'y':
+                                continue
+                            result = call_api(endpoint, method='PUT', body={'paths': [str(target)], 'confirmed': True})
+                        elif action == 'revoke' and not selection:
+                            result = call_api(endpoint, method='DELETE')
+                        elif not action:
+                            result = call_api(endpoint)
+                        else:
+                            print(_COMMANDS['/reads'])
+                            continue
+                        print(('记住的只读范围\n' + '\n'.join(result['paths']) if result['paths'] else '无记住的只读范围。')
+                              .translate(_TERMINAL_CONTROLS))
+                    except HTTPError as error:
+                        print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    continue
+                if workspace_chat and command == '/periodic':
+                    if task is None or not task.get('project_directory'):
+                        print('请先打开要定期跟进的项目会话。')
+                        continue
+                    endpoint = f'{path}/project-schedule'
+                    parts = args[0].split() if args else []
+                    try:
+                        if parts == ['cancel']:
+                            call_api(endpoint, method='DELETE')
+                            print('已取消此会话的定时跟进。')
+                            continue
+                        if len(parts) == 2 and all(part.isascii() and part.isdecimal() and len(part) <= 8 for part in parts):
+                            seconds, repetitions = map(int, parts)
+                            if not (10 <= seconds <= 31 * 86400 and 2 <= repetitions <= 100):
+                                print('最短间隔 10 秒，最长 31 天，可设置 2 至 100 次。')
+                                continue
+                            print(f'此会话每 {seconds} 秒跟进一次，共 {repetitions} 次，从现在起 {seconds} 秒后首次执行。')
+                            selection = task.get('model_selection') or {}
+                            print(f"沿用模型 {selection.get('alias', '当前模型')} 与当前预算。每次最多 3 轮，使用届时有效的只读授权，结果归入此会话。"
+                                  .translate(_TERMINAL_CONTROLS))
+                            print('服务运行时处理到期计划，最长补跑窗口 60 秒。')
+                            if composer.read('输入 y 确认 > ', '', lambda _: []).lower().strip() != 'y':
+                                continue
+                            result = call_api(endpoint, method='PUT', body={
+                                'interval_seconds': seconds, 'repetitions': repetitions, 'confirmed': True})
+                            watched_tasks.add(task_id)
+                        elif not parts:
+                            result = call_api(endpoint)
+                        else:
+                            print(_COMMANDS['/periodic'])
+                            continue
+                        if result and result['remaining']:
+                            due = datetime.fromtimestamp(result['due_at']).astimezone().isoformat(timespec='seconds')
+                            print(f"下次跟进 {due}，剩余 {result['remaining']} 次。")
+                        else:
+                            print('当前没有待执行的定时跟进。')
+                    except HTTPError as error:
+                        print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    continue
                 if (task is not None and task['mode'] == 'interactive' and task['status'] == 'output_limit'
                         and prompt.lower() in ('continue', '继续')):
                     try:
@@ -1754,7 +1934,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if pending_session_name:
                         body['session_name'] = pending_session_name
                     try:
-                        task_id = call_api('/runtime/tasks', method='POST', body=body)['task_id']
+                        submitted = call_api('/runtime/tasks', method='POST', body=body)
+                        task_id = submitted['task_id']
+                        if submitted.get('global_rules_updated'):
+                            print('全局工作规则已更新')
                         pending_session_name = None
                     except HTTPError as error:
                         if error.code in (404, 409, 422):
@@ -1771,28 +1954,120 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     opened_history = False
                     break
                 user_input = prompt
-                if command == '/revise':
+                new_project = None
+                is_progress = False
+                start_new = False
+                include_git = False
+                if workspace_chat and (command == '/work' or not command.startswith('/')):
+                    if command == '/work':
+                        target = _WORK_TARGET.fullmatch(args[0]) if args else None
+                        if target is None:
+                            print(_COMMANDS['/work'])
+                            continue
+                        quoted, plain, prompt = target.groups()
+                        new_project = quoted or plain
+                        start_new = True
+                    elif pending_intent and prompt in {'执行', '请执行', '开始执行', '是，执行'}:
+                        prompt, pending_intent = pending_intent, None
+                        new_project = '当前目录'
+                        start_new = True
+                    elif match := _PROGRESS.fullmatch(prompt):
+                        new_project = match[1]
+                        start_new = is_progress = True
+                    elif (match := _DIRECTED_ORDER.fullmatch(prompt)) and _WORK_ORDER.match(match[2]):
+                        new_project, prompt = match.groups()
+                        start_new = True
+                    elif prompt.rstrip('。！!') in {'再看看进度', '再看一下进度', '继续跟进进度'}:
+                        if last_progress_task is None:
+                            location = task.get('project_directory') if task else None
+                            listing = call_api('/runtime/project-sessions?' + urlencode({
+                                'project_path': location or '当前目录', 'progress_only': 'true'}))
+                            matches = listing['sessions']
+                            if len(matches) != 1:
+                                for item in matches:
+                                    print(f"/resume {item['session_id']}  {item['title']}".translate(_TERMINAL_CONTROLS))
+                                print('请选择原进度会话再追问。' if matches else '此目录还没有进度会话。')
+                                continue
+                            last_progress_task = matches[0]['task_id']
+                        if task and task.get('id') != last_progress_task and task.get('project_directory'):
+                            print('请回到总会话，或打开要续办的进度会话。')
+                            continue
+                        task_id = last_progress_task
+                        path = f'/runtime/tasks/{task_id}'
+                        task = call_api(path)
+                    elif _UNCLEAR.match(prompt) and (task is None or '本任务' not in prompt):
+                        pending_intent = prompt
+                        print('你是想讨论做法，还是交给我执行？可回复「执行」。')
+                        continue
+                    elif _DISCUSSION.match(prompt) or task is None and not _WORK_ORDER.match(prompt):
+                        pending_intent = None
+                        try:
+                            result = call_api('/daily-chat', method='POST', body={'prompt': prompt}, timeout=90)
+                            reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
+                            if reply is not None:
+                                display_message('周予安', reply['content'], markdown=True)
+                        except HTTPError as error:
+                            print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                        task_id, opened_history = None, False
+                        break
+                    elif task is None:
+                        new_project = '当前目录'
+                        start_new = True
+                    if start_new and not is_progress:
+                        is_progress = _PROGRESS.fullmatch(prompt) is not None
+                if workspace_chat and command == '/git':
+                    if not args or not _REFERENCE.search(args[0]):
+                        print(_COMMANDS['/git'])
+                        continue
+                    include_git = True
+                    if task is None:
+                        new_project, start_new = '当前目录', True
+                    prompt = '请根据选定范围报告已提交进展、本地已暂存和未暂存改动，以及未跟踪文件。\n' + args[0]
+                elif workspace_chat and re.search(r'(?:查看|看看|核对|检查).*(?:未提交|Git 差异|本地改动)', prompt):
+                    if not _REFERENCE.search(prompt):
+                        print('请用 @文件或 @目录 指定要查看的 Git 范围。')
+                        continue
+                    include_git = True
+                elif command == '/revise':
                     if task is None or not task.get('artifacts') or not args:
                         print('请先生成产物，再用 /revise <修改意见> 提交反馈。')
                         continue
                     prompt = '请按这次反馈修订当前产物并给出完整版本：\n' + args[0]
-                elif command.startswith('/') and '/' not in command[1:]:
+                elif command.startswith('/') and '/' not in command[1:] and not start_new:
                     print('命令或参数无效。输入 /help 查看可用命令。')
                     continue
-                references = confirm_references(prompt, task, model_alias)
-                if references is None:
-                    draft = user_input
-                    continue
                 try:
+                    bound = task.get('project_directory') if task and not start_new else None
+                    if start_new:
+                        target = call_api('/runtime/project-sessions?' + urlencode({'project_path': new_project}))
+                        bound = target['directory']
+                    references = confirm_references(prompt, None if start_new else task, model_alias, project_root=bound)
+                    if references is None:
+                        draft = user_input
+                        continue
                     body = {'prompt': prompt} | references
-                    if task is None:
+                    if include_git:
+                        body['include_git'] = True
+                    if task is None or start_new:
                         if model_alias:
                             body['model_alias'] = model_alias
-                        if session_project:
+                        if start_new:
+                            body['project_path'] = bound
+                            body.update(confirm_project_rules(project_path=bound))
+                            if is_progress:
+                                body['project_progress'] = True
+                        elif session_project:
                             body['project_key'] = session_project
                         if pending_session_name:
                             body['session_name'] = pending_session_name
-                        task_id = call_api('/runtime/tasks', method='POST', body=body)['task_id']
+                        submitted = call_api('/runtime/tasks', method='POST', body=body)
+                        task_id = submitted['task_id']
+                        if start_new:
+                            print(f'开始：{prompt.splitlines()[0][:100]}'.translate(_TERMINAL_CONTROLS), flush=True)
+                        if is_progress:
+                            last_progress_task = task_id
+                        if submitted.get('global_rules_updated'):
+                            print('全局工作规则已更新')
                         pending_session_name = None
                     else:
                         followup_states = ('completed', 'interrupted', 'context_limit')
@@ -1800,7 +2075,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print(f'任务 #{task_id} 尚不能追问。用 /status 查看当前状态。')
                             draft = user_input
                             continue
-                        call_api(f'{path}/followup', method='POST', body=body)
+                        if task.get('project_directory'):
+                            body.update(confirm_project_rules(task_id=task_id))
+                        submitted = call_api(f'{path}/followup', method='POST', body=body)
+                        if submitted and submitted.get('global_rules_updated'):
+                            print('全局工作规则已更新')
                         next_skill_check = 0.0
                         composer.history.append(user_input.translate(_TERMINAL_CONTROLS))
                 except HTTPError as error:

@@ -56,6 +56,8 @@ def main(argv=None):
     serve.add_argument('--weekly-inbox', type=Path)
     serve.add_argument('--quiet-desktop', action='store_true', help='关闭本地桌面通知')
     serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
+    serve.add_argument('--work-rules-root', type=Path, help=argparse.SUPPRESS)
+    serve.add_argument('--launch-directory', type=Path, help=argparse.SUPPRESS)
     serve.add_argument('--mcp-replay-config', type=Path)
     serve.add_argument('--provider')
     serve.add_argument('--model')
@@ -387,6 +389,8 @@ def main(argv=None):
     chat.add_argument('--project-key', help='项目 Skill 和人格绑定键')
     chat.add_argument('--model', help='新对话使用的模型别名')
     chat.add_argument('-n', '--name', help='为会话设置名称')
+    chat.add_argument('--workspace-chat', action='store_true', help=argparse.SUPPRESS)
+    chat.add_argument('--workspace-launch-directory', type=Path, help=argparse.SUPPRESS)
     for name in ('show', 'status', 'pause', 'resume', 'cancel', 'recover', 'revoke'):
         sub.add_parser(f'runtime-{name}').add_argument('id', type=int)
     runtime_retry = sub.add_parser('runtime-retry', help='重试受阻或失败的 Runtime 任务')
@@ -612,6 +616,8 @@ def main(argv=None):
         identity = f'{runner.provider}/{runner.model}' if runner else 'None/None'
         app = create_app(state, inbox, token_file.read_text(), runner, model_id=identity, model_catalog=model_catalog,
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
+                         work_rules_root=args.work_rules_root, launch_directory=args.launch_directory,
+                         project_archive_root=output_root,
                          desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop))
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
@@ -1197,9 +1203,10 @@ def main(argv=None):
         service_options = ('--state', str(state), '--port', str(args.port))
         if args.command == 'runtime-chat':
             runtime_chat(call_api, args.id, project_key=args.project_key, model_alias=args.model,
-                         service_options=service_options, directory_project=str(Path.cwd()), resume=args.resume,
+                         service_options=service_options,
+                         directory_project=str(args.workspace_launch_directory or Path.cwd()), resume=args.resume,
                          continue_latest=args.continue_latest, fork_session=args.fork_session,
-                         session_name=args.name, output_root=output_root)
+                         session_name=args.name, output_root=output_root, workspace_chat=args.workspace_chat)
             return
         try:
             payload = call_api(path, method=method, body=body, timeout=timeout)

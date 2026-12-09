@@ -44,6 +44,8 @@ class PolicyReview:
     skill_load_names: frozenset[str] = frozenset()
     skill_management_request_ids: frozenset[str] = frozenset()
     outside_workspace_read_exclusions: tuple[Path, ...] = ()
+    project_delivery_root: Path | None = None
+    project_runtime_state: Path | None = None
     replay_read_digests: dict[Path, set[str]] | None = None
     replay_write_digests: dict[Path, str] = field(default_factory=dict)
     replay_output_bytes: dict[Path, bytes] = field(default_factory=dict)
@@ -224,6 +226,9 @@ class PolicyReview:
             return ToolDecision(False, 'path_required')
         if not self._under(path, self.writable_roots):
             return ToolDecision(False, 'write_path_outside_authorized_roots')
+        if (self.project_runtime_state is not None and path.is_relative_to(self.project_runtime_state)
+                and not path.is_relative_to(self.project_delivery_root)):
+            return ToolDecision(False, 'protected_path')
         if self._under(path, self.protected_roots):
             return ToolDecision(False, 'protected_path')
         return ToolDecision(True)

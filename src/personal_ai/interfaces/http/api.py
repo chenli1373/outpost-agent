@@ -23,6 +23,7 @@ from ...skills.package_revision import PackageCandidates
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.runtime_service import RuntimeHandle, normalize_session_name
+from ...application.work_rules import project_directory
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
@@ -462,6 +463,24 @@ class RuntimeClassificationRequest(BaseModel):
 
 class RuntimeFollowupRequest(RuntimePrompt):
     start_paused: bool = Field(default=False, strict=True)
+    project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
+    include_git: bool = Field(default=False, strict=True)
+
+
+class RuntimeProjectAlias(BaseModel):
+    name: str = Field(min_length=1, max_length=50, pattern=r'^[^\s/~:：]+$')
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class RuntimeProjectReadScope(BaseModel):
+    paths: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(min_length=1, max_length=32)
+    confirmed: Literal[True]
+
+
+class RuntimeProjectSchedule(BaseModel):
+    interval_seconds: int = Field(strict=True, ge=10, le=31 * 86400)
+    repetitions: int = Field(strict=True, ge=2, le=100)
+    confirmed: Literal[True]
 
 
 class RuntimeCompactRequest(BaseModel):
@@ -482,6 +501,10 @@ class RuntimeTaskRequest(RuntimePrompt):
     skill_scope: Literal['research', 'weekly', 'installed'] | None = None
     skill_no_arguments: bool = Field(default=False, strict=True)
     project_key: str | None = Field(default=None, max_length=512, pattern=r'\S')
+    project_path: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
+    project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
+    include_git: bool = Field(default=False, strict=True)
+    project_progress: bool = Field(default=False, strict=True)
     skill_trial: bool = Field(default=False, strict=True)
     skill_trial_criteria: str | None = Field(default=None, min_length=1, max_length=10000, pattern=r'\S')
     use_default_workflow: bool = Field(default=False, strict=True)
@@ -550,7 +573,8 @@ class PersonaBindingRequest(BaseModel):
 
 
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
-               context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None):
+               context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
+               work_rules_root=None, launch_directory=None, project_archive_root=None):
     registered_mcp_tools = frozenset(f'mcp:{spec.name}:{tool}' for spec in mcp_registry.list() if spec.replay_mounts
                                      for tool, _ in spec.tool_risks) if mcp_registry is not None else frozenset()
     active: dict[int, asyncio.Task] = {}
@@ -1471,6 +1495,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if desktop_notifications is not None and desktop_notifications.available and isinstance(runtime_service, RuntimeService):
                 for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
                     desktop_notifications.finished(reminder)
+            if managed_runtime and launch_directory is not None:
+                await runtime_service.dispatch_project_schedules(datetime.now(timezone.utc).timestamp(),
+                                                                 validate_model=frozen_runner)
             free = not active and not evaluation_job and not repair_job and not extraction_job and not auxiliary.locked()
             pending = evaluations.waiting() if free else None
             failed_scans = set()
@@ -1754,6 +1781,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     skill_resolver=resolve_runtime_skill, skill_resources=skill_library.runtime_resources, skill_management=SkillManagement(skill_library),
                     model_skill_resolver=resolve_model_skill, model_budget_factory=probe_selected_budget,
                     execution_slots=auxiliary, notify_scheduler=wake.set,
+                    work_rules_root=work_rules_root,
+                    project_archive_root=project_archive_root,
                     hooks=RuntimeHooks({'task_finished': remind_runtime_outcome}) if desktop_notifications else None,
                     **tool_config,
                 )
@@ -2077,8 +2106,102 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         item['source_entry_update'] = update
             return choices + project_choices + discovered
 
+        def resolve_project_path(value):
+            if value == '当前目录' and launch_directory is not None:
+                return project_directory(launch_directory)
+            requested = Path(value).expanduser()
+            if not requested.is_absolute():
+                alias = runtime_service.runtime.project_alias(value)
+                if alias is None:
+                    raise StateConflict('请使用已登记的短名、项目绝对路径或「当前目录」')
+                if project_directory(alias) != Path(alias):
+                    raise StateConflict('登记目录已指向其他位置，请重新登记')
+                return Path(alias)
+            return project_directory(requested)
+
+        @app.put('/runtime/project-alias')
+        def register_project_alias(request: RuntimeProjectAlias):
+            if request.name == '当前目录' or not Path(request.path).expanduser().is_absolute():
+                raise StateConflict('请提供项目短名和绝对路径')
+            root = project_directory(request.path)
+            runtime_service.runtime.set_project_alias(request.name, str(root))
+            return {'name': request.name, 'directory': str(root)}
+
+        @app.get('/runtime/project-sessions')
+        def list_project_sessions(project_path: str, progress_only: bool = False):
+            root = resolve_project_path(project_path)
+            return {'directory': str(root), 'sessions': runtime_service.runtime.project_sessions(
+                str(root), progress_only=progress_only)}
+
+        @app.get('/runtime/project-short-name')
+        def find_project_short_name(name: str):
+            if runtime_service.runtime.project_alias(name) is None:
+                return None
+            return list_project_sessions(name)
+
+        @app.get('/runtime/project-briefings')
+        def list_project_briefings():
+            return runtime_service.runtime.project_briefings()
+
+        @app.get('/runtime/tasks/{task_id}/project-reads')
+        def list_project_read_scope(task_id: int):
+            runtime_service.runtime.task(task_id)
+            return {'paths': sorted(runtime_service.runtime.project_read_roots(task_id))}
+
+        @app.put('/runtime/tasks/{task_id}/project-reads')
+        def remember_project_read_scope(task_id: int, request: RuntimeProjectReadScope):
+            return {'paths': runtime_service.remember_project_reads(task_id, request.paths)}
+
+        @app.delete('/runtime/tasks/{task_id}/project-reads')
+        def forget_project_read_scope(task_id: int):
+            runtime_service.forget_project_reads(task_id)
+            return {'paths': []}
+
+        @app.get('/runtime/tasks/{task_id}/project-schedule')
+        def get_project_schedule(task_id: int):
+            runtime_service.runtime.task(task_id)
+            return runtime_service.runtime.project_schedule(task_id)
+
+        @app.put('/runtime/tasks/{task_id}/project-schedule')
+        async def save_project_schedule(task_id: int, request: RuntimeProjectSchedule):
+            if not managed_runtime or launch_directory is None or runtime_service.runtime.project_directory(task_id) is None:
+                raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
+            require_task_model(task_id)
+            now = datetime.now(timezone.utc).timestamp()
+            runtime_service.runtime.set_project_schedule(task_id, interval_seconds=request.interval_seconds,
+                due_at=now + request.interval_seconds, repetitions=request.repetitions)
+            wake.set()
+            return runtime_service.runtime.project_schedule(task_id)
+
+        @app.delete('/runtime/tasks/{task_id}/project-schedule')
+        def cancel_project_schedule(task_id: int):
+            runtime_service.runtime.task(task_id)
+            runtime_service.runtime.remove_project_schedule(task_id)
+            return {'cancelled': True}
+
+        @app.get('/runtime/project-rules')
+        def preview_project_rules(project_path: str | None = None, task_id: int | None = None):
+            if (task_id is None) == (project_path is None):
+                raise HTTPException(422, '请指定一个项目路径或会话任务')
+            if task_id is not None:
+                runtime_service.runtime.task(task_id)
+                bound = runtime_service.runtime.project_directory(task_id)
+                if bound is None:
+                    return None
+                return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
+            return runtime_service.project_rule_preview(resolve_project_path(project_path))
+
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
+            if request.project_path is not None:
+                if request.mode != 'interactive':
+                    raise StateConflict('请先建立交互项目会话')
+                bound = str(resolve_project_path(request.project_path))
+                if request.project_key is not None and request.project_key != bound:
+                    raise StateConflict('任务的项目标识与绑定目录不一致')
+                request = request.model_copy(update={'project_path': bound, 'project_key': bound})
+            elif request.project_rules_choice is not None:
+                raise StateConflict('确认工作规则前须指定绑定目录')
             if request.skill_no_arguments and (request.skill_scope != 'installed' or request.skill_version is None):
                 raise StateConflict('无参数调用需要指定已安装的 Skill 版本')
             if proactive is not None:
@@ -2160,6 +2283,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if configured in sources:
                         scope = configured
             submit_kwargs = {'goal': request.goal, 'mode': request.mode, 'skill_version': version}
+            if request.project_path is not None:
+                submit_kwargs.update(project_path=request.project_path, project_rules_choice=request.project_rules_choice)
+            if request.include_git:
+                submit_kwargs['include_git'] = True
+            if request.project_progress:
+                if request.project_path is None:
+                    raise StateConflict('进度任务需要绑定项目目录')
+                submit_kwargs['project_progress'] = True
             if request.session_name is not None:
                 if request.mode != 'interactive':
                     raise StateConflict('会话名称需要交互任务')
@@ -2210,7 +2341,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                'criteria': request.skill_trial_criteria}
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
-                    'status': runtime_service.status(handle.task_id)['status']}
+                    'status': runtime_service.status(handle.task_id)['status'],
+                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {})}
 
         @app.get('/runtime/tasks/{task_id}/skill-management')
         async def skill_management_requests(task_id: int):
@@ -2660,11 +2792,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             reference_options = {'references': request.references} if request.references else {}
             if request.start_paused:
                 reference_options['start_paused'] = True
+            if request.project_rules_choice is not None:
+                reference_options['project_rules_choice'] = request.project_rules_choice
+            if request.include_git:
+                reference_options['include_git'] = True
             handle = await runtime_service.followup(task_id, request.prompt, **reference_options)
             if handle is None:
                 raise HTTPException(409, '仅已完成、已中断或确认在上下文预检阶段停止或被模型服务明确拒绝，且尚有模型额度的交互任务可继续追问')
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
-                    'status': 'paused' if request.start_paused else 'running'}
+                    'status': 'paused' if request.start_paused else 'running',
+                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {})}
 
         @app.get('/runtime/tasks/{task_id}/artifacts/{artifact_id}')
         async def runtime_artifact(task_id: int, artifact_id: int):
