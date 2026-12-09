@@ -1136,6 +1136,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         status = format_chat_status(task, model_alias) if task or last_daily_reply is None else last_daily_reply
                         composer.status = status.translate(_TERMINAL_CONTROLS)
                     raw_prompt = composer.read(label, draft, candidates)
+                    if raw_prompt.lstrip().startswith('/') and draft.lstrip().startswith('/'):
+                        draft = ''
                     queue = ''
                 prompt = raw_prompt.strip()
                 previous_draft, draft = draft, ''
