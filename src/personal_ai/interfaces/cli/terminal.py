@@ -250,15 +250,14 @@ class Composer:
         (theme, code), fills = self.palette
         return Console(file=sys.stdout, width=width, theme=theme, safe_box=True), code, fills
 
-    def markdown(self, console, code, speaker, text):
-        console.print(Padding(Text(speaker, style='bold'), (0, 2)))
+    def markdown(self, console, code, text):
         markdown = TranscriptMarkdown(text, code_theme=code, hyperlinks=False)
         console.print(Padding(markdown, (0, 2)))
 
     def message(self, speaker, text, *, markdown=False):
         console, code, (_, background) = self.transcript_console(self.size().columns)
         if markdown:
-            self.markdown(console, code, speaker, text)
+            self.markdown(console, code, text)
         else:
             label = speaker if speaker.endswith('>') else f'{speaker} >'
             console.print(Align.left(Padding(Text(f'{label} {text}'), (0, 2)), style=background))
@@ -347,7 +346,7 @@ class Composer:
         preview = []
         if self.preview and top > 2:
             with console.capture() as capture:
-                self.markdown(console, code, 'Agent', self.preview)
+                self.markdown(console, code, self.preview)
             preview = capture.get().rstrip().splitlines()
             if len(preview) > top - 2:
                 preview = preview[-(top - 2):]

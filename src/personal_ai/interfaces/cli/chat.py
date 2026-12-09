@@ -77,12 +77,6 @@ _COMMANDS = {
 }
 
 
-def _history_speaker(message):
-    if message['role'] == 'user':
-        return '你'
-    return 'Agent（未完成）' if message.get('interrupted') else 'Agent'
-
-
 def _worktree_projects(directory, *, roots=None):
     if roots is None:
         roots = worktree_roots(directory)
@@ -215,12 +209,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         fields = (f'{model} {thinking or "思考未知"}', directory, title or '新会话')
         composer.session_status = ' · '.join(' '.join(field.translate(_TERMINAL_CONTROLS).split()) for field in fields)
 
-    def display_message(speaker, content, *, markdown=False):
+    def display_message(content, *, user=False, interrupted=False):
         content = content.translate(_TERMINAL_CONTROLS)
         if styled_chat:
-            composer.message(speaker, content, markdown=markdown)
+            composer.message('你' if user else '', content, markdown=not user)
         else:
-            print(f'{speaker} > {content}')
+            print(f'你 > {content}' if user else content)
+        if interrupted:
+            print('以上为未完成的输出。')
+
+    def display_history_message(message):
+        display_message(message['content'], user=message['role'] == 'user', interrupted=message.get('interrupted', False))
 
     def choose_model_menu(labels, selected=0):
         if styled_chat:
@@ -586,10 +585,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if 'resume_messages' in history:
             print('对话已压缩。')
         for message in history.get('resume_messages', history['messages'])[-6:]:
-            speaker = _history_speaker(message)
             content = ' '.join(message['content'].translate(_TERMINAL_CONTROLS).split())
             excerpt = content[:300] + ('…' if len(content) > 300 else '')
-            print(f'{speaker} > {excerpt}')
+            if message['role'] == 'user':
+                excerpt = f'你 > {excerpt}'
+            elif message.get('interrupted'):
+                excerpt += '（未完成）'
+            print(excerpt)
         with composer.active():
             print('按 Esc 或回车返回选择器。', flush=True)
             while composer.key(None) not in ('escape', 'enter', 'eof'):
@@ -1093,12 +1095,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if task['status'] == 'completed' and not opened_history:
                     result = task['result']
                     if styled_chat:
-                        display_message('Agent', result, markdown=True)
+                        display_message(result)
                     else:
                         print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
                 elif streamed:
                     if styled_chat:
-                        display_message('Agent（未完成）', streamed, markdown=True)
+                        display_message(streamed, interrupted=True)
                     else:
                         print('以上为未完成的输出。')
                 if styled_chat:
@@ -1164,7 +1166,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 elif queue and task['status'] == 'completed' and not queue.startswith(('/', '$')) and not _REFERENCE.search(queue):
                     raw_prompt, queue = queue, ''
                     if styled_chat:
-                        display_message('你', raw_prompt)
+                        display_message(raw_prompt, user=True)
                 else:
                     if startup_skill_notice_pending:
                         startup_skill_notice_pending = False
@@ -2086,8 +2088,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 continue
                             print('已打开总会话。')
                             for message in messages:
-                                display_message(_history_speaker(message), message['content'],
-                                                markdown=message['role'] != 'user')
+                                display_history_message(message)
                             task_id, opened_history, pending_session_name = None, False, None
                             last_daily_reply, pending_intent = None, None
                             break
@@ -2158,8 +2159,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('对话已压缩。')
                         resume_messages = history['resume_messages']
                     for message in resume_messages:
-                        speaker = _history_speaker(message)
-                        display_message(speaker, message['content'], markdown=message['role'] != 'user')
+                        display_history_message(message)
                     if historical:
                         print(f"执行会话 #{history['session_id']} 已结束，仅可查看。"
                               f"可用 /resume {current_session} 恢复当前会话，"
@@ -2382,8 +2382,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             daily_title, daily_title_loaded = result.get('session_title'), True
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
-                                name = ' '.join(result.get('persona_name', 'Personal AI').translate(_TERMINAL_CONTROLS).split())
-                                display_message(name or 'Personal AI', reply['content'], markdown=True)
+                                display_message(reply['content'])
                                 if 'usage' in result:
                                     last_daily_reply = format_chat_status({
                                         'status': 'daily_reply', 'usage': result['usage'],
