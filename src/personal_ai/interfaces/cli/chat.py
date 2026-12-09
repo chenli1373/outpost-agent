@@ -42,6 +42,7 @@ _CHAT_BACK = frozenset({'先聊聊', '先聊聊，任务暂停', '先聊聊,任�
 _COMMANDS = {
     '/help': '查看命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
+    '/delete': '确认后删除当前会话并回到空白对话',
     '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
@@ -770,6 +771,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 path = f'/runtime/tasks/{task_id}'
                 task = resumed_task if resumed_task is not None else call_api(path)
                 resumed_task = None
+                if task.get('session_deleted_at'):
+                    print('此会话已删除。')
+                    task_id, opened_history, pending_session_name = None, False, None
+                    continue
                 if pending_session_name:
                     if task['mode'] != 'interactive':
                         print('会话名称需要交互任务。')
@@ -1177,6 +1182,42 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     draft = previous_draft
                     composer.history.append('继续')
                     opened_history = False
+                    break
+                if command == '/delete':
+                    if args:
+                        print('请输入 /delete 删除当前会话。')
+                        continue
+                    if task is not None and task['mode'] == 'interactive' and task.get('session_id'):
+                        target = f"/runtime/sessions/{task['session_id']}"
+                        label = f"项目会话 #{task['session_id']}"
+                    elif task is None and workspace_chat:
+                        target = '/daily-chat'
+                        label = '总会话的聊天记录'
+                    else:
+                        print('当前没有可删除的会话。')
+                        continue
+                    confirmation = composer.read(f'确认删除{label}？原始记录会保留。输入 y 确认，回车取消 > ', '', lambda _: [])
+                    if confirmation.strip().lower() != 'y':
+                        draft = previous_draft
+                        continue
+                    try:
+                        call_api(target, method='DELETE')
+                    except HTTPError as error:
+                        print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                        continue
+                    except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
+                        print('未收到删除结果，请用 /resume 核对项目会话是否仍在。' if task else '未收到删除结果，请重新核对聊天状态。')
+                        continue
+                    input_histories.pop(task_id, None)
+                    if task_id is None:
+                        composer.history.clear()
+                    watched_tasks.discard(task_id)
+                    detached_drafts.pop(task_id, None)
+                    if last_progress_task == task_id:
+                        last_progress_task = None
+                    task_id, opened_history, pending_session_name = None, False, None
+                    last_daily_reply, pending_intent = None, None
+                    print('已删除当前会话，已打开空白对话。')
                     break
                 if command == '/clear' or (command == '/new' and not args):
                     if command == '/clear' and args:

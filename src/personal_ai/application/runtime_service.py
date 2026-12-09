@@ -1575,10 +1575,20 @@ class RuntimeService:
             self._schedule(branch, session)
         return RuntimeHandle(branch, session, source_session_id=source_session)
 
+    def delete_interactive(self, session_id):
+        session = self.runtime.session(session_id)
+        task_id = session['task_id']
+        if session['role'] != 'executor':
+            raise KeyError(session_id)
+        if task_id in self._jobs or self.is_compacting(task_id):
+            raise StateConflict('请在当前交互或压缩完成后重试')
+        self.runtime.delete_interactive(task_id, session_id)
+
     def interactive_history(self, session_id):
         session = self.runtime.session(session_id)
         task = self.runtime.task(session['task_id'])
-        if task['mode'] != 'interactive' or session['role'] != 'executor':
+        if (task['mode'] != 'interactive' or session['role'] != 'executor'
+                or task['session_deleted_at'] is not None):
             raise KeyError(session_id)
         current = self.runtime.latest_session(task['id'])
         history = {'task_id': task['id'], 'session_id': session_id, 'current_session_id': current['id'],
@@ -1596,7 +1606,8 @@ class RuntimeService:
 
     def _compactable_task(self, task_id):
         task = self.runtime.task(task_id)
-        if (task['mode'] != 'interactive' or task['status'] not in {'completed', 'context_limit'}
+        if (task['mode'] != 'interactive' or task['session_deleted_at'] is not None
+                or task['status'] not in {'completed', 'context_limit'}
                 or task_id in self._jobs or self.is_compacting(task_id)):
             raise StateConflict('请在当前交互或压缩完成后重试')
         session = self.runtime.latest_session(task_id)

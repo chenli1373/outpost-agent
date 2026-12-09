@@ -37,7 +37,8 @@ class ProactiveChatRecords:
             for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
                                      'max_hours': 'REAL NOT NULL DEFAULT 4',
                                      'pause_reason': "TEXT NOT NULL DEFAULT 'none'",
-                                     'activity_at': 'TEXT', 'activity_revision': 'INTEGER NOT NULL DEFAULT 0'}.items():
+                                     'activity_at': 'TEXT', 'activity_revision': 'INTEGER NOT NULL DEFAULT 0',
+                                     'hidden_through_message_id': 'INTEGER NOT NULL DEFAULT 0'}.items():
                 if name not in columns:
                     db.execute(f'ALTER TABLE proactive_chat_state ADD COLUMN {name} {definition}')
             generation_columns = {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_generations)')}
@@ -257,14 +258,22 @@ class ProactiveChatRecords:
                                     (message_id,)).fetchone()
             return self.store.usage(db, 'daily_chat', generation['id'] if generation else None, reveal=False)
 
+    def delete_conversation(self):
+        with self.store.session() as db:
+            db.execute('''UPDATE proactive_chat_state SET
+                hidden_through_message_id=(SELECT coalesce(max(id), 0) FROM daily_chat_messages),
+                activity_revision=activity_revision+1, updated_at=? WHERE id=1''', (self.clock().isoformat(),))
+
     def message(self, message_id):
         with self.store.session() as db:
-            row = db.execute('SELECT * FROM daily_chat_messages WHERE id=?', (message_id,)).fetchone()
+            row = db.execute('''SELECT * FROM daily_chat_messages WHERE id=? AND id>(
+                SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
     def messages(self, *, limit=None):
         with self.store.session() as db:
+            visible = """SELECT * FROM daily_chat_messages WHERE id>(
+                SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)"""
             if limit is None:
-                return [dict(row) for row in db.execute('SELECT * FROM daily_chat_messages ORDER BY id')]
-            return list(reversed([dict(row) for row in db.execute(
-                'SELECT * FROM daily_chat_messages ORDER BY id DESC LIMIT ?', (limit,))]))
+                return [dict(row) for row in db.execute(visible + ' ORDER BY id')]
+            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', (limit,))]))

@@ -2150,6 +2150,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(404, '未找到该交互会话')
             return runtime_service.interactive_history(session_id)
 
+        @app.delete('/runtime/sessions/{session_id}')
+        async def delete_runtime_session(session_id: Annotated[int, Field(gt=0, le=2**63 - 1)]):
+            runtime_service.delete_interactive(session_id)
+            return {'deleted': True}
+
         @app.put('/runtime/tasks/{task_id}/session-name')
         async def rename_runtime_session(task_id: Annotated[int, Field(gt=0, le=2**63 - 1)],
                                          request: RuntimeSessionName):
@@ -3387,6 +3392,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'messages': proactive.messages(), 'status': proactive.get(),
                 'memory_sharing': {'enabled': memory.sharing('daily-chat', memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
+
+    @app.delete('/daily-chat')
+    async def delete_daily_chat():
+        nonlocal chat_job
+        if daily_reply_lock.locked():
+            raise StateConflict('请等当前聊天回复结束后重试')
+        async with daily_reply_lock:
+            proactive.delete_conversation()
+            if desktop_notifications is not None:
+                desktop_notifications.withdraw_proactive()
+            if chat_job is not None:
+                chat_job.cancel()
+                await asyncio.gather(chat_job, return_exceptions=True)
+                chat_job = None
+        return {'deleted': True}
 
     @app.get('/daily-chat/{message_id}')
     async def daily_chat_message(message_id: int):

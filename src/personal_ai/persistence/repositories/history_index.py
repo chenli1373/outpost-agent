@@ -141,7 +141,7 @@ def search_history_index(store, query='', *, observation_scope=None, project_dig
     terms = search_terms(query)
     if query.strip() and not terms:
         return []
-    clauses, args = ["mode='interactive'"], []
+    clauses, args = ["mode='interactive'", 'session_deleted_at IS NULL'], []
     for name, value in (('observation_scope', observation_scope), ('project_digest', project_digest)):
         if value is not None:
             clauses.append(f'{name}=?')
@@ -183,7 +183,8 @@ def history_index_status(store, *, observation_scope, project_digest):
                                 ELSE i.state END AS state, COUNT(*) AS count
                              FROM runtime_tasks t
                              LEFT JOIN runtime_history_index i ON i.task_id=t.id
-                             WHERE t.mode='interactive' AND t.observation_scope=? AND t.project_digest=?
+                             WHERE t.mode='interactive' AND t.session_deleted_at IS NULL
+                                AND t.observation_scope=? AND t.project_digest=?
                              GROUP BY 1''', (INDEX_VERSION, observation_scope, project_digest)).fetchall()
     counts = dict.fromkeys(('pending', 'ready', 'excluded', 'stale'), 0)
     counts.update({row['state']: row['count'] for row in rows})
