@@ -427,6 +427,11 @@ class RuntimePrompt(BaseModel):
     reference_configuration: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
+class DailyChatSessionChange(BaseModel):
+    action: Literal['new', 'open', 'archive']
+    session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
 class DailyChatPrompt(RuntimePrompt):
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
 
@@ -2110,17 +2115,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             branch_digest: str | None = Query(default=None, pattern=r'^[0-9a-f]{64}$'),
             picker: bool = False,
             include_daily_chat: bool = False,
+            archived: bool = False,
         ):
             project_digests = [sha256(key.encode()).hexdigest() for key in project_key] if project_key is not None else None
             sessions = runtime_service.interactive_sessions(project_digests=project_digests, name=name,
                                                             title_contains=title_contains, worktree_digests=worktree_digest or (),
-                                                            branch_digest=branch_digest, picker=picker)
+                                                            branch_digest=branch_digest, picker=picker, archived=archived)
             if (picker and include_daily_chat and proactive is not None and project_key is None
-                    and not (name or worktree_digest or branch_digest)
-                    and (not title_contains or title_contains in '总会话 闲聊 日常聊天')):
-                if latest := proactive.messages(limit=1):
-                    sessions.insert(0, {'session_id': 'daily-chat', 'title': '总会话', 'status': '闲聊',
-                                        'directory': None, 'updated_at': latest[0]['created_at']})
+                    and not (name or worktree_digest or branch_digest)):
+                for daily in proactive.sessions(archived=archived):
+                    title = daily['title']
+                    if title_contains and title_contains.casefold() not in f'总会话 日常聊天 {title}'.casefold():
+                        continue
+                    sessions.append({'session_id': f"daily-chat:{daily['id']}", 'title': title, 'status': '闲聊',
+                                     'directory': None, 'updated_at': daily['updated_at']})
+                sessions.sort(key=lambda item: datetime.fromisoformat(item['updated_at']).timestamp(), reverse=True)
             return sessions
 
         @app.get('/runtime/sessions/search')
@@ -2163,6 +2172,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def delete_runtime_session(session_id: Annotated[int, Field(gt=0, le=2**63 - 1)]):
             runtime_service.delete_interactive(session_id)
             return {'deleted': True}
+
+        @app.put('/runtime/sessions/{session_id}/archive')
+        async def archive_runtime_session(session_id: Annotated[int, Field(gt=0, le=2**63 - 1)], archived: bool):
+            runtime_service.archive_interactive(session_id, archived)
+            return {'archived': archived}
 
         @app.put('/runtime/tasks/{task_id}/session-name')
         async def rename_runtime_session(task_id: Annotated[int, Field(gt=0, le=2**63 - 1)],
@@ -3393,28 +3407,42 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity}
 
     @app.get('/daily-chat')
-    async def daily_chat_history(limit: int | None = Query(default=None, ge=1, le=100)):
+    async def daily_chat_history(limit: int | None = Query(default=None, ge=1, le=100),
+                                 session_id: int | None = Query(default=None, gt=0, le=2**63 - 1)):
         selection = (model_catalog.selection(model_catalog.default)
                      if model_catalog is not None else native_selection())
         identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
-        return {'messages': proactive.messages(limit=limit), 'status': proactive.get(),
+        return {'messages': proactive.messages(limit=limit, session_id=session_id), 'status': proactive.get(),
                 'memory_sharing': {'enabled': memory.sharing('daily-chat', memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
 
-    @app.delete('/daily-chat')
-    async def delete_daily_chat():
+    async def switch_daily_chat(action, session_id=None):
         nonlocal chat_job
         if daily_reply_lock.locked():
             raise StateConflict('请等当前聊天回复结束后重试')
         async with daily_reply_lock:
-            proactive.delete_conversation()
-            if desktop_notifications is not None:
-                desktop_notifications.withdraw_proactive()
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
+            try:
+                proactive.change_session(action, session_id)
+            except KeyError as error:
+                raise HTTPException(404, '日常会话不存在') from error
+            if desktop_notifications is not None:
+                desktop_notifications.withdraw_proactive()
+
+    @app.put('/daily-chat/session')
+    async def update_daily_chat_session(request: DailyChatSessionChange):
+        if (request.action == 'open') != (request.session_id is not None):
+            raise HTTPException(422, '仅打开会话时指定会话编号')
+        await switch_daily_chat(request.action, request.session_id)
+        return {'updated': True}
+
+    @app.delete('/daily-chat')
+    async def delete_daily_chat():
+        await switch_daily_chat('delete')
         return {'deleted': True}
 
     @app.get('/daily-chat/{message_id}')

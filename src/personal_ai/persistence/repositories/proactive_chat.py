@@ -1,4 +1,4 @@
-"""固定日常会话、主动生成额度及可恢复触发状态。"""
+"""日常会话、主动生成额度及可恢复触发状态。"""
 
 from contextlib import nullcontext
 from datetime import datetime, timedelta
@@ -32,7 +32,12 @@ class ProactiveChatRecords:
                     activity_at TEXT, started_at TEXT NOT NULL, message_id INTEGER,
                     error TEXT
                 );
+                CREATE TABLE IF NOT EXISTS daily_chat_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    archived INTEGER NOT NULL DEFAULT 0
+                );
             ''')
+            db.execute('BEGIN IMMEDIATE')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}
             for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
                                      'max_hours': 'REAL NOT NULL DEFAULT 4',
@@ -46,6 +51,17 @@ class ProactiveChatRecords:
                 db.execute('ALTER TABLE daily_chat_generations ADD COLUMN activity_revision INTEGER NOT NULL DEFAULT 0')
             db.execute('INSERT OR IGNORE INTO proactive_chat_state(id,updated_at) VALUES (1,?)',
                        (self.clock().isoformat(),))
+            if 'session_id' not in columns:
+                db.execute('ALTER TABLE proactive_chat_state ADD COLUMN session_id INTEGER')
+                db.execute('ALTER TABLE proactive_chat_state ADD COLUMN last_message_id INTEGER NOT NULL DEFAULT 0')
+                db.execute('ALTER TABLE daily_chat_messages ADD COLUMN session_id INTEGER REFERENCES daily_chat_sessions(id)')
+                db.execute('UPDATE proactive_chat_state SET last_message_id=(SELECT coalesce(max(id),0) FROM daily_chat_messages)')
+                if db.execute('''SELECT 1 FROM daily_chat_messages WHERE id>(
+                    SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1) LIMIT 1''').fetchone():
+                    session_id = self._active_session(db)
+                    db.execute('''UPDATE daily_chat_messages SET session_id=? WHERE id>(
+                        SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (session_id,))
+            db.execute('CREATE INDEX IF NOT EXISTS daily_chat_message_session ON daily_chat_messages(session_id,id)')
             # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
             db.execute("""UPDATE proactive_chat_state SET paused=1,
                 pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
@@ -150,8 +166,23 @@ class ProactiveChatRecords:
                        (now.isoformat(), now.isoformat(), proactive_only,
                         self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
             if content is not None:
-                db.execute("INSERT INTO daily_chat_messages(role,source,content,created_at) VALUES ('user','user',?,?)",
-                           (content, now.isoformat()))
+                self._append_message(db, 'user', 'user', content, now.isoformat())
+
+    @staticmethod
+    def _active_session(db):
+        session_id = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+        if session_id is None:
+            session_id = db.execute('INSERT INTO daily_chat_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
+            db.execute('UPDATE proactive_chat_state SET session_id=? WHERE id=1', (session_id,))
+        return session_id
+
+    def _append_message(self, db, role, source, content, now):
+        session_id = self._active_session(db)
+        message_id = db.execute('''UPDATE proactive_chat_state SET last_message_id=last_message_id+1
+            WHERE id=1 RETURNING last_message_id''').fetchone()[0]
+        db.execute('INSERT INTO daily_chat_messages(id,role,source,content,created_at,session_id) VALUES (?,?,?,?,?,?)',
+                   (message_id, role, source, content, now, session_id))
+        return message_id
 
     @staticmethod
     def _ready(row, now, count):
@@ -212,8 +243,7 @@ class ProactiveChatRecords:
             if (row is None or row['status'] != 'generating' or state['activity_revision'] != row['activity_revision']
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
-            message_id = db.execute("""INSERT INTO daily_chat_messages(role,source,content,created_at)
-                VALUES ('assistant',?,?,?) RETURNING id""", (row['source'], text, now)).fetchone()[0]
+            message_id = self._append_message(db, 'assistant', row['source'], text, now)
             db.execute("UPDATE daily_chat_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
             proactive = row['source'] == 'proactive'
             same_day = state['daily_date'] == completed_at.date().isoformat()
@@ -258,22 +288,47 @@ class ProactiveChatRecords:
                                     (message_id,)).fetchone()
             return self.store.usage(db, 'daily_chat', generation['id'] if generation else None, reveal=False)
 
-    def delete_conversation(self):
+    def change_session(self, action, session_id=None):
         with self.store.session() as db:
-            db.execute('''UPDATE proactive_chat_state SET
-                hidden_through_message_id=(SELECT coalesce(max(id), 0) FROM daily_chat_messages),
-                activity_revision=activity_revision+1, updated_at=? WHERE id=1''', (self.clock().isoformat(),))
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+            if action == 'open':
+                if db.execute('UPDATE daily_chat_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
+                    raise KeyError(session_id)
+            else:
+                session_id = None
+                if current is not None and action == 'archive':
+                    db.execute('UPDATE daily_chat_sessions SET archived=1 WHERE id=?', (current,))
+                elif current is not None and action == 'delete':
+                    db.execute('PRAGMA secure_delete=ON')
+                    db.execute('''UPDATE daily_chat_generations SET message_id=NULL,error=NULL
+                        WHERE message_id IN (SELECT id FROM daily_chat_messages WHERE session_id=?)''', (current,))
+                    db.execute('DELETE FROM daily_chat_messages WHERE session_id=?', (current,))
+                    db.execute('DELETE FROM daily_chat_sessions WHERE id=?', (current,))
+            db.execute('''UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
+                updated_at=? WHERE id=1''', (session_id, self.clock().isoformat()))
+
+    def delete_conversation(self):
+        self.change_session('delete')
+
+    def sessions(self, *, archived=False):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute('''SELECT s.id, max(m.created_at) AS updated_at,
+                (SELECT substr(content,1,80) FROM daily_chat_messages WHERE session_id=s.id
+                 ORDER BY role!='user',id LIMIT 1) AS title
+                FROM daily_chat_sessions s JOIN daily_chat_messages m ON m.session_id=s.id
+                WHERE s.archived=? GROUP BY s.id ORDER BY updated_at DESC,s.id DESC''', (archived,))]
 
     def message(self, message_id):
         with self.store.session() as db:
-            row = db.execute('''SELECT * FROM daily_chat_messages WHERE id=? AND id>(
-                SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
+            row = db.execute('''SELECT id,role,source,content,created_at FROM daily_chat_messages
+                WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None):
+    def messages(self, *, limit=None, session_id=None):
         with self.store.session() as db:
-            visible = """SELECT * FROM daily_chat_messages WHERE id>(
-                SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)"""
+            visible = """SELECT id,role,source,content,created_at FROM daily_chat_messages
+                WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             if limit is None:
-                return [dict(row) for row in db.execute(visible + ' ORDER BY id')]
-            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', (limit,))]))
+                return [dict(row) for row in db.execute(visible + ' ORDER BY id', (session_id,))]
+            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', (session_id, limit))]))

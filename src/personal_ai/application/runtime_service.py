@@ -1527,10 +1527,10 @@ class RuntimeService:
         return self.runtime.background_tasks(recovery_ids=[item['task_id'] for item in self.background_recoveries()])
 
     def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
-                             worktree_digests=(), branch_digest=None, picker=False):
+                             worktree_digests=(), branch_digest=None, picker=False, archived=False):
         return self.runtime.interactive_sessions(project_digests=project_digests, name=name,
                                                  title_contains=title_contains, worktree_digests=worktree_digests,
-                                                 branch_digest=branch_digest, picker=picker)
+                                                 branch_digest=branch_digest, picker=picker, archived=archived)
 
     def rename_interactive(self, task_id, name):
         if self.runtime.task(task_id)['mode'] != 'interactive':
@@ -1584,6 +1584,15 @@ class RuntimeService:
             raise StateConflict('请在当前交互或压缩完成后重试')
         self.runtime.delete_interactive(task_id, session_id)
 
+    def archive_interactive(self, session_id, archived):
+        session = self.runtime.session(session_id)
+        task_id = session['task_id']
+        if session['role'] != 'executor':
+            raise KeyError(session_id)
+        if task_id in self._jobs or self.is_compacting(task_id):
+            raise StateConflict('请在当前交互或压缩完成后重试')
+        self.runtime.archive_interactive(task_id, session_id, archived)
+
     def interactive_history(self, session_id):
         session = self.runtime.session(session_id)
         task = self.runtime.task(session['task_id'])
@@ -1593,6 +1602,8 @@ class RuntimeService:
         current = self.runtime.latest_session(task['id'])
         history = {'task_id': task['id'], 'session_id': session_id, 'current_session_id': current['id'],
                    'messages': self.runtime.interactive_transcript(task['id'], session_id=session_id)}
+        if task['session_archived']:
+            history['archived'] = True
         if session_id == current['id']:
             compacted = self.runtime.compacted_transcript(session_id)
             if compacted is not None:

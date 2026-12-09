@@ -281,6 +281,9 @@ class RuntimeStore:
             columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tasks)')}
             if 'session_deleted_at' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_deleted_at TEXT')
+            if 'session_archived' not in columns:
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_archived INTEGER NOT NULL DEFAULT 0')
+            db.execute('CREATE TABLE IF NOT EXISTS runtime_retired_ids (kind TEXT PRIMARY KEY, id INTEGER NOT NULL)')
             if 'model_call_limit' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN model_call_limit INTEGER')
             db.execute('CREATE TABLE IF NOT EXISTS runtime_schema_migrations (name TEXT PRIMARY KEY)')
@@ -495,11 +498,13 @@ class RuntimeStore:
         now = _now()
         with (self.store.session() if db is None else nullcontext(db)) as db:
             task_id = db.execute('''INSERT INTO runtime_tasks(
-                                        goal,mode,skill_version,skill_scope,model_call_limit,tool_call_limit,
+                                        id,goal,mode,skill_version,skill_scope,model_call_limit,tool_call_limit,
                                         tool_proposal_limit,context_chars_limit,memory_chars_used,memory_token_estimate,created_at,updated_at,
                                         observation_scope,project_digest,preference_ids,notify_completion,previous_task_id,
                                         model_selection,worktree_location,session_name)
-                                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                                    VALUES ((SELECT max(coalesce((SELECT max(id) FROM runtime_tasks),0),
+                                                        coalesce((SELECT id FROM runtime_retired_ids WHERE kind='task'),0))+1),
+                                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
                                  (goal, mode, skill_version, skill_scope, model_call_limit, tool_call_limit,
                                   tool_proposal_limit, context_chars_limit, memory_chars_used, memory_token_estimate, now, now, observation_scope,
                                   sha256(project_key.encode()).hexdigest() if project_key else None,
@@ -827,7 +832,7 @@ class RuntimeStore:
                 FROM runtime_project_sessions AS p JOIN runtime_tasks AS t ON t.id=p.task_id
                 JOIN runtime_sessions AS s ON s.id=(SELECT id FROM runtime_sessions
                     WHERE task_id=t.id AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1)
-                WHERE p.directory=? AND t.session_deleted_at IS NULL AND (NOT ? OR EXISTS(SELECT 1 FROM runtime_events e
+                WHERE p.directory=? AND t.session_deleted_at IS NULL AND t.session_archived=0 AND (NOT ? OR EXISTS(SELECT 1 FROM runtime_events e
                     WHERE e.task_id=t.id AND e.type='project_progress_started'))
                 ORDER BY t.updated_at DESC,t.id DESC LIMIT 20''', (directory, progress_only))
             return [dict(row) for row in rows]
@@ -2513,8 +2518,10 @@ class RuntimeStore:
                     (task_id, attempt),
                 ).fetchone()
             session_id = db.execute('''INSERT INTO runtime_sessions(
-                                       task_id,attempt,attempt_id,role,created_at,updated_at)
-                                       VALUES (?,?,?,?,?,?) RETURNING id''',
+                                       id,task_id,attempt,attempt_id,role,created_at,updated_at)
+                                       VALUES ((SELECT max(coalesce((SELECT max(id) FROM runtime_sessions),0),
+                                                           coalesce((SELECT id FROM runtime_retired_ids WHERE kind='session'),0))+1),
+                                               ?,?,?,?,?,?) RETURNING id''',
                                     (task_id, attempt, attempt_row['id'], role, now, now)).fetchone()[0]
             self._event(db, task_id, session_id, 'session_started', {
                 'role': role, 'attempt': attempt, 'attempt_id': attempt_row['id'],
@@ -2758,26 +2765,63 @@ class RuntimeStore:
                 raise KeyError(session_id)
             return dict(row)
 
-    def delete_interactive(self, task_id, session_id):
+    def _session_for_change(self, db, task_id, session_id):
+        task = db.execute("SELECT status,session_deleted_at FROM runtime_tasks WHERE id=? AND mode='interactive'",
+                          (task_id,)).fetchone()
+        if task is None or task['session_deleted_at'] is not None:
+            raise KeyError(session_id)
+        current = db.execute("""SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor'
+                             ORDER BY attempt DESC,id DESC LIMIT 1""", (task_id,)).fetchone()
+        if current is None or current['id'] != session_id:
+            raise StateConflict('会话已切换，请重新打开后再操作')
+        if (task['status'] in {'running', 'paused', 'awaiting_user'}
+                or db.execute('SELECT 1 FROM runtime_project_schedules WHERE task_id=? AND remaining>0',
+                              (task_id,)).fetchone()):
+            raise StateConflict('请先结束当前任务，并取消仍在生效的定时跟进')
+
+    def archive_interactive(self, task_id, session_id, archived):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            task = db.execute("SELECT status,session_deleted_at FROM runtime_tasks WHERE id=? AND mode='interactive'",
-                              (task_id,)).fetchone()
-            if task is None:
-                raise KeyError(session_id)
-            current = db.execute("""SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor'
-                                 ORDER BY attempt DESC,id DESC LIMIT 1""", (task_id,)).fetchone()
-            if current is None or current['id'] != session_id:
-                raise StateConflict('会话已切换，请重新打开后再删除')
-            if task['session_deleted_at'] is not None:
-                return
-            if (task['status'] in {'running', 'paused', 'awaiting_user'}
-                    or db.execute("SELECT 1 FROM runtime_project_schedules WHERE task_id=? AND remaining>0",
-                                  (task_id,)).fetchone()):
-                raise StateConflict('请先结束当前任务，并取消仍在生效的定时跟进')
-            db.execute('UPDATE runtime_tasks SET session_deleted_at=? WHERE id=?', (_now(), task_id))
-            db.execute('DELETE FROM runtime_history_index WHERE task_id=?', (task_id,))
-            self._event(db, task_id, session_id, 'session_deleted', {})
+            self._session_for_change(db, task_id, session_id)
+            db.execute('UPDATE runtime_tasks SET session_archived=? WHERE id=?', (archived, task_id))
+
+    def delete_interactive(self, task_id, session_id):
+        with self.store.session() as db:
+            db.execute('PRAGMA secure_delete=ON')
+            db.execute('BEGIN IMMEDIATE')
+            self._session_for_change(db, task_id, session_id)
+            self.purge_interactive(db, [task_id])
+
+    @staticmethod
+    def purge_interactive(db, task_ids):
+        # Remove task-owned rows in foreign-key order.
+        ids = json.dumps(task_ids)
+        tasks = 'SELECT value FROM json_each(?)'
+        sessions = f'SELECT id FROM runtime_sessions WHERE task_id IN ({tasks})'
+        artifacts = f'SELECT id FROM runtime_artifacts WHERE task_id IN ({tasks})'
+        tools = f'SELECT id FROM runtime_tool_calls WHERE task_id IN ({tasks})'
+        messages = f'SELECT id FROM runtime_messages WHERE session_id IN ({sessions})'
+        for kind, table in (('task', 'runtime_tasks'), ('session', 'runtime_sessions')):
+            db.execute(f'''INSERT INTO runtime_retired_ids(kind,id) VALUES (?,(SELECT coalesce(max(id),0) FROM {table}))
+                           ON CONFLICT(kind) DO UPDATE SET id=max(id,excluded.id)''', (kind,))
+        db.execute(f'UPDATE runtime_tasks SET previous_task_id=NULL WHERE previous_task_id IN ({tasks})', (ids,))
+        for key, selection, tables in (
+            ('artifact_id', artifacts, ('runtime_file_review_comparisons', 'runtime_file_reviews', 'runtime_file_snapshots',
+                                        'runtime_reply_reviews', 'runtime_script_snapshots', 'runtime_edit_snapshots')),
+            ('tool_record_id', tools, ('runtime_edit_previews', 'runtime_read_evidence', 'runtime_script_inputs',
+                                      'runtime_script_workspaces', 'runtime_script_environments')),
+            ('message_id', messages, ('runtime_hook_context_files',)),
+            ('session_id', sessions, ('runtime_output_continuations', 'runtime_context_views')),
+            ('task_id', tasks, ('runtime_context_checkpoints', 'runtime_events', 'runtime_artifacts',
+                               'runtime_tool_calls', 'runtime_model_calls', 'runtime_task_classifications',
+                               'runtime_permissions', 'runtime_script_runtime_bindings', 'runtime_history_index',
+                               'runtime_project_read_roots', 'runtime_project_schedules', 'runtime_project_sessions')),
+            ('session_id', sessions, ('runtime_messages',)),
+            ('task_id', tasks, ('runtime_sessions', 'runtime_attempts')),
+            ('id', tasks, ('runtime_tasks',)),
+        ):
+            for table in tables:
+                db.execute(f'DELETE FROM {table} WHERE {key} IN ({selection})', (ids,))
 
     def rename_interactive(self, task_id, name):
         with self.store.session() as db:
@@ -2787,7 +2831,7 @@ class RuntimeStore:
                 raise KeyError(task_id)
 
     def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
-                             worktree_digests=(), branch_digest=None, picker=False):
+                             worktree_digests=(), branch_digest=None, picker=False, archived=False):
         project_filter = json.dumps(project_digests) if project_digests is not None else None
         worktree_filter = json.dumps(worktree_digests) if worktree_digests else None
         with self.store.session() as db:
@@ -2801,14 +2845,14 @@ class RuntimeStore:
                     SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                     ORDER BY attempt DESC, id DESC LIMIT 1
                 ) LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
-                WHERE t.mode='interactive' AND t.session_deleted_at IS NULL AND ((? IS NULL AND ? IS NULL)
+                WHERE t.mode='interactive' AND t.session_deleted_at IS NULL AND t.session_archived=? AND ((? IS NULL AND ? IS NULL)
                   OR t.project_digest IN (SELECT value FROM json_each(?))
                   OR json_extract(t.worktree_location, '$.root_digest') IN (SELECT value FROM json_each(?)))
                   AND (? IS NULL OR t.session_name=?)
                   AND (? IS NULL OR instr(lower(coalesce(t.session_name, substr(t.goal, 1, 100))), lower(?)) > 0)
                   AND (? IS NULL OR json_extract(t.worktree_location, '$.branch_digest')=?)
                 ORDER BY t.updated_at DESC, t.id DESC LIMIT ?
-            ''', (project_filter, worktree_filter, project_filter, worktree_filter,
+            ''', (archived, project_filter, worktree_filter, project_filter, worktree_filter,
                   name, name, title_contains, title_contains, branch_digest, branch_digest, -1 if picker else 20))
             results = [dict(row) | {'chat_detached': bool(row['chat_detached'])} for row in rows]
             if not picker:
@@ -2839,7 +2883,7 @@ class RuntimeStore:
                            SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='user_message'
                        ) THEN 'first_prompt' END) AS pending_action
                 FROM runtime_tasks AS t LEFT JOIN json_each(?) AS p ON p.key=CAST(t.id AS TEXT)
-                WHERE t.session_deleted_at IS NULL AND (t.mode='background' OR EXISTS (
+                WHERE t.session_deleted_at IS NULL AND t.session_archived=0 AND (t.mode='background' OR EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                 )) ORDER BY (p.value IS NOT NULL) DESC, t.updated_at DESC, t.id DESC LIMIT 20
             ''', (json.dumps(pending),))]
@@ -2928,7 +2972,7 @@ class RuntimeStore:
         if query.strip() and not terms:
             return []
         with self.store.session() as db:
-            clauses = ["t.mode='interactive'", 't.session_deleted_at IS NULL',
+            clauses = ["t.mode='interactive'", 't.session_deleted_at IS NULL', 't.session_archived=0',
                        "s.role='executor'", "m.role IN ('user','assistant')"]
             args = []
             if observation_scope is not None:

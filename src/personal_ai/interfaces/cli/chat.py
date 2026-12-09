@@ -45,6 +45,7 @@ _CHAT_BACK = frozenset({'先聊聊', '先聊聊，任务暂停', '先聊聊,任�
 _COMMANDS = {
     '/help': '查找命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
+    '/archive': '归档当前会话，可在 /resume --archived 恢复',
     '/delete': '确认后删除当前会话并回到空白对话',
     '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
@@ -538,9 +539,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         return True
 
     def preview_session(session_id):
-        daily = session_id == 'daily-chat'
+        daily = str(session_id).startswith('daily-chat:')
         try:
-            history = call_api('/daily-chat?limit=6' if daily else f'/runtime/sessions/{session_id}')
+            history = call_api(f'/daily-chat?limit=6&session_id={session_id.split(":", 1)[1]}' if daily else f'/runtime/sessions/{session_id}')
         except _LOOKUP_ERRORS as error:
             if isinstance(error, HTTPError) and error.code not in (404, 429) and not 500 <= error.code < 600:
                 raise
@@ -560,7 +561,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 pass
 
     def pick_session(sessions, *, filter_term=None, worktrees=False, git_branch=False, plain_search=False,
-                     full_screen=False, notice=''):
+                     full_screen=False, notice='', archived=False):
         interactive = composer.available
 
         def label(item):
@@ -594,7 +595,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         escape_hint = 'Esc 清除搜索' if filter_term else 'Esc 关闭列表'
 
         def directory_label(item):
-            return '日常聊天' if item['session_id'] == 'daily-chat' else item.get('directory')
+            return '日常聊天' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
 
         if full_screen:
             groups = {}
@@ -610,11 +611,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def render_page(index, number, size):
             nonlocal start
-            title = f'恢复会话  {index + 1 if sessions else 0}/{len(sessions)}'
+            title = f'{"已归档" if archived else "恢复会话"}  {index + 1 if sessions else 0}/{len(sessions)}'
             if filter_term:
                 title += f'  搜索 {filter_term}'
             keys = f'↑↓ 选择   Enter 打开   空格预览   / 搜索   {escape_hint}'
-            filters = 'Ctrl+R 重命名   Ctrl+A 切换目录范围'
+            filters = 'Ctrl+G 切换已归档   Ctrl+R 重命名   Ctrl+A 切换目录范围'
             if worktrees:
                 filters += '   Ctrl+W 工作树'
             if git_branch:
@@ -655,7 +656,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
                           'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断'}.get(item['status'], item['status'])
                 selected = row == index
-                identifier = '' if item['session_id'] == 'daily-chat' else f"#{item['session_id']}  "
+                identifier = '' if str(item['session_id']).startswith('daily-chat:') else f"#{item['session_id']}  "
                 text = f"{'›' if selected else ' '} {identifier}{timestamp}  {status}{badge}  {item['title']}"
                 lines.append(('7' if selected else '', text))
             if not lines:
@@ -700,6 +701,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             return '/' if filter_term else None
                         if key == 'eof':
                             return None
+                        if full_screen and key == 'detach':
+                            return 'toggle_archive'
                         if (key == 'all_projects' or (key == 'all_worktrees' and worktrees)
                                 or (key == 'current_branch' and git_branch)):
                             return key
@@ -752,7 +755,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             if key in ('preview', ('text', ' ')):
                 preview_session(item['session_id'])
                 continue
-            if item['session_id'] == 'daily-chat':
+            if str(item['session_id']).startswith('daily-chat:'):
                 notice = '总会话使用固定名称。'
                 continue
             name = composer.read('新会话名称，留空取消 > ', '', lambda _: [])
@@ -799,11 +802,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 sessions = fetch(query)
             selection = pick_session(sessions, filter_term=query.get('title_contains'),
                                      worktrees=can_expand_worktrees, git_branch=bool(branch_digest), plain_search=plain_search,
-                                     full_screen=full_screen, notice=notice)
+                                     full_screen=full_screen, notice=notice, archived=bool(query.get('archived')))
             next_scope = scope
-            if selection in ('all_projects', 'all_worktrees'):
+            if selection == 'toggle_archive':
+                next_query = query.copy()
+                if not next_query.pop('archived', None):
+                    next_query['archived'] = 'true'
+                notice = ''
+            elif selection in ('all_projects', 'all_worktrees'):
                 previous_filter = {key: value for key, value in query.items()
-                                   if key in ('name', 'title_contains', 'branch_digest')}
+                                   if key in ('name', 'title_contains', 'branch_digest', 'archived')}
                 next_scope = None if selection == scope else selection
                 scope_query = {'all_projects': {}, 'all_worktrees': worktree_query, None: project_query}[next_scope]
                 next_query = scope_query | previous_filter
@@ -1298,9 +1306,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     composer.history.append('继续')
                     opened_history = False
                     break
-                if command == '/delete':
+                if command in ('/delete', '/archive'):
+                    deleting = command == '/delete'
+                    verb = '删除' if deleting else '归档'
                     if args:
-                        print('请输入 /delete 删除当前会话。')
+                        print(f'请输入 {command} {verb}当前会话。')
                         continue
                     if task is not None and task['mode'] == 'interactive' and task.get('session_id'):
                         target = f"/runtime/sessions/{task['session_id']}"
@@ -1309,19 +1319,25 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         target = '/daily-chat'
                         label = '总会话的聊天记录'
                     else:
-                        print('当前没有可删除的会话。')
+                        print(f'当前没有可{verb}的会话。')
                         continue
-                    confirmation = composer.read(f'确认删除{label}？原始记录会保留。输入 y 确认，回车取消 > ', '', lambda _: [])
-                    if confirmation.strip().lower() != 'y':
-                        draft = previous_draft
-                        continue
+                    if deleting:
+                        confirmation = composer.read(f'确认删除{label}？输入 y 确认，回车取消 > ', '', lambda _: [])
+                        if confirmation.strip().lower() != 'y':
+                            draft = previous_draft
+                            continue
                     try:
-                        call_api(target, method='DELETE')
+                        if deleting:
+                            call_api(target, method='DELETE')
+                        elif task is None:
+                            call_api('/daily-chat/session', method='PUT', body={'action': 'archive'})
+                        else:
+                            call_api(target + '/archive?archived=true', method='PUT')
                     except HTTPError as error:
                         print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                         continue
                     except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
-                        print('未收到删除结果，请用 /resume 核对项目会话是否仍在。' if task else '未收到删除结果，请重新核对聊天状态。')
+                        print(f'未收到{verb}结果，请用 /resume 核对会话。')
                         continue
                     input_histories.pop(task_id, None)
                     if task_id is None:
@@ -1334,7 +1350,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     last_daily_reply, pending_intent = None, None
                     if styled_chat:
                         print('\x1b[2J\x1b[H', end='')
-                    print('已删除当前会话，已打开空白对话。')
+                    print(f'已{verb}当前会话，已打开空白对话。')
                     break
                 if command == '/clear' or (command == '/new' and not args):
                     if command == '/clear' and args:
@@ -1347,10 +1363,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             continue
                         pending_session_name = None
                     elif command == '/new':
+                        if workspace_chat:
+                            try:
+                                call_api('/daily-chat/session', method='PUT', body={'action': 'new'})
+                            except HTTPError as error:
+                                print(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                                continue
+                            except _LOOKUP_ERRORS:
+                                print('未收到新建会话结果，请重试 /new。')
+                                continue
+                            last_daily_reply, pending_intent = None, None
                         pending_session_name = None
                     elif task is not None:
                         pending_session_name = task.get('session_name')
                     task_id, opened_history = None, False
+                    if styled_chat and command == '/new':
+                        print('\x1b[2J\x1b[H', end='')
                     print('已打开空白对话。')
                     break
                 if command == '/help' and not args:
@@ -1925,21 +1953,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if command == '/resume':
                     choice = args[0] if args else None
-                    explicit_startup_target = startup_resume and choice not in (None, '--all', '--worktrees')
+                    explicit_startup_target = startup_resume and choice not in (None, '--all', '--worktrees', '--archived')
                     branch = None
                     selected_startup_session = False
                     picker_scope = None
                     worktree_query = None
                     full_screen = (not startup_resume and composer.available and os.environ.get('TERM') != 'dumb'
-                                   and choice in (None, '--all', '--worktrees'))
+                                   and choice in (None, '--all', '--worktrees', '--archived'))
                     try:
-                        if choice in (None, '--all', '--worktrees'):
+                        if choice in (None, '--all', '--worktrees', '--archived'):
                             use_default_picker = choice is None and not open_latest and composer.available
                             query = {'project_key': [session_project]} if choice is None and session_project else {}
                             if choice is None and not open_latest and not composer.available:
                                 query = default_picker_query()
                             if choice == '--all' or (full_screen and choice is None):
                                 picker_scope, query = 'all_projects', {}
+                            if choice == '--archived':
+                                picker_scope, query = 'all_projects', {'archived': 'true'}
                             if choice == '--worktrees':
                                 picker_scope = 'all_worktrees'
                                 worktree_query = query = _worktree_query(directory_project or str(Path.cwd()))
@@ -1961,7 +1991,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             if open_latest:
                                 choice = str(sessions[0]['session_id'])
                         elif workspace_chat and not startup_resume and choice == '总会话':
-                            choice = 'daily-chat'
+                            rows = call_api('/runtime/sessions?picker=true&include_daily_chat=true')
+                            choice = next((row['session_id'] for row in rows if str(row['session_id']).startswith('daily-chat:')), None)
+                            if choice is None:
+                                print('总会话暂无聊天记录。')
+                                continue
                         elif not (choice.isascii() and choice.isdecimal()):
                             if len(choice) > 200:
                                 print('会话名称最多 200 个字符。')
@@ -2000,7 +2034,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 draft = previous_draft
                                 continue
                         selected_startup_session = startup_resume
-                        if choice == 'daily-chat':
+                        if choice.startswith('daily-chat:'):
+                            daily_id = int(choice.split(':', 1)[1])
+                            call_api('/daily-chat/session', method='PUT', body={'action': 'open', 'session_id': daily_id})
                             messages = call_api('/daily-chat')['messages']
                             if not messages:
                                 print('总会话暂无聊天记录。')
@@ -2011,7 +2047,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 display_message(_history_speaker(message), message['content'],
                                                 markdown=message['role'] != 'user')
                             task_id, opened_history, pending_session_name = None, False, None
-                            pending_intent = None
+                            last_daily_reply, pending_intent = None, None
                             break
                         if not choice.isascii() or not choice.isdecimal() or len(choice) > 19:
                             print('请输入有效的会话 ID。')
@@ -2020,6 +2056,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             draft = previous_draft
                             continue
                         history = call_api(f'/runtime/sessions/{choice}')
+                        if history.get('archived') and not (startup_resume and fork_session):
+                            call_api(f'/runtime/sessions/{choice}/archive?archived=false', method='PUT')
                         startup_fork = startup_resume and fork_session
                         if open_latest:
                             source_task = call_api(f"/runtime/tasks/{history['task_id']}")
