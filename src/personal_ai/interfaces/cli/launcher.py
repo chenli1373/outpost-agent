@@ -111,6 +111,9 @@ def main(root, argv=(), *, development=False):
                 print(f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}', flush=True)
             else:
                 service_flags = ['--persona-file', str(root / 'persona.json')]
+            model_config = root / 'models.json'
+            if model_config.exists() or model_config.is_symlink():
+                service_flags.extend(('--model-config', str(model_config)))
             fd = listener.fileno()
             service = subprocess.Popen(
                 [sys.executable, '-P', '-m', 'personal_ai', *options, 'serve',

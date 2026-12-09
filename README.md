@@ -47,7 +47,26 @@ ln -s "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 输入 `/model` 打开模型选择列表。用上下方向键选择、回车确认、Esc 取消。也可以直接输入 `/model <别名>`。
 
-第三方中转站的模型可以在 `.env` 中用 `RELAY_MODEL_2`、`RELAY_MODEL_3` 等逐个登记，重启 Outpost 后出现在 `/model`。填入当前 Key 有权使用的实际请求模型 ID。总会话的闲聊支持同一端点内切换，主动聊天仍用服务默认模型。
+Outpost 启动时读取安装目录下的 `models.json`。在 `default` 中填默认别名，在 `models` 中按别名登记端点、实际请求的模型 ID 和 Token 额度。`credential_env` 填 `.env` 里的凭据变量名。把 Key 保存在 `.env`，只登记这个 Key 有权使用的模型。修改后重启 Outpost。
+
+```json
+{
+  "default": "relay",
+  "models": {
+    "relay": {
+      "endpoint": "relay",
+      "base_url": "https://relay.example/v1",
+      "protocol": "openai-responses",
+      "credential_env": "RELAY_API_KEY",
+      "model": "model-id",
+      "context_window": 262144,
+      "max_output_tokens": 8192
+    }
+  }
+}
+```
+
+安装目录里没有 `models.json` 时，Outpost 读取 `.env` 中的原有模型设置，包括 `RELAY_MODEL_2`、`RELAY_MODEL_3` 等。总会话的闲聊支持同一端点内切换，主动聊天使用服务默认模型。
 
 安装目录下的 `persona.json` 是当前全局人格。保存文件后，新会话和日常聊天会直接读取，已有任务沿用创建时的人格。文件缺失时，Outpost 用最近保存的人格生成文件。已读取到的变更会加入历史，回滚会把选中的版本写回文件。开发验收默认使用隔离状态目录中的人格文件。
 

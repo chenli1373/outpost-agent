@@ -111,7 +111,12 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
         (tmp_path / '.venv').symlink_to(Path(sys.prefix), target_is_directory=True)
         (tmp_path / '.env').write_text(
             f'DEEPSEEK_API_KEY=fixture\nDEEPSEEK_BASE_URL=http://127.0.0.1:{provider.server_port}/v1\n'
-            'DEEPSEEK_MODEL=deepseek-flash\nPERSONAL_AI_DEFAULT_MODEL=deepseek\n')
+            'DEEPSEEK_MODEL=legacy-env-model\nPERSONAL_AI_DEFAULT_MODEL=deepseek\n')
+        (tmp_path / 'models.json').write_text(json.dumps({'default': 'deepseek', 'models': {'deepseek': {
+            'endpoint': 'deepseek', 'base_url': f'http://127.0.0.1:{provider.server_port}/v1',
+            'protocol': 'openai-completions', 'credential_env': 'DEEPSEEK_API_KEY',
+            'model': 'deepseek-flash', 'context_window': 32000, 'max_output_tokens': 1024,
+        }}}))
         env = {k: v for k, v in os.environ.items() if not (k.endswith('_API_KEY') or k.startswith('PERSONAL_AI_'))}
         env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), PYTHONUNBUFFERED='1')
         daily_env = dict(env, PYTHONPATH=str(repo / 'src'), DEEPSEEK_API_KEY='fixture',
