@@ -8,12 +8,14 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext as _no_lock
 from uuid import uuid4
 
 from ..adapters.git_worktrees import git_worktrees, is_git_marker
 from ..persistence.database import StateConflict
 from . import identity as identities
+from .github import github_skill
+from .install_directory import InstallDirectory
 from .loader import SkillFormatError, parse
 from .package import MAX_FILE_BYTES, PackageFile, SkillPackage, read_package
 from .path_scope import skill_path_patterns
@@ -65,8 +67,9 @@ def _invocation_metadata(metadata, markdown=''):
 
 
 class SkillLibrary:
-    def __init__(self, store):
+    def __init__(self, store, install_root=None):
         self.store = store
+        self.install_directory = InstallDirectory(install_root) if install_root is not None else None
         initialize_version_tables(store)
         with store.session() as db:
             db.executescript('''
@@ -167,6 +170,97 @@ class SkillLibrary:
                           SELECT version,source,created_at FROM skill_installations''')
             self._migrate_installed_files(db)
 
+    @staticmethod
+    def _shared_locator(source):
+        if source['kind'] == 'github':
+            return ':'.join((source['repository'], source['path'], source['name']))
+        return source['install_path']
+
+    @staticmethod
+    def _legacy_github_identity(db, package, source):
+        if source['kind'] != 'github' or not source.get('install_path'):
+            return None
+        rows = db.execute("""SELECT DISTINCT l.* FROM skill_library l
+            JOIN skill_installations i ON i.skill_id=l.id
+            JOIN skill_install_sources a ON a.version=i.version
+            WHERE l.category='external' AND l.source_kind='github' AND i.digest=?
+              AND json_extract(a.source,'$.install_path') IS NULL
+              AND lower(json_extract(a.source,'$.repository'))=? AND json_extract(a.source,'$.path')=?""",
+            (package.digest, source['repository'], source['path'])).fetchall()
+        return rows[0] if len(rows) == 1 else None
+
+    def _register_shared(self, package, source, alias=None):
+        locator = self._shared_locator(source)
+        name = source['name']
+        with self.store.session() as db:
+            matches = db.execute('SELECT alias,source_kind,source_locator FROM skill_library').fetchall()
+            legacy = self._legacy_github_identity(db, package, source)
+        identity = next((row for row in matches if (row['source_kind'], row['source_locator'])
+                         == (source['kind'], locator)), None)
+        occupied = {row['alias'] for row in matches} | {'skill-installer', 'find-skills'}
+        if alias is None and identity is None and legacy is None:
+            preferred = source.get('alias') or name
+            if isinstance(preferred, str) and preferred not in occupied and _SKILL_ALIAS.fullmatch(preferred):
+                alias = preferred
+            else:
+                repo = source.get('repository', '').replace('/', '--')
+                owner = repo.split('--', 1)[0]
+                suffix = sha256(locator.encode()).hexdigest()[:8]
+                alternatives = (f'{owner}-{name}'[:100], f'{repo}-{name}'[:100], f'{name[:90]}-{suffix}')
+                alias = next((value for value in alternatives if value not in occupied and _SKILL_ALIAS.fullmatch(value)), None)
+                if alias is None:
+                    raise StateConflict('无法分配唯一 Skill 别名，请指定别名')
+        return self._register(package, source, locator, name, category='external', alias=alias)
+
+    def _current_shared(self):
+        directory = self.install_directory
+        if directory is None or not directory.root.exists():
+            return {}
+        with directory.locked():
+            with self.store.session() as db:
+                rows = db.execute("""SELECT DISTINCT i.digest,a.source FROM skill_install_sources a
+                    JOIN skill_installations i ON i.version=a.version JOIN skill_library l ON l.id=i.skill_id
+                    WHERE l.category='external' AND l.removed_at IS NULL
+                      AND json_extract(a.source,'$.kind')='github'
+                      AND json_extract(a.source,'$.install_path') IS NULL""").fetchall()
+            previous_sources = {}
+            for row in rows:
+                source = json.loads(row['source'])
+                previous_sources.setdefault(row['digest'], {})[source.get('repository'), source.get('path')] = source
+            directory.migrate_flat(self._register_shared,
+                                   {digest: list(sources.values()) for digest, sources in previous_sources.items()})
+            current = {}
+            for _, package, source in directory.entries():
+                key = source['kind'], self._shared_locator(source)
+                try:
+                    current[key] = self._register_shared(package, source)['version']
+                except StateConflict:
+                    continue
+            return current
+
+    def inspect_github(self, repository, ref='HEAD'):
+        source, candidates, _, _ = github_skill(repository, ref=ref)
+        return source | {'skills': candidates}
+
+    def install_github(self, repository, skill, ref='HEAD', alias=None):
+        if self.install_directory is None:
+            raise StateConflict('请先配置用户级 Skill 安装目录')
+        source, candidates, selected, package = github_skill(repository, skill=skill, ref=ref)
+        with self.install_directory.locked():
+            return self.install_directory.publish(source, candidates, selected, package,
+                register=lambda package, source: self._register_shared(package, source, alias), alias=alias)
+
+    def _visible_versions(self, items, current, *, pinned=False):
+        if self.install_directory is None or not items:
+            return items
+        with self.store.session() as db:
+            rows = {row['version']: (row['source_kind'], row['source_locator']) for row in db.execute(
+                'SELECT i.version,l.source_kind,l.source_locator FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id '
+                'WHERE i.version IN (SELECT value FROM json_each(?))', (json.dumps([item['version'] for item in items]),))}
+        return [item for item in items if (key := rows.get(item['version'])) is None
+                or key[0] not in {'filesystem', 'github'}
+                or key in current and (pinned or current[key] == item['version'])]
+
     def seed_product_builtins(self):
         """产品启动专用；来源及目录不由 API 请求提供。"""
         root = Path(__file__).parent / 'builtins'
@@ -202,6 +296,18 @@ class SkillLibrary:
 
     def uninstall(self, version):
         """移出可用安装库；保留版本、来源、验收和任务快照。"""
+        return self._change_installation(version, restore=False)
+
+    def restore(self, version):
+        return self._change_installation(version, restore=True)
+
+    def _change_installation(self, version, *, restore):
+        item = self.detail(version)
+        directory = self.install_directory if item['source'].get('install_path') else None
+        with directory.locked() if directory else _no_lock():
+            return self._restore(version, directory) if restore else self._uninstall(version, directory)
+
+    def _uninstall(self, version, directory):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             item = self._detail(db, version)
@@ -211,6 +317,8 @@ class SkillLibrary:
                 raise StateConflict('产品内置 Skill 不可由普通管理入口卸载')
             if db.execute('SELECT 1 FROM installed_skill_bindings WHERE skill_id=?', (item['skill_id'],)).fetchone():
                 raise StateConflict('Skill 仍有项目绑定，请明确停用相应项目后再卸载')
+            if directory and item['removed_at'] is None:
+                directory.archive(item['source'])
             changed = db.execute('UPDATE skill_library SET removed_at=CURRENT_TIMESTAMP WHERE id=? AND removed_at IS NULL',
                                  (item['skill_id'],)).rowcount
             db.execute('''UPDATE installed_skill_revision_policies SET enabled=0,revision=revision+1
@@ -218,7 +326,7 @@ class SkillLibrary:
             self._sync_named_path(db, item['alias'], None)
             return {'skill_id': item['skill_id'], 'removed': True, 'changed': bool(changed)}
 
-    def restore(self, version):
+    def _restore(self, version, directory):
         """恢复卸载的身份及原验收状态，不恢复任何项目绑定。"""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -231,6 +339,8 @@ class SkillLibrary:
                                   (item['skill_id'],)).fetchall()
             for installed in versions:
                 self._snapshot(db, installed['version'], installed['digest'])
+            if directory and item['removed_at'] is not None:
+                directory.archive(item['source'], restore=True)
             changed = db.execute('UPDATE skill_library SET removed_at=NULL WHERE id=? AND removed_at IS NOT NULL',
                                  (item['skill_id'],)).rowcount
             self._sync_default_path(db, item['alias'])
@@ -238,8 +348,9 @@ class SkillLibrary:
 
     def require_available(self, version):
         item = self.detail(version)
-        if item['removed_at'] is not None:
-            raise StateConflict('Skill 已卸载；历史快照仅用于已有任务与追溯')
+        if item['removed_at'] is not None or (item['source'].get('install_path') and self.install_directory
+                and not self._visible_versions([item], self._current_shared(), pinned=True)):
+            raise StateConflict('Skill 已卸载或安装文件不可用；历史快照仅用于已有任务与追溯')
         return item
 
     def bindings(self, project_key):
@@ -294,16 +405,18 @@ class SkillLibrary:
 
     def callable_versions(self, project_key=None):
         """普通安装的默认版本可显式选择；项目固定版本优先，RSI 候选不混入。"""
+        current = self._current_shared()
         with self.store.session() as db:
             rows = self._default_versions(db)
-        choices = {row['alias']: dict(row) for row in rows}
+        choices = {row['alias']: row for row in self._visible_versions([dict(row) for row in rows], current)}
         if project_key:
-            for item in self.bindings(project_key):
+            for item in self._visible_versions(self.bindings(project_key), current, pinned=True):
                 choices[item['alias']] = {'alias': item['alias'], 'version': item['version']}
         return self._excluding_invocation_flag(list(choices.values()), 'user-invocable', False)
 
     def model_invocable_bindings(self, project_key):
-        return self._excluding_invocation_flag(self.bindings(project_key), 'disable-model-invocation', True)
+        return self._excluding_invocation_flag(self._visible_versions(
+            self.bindings(project_key), self._current_shared(), pinned=True), 'disable-model-invocation', True)
 
     def model_catalog(self, project_key):
         bindings = self.model_invocable_bindings(project_key)
@@ -510,8 +623,9 @@ class SkillLibrary:
         """列出用户级和状态目录中的待导入来源。"""
         root = Path(self.store.path).resolve().parent / 'skill-sources'
         sources = self._discover_source_root(root, 'local-source', issues=issues)
-        personal = self._discover_config_sources(Path.home() / '.personal-ai', 'local-source',
-                                                 issues=issues)
+        personal_root = Path.home() / '.personal-ai'
+        personal = ([] if self.install_directory and self.install_directory.root == personal_root / 'skills' else
+                    self._discover_config_sources(personal_root, 'local-source', issues=issues))
         if personal:
             with self.store.session() as db:
                 rows = db.execute('''SELECT alias, source_locator FROM skill_library
@@ -719,6 +833,8 @@ class SkillLibrary:
             return {}
         with self.store.session() as db:
             rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,l.alias,
+                    json_extract(i.source, '$.install_path') AS install_path,
+                    l.source_kind,
                     CASE WHEN l.source_kind='local' THEN l.source_locator END AS local_source,
                     CASE WHEN json_type(metadata, '$.name')='text'
                          THEN json_extract(metadata, '$.name') END AS declared_name,
@@ -748,6 +864,10 @@ class SkillLibrary:
                         markdown = _first_skill_line(document.markdown)
                         backfill.append((markdown, row['id']))
             item = _invocation_metadata(dict(row), markdown)
+            if row['install_path']:
+                item['install_source'] = row['install_path'] + '/SKILL.md'
+                if row['source_kind'] == 'filesystem':
+                    item['install_source'] += '（来源未知）'
             if row['local_source'] and row['alias'] == 'project-' + sha256(os.fsencode(row['local_source'])).hexdigest():
                 item['storage_alias'] = row['alias']
             if row['local_source']:
@@ -1116,6 +1236,8 @@ class SkillLibrary:
                 os.replace(link, named)
 
     def _with_named_path(self, item):
+        if self.install_directory and (relative := item['source'].get('install_path')):
+            return item | {'skill_path': str(self.install_directory.root / relative / 'SKILL.md')}
         named = Path(self.store.path).resolve().parent / 'skills' / item['alias']
         try:
             if named.is_symlink() and os.readlink(named) == f'../skill-resources/{item["digest"]}' and (named / 'SKILL.md').is_file():
@@ -1151,6 +1273,9 @@ class SkillLibrary:
             db.execute('BEGIN IMMEDIATE')
             identity = db.execute('SELECT * FROM skill_library WHERE source_kind=? AND source_locator=?',
                                   (source['kind'], locator)).fetchone()
+            adopted = identity is None and (identity := self._legacy_github_identity(db, package, source)) is not None
+            if adopted:
+                db.execute('UPDATE skill_library SET source_locator=? WHERE id=?', (locator, identity['id']))
             if identity:
                 if identity['removed_at'] is not None:
                     raise StateConflict('该来源已卸载；请显式恢复历史身份后再安装，不自动恢复')
@@ -1165,11 +1290,14 @@ class SkillLibrary:
                     FROM skill_installations WHERE skill_id=? AND digest=?""",
                                       (skill_id, package.digest)).fetchone()
                 if existing:
+                    if adopted:
+                        db.execute('UPDATE skill_installations SET source=? WHERE version=?',
+                                   (json.dumps(source, ensure_ascii=False), existing['version']))
                     if rules is not None:
                         self._freeze_acceptance_rules(db, existing['version'], existing['status'], rules)
                     db.execute('INSERT OR IGNORE INTO skill_install_sources(version,source) VALUES (?,?)',
                                (existing['version'], json.dumps(source, ensure_ascii=False)))
-                    if source['kind'] == 'local' and existing['kind'] == 'local' and existing['status'] != 'rejected':
+                    if source['kind'] in {'local', 'github', 'filesystem'} and existing['kind'] == source['kind'] and existing['status'] != 'rejected':
                         db.execute('UPDATE skill_library SET local_default_version=? WHERE id=?',
                                    (existing['version'], skill_id))
                     if category != 'builtin':
@@ -1179,7 +1307,8 @@ class SkillLibrary:
                     rules = db.execute('SELECT source_path,content,digest FROM skill_acceptance_rules WHERE version=?',
                                        (identity['local_default_version'],)).fetchone()
             else:
-                requested_alias = alias if alias is not None else document.metadata.get('name', default_alias)
+                requested_alias = alias if alias is not None else (default_alias if source['kind'] in {'github', 'filesystem'}
+                                                                  else document.metadata.get('name', default_alias))
                 if not isinstance(requested_alias, str) or not _SKILL_ALIAS.fullmatch(requested_alias):
                     raise StateConflict('Skill 别名须为 1–100 个小写字母、数字、下划线或连字符')
                 if db.execute('SELECT 1 FROM skill_library WHERE alias=?', (requested_alias,)).fetchone():
@@ -1205,7 +1334,7 @@ class SkillLibrary:
                        (version, json.dumps(source, ensure_ascii=False)))
             if rules is not None:
                 self._freeze_acceptance_rules(db, version, 'pending', rules)
-            if source['kind'] == 'local':
+            if source['kind'] in {'local', 'github', 'filesystem'}:
                 db.execute('UPDATE skill_library SET local_default_version=? WHERE id=?', (version, skill_id))
             if category != 'builtin':
                 self._sync_default_path(db, requested_alias)
@@ -1250,6 +1379,7 @@ class SkillLibrary:
             return self._with_named_path(self._detail(db, version))
 
     def list(self, *, include_removed=False):
+        self._current_shared()
         with self.store.session() as db:
             return [self._with_named_path(self._detail(db, row['version'])) for row in
                     db.execute('''SELECT i.version FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id

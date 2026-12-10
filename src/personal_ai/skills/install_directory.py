@@ -1,0 +1,260 @@
+"""共享目录保存当前安装，隐藏目录保存历史包。"""
+
+from contextlib import contextmanager
+from hashlib import sha256
+import fcntl
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from uuid import uuid4
+
+from ..persistence.database import StateConflict
+from .github import NAME, SHA, repository_name
+from .loader import SkillFormatError
+from .package import SkillPackage, read_package
+
+
+def _json(path):
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size <= 2 * 1024 * 1024:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _write_json(path, data):
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _directory(path):
+    return not path.is_symlink() and path.is_dir()
+
+
+class InstallDirectory:
+    def __init__(self, root):
+        self.root = Path(root).expanduser().absolute()
+
+    @contextmanager
+    def locked(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not _directory(self.root):
+            raise StateConflict('Skill 安装根目录不可为符号链接')
+        lock = self.root / '.lock'
+        if lock.is_symlink():
+            raise StateConflict('Skill 安装锁不可为符号链接')
+        with lock.open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            yield
+
+    def _repo(self, source):
+        repository = source['repository']
+        base = repository.replace('/', '--')
+        for path in sorted(self.root.iterdir()):
+            if _directory(path) and _json(path / 'repository.json').get('repository') == repository:
+                return path
+        for name in (base, base + '--' + sha256(source['url'].encode()).hexdigest()[:8]):
+            path = self.root / name
+            if not path.exists() and not path.is_symlink():
+                return path
+        raise StateConflict('GitHub 仓库安装目录被其他来源占用')
+
+    def _inventory(self, repo, source, candidates):
+        installed = []
+        for path in sorted(repo.iterdir()):
+            if path.name.startswith('.') or not _directory(path):
+                continue
+            meta = _json(path / 'provenance.json')
+            if meta.get('repository') == source['repository'] and isinstance(meta.get('name'), str) and isinstance(meta.get('path'), str):
+                installed.append({'name': meta['name'], 'path': meta['path'], 'directory': path.name})
+        _write_json(repo / 'repository.json', {
+            'repository': source['repository'], 'url': source['url'],
+            'owner': source['repository'].split('/')[0], 'name': source['repository'].split('/')[1],
+            'scanned': candidates, 'installed': installed,
+        })
+
+    def _archive(self, directory):
+        parent = directory.parent / '.archive'
+        parent.mkdir(mode=0o700, exist_ok=True)
+        if not _directory(parent):
+            raise StateConflict('Skill 归档目录不可为符号链接')
+        return parent / (directory.name + '--' + uuid4().hex)
+
+    def publish(self, source, candidates, selected, package, *, register, alias=None):
+        repo = self._repo(source)
+        existing = _directory(repo)
+        directory = repo / selected['name']
+        for child in sorted(repo.iterdir()) if existing else ():
+            if _directory(child) and not child.name.startswith('.'):
+                meta = _json(child / 'provenance.json')
+                if meta.get('repository') == source['repository'] and meta.get('path') == selected['path'] and meta.get('name') == selected['name']:
+                    directory = child
+                    break
+        else:
+            if directory.exists() or directory.is_symlink():
+                suffix = sha256((selected['path'] + ':' + selected['name']).encode()).hexdigest()[:8]
+                directory = repo / (selected['name'] + '--' + suffix)
+                if directory.exists() or directory.is_symlink():
+                    raise StateConflict('Skill 安装目录被其他来源占用')
+        scanned_before = _json(repo / 'repository.json').get('scanned', [])
+        meta = source | selected | {'content_sha256': package.digest,
+                                   'install_path': directory.relative_to(self.root).as_posix()}
+        previous_alias = _json(directory / 'provenance.json').get('alias') if _directory(directory) else None
+        if alias or previous_alias:
+            meta['alias'] = alias or previous_alias
+        with TemporaryDirectory(prefix='.prepare-', dir=self.root) as temp:
+            staged = Path(temp) / directory.name
+            staged.mkdir()
+            for item in package.files:
+                target = staged / item.path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(item.content)
+            _write_json(staged / 'provenance.json', meta)
+            previous = None
+            if _directory(directory):
+                current = next((entry for entry in self.entries() if entry[0] == directory), None)
+                if current and current[1].digest == package.digest and current[2].get('commit') == meta['commit'] and current[2].get('alias') == meta.get('alias'):
+                    return register(package, meta)
+                previous = self._archive(directory)
+            repo.mkdir(mode=0o700, exist_ok=True)
+            if previous:
+                directory.rename(previous)
+            try:
+                staged.rename(directory)
+                self._inventory(repo, source, candidates)
+                return register(package, meta)
+            except Exception:
+                if directory.exists():
+                    directory.rename(staged)
+                if previous:
+                    previous.rename(directory)
+                if existing:
+                    self._inventory(repo, source, scanned_before)
+                else:
+                    (repo / 'repository.json').unlink(missing_ok=True)
+                    repo.rmdir()
+                raise
+
+    def paths(self):
+        if not _directory(self.root):
+            return
+        for outer in sorted(self.root.iterdir()):
+            if not _directory(outer) or outer.name.startswith('.'):
+                continue
+            if _json(outer / 'repository.json'):
+                yield from (child for child in sorted(outer.iterdir())
+                            if not child.name.startswith('.') and _directory(child))
+            else:
+                yield outer
+
+    @staticmethod
+    def _read(directory):
+        package = read_package(directory)
+        meta = _json(directory / 'provenance.json')
+        return package, meta
+
+    def migrate_flat(self, register, previous_sources):
+        for directory in list(self.paths()):
+            if directory.parent != self.root:
+                continue
+            try:
+                package, meta = self._read(directory)
+                if not meta.get('repository'):
+                    recorded = previous_sources.get(package.digest, ())
+                    if len(recorded) != 1:
+                        continue
+                    meta = recorded[0]
+                repository = repository_name(meta['repository'])
+                path, commit = meta['path'], meta['commit']
+                name = package.document.metadata.get('name', directory.name)
+                if not SHA.fullmatch(commit) or not NAME.fullmatch(name) or not isinstance(path, str) or not path:
+                    continue
+                url = f'https://github.com/{repository}'
+                if meta.get('url', url) != url:
+                    continue
+                source = meta | {'kind': 'github', 'repository': repository, 'url': url}
+                selected = {'name': name, 'path': path}
+                repo = self._repo(source)
+                if (repo / name).exists() or (repo / name).is_symlink():
+                    continue
+                package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
+                original = self._archive(directory)
+                directory.rename(original)
+                try:
+                    scanned = _json(repo / 'repository.json').get('scanned', [])
+                    self.publish(source, [*scanned, selected] if selected not in scanned else scanned,
+                                 selected, package, register=register)
+                except Exception:
+                    original.rename(directory)
+                    raise
+            except (OSError, KeyError, TypeError, AttributeError, SkillFormatError, StateConflict):
+                continue
+
+    def entries(self):
+        for directory in self.paths():
+            relative = directory.relative_to(self.root).as_posix()
+            try:
+                package, meta = self._read(directory)
+                if meta.get('kind') == 'github' and directory.parent != self.root:
+                    repo = repository_name(meta['repository'])
+                    if (_json(directory.parent / 'repository.json').get('repository') != repo
+                            or meta.get('url') != f'https://github.com/{repo}'
+                            or not isinstance(meta.get('path'), str) or not NAME.fullmatch(meta['name'])):
+                        continue
+                    package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
+                    if meta.get('content_sha256') != package.digest:
+                        continue
+                    meta = meta | {'install_path': relative}
+                elif directory.parent == self.root:
+                    name = package.document.metadata.get('name', directory.name)
+                    if not isinstance(name, str) or not NAME.fullmatch(name):
+                        continue
+                    meta = {'kind': 'filesystem', 'name': name, 'install_path': relative,
+                            'content_sha256': package.digest}
+                else:
+                    continue
+                yield directory, package, meta
+            except (OSError, KeyError, TypeError, AttributeError, SkillFormatError, StateConflict):
+                continue
+
+    def archive(self, source, *, restore=False):
+        relative = Path(source['install_path'])
+        if relative.is_absolute() or '..' in relative.parts:
+            raise StateConflict('Skill 安装路径无效')
+        current = self.root / relative
+        if not _directory(current.parent):
+            raise StateConflict('Skill 安装父目录不可用')
+        if restore:
+            archive = current.parent / '.archive'
+            if not _directory(archive) or current.exists() or current.is_symlink():
+                raise StateConflict('Skill 归档不可恢复或当前路径已被占用')
+            candidates = sorted(archive.glob(current.name + '--*'), key=lambda p: p.stat().st_mtime, reverse=True)
+            for path in candidates:
+                try:
+                    if not _directory(path):
+                        continue
+                    package, meta = self._read(path)
+                    if source['kind'] == 'github':
+                        if any(meta.get(key) != source[key] for key in ('repository', 'name', 'path')):
+                            continue
+                        package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
+                    if package.digest == source['content_sha256']:
+                        path.rename(current)
+                        break
+                except SkillFormatError:
+                    continue
+            else:
+                raise StateConflict('找不到可恢复的 Skill 归档版本')
+        elif _directory(current):
+            current.rename(self._archive(current))
+        if source['kind'] == 'github':
+            self._inventory(current.parent, source, _json(current.parent / 'repository.json').get('scanned', []))

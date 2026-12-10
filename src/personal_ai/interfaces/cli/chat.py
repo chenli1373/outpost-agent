@@ -394,11 +394,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         finally:
             next_skill_check = monotonic() + _SKILL_REFRESH_SECONDS
         choices = skill_choices(skills)
-        available_skills = {alias: argument_hint(skill) for alias, skill in skill_menu(choices)}
+        available_skills = {alias: completion_label(skill) for alias, skill in skill_menu(choices)}
         return choices
 
     def argument_hint(skill):
         return ' '.join(skill.get('argument-hint', '').translate(_TERMINAL_CONTROLS).split())[:120]
+
+    def completion_label(skill):
+        if source := skill.get('install_source'):
+            description = skill.get('description', '')
+            return ' · '.join(' '.join(value.translate(_TERMINAL_CONTROLS).split())
+                              for value in (argument_hint(skill), description, source) if value)
+        return argument_hint(skill)
 
     def skill_menu(choices):
         named_versions = {skill['version'] for alias, skill in choices.items()
@@ -2130,6 +2137,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if description := skill.get('description'):
                             description = ' '.join(description.split()).replace('<', '&lt;').replace('>', '&gt;')
                             label += '  ' + description
+                        if source := skill.get('install_source'):
+                            label += '  来源 ' + ' '.join(source.translate(_TERMINAL_CONTROLS).split())
                         label = label.translate(_TERMINAL_CONTROLS)
                         if command == '/skills' and styled_chat and skill.get('scope') not in _SKILL_SOURCE_SCOPES:
                             picker_rows.append((alias, label.replace('\n', ' ').replace('\t', ' ')))

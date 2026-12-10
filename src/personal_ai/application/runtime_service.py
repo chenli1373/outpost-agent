@@ -10,6 +10,8 @@ from typing import Callable
 from unicodedata import category
 
 from ..adapters.pi.model import PiModelAdapter
+from ..capabilities.network import NetworkGateway, WEB_FETCH_TOOL
+from ..capabilities.registry import ToolRegistry
 from ..artifacts.exports import export_runtime_artifact
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR,
                                render_runtime_skill, runtime_preference_prompt, runtime_skill_prompt,
@@ -670,6 +672,9 @@ class RuntimeService:
                  policy.replay_edits) = replay_files
 
             management_registry = None
+            if permission is not None and 'network.read' in permission.capabilities:
+                management_registry = ToolRegistry()
+                management_registry.register(WEB_FETCH_TOOL)
             if self.skill_management is not None:
                 requests = self.skill_management.requests(task_id)
                 installer = task['skill_scope'] == 'installed' and self.skill_management.is_installer(task['skill_version'])
@@ -680,7 +685,8 @@ class RuntimeService:
                         raise StateConflict('Skill 管理需要受控工具 Runtime')
                     policy.skill_management_request_ids = frozenset(item['id'] for item in requests if item['status'] in {'authorized', 'succeeded'})
                     gateway = self.skill_management.gateway(task_id, fallback=gateway)
-                    management_registry = ToolRegistry()
+                    if management_registry is None:
+                        management_registry = ToolRegistry()
                     if requests:
                         management_registry.register(MANAGEMENT_TOOL)
                     if installer:

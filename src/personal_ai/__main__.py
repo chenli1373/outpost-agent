@@ -58,6 +58,7 @@ def main(argv=None):
     serve.add_argument('--quiet-desktop', action='store_true', help='关闭本地桌面通知')
     serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
     serve.add_argument('--work-rules-root', type=Path, help=argparse.SUPPRESS)
+    serve.add_argument('--skill-install-root', type=Path, help='共享外部 Skill 安装目录')
     serve.add_argument('--persona-file', type=Path, help='当前全局人格 JSON 的路径，默认在状态目录内')
     serve.add_argument('--launch-directory', type=Path, help=argparse.SUPPRESS)
     serve.add_argument('--mcp-replay-config', type=Path)
@@ -142,6 +143,13 @@ def main(argv=None):
     install.add_argument('--personal', action='store_true', help='明确登记为自己创建的 Skill')
     install.add_argument('--alias', help='为同名 Skill 指定唯一调用别名')
     install.add_argument('--rules', type=Path, help='同时冻结个人 Skill 的验收规则文件')
+    github_inspect = sub.add_parser('inspect-github-skill', help='扫描公开 GitHub 仓库的 Skill 候选')
+    github_install = sub.add_parser('install-github-skill', help='安装公开 GitHub 仓库中的指定 Skill')
+    for command in (github_inspect, github_install):
+        command.add_argument('repository', help='GitHub 仓库根链接或 owner/repo')
+        command.add_argument('--ref', default='HEAD', help='分支、标签或提交号')
+    github_install.add_argument('skill', help='候选 Skill 名称或仓库内目录')
+    github_install.add_argument('--alias', help='指定唯一调用别名')
     fork = sub.add_parser('fork-personal-skill', help='明确将外部版本复制为独立个人候选，不替换项目绑定')
     fork.add_argument('version')
     fork.add_argument('--alias', required=True, help='新个人 Skill 的唯一别名')
@@ -620,6 +628,8 @@ def main(argv=None):
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
                          work_rules_root=args.work_rules_root, launch_directory=args.launch_directory,
                          project_archive_root=output_root, persona_file=args.persona_file,
+                         skill_install_root=args.skill_install_root or os.environ.get('PERSONAL_AI_SKILL_INSTALL_ROOT')
+                         or Path.home() / '.personal-ai' / 'skills',
                          desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop))
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
@@ -865,6 +875,13 @@ def main(argv=None):
                     'alias': args.alias}
             if args.rules is not None:
                 body['rules_path'] = str(args.rules.expanduser().absolute())
+        case 'inspect-github-skill' | 'install-github-skill':
+            method, path, timeout = 'POST', '/skill-library/github', 90
+            body = {'repository': args.repository, 'ref': args.ref}
+            if args.command == 'inspect-github-skill':
+                path += '/inspect'
+            else:
+                body.update(skill=args.skill, alias=args.alias)
         case 'fork-personal-skill':
             method, path = 'POST', '/skill-library/' + parse.quote(args.version, safe='') + '/personal-fork'
             body = {'alias': args.alias}
@@ -1225,7 +1242,7 @@ def main(argv=None):
             ):
                 lookup = shell_join((*prefix, 'installed-skill-bindings', args.project_key))
                 sys.exit(f'项目 Skill 绑定提交结果未确认，请先查询该项目绑定，不要重复提交。\n{lookup}')
-            if args.command in ('install-skill', 'fork-personal-skill', 'confirm-skill-trial', 'attach-skill-rules', 'uninstall-skill', 'restore-installed-skill') and (
+            if args.command in ('install-skill', 'install-github-skill', 'fork-personal-skill', 'confirm-skill-trial', 'attach-skill-rules', 'uninstall-skill', 'restore-installed-skill') and (
                 not isinstance(failure, url_error.HTTPError)
                 or failure.code == 429 or 500 <= failure.code < 600
             ):

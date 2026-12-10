@@ -85,6 +85,7 @@ from ...policy.models import Policy
 from ...policy.permissions import PermissionBroker
 from ...policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
 from ...capabilities import ToolRegistry
+from ...capabilities.network import NetworkGateway
 from ...policy.approvals import ConfirmationResolution
 from ...observability.diagnostics import doctor
 
@@ -320,10 +321,21 @@ class InstallLocalSkill(BaseModel):
     rules_path: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
+class GitHubSkillSource(BaseModel):
+    model_config = {'extra': 'forbid'}
+    repository: str = Field(min_length=3, max_length=250)
+    ref: str = Field(default='HEAD', min_length=1, max_length=200)
+
+
+class InstallGitHubSkill(GitHubSkillSource):
+    skill: str = Field(min_length=1, max_length=1024)
+    alias: str | None = Field(default=None, min_length=1, max_length=100)
+
+
 class SkillManagementAuthorization(BaseModel):
     model_config = {'extra': 'forbid'}
     proposal_id: str | None = None
-    operation: Literal['install_local', 'list', 'detail',
+    operation: Literal['install_local', 'install_github', 'inspect_github', 'list', 'detail',
                        'bindings', 'bind', 'unbind', 'rollback_binding', 'uninstall', 'restore',
                        'fork_personal', 'attach_acceptance_rules']
     arguments: dict
@@ -600,7 +612,7 @@ class PersonaBindingRequest(BaseModel):
 
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
                context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
-               work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None):
+               work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None, skill_install_root=None):
     registered_mcp_tools = frozenset(f'mcp:{spec.name}:{tool}' for spec in mcp_registry.list() if spec.replay_mounts
                                      for tool, _ in spec.tool_risks) if mcp_registry is not None else frozenset()
     active: dict[int, asyncio.Task] = {}
@@ -1675,7 +1687,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             for inbox, workflow in workflows.items():
                 store.configure_inbox(inbox, workflow.name)
                 skill_sets[inbox] = SkillVersions(store, workflow.skill_baseline)
-            skill_library = SkillLibrary(store)
+            skill_library = SkillLibrary(store, skill_install_root)
             package_candidates = PackageCandidates(skill_library)
             package_candidates.recover_executions()
             skill_library.seed_product_builtins()
@@ -1834,7 +1846,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         "permission_factory": PermissionBroker,
                     }
                 runtime_service = RuntimeService(
-                    runtime_store, lambda: create_model_adapter(runner), model_adapter_factory=create_selected_adapter,
+                    runtime_store, lambda: create_model_adapter(runner), gateway_factory=NetworkGateway,
+                    model_adapter_factory=create_selected_adapter,
                     skill_resolver=resolve_runtime_skill, skill_resources=skill_library.runtime_resources, skill_management=SkillManagement(skill_library),
                     model_skill_resolver=resolve_model_skill, model_budget_factory=probe_selected_budget,
                     execution_slots=auxiliary, notify_scheduler=wake.set,
@@ -2299,7 +2312,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             reserved = {*sources, *(entry['alias'] for entry in products)}
             choices.extend({'alias': ('installed:' + item['alias']) if item['alias'] in reserved else item['alias'],
                             'version': item['version'], 'scope': 'installed'}
-                           for item in skill_library.callable_versions(project_key))
+                           for item in await asyncio.to_thread(skill_library.callable_versions, project_key))
             discovered = await asyncio.to_thread(skill_library.discover_local_sources)
             project_choices = []
             if project_key:
@@ -3257,9 +3270,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     or capability in {'artifact.edit', 'artifact.write'} and request.write_roots is not None
                     and request.read_files is None
                     or capability == 'shell.command' and not (set(scope) - {'skill_scripts'})
+                    or capability == 'network.read' and not (set(scope) - {'initial'})
                 )
                 if not valid_scope or request.expires_at > datetime.now(timezone.utc) + timedelta(minutes=30):
-                    raise HTTPException(422, '首次授权须指定一个原生工具及相应范围，有效期最长 30 分钟')
+                    raise HTTPException(422, '首次授权须指定一个工具及相应范围，有效期最长 30 分钟')
                 scope['initial'] = True
             try:
                 changed = await runtime_service.authorize(
@@ -5130,6 +5144,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/installed-skill-bindings/disable')
     async def disable_installed_skill(request: InstalledSkillBinding):
         return await asyncio.to_thread(skill_library.unbind, request.project_key, request.version)
+
+    @app.post('/skill-library/github/inspect')
+    async def inspect_github_skill(request: GitHubSkillSource):
+        return await asyncio.to_thread(skill_library.inspect_github, **request.model_dump())
+
+    @app.post('/skill-library/github', status_code=201)
+    async def install_github_skill(request: InstallGitHubSkill):
+        return await asyncio.to_thread(skill_library.install_github, **request.model_dump())
 
     @app.post('/skill-library/local', status_code=201)
     async def install_local_skill(request: InstallLocalSkill):

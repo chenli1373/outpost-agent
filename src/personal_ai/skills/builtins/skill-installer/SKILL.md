@@ -32,7 +32,7 @@ description: 使用统一的 Personal AI Skill 安装与管理入口，发现、
 
 仅咨询时回答问题，不登记安装提案。收到系统提供的已授权请求编号后，使用 `skill_manage` 执行固定请求；不能自行改变参数。结果未知时提示 `/skill-manage status` 查询原请求，不创建新提案重放。
 
-当前版本的 Agent 只能导入本地目录。用户提供远程链接时，请其提供已准备好的本地 Skill 目录。
+公开 GitHub 仓库使用 `install_github`，arguments 包含 repository（仓库根链接或 owner/repo）、skill（明确指定的候选名称或仓库内目录），可选 ref 和 alias。需要先列出候选时，用 `inspect_github` 提议读取仓库，arguments 包含 repository 和可选 ref。授权后由程序扫描仓库并返回候选及提交号。用户选择后，优先把该提交号填入安装提案的 ref。
 
 ## 已安装 Skill 的管理提案
 

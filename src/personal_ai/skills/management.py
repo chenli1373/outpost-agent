@@ -42,6 +42,8 @@ class SkillManagement:
     @staticmethod
     def validate(operation, arguments):
         required, optional = {
+            'install_github': ({'repository', 'skill'}, {'ref', 'alias'}),
+            'inspect_github': ({'repository'}, {'ref'}),
             'install_local': ({'directory'}, {'personal', 'alias', 'rules_path'}),
             'list': (set(), {'include_removed'}),
             'detail': ({'version'}, set()),
@@ -56,6 +58,12 @@ class SkillManagement:
         }.get(operation, (None, None))
         if required is None or not isinstance(arguments, dict) or not required <= arguments.keys() or arguments.keys() - required - optional:
             raise StateConflict('不支持的管理操作或参数')
+        if operation in {'install_github', 'inspect_github'}:
+            from .github import repository_name
+            repository = arguments['repository']
+            if not isinstance(repository, str) or len(repository) > 250:
+                raise StateConflict('请指定公开 GitHub 仓库')
+            repository_name(repository)
         for key, value in arguments.items():
             if key in {'personal', 'include_removed'}:
                 if type(value) is not bool:
