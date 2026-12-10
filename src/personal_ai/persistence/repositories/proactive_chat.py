@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+import json
 import random
 import time
 
@@ -38,6 +39,8 @@ class ProactiveChatRecords:
                 );
             ''')
             db.execute('BEGIN IMMEDIATE')
+            if 'model_selection' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_sessions)')}:
+                db.execute('ALTER TABLE daily_chat_sessions ADD COLUMN model_selection TEXT')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}
             for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
                                      'max_hours': 'REAL NOT NULL DEFAULT 4',
@@ -288,13 +291,31 @@ class ProactiveChatRecords:
                                     (message_id,)).fetchone()
             return self.store.usage(db, 'daily_chat', generation['id'] if generation else None, reveal=False)
 
-    def change_session(self, action, session_id=None):
+    def session_model(self, session_id=None):
+        with self.store.session() as db:
+            row = db.execute('''SELECT model_selection FROM daily_chat_sessions WHERE id=coalesce(?,
+                (SELECT session_id FROM proactive_chat_state WHERE id=1))''', (session_id,)).fetchone()
+            return json.loads(row[0]) if row is not None and row[0] else None
+
+    def set_session_model(self, selection):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._set_session_model(db, self._active_session(db), selection)
+            db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
+
+    @staticmethod
+    def _set_session_model(db, session_id, selection):
+        db.execute('UPDATE daily_chat_sessions SET model_selection=? WHERE id=?', (json.dumps(selection), session_id))
+
+    def change_session(self, action, session_id=None, *, selection=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if action == 'open':
                 if db.execute('UPDATE daily_chat_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
                     raise KeyError(session_id)
+                if selection is not None:
+                    self._set_session_model(db, session_id, selection)
             else:
                 session_id = None
                 if current is not None and action == 'archive':

@@ -35,8 +35,11 @@ _MOCHA = '#f38ba8 #eba0ac #fab387 #f9e2af #a6e3a1 #94e2d5 #74c7ec #89b4fa #b4bef
 _LATTE = '#d20f39 #e64553 #fe640b #df8e1d #40a02b #179299 #209fb5 #1e66f5 #7287fd #8839ef #7c7f93'
 
 
-def print_terminal_block(text, *, flush=False):
-    print(indent(text.strip('\n'), '  '), end='\n\n', flush=flush)
+def print_terminal_block(text, *, flush=False, error=False):
+    block = indent(text.strip('\n'), '  ')
+    if error and sys.stdout.isatty() and 'NO_COLOR' not in os.environ:
+        block = '\x1b[31m' + block + '\x1b[39m'
+    print(block, end='\n\n', flush=flush)
 
 
 class TranscriptHeading(Heading):

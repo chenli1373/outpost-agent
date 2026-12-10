@@ -2756,13 +2756,21 @@ class RuntimeStore:
                                 'worktree_location': json.loads(row['worktree_location']) if row['worktree_location'] else None,
                                 'loaded_skills': self._loaded_skills(db, task_id)}
 
-    def select_model(self, task_id, expected, selection):
+    def select_model(self, task_id, expected, selection, *, restoring=False, api_changed=False):
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if restoring and self.store.active_multiturn_replay(db, task_id):
+                return False
+            if api_changed and db.execute('SELECT 1 FROM runtime_project_schedules WHERE task_id=? AND remaining>0',
+                                          (task_id,)).fetchone():
+                raise StateConflict('请先取消原 API 上的定时跟进，再恢复会话')
             row = db.execute('''UPDATE runtime_tasks SET model_selection=?,context_chars_used=NULL,
                                     context_chars_limit=NULL,updated_at=?
-                                WHERE id=? AND mode='interactive' AND status='completed' AND model_selection IS ?
+                                WHERE id=? AND mode='interactive' AND session_deleted_at IS NULL
+                                AND (status='completed' OR (? AND status IN ('interrupted','context_limit')))
+                                AND model_selection IS ?
                                 RETURNING id''', (json.dumps(selection), _now(), task_id,
-                                                  json.dumps(expected) if expected else None)).fetchone()
+                                                  restoring, json.dumps(expected) if expected else None)).fetchone()
             if row is None:
                 return False
             self._event(db, task_id, None, 'model_selected', selection)

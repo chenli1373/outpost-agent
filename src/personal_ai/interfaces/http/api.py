@@ -1628,6 +1628,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             wake.clear()
 
     registered_model_limits = {}
+    model_connections = {}
+
+    def connection_id(profile):
+        return sha256(json.dumps(profile.endpoint_config).encode()).hexdigest()
+
+    def remember_model_connection(db, profile):
+        configuration = profile.fingerprint
+        identity = connection_id(profile)
+        db.execute('INSERT OR IGNORE INTO cli_model_connections VALUES(?,?)', (configuration, identity))
+        model_connections[configuration] = identity
 
     def load_registered_models():
         if model_catalog is None:
@@ -1636,11 +1646,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         with store.session() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS registered_cli_models (
                 alias TEXT PRIMARY KEY, profile TEXT NOT NULL, limits TEXT NOT NULL)""")
+            db.execute('CREATE TABLE IF NOT EXISTS cli_model_connections (configuration TEXT PRIMARY KEY, connection TEXT NOT NULL)')
+            model_connections.update(db.execute('SELECT configuration,connection FROM cli_model_connections'))
             for row in db.execute('SELECT alias,profile,limits FROM registered_cli_models ORDER BY rowid'):
                 profile = ModelProfile.model_validate_json(row['profile'])
                 if (profile.endpoint, profile.endpoint_config) in connections and row['alias'] not in model_catalog.models:
                     model_catalog.models[row['alias']] = profile
                     registered_model_limits[row['alias']] = json.loads(row['limits'])
+                remember_model_connection(db, profile)
+            for profile in model_catalog.models.values():
+                remember_model_connection(db, profile)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -2018,6 +2033,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/model-directory')
         async def register_catalog_model(request: RuntimeModelRegistration, alias: str | None = None, task_id: int | None = None):
             connection, _, cache_key = directory_connection(alias, task_id)
+            return register_model(connection, request, catalog_cache.get(cache_key, {}).get(request.model, {}))
+
+        def register_model(connection, request, metadata):
             if not valid_model_id(request.model):
                 raise HTTPException(422, '模型 ID 不能包含空白或控制字符')
             previous_alias = preferred_model_aliases().get((connection.endpoint, request.model))
@@ -2026,7 +2044,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return model_catalog.selection(previous_alias)
             connection_fields = connection.model_dump(include={'endpoint', 'base_url', 'protocol', 'credential_env'})
             previous_tools = previous.get('manual_tools') if previous else None
-            metadata = catalog_cache.get(cache_key, {}).get(request.model, {}).copy()
+            metadata = metadata.copy()
             if previous and metadata.get('supports_tools') is None:
                 metadata['supports_tools'] = model_catalog.models[previous_alias].supports_tools
             try:
@@ -2046,9 +2064,40 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             with store.session() as db:
                 db.execute('INSERT INTO registered_cli_models(alias,profile,limits) VALUES(?,?,?) ON CONFLICT(alias) DO NOTHING',
                            (alias, profile.model_dump_json(), json.dumps(limits)))
+                remember_model_connection(db, profile)
             model_catalog.models[alias] = profile
             registered_model_limits[alias] = limits
             return model_catalog.selection(alias) | limits
+
+        def session_model_alternatives(saved, *, daily=False):
+            """Return the same model on its saved connection, and whether that API changed."""
+            if saved is None:
+                return None, False
+            old_connection = model_connections.get(saved['configuration'])
+            default = model_catalog.models[model_catalog.default]
+            same_api = []
+            for alias, profile in model_catalog.models.items():
+                if daily and profile.endpoint != default.endpoint:
+                    continue
+                if (profile.fingerprint == saved['configuration']
+                        or old_connection is not None and connection_id(profile) == old_connection):
+                    same_api.append(alias)
+            for alias in sorted(same_api, key=lambda alias: alias != saved['alias']):
+                if model_catalog.models[alias].model == saved['model']:
+                    return model_catalog.selection(alias), False
+            return None, not same_api
+
+        async def first_model_on_default_api():
+            connection, key, _ = directory_connection(None)
+            try:
+                items = await asyncio.to_thread(fetch_models, connection.base_url, connection.protocol, key)
+            except DirectoryUnavailable as error:
+                raise StateConflict(f'API 已更换，暂时无法获取模型列表。{error}') from error
+            if not items:
+                raise StateConflict('API 已更换，但模型列表为空。')
+            name, metadata = next(iter(items.items()))
+            selection = register_model(connection, RuntimeModelRegistration(model=name), metadata)
+            return model_catalog.selection(selection['alias'])
 
         balance_cache = {}
         balance_refreshes = count(1)
@@ -2092,7 +2141,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.get('/runtime/models')
         async def list_runtime_models():
-            return model_options()
+            options = model_options()
+            if model_catalog is not None and (saved := proactive.session_model()) is not None:
+                options['daily_model'] = saved
+            return options
 
         @app.get('/runtime/tasks/{task_id}/models')
         async def list_task_models(task_id: int):
@@ -2110,6 +2162,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('请重新打开使用当前模型配置的会话')
             if selection['endpoint'] != current['endpoint']:
                 raise StateConflict('请在新会话中选择其他 API 端点')
+            return await save_runtime_model(task, selection)
+
+        async def save_runtime_model(task, selection, *, restoring=False, api_changed=False):
+            task_id = task['id']
+            current = task['model_selection']
             if selection == current:
                 return selection
             preferences = set(json.loads(task['preference_ids']))
@@ -2118,13 +2175,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not preferences <= {row['id'] for row in available}:
                     raise StateConflict('当前会话含目标模型尚未获准使用的项目偏好')
             try:
-                await model_catalog.runner(state, current['alias'], workspace=runner.session_cwd).budget(
-                    switch_to=selection['model'])
+                if restoring:
+                    await frozen_runner(selection)[0].budget()
+                else:
+                    await model_catalog.runner(state, current['alias'], workspace=runner.session_cwd).budget(
+                        switch_to=selection['model'])
             except (OSError, ValueError, WorkerError) as error:
                 raise StateConflict('目标模型的本地 Pi 配置不可用，保留原模型') from error
-            if runtime_service.is_compacting(task_id) or not runtime_service.runtime.select_model(task_id, current, selection):
+            if runtime_service.is_compacting(task_id) or not runtime_service.runtime.select_model(
+                    task_id, current, selection, restoring=restoring, api_changed=api_changed):
                 raise StateConflict('会话状态已变化，保留当前模型')
             return selection
+
+        @app.post('/runtime/tasks/{task_id}/restore-model')
+        async def restore_runtime_model(task_id: int):
+            task = runtime_service.runtime.task(task_id)
+            if model_catalog is None or task['mode'] != 'interactive' or task['status'] not in (
+                    'completed', 'interrupted', 'context_limit') or task.get('recovery_required'):
+                raise StateConflict('当前会话状态不能恢复模型')
+            selection, changed = session_model_alternatives(task['model_selection'])
+            if changed:
+                selection = await first_model_on_default_api()
+            if selection is None:
+                raise StateConflict('原 API 已不提供该会话绑定的模型')
+            model_choice(selection['alias'])
+            selection = await save_runtime_model(task, selection, restoring=True, api_changed=changed)
+            return {'model_selection': selection, 'api_changed': changed,
+                    'thinking_level': display_thinking_level(selection)}
 
         @app.get('/runtime/sessions')
         async def list_runtime_sessions(
@@ -2537,6 +2614,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             task = runtime_service.status(task_id) if progress_after is None else runtime_service.status(task_id, after=progress_after)
             if model_catalog is not None:
                 task['usage']['account_balance'] = await model_balance(task.get('model_selection'), refresh=refresh_balance)
+                if (progress_after is None and task['mode'] == 'interactive' and task['status'] in
+                        ('completed', 'interrupted', 'context_limit') and not task.get('recovery_required') and task.get('model_selection')):
+                    saved = task['model_selection']
+                    alias = saved['alias']
+                    if alias not in model_catalog.models or model_catalog.selection(alias) != saved:
+                        task['restore_model'] = True
             task['thinking_level'] = display_thinking_level(task.get('model_selection'))
             if steer_id is not None:
                 task['steering_applied'] = runtime_service.runtime.steering_applied(task_id, steer_id)
@@ -3389,12 +3472,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
+    def daily_model_choice(alias=None):
+        if alias is None and (saved := proactive.session_model()) is not None:
+            selection, _ = session_model_alternatives(saved, daily=True)
+            if selection != saved:
+                raise StateConflict('会话绑定的模型配置已变化，请用 /resume 重新打开会话')
+            alias = saved['alias']
+        choice = model_choice(alias or model_catalog.default)
+        if choice['endpoint'] != model_catalog.models[model_catalog.default].endpoint:
+            raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
+        return choice
+
     async def run_daily_chat(source='proactive', *, model_alias=None):
         selected = runner
         identity = model_id
         selection = native_selection()
         if model_catalog is not None:
-            selection = model_choice(model_alias or model_catalog.default)
+            selection = daily_model_choice(model_alias)
             selected, _ = frozen_runner(selection)
             identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
@@ -3412,7 +3506,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.runtime.has_active_tasks()
             return False
         def validate_chat_model():
-            current = (model_choice(model_alias or model_catalog.default)
+            current = (daily_model_choice(model_alias)
                        if model_catalog is not None else native_selection())
             if current != selection:
                 raise StateConflict('日常聊天模型配置已变化，请重新发送')
@@ -3444,12 +3538,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/daily-chat')
     async def daily_chat_history(limit: int | None = Query(default=None, ge=1, le=100),
                                  session_id: int | None = Query(default=None, gt=0, le=2**63 - 1)):
-        selection = (model_catalog.selection(model_catalog.default)
+        saved = proactive.session_model(session_id)
+        selection = (saved or model_catalog.selection(model_catalog.default)
                      if model_catalog is not None else native_selection())
         identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
         return {'messages': proactive.messages(limit=limit, session_id=session_id), 'status': proactive.get(),
                 'session_title': proactive.current_session_title() if session_id is None else None,
+                'session_model': selection,
                 'memory_sharing': {'enabled': memory.sharing('daily-chat', memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
 
@@ -3458,23 +3554,46 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if daily_reply_lock.locked():
             raise StateConflict('请等当前聊天回复结束后重试')
         async with daily_reply_lock:
+            selection = None
+            changed = False
+            if action == 'open' and model_catalog is not None:
+                saved = proactive.session_model(session_id)
+                if saved is None:
+                    selection = model_choice(model_catalog.default)
+                else:
+                    selection, changed = session_model_alternatives(saved, daily=True)
+                    if changed:
+                        selection = await first_model_on_default_api()
+                    if selection is None:
+                        raise StateConflict('原 API 已不提供该会话绑定的模型')
+                    model_choice(selection['alias'])
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             try:
-                proactive.change_session(action, session_id)
+                proactive.change_session(action, session_id, selection=selection)
             except KeyError as error:
                 raise HTTPException(404, '日常会话不存在') from error
             if desktop_notifications is not None:
                 desktop_notifications.withdraw_proactive()
+            return {'model_selection': selection, 'api_changed': changed} if selection else {}
 
     @app.put('/daily-chat/session')
     async def update_daily_chat_session(request: DailyChatSessionChange):
         if (request.action == 'open') != (request.session_id is not None):
             raise HTTPException(422, '仅打开会话时指定会话编号')
-        await switch_daily_chat(request.action, request.session_id)
-        return {'updated': True}
+        return {'updated': True} | await switch_daily_chat(request.action, request.session_id)
+
+    @app.put('/daily-chat/model')
+    async def change_daily_chat_model(request: RuntimeModelChoice):
+        if daily_reply_lock.locked():
+            raise StateConflict('请等当前聊天回复结束后切换模型')
+        async with daily_reply_lock:
+            selection = daily_model_choice(request.alias)
+            proactive.set_session_model(selection)
+            cancel_proactive_chat()
+            return selection
 
     @app.delete('/daily-chat')
     async def delete_daily_chat():
@@ -3493,11 +3612,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '日常聊天不接受外部材料引用，请通过正式任务入口办理')
-        if request.model_alias is not None:
-            choice = model_choice(request.model_alias)
-            if choice['endpoint'] != model_catalog.selection(model_catalog.default)['endpoint']:
-                raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         async with daily_reply_lock:
+            if model_catalog is not None or request.model_alias is not None:
+                choice = daily_model_choice(request.model_alias)
+                if proactive.session_model() != choice:
+                    proactive.set_session_model(choice)
             proactive.user_activity(content=request.prompt)
             if desktop_notifications is not None:
                 desktop_notifications.withdraw_proactive()
