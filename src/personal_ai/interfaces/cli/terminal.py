@@ -8,10 +8,11 @@ import sys
 import termios
 import tty
 from contextlib import contextmanager
+from itertools import zip_longest
 from textwrap import indent
 from time import monotonic, sleep
 
-from rich.cells import cell_len, set_cell_size
+from rich.cells import cell_len, chop_cells, set_cell_size
 from pygments.token import Comment, Keyword, Name, Number, Operator, String, Token
 from rich.align import Align
 from rich.console import Console
@@ -25,6 +26,7 @@ from rich.theme import Theme
 
 _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
+                b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
                 b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
@@ -94,6 +96,7 @@ class Composer:
         self.palette_checked = False
         self.palette = None
         self.drawn_size = None
+        self.keymap_offset = None
 
     @property
     def available(self):
@@ -107,6 +110,7 @@ class Composer:
         self.history_draft = text
         self.matches = []
         self.dismissed = None
+        self.keymap_offset = None
 
     @contextmanager
     def alternate_screen(self):
@@ -130,6 +134,10 @@ class Composer:
         saved = termios.tcgetattr(fd)
         tty.setcbreak(fd, termios.TCSANOW)
         try:
+            # Keep Enter (CR) distinct from Ctrl+J (LF) in cbreak mode.
+            active = termios.tcgetattr(fd)
+            active[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
+            termios.tcsetattr(fd, termios.TCSANOW, active)
             if self.status is not None and not self.palette_checked:
                 self.read_background(fd)
             print('\x1b[?2004h', end='', flush=True)
@@ -173,7 +181,7 @@ class Composer:
         self.waiting = self.waiting[1:]
         if self.pasting:
             return ('text', self.decoder.decode(byte).replace('\r', '\n'))
-        special = {b'\n': 'enter', b'\r': 'enter', b'\t': 'tab', b'\x7f': 'backspace',
+        special = {b'\n': 'newline', b'\r': 'enter', b'\t': 'tab', b'\x7f': 'backspace',
                    b'\x04': 'eof', b'\x07': 'detach', b'\x12': 'rename', b'\x15': 'clear', b'\x0b': 'clear_tail',
                    b'\x01': 'all_projects', b'\x02': 'current_branch', b'\x16': 'preview', b'\x17': 'all_worktrees'}
         return special.get(byte) or ('text', self.decoder.decode(byte))
@@ -313,13 +321,20 @@ class Composer:
         columns, rows = size
         width = columns - 1
         label = set_cell_size(label, min(cell_len(label), width - 4))
-        text = self.text.replace('\n', '↵').replace('\t', ' ')
-        available = width - cell_len(label)
-        start = self.cursor
-        while start and cell_len(text[start - 1:self.cursor]) < available:
-            start -= 1
-        visual = text[start:self.cursor + available]
-        cursor = cell_len(label) + cell_len(text[start:self.cursor]) + 1
+        indent_width = cell_len(label)
+        available = width - indent_width
+        lines = []
+        cursor_row, cursor_column = 0, indent_width + 1
+        offset = 0
+        for line in self.text.replace('\t', ' ').split('\n'):
+            for part in chop_cells(line, available) or ['']:
+                end = offset + len(part)
+                if offset <= self.cursor <= end:
+                    cursor_row = len(lines)
+                    cursor_column = indent_width + cell_len(part[:self.cursor - offset]) + 1
+                lines.append(part)
+                offset = end
+            offset += 1  # The underlying draft still contains the explicit newline.
         console, code, (background, _) = self.transcript_console(width)
         status_lines = []
         status_row = ''
@@ -331,8 +346,11 @@ class Composer:
             else:
                 status_row = combined
         status_lines.append(status_row)
-        status_lines = status_lines[:min(4, rows - 2 - bool(self.matches) - bool(self.session_status))]
-        hints = self.matches[:min(8, rows - len(status_lines) - 2 - bool(self.session_status))]
+        session_rows = bool(self.session_status)
+        status_lines = status_lines[:min(4, rows - 2 - session_rows)]
+        input_height = min(len(lines), rows // 2, rows - len(status_lines) - session_rows - 1)
+        first_line = min(max(0, cursor_row - input_height + 1), len(lines) - input_height)
+        hints = self.matches[:min(8, rows - len(status_lines) - input_height - session_rows - 1)]
         footer = []
         for index, (candidate, _, *details) in enumerate(hints):
             marker = '›' if index == self.index else ' '
@@ -341,8 +359,14 @@ class Composer:
                 option.append('  ' + ' '.join(details), style='dim')
             footer.append(option)
         footer.extend(Text(line, style='dim') for line in status_lines)
-        footer.append(Text(label + visual, style=background))
-        input_row = rows - bool(self.session_status)
+        if self.keymap_offset is not None:
+            height = rows - len(footer) - input_height - session_rows - 2
+            if height > 0:
+                footer.extend(self.keymap_lines(width, height))
+        input_offset = len(footer)
+        for index, line in enumerate(lines[first_line:first_line + input_height]):
+            prefix = label if index == 0 else ' ' * indent_width
+            footer.append(Text(prefix + line, style=background))
         if self.session_status:
             footer.append(Text(self.session_status, style='dim', overflow='ellipsis'))
         top = rows - len(footer) + 1
@@ -351,8 +375,8 @@ class Composer:
             with console.capture() as capture:
                 self.markdown(console, code, self.preview)
             preview = capture.get().rstrip().splitlines()
-            if len(preview) > top - 2:
-                preview = preview[-(top - 2):]
+        if len(preview) > top - 2:
+            preview = preview[-(top - 2):]
         # Allocate space before drawing, so only empty rows can enter scrollback during redraw.
         # The reply starts at the current transcript cursor and reaches the bottom only when it grows.
         reserve = len(preview) + len(footer)
@@ -363,10 +387,76 @@ class Composer:
                 line.truncate(width, pad=True)
                 console.print(line, end='')
             output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
-        output.append(f'\x1b[{input_row};{cursor}H')
+        output.append(f'\x1b[{top + input_offset + cursor_row - first_line};{cursor_column}H')
         print(''.join(output), end='', flush=True)
         self.footer = True
         self.drawn = True
+
+    def handle_keymap(self, key):
+        if key is None:
+            return False
+        if not self.pasting and not self.text and key == ('text', '?'):
+            self.clear()
+            self.keymap_offset = None if self.keymap_offset is not None else 0
+            return True
+        if self.keymap_offset is None:
+            return False
+        self.clear()
+        if key in ('up', 'down'):
+            self.keymap_offset = max(0, self.keymap_offset + (1 if key == 'down' else -1))
+            return True
+        self.keymap_offset = None
+        return key in ('escape', 'enter')
+
+    def keymap_lines(self, width, height):
+        groups = (
+            ('输入与编辑', (
+                ('Enter', '发送'), ('Ctrl+J', '换行'), ('Alt+Enter', '换行'),
+                ('Tab', '填入补全'), ('Esc', '关闭补全'), ('Backspace', '向前删除'),
+                ('Ctrl+U', '清空草稿'), ('Ctrl+K', '删除后文'),
+                ('@', '引用文件'), ('$', '选择 Skill'),
+            )),
+            ('任务执行中', (
+                ('Enter', '补充本轮'), ('Tab', '排到下轮'),
+                ('Esc', '中断本轮'), ('Ctrl+G', '转入后台'),
+            )),
+            ('会话选择器', (
+                ('Enter', '打开会话'), ('Esc', '返回'), ('Space', '预览会话'),
+                ('Ctrl+V', '预览会话'), ('Ctrl+R', '重命名'), ('Ctrl+A', '项目范围'),
+                ('Ctrl+G', '归档列表'), ('Ctrl+B', '分支筛选'), ('Ctrl+W', '工作树范围'),
+            )),
+            ('退出', (('Ctrl+C', '退出'), ('Ctrl+D', '空草稿退出'))),
+        )
+        sections = []
+        for heading, bindings in groups:
+            key_width = max(cell_len(shortcut) for shortcut, _ in bindings)
+            section = [Text(heading, style='bold')]
+            for shortcut, detail in bindings:
+                padding = ' ' * (key_width - cell_len(shortcut) + 2)
+                section.append(Text.assemble((shortcut, 'cyan'), padding, detail))
+            sections.append(section)
+        widths = [max(line.cell_len for line in section) for section in sections]
+        gap = 2
+        if sum(widths) + gap * (len(sections) - 1) <= width:
+            lines = []
+            for row in zip_longest(*sections, fillvalue=Text()):
+                line = Text()
+                for index, (cell, column_width) in enumerate(zip(row, widths)):
+                    if index:
+                        line.append(' ' * gap)
+                    line.append_text(cell)
+                    line.append(' ' * (column_width - cell.cell_len))
+                lines.append(line)
+        else:
+            lines = [line for section in sections for line in [*section, Text()]]
+            lines.pop()
+        visible = height - 1
+        offset = min(self.keymap_offset, max(0, len(lines) - visible))
+        self.keymap_offset = offset
+        title = Text.assemble(('快捷键', 'bold'), ('  ·  Esc 关闭', 'dim'))
+        if 0 < visible < len(lines):
+            title.append('  ·  可滚动', style='dim')
+        return [title, *lines[offset:offset + visible]]
 
     def choose(self, label, options, selected):
         self.reset()
@@ -418,10 +508,14 @@ class Composer:
                         if matches != self.matches:
                             self.clear()
                             self.matches, self.index = matches, 0
-                    if not self.drawn or (self.status is not None and self.drawn_size != self.size()):
+                    # Drain buffered paste bytes before redrawing the draft.
+                    needs_redraw = not self.drawn or (self.status is not None and self.drawn_size != self.size())
+                    if needs_redraw and not (self.pasting and self.waiting):
                         self.render(label)
                     key = self.key(1 if self.on_idle is not None or self.status is not None else None)
                     if key is None:
+                        continue
+                    if self.command_input and self.status is not None and self.handle_keymap(key):
                         continue
                     if key == 'escape' and cancel_on_escape and not self.pasting:
                         return None

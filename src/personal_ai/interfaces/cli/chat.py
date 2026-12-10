@@ -249,17 +249,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             with composer.active():
                 response = executor.submit(call_api, '/daily-chat', method='POST', body=body, timeout=90)
                 while not response.done():
-                    composer.status = ('等待回复  ·  该消息将在回复结束后发送  ·  Esc 取回草稿' if pending_message
-                                       else '等待回复  ·  回车排队发送')
+                    composer.status = ('等待回复  ·  该消息将在回复结束后发送  ·  Alt+↑ / Esc 取回草稿' if pending_message
+                                       else '等待回复  ·  回车或 Tab 排队发送')
                     if not composer.drawn or composer.drawn_size != composer.size():
                         composer.render('排队中 > ' if pending_message else '待发送 > ')
                     key = composer.key(0.1)
-                    if key is None:
+                    if key is None or composer.handle_keymap(key):
                         continue
                     composer.clear()
-                    if key == 'enter':
+                    if key in ('enter', 'tab'):
                         pending_message = composer.text.strip()
-                    elif key == 'escape':
+                    elif key in ('escape', 'edit_queued'):
                         pending_message = ''
                     else:
                         composer.edit(key)
@@ -1066,6 +1066,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 if styled_chat and (not composer.drawn or composer.drawn_size != composer.size()):
                                     composer.render(label)
                                 key = composer.key(0.25)
+                                if styled_chat and composer.handle_keymap(key):
+                                    key = None
                                 if key is not None or not styled_chat:
                                     composer.clear()
                                 if key == 'detach':
@@ -1156,7 +1158,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                                 composer.reset()
                                     elif key == 'tab':
                                         if queue and not queue_in_composer:
-                                            print('已有一条消息排到下一轮，按 ↑ 可取回。', flush=True)
+                                            print('已有一条消息排到下一轮，按 Alt+↑、Shift+← 或 ↑ 可取回。', flush=True)
                                         else:
                                             queue = text
                                             composer.reset()
@@ -1167,7 +1169,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         queue = text
                                         composer.reset(queue)
                                         queue_in_composer = True
-                                elif key == 'up' and queue:
+                                elif key in ('up', 'edit_queued') and queue:
                                     if not composer.text or queue_in_composer:
                                         composer.reset(queue)
                                         queue = ''
