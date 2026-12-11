@@ -750,8 +750,12 @@ class PiModelAdapter:
         try:
             await asyncio.wait((execution, disconnected), return_when=asyncio.FIRST_COMPLETED)
             if not execution.done():
-                self._runtime.finish_tool_call(record_id, status='unknown' if binding.adapter == 'harness' else 'cancelled', reason='harness_worker_disconnected' if binding.adapter == 'harness' else 'mcp_worker_disconnected',
-                                               side_effect=binding.side_effect)
+                uncertain = binding.adapter == 'harness' and binding.side_effect != 'none'
+                self._runtime.finish_tool_call(
+                    record_id, status='unknown' if uncertain else 'cancelled',
+                    reason='harness_worker_disconnected' if binding.adapter == 'harness' else 'mcp_worker_disconnected',
+                    side_effect=binding.side_effect,
+                )
                 return None
             result = execution.result()
             content = {'status': result.status, 'summary': result.summary}

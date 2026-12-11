@@ -499,6 +499,11 @@ class RuntimeFollowupRequest(RuntimePrompt):
     start_paused: bool = Field(default=False, strict=True)
     project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
     include_git: bool = Field(default=False, strict=True)
+    existing_material_only: bool = Field(default=False, strict=True)
+
+
+class RuntimeOutputContinuation(BaseModel):
+    instruction: str = Field(min_length=1, max_length=4000, pattern=r'\S')
 
 
 class RuntimeProjectAlias(BaseModel):
@@ -3103,9 +3108,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 reference_options['project_rules_choice'] = request.project_rules_choice
             if request.include_git:
                 reference_options['include_git'] = True
+            if request.existing_material_only:
+                reference_options['existing_material_only'] = True
             handle = await runtime_service.followup(task_id, request.prompt, **reference_options)
             if handle is None:
-                raise HTTPException(409, '仅已完成、已中断或确认在上下文预检阶段停止或被模型服务明确拒绝，且尚有模型额度的交互任务可继续追问')
+                raise HTTPException(409, '这条消息未发送。请确认任务状态，原输入仍可编辑。')
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': 'paused' if request.start_paused else 'running',
                     **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
@@ -3364,9 +3371,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/continue-output', status_code=202)
         async def continue_runtime_output(task_id: int,
-            expected_model_call_id: Annotated[int, Query(gt=0, le=2**63 - 1)]):
+            expected_model_call_id: Annotated[int, Query(gt=0, le=2**63 - 1)],
+            request: RuntimeOutputContinuation | None = None):
             require_task_model(task_id)
-            handle = await runtime_service.continue_output(task_id, expected_model_call_id)
+            options = {'instruction': request.instruction} if request is not None else {}
+            handle = await runtime_service.continue_output(task_id, expected_model_call_id, **options)
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': runtime_service.status(task_id)['status']}
 

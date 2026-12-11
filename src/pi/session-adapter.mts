@@ -63,7 +63,7 @@ async function runPrompt(input, model) {
 
   const settled = Promise.withResolvers<void>();
   let initialUserSeen = false;
-  let steering: { id: string, text: string } | undefined;
+  const steering: { id: string, text: string }[] = [];
   const usage = trackUsage();
   const unsubscribe = client.onEvent(event => {
     usage.onEvent(event);
@@ -76,12 +76,12 @@ async function runPrompt(input, model) {
         initialUserSeen = true;
         return;
       }
-      if (!steering) return;
+      if (!steering.length) return;
       const content = event.message.content;
       const text = typeof content === 'string' ? content : content.map(part => part.type === 'text' ? part.text : '').join('');
-      if (text === steering.text) {
-        output({ event: { type: 'steering_applied', id: steering.id } });
-        steering = undefined;
+      if (text === steering[0].text) {
+        const applied = steering.shift()!;
+        output({ event: { type: 'steering_applied', id: applied.id } });
       }
     }
     if (event.type === 'agent_settled') settled.resolve();
@@ -101,19 +101,19 @@ async function runPrompt(input, model) {
       if (typeof request.steer_id !== 'string' || typeof request.steer !== 'string') {
         throw new Error('Unexpected input while Pi is running');
       }
-      if (steering) {
-        output({ steer_rejected: request.steer_id });
-        continue;
-      }
-      steering = { id: request.steer_id, text: request.steer };
+      const entry = { id: request.steer_id, text: request.steer };
+      steering.push(entry);
       try {
-        if (await client.steer(request.steer) !== 'queued') throw new Error('Steering was not queued');
+        if (await client.steer(entry.text) !== 'queued') throw new Error('Steering was not queued');
       } catch {
-        steering = undefined;
-        output({ steer_rejected: request.steer_id });
+        const index = steering.indexOf(entry);
+        if (index !== -1) {
+          steering.splice(index, 1);
+          output({ steer_rejected: entry.id });
+        }
       }
     }
-    if (steering) await client.clearQueue();
+    if (steering.length) await client.clearQueue();
     const last = (await client.getMessages()).at(-1);
     const failure = last?.role === 'assistant' ? providerError(last.stopReason, last.errorMessage) : undefined;
     if (failure) {
@@ -136,6 +136,7 @@ try {
   await client.start();
   await client.setAutoRetry(false);
   await client.setAutoCompaction(false);
+  await client.setSteeringMode('all');
   if (process.env.PERSONAL_AI_THINKING_LEVEL) {
     await client.setThinkingLevel(process.env.PERSONAL_AI_THINKING_LEVEL as 'off' | 'low' | 'high' | 'max');
   }

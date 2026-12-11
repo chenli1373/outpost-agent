@@ -1,4 +1,5 @@
 from builtins import print as plain_print
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -7,31 +8,31 @@ from http.client import IncompleteRead
 import json
 import os
 import re
+import sys
 from shlex import join as shell_join
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from uuid import uuid4
-
-from rich.cells import cell_len, set_cell_size
 
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
 from ...capabilities.network import WEB_FETCH_TOOL
 from ...capabilities.registry import PI_TOOL_BINDINGS
+from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management
-from .status import (format_account_balance, format_chat_activity, format_chat_status, format_context_usage, format_runtime_status,
-                     runtime_status_fields, runtime_status_guidance)
-from .terminal import Composer, print_terminal_block
+from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
+                     format_turn_duration, runtime_status_fields, runtime_status_guidance)
+from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
+from .terminal import Composer, print_terminal_block, session_picker_lines
 
 
 # Model output is text, not terminal control sequences.
-_TERMINAL_CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
 _SKILL_REFRESH_SECONDS = 5
 _LOOKUP_ERRORS = (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError)
 _SKILL_SOURCE_SCOPES = {'local-source', 'project-source'}
@@ -40,6 +41,68 @@ _WORK_TARGET = re.compile(r'^(?:"([^"\n]+)"|(\S+))\s+(\S.*)$', re.DOTALL)
 _PERIODIC_ORDER = re.compile(r'^(?:请)?每(?:隔)?\s*([0-9]{1,6})\s*(秒|分钟|小时|天)(?:自动)?跟进(?:本|当前)?(?:项目)?进度'
                              r'[，, ]*(?:共|持续)\s*([0-9]{1,3})\s*次[。！!]?$')
 _CHAT_BACK = frozenset({'先聊聊', '先聊聊，任务暂停', '先聊聊,任务暂停'})
+_PAUSE_ORDER = re.compile(r'(?:请)?(?:先)?暂停(?:一下|当前任务)?[。！!.]?')
+_CONTINUE_ORDER = re.compile(r'(?:continue|继续|接着做|继续(?:刚才的|当前)任务)[。！!.]?', re.IGNORECASE)
+_CONTINUE_WRITING = re.compile(r'(?:请)?(?:继续写|接着写|续写)(?:[，,:：][ \t]*(?P<instruction>\S[\s\S]*))?[。！!.]?')
+_EXISTING_MATERIAL_ORDER = re.compile(
+    r'(?:请)?(?:继续|接着做)[，,：:][ \t]*(?:[^。！？\n]+?就)?(?:只)?用(?:已有|现有)资料[^\n]*')
+_RETRYABLE_TASK_STATES = {'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'}
+
+
+def _followup_options(task):
+    """Return a reason and the available in-session action, or None for direct followup."""
+    status = task['status']
+    reason = (task.get('attempts') or [{}])[-1].get('reason')
+    if task.get('session_deleted_at'):
+        return '原会话已删除', None
+    if task['mode'] != 'interactive':
+        return '当前是后台任务', None
+    if task.get('pending_write_approval'):
+        return '有文件覆盖待审批', 'approve'
+    if task.get('pending_initial_authorization'):
+        return '工具还没有授权', 'authorize'
+    if not task.get('interrupted_web_resume_available') and (task.get('pending_confirmation') or status == 'awaiting_user'):
+        return '上一步操作的结果待核实', 'resolve' if task.get('pending_confirmation') else None
+    if task.get('recovery_required') or status == 'paused':
+        return '任务已暂停或等待恢复', 'resume'
+    if status == 'running':
+        return '当前轮仍在运行', 'queue'
+    if (task.get('usage') or {}).get('model_turns_remaining') == 0:
+        return '原会话的模型调用额度已用完', None
+    if status == 'output_limit':
+        return '上一条回复被截断', 'write'
+    if status == 'iteration_limit':
+        return '上一轮已达到执行回合上限', None
+    if status == 'context_limit' and task.get('context_compaction_available') is False:
+        return '原会话的上下文已达上限', None
+    if status in {'completed', 'interrupted', 'context_limit', 'cancelled'} or task.get('interrupted_web_resume_available'):
+        return None
+    if status == 'blocked':
+        if reason in {'web_approval_not_granted', 'unattended_permission_blocked', 'user_confirmed_failed',
+                      'overwrite_requires_explicit_authorization'}:
+            return None
+        if reason == 'permission_not_authorized' and (task.get('permission') or {}).get('state') == 'authorized':
+            return None
+        if reason in {'tool_budget_exhausted', 'tool_proposal_limit'}:
+            return '工具额度已用完', 'materials'
+    if status == 'failed' and reason in TRANSIENT_PROVIDER_ERRORS:
+        return '模型请求暂时失败', 'materials'
+    if status in _RETRYABLE_TASK_STATES:
+        return '上一轮已停止', None
+    return '当前会话状态正在更新', None
+
+
+_FOLLOWUP_ACTIONS = {
+    'approve': '查看文件覆盖审批',
+    'authorize': '查看工具授权',
+    'resolve': '核实上一步操作结果',
+    'resume': '恢复任务，排队发送这条消息',
+    'queue': '回到当前轮，排队发送这条消息',
+    'write': '把这条消息作为续写要求',
+    'materials': '用原会话已有资料处理这条消息',
+}
+
+
 _COMMANDS = {
     '/help': '查找命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
@@ -159,10 +222,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     footer_models = None
     shown_briefings = set()
     routed_input = None
+    daily_queue = deque()
     composer = Composer()
     styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
     if styled_chat:
-        composer.status = format_chat_status(None, model_alias)
+        composer.status = ''
 
     def print(text='', *, end='\n', flush=False):
         if styled_chat and text and end == '\n':
@@ -234,19 +298,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return '排队中 > '
         return '回车补充 · Tab 排队 > ' if task.get('steering_ready') else '待发送 > '
 
-    def request_daily_reply(body, endpoint='/daily-chat'):
+    def request_daily_reply(body, endpoint='/daily-chat', *, queue):
         nonlocal draft
         if not styled_chat:
-            return call_api(endpoint, method='POST', body=body, timeout=90), ''
-        composer.reset()
-        pending_message = ''
+            return call_api(endpoint, method='POST', body=body, timeout=90), None
+        composer.reset(draft)
+        started = perf_counter()
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             with composer.active():
                 response = executor.submit(call_api, endpoint, method='POST', body=body, timeout=90)
                 while not response.done():
-                    composer.status = ('等待回复  ·  该消息将在回复结束后发送  ·  Alt+↑ / Esc 取回草稿' if pending_message
-                                       else '等待回复  ·  回车或 Tab 排队发送')
+                    composer.status = '等待回复  ·  回车或 Tab 排队发送'
+                    composer.queued_messages = tuple(text.translate(_TERMINAL_CONTROLS) for text in queue)
                     if not composer.drawn or composer.drawn_size != composer.size():
                         composer.render('› ')
                     if composer.on_idle is not None:
@@ -256,17 +320,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         continue
                     composer.clear()
                     if key in ('enter', 'tab'):
-                        pending_message = composer.text.strip()
-                    elif key in ('escape', 'edit_queued'):
-                        pending_message = ''
+                        if text := composer.text.strip():
+                            queue.append(text)
+                            composer.reset()
+                    elif key in ('escape', 'edit_queued', 'up') and queue and not composer.text:
+                        composer.reset(queue.pop())
                     else:
                         composer.edit(key)
-                        if composer.text.strip() != pending_message:
-                            pending_message = ''
                 draft = composer.text
-                return response.result(), pending_message
+                return response.result(), perf_counter() - started
         finally:
             composer.clear()
+            composer.queued_messages = ()
             executor.shutdown(wait=False)
 
     def choose_model_menu(labels, selected=0):
@@ -318,6 +383,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print(f'{index}. {label}')
         answer = input('输入编号，回车取消 > ').strip()
         return next((index for index in range(len(labels)) if answer == str(index + 1)), None)
+
+    def submit_output_continuation(path, instruction=None):
+        partial = call_api(f'{path}/partial-response?latest_only=true')
+        if not partial['available']:
+            print_error('最近一次调用没有已保存的截断正文。')
+            return False
+        body = {'body': {'instruction': instruction}} if instruction else {}
+        call_api(f"{path}/continue-output?expected_model_call_id={partial['model_call_id']}", method='POST', **body)
+        return True
 
     def confirm_directory_trust(directory):
         query = urlencode({'project_path': directory})
@@ -416,7 +490,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return
         if unread != proactive_unread and composer.status is not None:
             composer.clear()
-            badge = '主动聊天 · 未读 · Ctrl+O  ·  '
+            badge = '主动聊天未读 Ctrl+O  ·  '
             composer.status = composer.status.removeprefix(badge)
             if unread:
                 composer.status = badge + composer.status
@@ -460,10 +534,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             last_proactive = next((message for message in reversed(history) if message['source'] == 'proactive'), None)
             if last_proactive is not None:
                 call_api(f"{path}/read/{last_proactive['id']}", method='PUT')
-            pending = ''
+            pending = deque()
             while True:
                 if pending:
-                    text = pending
+                    text = pending.popleft()
                     display_message(text, user=True)
                 else:
                     composer.command_input = True
@@ -471,7 +545,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         text = composer.read('你 > ', draft, lambda _: [], cancel_on_escape=True)
                     finally:
                         composer.command_input = False
-                pending, draft = '', ''
+                    draft = ''
                 if text is None or text.strip() in ('/back', '/exit'):
                     break
                 text = text.strip()
@@ -488,13 +562,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if not text:
                     continue
                 try:
-                    result, pending = request_daily_reply({'prompt': text}, path)
+                    result, duration = request_daily_reply({'prompt': text}, path, queue=pending)
                 except HTTPError as error:
                     print_error(str(http_error_detail(error)))
                     continue
                 for message in result['messages']:
                     if message['id'] == result['message_id']:
                         display_history_message(message)
+                        if duration is not None:
+                            composer.turn_duration(format_turn_duration(duration))
                         break
         finally:
             draft, composer.status, composer.session_status, composer.history, watch_proactive, composer.activity = saved
@@ -777,7 +853,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         print(f"会话已命名为 {result['name']}。")
         return True
 
-    def preview_session(session_id):
+    def preview_session(session_id, *, styled=False):
         daily = str(session_id).startswith('daily-chat:')
         proactive_chat = str(session_id).startswith('proactive-chat:')
         target = (f'/daily-chat?limit=6&session_id={str(session_id).split(":", 1)[1]}' if daily
@@ -790,7 +866,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 raise
             print_error('暂时无法预览会话。')
             return
-        print('主动聊天预览' if proactive_chat else '总会话预览' if daily else f'会话 #{session_id} 预览')
+        title = '主动聊天预览' if proactive_chat else '总会话预览' if daily else f'会话 #{session_id} 预览'
+        print(f'  {title}\n' if styled else title)
         if 'resume_messages' in history:
             print('对话已压缩。')
         for message in history.get('resume_messages', history['messages'])[-6:]:
@@ -800,14 +877,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 excerpt = f'你 > {excerpt}'
             elif message.get('interrupted'):
                 excerpt += '（未完成）'
-            print(excerpt)
+            if styled:
+                display_message(content[:300] + ('…' if len(content) > 300 else ''),
+                                user=message['role'] == 'user', interrupted=message.get('interrupted', False))
+            else:
+                print(excerpt)
         with composer.active():
             print('按 Esc 或回车返回选择器。', flush=True)
             while composer.key(None) not in ('escape', 'enter', 'eof'):
                 pass
 
     def pick_session(sessions, *, filter_term=None, worktrees=False, git_branch=False, plain_search=False,
-                     full_screen=False, notice='', archived=False):
+                     full_screen=False, notice='', archived=False, scope='所有项目'):
         interactive = composer.available
 
         def label(item):
@@ -842,7 +923,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def directory_label(item):
             if str(item['session_id']).startswith('proactive-chat:'):
-                return ''
+                return '主动聊天'
             return '日常聊天' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
 
         if full_screen:
@@ -859,65 +940,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def render_page(index, number, size):
             nonlocal start
-            title = f'{"已归档" if archived else "恢复会话"}  {index + 1 if sessions else 0}/{len(sessions)}'
-            if filter_term:
-                title += f'  搜索 {filter_term}'
-            keys = f'↑↓ 选择   Enter 打开   空格预览   / 搜索   {escape_hint}'
-            filters = 'Ctrl+G 切换已归档   Ctrl+R 重命名   Ctrl+A 切换目录范围'
-            if worktrees:
-                filters += '   Ctrl+W 工作树'
-            if git_branch:
-                filters += '   Ctrl+B 分支'
-            footer = [number and f'会话 ID  {number}' or notice or filters, keys]
-            available = max(1, size.lines - 4)
-
-            def directory_at(row):
-                return directory_label(sessions[row])
-
-            start = min(start, index)
-            if sessions:
-                # Keep the selected row visible, including the directory heading above it.
-                used = 2
-                first_visible = index
-                while first_visible > start:
-                    cost = 1 + (directory_at(first_visible) != directory_at(first_visible - 1))
-                    if used + cost > available:
-                        break
-                    used += cost
-                    first_visible -= 1
-                start = first_visible
-            lines = []
-            for row in range(start, min(len(sessions), start + available)):
-                item = sessions[row]
-                directory = directory_at(row)
-                heading = directory != '' and (row == start or directory != directory_at(row - 1))
-                if len(lines) + 1 + heading > available:
-                    if row == index and not lines:
-                        heading = False
-                    else:
-                        break
-                if heading:
-                    lines.append(('1', f'  {directory or "未记录目录"}'))
-                badge = ' · 后台' if item.get('chat_detached') else ''
-                updated = item.get('updated_at')
-                timestamp = datetime.fromisoformat(updated).astimezone().strftime('%Y-%m-%d %H:%M') if updated else ''
-                status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
-                          'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断'}.get(item['status'], item['status'])
-                selected = row == index
-                identifier = '' if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')) else f"#{item['session_id']}  "
-                text = f"{'›' if selected else ' '} {identifier}{timestamp}  {status}{badge}  {item['title']}"
-                lines.append(('7' if selected else '', text))
-            if not lines:
-                lines = [('', '没有匹配的会话。')]
-            styled = [('1', title), ('', ''), *lines, *[('2', line) for line in footer]]
             width = max(1, size.columns - 1)
-            output = []
-            for style, text in styled[:size.lines]:
-                text = ' '.join(text.translate(_TERMINAL_CONTROLS).splitlines()).replace('\t', ' ')
-                if cell_len(text) > width:
-                    text = set_cell_size(text, width - 1) + '…'
-                output.append(f'\x1b[{style}m{text}\x1b[0m' if style else text)
-            print('\x1b[H\x1b[J' + '\n'.join(output), end='', flush=True)
+            console, _, _ = composer.transcript_console(width)
+            rows, start = session_picker_lines(
+                sessions, index, start, width, size.lines, directory_label=directory_label,
+                title='已归档' if archived else '恢复会话', scope=scope,
+                search=filter_term, notice=f'会话 ID  {number}' if number else notice,
+                worktrees=worktrees, git_branch=git_branch,
+            )
+            print('\x1b[H\x1b[J', end='')
+            console.print(*rows, sep='\n', end='', crop=False)
+            sys.stdout.flush()
+
         ids = {str(item['session_id']): index for index, item in enumerate(sessions)}
         index = 0
         while True:
@@ -1001,7 +1035,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 continue
             item = sessions[index]
             if key in ('preview', ('text', ' ')):
-                preview_session(item['session_id'])
+                preview_session(item['session_id'], styled=full_screen)
                 continue
             if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
                 notice = '总会话使用固定名称。'
@@ -1050,7 +1084,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 sessions = fetch(query)
             selection = pick_session(sessions, filter_term=query.get('title_contains'),
                                      worktrees=can_expand_worktrees, git_branch=bool(branch_digest), plain_search=plain_search,
-                                     full_screen=full_screen, notice=notice, archived=bool(query.get('archived')))
+                                     full_screen=full_screen, notice=notice, archived=bool(query.get('archived')),
+                                     scope='关联工作树' if scope == 'all_worktrees' else
+                                     '当前项目' if query.get('project_key') else '所有项目')
             next_scope = scope
             if selection == 'toggle_archive':
                 next_query = query.copy()
@@ -1167,8 +1203,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         while True:
             watch_proactive = workspace_chat and task_id is None
             task = None
-            queue = ''
-            steering = None
+            queue = deque()
+            deferred_steers = deque()
+            steering = {}
             send_after_interrupt = False
             if task_id is not None:
                 path = f'/runtime/tasks/{task_id}'
@@ -1183,9 +1220,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     draft = draft or saved_draft
                     if (task['status'] not in ('running', 'completed') or task.get('recovery_required')
                             or (task['status'] == 'completed' and not detach_confirmed)):
-                        if queue and queue != draft:
-                            draft = '\n'.join(filter(None, (queue, draft)))
-                        queue = ''
+                        draft = '\n'.join(filter(None, (*queue, draft)))
+                        queue.clear()
                 if pending_session_name:
                     if task['mode'] != 'interactive':
                         print('会话名称需要交互任务。')
@@ -1207,13 +1243,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     activity_started = monotonic()
                     shown_approval = None
                     if styled_chat:
-                        composer.status = format_chat_status(task, model_alias).translate(_TERMINAL_CONTROLS)
+                        composer.status = format_chat_footer(task).translate(_TERMINAL_CONTROLS)
                         update_session_status(task, session_project)
                     else:
                         print(format_runtime_status(task).translate(_TERMINAL_CONTROLS), flush=True)
                     sequence = 0
                     in_line = False
                     next_progress_check = 0.0
+                    checked_steer = None
                     progress_disconnected = False
                     composer.reset(draft)
                     draft = ''
@@ -1268,6 +1305,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         next_progress_check = 0.0
                                     key = None
                                 if key == 'detach':
+                                    queue.extendleft(reversed(deferred_steers))
+                                    deferred_steers.clear()
                                     saved_draft = '' if queue_in_composer else composer.text
                                     try:
                                         call_api(f'{path}/detach', method='POST')
@@ -1285,11 +1324,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     task_id = None
                                     break
                                 if key == 'escape':
-                                    draft = composer.text.strip() or queue
+                                    draft = '' if queue_in_composer else composer.text.strip()
                                     target = f'{path}/interrupt'
                                     if steering:
                                         send_after_interrupt = True
-                                        target += '?' + urlencode({'steer_id': steering[0]})
+                                        checked_steer = next(iter(steering))
+                                        target += '?' + urlencode({'steer_id': checked_steer})
                                     try:
                                         task = call_api(target, method='POST')
                                     except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError) as error:
@@ -1306,6 +1346,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     text = composer.text.strip()
                                     if not text:
                                         continue
+                                    if key == 'enter' and _PAUSE_ORDER.fullmatch(text):
+                                        try:
+                                            task = call_api(f'{path}/pause', method='POST')
+                                        except _LOOKUP_ERRORS:
+                                            print_error('暂停结果未确认，输入已保留，将核对当前状态。', flush=True)
+                                            next_progress_check = 0.0
+                                        else:
+                                            composer.reset(queue[-1] if queue_in_composer else '')
+                                            print(f'任务 #{task_id} 已暂停。输入「接着做」可恢复。', flush=True)
+                                        continue
                                     switch = (key == 'enter' and workspace_chat
                                               and (text in _CHAT_BACK or text.startswith('/work ')))
                                     if switch:
@@ -1317,58 +1367,46 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         else:
                                             if not pause:
                                                 watched_tasks.add(task_id)
+                                            queue.extendleft(reversed(deferred_steers))
                                             if queue and not queue_in_composer:
                                                 detached_inputs[task_id] = ('', queue, True)
                                             print(f"任务 #{task_id} {'已暂停' if pause else '在后台继续'}。", flush=True)
                                             routed_input = text
-                                            task_id, queue = None, ''
+                                            task_id, queue = None, deque()
                                             composer.reset('')
                                             break
                                     elif (key == 'enter' and task.get('steering_ready')
                                           and not text.startswith(('/', '$')) and not _REFERENCE.search(text)):
-                                        if steering:
-                                            print('已有一条补充等待生效。可用 Tab 排到下一轮。', flush=True)
-                                        else:
-                                            steer_id = uuid4().hex
-                                            try:
-                                                call_api(f'{path}/steer', method='POST', body={'id': steer_id, 'prompt': text})
-                                            except HTTPError as error:
-                                                if error.code == 409:
-                                                    print('当前轮暂不能接收补充。输入已保留，可用 Tab 排到下一轮。', flush=True)
-                                                elif error.code in (404, 422):
-                                                    print('补充未提交，输入已保留。', flush=True)
-                                                else:
-                                                    # A lost response may still have reached the active Pi process.
-                                                    steering = (steer_id, text, False)
-                                                    composer.reset()
-                                                    print('补充提交结果未确认，正在核对。', flush=True)
-                                            except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
-                                                steering = (steer_id, text, False)
+                                        if queue_in_composer:
+                                            queue.clear()
+                                            queue_in_composer = False
+                                        steer_id = uuid4().hex
+                                        try:
+                                            call_api(f'{path}/steer', method='POST', body={'id': steer_id, 'prompt': text})
+                                        except _LOOKUP_ERRORS as error:
+                                            if isinstance(error, HTTPError) and error.code == 409:
+                                                deferred_steers.append(text)
+                                                composer.reset()
+                                            elif isinstance(error, HTTPError) and error.code in (404, 422):
+                                                print('补充未提交，输入已保留。', flush=True)
+                                            else:
+                                                steering[steer_id] = (text, False)
                                                 composer.reset()
                                                 print('补充提交结果未确认，正在核对。', flush=True)
-                                            else:
-                                                steering = (steer_id, text, True)
-                                                if queue_in_composer:
-                                                    queue = ''
-                                                    queue_in_composer = False
-                                                composer.reset()
-                                    elif key == 'tab':
-                                        if queue and not queue_in_composer:
-                                            print('已有一条消息排到下一轮，按 Alt+↑、Shift+← 或 ↑ 可取回。', flush=True)
                                         else:
-                                            queue = text
+                                            steering[steer_id] = (text, True)
                                             composer.reset()
-                                            queue_in_composer = False
-                                    elif queue and not queue_in_composer:
-                                        print('已有一条消息排到下一轮。当前输入已保留。', flush=True)
+                                    elif styled_chat or key == 'tab' or not queue or queue_in_composer:
+                                        if queue_in_composer:
+                                            queue.clear()
+                                        queue.append(text)
+                                        queue_in_composer = not styled_chat and key != 'tab'
+                                        composer.reset(text if queue_in_composer else '')
                                     else:
-                                        queue = text
-                                        composer.reset(queue)
-                                        queue_in_composer = True
-                                elif key in ('up', 'edit_queued') and queue:
+                                        print('已有一条消息排到下一轮。当前输入已保留。', flush=True)
+                                elif key in ('up', 'edit_queued') and (queue or deferred_steers):
                                     if not composer.text or queue_in_composer:
-                                        composer.reset(queue)
-                                        queue = ''
+                                        composer.reset((queue or deferred_steers).pop())
                                         queue_in_composer = False
                                 elif key is not None:
                                     if key in ('up', 'down'):
@@ -1376,14 +1414,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     before_edit = composer.text
                                     composer.edit(key)
                                     if queue_in_composer and composer.text != before_edit:
-                                        queue = ''
+                                        queue.clear()
                                         queue_in_composer = False
                                 events = ()
+                                checked_steer = next(iter(steering), None)
                                 if monotonic() >= next_progress_check:
                                     try:
                                         query = {'progress_after': sequence}
-                                        if steering:
-                                            query['steer_id'] = steering[0]
+                                        if checked_steer:
+                                            query['steer_id'] = checked_steer
                                         task = call_api(f'{path}?' + urlencode(query))
                                     except (URLError, TimeoutError, ConnectionError) as error:
                                         if isinstance(error, HTTPError) and error.code != 429 and not 500 <= error.code < 600:
@@ -1405,19 +1444,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 for event in events:
                                     sequence = event['sequence']
                                     if event['type'] in ('steering_applied', 'steering_rejected'):
-                                        if steering and event['id'] == steering[0]:
+                                        if pending := steering.pop(event['id'], None):
                                             if event['type'] == 'steering_applied':
+                                                composer.clear()
                                                 if in_line:
                                                     print()
                                                     in_line = False
-                                                display_message(steering[1], user=True)
-                                            elif not composer.text:
-                                                composer.reset(steering[1])
-                                                print('本轮未接收补充，已取回到输入框。', flush=True)
+                                                display_message(pending[0], user=True)
                                             else:
-                                                composer.reset(steering[1] + '\n' + composer.text)
-                                                print('本轮未接收补充，已取回到输入框。', flush=True)
-                                            steering = None
+                                                deferred_steers.append(pending[0])
                                     elif event['type'] == 'text':
                                         streamed += event['text']
                                         if not styled_chat:
@@ -1455,18 +1490,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                                   .translate(_TERMINAL_CONTROLS), flush=True)
                                 if styled_chat:
                                     update_session_status(task, session_project)
-                                    reply_pending = bool(streamed[shown_until:].strip())
-                                    status = format_chat_status(task, model_alias, responding=reply_pending)
-                                    if task['status'] == 'running':
-                                        guidance = running_prompt_label(task, queue, steering).removesuffix(' > ')
-                                        status = f'{guidance}  ·  {status}'
+                                    status = format_chat_footer(task)
+                                    if task['status'] == 'running' and not (queue or steering or deferred_steers):
+                                        guidance = 'Enter 补充 · Tab 排队' if task.get('steering_ready') else 'Tab 排队'
+                                        status = '  ·  '.join(filter(None, (status, guidance)))
                                     status = status.translate(_TERMINAL_CONTROLS)
                                     # Render the current Markdown document and show its last screenful.
                                     # Keeping earlier text preserves the context of open lists and fences.
                                     preview = streamed[shown_until:].translate(_TERMINAL_CONTROLS)
-                                    if (status, preview) != (composer.status, composer.preview):
+                                    pending = tuple(text.translate(_TERMINAL_CONTROLS) for text, _ in steering.values())
+                                    queued = tuple(text.translate(_TERMINAL_CONTROLS) for text in (*deferred_steers, *queue))
+                                    frame = (status, preview, pending, queued)
+                                    if frame != (composer.status, composer.preview, composer.pending_steers, composer.queued_messages):
                                         composer.clear()
-                                        composer.status, composer.preview = status, preview
+                                        composer.status, composer.preview, composer.pending_steers, composer.queued_messages = frame
                                 elif task['status'] == 'running' and not task.get('recovery_required') and composer.text:
                                     if in_line:
                                         print()
@@ -1477,32 +1514,33 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             composer.approval_url = ''
                             composer.preview = ''
                             composer.active_tools.clear()
+                            composer.pending_steers = composer.queued_messages = ()
                     if task_id is None:
                         continue
-                    if not queue_in_composer or task['status'] != 'completed':
+                    if not queue_in_composer:
                         draft = draft or composer.text.strip()
-                    interrupted_steering = send_after_interrupt
-                    send_after_interrupt = False
-                    if steering:
-                        applied = task.get('steering_applied')
+                    for steer_id, (text, accepted) in steering.items():
+                        applied = task.get('steering_applied') if steer_id == checked_steer else None
+                        if applied is None:
+                            try:
+                                applied = call_api(f'{path}?' + urlencode({'steer_id': steer_id})).get('steering_applied')
+                            except _LOOKUP_ERRORS:
+                                pass
                         if applied:
                             if in_line:
                                 print()
                                 in_line = False
-                            display_message(steering[1], user=True)
-                        elif applied is False and ((interrupted_steering and task['status'] == 'interrupted')
-                                                   or (steering[2] and task['status'] == 'completed')):
-                            if queue and queue != draft:
-                                draft = '\n'.join(filter(None, (queue, draft)))
-                            queue = steering[1]
-                            send_after_interrupt = task['status'] == 'interrupted'
+                            display_message(text, user=True)
+                        elif applied is False and ((send_after_interrupt and task['status'] == 'interrupted')
+                                                   or (accepted and task['status'] == 'completed')):
+                            deferred_steers.append(text)
                         else:
-                            draft = '\n'.join(filter(None, (steering[1], draft)))
+                            draft = '\n'.join(filter(None, (text, draft)))
                             print('补充未确认生效，已保留草稿。', flush=True)
-                    if queue and task['status'] != 'completed' and not send_after_interrupt:
-                        if queue != draft:
-                            draft = '\n'.join(filter(None, (queue, draft)))
-                        queue = ''
+                    queue.extendleft(reversed(deferred_steers))
+                    if task.get('recovery_required') or any(item.startswith(('/', '$')) or _REFERENCE.search(item) for item in queue):
+                        draft = '\n'.join(filter(None, (*queue, draft)))
+                        queue.clear()
                     if in_line and (task['status'] != 'completed' or not task['result'].startswith(streamed)):
                         print()
                 if task['status'] == 'completed' and not opened_history:
@@ -1510,6 +1548,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if styled_chat:
                         if result.strip():
                             display_message(result)
+                        if (duration := task.get('turn_duration_seconds')) is not None:
+                            composer.turn_duration(format_turn_duration(duration))
                     else:
                         print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
                 elif task.get('unattended_report') and not opened_history:
@@ -1537,14 +1577,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     print(f'请在另一终端运行 {command} 接管原任务。'.translate(_TERMINAL_CONTROLS))
                 elif task.get('pending_write_approval'):
                     print('用 /approve 查看覆盖文件的预览。')
+                elif task.get('interrupted_web_resume_available'):
+                    print('网页读取已中断。输入「继续」可以接着做。')
                 elif task.get('pending_confirmation'):
-                    print('用 /resolve 查看并处理待确认的工具结果。')
+                    print('有操作的结果需要核实。输入 /resolve 查看并选择如何处理。')
+                elif task['status'] == 'interrupted' and task['mode'] == 'interactive':
+                    print('已停止当前轮。输入「继续」可以接着做，也可以补充新的要求。')
                 elif grant := task.get('pending_initial_authorization'):
                     print(f"工具 {grant['tool']} 需要授权。用 /authorize 指定授权范围。".translate(_TERMINAL_CONTROLS))
                 elif task['status'] == 'output_limit' and task['mode'] == 'interactive':
-                    print('如有已保存的正文，可输入 continue 或 继续 接续。')
+                    print('如有已保存的正文，可输入「继续写」，也可附带后续要求。')
                 elif (task['status'] not in ('completed', 'interrupted', 'failed', 'cancelled',
-                                               'blocked', 'context_limit', 'paused')
+                                               'blocked', 'context_limit', 'paused', 'iteration_limit', 'awaiting_user')
                       and task['mode'] == 'interactive' and not opened_history and not draft):
                     return
             else:
@@ -1587,9 +1631,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     resume = None
                 elif routed_input is not None:
                     raw_prompt, routed_input = routed_input, None
-                elif (queue and (task['status'] == 'completed' or send_after_interrupt)
-                      and not queue.startswith(('/', '$')) and not _REFERENCE.search(queue)):
-                    raw_prompt, queue = queue, ''
+                elif task is None and daily_queue:
+                    raw_prompt = daily_queue.popleft()
+                    queued_prompt = True
+                    if styled_chat and not raw_prompt.startswith(('/', '$')):
+                        display_message(raw_prompt, user=True)
+                elif queue and task is not None and not task.get('recovery_required'):
+                    raw_prompt = queue.popleft()
                     queued_prompt = True
                     if styled_chat:
                         display_message(raw_prompt, user=True)
@@ -1612,19 +1660,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 print(f'{count} 个 Skill 因元数据无效而未加载。用 /doctor 查看入口文件。', flush=True)
                     if styled_chat:
                         refresh_activity(task)
-                        status = format_chat_status(task if task is not None else last_daily_reply, model_alias)
+                        status = format_chat_footer(task if task is not None else last_daily_reply)
                         composer.status = status.translate(_TERMINAL_CONTROLS)
                         if watch_proactive and proactive_unread:
-                            composer.status = '主动聊天 · 未读 · Ctrl+O  ·  ' + composer.status
+                            composer.status = '主动聊天未读 Ctrl+O  ·  ' + composer.status
                         update_session_status(task, active_project)
                     name = task.get('session_name') if task else pending_session_name
                     label = '› ' if styled_chat else (f'[{name}] 你 > ' if name else '你 > ')
-                    if queue and queue != draft:
-                        draft = '\n'.join(filter(None, (queue, draft)))
+                    if queue:
+                        draft = '\n'.join(filter(None, (*queue, draft)))
                     raw_prompt = composer.read_prompt(label, draft, candidates)
                     if raw_prompt.lstrip().startswith('/') and draft.lstrip().startswith('/'):
                         draft = ''
-                    queue = ''
+                    queue.clear()
                 prompt = raw_prompt.strip()
                 previous_draft, draft = draft, ''
                 if not prompt:
@@ -1664,6 +1712,26 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if command == '/exit' and not args:
                     return
+                control_context = task is not None and task['mode'] == 'interactive' and not queued_prompt
+                continue_order = control_context and bool(_CONTINUE_ORDER.fullmatch(prompt))
+                if continue_order and (task['status'] == 'paused' or task.get('recovery_required')):
+                    try:
+                        if task.get('recovery_required'):
+                            call_api(f'{path}/recover', method='POST')
+                        if task['status'] == 'paused':
+                            call_api(f'{path}/resume', method='POST')
+                    except HTTPError as error:
+                        detail = http_error_detail(error)
+                        print_error(detail if isinstance(detail, str) else '暂时无法恢复任务。')
+                        draft = previous_draft
+                        continue
+                    except _LOOKUP_ERRORS:
+                        print_error('恢复结果未确认，请核对任务状态。')
+                        draft = previous_draft
+                        continue
+                    draft = previous_draft
+                    opened_history = False
+                    break
                 if workspace_chat and prompt in _CHAT_BACK:
                     if task is not None and task['status'] == 'running':
                         action = 'pause' if '任务暂停' in prompt else 'detach'
@@ -1776,16 +1844,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     continue
-                if (task is not None and task['mode'] == 'interactive' and task['status'] == 'output_limit'
-                        and prompt.lower() in ('continue', '继续')):
+                followup_options = _followup_options(task) if task is not None else None
+                followup_action = followup_options[1] if followup_options else None
+                if (control_context and followup_action == 'write'
+                        and (continue_order or _CONTINUE_WRITING.fullmatch(prompt))):
+                    writing = _CONTINUE_WRITING.fullmatch(prompt)
                     try:
-                        partial = call_api(f'{path}/partial-response?latest_only=true')
-                        if not partial['available']:
-                            print('最近一次调用没有已保存的截断正文。用 /status 查看任务。')
-                            draft = previous_draft
+                        if not submit_output_continuation(path, prompt if writing and writing['instruction'] else None):
+                            draft = previous_draft or prompt
                             continue
-                        expected_call = partial['model_call_id']
-                        call_api(f'{path}/continue-output?expected_model_call_id={expected_call}', method='POST')
                     except _LOOKUP_ERRORS as error:
                         if isinstance(error, HTTPError) and error.code in (404, 409, 422):
                             detail = http_error_detail(error)
@@ -1795,12 +1862,34 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             raise
                         else:
                             print('续写请求结果未确认，请先用 /status 核对当前任务。')
-                        draft = previous_draft
+                        draft = previous_draft or (prompt if writing and writing['instruction'] else '')
                         continue
                     draft = previous_draft
-                    composer.history.append('继续')
+                    composer.history.append(prompt)
                     opened_history = False
                     break
+                if (control_context and not _REFERENCE.search(prompt)
+                        and ((followup_action == 'materials' and continue_order)
+                             or ((followup_options is None or followup_action == 'materials')
+                                 and _EXISTING_MATERIAL_ORDER.fullmatch(prompt)))):
+                    try:
+                        call_api(f'{path}/followup', method='POST', body={'prompt': prompt, 'existing_material_only': True})
+                    except HTTPError as error:
+                        detail = http_error_detail(error)
+                        print_error(detail if isinstance(detail, str) else '暂时无法用已有资料接续。')
+                        draft = previous_draft or prompt
+                        continue
+                    except _LOOKUP_ERRORS:
+                        print_error('接续结果未确认，请核对任务状态。')
+                        draft = previous_draft or prompt
+                        continue
+                    draft = previous_draft
+                    composer.history.append(prompt)
+                    opened_history = False
+                    break
+                if (continue_order and followup_options == ('上一轮已停止', None)
+                        and task.get('attempts')):
+                    command, args = '/retry', []
                 if command in ('/delete', '/archive'):
                     deleting = command == '/delete'
                     verb = '删除' if deleting else '归档'
@@ -2111,6 +2200,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     draft = previous_draft
                     continue
                 if command in ('/authorize', '/retry'):
+                    draft = previous_draft
                     if task is None or task['mode'] != 'interactive':
                         print('请先打开交互任务。')
                         continue
@@ -2119,11 +2209,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             authorize_tool(path, args[0] if args else '')
                         else:
                             current = call_api(path) if not args else None
-                            if current is None or current['status'] not in {
-                                'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'
-                            }:
+                            if (current is None or current['status'] not in _RETRYABLE_TASK_STATES
+                                    or not current.get('attempts')):
                                 print_error('当前任务无法用 /retry 重新执行。')
                                 continue
+                            if continue_order:
+                                print('接续需要用原始任务要求重新执行，先前的工具操作可能会再次提出，仍须通过原有权限检查。')
                             if input('重新执行此任务？[y/N] ').strip().lower() == 'y':
                                 attempt_id = current['attempts'][-1]['id']
                                 call_api(f'{path}/retry?expected_attempt_id={attempt_id}', method='POST')
@@ -2146,6 +2237,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = previous_draft
                     continue
                 if command in ('/artifacts', '/export', '/accept', '/resolve', '/approve'):
+                    draft = previous_draft
                     if task is None:
                         print('尚未提交任务。')
                         continue
@@ -2728,8 +2820,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if attach_live:
                         watched_tasks.discard(task_id)
                     break
-                if task is not None and task['mode'] == 'background':
+                if task is not None and task['mode'] == 'background' and command.startswith(('/', '$')):
                     print('当前查看后台任务。用 /new 打开对话或 /tasks 切换任务。')
+                    draft = previous_draft
                     continue
                 if command == '/rename':
                     draft = previous_draft
@@ -2880,7 +2973,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 start_new = False
                 include_git = False
                 work_route = None
-                pending_message = ''
                 continued_project = None
                 if workspace_chat and command == '/work':
                     target = _WORK_TARGET.fullmatch(args[0]) if args else None
@@ -2895,7 +2987,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         body = {'prompt': prompt, 'workspace_routing': True}
                         if model_alias:
                             body['model_alias'] = model_alias
-                        result, pending_message = request_daily_reply(body)
+                        if queued_prompt:
+                            draft = previous_draft
+                        result, duration = request_daily_reply(body, queue=daily_queue)
                         daily_title, daily_title_loaded = result.get('session_title'), True
                         last_daily_reply = {
                             'status': 'daily_reply', 'usage': result.get('usage'),
@@ -2907,20 +3001,21 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 display_message(reply['content'])
+                                if duration is not None:
+                                    composer.turn_duration(format_turn_duration(duration))
                         else:
                             new_project = '当前目录' if work_route['action'] == 'current' else work_route['target']
                             start_new = True
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                        draft = '\n'.join(filter(None, (prompt, *daily_queue, draft)))
+                        daily_queue.clear()
                     except _LOOKUP_ERRORS:
                         daily_title_loaded = False
                         print_error('未收到回复结果。可用 /resume 核对聊天记录。')
-                    if pending_message:
-                        draft = ''
-                        routed_input = pending_message
-                        if not pending_message.startswith(('/', '$')):
-                            display_message(pending_message, user=True)
+                        draft = '\n'.join(filter(None, (prompt, *daily_queue, draft)))
+                        daily_queue.clear()
                     if work_route is None:
                         task_id, opened_history = None, False
                         break
@@ -2951,7 +3046,70 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 elif command.startswith('/') and '/' not in command[1:] and not start_new:
                     print('命令或参数无效。输入 /help 查看可用命令。')
                     continue
+                submitting_followup = False
                 try:
+                    if task is not None and not start_new:
+                        if task['status'] not in {'completed', 'interrupted', 'context_limit'} and not task.get('session_deleted_at'):
+                            try:
+                                task = call_api(path)
+                            except HTTPError as error:
+                                if error.code != 404:
+                                    raise
+                                task = task | {'session_deleted_at': True}
+                        if options := _followup_options(task):
+                            reason, action = options
+                            queueable = not _REFERENCE.search(prompt)
+                            choices = ['在新对话中发送这条消息', '暂存并留在原会话']
+                            if action == 'materials' and not queueable:
+                                action = None
+                            if action:
+                                label = _FOLLOWUP_ACTIONS[action]
+                                if not queueable and action in {'queue', 'resume'}:
+                                    label = label.split('，')[0] + '并保留引用草稿'
+                                choices.insert(0, label)
+                            selection = permission_menu(reason, choices, selected=len(choices) - 1)
+                            draft = '\n'.join(filter(None, (user_input, previous_draft))) if queued_prompt else user_input
+                            if selection is None or selection == len(choices) - 1:
+                                continue
+                            if selection == len(choices) - 2:
+                                if workspace_chat:
+                                    call_api('/daily-chat/session', method='PUT', body={'action': 'new'})
+                                    last_daily_reply = None
+                                    daily_title, daily_title_loaded = None, True
+                                task_id, opened_history, pending_session_name = None, False, None
+                                model_alias, footer_models = None, None
+                                routed_input, draft = prompt, previous_draft if queued_prompt else ''
+                                print('已打开新对话并转交这条消息。')
+                                break
+                            if action in {'approve', 'authorize', 'resolve'}:
+                                routed_input = '/' + action
+                                if action == 'authorize':
+                                    tool = task['pending_initial_authorization']['tool']
+                                    if tool in {'web_fetch', 'bash'}:
+                                        routed_input += ' ' + tool
+                                continue
+                            if action == 'resume':
+                                if task.get('recovery_required'):
+                                    call_api(f'{path}/recover', method='POST')
+                                if task['status'] == 'paused':
+                                    call_api(f'{path}/resume', method='POST')
+                            if action in {'resume', 'queue'}:
+                                # Re-enter the running composer with the original input already queued.
+                                if queueable:
+                                    draft = previous_draft if queued_prompt else ''
+                                    queue.appendleft(prompt)
+                                    detached_inputs[task_id] = (draft, queue, True)
+                                opened_history = False
+                                break
+                            if action == 'write' and not submit_output_continuation(path, prompt):
+                                continue
+                            if action == 'materials':
+                                call_api(f'{path}/followup', method='POST',
+                                         body={'prompt': prompt, 'existing_material_only': True})
+                            composer.history.append(user_input)
+                            draft = previous_draft if queued_prompt else ''
+                            opened_history = False
+                            break
                     bound = task.get('project_directory') if task and not start_new else None
                     background_handoff = False
                     if start_new:
@@ -2969,8 +3127,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 print('有多个会话，请用 /resume 选择。' if sessions else '此项目还没有可续办的会话。')
                                 for item in sessions:
                                     print(f"/resume {item['session_id']}  {item['title']}".translate(_TERMINAL_CONTROLS))
+                                draft = user_input
                                 continue
                             continued_project = call_api(f"/runtime/tasks/{sessions[0]['task_id']}")
+                            if options := _followup_options(continued_project):
+                                reason, _ = options
+                                draft = user_input
+                                if not continued_project.get('session_deleted_at') and permission_menu(
+                                        reason, ['打开项目会话并带上这条消息', '留在总会话'], selected=1) == 0:
+                                    task_id, opened_history = continued_project['id'], True
+                                    resumed_task = continued_project
+                                    break
+                                if continued_project.get('session_deleted_at'):
+                                    print_error('目标会话已删除，原输入已保留。')
+                                continue
                     directory_trust = None
                     if bound is not None and workspace_chat:
                         directory_trust = confirm_directory_trust(bound)
@@ -3018,14 +3188,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if not background_handoff:
                             pending_session_name = None
                     else:
-                        followup_states = ('completed', 'interrupted', 'context_limit')
-                        if task['status'] not in followup_states and call_api(path)['status'] not in followup_states:
-                            print(f'任务 #{task_id} 尚不能追问。用 /status 查看当前状态。')
-                            draft = '\n'.join(filter(None, (user_input, previous_draft))) if queued_prompt else user_input
-                            continue
                         if task.get('project_directory') and not directory_trust:
                             body.update(confirm_project_rules(task_id=task_id))
+                        submitting_followup = True
                         submitted = call_api(f'{path}/followup', method='POST', body=body)
+                        submitting_followup = False
                         if submitted and submitted.get('global_rules_updated'):
                             print('全局工作规则已更新')
                         next_skill_check = 0.0
@@ -3045,13 +3212,30 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         except (*_LOOKUP_ERRORS, HTTPError):
                             print_error(f'后台回执未确认。用 /tasks {number} 查看任务。')
                         continue
-                    if work_route is not None and pending_message:
-                        detached_inputs[task_id] = (draft, pending_message, True)
-                        routed_input = None
+                    if work_route is not None and daily_queue:
+                        detached_inputs[task_id] = (draft, daily_queue, True)
+                        daily_queue = deque()
+                    elif queue and not start_new:
+                        detached_inputs[task_id] = (previous_draft if queued_prompt else draft, queue, True)
                 except HTTPError as error:
                     if error.code in (404, 409, 422):
                         detail = http_error_detail(error)
-                        print((detail if isinstance(detail, str) else '无法提交消息。').translate(_TERMINAL_CONTROLS))
+                        if submitting_followup and error.code in (404, 409):
+                            # Only a confirmed rejection can be routed again. Lost replies stay as drafts.
+                            try:
+                                current = call_api(path)
+                            except HTTPError as lookup_error:
+                                current = task | {'session_deleted_at': True} if lookup_error.code == 404 else None
+                            except _LOOKUP_ERRORS:
+                                current = None
+                            if current is not None and _followup_options(current):
+                                task = current
+                                routed_input = user_input
+                                draft = previous_draft
+                                continue
+                        message = detail.get('message') if isinstance(detail, dict) else detail
+                        print_error((message if isinstance(message, str) else '无法提交消息。输入已保留。')
+                                    .translate(_TERMINAL_CONTROLS))
                     else:
                         print_error(f'提交结果未确认（HTTP {error.code}）。草稿已保留，请先用 /resume 核对会话记录。')
                     draft = '\n'.join(filter(None, (user_input, previous_draft))) if queued_prompt else user_input

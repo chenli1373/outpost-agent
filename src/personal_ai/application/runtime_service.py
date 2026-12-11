@@ -435,9 +435,21 @@ class RuntimeService:
                                                 total_limit=total_limit, service_limit=self.max_turns)
 
     async def followup(self, task_id, prompt, *, references=(), start_paused=False, harness_replay=False,
-                       replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, directory_trust=None):
+                       replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None,
+                       directory_trust=None, existing_material_only=False):
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
+        if existing_material_only:
+            if references or include_git or start_paused or project_rules_choice or directory_trust or scheduled_due or harness_replay:
+                raise StateConflict('使用已有资料的续接只使用当前会话记录。')
+            self._require_discovery_authorization(task_id)
+            session_id = self.runtime.append_followup(
+                task_id, prompt + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
+                input_text=prompt, max_turns=self.max_turns, existing_material_only=True)
+            if session_id is None:
+                return None
+            self._schedule(task_id, session_id, permission=self.runtime.permission_broker(task_id))
+            return RuntimeHandle(task_id, session_id)
         permission = self.runtime.permission_broker(task_id) if self.permission_factory else None
         input_text = prompt if references else replay_input_text
         bound = self.runtime.project_directory(task_id)
@@ -652,13 +664,14 @@ class RuntimeService:
                        overwrite=approval[0] if approval else None)
         return RuntimeHandle(task_id, session_id, attempt_id)
 
-    async def continue_output(self, task_id, expected_call, *, harness_replay=False):
+    async def continue_output(self, task_id, expected_call, *, harness_replay=False, instruction=None):
         if task_id in self._jobs:
             raise StateConflict('任务仍在运行，请查询原任务')
         self._require_discovery_authorization(task_id)
         session, attempt, permission = self.runtime.continue_output(
             task_id, expected_call, max_turns=self.max_turns, require_authorized=bool(self.permission_factory),
-            tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals), harness_replay=harness_replay)
+            tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals), harness_replay=harness_replay,
+            instruction=instruction)
         self._schedule(task_id, session, permission=self._restore_project_permission(permission, task_id))
         return RuntimeHandle(task_id, session, attempt)
 
@@ -764,10 +777,12 @@ class RuntimeService:
 
         try:
             await resume_event.wait()
-            gateway = self.gateway_factory() if self.gateway_factory else None
+            input_detail = self.runtime.latest_input_detail(session_id)
+            existing_material_only = input_detail.get('existing_material_only', False)
+            gateway = self.gateway_factory() if self.gateway_factory and not existing_material_only else None
             permission = self._permissions.get(task_id)
             task = self.runtime.task(task_id)
-            policy = await self._task_policy(task, permission, session_id=session_id)
+            policy = None if existing_material_only else await self._task_policy(task, permission, session_id=session_id)
             with self.runtime.store.session() as db:
                 replay_files = self.runtime.store.runtime_replay_round_files(db, task_id, session_id)
                 replay = self.runtime.store.active_multiturn_replay(db, task_id)
@@ -777,14 +792,14 @@ class RuntimeService:
                 (policy.replay_read_digests, policy.replay_write_digests, policy.replay_output_bytes,
                  policy.replay_edits) = replay_files
 
-            management_registry = None
+            management_registry = ToolRegistry(()) if existing_material_only else None
             if (gateway is not None and policy is not None and permission is not None
                     and ('network.read' in permission.capabilities
                          or (task['mode'] == 'interactive' and permission.effective_state == 'declared'
                              and not permission.unattended and not replay and replay_files is None))):
                 management_registry = ToolRegistry()
                 management_registry.register(WEB_FETCH_TOOL)
-            if self.skill_management is not None:
+            if self.skill_management is not None and not existing_material_only:
                 requests = self.skill_management.requests(task_id)
                 installer = task['skill_scope'] == 'installed' and self.skill_management.is_installer(task['skill_version'])
                 if requests or installer:
@@ -833,7 +848,7 @@ class RuntimeService:
             bind = getattr(adapter, 'bind_runtime', None)
             if bind is not None:
                 bind(task_id=task_id, session_id=session_id, runtime=self.runtime,
-                     gateway=gateway, policy=policy, permission=self._permissions.get(task_id))
+                     gateway=gateway, policy=policy, permission=None if existing_material_only else permission)
             if task['mode'] == 'interactive' and isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 adapter.request_web_approval = partial(self._request_web_approval, task_id)
                 self._steering_adapters[task_id] = adapter
@@ -848,7 +863,7 @@ class RuntimeService:
                 start_slot=start_slot,
                 turn_slot=turn_slot,
                 model_budget_factory=self.model_budget_factory,
-                round_model_ceiling=self.runtime.latest_input_detail(session_id).get('round_model_ceiling'),
+                round_model_ceiling=input_detail.get('round_model_ceiling'),
                 hooks=self.hooks,
                 preserve_on_cancel=lambda: task_id in self._suspending,
                 cancellation_outcome=self._cancellation_outcome,
@@ -1417,7 +1432,7 @@ class RuntimeService:
                     next_action += (f' 已保存的独立审查{label}。可用 '
                                     f'{review_prefix}runtime-review {task_id} {artifact_id} --saved 查看意见。')
             if task['mode'] == 'background':
-                next_action += ' 后台任务不支持原会话追问。'
+                next_action += ' 可在对话里发送新的要求，原后台任务有独立记录。'
             else:
                 session_id = self.runtime.latest_session(task_id)['id']
                 used, _ = self.runtime.model_call_progress(session_id)
@@ -1425,7 +1440,7 @@ class RuntimeService:
                 if limit is None:
                     limit = self.max_turns
                 if limit is not None and used >= limit:
-                    next_action += f' 当前会话的模型派发额度已用完（{used}/{limit}），无法继续追问。'
+                    next_action += f' 当前会话的模型派发额度已用完（{used}/{limit}）。可将下一条消息发到新对话。'
                     if self.max_turns is None or limit < self.max_turns:
                         ceiling = f'（服务上限 {self.max_turns} 回合）' if self.max_turns is not None else ''
                         next_action += (f' 如需继续，可显式追加回合额度{ceiling}：'
@@ -1942,6 +1957,10 @@ class RuntimeService:
         task['write_previews'] = self.runtime.edit_previews(task_id, tool='write')
         task['pending_confirmation'] = (self.runtime.pending_confirmation(task_id)
                                         if task['status'] == 'awaiting_user' else None)
+        pending = task['pending_confirmation']
+        if pending and task['mode'] == 'interactive':
+            task['interrupted_web_resume_available'] = self.runtime.interrupted_web_resume_available(
+                task_id, pending['session_id'])
         if task['status'] == 'context_limit' and task['mode'] == 'interactive':
             session = self.runtime.latest_session(task_id)
             task['context_compaction_available'] = (
@@ -1974,6 +1993,8 @@ class RuntimeService:
                 task['session_id'] = session_id
             if task['status'] == 'completed':
                 task['result'] = self.runtime.last_reply(session_id)
+                if task['mode'] == 'interactive':
+                    task['turn_duration_seconds'] = self.runtime.completed_turn_duration(session_id)
         adapter = self._steering_adapters.get(task_id)
         if adapter is not None and adapter.steering_ready:
             task['steering_ready'] = True

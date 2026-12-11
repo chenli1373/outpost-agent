@@ -13,7 +13,7 @@ from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import Message
-from ...domain.calls import is_completed_read_error
+from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
 
@@ -780,7 +780,8 @@ class RuntimeStore:
 
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
-                        work_rules=None, project_rules=None, scheduled_due=None, project_access=None):
+                        work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
+                        existing_material_only=False):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -793,24 +794,71 @@ class RuntimeStore:
             if task['mode'] != 'interactive':
                 return None
             eligible = task['status'] in ('completed', 'interrupted', 'context_limit')
-            if task['status'] == 'blocked':
+            web_declined = False
+            resume_stopped = False
+            reason = None
+            if task['status'] == 'blocked' or existing_material_only:
                 last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
                                   (task_id,)).fetchone()
-                eligible = last is not None and last['reason'] == 'unattended_permission_blocked'
-            if not eligible:
-                return None
+                reason = last['reason'] if last else None
+                if existing_material_only:
+                    eligible = (task['status'] == 'completed' or task['status'] == 'interrupted'
+                                or (task['status'] == 'failed' and reason in TRANSIENT_PROVIDER_ERRORS)
+                                or (task['status'] == 'blocked' and reason in {
+                                    'unattended_permission_blocked', 'tool_budget_exhausted', 'tool_proposal_limit',
+                                    'web_approval_not_granted',
+                                }))
+                    if not eligible:
+                        raise StateConflict('当前任务无法直接用已有资料接续。请检查任务状态；需要重跑时可输入「继续」查看确认选项。')
+                    if (db.execute("SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND status IN ('unknown','dispatched')",
+                                   (task_id,)).fetchone()
+                            or self.background_write_approvals(task_id=task_id, db=db)
+                            or self.pending_initial_authorizations(task_id=task_id, db=db)):
+                        raise StateConflict('有操作待确认或待审批，请先处理后再继续。')
+                    if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
+                        raise StateConflict('原任务授权已失效，请先检查任务权限。')
+                else:
+                    web_declined = reason == 'web_approval_not_granted' and scheduled_due is None and not harness_replay
+                    eligible = web_declined or reason == 'unattended_permission_blocked'
             session = db.execute('''SELECT id,attempt_id,status FROM runtime_sessions
                                     WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1''',
                                  (task_id,)).fetchone()
             if session is None or session['status'] != task['status']:
                 return None
             session_id = session['id']
+            if not existing_material_only and scheduled_due is None and not harness_replay:
+                resume_stopped = task['status'] == 'cancelled' or (
+                    task['status'] == 'blocked' and reason == 'user_confirmed_failed')
+                if task['status'] == 'blocked' and reason == 'permission_not_authorized':
+                    resume_stopped = self.permission_broker(task_id, db=db).effective_state == 'authorized'
+                if task['status'] == 'blocked' and reason == 'overwrite_requires_explicit_authorization':
+                    resume_stopped = bool(db.execute('''SELECT 1 FROM runtime_tool_calls WHERE session_id=?
+                        AND reason='overwrite_requires_explicit_authorization' AND resolution='rejected' ''',
+                        (session_id,)).fetchone())
+                eligible = eligible or resume_stopped
+            if web_declined or resume_stopped:
+                if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
+                              (status='dispatched' OR (status='unknown' AND resolution IS NULL))""",
+                              (task_id,)).fetchone() or self.background_write_approvals(task_id=task_id, db=db):
+                    raise StateConflict('有操作结果待核实或待审批，请先处理后再继续。')
+            if web_declined:
+                input_text = input_text or prompt
+                prompt += ('\n\n上一轮网页读取未获批准，网页请求未执行。结合已有对话响应本次要求。'
+                           '如果仍需读取网页，请重新提出网页读取申请，由用户在授权面板确认。')
+            interrupted_reads = []
+            if task['status'] == 'awaiting_user' and scheduled_due is None and not harness_replay:
+                interrupted_reads = self._legacy_interrupted_web_reads(task_id, session_id, db)
+                eligible = bool(interrupted_reads)
+            if not eligible:
+                return None
             if task['status'] == 'context_limit' and self.context_recovery_call(task_id, session_id, db=db) is None:
                 return None
             used, _ = self.model_call_progress(session_id, db=db)
             limit = task['model_call_limit']
             limit = max_turns if limit is None else limit
             if limit is not None and used >= limit:
+                if existing_material_only:
+                    raise StateConflict('原会话模型额度已用完，无法继续使用已有资料。')
                 return None
             if scheduled_due is not None:
                 claimed = db.execute('''UPDATE runtime_project_schedules
@@ -819,6 +867,9 @@ class RuntimeStore:
                 if claimed is None:
                     return None
                 self._event(db, task_id, session_id, 'project_schedule_dispatched', {'due_at': scheduled_due})
+            for row in interrupted_reads:
+                db.execute("UPDATE runtime_tool_calls SET status='cancelled' WHERE id=?", (row['id'],))
+                self._event(db, task_id, session_id, 'tool_interrupted', dict(row) | {'status': 'cancelled'})
             if permission is not None:
                 self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
@@ -831,7 +882,8 @@ class RuntimeStore:
                        (now, session['attempt_id']))
             db.execute("UPDATE runtime_tasks SET status='running',updated_at=? WHERE id=?", (now, task_id))
             self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True,
-                              rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None)
+                              rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
+                              existing_material_only=existing_material_only)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
             if start_paused:
                 self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
@@ -1016,11 +1068,24 @@ class RuntimeStore:
                 ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()
         return json.loads(row['detail']) if row else {}
 
+    def completed_turn_duration(self, session_id):
+        with self.store.session() as db:
+            end = db.execute("""SELECT id, created_at FROM runtime_events
+                WHERE session_id=? AND type='session_finished' AND json_extract(detail,'$.status')='completed'
+                ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()
+            if end is None:
+                return None
+            start = db.execute("""SELECT created_at FROM runtime_events WHERE session_id=? AND id<?
+                AND type IN ('user_message','session_started','output_continuation_requested')
+                ORDER BY id DESC LIMIT 1""", (session_id, end['id'])).fetchone()
+        if start is not None:
+            return max(0, (datetime.fromisoformat(end['created_at']) - datetime.fromisoformat(start['created_at'])).total_seconds())
+
     def global_rules_updated(self, session_id):
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
 
     def _input_event(self, db, task_id, session_id, prompt, reference_entries, *, followup=False, rules_updated=False,
-                     round_model_ceiling=None):
+                     round_model_ceiling=None, existing_material_only=False):
         detail = {'chars': len(prompt)}
         if followup:
             detail['followup'] = True
@@ -1028,6 +1093,8 @@ class RuntimeStore:
             detail['global_rules_updated'] = True
         if round_model_ceiling is not None:
             detail['round_model_ceiling'] = round_model_ceiling
+        if existing_material_only:
+            detail['existing_material_only'] = True
         if any(preview is not None for _, preview in reference_entries):
             detail['reference_entries'] = reference_entries
         self._event(db, task_id, session_id, 'user_message', detail)
@@ -1095,7 +1162,8 @@ class RuntimeStore:
                     ON e.type='partial_response_saved' AND json_extract(e.detail,'$.model_call_id')=c.id
                 JOIN runtime_messages m ON m.id=json_extract(e.detail,'$.message_id')''', (session_id, target_call_id))]
 
-    def continue_output(self, task_id, expected_call, *, max_turns, require_authorized, tool_budget_caps, harness_replay=False):
+    def continue_output(self, task_id, expected_call, *, max_turns, require_authorized, tool_budget_caps,
+                        harness_replay=False, instruction=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             task = db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
@@ -1130,13 +1198,14 @@ class RuntimeStore:
             db.execute('INSERT INTO runtime_output_continuations(source_call_id,session_id,prefix) VALUES (?,?,?)',
                        (expected_call, session_id, partial['content']))
             boundary = json.dumps(partial['content'][-160:], ensure_ascii=False)
+            update = (f'\n用户对剩余正文的补充要求（只调整尚未输出的部分）：{instruction}' if instruction else '')
             self._append_message(db, session_id, Message('user',
                 '继续上一条因输出上限中断的回复。已保存的正文将原样作为前缀。'
                 '只输出紧接截断位置的剩余正文，不重复开头、不复述已保存章节、不添加续写说明。'
                 '如果截断在句子、代码行或代码块内，先接完该处，再进入下一节。'
                 '保留拼接所需的空格和换行。沿用原任务和已有证据，不重新执行已完成的操作，不编造未核实内容。\n'
-                f'已保存正文的末尾字符（JSON 字符串，仅用于定位，不要重复输出）：{boundary}',
-                'output_continuation'), _now(), input_text='继续')
+                f'已保存正文的末尾字符（JSON 字符串，仅用于定位，不要重复输出）：{boundary}{update}',
+                'output_continuation'), _now(), input_text=instruction or '继续')
             self.start_attempt(task_id, session_id, db=db)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
             self._event(db, task_id, session_id, 'output_continuation_requested', {'source_call_id': expected_call})
@@ -2413,6 +2482,19 @@ class RuntimeStore:
                 SELECT c.id,c.call_id,c.status,p.preview FROM runtime_tool_calls c
                 JOIN runtime_edit_previews p ON p.tool_record_id=c.id
                 WHERE c.task_id=? AND c.tool IN (?, ?) ORDER BY c.id''', (task_id, tool, f'artifact.{tool}'))]
+
+    def _legacy_interrupted_web_reads(self, task_id, session_id, db):
+        # Older adapters classified a disconnected public read as an unknown result.
+        rows = db.execute('''SELECT id,session_id,tool,call_id,reason,side_effect FROM runtime_tool_calls
+                            WHERE task_id=? AND status='unknown' AND resolution IS NULL''', (task_id,)).fetchall()
+        if all(row['session_id'] == session_id and row['tool'] == 'web_fetch' and row['side_effect'] == 'none'
+               and row['reason'] == 'harness_worker_disconnected' for row in rows):
+            return rows
+        return []
+
+    def interrupted_web_resume_available(self, task_id, session_id):
+        with self.store.session() as db:
+            return bool(self._legacy_interrupted_web_reads(task_id, session_id, db))
 
     def pending_confirmation(self, task_id):
         with self.store.session() as db:

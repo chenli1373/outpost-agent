@@ -8,14 +8,15 @@ import sys
 import termios
 import tty
 from contextlib import contextmanager
-from itertools import zip_longest
+from datetime import datetime
+from itertools import islice, zip_longest
 from textwrap import indent
 from time import monotonic, sleep
 
 from rich.cells import cell_len, chop_cells, set_cell_size
 from pygments.token import Comment, Keyword, Name, Number, Operator, String, Token
 from rich.console import Console
-from rich.markdown import BlockQuote, CodeBlock, Heading, ListItem, Markdown
+from rich.markdown import BlockQuote, CodeBlock, Heading, ListElement, ListItem, Markdown, TableElement
 from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.syntax import ANSISyntaxTheme, Syntax
@@ -27,6 +28,8 @@ _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
                 b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
                 b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out', b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
+TERMINAL_CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
+
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
 
@@ -45,8 +48,9 @@ def print_terminal_block(text, *, flush=False, error=False):
 
 class TranscriptHeading(Heading):
     def __rich_console__(self, console, options):
-        marker = '#' * int(self.tag[1:]) + ' '
-        yield Text(marker, style=self.style_name).append_text(self.text)
+        text = self.text.copy()
+        text.stylize(self.style_name)
+        yield text
 
 
 class TranscriptCodeBlock(CodeBlock):
@@ -84,6 +88,27 @@ class TranscriptListItem(ListItem):
             yield Segment.line()
 
 
+class TranscriptList(ListElement):
+    def __rich_console__(self, console, options):
+        start = self.list_start if self.list_start is not None else 1
+        for index, item in enumerate(self.items):
+            if index:
+                yield Segment.line()
+            if self.list_type == 'bullet_list_open':
+                yield from item.render_bullet(console, options)
+            else:
+                yield from item.render_number(console, options, start + index, start + len(self.items))
+
+
+class TranscriptTable(TableElement):
+    def __rich_console__(self, console, options):
+        for table in super().__rich_console__(console, options):
+            table.leading = 1
+            for column in table.columns:
+                column.overflow = 'fold'
+            yield table
+
+
 class TranscriptMarkdown(Markdown):
     elements = {
         **Markdown.elements,
@@ -92,6 +117,9 @@ class TranscriptMarkdown(Markdown):
         'code_block': TranscriptCodeBlock,
         'blockquote_open': TranscriptQuote,
         'list_item_open': TranscriptListItem,
+        'bullet_list_open': TranscriptList,
+        'ordered_list_open': TranscriptList,
+        'table_open': TranscriptTable,
     }
 
 
@@ -108,12 +136,117 @@ def transcript_theme(light):
         'markdown.link': f'underline {blue}', 'markdown.link_url': f'underline {blue}',
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
+        'cli.accent': '#2357a0' if light else '#a6c8ff',
+        'cli.heading': 'bold #2357a0' if light else 'bold #a6c8ff',
+        'cli.error': 'bold #b30c31' if light else 'bold #f38ba8',
     })
     code = ANSISyntaxTheme({Token: Style(), Comment: Style(color=muted, italic=True),
                           Keyword: Style(color=mauve), Name.Function: Style(color=blue),
                           Name.Builtin: Style(color=red), Name.Class: Style(color=yellow),
                           String: Style(color=green), Number: Style(color=peach), Operator: Style(color=teal)})
     return markdown, code
+
+
+def session_picker_lines(sessions, selected, start, width, height, *, directory_label, title, scope,
+                         search=None, notice='', worktrees=False, git_branch=False):
+    def clean(value):
+        return ' '.join(value.translate(TERMINAL_CONTROLS).split())
+
+    def entries(first):
+        previous = None
+        for index in range(first, len(sessions)):
+            item = sessions[index]
+            directory = directory_label(item)
+            if directory != previous or index == first:
+                if index > first and comfortable:
+                    yield index, Text('')
+                label = clean(directory or '未记录目录')
+                if label.startswith('/') and cell_len(label) > width - 2:
+                    label = '…/' + label.rstrip('/').rsplit('/', 1)[-1]
+                yield index, Text('  ' + label, style='cli.heading')
+            previous = directory
+            focused = index == selected
+            headline = Text('  › ' if focused else '    ', style='cli.heading')
+            identifier = str(item['session_id'])
+            status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
+                      'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断',
+                      'blocked': '受阻', 'context_limit': '上下文超限', 'output_limit': '输出达上限',
+                      'iteration_limit': '回合达上限', 'completed_chat': ''}.get(item['status'], item['status'])
+            if identifier.startswith(('daily-chat:', 'proactive-chat:')):
+                identifier, status = '', ''
+            else:
+                identifier = '#' + identifier
+            stamp = item.get('updated_at')
+            stamp = datetime.fromisoformat(stamp).astimezone().strftime('%Y-%m-%d %H:%M') if stamp else ''
+            meta = ' · '.join(filter(None, (identifier, status, '后台' if item.get('chat_detached') else '', stamp)))
+            title_text = Text(clean(item['title']) or '未命名会话', style='bold' if focused else '')
+            if not comfortable:
+                compact_meta = ' · '.join(filter(None, (identifier, stamp[5:], status)))
+                if cell_len(compact_meta) > width // 2:
+                    compact_meta = identifier or stamp[5:]
+                title_width = width - headline.cell_len - cell_len(compact_meta) - 2
+                if compact_meta and title_width >= 8:
+                    title_text.truncate(title_width, overflow='ellipsis', pad=True)
+                    title_text.append('  ' + compact_meta, style='dim')
+            headline.append_text(title_text)
+            if focused:
+                headline.stylize('reverse')
+                headline.truncate(width, overflow='ellipsis', pad=True)
+            yield index, headline
+            if comfortable:
+                yield index, Text('    ' + clean(meta), style='dim')
+
+    comfortable = height >= 16 and width >= 46
+    title_line = Text(f'  {title}  ', style='bold').append(
+        f'{selected + 1 if sessions else 0}/{len(sessions)}', style='dim')
+    header = [title_line]
+    if height >= 6:
+        filters = Text('  ' + scope, style='cli.accent')
+        filters.append('    / 搜索' + ('  ' + clean(search) if search else ''), style='dim')
+        header.append(filters)
+    exit_label = '清除搜索' if search else '关闭列表'
+    hint_parts = [('↑↓', '选择'), ('Enter', '打开'), ('Esc', exit_label)]
+    if width >= 45:
+        hint_parts.insert(2, ('空格', '预览'))
+    hints = Text('  ')
+    for key, action in hint_parts:
+        if hints.plain != '  ':
+            hints.append('   ' if width >= 45 else ' ')
+        hints.append(key, style='cli.heading').append(' ' + action)
+    footer = [hints] if height >= 3 else []
+    if height >= 9:
+        controls = '  Ctrl+A 范围   Ctrl+G 归档   Ctrl+R 重命名'
+        if worktrees:
+            controls += '   Ctrl+W 工作树'
+        if git_branch:
+            controls += '   Ctrl+B 分支'
+        footer.insert(0, Text('  ' + clean(notice) if notice else controls, style='dim'))
+    elif notice and height >= 6:
+        header[-1] = Text('  ' + clean(notice), style='dim')
+    if comfortable:
+        header.append(Text(''))
+        footer.insert(0, Text(''))
+    capacity = max(1, height - len(header) - len(footer))
+    visible = []
+    if sessions:
+        start = max(0, selected - capacity + 1, min(start, selected))
+        while True:
+            visible = list(islice(entries(start), capacity))
+            selected_rows = sum(index == selected for index, _ in visible)
+            heading_rows = int(start == selected or directory_label(sessions[selected - 1]) != directory_label(sessions[selected]))
+            group_gap = int(comfortable and heading_rows and start != selected)
+            needed = 1 + int(comfortable) + heading_rows + group_gap
+            if start == selected or selected_rows >= needed:
+                break
+            start += 1
+    body = [line for _, line in visible] or [Text('  没有匹配的会话。', style='dim')]
+    if capacity == 1 and sessions:
+        body = [list(islice(entries(selected), 2))[-1][1]]
+    body.extend(Text('') for _ in range(capacity - len(body)))
+    lines = (header + body + footer)[:height]
+    for line in lines:
+        line.truncate(width, overflow='ellipsis')
+    return lines, start
 
 
 class Composer:
@@ -138,6 +271,8 @@ class Composer:
         self.status = None
         self.session_status = ''
         self.activity = ''
+        self.queued_messages = ()
+        self.pending_steers = ()
         self.command_input = False
         self.footer = False
         self.preview = ''
@@ -427,6 +562,57 @@ class Composer:
         print(f'\r\x1b[{columns}C', end='', flush=True)
         self.drawn = True
 
+    def pending_input_lines(self, width, height):
+        groups = []
+        console = Console(width=width)
+        for messages, heading, hint, style in (
+                (self.pending_steers, '将在下一次工具调用后发送', ('Esc', '中断并发送补充'), 'dim'),
+                (self.queued_messages, '排队中的后续消息', ('Shift+←', '编辑最后一条排队消息'), 'dim italic')):
+            if not messages:
+                continue
+            title = Text('• ', style='dim').append(heading)
+            previews = []
+            for message in messages:
+                wrapped = Text(message.replace('\t', ' '), style=style).wrap(
+                    console, max(1, width - 4), overflow='fold')
+                previews.append([
+                    Text('  ↳ ' if index == 0 else '    ', style='dim').append_text(line)
+                    for index, line in enumerate(wrapped[:3])
+                ])
+                if len(wrapped) > 3:
+                    previews[-1][-1] = Text('    …', style=style)
+            footer = Text('    ').append(hint[0], style='bold').append(' ' + hint[1], style='dim')
+            groups.append((title, previews, footer))
+        if height < 1 or not groups:
+            return []
+        full_height = sum(2 + sum(map(len, previews)) for _, previews, _ in groups)
+        if full_height <= height:
+            return [line for title, previews, footer in groups for line in
+                    (title, *(line for preview in previews for line in preview), footer)]
+        lines = []
+        for index, (title, previews, _) in enumerate(groups):
+            budget = height // len(groups) + (index < height % len(groups))
+            if budget < 1:
+                continue
+            if budget > 1:
+                lines.append(title)
+                budget -= 1
+            if len(previews) > budget:
+                if budget > 1:
+                    hidden = len(previews) - budget + 1
+                    lines.append(Text(f'    … 另有 {hidden} 条', style='dim'))
+                    budget -= 1
+                else:
+                    previews[-1][0].append(f'  +{len(previews) - 1}', style='dim')
+            lines.extend(preview[0] for preview in previews[-budget:])
+        return lines
+
+    def turn_duration(self, duration):
+        console, _, _ = self.transcript_console(self.size().columns)
+        caption = f'─ 本轮用时 {duration} '
+        console.print(Text(caption + '─' * max(0, min(72, console.width - 1) - cell_len(caption)),
+                           style='dim', overflow='ellipsis', no_wrap=True), end='\n\n')
+
     def render_footer(self, label, size):
         columns, rows = size
         width = columns - 1
@@ -446,22 +632,22 @@ class Composer:
                 offset = end
             offset += 1  # The underlying draft still contains the explicit newline.
         _, _, (background, _) = self.transcript_console(width)
-        status_lines = []
-        status_row = ''
-        for field in self.status.split('  ·  '):
-            combined = f'{status_row}  ·  {field}' if status_row else field
-            if status_row and cell_len(combined) > width:
-                status_lines.append(status_row)
-                status_row = field
-            else:
-                status_row = combined
-        status_lines.append(status_row)
+        metrics = Text(style='chat.metrics')
+        for field in filter(None, self.status.split('  ·  ')):
+            separator = '  ·  ' if metrics else ''
+            if cell_len(separator + field) + metrics.cell_len > width and metrics:
+                break
+            metrics.append(separator, style='dim').append(field)
+        metrics.truncate(width, overflow='ellipsis')
         session_rows = bool(self.session_status)
         padded_prompt = label == '› ' and rows >= 10
         padding_rows = 2 if padded_prompt else 0
         activity_rows = bool(self.activity)
-        status_lines = status_lines[:min(4, max(0, rows - 2 - session_rows - padding_rows - activity_rows))]
-        spare_rows = rows - len(status_lines) - session_rows - padding_rows - activity_rows - 1
+        chrome_rows = rows - 2 - session_rows - padding_rows - activity_rows
+        # Leave room for input and status while keeping the newest pending messages visible.
+        pending = self.pending_input_lines(width, max(0, chrome_rows - 1))
+        show_metrics = bool(metrics) and chrome_rows > len(pending)
+        spare_rows = rows - show_metrics - session_rows - padding_rows - activity_rows - len(pending) - 1
         input_height = min(len(lines), rows // 2, spare_rows)
         first_line = min(max(0, cursor_row - input_height + 1), len(lines) - input_height)
         hints = self.matches[:min(8, spare_rows - input_height)]
@@ -473,8 +659,12 @@ class Composer:
                 option.append('  ' + ' '.join(details), style='dim')
             footer.append(option)
         if activity_rows:
-            footer.append(Text('• ' + self.activity, style='dim', overflow='ellipsis'))
-        footer.extend(Text(line, style='chat.metrics') for line in status_lines)
+            footer.append(Text('• ', style='cli.accent').append(self.activity, style='bold'))
+        if show_metrics:
+            if metrics.plain.startswith(('失败', '受阻', '上下文超限', '输出达上限', '回合达上限')):
+                metrics.stylize('cli.error', 0, len(metrics.plain.split('  ·  ', 1)[0]))
+            footer.append(metrics)
+        footer.extend(pending)
         if self.keymap_offset is not None:
             height = rows - len(footer) - input_height - session_rows - padding_rows - 2
             if height > 0:
@@ -510,6 +700,9 @@ class Composer:
                 model.truncate(budget - title.cell_len - project.cell_len)
                 session_status = ' · '.join((model.plain, project.plain, title.plain))
             footer.append(Text(session_status, style='dim', overflow='ellipsis'))
+            model_end = len(session_status.split(' · ', 1)[0])
+            footer[-1].stylize('not dim', 0, model_end)
+            footer[-1].stylize('cli.accent', 0, model_end)
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
         self.draw_bottom(size, footer, cursor=cursor)
@@ -590,7 +783,10 @@ class Composer:
             if numbered:
                 prefix += f'{index + 1}. '
             style = Style(bold=True, reverse=True) if focused else background
-            lines.append(Text(prefix + options[index], style=style, overflow='ellipsis'))
+            option = Text(prefix + options[index], style=style, overflow='ellipsis')
+            if focused:
+                option.stylize('cli.accent', len(inset) - 2, len(inset))
+            lines.append(option)
         if height > len(lines):
             if free_rows:
                 lines.append(Text(' ', style=background))

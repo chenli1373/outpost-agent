@@ -307,18 +307,18 @@ class PiSession:
         self._stderr_task = None
         self.closed = False
         self.steering_ready = False
-        self.pending_steer = None
+        self.pending_steers = {}
 
     def steer(self, steer_id, text):
         if not self.steering_ready or self.closed or self.process.stdin.is_closing():
             return False
-        if self.pending_steer is not None:
-            return self.pending_steer == (steer_id, text)
+        if steer_id in self.pending_steers:
+            return self.pending_steers[steer_id] == text
         try:
             self.process.stdin.write(json.dumps({'steer_id': steer_id, 'steer': text}).encode() + b'\n')
         except (ConnectionError, OSError):
             return False
-        self.pending_steer = (steer_id, text)
+        self.pending_steers[steer_id] = text
         return True
 
     async def _start(self):
@@ -360,17 +360,16 @@ class PiSession:
                     elif record.get('steering_ready'):
                         self.steering_ready = True
                     elif 'steer_rejected' in record:
-                        if self.pending_steer and self.pending_steer[0] == record['steer_rejected']:
-                            self.pending_steer = None
+                        if self.pending_steers.pop(record['steer_rejected'], None) is not None:
                             if on_event is not None:
                                 on_event({'type': 'steering_rejected', 'id': record['steer_rejected']})
                     elif 'event' in record:
                         event = record['event']
                         if event['type'] == 'steering_applied':
-                            if not self.pending_steer or event['id'] != self.pending_steer[0]:
+                            text = self.pending_steers.pop(event['id'], None)
+                            if text is None:
                                 raise WorkerError('Pi returned an unexpected steering message')
-                            event['text'] = self.pending_steer[1]
-                            self.pending_steer = None
+                            event['text'] = text
                         if on_event is not None:
                             on_event(event)
                     elif 'error' in record:
@@ -394,7 +393,7 @@ class PiSession:
             raise WorkerError('Pi exceeded the per-call time limit', reason='timeout') from error
         finally:
             self.steering_ready = False
-            self.pending_steer = None
+            self.pending_steers = {}
 
     async def close(self):
         if self.closed:
