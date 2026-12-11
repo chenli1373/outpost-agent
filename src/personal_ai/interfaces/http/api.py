@@ -3138,8 +3138,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(404, '此任务未启用自动归档')
             return runtime_service.retry_delivery(task_id)
 
+        @app.get('/runtime/tasks/{task_id}/delivery/conflicts/{artifact_id}')
+        async def preview_runtime_delivery_conflict(task_id: int, artifact_id: int):
+            if not managed_runtime:
+                raise HTTPException(404, '此任务未启用自动归档')
+            return runtime_service.delivery_conflict(task_id, artifact_id)
+
+        @app.post('/runtime/tasks/{task_id}/delivery/conflicts/{artifact_id}')
+        async def resolve_runtime_delivery_conflict(task_id: int, artifact_id: int,
+                                                    decision: Annotated[Literal['keep', 'separate'], Body(embed=True)]):
+            if not managed_runtime:
+                raise HTTPException(404, '此任务未启用自动归档')
+            return runtime_service.delivery_conflict(task_id, artifact_id, decision=decision)
+
         @app.get('/runtime/tasks/{task_id}/artifacts/{artifact_id}')
-        async def runtime_artifact(task_id: int, artifact_id: int):
+        async def runtime_artifact(task_id: int, artifact_id: int, published: bool = False, retained: bool = False):
+            if published or retained:
+                if not managed_runtime:
+                    raise HTTPException(404, '此任务未启用自动归档')
+                return runtime_service.read_published_artifact(task_id, artifact_id, retained=retained)
             return runtime_service.read_artifact(task_id, artifact_id)
 
         @app.post('/runtime/tasks/{task_id}/artifacts/{artifact_id}/accept')
@@ -3516,6 +3533,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
         return material_inbox.list(runtime, query=query, source=source, before=before,
                                    start=start.isoformat() if start else None, end=end.isoformat() if end else None)
+
+    @app.post('/runtime/inbox/mentions')
+    def runtime_inbox_mentions(text: Annotated[str, Body(embed=True, max_length=32000)],
+                               source: Annotated[Literal['微信', '电脑'] | None, Body()] = None):
+        return material_inbox.mentions(text, source=source) if material_inbox is not None else []
 
     @app.post('/runtime/inbox/defer')
     def defer_runtime_inbox(ids: Annotated[list[int], Body(embed=True, min_length=1, max_length=100)]):

@@ -1062,6 +1062,49 @@ class RuntimeStore:
                 "SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,))
                     if (detail := json.loads(row['detail']))}
 
+    def saved_delivery_directory(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT path FROM runtime_delivery_directories WHERE task_id=?', (task_id,)).fetchone()
+            return Path(row['path']) if row else None
+
+    def delivery_resolutions(self, task_id):
+        with self.store.session() as db:
+            rows = db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='delivery_conflict_resolved'",
+                              (task_id,)).fetchall()
+        return {number: detail['decision'] for row in rows if (detail := json.loads(row['detail']))
+                for number in detail['artifact_ids']}
+
+    def retained_delivery_paths(self, task_id):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT detail FROM runtime_events WHERE task_id=?
+                AND type='delivery_conflict_resolved' AND json_extract(detail,'$.retained_only')=1""", (task_id,))
+            return {detail['base_artifact']: detail['path'] for row in rows if (detail := json.loads(row['detail']))}
+
+    def delivery_working_sources(self, task_id):
+        resolved = self.delivery_resolutions(task_id)
+        sources = {path: number for number, path in sorted(self.project_archives(task_id).items())
+                   if number not in resolved}
+        with self.store.session() as db:
+            for row in db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='delivery_conflict_resolved' ORDER BY id",
+                                  (task_id,)):
+                detail = json.loads(row['detail'])
+                path, number = detail['path'], detail['base_artifact']
+                sources[path] = max(number, sources.get(path, 0))
+        return sources
+
+    def record_delivery_resolution(self, task_id, numbers, decision, *, output, selected,
+                                   published, base_artifact, base):
+        with self.store.session() as db:
+            if base_artifact is not None:
+                db.execute('INSERT OR REPLACE INTO runtime_delivery_text_bases VALUES (?,?,?)',
+                           (task_id, base_artifact, base))
+            if output is not None:
+                self._event(db, task_id, None, 'project_artifact_archived',
+                            {'artifact_id': selected, 'path': str(output)})
+            self._event(db, task_id, None, 'delivery_conflict_resolved',
+                        {'artifact_ids': numbers, 'decision': decision, 'path': str(published),
+                         'base_artifact': base_artifact, 'retained_only': decision == 'separate' and base_artifact == selected})
+
     def delivery_text_base(self, task_id, artifact_id):
         with self.store.session() as db:
             row = db.execute('SELECT content FROM runtime_delivery_text_bases WHERE task_id=? AND artifact_id=?',
@@ -1076,7 +1119,8 @@ class RuntimeStore:
     def project_archive_failures(self, task_id):
         with self.store.session() as db:
             rows = db.execute("""SELECT type, detail FROM runtime_events WHERE task_id=? AND
-                type IN ('project_archive_failed','project_artifact_archived','project_archive_retried') ORDER BY id""",
+                type IN ('project_archive_failed','project_artifact_archived','project_archive_retried',
+                         'delivery_conflict_resolved') ORDER BY id""",
                               (task_id,)).fetchall()
         failures = {}
         for row in rows:
@@ -1084,6 +1128,9 @@ class RuntimeStore:
             number = detail.get('artifact_id')
             if row['type'] == 'project_archive_failed':
                 failures[number] = detail
+            elif row['type'] == 'delivery_conflict_resolved':
+                for resolved in detail['artifact_ids']:
+                    failures.pop(resolved, None)
             else:
                 failures.pop(number, None)
         return list(failures.values())
@@ -1726,7 +1773,8 @@ class RuntimeStore:
     def artifacts(self, task_id):
         with self.store.session() as db:
             return [self._artifact_row(row) for row in db.execute(
-                '''SELECT a.*,s.attempt_id FROM runtime_artifacts a
+                '''SELECT a.*,s.attempt_id,f.path AS file_path FROM runtime_artifacts a
+                   LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                    LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
                    WHERE a.task_id=? ORDER BY a.id''', (task_id,))]
 

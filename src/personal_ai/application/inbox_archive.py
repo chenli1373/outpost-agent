@@ -6,6 +6,8 @@ from pathlib import Path
 import stat
 from time import time_ns
 
+from .inbox_mentions import inbox_names, inbox_requests
+
 
 class InboxArchive:
     def __init__(self, root, store):
@@ -86,6 +88,21 @@ class InboxArchive:
     def defer(self, ids):
         with self.store.session() as db:
             db.executemany('UPDATE inbox_materials SET deferred=1 WHERE id=?', ((number,) for number in ids))
+
+    def mentions(self, text, *, source=None):
+        with self.store.session() as db:
+            rows = db.execute("SELECT * FROM inbox_materials WHERE (instr(lower(?),lower(name))>0 "
+                              "OR instr(path,'（')>0) AND (? IS NULL OR source=?) ORDER BY id DESC",
+                              (text, source, source))
+            items = []
+            for row in rows:
+                item = dict(row)
+                if not any(name.casefold() in text.casefold() for name in inbox_names(item)):
+                    continue
+                path = Path(item['path'])
+                if path.resolve() == path and path.is_file():
+                    items.append(item)
+        return [{'name': name, 'items': candidates} for name, candidates in inbox_requests(text, items)]
 
     def list(self, runtime, *, query='', source=None, start=None, end=None, before=None, limit=100):
         with self.store.session() as db:

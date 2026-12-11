@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from difflib import unified_diff
 from hashlib import sha256
 from pathlib import Path
 from typing import Callable
@@ -976,8 +977,7 @@ class RuntimeService:
         staging = self._project_delivery_directory(task_id)
         root = self.project_archive_root.resolve()
         updated = []
-        latest = {path: number for number, path in sorted(self.runtime.project_archives(task_id).items())}
-        for path, number in latest.items():
+        for path, number in self.runtime.delivery_working_sources(task_id).items():
             published = Path(path)
             if not published.is_relative_to(root):
                 continue
@@ -1008,6 +1008,59 @@ class RuntimeService:
         if self.runtime.project_archive_failures(task_id):
             self._archive_project_artifacts(task_id, self.runtime.project_directory(task_id))
         return self.status(task_id)
+
+    def delivery_conflict(self, task_id, artifact_id, *, decision=None):
+        task = self.runtime.task(task_id)
+        if task.get('session_deleted_at') or task_id in self._jobs or task['status'] in {'running', 'paused'}:
+            raise StateConflict('请在任务结束后处理产物冲突')
+        failures = {item['artifact_id'] for item in self.runtime.project_archive_failures(task_id)
+                    if item.get('artifact_id') and item.get('conflict')}
+        if artifact_id not in failures:
+            raise StateConflict('这份草稿已处理或没有文件冲突')
+        artifact = self.runtime.read_artifact(task_id, artifact_id)
+        directory = self.runtime.saved_delivery_directory(task_id)
+        staging = self._project_delivery_directory(task_id)
+        working = Path(artifact.get('path', ''))
+        if (self.project_archive_root is None or directory is None
+                or not directory.is_relative_to(self.project_archive_root.resolve())
+                or not working.is_relative_to(staging) or working.resolve() != working):
+            raise StateConflict('此产物无法安全定位，仍可预览草稿')
+        published = directory / working.relative_to(staging)
+        related = [item['id'] for item in self.runtime.artifacts(task_id)
+                   if item['id'] in failures and item.get('file_path') == str(working)]
+        latest = max(related, default=artifact_id)
+        if artifact_id != latest:
+            raise StateConflict(f'请从最新的冲突草稿 #{latest} 处理此文件')
+        try:
+            current = delivery_text(published)
+            draft = artifact['content']
+            if decision is None:
+                current_lines = current.splitlines(keepends=True)
+                draft_lines = draft.splitlines(keepends=True)
+                if max(len(current_lines), len(draft_lines)) > 4000:
+                    return {'path': str(published), 'diff': '文件行数超出差异预览范围。', 'truncated': True}
+                difference = ''.join(unified_diff(current_lines, draft_lines, fromfile='磁盘版本', tofile='模型草稿'))
+                return {'path': str(published), 'diff': difference[:24000], 'truncated': len(difference) > 24000}
+            output = None
+            if decision == 'separate':
+                marker = f'（草稿 {artifact_id}）'
+                stem = published.stem.encode()[:180].decode(errors='ignore')
+                output = published.with_name(stem + marker + published.suffix)
+                try:
+                    _write_atomic(output, draft, overwrite=False)
+                except FileExistsError:
+                    if delivery_text(output) != draft:
+                        raise
+            if delivery_text(published) != current:
+                raise DeliveryConflict('归档文件刚刚发生变化')
+            _write_atomic(working, current)
+        except (OSError, ValueError) as error:
+            raise StateConflict('无法读取当前版本或保存草稿，请核对文件权限和路径') from error
+        base_id = self.runtime.delivery_working_sources(task_id).get(str(published), artifact_id)
+        visible = output or (published if base_id == artifact_id else None)
+        self.runtime.record_delivery_resolution(task_id, related, decision, output=visible, selected=artifact_id,
+                                                published=published, base_artifact=base_id, base=current)
+        return {'path': str(published), 'draft_path': str(output) if output is not None else None}
 
     def _archive_project_artifacts(self, task_id, directory):
         if self.project_archive_root is None:
@@ -1046,12 +1099,13 @@ class RuntimeService:
         staging = self._project_delivery_directory(task_id)
         if self.runtime.project_archive_failures(task_id):
             self.runtime.event(task_id, None, 'project_archive_retried', {})
-        latest = {path: number for number, path in sorted(archived.items())}
+        latest = self.runtime.delivery_working_sources(task_id) if self.inbox_archive is not None else {}
         blocked_paths = set()
+        resolved = self.runtime.delivery_resolutions(task_id)
         for item in items:
             if item['kind'] not in {'runtime_response', 'runtime_file', 'runtime_script_bundle'}:
                 continue
-            if item['id'] in archived:
+            if item['id'] in archived or item['id'] in resolved:
                 continue
             output = None
             try:
@@ -1858,6 +1912,19 @@ class RuntimeService:
     def read_artifact(self, task_id, artifact_id):
         return self.runtime.read_artifact(task_id, artifact_id)
 
+    def read_published_artifact(self, task_id, artifact_id, *, retained=False):
+        self.runtime.task(task_id)
+        path = self.runtime.project_archives(task_id).get(artifact_id)
+        if retained:
+            path = self.runtime.retained_delivery_paths(task_id).get(artifact_id)
+        if (not path or self.project_archive_root is None
+                or not Path(path).is_relative_to(self.project_archive_root.resolve())):
+            raise StateConflict('找不到已保存的文件')
+        try:
+            return {'content': delivery_text(Path(path))}
+        except (OSError, ValueError) as error:
+            raise StateConflict('无法预览已保存的文件，仍可查看交付记录') from error
+
     def background_write_approvals(self):
         return self.runtime.background_write_approvals()
 
@@ -2118,9 +2185,15 @@ class RuntimeService:
         task['artifacts'] = self.runtime.artifacts(task_id)
         if 'project_directory' in task or self.inbox_archive is not None:
             archived = self.runtime.project_archives(task_id)
+            resolutions = self.runtime.delivery_resolutions(task_id)
+            retained = self.runtime.retained_delivery_paths(task_id) if resolutions else {}
             if failures := self.runtime.project_archive_failures(task_id):
                 task['delivery_failures'] = failures
             for artifact in task['artifacts']:
+                if artifact['id'] in resolutions:
+                    artifact['delivery_resolution'] = resolutions[artifact['id']]
+                if artifact['id'] in retained:
+                    artifact['retained_path'] = retained[artifact['id']]
                 if artifact['id'] in archived:
                     artifact['archive_path'] = archived[artifact['id']]
         if after is None:
