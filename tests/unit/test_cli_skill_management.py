@@ -103,7 +103,7 @@ def test_run_requires_pending_request_and_confirmation(monkeypatch, statuses, an
         return {'status': 'paused', 'items': [{'status': status} for status in statuses]}
 
     result = authorize_skill_management(api, '/runtime/tasks/7', 'run')
-    assert bool(result) is resumed
+    assert (result is not None) is resumed
     assert calls == [('/runtime/tasks/7/skill-management', 'GET')] + (
         [('/runtime/tasks/7', 'GET'), ('/runtime/tasks/7/resume', 'POST')] if resumed else [])
 
@@ -129,7 +129,7 @@ def test_completed_installation_consultation_continues_original_task(monkeypatch
     def api(path, *, method='GET', body=None):
         calls.append((path, method, body))
         return {'items': [{'status': 'authorized'}]} if path.endswith('/skill-management') else {'status': 'completed'}
-    assert authorize_skill_management(api, '/runtime/tasks/7', 'run')
+    assert authorize_skill_management(api, '/runtime/tasks/7', 'run') == set()
     assert calls[-1][0:2] == ('/runtime/tasks/7/followup', 'POST')
     assert not any('/resume' in item[0] for item in calls)
 
@@ -140,3 +140,57 @@ def test_retired_remote_skill_chat_commands_do_not_call_api(action, capsys):
         pytest.fail('不得发送远程 Skill 请求')
     authorize_skill_management(api, '/runtime/tasks/7', action)
     assert 'local、list、detail' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('status', ['pending', 'verified', 'rejected'])
+def test_installation_receipt_describes_the_actual_installation(monkeypatch, capsys, status):
+    skill = {'alias': 'pdf', 'version': 'pdf-v1', 'status': status,
+             'source': {'kind': 'github', 'repository': 'example/skills', 'path': 'skills/pdf'},
+             'metadata': {'description': '提取 PDF 中的文字'}}
+    items = [{'id': 'installed', 'operation': 'install_github', 'status': 'succeeded', 'result': skill}]
+
+    def api(path):
+        assert path == '/runtime/tasks/7/skill-management'
+        return {'items': items}
+
+    authorize_skill_management(api, '/runtime/tasks/7', 'status', service_options=('--state', '/state dir', '--port', '9021'))
+    output = capsys.readouterr().out
+    assert '$pdf · 已安装' in output
+    assert '用途 · 提取 PDF 中的文字' in output and '来源 · example/skills · skills/pdf' in output
+    assert ('--skill-version pdf-v1 --skill-trial' in output) == (status == 'pending')
+    assert ("--state '/state dir' --port 9021" in output) == (status == 'pending')
+    assert ('用 /skills 查看当前项目' in output) == (status == 'verified')
+    assert ('未通过验收' in output) == (status == 'rejected')
+
+    authorize_skill_management(api, '/runtime/tasks/7', 'status --json')
+    assert '"version": "pdf-v1"' in capsys.readouterr().out
+
+
+def test_chat_reports_only_new_installation_receipts_after_run(monkeypatch, capsys):
+    from personal_ai.interfaces.cli.chat import runtime_chat
+
+    commands = iter(['/skill-manage run', 'y', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    task = {'id': 7, 'mode': 'interactive', 'status': 'completed', 'result': '管理操作已完成'}
+    old = {'id': 'old', 'operation': 'install_github', 'status': 'failed', 'error': '上一次失败'}
+    new = {'id': 'one', 'operation': 'install_local', 'status': 'authorized'}
+    posts = []
+
+    def api(path, *, method='GET', body=None):
+        if path == '/runtime/tasks/7/skill-management':
+            skill = {'alias': 'notes', 'version': 'notes-v1', 'status': 'pending',
+                     'source': {'kind': 'local', 'path': '/tmp/notes'}, 'metadata': {'description': '整理笔记'}}
+            return {'items': [old, new | {'status': 'succeeded', 'result': skill} if posts else new]}
+        if method == 'POST':
+            assert path == '/runtime/tasks/7/followup'
+            posts.append(body)
+            return {'task_id': 7}
+        assert path == '/runtime/tasks/7'
+        return task
+
+    runtime_chat(api, 7)
+
+    output = capsys.readouterr().out
+    assert len(posts) == 1
+    assert '$notes · 已安装 · 待试用' in output and '/tmp/notes' in output
+    assert '上一次失败' not in output

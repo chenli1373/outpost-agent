@@ -907,7 +907,7 @@ class RuntimeStore:
 
     def project_sessions(self, directory, *, progress_only=False):
         with self.store.session() as db:
-            rows = db.execute('''SELECT t.id AS task_id, s.id AS session_id, t.status,
+            rows = db.execute('''SELECT t.id AS task_id, s.id AS session_id, t.status, t.updated_at,
                 coalesce(t.session_name, substr(t.goal, 1, 100)) AS title
                 FROM runtime_project_sessions AS p JOIN runtime_tasks AS t ON t.id=p.task_id
                 JOIN runtime_sessions AS s ON s.id=(SELECT id FROM runtime_sessions
@@ -3061,8 +3061,16 @@ class RuntimeStore:
                                AND json_extract(e.detail, '$.fork')=1
                        ) AND NOT EXISTS (
                            SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='user_message'
-                       ) THEN 'first_prompt' END) AS pending_action
+                       ) THEN 'first_prompt' END) AS pending_action,
+                       coalesce(r.type='task_recovered',0) AS recovered,
+                       CASE WHEN p.value='recover' AND r.type='task_recovery_blocked' THEN json_extract(r.detail, '$.message')
+                       END AS recovery_block_message,
+                       EXISTS(SELECT 1 FROM runtime_artifacts a WHERE a.task_id=t.id) AS has_artifacts
                 FROM runtime_tasks AS t LEFT JOIN json_each(?) AS p ON p.key=CAST(t.id AS TEXT)
+                LEFT JOIN runtime_events r ON r.id=(SELECT e.id FROM runtime_events e WHERE e.task_id=t.id
+                    AND e.type IN ('task_recovered','task_recovery_blocked') AND e.session_id=(
+                        SELECT s.id FROM runtime_sessions s WHERE s.task_id=t.id AND s.role='executor'
+                        ORDER BY s.attempt DESC,s.id DESC LIMIT 1) ORDER BY e.id DESC LIMIT 1)
                 WHERE t.session_deleted_at IS NULL AND t.session_archived=0 AND (t.mode='background' OR EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                 )) ORDER BY (p.value IS NOT NULL) DESC, t.updated_at DESC, t.id DESC LIMIT 20

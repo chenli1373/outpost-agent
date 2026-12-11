@@ -2,16 +2,58 @@
 
 import json
 from pathlib import Path
+from shlex import join as shell_join
 
 
 # 外部文本只作展示，不允许向终端发送控制序列。
 _CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
 
 
-def authorize_skill_management(call_api, path, action):
+def show_installation_receipts(items, service_options=(), *, request_ids=None):
+    for item in items:
+        if item.get('operation') not in {'install_local', 'install_github'} or (
+                request_ids is not None and item['id'] not in request_ids):
+            continue
+        if item['status'] == 'failed':
+            print(f"Skill 安装失败 · {item.get('error') or '用 /skill-manage status --json 查看详情'}".translate(_CONTROLS))
+            continue
+        if item['status'] != 'succeeded':
+            continue
+        skill = item['result']
+        source = skill['source']
+        origin = (f"{source['repository']} · {source['path']}" if source['kind'] == 'github'
+                  else source.get('path') or source.get('install_path'))
+        status = {'pending': '待试用', 'verified': '已通过试用', 'rejected': '未通过验收'}[skill['status']]
+        installed = '已安装' if not skill.get('already_installed') else '此前已安装'
+        lines = [f"${skill['alias']} · {installed} · {status}"]
+        if description := skill['metadata'].get('description'):
+            lines.append(f'  用途 · {description}')
+        if origin:
+            lines.append(f'  来源 · {origin}')
+        if skill['status'] == 'pending':
+            command = shell_join(('PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
+                                  *service_options, 'runtime-submit', '--skill-scope', 'installed',
+                                  '--skill-version', skill['version'], '--skill-trial',
+                                  '--skill-trial-criteria', '填写通过标准', '填写试用任务'))
+            lines.extend(('  下一步 · 保持 Outpost 运行，在仓库目录的另一终端填写任务和标准后试用。', f'  {command}'))
+        elif skill['status'] == 'verified':
+            lines.append('  下一步 · 用 /skills 查看当前项目可调用的 Skill。')
+        print('\n'.join(lines).translate(_CONTROLS))
+
+
+def authorize_skill_management(call_api, path, action, *, service_options=()):
     endpoint = f'{path}/skill-management'
-    if action == 'status':
-        print(json.dumps(call_api(endpoint), ensure_ascii=False, indent=2).translate(_CONTROLS))
+    if action in {'status', 'status --json'}:
+        result = call_api(endpoint)
+        if action == 'status':
+            items = result['items']
+            show_installation_receipts(items, service_options)
+            remaining = [item for item in items if item.get('operation') not in {'install_local', 'install_github'}
+                         or item.get('status') not in {'succeeded', 'failed'}]
+            if remaining or not items:
+                print(json.dumps({'items': remaining}, ensure_ascii=False, indent=2).translate(_CONTROLS))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2).translate(_CONTROLS))
         return
     if action == 'approve':
         proposals = [item for item in call_api(endpoint)['items'] if item['status'] == 'proposed']
@@ -49,7 +91,8 @@ def authorize_skill_management(call_api, path, action):
         else:
             print('当前任务不能恢复，请先查询任务状态。')
             return
-        return True
+        return {item['id'] for item in requests if item['status'] == 'authorized' and item.get('operation') in
+                {'install_local', 'install_github'}}
     if action not in {'local', 'list', 'detail'}:
         print('用 /skill-manage local、list、detail 准备操作，status 查询原请求，run 恢复已授权任务。')
         return

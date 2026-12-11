@@ -25,7 +25,7 @@ from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .memory import format_memories, memory_query
-from .skill_management import authorize_skill_management
+from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_fields, runtime_status_guidance)
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
@@ -47,6 +47,15 @@ _CONTINUE_WRITING = re.compile(r'(?:请)?(?:继续写|接着写|续写)(?:[，,:
 _EXISTING_MATERIAL_ORDER = re.compile(
     r'(?:请)?(?:继续|接着做)[，,：:][ \t]*(?:[^。！？\n]+?就)?(?:只)?用(?:已有|现有)资料[^\n]*')
 _RETRYABLE_TASK_STATES = {'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'}
+_TASK_LABELS = {'running': '进行中', 'paused': '已暂停', 'completed': '已完成', 'blocked': '受阻',
+                'awaiting_user': '待确认', 'interrupted': '已中断', 'failed': '失败', 'cancelled': '已取消',
+                'context_limit': '上下文超限', 'output_limit': '输出达上限', 'iteration_limit': '回合达上限'}
+_TASK_ACTIONS = {'confirm_tool': ('确认工具结果', '/resolve 核对结果'),
+                 'approve_write': ('审批文件覆盖', '/approve 查看改动'),
+                 'authorize_tool': ('授权工具', '/authorize 查看授权'),
+                 'first_prompt': ('等待首次指令', '输入任务要求'),
+                 'recover': ('等待接管', '/recover 接管任务')}
+
 
 
 def _followup_options(task):
@@ -123,6 +132,7 @@ _COMMANDS = {
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
     '/trace': '展开当前任务的工具调用状态和原因',
+    '/recover': '接管当前等待恢复的任务',
     '/artifacts': '列出产物，或用 /artifacts <编号> 预览',
     '/export': '用 /export <产物编号> 导出',
     '/accept': '用 /accept <产物编号> 接受',
@@ -216,6 +226,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     pending_session_name = session_name
     active_project = session_project
     skill_task_id = None
+    installation_receipts = {}
     last_daily_reply = None
     daily_title = None
     daily_title_loaded = False
@@ -383,6 +394,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print(f'{index}. {label}')
         answer = input('输入编号，回车取消 > ').strip()
         return next((index for index in range(len(labels)) if answer == str(index + 1)), None)
+
+    def choose_project_session(directory, sessions):
+        labels = []
+        for item in sessions:
+            stamp = item.get('updated_at')
+            recent = datetime.fromisoformat(stamp).astimezone().strftime('%m-%d %H:%M') if stamp else ''
+            status = _TASK_LABELS.get(item.get('status'), item.get('status', ''))
+            title = item['title'].partition('\n')[0].strip() or '未命名会话'
+            label = ' · '.join(filter(None, (f"#{item['session_id']}", status, recent, title)))
+            labels.append(label.translate(_TERMINAL_CONTROLS))
+        title = '选择要续办的项目会话'
+        details = (directory.translate(_TERMINAL_CONTROLS),)
+        if styled_chat:
+            index = composer.choose(title, labels, 0, details=details)
+        else:
+            index = permission_menu(title, labels, details=details)
+        return sessions[index] if index is not None else None
 
     def submit_output_continuation(path, instruction=None):
         partial = call_api(f'{path}/partial-response?latest_only=true')
@@ -1559,6 +1587,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         display_message(streamed[shown_until:], interrupted=True)
                     else:
                         print('以上为未完成的输出。')
+                if task['status'] != 'running' and (request_ids := installation_receipts.pop(task_id, None)):
+                    try:
+                        items = call_api(f'{path}/skill-management')['items']
+                        show_installation_receipts(items, service_options, request_ids=request_ids)
+                        if any(item['id'] in request_ids and item['status'] not in {'succeeded', 'failed'} for item in items):
+                            print('用 /skill-manage status 查看安装进度。')
+                    except (*_LOOKUP_ERRORS, HTTPError):
+                        print('暂时无法读取安装回执。用 /skill-manage status 查询原请求。')
                 if styled_chat:
                     guidance = runtime_status_guidance(task)
                     if task['status'] == 'failed':
@@ -1572,9 +1608,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 else:
                     print(format_runtime_status(task).translate(_TERMINAL_CONTROLS))
                 if task.get('recovery_required'):
-                    command = shell_join(('PYTHONPATH=src', 'uv', 'run', '--locked', 'python', '-m', 'personal_ai',
-                                          *service_options, 'runtime-recover', str(task_id)))
-                    print(f'请在另一终端运行 {command} 接管原任务。'.translate(_TERMINAL_CONTROLS))
+                    print('用 /recover 接管原任务。')
                 elif task.get('pending_write_approval'):
                     print('用 /approve 查看覆盖文件的预览。')
                 elif task.get('interrupted_web_resume_available'):
@@ -1712,6 +1746,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if command == '/exit' and not args:
                     return
+                if command == '/recover' and not args:
+                    draft = previous_draft
+                    if task is None or not task.get('recovery_required'):
+                        print('当前任务无需接管。可用 /tasks 查看后台任务。')
+                        continue
+                    try:
+                        recovered = call_api(f'{path}/recover', method='POST')
+                    except HTTPError as error:
+                        detail = http_error_detail(error)
+                        print_error(detail if isinstance(detail, str) else '暂时无法恢复任务。')
+                        continue
+                    except _LOOKUP_ERRORS:
+                        print_error('恢复结果未确认，请用 /tasks 核对任务状态。')
+                        continue
+                    print('已接回原任务。' if recovered['status'] != 'paused' else '已接回原任务，仍保持暂停。')
+                    opened_history = False
+                    break
                 control_context = task is not None and task['mode'] == 'interactive' and not queued_prompt
                 continue_order = control_context and bool(_CONTINUE_ORDER.fullmatch(prompt))
                 if continue_order and (task['status'] == 'paused' or task.get('recovery_required')):
@@ -1774,9 +1825,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if len(candidates_for_resume) == 1:
                             resume = str(candidates_for_resume[0]['session_id'])
                         elif candidates_for_resume:
-                            print('有多个会话，请用 /resume 加编号选择。')
-                            for item in candidates_for_resume:
-                                print(f"/resume {item['session_id']}  {item['title']}".translate(_TERMINAL_CONTROLS))
+                            selected = choose_project_session(target['directory'], candidates_for_resume)
+                            if selected is not None:
+                                resume = str(selected['session_id'])
+                            else:
+                                draft = raw_prompt
                         else:
                             print(f'暂无会话，可用 /work {command} 交办新任务。'.translate(_TERMINAL_CONTROLS))
                         continue
@@ -2015,26 +2068,34 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         continue
                     if number is None:
                         groups = {'需要处理': [], '进行中': [], '已结束': []}
-                        action_labels = {'confirm_tool': '确认工具结果', 'approve_write': '审批文件覆盖',
-                                         'authorize_tool': '授权工具', 'first_prompt': '等待首次指令',
-                                         'recover': '等待接管'}
                         for item in result:
-                            action = action_labels.get(item.get('pending_action'))
                             status = item['status']
-                            if action or status == 'awaiting_user':
+                            action = _TASK_ACTIONS.get(item.get('pending_action'))
+                            state, hint = action or (_TASK_LABELS.get(status, status), '')
+                            if action or status in ('awaiting_user', 'blocked', 'paused'):
                                 group = '需要处理'
-                            elif status in ('running', 'paused'):
+                                if not hint:
+                                    hint = {'awaiting_user': '打开任务核对待确认事项',
+                                            'blocked': '打开任务查看受阻原因',
+                                            'paused': '打开任务后可继续'}.get(status, '')
+                            elif status == 'running':
                                 group = '进行中'
                                 if item['id'] != task_id:
                                     watched_tasks.add(item['id'])
+                                if item.get('recovered'):
+                                    hint = '已从上次进度接续'
                             else:
                                 group = '已结束'
-                            groups[group].append((item['id'], action or status, item['title']))
+                                if item.get('has_artifacts'):
+                                    hint = '打开后用 /artifacts 查看产物'
+                            reason = item.get('recovery_block_message', '')
+                            title = item['title'].partition('\n')[0].strip() or '未命名任务'
+                            groups[group].append((item['id'], state, title, ' · '.join(filter(None, (hint, reason)))))
                         if not result:
                             print('暂无后台任务。可用 /work 交办项目任务。')
                         elif styled_chat:
-                            rows = [(number, f'{group}  #{number}  {state}  {title}')
-                                    for group, items in groups.items() for number, state, title in items]
+                            rows = [(number, ' · '.join(filter(None, (f'{group}  #{number}  {state}', hint, title))))
+                                    for group, items in groups.items() for number, state, title, hint in items]
                             selection = composer.choose('后台任务  ↑/↓ 选择 · 回车打开 · Esc 返回',
                                                         [label.translate(_TERMINAL_CONTROLS) for _, label in rows], 0)
                             if selection is not None:
@@ -2043,8 +2104,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             for group, items in groups.items():
                                 if items:
                                     print(group)
-                                    for number, state, title in items:
-                                        print(f'#{number}  {state}  {title}'.translate(_TERMINAL_CONTROLS))
+                                    for number, state, title, hint in items:
+                                        print(' · '.join(filter(None, (f'#{number}  {state}  {title}', hint)))
+                                              .translate(_TERMINAL_CONTROLS))
                         draft = previous_draft
                         continue
                     selected = result
@@ -2052,6 +2114,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     task_id = selected['id']
                     pending_session_name = None
                     watched_tasks.discard(task_id)
+                    if workspace_chat and selected.get('project_directory') and selected['status'] == 'completed':
+                        try:
+                            show_briefings(for_task=task_id)
+                        except (*_LOOKUP_ERRORS, HTTPError):
+                            print_error('暂时无法加载简报。可用 /artifacts 查看已保存的产物。')
+                    if selected.get('artifacts'):
+                        print('用 /artifacts 查看此任务的产物。')
                     draft = current_draft
                     opened_history = selected['status'] not in ('completed', 'running')
                     break
@@ -2185,7 +2254,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('请先打开内置 skill-installer 交互任务。')
                         continue
                     try:
-                        if authorize_skill_management(call_api, path, args[0] if args else ''):
+                        requests = authorize_skill_management(call_api, path, args[0] if args else '',
+                                                              service_options=service_options)
+                        if requests is not None:
+                            if requests:
+                                installation_receipts[task_id] = requests
                             opened_history = False
                             break
                     except HTTPError as error:
@@ -3127,13 +3200,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             background_handoff = bound != current['directory']
                         if work_route is not None and work_route['action'] == 'resume':
                             sessions = target['sessions']
-                            if len(sessions) != 1:
-                                print('有多个会话，请用 /resume 选择。' if sessions else '此项目还没有可续办的会话。')
-                                for item in sessions:
-                                    print(f"/resume {item['session_id']}  {item['title']}".translate(_TERMINAL_CONTROLS))
-                                draft = user_input
+                            if not sessions:
+                                print('此项目还没有可续办的会话。原输入已保留。')
+                                draft = raw_prompt
                                 continue
-                            continued_project = call_api(f"/runtime/tasks/{sessions[0]['task_id']}")
+                            selected = sessions[0] if len(sessions) == 1 else choose_project_session(bound, sessions)
+                            if selected is None:
+                                draft = raw_prompt
+                                continue
+                            continued_project = call_api(f"/runtime/tasks/{selected['task_id']}")
                             if options := _followup_options(continued_project):
                                 reason, _ = options
                                 draft = user_input

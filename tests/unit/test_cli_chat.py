@@ -944,7 +944,7 @@ def test_chat_returns_to_input_when_task_needs_recovery(monkeypatch, capsys, dur
     assert calls == expected_calls
     assert drafts == ['待发送的追问' if during_poll else ''] * (2 if reopen else 1)
     output = capsys.readouterr().out
-    assert "--state '/state dir' --port 9021 runtime-recover 7" in output
+    assert '用 /recover 接管原任务。' in output
     assert ('已接管并完成' in output) is reopen
 
 
@@ -1208,19 +1208,47 @@ def test_tasks_lists_actionable_background_work_first(monkeypatch, capsys):
 
     def call_api(path):
         if path == '/runtime/tasks/2':
-            return {'status': 'paused'}
+            return {'status': 'running'}
         assert path == '/runtime/tasks'
         return [
-            {'id': 1, 'status': 'completed', 'title': '已交付'},
-            {'id': 2, 'status': 'paused', 'title': '暂停中'},
+            {'id': 1, 'status': 'completed', 'title': '已交付', 'has_artifacts': True},
+            {'id': 2, 'status': 'running', 'title': '后台跟进', 'recovered': True},
             {'id': 3, 'status': 'blocked', 'title': '需要审批', 'pending_action': 'approve_write'},
+            {'id': 4, 'status': 'running', 'title': '后台简报', 'pending_action': 'recover',
+             'recovery_block_message': '原目录授权已失效'},
+            {'id': 5, 'status': 'paused', 'title': '手动暂停'},
         ]
 
     runtime_chat(call_api)
     output = capsys.readouterr().out
-    assert output.index('需要处理') < output.index('进行中') < output.index('已结束')
-    assert '#3  审批文件覆盖' in output
-    assert '#2  paused' in output
+    assert output.index('需要处理') < output.index('已从上次进度接续') < output.index('已结束')
+    assert '#3  审批文件覆盖' in output and '/approve 查看改动' in output
+    assert '#4  等待接管  后台简报 · /recover 接管任务 · 原目录授权已失效' in output
+    assert '#5  已暂停' in output and '打开任务后可继续' in output
+    assert '打开后用 /artifacts 查看产物' in output
+
+
+@pytest.mark.parametrize('mode', ['interactive', 'background'])
+def test_recover_command_only_recovers_the_open_task(monkeypatch, capsys, mode):
+    from collections import deque
+
+    inputs = iter(['/recover', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    task = {'id': 7, 'status': 'paused', 'mode': mode}
+    reads = deque([task | {'recovery_required': True}, task])
+    posts = []
+
+    def api(path, *, method='GET', body=None):
+        if method == 'POST':
+            posts.append(path)
+            return task
+        assert path == '/runtime/tasks/7'
+        return reads.popleft()
+
+    runtime_chat(api, 7)
+
+    assert posts == ['/runtime/tasks/7/recover']
+    assert '已接回原任务，仍保持暂停。' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(('decision', 'action'), [('y', 'approve-write'), ('n', 'reject-write')])
@@ -3681,13 +3709,20 @@ def test_resume_daily_session_reports_new_api_and_uses_returned_model(monkeypatc
     assert '检测到 API 已更换，已切换到 first-model。' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('case', ['discussion', 'handoff', 'unmentioned', 'ambiguous', 'resume', 'paused_resume'])
+@pytest.mark.parametrize('case', ['discussion', 'handoff', 'unmentioned', 'ambiguous', 'choose_second', 'resume', 'paused_resume'])
 def test_workspace_model_routes_work_with_directory_and_session_checks(monkeypatch, capsys, case):
     from urllib.parse import parse_qs, urlsplit
 
     prompt = '如果去 ~/project 查看进度，你会怎么做？' if case == 'discussion' else '去 ~/project 看一下进度'
-    commands = iter([prompt, *(['2'] if case == 'paused_resume' else []), '继续聊点 别的', '/exit'])
+    commands = iter([prompt, *(['2'] if case in ('choose_second', 'paused_resume') else [''] if case == 'ambiguous' else []), '继续聊点 别的', '/exit'])
     monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    drafts = []
+
+    def read(_self, _label, draft, _candidates):
+        drafts.append(draft)
+        return next(commands)
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', read)
     requests = []
     submitted = []
 
@@ -3697,47 +3732,56 @@ def test_workspace_model_routes_work_with_directory_and_session_checks(monkeypat
             assert method == 'POST' and body['workspace_routing'] is True
             result = {'message_id': 7, 'messages': [{'id': 7, 'content': '可以先看记录。'}]}
             if body['prompt'] == prompt and case != 'discussion':
-                result['work_route'] = {'action': 'resume' if case in ('ambiguous', 'resume', 'paused_resume') else 'project',
+                result['work_route'] = {'action': 'resume' if case in ('ambiguous', 'choose_second', 'resume', 'paused_resume') else 'project',
                                         'target': '~/unmentioned' if case == 'unmentioned' else '~/project'}
             return result
         if path.startswith('/runtime/project-sessions?'):
             target = parse_qs(urlsplit(path).query)['project_path'][0]
             assert target in ('当前目录', '~/project')
-            sessions = [{'task_id': 41, 'session_id': 13, 'title': '旧任务'}]
-            if case == 'ambiguous':
-                sessions.append({'task_id': 42, 'session_id': 14, 'title': '另一个旧任务'})
+            sessions = [{'task_id': 41, 'session_id': 13, 'title': '旧任务', 'status': 'completed'}]
+            if case in ('ambiguous', 'choose_second'):
+                sessions.append({'task_id': 42, 'session_id': 14, 'title': '另一个旧任务', 'status': 'completed',
+                                 'updated_at': '2026-12-11T06:30:00+00:00'})
             return {'directory': '/workspace/current' if target == '当前目录' else '/home/user/project',
                     'sessions': sessions}
         if path.startswith('/runtime/project-permissions?'):
             return {'trusted': True}
-        if path in ('/runtime/tasks', '/runtime/tasks/41/followup'):
+        number = 42 if case == 'choose_second' else 41
+        if path in ('/runtime/tasks', f'/runtime/tasks/{number}/followup'):
             assert method == 'POST'
             submitted.append((path, body))
-            return {'task_id': 41}
-        if path == '/runtime/tasks/41/detach?work_route_reply_id=7':
+            return {'task_id': number}
+        if path == f'/runtime/tasks/{number}/detach?work_route_reply_id=7':
             assert method == 'POST'
-            return {'task_id': 41}
-        assert path == '/runtime/tasks/41' and method == 'GET'
+            return {'task_id': number}
+        assert path == f'/runtime/tasks/{number}' and method == 'GET'
         status = 'running'
         if case == 'paused_resume':
             status = 'paused'
-        elif case == 'resume' and not submitted:
+        elif case in ('resume', 'choose_second') and not submitted:
             status = 'completed'
-        return {'id': 41, 'mode': 'interactive', 'status': status}
+        return {'id': number, 'mode': 'interactive', 'status': status}
 
     runtime_chat(api, workspace_chat=True)
 
     output = capsys.readouterr().out
     assert ('已交办后台任务 #41' in output) == (case in ('handoff', 'resume'))
+    assert ('已交办后台任务 #42' in output) == (case == 'choose_second')
     assert sum(path == '/daily-chat' for path, _, _ in requests) == 2
     if case == 'handoff':
         assert submitted == [('/runtime/tasks', {'prompt': prompt, 'project_path': '/home/user/project', 'directory_trust': 'saved'})]
     elif case == 'resume':
         assert submitted == [('/runtime/tasks/41/followup', {'prompt': prompt, 'directory_trust': 'saved'})]
+    elif case == 'choose_second':
+        assert submitted == [('/runtime/tasks/42/followup', {'prompt': prompt, 'directory_trust': 'saved'})]
     else:
         assert submitted == []
+    if case in ('ambiguous', 'choose_second'):
+        assert '选择要续办的项目会话' in output
+        assert '#13 · 已完成 · 旧任务' in output and '#14 · 已完成' in output
     if case == 'ambiguous':
-        assert '/resume 13' in output and '/resume 14' in output
+        assert drafts[1] == prompt
+        assert not any(path.startswith('/runtime/project-permissions?') for path, _, _ in requests)
     if case == 'paused_resume':
         assert '打开项目会话并带上这条消息' in output
     if case == 'unmentioned':

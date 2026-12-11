@@ -71,6 +71,8 @@ def test_project_schedule_recovers_same_round_once(project_runtime, shutdown):
             assert reopened.artifacts(task_id)[0] == first_artifact
             assert len(reopened.artifacts(task_id)) == 2
             assert reopened.project_schedule(task_id)['remaining'] == 1
+            row, = recovered.background_tasks()
+            assert row['id'] == task_id and row['recovered'] and row['has_artifacts']
             assert [message.role for message in seen[-1] if message.role != 'system'] == ['user', 'assistant', 'user']
 
         final, _, app = reopen(Adapter)
@@ -122,6 +124,9 @@ def test_project_restart_respects_user_controls_and_safety(project_runtime, cond
             assert status['status'] == expected
             if condition in {'revoked', 'expired'}:
                 assert status['recovery_required'] and '授权' in status['recovery_block_message']
+                row, = recovered.background_tasks()
+                assert row['pending_action'] == 'recover'
+                assert row['recovery_block_message'] == status['recovery_block_message']
             if condition == 'unknown_write':
                 assert status['pending_confirmation']['tool'] == 'write'
                 assert len(reopened.tool_calls(task_id)) == 1
