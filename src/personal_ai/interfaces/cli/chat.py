@@ -940,7 +940,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def render_page(index, number, size):
             nonlocal start
-            width = max(1, size.columns - 1)
+            width = max(1, size.columns)
             console, _, _ = composer.transcript_console(width)
             rows, start = session_picker_lines(
                 sessions, index, start, width, size.lines, directory_label=directory_label,

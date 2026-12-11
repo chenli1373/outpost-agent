@@ -131,7 +131,7 @@ class TranscriptMarkdown(Markdown):
     }
 
 
-def transcript_theme(light):
+def transcript_theme(light, selection):
     red, maroon, peach, yellow, green, teal, sapphire, blue, lavender, mauve, muted = (
         _LATTE if light else _MOCHA).split()
     markdown = Theme({
@@ -144,6 +144,7 @@ def transcript_theme(light):
         'markdown.link': f'underline {blue}', 'markdown.link_url': f'underline {blue}',
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
+        'cli.selection': selection,
         'chat.scroll': '#2357a0' if light else '#62a0ea',
         'cli.accent': '#2357a0' if light else '#a6c8ff',
         'cli.heading': 'bold #2357a0' if light else 'bold #a6c8ff',
@@ -175,7 +176,9 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                 yield index, Text('  ' + label, style='cli.heading')
             previous = directory
             focused = index == selected
-            headline = Text('  › ' if focused else '    ', style='cli.heading')
+            headline = Text('  › ' if focused else '    ', style='cli.selection' if focused else '')
+            if focused:
+                headline.stylize('cli.heading')
             identifier = str(item['session_id'])
             status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
                       'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断',
@@ -199,7 +202,6 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                     title_text.append('  ' + compact_meta, style='dim')
             headline.append_text(title_text)
             if focused:
-                headline.stylize('reverse')
                 headline.truncate(width, overflow='ellipsis', pad=True)
             yield index, headline
             if comfortable:
@@ -481,7 +483,7 @@ class Composer:
             for alpha in ((0.04, 0.02) if light else (0.12, 0.16)):
                 shade = tuple(int(value + (foreground - value) * alpha) for value in background)
                 fills.append(Style(bgcolor='#%02x%02x%02x' % shade))
-            self.palette = transcript_theme(light), fills
+            self.palette = transcript_theme(light, fills[1]), fills
         (theme, code), fills = self.palette
         return Console(file=sys.stdout, width=width, theme=theme, safe_box=True), code, fills
 
@@ -904,7 +906,7 @@ class Composer:
             prefix = inset[:-2] + ('› ' if focused else '  ')
             if numbered:
                 prefix += f'{index + 1}. '
-            style = Style(bold=True, reverse=True) if focused else background
+            style = console.get_style('cli.selection') + Style(bold=True) if focused else background
             option = Text(prefix + options[index], style=style, overflow='ellipsis')
             if focused:
                 option.stylize('cli.accent', len(inset) - 2, len(inset))
