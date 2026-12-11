@@ -525,9 +525,7 @@ class RuntimeService:
             except StateConflict:
                 self.runtime.skip_project_schedule(task_id, due, now, 'confirmation_or_configuration')
             else:
-                if handle is not None:
-                    self.runtime.mark_chat_detached(task_id)
-                else:
+                if handle is None:
                     self.runtime.skip_project_schedule(task_id, due, now, 'session_not_ready')
 
     @staticmethod
@@ -631,13 +629,30 @@ class RuntimeService:
             return True
         if plan.status == 'running':
             self._require_discovery_authorization(task_id)
+        permission = self._restore_project_permission(plan.permission, task_id)
+        if plan.status == 'running' and self.runtime.recovery_candidates(
+                task_id=task_id, background_only=True, project_only=True):
+            if permission.effective_state in {'revoked', 'expired'}:
+                raise StateConflict('后台任务的工具授权已撤销或过期，需核对授权后才能恢复。')
+            if permission.project_access is not None and not permission.project_access():
+                raise StateConflict('后台任务的原目录授权已失效，需重新确认目录后才能恢复。')
         if validate_model is not None:
             validate_model(task_id)
         self.runtime.cap_tool_budgets(task_id, self.max_tool_calls, self.max_tool_proposals)
         self.runtime.event(task_id, plan.session_id, 'task_recovered', {'status': plan.status})
-        self._schedule(task_id, plan.session_id, permission=self._restore_project_permission(plan.permission, task_id),
-                       paused=plan.status == 'paused')
+        self._schedule(task_id, plan.session_id, permission=permission, paused=plan.status == 'paused')
         return True
+
+    async def recover_background_projects(self, *, validate_model=None):
+        for item in self.runtime.recovery_candidates(background_only=True, project_only=True):
+            if item['status'] != 'running':
+                continue
+            task_id = item['task_id']
+            try:
+                await self.resume_persisted(task_id, validate_model=validate_model)
+            except StateConflict as error:
+                self.runtime.event(task_id, self.runtime.latest_session(task_id)['id'],
+                                   'task_recovery_blocked', {'message': str(error)})
 
     async def retry(self, task_id, *, overwrite_record_id=None, expected_attempt_id=None,
                     validate_retry=None, record_retry=None, preserve_initial_pause=False):
@@ -1934,6 +1949,8 @@ class RuntimeService:
         if (task['status'] in {'running', 'paused'} and task_id not in self._jobs
                 and self.runtime.recovery_candidates(task_id=task_id)):
             task['recovery_required'] = True
+            if message := self.runtime.recovery_block_message(task_id):
+                task['recovery_block_message'] = message
         if (after is None and task['mode'] == 'interactive' and task['status'] == 'running'
                 and self.runtime.is_chat_detached(task_id)):
             task['chat_detached'] = True
@@ -2018,6 +2035,13 @@ class RuntimeService:
                 # 用户已发起取消时，保留取消终态并等待正在进行的清理。
                 if job is not None and not job.cancelling():
                     self._suspending.add(task_id)
+        # A service restart is not a user cancellation. Keep detached work in
+        # its persisted running state so the next service can resume it.
+        for item in self.runtime.recovery_candidates(background_only=True, project_only=True):
+            task_id = item['task_id']
+            job = self._jobs.get(task_id)
+            if job is not None and not job.cancelling():
+                self._suspending.add(task_id)
         preserved = [job for task_id, job in self._jobs.items() if task_id in self._suspending]
         for job in preserved:
             if not job.cancelling():

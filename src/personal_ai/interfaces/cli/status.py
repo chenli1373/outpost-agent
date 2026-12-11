@@ -236,7 +236,7 @@ def runtime_status_fields(task):
     elif pending is not None:
         fields.append(f"待确认：{pending.get('tool', '未知')}（调用{pending.get('call_id', '未知')}）")
     if task.get('recovery_required'):
-        fields.append('等待接管')
+        fields.append(task.get('recovery_block_message') or '等待接管')
     return [*fields, *runtime_status_guidance(task)]
 
 

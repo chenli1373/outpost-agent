@@ -867,6 +867,7 @@ class RuntimeStore:
                 if claimed is None:
                     return None
                 self._event(db, task_id, session_id, 'project_schedule_dispatched', {'due_at': scheduled_due})
+                self.mark_chat_detached(task_id, db=db)
             for row in interrupted_reads:
                 db.execute("UPDATE runtime_tool_calls SET status='cancelled' WHERE id=?", (row['id'],))
                 self._event(db, task_id, session_id, 'tool_interrupted', dict(row) | {'status': 'cancelled'})
@@ -2506,11 +2507,15 @@ class RuntimeStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
-    def recovery_candidates(self, *, task_id=None, background_only=False):
+    def recovery_candidates(self, *, task_id=None, background_only=False, project_only=False):
         with self.store.session() as db:
             return [dict(row) for row in db.execute('''
                 SELECT t.id AS task_id, t.status FROM runtime_tasks AS t
                 WHERE (:task_id IS NULL OR t.id=:task_id)
+                  AND (NOT :project_only OR EXISTS (
+                      SELECT 1 FROM runtime_project_sessions p WHERE p.task_id=t.id
+                  ))
+                  AND t.session_deleted_at IS NULL AND t.session_archived=0
                   AND (NOT :background_only OR t.mode='background' OR EXISTS (
                       SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                   ))
@@ -2523,7 +2528,15 @@ class RuntimeStore:
                     )
                   )
                 ORDER BY t.id
-            ''', {'task_id': task_id, 'background_only': background_only})]
+            ''', {'task_id': task_id, 'background_only': background_only, 'project_only': project_only})]
+
+    def recovery_block_message(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('''SELECT type,detail FROM runtime_events WHERE task_id=?
+                AND type IN ('task_recovery_blocked','task_recovered','task_started') ORDER BY id DESC LIMIT 1''',
+                (task_id,)).fetchone()
+        if row is not None and row['type'] == 'task_recovery_blocked':
+            return json.loads(row['detail'])['message']
 
     def pending_initial_authorizations(self, *, task_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -3055,9 +3068,10 @@ class RuntimeStore:
                 )) ORDER BY (p.value IS NOT NULL) DESC, t.updated_at DESC, t.id DESC LIMIT 20
             ''', (json.dumps(pending),))]
 
-    def mark_chat_detached(self, task_id):
-        self.task(task_id)
-        with self.store.session() as db:
+    def mark_chat_detached(self, task_id, *, db=None):
+        if db is None:
+            self.task(task_id)
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             db.execute('''INSERT INTO runtime_events(task_id,type,detail,created_at)
                 SELECT ?, 'chat_detached', '{}', ? WHERE NOT EXISTS (
                     SELECT 1 FROM runtime_events WHERE task_id=? AND type='chat_detached'

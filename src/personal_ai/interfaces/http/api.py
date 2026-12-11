@@ -1890,6 +1890,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     except StateConflict:
                         runtime_service.runtime.event(task_id, None, 'discovery_queue_blocked',
                                                       {'reason': 'model_configuration_changed'})
+                await runtime_service.recover_background_projects(
+                    validate_model=require_task_model if managed_runtime else None)
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
