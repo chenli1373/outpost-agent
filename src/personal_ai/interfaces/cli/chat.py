@@ -1933,6 +1933,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     task_id, opened_history, pending_session_name = None, False, None
                     last_daily_reply = None
                     if styled_chat:
+                        composer.reset_transcript()
                         print('\x1b[2J\x1b[H', end='')
                     print(f'已{verb}当前会话，已打开空白对话。')
                     break
@@ -1964,6 +1965,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         pending_session_name = task.get('session_name')
                     task_id, opened_history = None, False
                     if styled_chat and command == '/new':
+                        composer.reset_transcript()
                         print('\x1b[2J\x1b[H', end='')
                     print('已打开空白对话。')
                     break
@@ -2718,6 +2720,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             model_alias, footer_models = selection.get('alias'), None
                             if opened.get('api_changed'):
                                 print(f"检测到 API 已更换，已切换到 {selection['model']}。".translate(_TERMINAL_CONTROLS))
+                            composer.reset_transcript()
                             for message in messages:
                                 display_history_message(message)
                             task_id, opened_history, pending_session_name = None, False, None
@@ -2801,6 +2804,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if not historical and 'resume_messages' in history:
                         print('对话已压缩。')
                         resume_messages = history['resume_messages']
+                    composer.reset_transcript()
                     for message in resume_messages:
                         display_history_message(message)
                     if historical:

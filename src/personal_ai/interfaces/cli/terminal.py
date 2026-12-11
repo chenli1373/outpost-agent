@@ -7,6 +7,7 @@ import select
 import sys
 import termios
 import tty
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import islice, zip_longest
@@ -29,6 +30,13 @@ _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A
                 b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
                 b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out', b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
 TERMINAL_CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
+
+_MOUSE_PREFIX = b'\x1b[<'
+_MOUSE_EVENT = re.compile(rb'\x1b\[<(\d{1,3});(\d{1,5});(\d{1,5})([Mm])')
+_MOUSE_PARTIAL = re.compile(rb'\x1b\[<\d{0,3}(?:;\d{0,5}){0,2}$')
+_MOUSE_ON = '\x1b[?1000h\x1b[?1006h'
+_MOUSE_OFF = '\x1b[?1006l\x1b[?1000l'
+_BACK_TO_BOTTOM = ' ↓ Back to bottom · esc '
 
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
@@ -136,6 +144,7 @@ def transcript_theme(light):
         'markdown.link': f'underline {blue}', 'markdown.link_url': f'underline {blue}',
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
+        'chat.scroll': '#2357a0' if light else '#62a0ea',
         'cli.accent': '#2357a0' if light else '#a6c8ff',
         'cli.heading': 'bold #2357a0' if light else 'bold #a6c8ff',
         'cli.error': 'bold #b30c31' if light else 'bold #f38ba8',
@@ -284,6 +293,11 @@ class Composer:
         self.keymap_offset = None
         self.approval_url = ''
         self.approval_choice = False
+        self.transcript = deque(maxlen=5000)
+        self.scroll_end = None
+        self.scroll_frame = None
+        self.scroll_visible = False
+        self.scroll_button = None
 
     @property
     def available(self):
@@ -319,6 +333,7 @@ class Composer:
             return
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
+        mouse = self.status is not None and os.environ.get('TERM') != 'dumb'
         tty.setcbreak(fd, termios.TCSANOW)
         try:
             # Keep Enter (CR) distinct from Ctrl+J (LF) in cbreak mode.
@@ -327,10 +342,13 @@ class Composer:
             termios.tcsetattr(fd, termios.TCSANOW, active)
             if self.status is not None and not self.palette_checked:
                 self.read_background(fd)
-            print('\x1b[?2004h' + ('\x1b[?1004h' if self.track_focus else ''), end='', flush=True)
+            print('\x1b[?2004h' + ('\x1b[?1004h' if self.track_focus else '')
+                  + (_MOUSE_ON if mouse else ''), end='', flush=True)
             yield
         finally:
-            print(('\x1b[?1004l' if self.track_focus else '') + '\x1b[?2004l', end='', flush=True)
+            self.hide_scroll()
+            print((_MOUSE_OFF if mouse else '')
+                  + ('\x1b[?1004l' if self.track_focus else '') + '\x1b[?2004l', end='', flush=True)
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
     def key(self, timeout):
@@ -350,13 +368,20 @@ class Composer:
             return None
         if self.waiting.startswith(b'\x1b'):
             escape_keys = _PASTE_ESCAPE_KEYS if self.pasting else _ESCAPE_KEYS
+            mouse_prefix = () if self.pasting else (_MOUSE_PREFIX,)
             while (self.waiting not in escape_keys
-                   and any(seq.startswith(self.waiting) for seq in escape_keys)
+                   and (any(seq.startswith(self.waiting) for seq in (*escape_keys, *mouse_prefix))
+                        or (not self.pasting and _MOUSE_PARTIAL.fullmatch(self.waiting)))
                    and select.select([fd], [], [], 0.035)[0]):
                 chunk = os.read(fd, 4096)
                 if not chunk:
                     break
                 self.waiting += chunk
+            if not self.pasting and (mouse := _MOUSE_EVENT.match(self.waiting)):
+                self.waiting = self.waiting[mouse.end():]
+                if mouse[4] == b'M':
+                    self.scroll_mouse(*(int(value) for value in mouse.groups()[:3]))
+                return None
             for seq, name in escape_keys.items():
                 if self.waiting.startswith(seq):
                     self.waiting = self.waiting[len(seq):]
@@ -365,10 +390,17 @@ class Composer:
                         if self.on_focus is not None:
                             self.on_focus()
                         return None
+                    if self.scroll_visible:
+                        self.scroll_to_bottom()
                     return name
             if not self.pasting:
                 self.waiting = self.waiting[1:]
+                if self.scroll_visible:
+                    self.scroll_to_bottom()
+                    return None
                 return 'escape'
+        if self.scroll_visible:
+            self.scroll_to_bottom()
         byte = self.waiting[:1]
         self.waiting = self.waiting[1:]
         if self.pasting:
@@ -467,21 +499,22 @@ class Composer:
 
     def message(self, speaker, text, *, markdown=False):
         console, code, (_, background) = self.transcript_console(self.size().columns)
-        if markdown:
-            self.markdown(console, code, text)
-        else:
-            options = console.options.update_width(max(1, console.width - 3))
-            lines = Text(text, tab_size=4).wrap(console, options.max_width)
-            console.print(Text(' ' * console.width, style=background), crop=False)
-            for index, line in enumerate(lines):
-                prompt = Text('› ' if index == 0 else '  ', style=background)
-                if index == 0:
-                    prompt.stylize('bold dim', 0, 2)
-                prompt.append_text(line)
-                prompt.pad_right(console.width - prompt.cell_len)
-                console.print(prompt, crop=False)
-            console.print(Text(' ' * console.width, style=background), crop=False)
-        console.print()
+        with self.record_transcript(console):
+            if markdown:
+                self.markdown(console, code, text)
+            else:
+                options = console.options.update_width(max(1, console.width - 3))
+                lines = Text(text, tab_size=4).wrap(console, options.max_width)
+                console.print(Text(' ' * console.width, style=background), crop=False)
+                for index, line in enumerate(lines):
+                    prompt = Text('› ' if index == 0 else '  ', style=background)
+                    if index == 0:
+                        prompt.stylize('bold dim', 0, 2)
+                    prompt.append_text(line)
+                    prompt.pad_right(console.width - prompt.cell_len)
+                    console.print(prompt, crop=False)
+                console.print(Text(' ' * console.width, style=background), crop=False)
+            console.print()
 
     @staticmethod
     def tool_header(name, status, detail='', summary=''):
@@ -512,13 +545,86 @@ class Composer:
     def tool_result(self, name, status, summary='', detail=''):
         console, _, _ = self.transcript_console(self.size().columns)
         header = self.tool_header(name, status, detail, summary)
-        if name == 'web_fetch':
-            console.print(header, overflow='fold')
+        with self.record_transcript(console):
+            if name == 'web_fetch':
+                console.print(header, overflow='fold')
+            else:
+                header.truncate(console.width, overflow='ellipsis')
+                console.print(header)
+
+    @contextmanager
+    def record_transcript(self, console):
+        with console.capture() as capture:
+            yield
+        output = capture.get()
+        lines = output.split('\n')[:-1]
+        discarded = max(0, len(self.transcript) + len(lines) - self.transcript.maxlen)
+        if self.scroll_end is not None:
+            self.scroll_end = max(1, self.scroll_end - discarded)
+        self.transcript.extend(lines)
+        print(output, end='')
+
+    def reset_transcript(self):
+        self.scroll_to_bottom()
+        self.transcript.clear()
+
+    def hide_scroll(self):
+        if self.scroll_visible:
+            print('\x1b[?1049l\x1b[?25h', end='', flush=True)
+            self.scroll_visible = False
+        self.scroll_button = None
+
+    def scroll_to_bottom(self):
+        self.scroll_end = None
+        self.hide_scroll()
+
+    def scroll_mouse(self, button, column, row):
+        if self.scroll_button and button == 0:
+            button_row, left, right = self.scroll_button
+            if row == button_row and left <= column <= right:
+                self.scroll_to_bottom()
+                return
+        if button not in (64, 65) or self.scroll_frame is None:
+            return
+        top, _, _, preview, _ = self.scroll_frame
+        total = len(self.transcript) + len(preview)
+        end = self.scroll_end if self.scroll_end is not None else total
+        end = max(top - 1, end + (-3 if button == 64 else 3))
+        if end >= total:
+            self.scroll_to_bottom()
         else:
-            header.truncate(console.width, overflow='ellipsis')
-            console.print(header)
+            self.scroll_end = end
+            self.render_scroll()
+
+    def render_scroll(self):
+        if self.scroll_end is None or self.scroll_frame is None:
+            return
+        top, badge_row, width, preview, footer = self.scroll_frame
+        total = len(self.transcript) + len(preview)
+        if total < top or self.scroll_end >= total:
+            self.scroll_to_bottom()
+            return
+        end = self.scroll_end = max(top - 1, self.scroll_end)
+        history = [*self.transcript, *preview]
+        console, _, (background, _) = self.transcript_console(width)
+        label = Text(_BACK_TO_BOTTOM, style=background + console.get_style('chat.scroll'))
+        label.truncate(width, overflow='ellipsis')
+        left = (width - label.cell_len) // 2 + 1
+        self.scroll_button = badge_row, left, left + label.cell_len - 1
+        with console.capture() as capture:
+            for row, line in enumerate(history[end - top + 1:end], 1):
+                text = Text.from_ansi(line)
+                text.truncate(width, overflow='ellipsis')
+                console.print(f'\x1b[{row};1H', text, sep='', end='', markup=False)
+            console.print(*footer, sep='', end='', markup=False)
+            console.print(f'\x1b[{badge_row};{left}H', label, sep='', end='', markup=False)
+        enter = '' if self.scroll_visible else '\x1b[?1049h\x1b[?25l'
+        self.scroll_visible = True
+        print(enter + '\x1b[2J' + capture.get(), end='', flush=True)
 
     def clear(self):
+        self.hide_scroll()
+        self.scroll_frame = None
         if self.footer:
             # The saved cursor is the transcript position before both the live reply and footer.
             print('\x1b8\r\x1b[J', end='', flush=True)
@@ -618,8 +724,9 @@ class Composer:
     def turn_duration(self, duration):
         console, _, _ = self.transcript_console(self.size().columns)
         caption = f'─ 本轮用时 {duration} '
-        console.print(Text(caption + '─' * max(0, min(72, console.width - 1) - cell_len(caption)),
-                           style='dim', overflow='ellipsis', no_wrap=True), end='\n\n')
+        with self.record_transcript(console):
+            console.print(Text(caption + '─' * max(0, min(72, console.width - 1) - cell_len(caption)),
+                               style='dim', overflow='ellipsis', no_wrap=True), end='\n\n')
 
     def render_footer(self, label, size):
         columns, rows = size
@@ -713,9 +820,10 @@ class Composer:
             footer[-1].stylize('cli.accent', 0, model_end)
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
-        self.draw_bottom(size, footer, cursor=cursor)
+        badge_row = top + input_offset - 1 if padded_prompt else None
+        self.draw_bottom(size, footer, cursor=cursor, badge_row=badge_row)
 
-    def draw_bottom(self, size, lines, *, cursor=None):
+    def draw_bottom(self, size, lines, *, cursor=None, badge_row=None):
         columns, rows = size
         width = max(1, columns - 1)
         console, code, _ = self.transcript_console(width)
@@ -727,6 +835,7 @@ class Composer:
             preview = capture.get().rstrip().splitlines()
         tool_lines = list(self.active_tools.values())[:min(3, top - 2)]
         preview_height = top - 2 - len(tool_lines)
+        transcript_preview = preview
         preview = preview[-preview_height:] if preview_height else []
         for name, detail in tool_lines:
             header = self.tool_header(name, '检查中', detail)
@@ -744,11 +853,14 @@ class Composer:
                 line.truncate(width, pad=True)
                 console.print(line, end='')
             output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
+        if badge_row is not None and self.keymap_offset is None and not self.matches:
+            self.scroll_frame = top, badge_row, width, transcript_preview, output[1 + len(preview):]
         row, column = cursor or (rows, 1)
         output.append(f'\x1b[{row};{column}H')
         print(''.join(output), end='', flush=True)
         self.footer = True
         self.drawn = True
+        self.render_scroll()
 
     def render_choices(self, size, title, options, selected, *, details=(), hint='↑↓ 选择 · Enter 确认 · Esc 返回',
                        numbered=False):
