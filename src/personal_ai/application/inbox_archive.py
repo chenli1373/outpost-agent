@@ -89,11 +89,13 @@ class InboxArchive:
         with self.store.session() as db:
             db.executemany('UPDATE inbox_materials SET deferred=1 WHERE id=?', ((number,) for number in ids))
 
-    def mentions(self, text, *, source=None):
+    def mentions(self, text, *, runtime=None, source=None, start=None, end=None):
         with self.store.session() as db:
-            rows = db.execute("SELECT * FROM inbox_materials WHERE (instr(lower(?),lower(name))>0 "
-                              "OR instr(path,'（')>0) AND (? IS NULL OR source=?) ORDER BY id DESC",
-                              (text, source, source))
+            rows = db.execute("""SELECT *,
+                (? IS NULL OR julianday(received_at)>=julianday(?)) AND
+                (? IS NULL OR julianday(received_at)<julianday(?)) AS in_period
+                FROM inbox_materials WHERE (instr(lower(?),lower(name))>0 OR instr(path,'（')>0)
+                AND (? IS NULL OR source=?) ORDER BY id DESC""", (start, start, end, end, text, source, source))
             items = []
             for row in rows:
                 item = dict(row)
@@ -102,7 +104,20 @@ class InboxArchive:
                 path = Path(item['path'])
                 if path.resolve() == path and path.is_file():
                     items.append(item)
-        return [{'name': name, 'items': candidates} for name, candidates in inbox_requests(text, items)]
+            return [{'name': name, 'items': [self._with_tasks(db, runtime, item)
+                                            for item in candidates if item['in_period']]}
+                    for name, candidates in inbox_requests(text, items)]
+
+    @staticmethod
+    def _with_tasks(db, runtime, item):
+        linked = db.execute('''SELECT DISTINCT e.task_id, t.status, t.session_name, t.goal
+            FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
+            JOIN json_each(e.detail,'$.inbox_paths') p
+            WHERE e.type='user_message' AND t.session_deleted_at IS NULL AND p.value=?
+            ORDER BY e.task_id DESC''', (item['path'],)).fetchall() if runtime is not None else []
+        tasks = [dict(task) | {'files': list(dict.fromkeys(runtime.project_archives(task['task_id']).values()))}
+                 for task in linked]
+        return {key: value for key, value in dict(item).items() if key != 'in_period'} | {'tasks': tasks}
 
     def list(self, runtime, *, query='', source=None, start=None, end=None, before=None, limit=100):
         with self.store.session() as db:
@@ -118,14 +133,7 @@ class InboxArchive:
                 path = Path(row['path'])
                 if path.resolve() != path or not path.is_file():
                     continue
-                linked = db.execute('''SELECT DISTINCT e.task_id, t.status, t.session_name, t.goal
-                    FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
-                    JOIN json_each(e.detail,'$.inbox_paths') p
-                    WHERE e.type='user_message' AND t.session_deleted_at IS NULL AND p.value=?
-                    ORDER BY e.task_id DESC''', (row['path'],)).fetchall() if runtime is not None else []
-                tasks = [dict(item) | {'files': list(dict.fromkeys(runtime.project_archives(item['task_id']).values()))}
-                         for item in linked]
-                result.append(dict(row) | {'tasks': tasks})
+                result.append(self._with_tasks(db, runtime, row))
                 if len(result) == limit:
                     break
             return result

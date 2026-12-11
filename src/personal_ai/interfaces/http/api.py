@@ -3536,8 +3536,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/runtime/inbox/mentions')
     def runtime_inbox_mentions(text: Annotated[str, Body(embed=True, max_length=32000)],
-                               source: Annotated[Literal['微信', '电脑'] | None, Body()] = None):
-        return material_inbox.mentions(text, source=source) if material_inbox is not None else []
+                               source: Annotated[Literal['微信', '电脑'] | None, Body()] = None,
+                               start: Annotated[datetime | None, Body()] = None,
+                               end: Annotated[datetime | None, Body()] = None):
+        if material_inbox is None:
+            return []
+        runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
+        return material_inbox.mentions(text, runtime=runtime, source=source,
+                                       start=start.isoformat() if start else None, end=end.isoformat() if end else None)
 
     @app.post('/runtime/inbox/defer')
     def defer_runtime_inbox(ids: Annotated[list[int], Body(embed=True, min_length=1, max_length=100)]):

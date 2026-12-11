@@ -37,6 +37,11 @@ from .terminal import Composer, print_terminal_block, session_picker_lines
 _SKILL_REFRESH_SECONDS = 5
 _LOOKUP_ERRORS = (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError)
 _SKILL_SOURCE_SCOPES = {'local-source', 'project-source'}
+_INBOX_RECEIPT_DATE = re.compile(
+    r'「[^」]*」|“[^”]*”|"[^"]*"|`[^`]*`|'
+    r'(今天|昨天|前天|上周)(?:刚)?(?:从(?:微信|电脑)(?:上|里)?)?'
+    r'(?:收到|发来|发给你|放进|上传|投放|传来)(?:的)?'
+)
 _REFERENCE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s@"]+))')
 _WORK_TARGET = re.compile(r'^(?:"([^"\n]+)"|(\S+))\s+(\S.*)$', re.DOTALL)
 _PERIODIC_ORDER = re.compile(r'^(?:请)?每(?:隔)?\s*([0-9]{1,6})\s*(秒|分钟|小时|天)(?:自动)?跟进(?:本|当前)?(?:项目)?进度'
@@ -630,15 +635,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         print(artifact['content'].translate(_TERMINAL_CONTROLS))
 
     def show_delivery_failures(task):
-        if failures := task.get('delivery_failures'):
+        failures = task.get('delivery_failures', ())
+        if any(failure.get('conflict') for failure in failures):
+            print_error('保存时遇到文件冲突。原文件和草稿都已保留。用 /artifacts 查看差异、保留原文件或另存草稿。')
+        if any(not failure.get('conflict') for failure in failures):
             print_error('内容已生成，有文件保存失败。用 /artifacts retry 重试保存。')
-            for failure in failures:
-                number = failure.get('artifact_id')
-                draft = f'草稿可用 /artifacts {number} 查看。' if number else '草稿保留在 /artifacts。'
-                reason = failure.get('reason') or failure.get('error', '')
-                print(f'{draft} {reason}'.translate(_TERMINAL_CONTROLS))
-                if failure.get('conflict') and number:
-                    print('用 /artifacts 查看差异、保留当前版本或另存草稿。')
+        for failure in failures:
+            number = failure.get('artifact_id')
+            draft = f'草稿可用 /artifacts {number} 查看。' if number else '草稿保留在 /artifacts。'
+            reason = failure.get('reason') or failure.get('error', '')
+            print(f'{draft} {reason}'.translate(_TERMINAL_CONTROLS))
 
     def refresh_inbox():
         nonlocal next_inbox_check, last_inbox_id
@@ -3202,6 +3208,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 local_references = _REFERENCE.findall(prompt)
                 input_text = inbox_input_text(_REFERENCE.sub(' ', prompt))
                 names_mentioned = has_inbox_filename(input_text)
+                receipt_date = next((match for match in _INBOX_RECEIPT_DATE.finditer(input_text) if match[1]), None)
+                explicit_inbox = explicit_inbox or receipt_date is not None
                 comparing = bool(re.search(r'对比|比较|比对', input_text))
                 pending_reply = (task is None and bool(inbox_question) and bool(re.fullmatch(
                     r'(?:请)?(?:先留着|暂不处理|(?:帮我)?(?:总结|整理|分析|汇总)(?:一下|一遍)?)(?:吧)?[。！!]?',
@@ -3220,14 +3228,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if source:
                             filters['source'] = source[1]
                         today = datetime.now().astimezone().date()
-                        span = next(((today - timedelta(days=days), 1)
-                                     for word, days in (('今天', 0), ('昨天', 1), ('前天', 2)) if word in prompt), None)
-                        if '上周' in prompt:
-                            span = (today - timedelta(days=today.weekday() + 7), 7)
-                        if span and not names_mentioned:
-                            day, length = span
+                        date_label = receipt_date[1] if receipt_date else ''
+                        if not date_label and not names_mentioned:
+                            date_label = next((word for word in ('上周', '今天', '昨天', '前天') if word in prompt), '')
+                        if date_label:
+                            if date_label == '上周':
+                                day, length = today - timedelta(days=today.weekday() + 7), 7
+                            else:
+                                day, length = today - timedelta(days={'今天': 0, '昨天': 1, '前天': 2}[date_label]), 1
                             filters['start'] = datetime.combine(day, time.min).astimezone().isoformat()
                             filters['end'] = datetime.combine(day + timedelta(days=length), time.min).astimezone().isoformat()
+                        if receipt_date and names_mentioned:
+                            input_text = input_text[:receipt_date.start()] + ' ' + input_text[receipt_date.end():]
                     queries = [args[0]] if inbox_lookup and args else ['']
                     page_requests = [filters | ({'query': query} if query else {}) for query in dict.fromkeys(queries)]
                     if next_page:
@@ -3239,7 +3251,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if pending_reply:
                             items = list(inbox_question)
                         elif names_mentioned and not inbox_lookup:
-                            mentioned = call_api('/runtime/inbox/mentions', method='POST', body={'text': input_text, 'source': filters.get('source')})
+                            mentioned = call_api('/runtime/inbox/mentions', method='POST', body={'text': input_text, **filters})
                             items = [item for entry in mentioned for item in entry['items']]
                         else:
                             for page in page_requests:
@@ -3260,7 +3272,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         missing = [entry['name'] for entry in mentioned if not entry['items']]
                         if missing:
                             names = '、'.join(missing).translate(_TERMINAL_CONTROLS)
-                            print(f'还缺 {names}。请告诉我文件在哪，或放进 Inbox 后重试。')
+                            if 'start' in filters:
+                                print(f'{date_label}没有收到 {names}。想查其他日期，请再告诉我。')
+                            else:
+                                print(f'还缺 {names}。请告诉我文件在哪，或放进 Inbox 后重试。')
                             continue
                     if comparing and (explicit_inbox or explicit_files) and len(mentioned) + len(local_references) < 2:
                         print('请指出要对比的两份材料。')
@@ -3280,6 +3295,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             for item in items:
                                 print(f"#{item['id']}  {item['name']} · {item['source']} · {item['received_at'][:16]}\n{item['path']}"
                                       .translate(_TERMINAL_CONTROLS))
+                                if not item['tasks']:
+                                    print('  已收到，还未交办。')
                                 for linked in item['tasks']:
                                     files = '\n'.join(linked['files'])
                                     state = _TASK_LABELS.get(linked['status'], linked['status'])
