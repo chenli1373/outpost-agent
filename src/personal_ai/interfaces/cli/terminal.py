@@ -14,12 +14,11 @@ from time import monotonic, sleep
 
 from rich.cells import cell_len, chop_cells, set_cell_size
 from pygments.token import Comment, Keyword, Name, Number, Operator, String, Token
-from rich.align import Align
 from rich.console import Console
-from rich.markdown import Heading, Markdown
-from rich.padding import Padding
+from rich.markdown import BlockQuote, CodeBlock, Heading, ListItem, Markdown
+from rich.segment import Segment, Segments
 from rich.style import Style
-from rich.syntax import ANSISyntaxTheme
+from rich.syntax import ANSISyntaxTheme, Syntax
 from rich.text import Text
 from rich.theme import Theme
 
@@ -27,7 +26,7 @@ from rich.theme import Theme
 _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
                 b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
-                b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
+                b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out', b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
 
@@ -45,11 +44,55 @@ def print_terminal_block(text, *, flush=False, error=False):
 
 
 class TranscriptHeading(Heading):
-    LEVEL_ALIGN = {}
+    def __rich_console__(self, console, options):
+        marker = '#' * int(self.tag[1:]) + ' '
+        yield Text(marker, style=self.style_name).append_text(self.text)
+
+
+class TranscriptCodeBlock(CodeBlock):
+    @classmethod
+    def create(cls, markdown, token):
+        language = re.split(r'[,\s]', token.info.strip(), maxsplit=1)[0]
+        return cls(language or 'text', markdown.code_theme)
+
+    def __rich_console__(self, console, options):
+        yield Syntax(str(self.text).removesuffix('\n'), self.lexer_name, theme=self.theme, word_wrap=True)
+
+
+class TranscriptQuote(BlockQuote):
+    def __rich_console__(self, console, options):
+        inner_options = options.update_width(max(1, options.max_width - 2))
+        for line in console.render_lines(self.elements, inner_options, pad=False):
+            yield Segment('> ')
+            yield from line
+            yield Segment.line()
+
+
+class TranscriptListItem(ListItem):
+    def render_bullet(self, console, options):
+        yield from self.render_item(console, options, '• ', 'markdown.item.bullet')
+
+    def render_number(self, console, options, number, last_number):
+        yield from self.render_item(console, options, f'{number}. ', 'markdown.item.number')
+
+    def render_item(self, console, options, marker, style):
+        width = len(marker)
+        inner_options = options.update_width(max(1, options.max_width - width))
+        for index, line in enumerate(console.render_lines(self.elements, inner_options, pad=False)):
+            yield Segment(' ' * width) if index else Segment(marker, console.get_style(style))
+            yield from line
+            yield Segment.line()
 
 
 class TranscriptMarkdown(Markdown):
-    elements = {**Markdown.elements, 'heading_open': TranscriptHeading}
+    elements = {
+        **Markdown.elements,
+        'heading_open': TranscriptHeading,
+        'fence': TranscriptCodeBlock,
+        'code_block': TranscriptCodeBlock,
+        'blockquote_open': TranscriptQuote,
+        'list_item_open': TranscriptListItem,
+    }
 
 
 def transcript_theme(light):
@@ -64,6 +107,7 @@ def transcript_theme(light):
         'markdown.list': 'none', 'markdown.item.bullet': teal, 'markdown.item.number': blue,
         'markdown.link': f'underline {blue}', 'markdown.link_url': f'underline {blue}',
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
+        'chat.metrics': '#4f647e' if light else '#a8b9d1',
     })
     code = ANSISyntaxTheme({Token: Style(), Comment: Style(color=muted, italic=True),
                           Keyword: Style(color=mauve), Name.Function: Style(color=blue),
@@ -87,16 +131,24 @@ class Composer:
         self.dismissed = None
         self.drawn = False
         self.on_idle = None
+        self.track_focus = False
+        self.focused = True
+        self.on_focus = None
+        self.open_proactive_draft = None
         self.status = None
         self.session_status = ''
+        self.activity = ''
         self.command_input = False
         self.footer = False
         self.preview = ''
+        self.active_tools = {}
         self.background = None
         self.palette_checked = False
         self.palette = None
         self.drawn_size = None
         self.keymap_offset = None
+        self.approval_url = ''
+        self.approval_choice = False
 
     @property
     def available(self):
@@ -140,10 +192,10 @@ class Composer:
             termios.tcsetattr(fd, termios.TCSANOW, active)
             if self.status is not None and not self.palette_checked:
                 self.read_background(fd)
-            print('\x1b[?2004h', end='', flush=True)
+            print('\x1b[?2004h' + ('\x1b[?1004h' if self.track_focus else ''), end='', flush=True)
             yield
         finally:
-            print('\x1b[?2004l', end='', flush=True)
+            print(('\x1b[?1004l' if self.track_focus else '') + '\x1b[?2004l', end='', flush=True)
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
     def key(self, timeout):
@@ -173,6 +225,11 @@ class Composer:
             for seq, name in escape_keys.items():
                 if self.waiting.startswith(seq):
                     self.waiting = self.waiting[len(seq):]
+                    if name in ('focus_in', 'focus_out'):
+                        self.focused = name == 'focus_in'
+                        if self.on_focus is not None:
+                            self.on_focus()
+                        return None
                     return name
             if not self.pasting:
                 self.waiting = self.waiting[1:]
@@ -182,7 +239,7 @@ class Composer:
         if self.pasting:
             return ('text', self.decoder.decode(byte).replace('\r', '\n'))
         special = {b'\n': 'newline', b'\r': 'enter', b'\t': 'tab', b'\x7f': 'backspace',
-                   b'\x04': 'eof', b'\x07': 'detach', b'\x12': 'rename', b'\x15': 'clear', b'\x0b': 'clear_tail',
+                   b'\x04': 'eof', b'\x0f': 'open_proactive', b'\x07': 'detach', b'\x12': 'rename', b'\x15': 'clear', b'\x0b': 'clear_tail',
                    b'\x01': 'all_projects', b'\x02': 'current_branch', b'\x16': 'preview', b'\x17': 'all_worktrees'}
         return special.get(byte) or ('text', self.decoder.decode(byte))
 
@@ -255,23 +312,67 @@ class Composer:
             foreground = 0 if light else 255
             fills = []
             for alpha in ((0.04, 0.02) if light else (0.12, 0.16)):
-                shade = tuple(round(value + (foreground - value) * alpha) for value in background)
+                shade = tuple(int(value + (foreground - value) * alpha) for value in background)
                 fills.append(Style(bgcolor='#%02x%02x%02x' % shade))
             self.palette = transcript_theme(light), fills
         (theme, code), fills = self.palette
         return Console(file=sys.stdout, width=width, theme=theme, safe_box=True), code, fills
 
     def markdown(self, console, code, text):
+        if not text.strip():
+            return
         markdown = TranscriptMarkdown(text, code_theme=code, hyperlinks=False)
-        console.print(Padding(markdown, (0, 2)))
+        options = console.options.update_width(max(1, console.width - 3))
+        lines = console.render_lines(markdown, options, pad=False)
+        segments = []
+        for index, line in enumerate(lines):
+            prefix = Segment('• ', Style(dim=True)) if index == 0 else Segment('  ')
+            segments.extend((prefix, *line, Segment.line()))
+        console.print(Segments(segments), crop=False, end='')
 
     def message(self, speaker, text, *, markdown=False):
         console, code, (_, background) = self.transcript_console(self.size().columns)
         if markdown:
             self.markdown(console, code, text)
         else:
-            label = speaker if speaker.endswith('>') else f'{speaker} >'
-            console.print(Align.left(Padding(Text(f'{label} {text}'), (0, 2)), style=background))
+            options = console.options.update_width(max(1, console.width - 3))
+            lines = Text(text, tab_size=4).wrap(console, options.max_width)
+            console.print(Text(' ' * console.width, style=background), crop=False)
+            for index, line in enumerate(lines):
+                prompt = Text('› ' if index == 0 else '  ', style=background)
+                if index == 0:
+                    prompt.stylize('bold dim', 0, 2)
+                prompt.append_text(line)
+                prompt.pad_right(console.width - prompt.cell_len)
+                console.print(prompt, crop=False)
+            console.print(Text(' ' * console.width, style=background), crop=False)
+        console.print()
+
+    @staticmethod
+    def tool_header(name, status, detail=''):
+        shell = name == 'bash'
+        if status == '检查中':
+            marker, action = 'dim', '执行中' if shell else '调用中'
+        elif status == '完成':
+            marker, action = 'bold green', '已执行' if shell else '已调用'
+        else:
+            marker, action = 'bold red', '执行失败' if shell else '调用失败'
+        header = Text.assemble(('▸ ', marker), (action, 'bold' if status in ('检查中', '完成') else 'bold red'),
+                               f' {name}', overflow='ellipsis', no_wrap=True)
+        if detail:
+            header.append(' · ' + detail, style='dim')
+        return header
+
+    def tool_result(self, name, status, summary='', detail=''):
+        console, _, _ = self.transcript_console(self.size().columns)
+        if name == 'web_fetch' and detail:
+            console.print(self.tool_header(name, status))
+            for url in detail.splitlines():
+                console.print(Text('  ↳ ' + url, style='underline', overflow='fold'))
+        else:
+            console.print(self.tool_header(name, status, detail))
+        if summary:
+            console.print(Text('  └ ' + summary, style='dim', overflow='ellipsis', no_wrap=True))
         console.print()
 
     def clear(self):
@@ -296,6 +397,15 @@ class Composer:
         self.clear()
         size = self.size()
         self.drawn_size = size
+        if self.approval_url:
+            urls = self.approval_url.splitlines()
+            self.render_choices(
+                size, f'等待授权 · 允许读取 {len(urls)} 个公开网页？',
+                ['同意本任务联网 30 分钟', '拒绝'], int(not self.approval_choice),
+                details=[*urls, '仅限此任务读取公开 HTTP(S) 网页。'],
+                hint='↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True,
+            )
+            return
         if self.status is not None and size.lines >= 4 and size.columns >= 12:
             self.render_footer(label, size)
             return
@@ -335,7 +445,7 @@ class Composer:
                 lines.append(part)
                 offset = end
             offset += 1  # The underlying draft still contains the explicit newline.
-        console, code, (background, _) = self.transcript_console(width)
+        _, _, (background, _) = self.transcript_console(width)
         status_lines = []
         status_row = ''
         for field in self.status.split('  ·  '):
@@ -347,10 +457,14 @@ class Composer:
                 status_row = combined
         status_lines.append(status_row)
         session_rows = bool(self.session_status)
-        status_lines = status_lines[:min(4, rows - 2 - session_rows)]
-        input_height = min(len(lines), rows // 2, rows - len(status_lines) - session_rows - 1)
+        padded_prompt = label == '› ' and rows >= 10
+        padding_rows = 2 if padded_prompt else 0
+        activity_rows = bool(self.activity)
+        status_lines = status_lines[:min(4, max(0, rows - 2 - session_rows - padding_rows - activity_rows))]
+        spare_rows = rows - len(status_lines) - session_rows - padding_rows - activity_rows - 1
+        input_height = min(len(lines), rows // 2, spare_rows)
         first_line = min(max(0, cursor_row - input_height + 1), len(lines) - input_height)
-        hints = self.matches[:min(8, rows - len(status_lines) - input_height - session_rows - 1)]
+        hints = self.matches[:min(8, spare_rows - input_height)]
         footer = []
         for index, (candidate, _, *details) in enumerate(hints):
             marker = '›' if index == self.index else ' '
@@ -358,39 +472,149 @@ class Composer:
             if details:
                 option.append('  ' + ' '.join(details), style='dim')
             footer.append(option)
-        footer.extend(Text(line, style='dim') for line in status_lines)
+        if activity_rows:
+            footer.append(Text('• ' + self.activity, style='dim', overflow='ellipsis'))
+        footer.extend(Text(line, style='chat.metrics') for line in status_lines)
         if self.keymap_offset is not None:
-            height = rows - len(footer) - input_height - session_rows - 2
+            height = rows - len(footer) - input_height - session_rows - padding_rows - 2
             if height > 0:
                 footer.extend(self.keymap_lines(width, height))
+        if padded_prompt:
+            footer.append(Text(' ', style=background))
         input_offset = len(footer)
-        for index, line in enumerate(lines[first_line:first_line + input_height]):
+        for index, line in enumerate(lines[first_line:first_line + input_height], start=first_line):
             prefix = label if index == 0 else ' ' * indent_width
-            footer.append(Text(prefix + line, style=background))
+            prompt = Text(prefix + line, style=background)
+            if prefix.startswith('›'):
+                prompt.stylize('bold dim', 0, 2)
+            if self.command_input and label == '› ' and not self.text:
+                prompt.append('输入你的问题或任务', style='dim')
+            footer.append(prompt)
+        if padded_prompt:
+            footer.append(Text(' ', style=background))
         if self.session_status:
-            footer.append(Text(self.session_status, style='dim', overflow='ellipsis'))
+            session_status = self.session_status
+            fields = session_status.split(' · ', 2)
+            if len(fields) == 3 and width >= 24 and cell_len(session_status) > width:
+                model, directory, title = fields
+                budget = width - 6  # Two separators, three columns each.
+                title = Text(title, overflow='ellipsis')
+                title.truncate(max(6, budget // 3))
+                project = Text(directory, overflow='ellipsis')
+                project.truncate(max(6, budget // 3))
+                if project.plain != directory:
+                    name = directory.rstrip('/').rsplit('/', 1)[-1]
+                    project = Text('…/' + name, overflow='ellipsis')
+                    project.truncate(max(6, budget // 3))
+                model = Text(model, overflow='ellipsis')
+                model.truncate(budget - title.cell_len - project.cell_len)
+                session_status = ' · '.join((model.plain, project.plain, title.plain))
+            footer.append(Text(session_status, style='dim', overflow='ellipsis'))
         top = rows - len(footer) + 1
+        cursor = top + input_offset + cursor_row - first_line, cursor_column
+        self.draw_bottom(size, footer, cursor=cursor)
+
+    def draw_bottom(self, size, lines, *, cursor=None):
+        columns, rows = size
+        width = max(1, columns - 1)
+        console, code, _ = self.transcript_console(width)
+        top = rows - len(lines) + 1
         preview = []
         if self.preview and top > 2:
             with console.capture() as capture:
                 self.markdown(console, code, self.preview)
             preview = capture.get().rstrip().splitlines()
-        if len(preview) > top - 2:
-            preview = preview[-(top - 2):]
+        tool_lines = list(self.active_tools.values())[:min(3, top - 2)]
+        preview_height = top - 2 - len(tool_lines)
+        preview = preview[-preview_height:] if preview_height else []
+        for name, detail in tool_lines:
+            with console.capture() as capture:
+                console.print(self.tool_header(name, '检查中', detail.replace('\n', ' · ')), end='')
+            preview.append(capture.get())
         # Allocate space before drawing, so only empty rows can enter scrollback during redraw.
         # The reply starts at the current transcript cursor and reaches the bottom only when it grows.
-        reserve = len(preview) + len(footer)
+        reserve = len(preview) + len(lines)
         output = ['\r', '\n' * reserve, f'\x1b[{reserve}A', '\x1b7']
         output.extend(line + '\n' for line in preview)
-        for row, line in enumerate(footer, top):
+        for row, line in enumerate(lines, top):
             with console.capture() as capture:
                 line.truncate(width, pad=True)
                 console.print(line, end='')
             output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
-        output.append(f'\x1b[{top + input_offset + cursor_row - first_line};{cursor_column}H')
+        row, column = cursor or (rows, 1)
+        output.append(f'\x1b[{row};{column}H')
         print(''.join(output), end='', flush=True)
         self.footer = True
         self.drawn = True
+
+    def render_choices(self, size, title, options, selected, *, details=(), hint='↑↓ 选择 · Enter 确认 · Esc 返回',
+                       numbered=False):
+        width = max(1, size.columns - 1)
+        height = max(1, size.lines - 1)
+        console, _, (background, _) = self.transcript_console(width)
+        visible = min(len(options), 8, max(1, height - 2))
+        start = min(max(0, selected - visible + 1), len(options) - visible)
+        inset = '    ' if numbered and width >= 40 else '  '
+        detail_style = background + Style(dim=True)
+        wrapped = [line for detail in details for line in
+                   Text(inset + detail, style=detail_style).wrap(console, min(width, 96), overflow='fold')]
+        detail_budget = max(0, height - visible - 2)
+        # Spend extra rows on spacing only after reserving the options, details and key hints.
+        free_rows = max(0, detail_budget - len(wrapped)) if numbered else 0
+        section_spacing = free_rows >= 2
+        if section_spacing:
+            free_rows -= 2 if wrapped else 1
+        outer_padding = free_rows >= 2
+        if outer_padding:
+            free_rows -= 2
+        option_spacing = visible > 1 and free_rows >= visible - 1
+        if option_spacing:
+            free_rows -= visible - 1
+        lines = [Text(' ', style=background)] if outer_padding else []
+        lines.append(Text(inset + title, style=background + Style(bold=True), overflow='ellipsis'))
+        if section_spacing and wrapped:
+            lines.append(Text(' ', style=background))
+        if len(wrapped) > detail_budget:
+            wrapped = [Text(inset + detail, style=detail_style, overflow='ellipsis')
+                       for detail in details]
+            if len(wrapped) > detail_budget > 1:
+                wrapped[detail_budget - 1] = Text('  … 终端高度不足，展开窗口查看完整详情', style=background, overflow='ellipsis')
+        lines.extend(wrapped[:detail_budget])
+        if section_spacing:
+            lines.append(Text(' ', style=background))
+        for index in range(start, start + visible):
+            focused = index == selected
+            if option_spacing and index > start:
+                lines.append(Text(' ', style=background))
+            prefix = inset[:-2] + ('› ' if focused else '  ')
+            if numbered:
+                prefix += f'{index + 1}. '
+            style = Style(bold=True, reverse=True) if focused else background
+            lines.append(Text(prefix + options[index], style=style, overflow='ellipsis'))
+        if height > len(lines):
+            if free_rows:
+                lines.append(Text(' ', style=background))
+            if visible < len(options):
+                hint = f'{selected + 1}/{len(options)} · {hint}'
+            lines.append(Text(inset + hint, style=detail_style, overflow='ellipsis'))
+        if outer_padding:
+            lines.append(Text(' ', style=background))
+        self.draw_bottom(size, lines[-height:])
+
+    def handle_approval_key(self, key):
+        if key in ('paste_start', 'paste_end'):
+            self.edit(key)
+        if self.pasting:
+            return None
+        if key in ('up', 'down'):
+            self.approval_choice = key == 'up'
+        elif key == 'enter':
+            return self.approval_choice
+        elif key in (('text', '1'), ('text', 'y'), ('text', 'Y')):
+            return True
+        elif key in (('text', '2'), ('text', 'n'), ('text', 'N'), 'escape'):
+            return False
+        return None
 
     def handle_keymap(self, key):
         if key is None:
@@ -415,6 +639,7 @@ class Composer:
                 ('Tab', '填入补全'), ('Esc', '关闭补全'), ('Backspace', '向前删除'),
                 ('Ctrl+U', '清空草稿'), ('Ctrl+K', '删除后文'),
                 ('@', '引用文件'), ('$', '选择 Skill'),
+                *((('Ctrl+O', '打开主动聊天'),) if self.track_focus else ()),
             )),
             ('任务执行中', (
                 ('Enter', '补充本轮'), ('Tab', '排到下轮'),
@@ -458,34 +683,42 @@ class Composer:
             title.append('  ·  可滚动', style='dim')
         return [title, *lines[offset:offset + visible]]
 
-    def choose(self, label, options, selected):
-        self.reset()
+    def choose(self, label, options, selected, *, details=(), numbered=False, shortcuts=None):
+        if not options:
+            return None
+        title, _, guidance = label.partition('  ↑/↓ ')
+        hint = f'↑↓ {guidance}' if guidance else '↑↓ 选择 · Enter 确认 · Esc 返回'
         with self.active():
             try:
                 while True:
-                    rows = self.size().lines
-                    # The footer can reserve four status lines, one input line, and one transcript line.
-                    visible = min(8, max(1, rows - (6 if self.status is not None else 1)))
-                    start = max(0, selected - visible + 1)
-                    self.matches = [(option, 0) for option in options[start:start + visible]]
-                    self.index = selected - start
-                    self.render(label)
+                    self.clear()
+                    self.drawn_size = self.size()
+                    self.render_choices(self.drawn_size, title, options, selected, details=details,
+                                        hint=hint, numbered=numbered)
                     while (key := self.key(1)) is None and self.drawn_size == self.size():
                         if self.on_idle is not None:
                             self.on_idle()
                         if not self.drawn:
                             break
+                    if key in ('paste_start', 'paste_end'):
+                        self.edit(key)
+                        continue
+                    if self.pasting:
+                        continue
                     if key == 'enter':
                         return selected
                     if key in ('escape', 'eof'):
                         return None
                     if key in ('up', 'down'):
                         selected = (selected + (-1 if key == 'up' else 1)) % len(options)
-                    if key in ('paste_start', 'paste_end'):
-                        self.edit(key)
+                    if isinstance(key, tuple) and key[0] == 'text':
+                        value = key[1].lower()
+                        if shortcuts and value in shortcuts:
+                            return shortcuts[value]
+                        if numbered and value in '123456789' and len(value) == 1 and int(value) <= len(options):
+                            return int(value) - 1
             finally:
                 self.clear()
-                self.reset()
 
     def read_prompt(self, label, draft, candidates):
         self.command_input = True
@@ -517,6 +750,9 @@ class Composer:
                         continue
                     if self.command_input and self.status is not None and self.handle_keymap(key):
                         continue
+                    if key == 'open_proactive' and self.command_input and self.track_focus:
+                        self.open_proactive_draft = self.text
+                        return '/proactive'
                     if key == 'escape' and cancel_on_escape and not self.pasting:
                         return None
                     if key == 'enter':

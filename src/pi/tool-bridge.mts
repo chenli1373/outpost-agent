@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { resolve } from 'node:path';
 import { createBashToolDefinition, type ContextEvent, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { registerCreateOnlyWrite, type ApprovedOverwrite } from './create-only-write.mts';
+import type { ApprovedOverwrite } from './create-only-write.mts';
+import { registerProjectFiles, type ProjectFile } from './project-files.mts';
 import { ContextProjectionLimit, contextBreakdown, projectToolContext, type SkillPage } from './tool-context.mts';
 import { registerReviewedBash } from './reviewed-bash.mts';
 
@@ -11,6 +12,7 @@ const port = Number.parseInt(process.env.PERSONAL_AI_TOOL_PORT ?? '', 10);
 if (!Number.isSafeInteger(port) || port <= 0) throw new Error('PERSONAL_AI_TOOL_PORT is required');
 
 type Review = { allowed: boolean; reason?: string; overwrite?: ApprovedOverwrite; status?: string; text?: string;
+  project_file?: ProjectFile;
   read_snapshot_path?: string;
   write_replay_path?: string;
   additional_context?: string; skill_description?: string | null;
@@ -231,7 +233,7 @@ export default function (pi: ExtensionAPI) {
           const text = result.allowed ? result.text ?? 'MCP 工具调用失败' : result.reason ?? 'tool_denied';
           return { content: [{ type: 'text', text }], details: result.skill ? { skill: result.skill } : undefined,
             isError: !result.allowed || result.status !== 'ok',
-            terminate: result.reason === 'tool_proposal_limit' };
+            terminate: result.reason === 'tool_proposal_limit' || result.reason === 'web_approval_not_granted' };
         } catch {
           return { content: [{ type: 'text', text: 'tool_policy_unavailable' }], details: undefined,
             isError: true, terminate: true };
@@ -260,7 +262,8 @@ export default function (pi: ExtensionAPI) {
   }
   const approvedWrites = new Map<string, ApprovedOverwrite>();
   const replayWrites = new Map<string, { logical: string; physical: string }>();
-  if (process.env.PERSONAL_AI_TOOL_NAMES?.split(',').includes('write')) registerCreateOnlyWrite(pi, approvedWrites);
+  const projectFiles = new Map<string, ProjectFile>();
+  registerProjectFiles(pi, process.env.PERSONAL_AI_TOOL_NAMES?.split(',') ?? [], projectFiles, approvedWrites);
   pi.on('tool_result', event => {
     const paths = replayWrites.get(event.toolCallId);
     if (!paths) return;
@@ -314,6 +317,7 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName === 'bash' && process.env.PERSONAL_AI_REPLAY_SHELL !== '1') {
       approvedShell.set(event.toolCallId, review.shell_argv);
     }
+    if (review.project_file) projectFiles.set(event.toolCallId, review.project_file);
     if (event.toolName === 'write' && review.overwrite) approvedWrites.set(event.toolCallId, review.overwrite);
     if (event.toolName === 'read' && review.read_snapshot_path) input.path = review.read_snapshot_path;
     if (['edit', 'write'].includes(event.toolName) && typeof input.path === 'string' && review.write_replay_path) {

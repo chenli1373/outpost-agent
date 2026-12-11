@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import signal
 from time import monotonic
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -54,12 +55,20 @@ def _provider_failure(record):
         return WorkerError(f'模型服务返回 HTTP {match[1]}', reason=code, **usage)
 
 
+class WorkRoute(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    action: Literal['current', 'project', 'resume']
+    target: str = Field(max_length=4096)
+    progress: bool | None = Field(default=None, strict=True)
+
+
 class WorkerResult(BaseModel):
     model_config = ConfigDict(extra='forbid')
     text: str = Field(min_length=1, max_length=100_000)
     tokens: int | None = Field(default=None, gt=0, strict=True)
     tokens_partial: bool = False
     token_usage: TokenUsage | None = None
+    work_route: WorkRoute | None = None
 
 
 
@@ -427,7 +436,7 @@ async def authorized_call(runner, prompt, before_dispatch):
 
 async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None,
-                        authorize_in_transaction=None, validate_result=None):
+                        authorize_in_transaction=None, validate_result=None, work_routes=None):
     call_id = started = None
     reason, tokens, tokens_partial = 'failed', None, False
     token_usage = None
@@ -441,7 +450,10 @@ async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', 
 
     try:
         if isinstance(runner, PiRunner):
-            result = await runner.run(prompt, dispatch)
+            result = (await runner.run(prompt, dispatch, extra_env={'PERSONAL_AI_WORK_ROUTING': '1'})
+                      if work_routes is not None else await runner.run(prompt, dispatch))
+            if work_routes is not None and result.work_route is not None:
+                work_routes.append(result.work_route)
             text = result.text
             tokens, tokens_partial = result.tokens, result.tokens_partial
             token_usage = result.token_usage

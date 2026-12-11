@@ -97,17 +97,20 @@ def main():
     title, number, python, state, port, command = sys.argv[1:]
     item = '建议' if command == 'discovery-show' else '会话' if command == 'daily-chat' else '任务'
     terminal = shutil.which('gnome-terminal')
+    proactive = command == 'proactive-chat-open'
+    detail = '' if proactive else f'{item} #{number}'
 
     def open_item():
+        arguments = ['runtime-chat', '--workspace-chat', '--resume', f'proactive-chat:{number}'] if proactive else [command, number]
         subprocess.Popen([
             terminal, '--', 'bash', '-c', '"$@"\nread -r -p "按回车关闭"', 'personal-ai',
             'env', f'PYTHONPATH={Path(__file__).resolve().parents[2]}',
-            python, '-m', 'personal_ai', '--state', state, '--port', port, command, number,
+            python, '-m', 'personal_ai', '--state', state, '--port', port, *arguments,
         ])
 
     if os.getenv('XDG_SESSION_TYPE') == 'x11' and os.getenv('DISPLAY'):
         try:
-            if show_corner_card(title, f'{item} #{number}', open_item if terminal else None,
+            if show_corner_card(title, detail, open_item if terminal else None,
                                 6 if title == '任务已完成' else 10):
                 return
         except (ImportError, ValueError):
@@ -140,7 +143,7 @@ def main():
     proxy.connect('g-signal', on_signal)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, close_from_worker)
     notification_id = proxy.call_sync(
-        'Notify', GLib.Variant('(susssasa{sv}i)', ('Personal AI', 0, '', title, f'{item} #{number}', actions, {}, 120000)),
+        'Notify', GLib.Variant('(susssasa{sv}i)', ('Personal AI', 0, '', title, detail, actions, {}, 120000)),
         Gio.DBusCallFlags.NONE, 3000, None,
     ).unpack()[0]
     GLib.timeout_add_seconds(120, close_from_worker)

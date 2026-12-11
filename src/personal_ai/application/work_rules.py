@@ -24,8 +24,9 @@ def read_work_rules(root):
         except FileNotFoundError:
             return ''
         with os.fdopen(descriptor, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError('需要普通文件')
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError('需要无硬链接的普通文件')
             content = stream.read(MAX_RULE_BYTES + 1)
             if len(content) > MAX_RULE_BYTES:
                 raise ValueError('超过 16 KiB')

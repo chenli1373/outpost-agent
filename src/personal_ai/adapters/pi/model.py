@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from ...capabilities import McpError, ToolRegistry
 from ...capabilities.mcp.isolated import open_mcp_tools
+from ...capabilities.network import web_display_url, web_fetch_options
 from ...capabilities.skill_shell import ScriptRuntime, SkillShell
 from ...domain.calls import (
     TRANSIENT_PROVIDER_ERRORS, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
@@ -73,6 +74,7 @@ class PiModelAdapter:
         self._model_call_id = None
         self._pi_tool_records = {}
         self._pi_tool_arguments = {}
+        self._web_progress_targets = {}
         self._pi_file_targets = {}
         self._pi_replay_paths = {}
         self._script_output_roots = {}
@@ -93,6 +95,7 @@ class PiModelAdapter:
         self._server = None
         self._active_tools = ()
         self._granted_tools = None
+        self.request_web_approval = None
         self._gateway = None
         self._turn_registry = self.registry
         self._mcp_tools = {}
@@ -234,6 +237,9 @@ class PiModelAdapter:
             granted_tools = tuple(name for name in active_tools
                                   if (registry.get(name).capability in self._permission.capabilities
                                       or registry.get(name).capability == 'skill.load'))
+        if self._permission is not None and self._permission.project_access is not None:
+            granted_tools = tuple(name for name in active_tools if name in (granted_tools or ()) or name in (
+                {'read', 'skill.load'} if self._permission.project_read_only else {'read', 'write', 'edit', 'skill.load'}))
         if self._session is not None and (active_tools, granted_tools) != (self._active_tools, self._granted_tools):
             await self.close()
         self._active_tools = active_tools
@@ -408,6 +414,10 @@ class PiModelAdapter:
         ), tuple(sorted(files)), self._frozen_script_environment)
         return policy.skill_shell
 
+    def _can_request_web_fetch(self):
+        return ('web_fetch' in self._mcp_tools and self._permission.effective_state == 'declared'
+                and not self._permission.unattended)
+
     def _with_tool_permissions(self, prompt):
         if not self._active_tools:
             return prompt
@@ -419,6 +429,14 @@ class PiModelAdapter:
                      or binding.capability == 'skill.load' and permission.effective_state in {'declared', 'authorized'})
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
+        if self._can_request_web_fetch():
+            guidance += ' 如需读取公开网页，直接提议调用 web_fetch。系统会先请用户确认联网授权。'
+        if 'web_fetch' in names or self._can_request_web_fetch():
+            guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。'
+                         '简单概览或推荐只需核实用途及来源，入口页已覆盖时立即作答。'
+                         '只有缺少支撑交付的具体事实、或用户明确要求核对原文时，再读取相关页面。'
+                         '网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
+                         '直接用已有资料回答，并明确未核实的细节。')
         if 'read' in names:
             if 'skill' in names:
                 guidance += ('需要 Skill 配套文件时，先调用 skill 加载该 Skill，再按回包给出的配套目录和文件路径读取。'
@@ -504,6 +522,8 @@ class PiModelAdapter:
                 env['PERSONAL_AI_COMPACTION_HOOK_TIMEOUT_MS'] = str(int(stages * runtime_hooks.COMPACTION_HOOK_TIMEOUT * 1000))
         if self._granted_tools is not None:
             granted = set(self._granted_tools)
+            if self._can_request_web_fetch():
+                granted.add('web_fetch')  # Provider visibility only. The broker still gates execution.
             env['PERSONAL_AI_GRANTED_TOOL_NAMES'] = ','.join([
                 *(name for name in native_names if name in granted),
                 *(alias for alias, binding in self._mcp_tools.items() if binding.pi_name in granted),
@@ -533,6 +553,7 @@ class PiModelAdapter:
             finally:
                 self._pi_tool_records.clear()
                 self._pi_tool_arguments.clear()
+                self._web_progress_targets.clear()
                 self._pi_file_targets.clear()
                 self._pi_replay_paths.clear()
                 self._script_output_roots.clear()
@@ -787,6 +808,15 @@ class PiModelAdapter:
         schema_error = self._turn_registry.validate(call, binding)
         if schema_error:
             return self._deny(call, schema_error)
+        web_urls = []
+        if name == 'web_fetch':
+            try:
+                web_urls, _ = web_fetch_options(arguments)
+            except ValueError as error:
+                return self._deny(call, str(error))
+            task = self._runtime.task(self._task_id)
+            if task['tool_call_limit'] is not None and task['tool_calls'] + len(web_urls) > task['tool_call_limit']:
+                return self._deny(call, 'tool_budget_exhausted')
         if (binding.capability == 'skill.load' and isinstance(self._gateway, SkillInvocation)
                 and arguments['name'] in self._gateway.catalog and not self._gateway.offers(arguments['name'])):
             return self._deny(call, 'skill_path_not_activated')
@@ -802,6 +832,12 @@ class PiModelAdapter:
             denial = await self._run_before_tool_hook(call, binding, reader)
             if denial is not None:
                 return self._deny(call, denial)
+        scoped_target = None
+        if name in {'read', 'edit', 'write'} and self._permission.project_access is not None:
+            try:
+                scoped_target = path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                return self._deny(call, 'project_path_unresolvable')
         replay_output = name == 'read' and (path in self._policy.replay_output_bytes
                                             or path in self._policy.replay_write_digests)
         permission = self._permission.review(call, binding, replay_output=replay_output)
@@ -812,8 +848,17 @@ class PiModelAdapter:
             # 脚本授权包含本任务工作文件；派生范围只用于本次读取，不改写原材料授权。
             permission = replace(self._permission,
                 read_roots=self._permission.read_roots | {str(shell.workspace)}).review(call, binding)
+        if (not permission.allowed and name == 'web_fetch' and self.request_web_approval is not None
+                and self._can_request_web_fetch() and reader is not None):
+            connected, approved = await self._observe_while_connected(
+                reader, self.request_web_approval(web_urls))
+            if not connected or not approved:
+                self._tool_stop_reason = 'web_approval_not_granted'
+                return self._deny(call, self._tool_stop_reason)
+            permission = self._permission.review(call, binding)
         if not permission.allowed:
-            if self._permission.effective_state == 'declared' and name in {'read', 'edit', 'write', 'bash'}:
+            if (not self._permission.unattended and self._permission.effective_state == 'declared'
+                    and name in {'read', 'edit', 'write', 'bash', 'web_fetch'}):
                 self._tool_stop_reason = permission.reason
             return self._deny(call, permission.reason)
         self._event('tool_reviewed', {'tool': name, 'call_id': call.id, 'status': 'delegated_to_policy'})
@@ -838,10 +883,30 @@ class PiModelAdapter:
         if decision.shell_argv is not None and not self._permission.skill_scripts:
             return self._deny(call, 'skill_script_not_authorized')
         if not decision.allowed:
+            if self._permission.unattended and decision.reason == 'overwrite_requires_explicit_authorization':
+                return self._deny(call, 'unattended_overwrite_not_authorized')
             if (decision.reason == 'overwrite_requires_explicit_authorization' and decision.edit_preview is not None
                     or overwrite is not None):
                 self._tool_stop_reason = decision.reason
             return self._deny(call, decision.reason, edit_preview=decision.edit_preview)
+        project_file = None
+        if scoped_target is not None:
+            try:
+                target = path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                return self._deny(call, 'project_path_unresolvable')
+            if target != scoped_target:
+                return self._deny(call, 'project_path_changed')
+            root = next((root for root in (self._permission.project_delivery, self._permission.project_root)
+                         if root is not None and target.is_relative_to(root)), None)
+            if root is not None:
+                if not self._permission.project_access() or root.resolve() != root:
+                    return self._deny(call, 'project_trust_revoked')
+                identity = root.stat()
+                expected = self._permission.project_identity if root == self._permission.project_root else f'{identity.st_dev}:{identity.st_ino}'
+                project_file = {'root': str(root), 'path': str(target), 'identity': expected}
+                if decision.edit_preview:
+                    project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
         script_environment = script_workspace = script_inputs = None
         if decision.shell_argv is not None:
             if self._script_binding is None:
@@ -899,7 +964,8 @@ class PiModelAdapter:
         record_id = self._runtime.record_tool_call(
             self._task_id, self._session_id, call, model_call_id=self._model_call_id,
             status='dispatched', side_effect=binding.side_effect, edit_preview=decision.edit_preview,
-            edit_snapshot=decision.edit_snapshot, script_environment=script_environment, script_workspace=script_workspace, script_inputs=script_inputs)
+            edit_snapshot=decision.edit_snapshot, script_environment=script_environment, script_workspace=script_workspace,
+            script_inputs=script_inputs, call_cost=len(web_urls) or 1)
         if record_id is None:
             if overwrite is not None:
                 self._tool_stop_reason = 'tool_budget_exhausted'
@@ -915,6 +981,10 @@ class PiModelAdapter:
                 pass
         if decision.shell_argv is not None:
             self._script_output_roots[call.id] = self._policy.skill_shell.workspace / 'deliverables'
+        if project_file is not None:
+            if overwrite is not None:
+                self._approved_write_call_id = call.id
+            return {'allowed': True, 'project_file': project_file, **({'overwrite': overwrite} if overwrite else {})}
         if overwrite is not None:
             self._approved_write_call_id = call.id
             return {'allowed': True, 'overwrite': overwrite}
@@ -960,6 +1030,10 @@ class PiModelAdapter:
         return None
 
     def _deny(self, call, reason, *, edit_preview=None):
+        if self._permission is not None and self._permission.unattended:
+            self._permission.denied_operations[(call.name, reason)] = None
+            if reason == 'permission_not_authorized':
+                reason = 'unattended_permission_not_authorized'
         self._runtime.record_tool_call(
             self._task_id, self._session_id, call, model_call_id=self._model_call_id,
             status='denied', side_effect='none', reason=reason, edit_preview=edit_preview)
@@ -1003,7 +1077,24 @@ class PiModelAdapter:
         if self.progress is not None and event_type in ('tool_execution_start', 'tool_execution_end'):
             status = '检查中' if event_type == 'tool_execution_start' else (
                 '未完成' if event.get('isError') or event.get('toolCallId') in self._denied_pi_calls else '完成')
-            progress = {'type': 'tool', 'name': binding.pi_name if binding else event.get('toolName'), 'status': status}
+            progress = {'type': 'tool', 'name': binding.pi_name if binding else event.get('toolName'),
+                        'status': status, 'call_id': event.get('toolCallId')}
+            arguments = self._pi_tool_arguments.get(progress['call_id']) or event.get('args')
+            detail_key = {'bash': 'command', 'read': 'path', 'edit': 'path', 'write': 'path', 'skill': 'name'}.get(progress['name'])
+            if detail_key and isinstance(arguments, dict) and isinstance(detail := arguments.get(detail_key), str):
+                progress['detail'] = detail[:500]
+            if progress['name'] == 'web_fetch':
+                call_id = progress['call_id']
+                if status == '检查中' and isinstance(arguments, dict):
+                    try:
+                        urls, _ = web_fetch_options(arguments)
+                        self._web_progress_targets[call_id] = '\n'.join(map(web_display_url, urls))
+                    except ValueError:
+                        pass
+                detail = (self._web_progress_targets.get(call_id) if status == '检查中'
+                          else self._web_progress_targets.pop(call_id, None))
+                if detail:
+                    progress['detail'] = detail
             if status == '完成':
                 count = len(self._result_text(event.get('result')))
                 progress['summary'] = f'返回 {count} 字符' if count else '已返回'

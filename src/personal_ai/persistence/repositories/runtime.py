@@ -132,6 +132,22 @@ class RuntimeStore:
                     name TEXT PRIMARY KEY,
                     directory TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS runtime_project_trust (
+                    directory TEXT PRIMARY KEY,
+                    identity TEXT NOT NULL,
+                    token TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_project_round_access (
+                    task_id INTEGER PRIMARY KEY REFERENCES runtime_project_sessions(task_id) ON DELETE CASCADE,
+                    identity TEXT NOT NULL,
+                    trust_token TEXT,
+                    unattended INTEGER NOT NULL,
+                    read_only INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_project_permission_mode (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    mode TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runtime_project_read_roots (
                     task_id INTEGER NOT NULL REFERENCES runtime_project_sessions(task_id) ON DELETE CASCADE,
                     path TEXT NOT NULL,
@@ -420,7 +436,7 @@ class RuntimeStore:
                           permission=None, start_paused=False,
                           input_text=None, reference_entries=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
-                          project_rules=None, project_progress=False, **task_options):
+                          project_rules=None, project_progress=False, project_access=None, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -434,6 +450,8 @@ class RuntimeStore:
             if project_directory is not None:
                 db.execute('INSERT INTO runtime_project_sessions(task_id,directory) VALUES (?,?)',
                            (task_id, project_directory))
+                if project_access:
+                    self.set_project_round_access(task_id, project_access, db=db)
                 if project_progress:
                     self._event(db, task_id, session_id, 'project_progress_started', {})
             now = _now()
@@ -523,7 +541,8 @@ class RuntimeStore:
             return task_id
 
     def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
-                     validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False):
+                     validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False,
+                     trusted_project_write=False):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if validate_retry is not None:
@@ -559,8 +578,8 @@ class RuntimeStore:
                     AND c.status='denied' AND c.reason='overwrite_requires_explicit_authorization'
                     AND c.resolution IS NULL ''',
                                  (overwrite_record_id, previous['id'], task_id)).fetchone()
-                if (task['status'] != 'blocked' or row is None or permission.effective_state != 'authorized'
-                        or 'artifact.write' not in permission.capabilities):
+                if (task['status'] != 'blocked' or row is None or not (trusted_project_write or
+                        permission.effective_state == 'authorized' and 'artifact.write' in permission.capabilities)):
                     return None
                 overwrite = json.loads(row['preview'])
                 overwrite = {key: overwrite[key] for key in ('path', 'before_sha256', 'after_sha256')}
@@ -641,14 +660,14 @@ class RuntimeStore:
                            tool_proposal_limit=COALESCE(MIN(tool_proposal_limit, ?), tool_proposal_limit, ?)
                           WHERE id=?''', (calls, calls, proposals, proposals, task_id))
 
-    def reserve_tool_call(self, task_id, *, db=None):
-        """Atomically reserve one executable tool call for a task."""
+    def reserve_tool_call(self, task_id, *, db=None, call_cost=1):
+        """Atomically reserve execution budget for a tool call."""
         now = _now()
         with (self.store.session() if db is None else nullcontext(db)) as db:
             changed = db.execute('''UPDATE runtime_tasks
-                                    SET tool_calls=tool_calls + 1, updated_at=?
-                                    WHERE id=? AND (tool_call_limit IS NULL OR tool_calls < tool_call_limit)''',
-                                 (now, task_id)).rowcount
+                                    SET tool_calls=tool_calls + ?, updated_at=?
+                                    WHERE id=? AND (tool_call_limit IS NULL OR tool_calls + ? <= tool_call_limit)''',
+                                 (call_cost, now, task_id, call_cost)).rowcount
             return bool(changed)
 
     def reserve_tool_proposal(self, task_id):
@@ -761,7 +780,7 @@ class RuntimeStore:
 
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
-                        work_rules=None, project_rules=None, scheduled_due=None):
+                        work_rules=None, project_rules=None, scheduled_due=None, project_access=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -771,7 +790,14 @@ class RuntimeStore:
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
-            if task['mode'] != 'interactive' or task['status'] not in ('completed', 'interrupted', 'context_limit'):
+            if task['mode'] != 'interactive':
+                return None
+            eligible = task['status'] in ('completed', 'interrupted', 'context_limit')
+            if task['status'] == 'blocked':
+                last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
+                                  (task_id,)).fetchone()
+                eligible = last is not None and last['reason'] == 'unattended_permission_blocked'
+            if not eligible:
                 return None
             session = db.execute('''SELECT id,attempt_id,status FROM runtime_sessions
                                     WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1''',
@@ -797,6 +823,7 @@ class RuntimeStore:
                 self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
             self._snapshot_project_rules(db, session_id, project_rules, now)
+            self.set_project_round_access(task_id, project_access, db=db)
             db.execute("INSERT INTO runtime_messages(session_id,role,content,created_at,input_text) VALUES (?,'user',?,?,?)",
                        (session_id, prompt, now, input_text))
             db.execute("UPDATE runtime_sessions SET status='running',updated_at=? WHERE id=?", (now, session_id))
@@ -848,6 +875,41 @@ class RuntimeStore:
                   AND a.id=(SELECT max(x.id) FROM runtime_artifacts x
                     WHERE x.task_id=t.id AND x.kind='runtime_response') ORDER BY a.id DESC LIMIT 20''').fetchall()
         return [dict(row) | {'files': self.project_archives(row['task_id'])} for row in rows]
+
+    def project_trust(self, directory):
+        with self.store.session() as db:
+            row = db.execute('SELECT identity,token FROM runtime_project_trust WHERE directory=?',
+                             (str(directory),)).fetchone()
+            return tuple(row) if row else None
+
+    def set_project_trust(self, directory, identity=None, token=None):
+        with self.store.session() as db:
+            if identity is None:
+                db.execute('DELETE FROM runtime_project_trust WHERE directory=?', (str(directory),))
+            else:
+                db.execute("INSERT INTO runtime_project_trust VALUES (?,?,?) "
+                           "ON CONFLICT(directory) DO UPDATE SET identity=excluded.identity,token=excluded.token",
+                           (str(directory), identity, token))
+    def project_round_access(self, task_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM runtime_project_round_access WHERE task_id=?', (task_id,)).fetchone()
+            return dict(row) if row else None
+
+    def set_project_round_access(self, task_id, access, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if access:
+                db.execute('INSERT OR REPLACE INTO runtime_project_round_access VALUES (?,?,?,?,?)',
+                           (task_id, *access))
+            else:
+                db.execute('DELETE FROM runtime_project_round_access WHERE task_id=?', (task_id,))
+
+    def project_permission_mode(self, mode=None):
+        with self.store.session() as db:
+            if mode is not None:
+                db.execute('INSERT OR REPLACE INTO runtime_project_permission_mode VALUES (1,?)', (mode,))
+                return mode
+            row = db.execute('SELECT mode FROM runtime_project_permission_mode WHERE id=1').fetchone()
+            return row['mode'] if row else 'interactive'
 
     def project_read_roots(self, task_id, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -1100,11 +1162,11 @@ class RuntimeStore:
         return sha256(encoded.encode()).hexdigest()
 
     def record_tool_call(self, task_id, session_id, call, *, model_call_id=None,
-                         status='proposed', side_effect=None, reason=None, edit_preview=None, edit_snapshot=None, script_environment=None, script_workspace=None, script_inputs=None):
+                         status='proposed', side_effect=None, reason=None, edit_preview=None, edit_snapshot=None, script_environment=None, script_workspace=None, script_inputs=None, call_cost=1):
         arguments = call.arguments if isinstance(call.arguments, dict) else {}
         now = _now()
         with self.store.session() as db:
-            if status == 'dispatched' and not self.reserve_tool_call(task_id, db=db):
+            if status == 'dispatched' and not self.reserve_tool_call(task_id, db=db, call_cost=call_cost):
                 return None
             record_id = db.execute('''INSERT INTO runtime_tool_calls(
                                     task_id,session_id,model_call_id,call_id,tool,
@@ -2389,7 +2451,7 @@ class RuntimeStore:
                 JOIN runtime_tool_calls c ON c.id=(
                     SELECT MAX(tc.id) FROM runtime_tool_calls tc
                     WHERE tc.task_id=t.id AND tc.status='denied' AND tc.reason='permission_not_authorized'
-                    AND tc.tool IN ('read','edit','write','bash') AND tc.session_id=(
+                    AND tc.tool IN ('read','edit','write','bash','web_fetch') AND tc.session_id=(
                         SELECT s.id FROM runtime_sessions s WHERE s.task_id=t.id AND s.role='executor'
                         ORDER BY s.attempt DESC,s.id DESC LIMIT 1
                     )
@@ -2730,6 +2792,11 @@ class RuntimeStore:
                 SELECT 1 FROM runtime_tasks AS t
                 WHERE t.status IN ('running', 'paused', 'awaiting_user')
                    OR (t.status='blocked' AND NOT EXISTS (
+                       SELECT 1 FROM runtime_attempts AS a WHERE a.id=(
+                           SELECT latest.id FROM runtime_attempts AS latest WHERE latest.task_id=t.id
+                           ORDER BY latest.number DESC LIMIT 1
+                       ) AND a.reason='unattended_permission_blocked'
+                   ) AND NOT EXISTS (
                        SELECT 1 FROM runtime_sessions AS s
                        JOIN runtime_attempts AS a ON a.id=s.attempt_id
                        JOIN runtime_tool_calls AS c ON c.id=(

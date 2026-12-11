@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
 
 from ..domain.calls import ModelAdapter, ModelDispatchBlocked, ModelProviderError, ModelTurn
@@ -27,13 +27,14 @@ class TurnExecution:
 
 class ModelTurnRunner:
     def __init__(self, adapter: ModelAdapter, runtime: RuntimeStore, *, registry,
-                 turn_slot=None, hooks=None, unfinished_text=None):
+                 turn_slot=None, hooks=None, unfinished_text=None, permission=None):
         self.adapter = adapter
         self.runtime = runtime
         self.registry = registry
         self.turn_slot = turn_slot
         self.hooks = hooks or RuntimeHooks()
         self.unfinished_text = unfinished_text
+        self.permission = permission
 
     async def _observe(self, name, task_id, session_id, *, turn, model_call_id, stop_reason, tokens):
         await asyncio.gather(*(
@@ -87,6 +88,16 @@ class ModelTurnRunner:
             self.runtime.finish_model_call(model_call_id, status='failed', stop_reason=type(error).__name__)
             raise
         final_text = None
+        if (finalize_reply and not turn.tool_calls and turn.stop_reason == 'stop'
+                and self.permission is not None and self.permission.denied_operations):
+            denials = '；'.join(f'{tool}（{reason}）' for tool, reason in self.permission.denied_operations)
+            text = (turn.text or '').strip()
+            notice = f'无人值守权限记录：以下操作被拦截，需核对并补充相应授权。{denials}'
+            if not text or text.startswith('任务受阻'):
+                turn = replace(turn, stop_reason='unattended_permission_blocked',
+                               text=f'{text or "任务受阻"}\n\n{notice}')
+            else:
+                turn = replace(turn, text=f'{notice}\n\n{text}')
         if finalize_reply and not turn.tool_calls and turn.stop_reason == 'stop' and turn.text:
             if not self.runtime.reconcile_interrupted_tools(task_id, session_id):
                 final_text = turn.text

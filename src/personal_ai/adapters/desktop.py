@@ -44,7 +44,7 @@ class DesktopNotifications:
 
     def proactive(self, task_id):
         if self.available:
-            job = self._queue(self._send(task_id, '有一条新的日常消息', 'daily-chat'))
+            job = self._queue(self._send(task_id, '主动聊天有一条未读消息', 'proactive-chat-open'))
             self.proactive_jobs.add(job)
 
     def withdraw_proactive(self):

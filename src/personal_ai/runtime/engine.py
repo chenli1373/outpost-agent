@@ -52,7 +52,7 @@ class AgentLoop:
         self.hooks = hooks or RuntimeHooks()
         self.turn_runner = ModelTurnRunner(
             adapter, runtime, registry=self.registry, turn_slot=turn_slot, hooks=self.hooks,
-            unfinished_text=unfinished_text,
+            unfinished_text=unfinished_text, permission=permission,
         )
 
     async def summarize_context(self, task_id, session_id, turn_number, through, fallback, detail, request):
@@ -313,7 +313,8 @@ class AgentLoop:
                               'tool_proposal_limit': 'blocked',
                               'tool_policy_unavailable': 'blocked', 'tool_policy_timeout': 'blocked',
                               'tool_budget_exhausted': 'blocked', 'tool_batch_hook_blocked': 'blocked',
-                              'permission_not_authorized': 'blocked',
+                              'permission_not_authorized': 'blocked', 'unattended_permission_blocked': 'blocked',
+                              'web_approval_not_granted': 'blocked',
                               'overwrite_requires_explicit_authorization': 'blocked'}.get(reason, 'failed')
                     self.runtime.finish(task_id, session_id, status, reason=reason)
                     return RunResult(status, turn.text, turn_number, reason)
@@ -454,6 +455,9 @@ class AgentLoop:
                                              'retryable': result.retryable},
                             ) for observer, handler in self.hooks.tool_observers(result.status)
                         ))
+                    if result.status == 'denied' and self.permission is not None and self.permission.unattended:
+                        self.permission.denied_operations[(call.name, denial_reason or result.summary)] = None
+                        continue
                     if result.status != 'ok':
                         status = 'awaiting_user' if result.status == 'unknown' else 'blocked'
                         if result.status == 'unknown':
@@ -461,7 +465,9 @@ class AgentLoop:
                                 'tool': call.name, 'call_id': call.id,
                                 'reason': 'tool_result_unknown',
                             })
-                        tool_stop = (status, result.status)
+                        reason = ('permission_not_authorized' if call.name == 'web_fetch'
+                                  and denial_reason == 'permission_not_authorized' else result.status)
+                        tool_stop = (status, reason)
                         break
                 if batch is not None and tool_stop is None and (remaining is None or turn_number < last_turn + remaining):
                     source, _ = self.runtime.model_messages(session_id)

@@ -11,6 +11,7 @@ import os
 from secrets import compare_digest
 from shlex import join as shell_join
 from sqlite3 import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -453,6 +454,7 @@ class DailyChatSessionChange(BaseModel):
 
 
 class DailyChatPrompt(RuntimePrompt):
+    workspace_routing: bool = False
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
 
 
@@ -493,6 +495,7 @@ class RuntimeClassificationRequest(BaseModel):
 
 
 class RuntimeFollowupRequest(RuntimePrompt):
+    directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
     start_paused: bool = Field(default=False, strict=True)
     project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
     include_git: bool = Field(default=False, strict=True)
@@ -535,6 +538,7 @@ class RuntimeTaskRequest(RuntimePrompt):
     project_path: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
     project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
     include_git: bool = Field(default=False, strict=True)
+    directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
     project_progress: bool = Field(default=False, strict=True)
     skill_trial: bool = Field(default=False, strict=True)
     skill_trial_criteria: str | None = Field(default=None, min_length=1, max_length=10000, pattern=r'\S')
@@ -595,6 +599,11 @@ class RuntimeAuthorization(BaseModel):
     write_roots: list[str] | None = Field(default=None, min_length=1, max_length=16)
 
 
+class RuntimeWebApproval(BaseModel):
+    request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    approved: bool = Field(strict=True)
+
+
 class RuntimeConfirmation(BaseModel):
     resolution: ConfirmationResolution
     tool_record_id: int | None = Field(default=None, gt=0)
@@ -632,6 +641,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     wake = asyncio.Event()
     auxiliary = asyncio.Lock()
     daily_reply_lock = asyncio.Lock()
+    foreground_chat_clients = {}
     proactive = None
     chat_job = None
     replay_monitors: set[asyncio.Task] = set()
@@ -2240,6 +2250,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     sessions.append({'session_id': f"daily-chat:{daily['id']}", 'title': title, 'status': '闲聊',
                                      'directory': None, 'updated_at': daily['updated_at']})
                 sessions.sort(key=lambda item: datetime.fromisoformat(item['updated_at']).timestamp(), reverse=True)
+            if (picker and include_daily_chat and proactive is not None and not archived
+                    and not name and (not title_contains or title_contains in '主动聊天')):
+                entry = proactive.proactive_session()
+                if entry['id'] is not None:
+                    sessions.insert(0, {'session_id': f"proactive-chat:{entry['id']}", 'title': '主动聊天',
+                                        'status': '未读' if entry['unread'] else '', 'directory': None})
             return sessions
 
         @app.get('/runtime/sessions/search')
@@ -2421,6 +2437,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             runtime_service.runtime.remove_project_schedule(task_id)
             return {'cancelled': True}
 
+        @app.get('/runtime/project-permissions')
+        def get_project_permissions(project_path: str | None = None):
+            return {'mode': runtime_service.runtime.project_permission_mode()} | (
+                runtime_service.directory_trust(resolve_project_path(project_path)) if project_path else {})
+
+        @app.put('/runtime/project-permissions')
+        def update_project_permissions(mode: Literal['interactive', 'unattended']):
+            return {'mode': runtime_service.runtime.project_permission_mode(mode)}
+
+        @app.put('/runtime/project-trust')
+        def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
+            root = resolve_project_path(project_path)
+            if action == 'always' and runtime_service.directory_identity(root) != identity:
+                raise StateConflict('项目目录已变化，请重新确认信任')
+            return runtime_service.directory_trust(root, action)
+
         @app.get('/runtime/project-rules')
         def preview_project_rules(project_path: str | None = None, task_id: int | None = None):
             if (task_id is None) == (project_path is None):
@@ -2527,6 +2559,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             submit_kwargs = {'goal': request.goal, 'mode': request.mode, 'skill_version': version}
             if request.project_path is not None:
                 submit_kwargs.update(project_path=request.project_path, project_rules_choice=request.project_rules_choice)
+                if request.directory_trust is not None:
+                    submit_kwargs['directory_trust'] = request.directory_trust
             if request.include_git:
                 submit_kwargs['include_git'] = True
             if request.project_progress:
@@ -2584,7 +2618,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': runtime_service.status(handle.task_id)['status'],
-                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {})}
+                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
+                    **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
 
         @app.get('/runtime/tasks/{task_id}/skill-management')
         async def skill_management_requests(task_id: int):
@@ -2672,9 +2707,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return task
 
         @app.post('/runtime/tasks/{task_id}/detach')
-        async def detach_runtime_chat(task_id: int):
+        async def detach_runtime_chat(task_id: int, work_route_reply_id: int | None = Query(default=None, gt=0)):
             runtime_service.runtime.mark_chat_detached(task_id)
-            return {'task_id': task_id}
+            result = {'task_id': task_id}
+            if work_route_reply_id is not None:
+                directory = runtime_service.runtime.project_directory(task_id)
+                if directory is None:
+                    raise StateConflict('交办回执需要项目会话')
+                result['receipt_saved'] = proactive.record_work_receipt(
+                    work_route_reply_id, f'已交办后台任务 #{task_id} · {directory}。用 /tasks {task_id} 查看最新状态。')
+            return result
 
         @app.post('/runtime/tasks/{task_id}/fork', status_code=201)
         async def fork_runtime_task(task_id: int, request: RuntimeFork):
@@ -3055,6 +3097,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             reference_options = {'references': request.references} if request.references else {}
             if request.start_paused:
                 reference_options['start_paused'] = True
+            if request.directory_trust is not None:
+                reference_options['directory_trust'] = request.directory_trust
             if request.project_rules_choice is not None:
                 reference_options['project_rules_choice'] = request.project_rules_choice
             if request.include_git:
@@ -3064,7 +3108,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(409, '仅已完成、已中断或确认在上下文预检阶段停止或被模型服务明确拒绝，且尚有模型额度的交互任务可继续追问')
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': 'paused' if request.start_paused else 'running',
-                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {})}
+                    **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
+                    **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
 
         @app.get('/runtime/tasks/{task_id}/artifacts/{artifact_id}')
         async def runtime_artifact(task_id: int, artifact_id: int):
@@ -3284,6 +3329,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(409, 'Runtime task cannot be authorized in its current state')
             return runtime_service.status(task_id)
 
+        @app.post('/runtime/tasks/{task_id}/web-approval')
+        async def resolve_runtime_web_approval(task_id: int, request: RuntimeWebApproval):
+            if not await runtime_service.resolve_web_approval(task_id, request.request_id, request.approved):
+                raise HTTPException(409, '联网审批请求已失效，请查看当前任务。')
+            return runtime_service.status(task_id)
+
         @app.post('/runtime/tasks/{task_id}/revoke')
         async def revoke_runtime_task(task_id: int):
             if not await runtime_service.revoke(task_id):
@@ -3486,8 +3537,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
-    def daily_model_choice(alias=None):
-        if alias is None and (saved := proactive.session_model()) is not None:
+    def daily_model_choice(alias=None, *, proactive_session=False):
+        if not proactive_session and alias is None and (saved := proactive.session_model()) is not None:
             selection, _ = session_model_alternatives(saved, daily=True)
             if selection != saved:
                 raise StateConflict('会话绑定的模型配置已变化，请用 /resume 重新打开会话')
@@ -3497,12 +3548,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
-    async def run_daily_chat(source='proactive', *, model_alias=None):
+    async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False):
+        proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
         selection = native_selection()
         if model_catalog is not None:
-            selection = daily_model_choice(model_alias)
+            selection = daily_model_choice(model_alias, proactive_session=proactive_session)
             selected, _ = frozen_runner(selection)
             identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
@@ -3520,17 +3572,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.runtime.has_active_tasks()
             return False
         def validate_chat_model():
-            current = (daily_model_choice(model_alias)
+            current = (daily_model_choice(model_alias, proactive_session=proactive_session)
                        if model_catalog is not None else native_selection())
             if current != selection:
                 raise StateConflict('日常聊天模型配置已变化，请重新发送')
+        def notify_proactive(_message_id):
+            if desktop_notifications is not None and not any(
+                    expires > monotonic() for expires in foreground_chat_clients.values()):
+                desktop_notifications.proactive(proactive.proactive_session()['id'])
+
         async with auxiliary:
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
                 budget=context_budget, source=source, memory=memory, memory_model=memory_identity, validate_model=validate_chat_model,
-                observe_tick=observe_proactive_tick,
-                notify=desktop_notifications.proactive if desktop_notifications is not None and source == 'proactive' else None)
+                observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
+                notify=notify_proactive if source == 'proactive' else None)
             return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
@@ -3621,25 +3678,73 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(404, '日常聊天消息不存在')
         return message
 
+    @app.get('/proactive-chat/session')
+    async def proactive_session_entry(client: str | None = Query(default=None, pattern=r'^[a-f0-9]{32}$'),
+                                      foreground: bool = False):
+        now = monotonic()
+        for key, expires in tuple(foreground_chat_clients.items()):
+            if expires <= now:
+                foreground_chat_clients.pop(key, None)
+        if client is not None:
+            if foreground:
+                foreground_chat_clients[client] = now + 8
+            else:
+                foreground_chat_clients.pop(client, None)
+        return proactive.proactive_session()
+
+    def require_proactive_session(session_id):
+        if proactive.proactive_session()['id'] != session_id:
+            raise HTTPException(404, '主动聊天会话不存在')
+
+    @app.get('/proactive-chat/session/{session_id}')
+    async def proactive_session_history(session_id: int):
+        require_proactive_session(session_id)
+        return {'messages': proactive.messages(proactive_session=True)}
+
+    @app.put('/proactive-chat/session/{session_id}/read/{through}')
+    async def mark_proactive_read(session_id: int, through: int):
+        proactive.proactive_read(session_id, through)
+        if desktop_notifications is not None and not proactive.proactive_session()['unread']:
+            desktop_notifications.withdraw_proactive()
+        return {'read': True}
+
+    @app.delete('/proactive-chat/session/{session_id}')
+    async def remove_proactive_session(session_id: int):
+        async with daily_reply_lock:
+            proactive.delete_proactive_session(session_id)
+            cancel_proactive_chat()
+        return {'deleted': True}
+
+    @app.post('/proactive-chat/session/{session_id}')
+    async def reply_proactive_session(session_id: int, request: DailyChatPrompt):
+        return await reply_daily_chat(request, proactive_session_id=session_id)
+
     @app.post('/daily-chat')
-    async def reply_daily_chat(request: DailyChatPrompt):
+    async def reply_main_chat(request: DailyChatPrompt):
+        return await reply_daily_chat(request)
+
+    async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '日常聊天不接受外部材料引用，请通过正式任务入口办理')
         async with daily_reply_lock:
+            is_proactive = proactive_session_id is not None
+            if is_proactive:
+                require_proactive_session(proactive_session_id)
             if model_catalog is not None or request.model_alias is not None:
-                choice = daily_model_choice(request.model_alias)
-                if proactive.session_model() != choice:
+                choice = daily_model_choice(request.model_alias, proactive_session=is_proactive)
+                if not is_proactive and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            proactive.user_activity(content=request.prompt)
-            if desktop_notifications is not None:
-                desktop_notifications.withdraw_proactive()
+            proactive.user_activity(content=request.prompt, proactive_session=is_proactive)
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
+            work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
+                                 and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             try:
-                message_id, persona_name, selection = await run_daily_chat(source='reply', model_alias=request.model_alias)
+                message_id, persona_name, selection = await run_daily_chat(
+                    source='reply', model_alias=request.model_alias, work_routes=work_routes, proactive_session=is_proactive)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except StateConflict as error:
@@ -3660,10 +3765,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
-            return {'message_id': message_id, 'messages': proactive.messages(), 'persona_name': persona_name,
+            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
-                    'session_title': proactive.current_session_title()}
+                    'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
+                    **({'work_route': work_routes[0].model_dump(exclude_none=True)} if work_routes else {})}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

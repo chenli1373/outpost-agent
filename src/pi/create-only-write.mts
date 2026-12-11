@@ -7,14 +7,14 @@ export type ApprovedOverwrite = { path: string; before_sha256: string; after_sha
 
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
-export function registerCreateOnlyWrite(pi: ExtensionAPI, approvals = new Map<string, ApprovedOverwrite>()) {
+export function registerCreateOnlyWrite(pi: ExtensionAPI, approvals = new Map<string, ApprovedOverwrite>(), register = true) {
   const createOnly = createWriteToolDefinition(process.cwd(), {
     operations: {
       async mkdir(path) { await mkdir(path, { recursive: true }); },
       async writeFile(path, content) { await writeFile(path, content, { encoding: 'utf8', flag: 'wx' }); },
     },
   });
-  pi.registerTool({
+  const definition: typeof createOnly = {
     ...createOnly,
     description: '在已授权的写入目录中新建文件无需额外审批，必要时创建父目录。覆盖已有文件须逐次由用户批准。支持交互审批时，先调用 write 提交覆盖提议，由运行时发起审批。',
     promptSnippet: '新建文件或按一次性审批覆盖文件',
@@ -54,5 +54,7 @@ export function registerCreateOnlyWrite(pi: ExtensionAPI, approvals = new Map<st
       });
       return approved.execute(id, input, signal, onUpdate, ctx);
     },
-  });
+  };
+  if (register) pi.registerTool(definition);
+  return definition;
 }

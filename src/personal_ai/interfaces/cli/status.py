@@ -74,6 +74,24 @@ def format_context_usage(task):
     return '\n'.join(lines)
 
 
+def format_chat_activity(task=None, *, elapsed=None, background_count=0):
+    task = task or {}
+    fields = []
+    if task.get('pending_web_approval'):
+        fields.append('等待联网授权')
+    elif task.get('pending_initial_authorization'):
+        fields.append('等待授权')
+    elif task.get('pending_write_approval') or task.get('pending_confirmation'):
+        fields.append('等待确认')
+    elif elapsed is not None:
+        minutes, seconds = divmod(elapsed, 60)
+        duration = f'{minutes} 分 {seconds:02d} 秒' if minutes else f'{seconds} 秒'
+        fields.append(f'工作中（{duration} · Esc 中断）')
+    if background_count:
+        fields.append(f'等待 {background_count} 个后台任务结束 · /tasks 查看')
+    return '  ·  '.join(fields)
+
+
 def format_chat_status(task, model_alias=None, *, responding=False):
     task = task or {}
     usage = task.get('usage') or {}
@@ -202,6 +220,8 @@ def runtime_status_guidance(task):
         reason = attempts[-1]['reason']
         if task.get('status') == 'blocked' and reason == 'tool_proposal_limit':
             fields.append('工具提议达到上限，任务已停止')
+        elif task.get('status') == 'blocked' and reason == 'web_approval_not_granted':
+            fields.append('未获得联网授权，待审批的网页请求未执行')
         elif task.get('status') == 'blocked' and reason == 'tool_budget_exhausted':
             fields.append('工具执行次数达到上限，任务已停止')
         elif task.get('status') == 'blocked' and reason == 'tool_batch_hook_blocked':

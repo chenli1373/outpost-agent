@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,6 +17,13 @@ class ToolDecision:
     read_snapshot: bytes | None = None
 
 
+def protected_project_path(path):
+    return any(part in {'.ssh', '.aws', '.gnupg', '.git', '.codex', '.git-credentials', '.netrc', '.npmrc',
+                        '.pypirc', '.docker', '.kube', 'id_rsa', 'id_ed25519', 'credentials.json', '.env'}
+               or part.startswith('.env.') or part.endswith(('.pem', '.key', '.p12', '.pfx'))
+               for part in path.parts)
+
+
 @dataclass
 class PermissionBroker:
     """Task-scoped capability grant checked before execution policy."""
@@ -27,6 +35,14 @@ class PermissionBroker:
     write_roots: frozenset[str] | None = None
     read_roots: frozenset[str] = frozenset()
     skill_scripts: bool = False
+
+    project_root: Path | None = field(default=None, compare=False)
+    project_identity: str | None = field(default=None, compare=False)
+    project_access: Callable[[], bool] | None = field(default=None, compare=False)
+    project_delivery: Path | None = field(default=None, compare=False)
+    unattended: bool = field(default=False, compare=False)
+    project_read_only: bool = field(default=False, compare=False)
+    denied_operations: dict[tuple[str, str], None] = field(default_factory=dict, compare=False)
 
     @property
     def effective_state(self):
@@ -109,6 +125,33 @@ class PermissionBroker:
         return True
 
     def review(self, call: ToolCall, binding: PiToolBinding, *, replay_output=False) -> ToolDecision:
+        if self.project_root is not None:
+            capability = binding.capability
+            file_capability = capability in {'document.read', 'artifact.write', 'artifact.edit'}
+            if self.unattended and not file_capability and capability != 'skill.load':
+                return ToolDecision(False, 'unattended_tool_not_authorized')
+            if file_capability:
+                raw = Path(call.arguments['path'])
+                try:
+                    resolved = raw.resolve()
+                except (OSError, RuntimeError, ValueError):
+                    return ToolDecision(False, 'project_path_unresolvable')
+                if any(protected_project_path(path) for path in (raw, resolved)):
+                    return ToolDecision(False, 'protected_project_path')
+                if not raw.is_absolute():
+                    return ToolDecision(False, 'project_path_requires_absolute')
+                if self.project_read_only and capability != 'document.read':
+                    return ToolDecision(False, 'project_schedule_read_only')
+                if not (resolved.is_relative_to(self.project_root) or
+                        self.project_delivery is not None and resolved.is_relative_to(self.project_delivery)):
+                    if capability != 'document.read' or str(resolved) not in (self.read_files or ()):
+                        return ToolDecision(False, 'path_outside_trusted_project')
+                else:
+                    if self.state == 'revoked' or not self.project_access():
+                        return ToolDecision(False, 'project_trust_revoked')
+                    if capability != 'document.read' or replay_output or resolved.is_file():
+                        return ToolDecision(True)
+                    return ToolDecision(False, 'read_target_not_regular_file')
         state = self.effective_state
         if state == 'expired':
             return ToolDecision(False, 'permission_expired')

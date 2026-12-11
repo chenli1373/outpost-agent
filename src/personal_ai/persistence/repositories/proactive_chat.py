@@ -45,6 +45,7 @@ class ProactiveChatRecords:
             for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
                                      'max_hours': 'REAL NOT NULL DEFAULT 4',
                                      'pause_reason': "TEXT NOT NULL DEFAULT 'none'",
+                                     'proactive_session_id': 'INTEGER', 'proactive_read_through': 'INTEGER NOT NULL DEFAULT 0',
                                      'activity_at': 'TEXT', 'activity_revision': 'INTEGER NOT NULL DEFAULT 0',
                                      'hidden_through_message_id': 'INTEGER NOT NULL DEFAULT 0'}.items():
                 if name not in columns:
@@ -65,6 +66,8 @@ class ProactiveChatRecords:
                     db.execute('''UPDATE daily_chat_messages SET session_id=? WHERE id>(
                         SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (session_id,))
             db.execute('CREATE INDEX IF NOT EXISTS daily_chat_message_session ON daily_chat_messages(session_id,id)')
+            if 'enabled' in columns and db.execute('SELECT enabled FROM proactive_chat_state WHERE id=1').fetchone()[0]:
+                self._proactive_session(db, create=True)
             # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
             db.execute("""UPDATE proactive_chat_state SET paused=1,
                 pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
@@ -100,16 +103,18 @@ class ProactiveChatRecords:
             if paused is True:
                 reason = 'manual'
             elif paused is False:
-                reason = 'unanswered' if row['unanswered_count'] >= 2 else 'none'
+                reason = 'none'
             stop = int(reason != 'none')
+            if on:
+                self._proactive_session(db, create=True)
             # 设置变更只作废当前的主动消息。
             db.execute('''UPDATE proactive_chat_state SET enabled=?,paused=?,pause_reason=?,min_hours=?,max_hours=?,
-                next_due_at=?,activity_at=?,
+                next_due_at=?,activity_at=?,unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
                 activity_revision=activity_revision+CASE WHEN generation_status='generating' AND
                     (SELECT source FROM daily_chat_generations ORDER BY id DESC LIMIT 1)='proactive' THEN 1 ELSE 0 END,
                 last_user_at=COALESCE(last_user_at,?),updated_at=? WHERE id=1''',
                        (on, stop, reason, minimum, maximum, self._due(now, minimum, maximum),
-                        now.isoformat(), now.isoformat(), now.isoformat()))
+                        now.isoformat(), paused is False, now.isoformat(), now.isoformat()))
         return self.get()
 
     def observe_tick(self, monotonic=None, *, boottime=None):
@@ -152,24 +157,26 @@ class ProactiveChatRecords:
         with self.store.session() as db:
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
-    def user_activity(self, *, now=None, content=None, proactive_only=False):
+    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
-            # 手动暂停保留；仅未回复造成的暂停由交流解除。
-            db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,unanswered_count=0,
+            replied = proactive_session and content is not None
+            db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
+                unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
                 activity_revision=activity_revision+CASE WHEN ? AND EXISTS (
                     SELECT 1 FROM daily_chat_generations WHERE status='generating' AND source='reply'
                 ) THEN 0 ELSE 1 END,
-                paused=CASE WHEN pause_reason='unanswered' THEN 0 ELSE paused END,
-                pause_reason=CASE WHEN pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
+                paused=CASE WHEN ? AND pause_reason='unanswered' THEN 0 ELSE paused END,
+                pause_reason=CASE WHEN ? AND pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
                 next_due_at=?,updated_at=? WHERE id=1''',
-                       (now.isoformat(), now.isoformat(), proactive_only,
+                       (now.isoformat(), now.isoformat(), replied, proactive_only, replied, replied,
                         self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
             if content is not None:
-                self._append_message(db, 'user', 'user', content, now.isoformat())
+                self._append_message(db, 'user', 'user', content, now.isoformat(), proactive_session=proactive_session)
 
     @staticmethod
     def _active_session(db):
@@ -179,8 +186,34 @@ class ProactiveChatRecords:
             db.execute('UPDATE proactive_chat_state SET session_id=? WHERE id=1', (session_id,))
         return session_id
 
-    def _append_message(self, db, role, source, content, now):
-        session_id = self._active_session(db)
+    @staticmethod
+    def _proactive_session(db, *, create=False):
+        session_id = db.execute('SELECT proactive_session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+        if session_id is None and create:
+            session_id = db.execute('INSERT INTO daily_chat_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
+            db.execute('UPDATE proactive_chat_state SET proactive_session_id=? WHERE id=1', (session_id,))
+        return session_id
+
+    def proactive_session(self):
+        with self.store.session() as db:
+            row = db.execute('''SELECT proactive_session_id AS id,
+                EXISTS(SELECT 1 FROM daily_chat_messages m WHERE m.session_id=s.proactive_session_id
+                    AND m.source='proactive' AND m.id>s.proactive_read_through) AS unread
+                FROM proactive_chat_state s WHERE id=1''').fetchone()
+            return dict(row) | {'unread': bool(row['unread'])}
+
+    def proactive_read(self, session_id, through):
+        with self.store.session() as db:
+            if db.execute('''UPDATE proactive_chat_state SET proactive_read_through=max(proactive_read_through,?)
+                WHERE id=1 AND proactive_session_id=? AND EXISTS (
+                    SELECT 1 FROM daily_chat_messages WHERE id=? AND session_id=? AND source='proactive')''',
+                          (through, session_id, through, session_id)).rowcount != 1:
+                raise KeyError(through)
+
+    def _append_message(self, db, role, source, content, now, *, proactive_session=False):
+        session_id = self._proactive_session(db) if proactive_session else self._active_session(db)
+        if session_id is None:
+            raise StateConflict('主动聊天会话不存在')
         message_id = db.execute('''UPDATE proactive_chat_state SET last_message_id=last_message_id+1
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
         db.execute('INSERT INTO daily_chat_messages(id,role,source,content,created_at,session_id) VALUES (?,?,?,?,?,?)',
@@ -236,7 +269,7 @@ class ProactiveChatRecords:
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
-    def complete(self, generation, text):
+    def complete(self, generation, text, *, work_route=False, proactive_session=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -246,7 +279,9 @@ class ProactiveChatRecords:
             if (row is None or row['status'] != 'generating' or state['activity_revision'] != row['activity_revision']
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
-            message_id = self._append_message(db, 'assistant', row['source'], text, now)
+            source = 'work_route' if work_route else row['source']
+            message_id = self._append_message(db, 'assistant', source, text, now,
+                                              proactive_session=proactive_session or source == 'proactive')
             db.execute("UPDATE daily_chat_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
             proactive = row['source'] == 'proactive'
             same_day = state['daily_date'] == completed_at.date().isoformat()
@@ -312,7 +347,8 @@ class ProactiveChatRecords:
             db.execute('BEGIN IMMEDIATE')
             current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if action == 'open':
-                if db.execute('UPDATE daily_chat_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
+                if session_id == self._proactive_session(db) or db.execute(
+                        'UPDATE daily_chat_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
                     raise KeyError(session_id)
                 if selection is not None:
                     self._set_session_model(db, session_id, selection)
@@ -321,13 +357,27 @@ class ProactiveChatRecords:
                 if current is not None and action == 'archive':
                     db.execute('UPDATE daily_chat_sessions SET archived=1 WHERE id=?', (current,))
                 elif current is not None and action == 'delete':
-                    db.execute('PRAGMA secure_delete=ON')
-                    db.execute('''UPDATE daily_chat_generations SET message_id=NULL,error=NULL
-                        WHERE message_id IN (SELECT id FROM daily_chat_messages WHERE session_id=?)''', (current,))
-                    db.execute('DELETE FROM daily_chat_messages WHERE session_id=?', (current,))
-                    db.execute('DELETE FROM daily_chat_sessions WHERE id=?', (current,))
+                    self._delete_session(db, current)
             db.execute('''UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
                 updated_at=? WHERE id=1''', (session_id, self.clock().isoformat()))
+
+    @staticmethod
+    def _delete_session(db, session_id):
+        db.execute('PRAGMA secure_delete=ON')
+        db.execute('''UPDATE daily_chat_generations SET message_id=NULL,error=NULL
+            WHERE message_id IN (SELECT id FROM daily_chat_messages WHERE session_id=?)''', (session_id,))
+        db.execute('DELETE FROM daily_chat_messages WHERE session_id=?', (session_id,))
+        db.execute('DELETE FROM daily_chat_sessions WHERE id=?', (session_id,))
+
+    def delete_proactive_session(self, session_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if session_id != self._proactive_session(db):
+                raise KeyError(session_id)
+            self._delete_session(db, session_id)
+            db.execute('''UPDATE proactive_chat_state SET proactive_session_id=NULL,proactive_read_through=0,
+                enabled=0,paused=0,pause_reason='none',unanswered_count=0,next_due_at=NULL,
+                activity_revision=activity_revision+1,updated_at=? WHERE id=1''', (self.clock().isoformat(),))
 
     def delete_conversation(self):
         self.change_session('delete')
@@ -338,7 +388,8 @@ class ProactiveChatRecords:
                 (SELECT substr(content,1,80) FROM daily_chat_messages WHERE session_id=s.id
                  ORDER BY role!='user',id LIMIT 1) AS title
                 FROM daily_chat_sessions s JOIN daily_chat_messages m ON m.session_id=s.id
-                WHERE s.archived=? GROUP BY s.id ORDER BY updated_at DESC,s.id DESC''', (archived,))]
+                WHERE s.archived=? AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
+                GROUP BY s.id ORDER BY updated_at DESC,s.id DESC''', (archived,))]
 
     def current_session_title(self):
         with self.store.session() as db:
@@ -347,14 +398,25 @@ class ProactiveChatRecords:
                 ORDER BY role!='user',id LIMIT 1''').fetchone()
             return row[0] if row else None
 
+    def record_work_receipt(self, message_id, text):
+        with self.store.session() as db:
+            updated = db.execute("""UPDATE daily_chat_messages SET source='work_receipt', content=?
+                WHERE id=? AND source='work_route'
+                AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""", (text, message_id))
+            return updated.rowcount == 1
+
     def message(self, message_id):
         with self.store.session() as db:
             row = db.execute('''SELECT id,role,source,content,created_at FROM daily_chat_messages
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None, session_id=None):
+    def messages(self, *, limit=None, session_id=None, proactive_session=False):
         with self.store.session() as db:
+            if proactive_session:
+                session_id = self._proactive_session(db) or 0
+            elif session_id is not None and session_id == self._proactive_session(db):
+                raise KeyError(session_id)
             visible = """SELECT id,role,source,content,created_at FROM daily_chat_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             if limit is None:
