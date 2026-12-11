@@ -2630,7 +2630,9 @@ def test_trace_lookup_retries_only_temporary_errors(monkeypatch, capsys, failure
 
 
 @pytest.mark.parametrize('initial_alias', [None, 'relay'])
-def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_alias):
+@pytest.mark.parametrize('term', ['dumb', 'xterm-256color'])
+def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_alias, term):
+    monkeypatch.setenv('TERM', term)
     inputs = iter(['/status', '/model kimi', '/status', '/exit'])
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.available', True)
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', lambda *_: next(inputs))
@@ -2649,7 +2651,9 @@ def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_a
     initial_path = '/runtime/model-balance'
     if initial_alias:
         initial_path += '?alias=relay'
-    assert calls == [initial_path, '/runtime/models', '/runtime/model-balance?alias=kimi']
+    # The styled footer loads model metadata before the first command.
+    startup_calls = ['/runtime/models'] if term == 'xterm-256color' else []
+    assert calls == [*startup_calls, initial_path, '/runtime/models', '/runtime/model-balance?alias=kimi']
     output = capsys.readouterr().out
     assert '账户余额：0 CNY' in output
     assert 'API Key 额度：不限额' in output
