@@ -1225,7 +1225,8 @@ def main(argv=None):
                          service_options=service_options,
                          directory_project=str(args.workspace_launch_directory or Path.cwd()), resume=args.resume,
                          continue_latest=args.continue_latest, fork_session=args.fork_session,
-                         session_name=args.name, output_root=output_root, workspace_chat=args.workspace_chat)
+                         session_name=args.name, output_root=output_root, workspace_chat=args.workspace_chat,
+                         unified_inbox=args.workspace_launch_directory is not None)
             return
         try:
             payload = call_api(path, method=method, body=body, timeout=timeout)

@@ -37,7 +37,7 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 - **模型。** 官方连接直接在 `/model` 展示候选。中转站先显示常用项，展开「查看全部候选」可查询目录或手动添加。选过的模型会记住。已有 `models.json` 的安装会优先读取该文件里的模型配置，API Key 仍放在 `.env`。
 - **人格与工作规则。** 首次配置可在安装目录运行 `cp -n persona.example.json persona.json`，再编辑 `persona.json` 调整聊天人格。已有任务沿用创建时的人格。在安装目录放 `AGENTS.md` 可设置全局工作规则，信任项目目录后，工作回合自动加载该目录直属的 `AGENTS.md`，规则更新在下一轮生效。可用 `/permissions` 管理目录信任。
 - **Skill。** 用 `/skills` 查看可调用项，输入 `$` 选择。要安装公开 GitHub 仓库里的某个 Skill，可在对话中使用 `$skill-installer` 并确认提案。共享安装目录默认是 `~/.personal-ai/skills`，可设置 `PERSONAL_AI_SKILL_INSTALL_ROOT`。
-- **会话和产物。** 会话与任务记录保存在安装目录的 `.personal-ai/`，项目产物在 `~/personal-ai-data/outputs/projects/`。定时跟进需要本地服务保持运行。
+- **Inbox 和产物。** 把文件放进安装目录的 `inbox/`，Outpost 会按日期整理并等待交办。用 `/inbox` 找原件和处理结果。产物保存在 `~/personal-ai-data/outputs/` 下的 `projects/` 或 `tasks/`。续写默认更新原文件，说「另写一份」才另存。定时跟进需要本地服务保持运行。
 
 ## 许可证
 

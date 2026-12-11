@@ -132,6 +132,7 @@ _COMMANDS = {
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
     '/trace': '展开当前任务的工具调用状态和原因',
+    '/inbox': '查看入箱材料、处理结果，或用 /inbox <文件名> 查找',
     '/recover': '接管当前等待恢复的任务',
     '/artifacts': '列出产物，或用 /artifacts <编号> 预览',
     '/export': '用 /export <产物编号> 导出',
@@ -216,7 +217,7 @@ def _request_summary(composer, call_api, path, body):
 
 def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
                  directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
-                 output_root=None, workspace_chat=False):
+                 output_root=None, workspace_chat=False, unified_inbox=False):
     if resume and not resume.strip():
         plain_print('请输入会话名称或 ID。')
         raise SystemExit(1)
@@ -533,7 +534,27 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             composer.clear()
             composer.activity = activity
 
+    next_inbox_check = 0
+    last_inbox_id = 0
+
+    def refresh_inbox():
+        nonlocal next_inbox_check, last_inbox_id
+        if not unified_inbox or not watch_proactive or monotonic() < next_inbox_check:
+            return
+        next_inbox_check = monotonic() + 5
+        try:
+            items = call_api('/runtime/inbox', timeout=1)
+        except (*_LOOKUP_ERRORS, HTTPError):
+            return
+        new = [item for item in items if item['id'] > last_inbox_id and not item['tasks'] and not item.get('deferred')]
+        last_inbox_id = max((last_inbox_id, *(item['id'] for item in items)))
+        if new:
+            composer.clear()
+            title = new[0]['name'] if len(new) == 1 else f'{len(new)} 份材料'
+            print(f'Inbox 收到 {title}。想怎么处理？用 /inbox 查看。'.translate(_TERMINAL_CONTROLS), flush=True)
+
     def on_chat_idle():
+        refresh_inbox()
         check_watched_tasks()
         refresh_activity(task)
         refresh_proactive()
@@ -742,8 +763,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 options.append((*option, hint) if hint else option)
         return options
 
-    def confirm_references(prompt, task, alias, *, project_root=None, trusted=False):
-        references = []
+    def confirm_references(prompt, task, alias, *, project_root=None, trusted=False, inbox_paths=()):
+        references = list(inbox_paths)
         for quoted, plain in _REFERENCE.findall(prompt):
             path = Path(quoted or plain).expanduser()
             if project_root is not None and not path.is_absolute():
@@ -767,7 +788,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if model.get('supports_tools') is False:
             print('当前模型仅支持聊天，请切换到支持工具的模型后引用文件。')
             return None
-        if trusted:
+        if trusted and not inbox_paths:
             return {'references': list(dict.fromkeys(references))} | (
                 {'reference_configuration': model['configuration']} if 'configuration' in model else {})
         print(f"模型端点 {model.get('endpoint', '未知')}。本任务申请读取以下材料，授权最长 30 分钟。".translate(_TERMINAL_CONTROLS))
@@ -775,7 +796,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print('本任务现有工具授权也将使用更新后的截止时间。')
         for name in dict.fromkeys(references):
             print(f'  {name}'.translate(_TERMINAL_CONTROLS))
-        if input('确认只读授权？[y/N] ').strip().lower() != 'y':
+        confirmation = ('确认读取原件并在任务产物目录交付？[y/N] '
+                        if inbox_paths else '确认只读授权？[y/N] ')
+        if input(confirmation).strip().lower() != 'y':
             return None
         return {'references': list(dict.fromkeys(references))} | (
             {'reference_configuration': model['configuration']} if 'configuration' in model else {}
@@ -1573,9 +1596,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print()
                 if task['status'] == 'completed' and not opened_history:
                     result = task['result']
+                    if unified_inbox:
+                        files = dict.fromkeys(item['archive_path'] for item in task.get('artifacts', ())
+                                              if item.get('archive_path') and item['kind'] != 'runtime_response')
                     if styled_chat:
                         if result.strip():
                             display_message(result)
+                        if unified_inbox and files:
+                            display_message('已保存：\n' + '\n'.join(f'- {path}' for path in files))
                         if (duration := task.get('turn_duration_seconds')) is not None:
                             composer.turn_duration(format_turn_duration(duration))
                     else:
@@ -2386,6 +2414,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 label = f"#{item['id']}  {item['kind']}  {item['format']}  {item['content_ref']}"
                                 if item['id'] in accepted:
                                     label += '  已接受'
+                                if path_on_disk := item.get('archive_path'):
+                                    label += f'\n  {path_on_disk}'
                                 print(label.translate(_TERMINAL_CONTROLS))
                             if not artifacts:
                                 print('暂无产物。')
@@ -3045,6 +3075,86 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         continue
                     opened_history = False
                     break
+                inbox_paths = ()
+                inbox_lookup = command == '/inbox'
+                explicit_inbox = bool(re.search(r'\binbox\b|收件箱|(?:今天|昨天|前天|刚才|上周).*(?:发来|发给你|放进|收到)',
+                                                prompt, re.IGNORECASE))
+                filenames = re.findall(r'[\w.-]+\.(?:md|txt|pdf|docx|xlsx|csv|pptx|png|jpe?g|zip)\b',
+                                       prompt, re.IGNORECASE)
+                can_find_inbox = not command.startswith('/') or command == '/work'
+                if unified_inbox and (inbox_lookup or (can_find_inbox and (explicit_inbox or filenames))):
+                    queries = [args[0]] if inbox_lookup and args else (filenames or [''])
+                    try:
+                        found = {}
+                        for query in dict.fromkeys(queries):
+                            endpoint = '/runtime/inbox' + ('?' + urlencode({'query': query}) if query else '')
+                            found.update((item['id'], item) for item in call_api(endpoint))
+                        items = list(found.values())
+                    except (*_LOOKUP_ERRORS, HTTPError):
+                        items = []
+                        if inbox_lookup or explicit_inbox:
+                            print_error('暂时无法查看 Inbox，原输入已保留。')
+                            draft = raw_prompt
+                            continue
+                    if not inbox_lookup and filenames:
+                        names = {name.casefold() for name in filenames}
+                        items = [item for item in items if item['name'].casefold() in names
+                                 or Path(item['path']).name.casefold() in names]
+                    if not inbox_lookup:
+                        for source in ('微信', '电脑'):
+                            if re.search(rf'{source}(?:上|里|发|传|投放|端)', prompt):
+                                items = [item for item in items if item['source'] == source]
+                        now = datetime.now().astimezone()
+                        for word, days in (('今天', 0), ('昨天', 1), ('前天', 2)):
+                            if word in prompt:
+                                date = (now - timedelta(days=days)).date()
+                                items = [item for item in items if datetime.fromisoformat(item['received_at']).astimezone().date() == date]
+                        if '上周' in prompt:
+                            monday = now.date() - timedelta(days=now.weekday())
+                            items = [item for item in items if monday - timedelta(days=7)
+                                     <= datetime.fromisoformat(item['received_at']).astimezone().date() < monday]
+                    if not items and (inbox_lookup or explicit_inbox):
+                        print('Inbox 没有匹配的材料。')
+                        continue
+                    if items:
+                        action = bool(re.search(r'整理|归纳|总结|生成|提取|写|分析|汇总|转换|翻译|对比|核对|执行', prompt))
+                        show_only = inbox_lookup or bool(re.search(
+                            r'处理完了吗|还没处理|处理了吗|结果在哪|有什么文件', prompt)) or (
+                                not action and bool(re.search(r'^(?:请)?(?:找|查看|列出|打开|看看)', prompt)))
+                        if show_only:
+                            for item in items:
+                                print(f"#{item['id']}  {item['name']} · {item['source']} · {item['received_at'][:16]}\n{item['path']}"
+                                      .translate(_TERMINAL_CONTROLS))
+                                for linked in item['tasks']:
+                                    files = '\n'.join(linked['files'])
+                                    state = _TASK_LABELS.get(linked['status'], linked['status'])
+                                    print(f"  任务 #{linked['task_id']} · {state}（/tasks {linked['task_id']}）\n{files}"
+                                          .translate(_TERMINAL_CONTROLS))
+                            continue
+                        if not action and not re.search(r'按.*(?:要求|步骤|说明).*做|先留着|暂不处理', prompt):
+                            print('请说明要对 Inbox 材料做什么，或用 /inbox 查看文件。')
+                            continue
+                        if len(items) > 1 and not re.search(r'全部|都(?:用|处理|整理|总结|分析|留)', prompt):
+                            labels = [f"{Path(item['path']).name} · {item['source']} · {item['received_at'][:16]}"
+                                      .translate(_TERMINAL_CONTROLS) for item in items]
+                            selected = permission_menu('选择 Inbox 材料', labels)
+                            if selected is None:
+                                draft = raw_prompt
+                                continue
+                            items = [items[selected]]
+                        if not action and re.search(r'先留着|暂不处理', prompt):
+                            try:
+                                call_api('/runtime/inbox/defer', method='POST', body={'ids': [item['id'] for item in items]})
+                            except (*_LOOKUP_ERRORS, HTTPError):
+                                print_error('暂时无法收起 Inbox 提醒。')
+                            else:
+                                print('已保留原件，之后可以用 /inbox 找到。')
+                            continue
+                        inbox_paths = tuple(item['path'] for item in items)
+                        if len(inbox_paths) > 16:
+                            print('请缩小材料范围，每次最多交办 16 份。')
+                            draft = raw_prompt
+                            continue
                 user_input = prompt
                 new_project = None
                 start_new = False
@@ -3059,7 +3169,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     quoted, plain, prompt = target.groups()
                     new_project = quoted or plain
                     start_new = True
-                elif workspace_chat and task is None and (not command.startswith('/') or '/' in command[1:]):
+                elif (workspace_chat and task is None and (not command.startswith('/') or '/' in command[1:])
+                      and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True}
                         if model_alias:
@@ -3074,13 +3185,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                                 'context_window': result.get('context_window')},
                         }
                         work_route = result.get('work_route')
-                        if work_route is None:
+                        if work_route is None and not inbox_paths:
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 display_message(reply['content'])
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
-                        else:
+                        elif work_route is not None:
                             new_project = '当前目录' if work_route['action'] == 'current' else work_route['target']
                             start_new = True
                     except HTTPError as error:
@@ -3093,10 +3204,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error('未收到回复结果。可用 /resume 核对聊天记录。')
                         draft = '\n'.join(filter(None, (prompt, *daily_queue, draft)))
                         daily_queue.clear()
-                    if work_route is None:
+                    if work_route is None and not inbox_paths:
                         task_id, opened_history = None, False
                         break
-                    if work_route['action'] != 'current' and not (
+                    if work_route is not None and work_route['action'] != 'current' and not (
                             new_project and re.search(r'(?<![a-zA-Z0-9_./~+-])' + re.escape(new_project)
                                                       + r'(?![a-zA-Z0-9_./~+-])', prompt)):
                         print('请告诉我目标项目的路径或已登记短名。')
@@ -3135,7 +3246,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 task = task | {'session_deleted_at': True}
                         if options := _followup_options(task):
                             reason, action = options
-                            queueable = not _REFERENCE.search(prompt)
+                            queueable = not inbox_paths and not _REFERENCE.search(prompt)
                             choices = ['在新对话中发送这条消息', '暂存并留在原会话']
                             if action == 'materials' and not queueable:
                                 action = None
@@ -3228,7 +3339,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             draft = user_input
                             continue
                     references = confirm_references(prompt, continued_project if start_new else task,
-                                                    model_alias, project_root=bound, trusted=bool(directory_trust))
+                                                    model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths)
                     if references is None:
                         draft = user_input
                         continue

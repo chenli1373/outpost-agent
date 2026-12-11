@@ -31,6 +31,8 @@ class PolicyReview:
     allowed_roots: tuple[Path, ...] = ()
     writable_roots: tuple[Path, ...] = ()
     protected_roots: tuple[Path, ...] = ()
+    read_only_roots: tuple[Path, ...] = ()
+    task_delivery_root: Path | None = None
     allowed_commands: frozenset[str] = frozenset()
     max_tool_calls: int | None = None
     skill_shell: SkillShell | None = None
@@ -178,6 +180,8 @@ class PolicyReview:
         path = self._path(arguments)
         if path is None:
             return ToolDecision(False, 'path_required')
+        if self._other_task_delivery(path):
+            return ToolDecision(False, 'protected_read_path')
         if self.hook_context_root is not None and path.is_relative_to(self.hook_context_root):
             if self.hook_context_read is not None and self.hook_context_read(path):
                 return ToolDecision(True)
@@ -221,6 +225,10 @@ class PolicyReview:
                 return ToolDecision(False, 'working_directory_outside_authorized_roots')
         return ToolDecision(True)
 
+    def _other_task_delivery(self, path):
+        root = self.task_delivery_root
+        return root is not None and path.is_relative_to(root.parent) and not path.is_relative_to(root)
+
     def _write_path(self, path):
         if path is None:
             return ToolDecision(False, 'path_required')
@@ -229,7 +237,7 @@ class PolicyReview:
         if (self.project_runtime_state is not None and path.is_relative_to(self.project_runtime_state)
                 and not path.is_relative_to(self.project_delivery_root)):
             return ToolDecision(False, 'protected_path')
-        if self._under(path, self.protected_roots):
+        if self._other_task_delivery(path) or self._under(path, self.protected_roots + self.read_only_roots):
             return ToolDecision(False, 'protected_path')
         return ToolDecision(True)
 

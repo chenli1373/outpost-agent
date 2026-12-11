@@ -1009,6 +1009,49 @@ class RuntimeStore:
             if changed:
                 self._event(db, task_id, None, 'project_schedule_skipped', {'due_at': due, 'count': missed, 'reason': reason})
 
+    def initialize_delivery_directories(self):
+        with self.store.session() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS runtime_delivery_directories (
+                task_id INTEGER PRIMARY KEY REFERENCES runtime_tasks(id) ON DELETE CASCADE,
+                path TEXT NOT NULL UNIQUE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS runtime_delivery_baseline (
+                id INTEGER PRIMARY KEY CHECK(id=1), last_legacy_task INTEGER NOT NULL)""")
+            db.execute('''CREATE TABLE IF NOT EXISTS runtime_delivery_projects (
+                directory TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE)''')
+            db.execute('INSERT OR IGNORE INTO runtime_delivery_baseline SELECT 1,coalesce(max(id),0) FROM runtime_tasks')
+
+    def delivery_directory(self, task_id, base, *, project=None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute('SELECT path FROM runtime_delivery_directories WHERE task_id=?', (task_id,)).fetchone()
+            if saved:
+                return Path(saved['path'])
+            if task_id <= db.execute('SELECT last_legacy_task FROM runtime_delivery_baseline').fetchone()[0]:
+                return None
+            if project is not None:
+                folder = base.parents[2]
+                saved_project = db.execute('SELECT path FROM runtime_delivery_projects WHERE directory=?',
+                                           (project,)).fetchone()
+                if saved_project:
+                    project_folder = Path(saved_project['path'])
+                else:
+                    for index in range(1, 10_001):
+                        project_folder = folder if index == 1 else folder.with_name(f'{folder.name} ({index})')
+                        if db.execute('INSERT OR IGNORE INTO runtime_delivery_projects VALUES (?,?)',
+                                      (project, str(project_folder))).rowcount:
+                            break
+                    else:
+                        raise FileExistsError('同名项目产物目录过多')
+                base = project_folder / base.relative_to(folder)
+            for index in range(1, 10_001):
+                candidate = base if index == 1 else base.with_name(f'{base.name} ({index})')
+                if candidate.exists() or candidate.is_symlink():
+                    continue
+                if db.execute('INSERT OR IGNORE INTO runtime_delivery_directories VALUES (?,?)',
+                              (task_id, str(candidate))).rowcount:
+                    return candidate
+            raise FileExistsError('同名任务产物目录过多')
+
     def project_archives(self, task_id):
         with self.store.session() as db:
             return {detail['artifact_id']: detail['path'] for row in db.execute(
@@ -1096,6 +1139,11 @@ class RuntimeStore:
             detail['round_model_ceiling'] = round_model_ceiling
         if existing_material_only:
             detail['existing_material_only'] = True
+        if reference_entries and db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_materials'").fetchone():
+            paths = [path for path, _ in reference_entries if db.execute(
+                'SELECT 1 FROM inbox_materials WHERE path=?', (path,)).fetchone()]
+            if paths:
+                detail['inbox_paths'] = paths
         if any(preview is not None for _, preview in reference_entries):
             detail['reference_entries'] = reference_entries
         self._event(db, task_id, session_id, 'user_message', detail)

@@ -15,7 +15,7 @@ from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
@@ -23,6 +23,7 @@ from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
 from ...skills.package_revision import PackageCandidates
+from ...application.inbox_archive import InboxArchive
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.runtime_service import RuntimeHandle, normalize_session_name
@@ -633,7 +634,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     evaluation_job: tuple[int, asyncio.Task] | None = None
     repair_job: asyncio.Task | None = None
     extraction_job: asyncio.Task | None = None
-    sources = {'research': inbox.resolve()}
+    unified_inbox = launch_directory is not None and project_archive_root is not None
+    inbox_root = inbox.resolve()
+    material_inbox = None
+    sources = {'research': inbox_root}
     if weekly_inbox is not None:
         weekly_inbox = weekly_inbox.resolve()
         research = sources['research']
@@ -1556,8 +1560,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             failed_scans = set()
             scan_due = loop.time() >= next_scan
             if pending or scan_due:
+                if scan_due and material_inbox is not None:
+                    try:
+                        await asyncio.to_thread(material_inbox.scan)
+                    except (OSError, ValueError, OperationalError) as error:
+                        logger.warning('Inbox 暂时无法归档（%s）', type(error).__name__)
                 store.purge_expired_observations()
                 for inbox in workflows:
+                    if unified_inbox and inbox == inbox_root:
+                        continue
                     try:
                         current_skill = skill_sets[inbox].current(str(inbox))
                         if current_skill is None:
@@ -1686,13 +1697,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons
+        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox
         with (state / 'service.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise RuntimeError('Another service is already using this state directory') from error
             store = Store(state / 'tickets.sqlite3')
+            material_inbox = InboxArchive(inbox_root, store) if unified_inbox else None
             load_registered_models()
             discovery = DiscoveryRecords(store)
             proactive = ProactiveChatRecords(store)
@@ -1867,7 +1879,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     model_skill_resolver=resolve_model_skill, model_budget_factory=probe_selected_budget,
                     execution_slots=auxiliary, notify_scheduler=wake.set,
                     work_rules_root=work_rules_root,
-                    project_archive_root=project_archive_root,
+                    project_archive_root=project_archive_root, inbox_archive=material_inbox,
                     hooks=RuntimeHooks({'task_finished': remind_runtime_outcome}) if desktop_notifications else None,
                     **tool_config,
                 )
@@ -3489,6 +3501,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         wake.set()
         return result
 
+    @app.get('/runtime/inbox')
+    def runtime_inbox(query: str = Query(default='', max_length=255)):
+        if material_inbox is None:
+            return []
+        runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
+        return material_inbox.list(runtime, query=query)
+
+    @app.post('/runtime/inbox/defer')
+    def defer_runtime_inbox(ids: Annotated[list[int], Body(embed=True, min_length=1, max_length=100)]):
+        if material_inbox is None:
+            raise HTTPException(404, 'Inbox 未启用')
+        material_inbox.defer(ids)
+        return {'ok': True}
+
     @app.get('/inbox')
     async def inbox_status(inbox: Inbox):
         authorized = runner is not None and store.auto_enabled(inbox, model_id)
@@ -3504,6 +3530,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/inbox/scan')
     async def scan_now(inbox: Inbox):
+        if material_inbox is not None and inbox == inbox_root:
+            await asyncio.to_thread(material_inbox.scan)
+            return {'created': []}
         try:
             ids = scan(inbox, store, auto_model=scan_model, skill_version=skill_sets[inbox].require_current(str(inbox)),
                        **workflows[inbox].intake_options())
@@ -3514,6 +3543,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.put('/inbox/policy')
     async def policy(policy: Policy, inbox: Inbox):
+        if unified_inbox and inbox == inbox_root and policy.enabled and not policy.model_only:
+            raise StateConflict('统一 Inbox 归档后等待明确交办')
         consent = (policy.reviewed_and_authorized if workflows[inbox].name == 'weekly'
                    else policy.declared_public_or_synthetic)
         if policy.enabled and (runner is None or not consent):
