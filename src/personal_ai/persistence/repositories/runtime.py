@@ -1018,6 +1018,10 @@ class RuntimeStore:
                 id INTEGER PRIMARY KEY CHECK(id=1), last_legacy_task INTEGER NOT NULL)""")
             db.execute('''CREATE TABLE IF NOT EXISTS runtime_delivery_projects (
                 directory TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS runtime_delivery_text_bases (
+                task_id INTEGER NOT NULL REFERENCES runtime_tasks(id) ON DELETE CASCADE,
+                artifact_id INTEGER NOT NULL, content TEXT NOT NULL,
+                PRIMARY KEY(task_id,artifact_id))''')
             db.execute('INSERT OR IGNORE INTO runtime_delivery_baseline SELECT 1,coalesce(max(id),0) FROM runtime_tasks')
 
     def delivery_directory(self, task_id, base, *, project=None):
@@ -1057,6 +1061,32 @@ class RuntimeStore:
             return {detail['artifact_id']: detail['path'] for row in db.execute(
                 "SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,))
                     if (detail := json.loads(row['detail']))}
+
+    def delivery_text_base(self, task_id, artifact_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT content FROM runtime_delivery_text_bases WHERE task_id=? AND artifact_id=?',
+                             (task_id, artifact_id)).fetchone()
+            return row['content'] if row else None
+
+    def set_delivery_text_base(self, task_id, artifact_id, content):
+        with self.store.session() as db:
+            db.execute('INSERT OR REPLACE INTO runtime_delivery_text_bases VALUES (?,?,?)',
+                       (task_id, artifact_id, content))
+
+    def project_archive_failures(self, task_id):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT type, detail FROM runtime_events WHERE task_id=? AND
+                type IN ('project_archive_failed','project_artifact_archived','project_archive_retried') ORDER BY id""",
+                              (task_id,)).fetchall()
+        failures = {}
+        for row in rows:
+            detail = json.loads(row['detail'])
+            number = detail.get('artifact_id')
+            if row['type'] == 'project_archive_failed':
+                failures[number] = detail
+            else:
+                failures.pop(number, None)
+        return list(failures.values())
 
     def record_project_archive(self, task_id, artifact_id, path):
         self.event(task_id, None, 'project_artifact_archived', {'artifact_id': artifact_id, 'path': path})

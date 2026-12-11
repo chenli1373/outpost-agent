@@ -13,6 +13,7 @@ from unicodedata import category
 from ..adapters.pi.model import PiModelAdapter
 from ..capabilities.network import WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
+from ..artifacts.delivery import DeliveryConflict, delivery_text, delivery_title, merge_delivery
 from ..artifacts.exports import _write_atomic, export_runtime_artifact
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR,
                                render_runtime_skill, runtime_preference_prompt, runtime_skill_prompt,
@@ -505,6 +506,11 @@ class RuntimeService:
             permission = replace(permission, capabilities=permission.capabilities & {'document.read'},
                                  write_roots=None, skill_scripts=False)
         project_access = self._project_access_record(access, scheduled=scheduled_due is not None)
+        if self.inbox_archive is not None and self.project_archive_root is not None and not harness_replay:
+            updated = self._refresh_delivery_working_copies(task_id)
+            if updated:
+                input_text = input_text or prompt
+                prompt += '\n\n用户已修改以下工作副本。编辑前重新读取文件，保留与本次请求无关的修改：\n' + '\n'.join(updated)
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if references and not include_git or remember or scheduled_due is not None else None,
                                                   input_text=input_text,
@@ -966,11 +972,49 @@ class RuntimeService:
                         if asyncio.current_task().cancelling():
                             raise
 
+    def _refresh_delivery_working_copies(self, task_id):
+        staging = self._project_delivery_directory(task_id)
+        root = self.project_archive_root.resolve()
+        updated = []
+        latest = {path: number for number, path in sorted(self.runtime.project_archives(task_id).items())}
+        for path, number in latest.items():
+            published = Path(path)
+            if not published.is_relative_to(root):
+                continue
+            artifact = self.runtime.read_artifact(task_id, number)
+            if artifact['kind'] != 'runtime_file':
+                continue
+            working = Path(artifact['path'])
+            if not working.is_relative_to(staging):
+                continue
+            try:
+                base = self.runtime.delivery_text_base(task_id, number)
+                if base is None:
+                    base = artifact['content']
+                current = delivery_text(published)
+                if current != base and delivery_text(working) == base:
+                    _write_atomic(working, current)
+                    self.runtime.set_delivery_text_base(task_id, number, current)
+                    updated.append(str(working))
+            except (OSError, ValueError):
+                # The archive step still protects the published file if the working copy diverged.
+                continue
+        return updated
+
+    def retry_delivery(self, task_id):
+        task = self.runtime.task(task_id)
+        if task.get('session_deleted_at') or task_id in self._jobs or task['status'] in {'running', 'paused'}:
+            raise StateConflict('请在任务结束后重新保存产物')
+        if self.runtime.project_archive_failures(task_id):
+            self._archive_project_artifacts(task_id, self.runtime.project_directory(task_id))
+        return self.status(task_id)
+
     def _archive_project_artifacts(self, task_id, directory):
         if self.project_archive_root is None:
             return
         root = self.project_archive_root.resolve()
         archived = self.runtime.project_archives(task_id)
+        items = self.runtime.artifacts(task_id)
         destination = None
         if self.inbox_archive is not None:
             task = self.runtime.task(task_id)
@@ -981,7 +1025,9 @@ class RuntimeService:
                 return ' '.join(safe.split()).strip(' .')[:48] or fallback
 
             folder = (root / 'projects' / component(Path(directory).name, '项目')) if directory else root / 'tasks'
-            title = component(task.get('session_name') or task['goal'].partition('\n')[0], '任务')
+            first_file = next((item for item in items if item['kind'] == 'runtime_file'), None)
+            filename = self.runtime.read_artifact(task_id, first_file['id'])['path'] if first_file else None
+            title = component(delivery_title(task.get('session_name'), task['goal'], filename), '任务')
             base = folder / created.strftime('%Y') / created.strftime('%m') / f'{created:%d}-{title}'
             if base.parent.resolve() != base.parent:
                 self.runtime.event(task_id, None, 'project_archive_failed', {'error': '归档目录不得重定向'})
@@ -998,32 +1044,56 @@ class RuntimeService:
             digest = sha256(directory.encode()).hexdigest()
             destination = root / 'projects' / digest / str(task_id)
         staging = self._project_delivery_directory(task_id)
-        for item in self.runtime.artifacts(task_id):
+        if self.runtime.project_archive_failures(task_id):
+            self.runtime.event(task_id, None, 'project_archive_retried', {})
+        latest = {path: number for number, path in sorted(archived.items())}
+        blocked_paths = set()
+        for item in items:
             if item['kind'] not in {'runtime_response', 'runtime_file', 'runtime_script_bundle'}:
                 continue
             if item['id'] in archived:
                 continue
+            output = None
             try:
                 if destination.resolve() != destination:
                     raise ValueError('归档路径不得重定向')
                 artifact = self.runtime.read_artifact(task_id, item['id'])
                 if not legacy and item['kind'] == 'runtime_file' and Path(artifact['path']).is_relative_to(staging):
                     output = destination / Path(artifact['path']).relative_to(staging)
+                    if output in blocked_paths:
+                        raise DeliveryConflict('同一产物的较早版本仍待保存')
                     if output.resolve() != output:
-                        raise ValueError('归档文件不得重定向')
-                    overwrite = str(output) in archived.values()
-                    try:
-                        _write_atomic(output, artifact['content'], overwrite=overwrite)
-                    except FileExistsError:
-                        if not output.is_file() or output.read_bytes() != artifact['content'].encode():
-                            raise
+                        raise DeliveryConflict('归档文件不得重定向')
+                    draft = artifact['content']
+                    previous = latest.get(str(output))
+                    if previous is not None:
+                        base = self.runtime.delivery_text_base(task_id, previous)
+                        if base is None:
+                            base = self.runtime.read_artifact(task_id, previous)['content']
+                        current = delivery_text(output)
+                        merged = merge_delivery(base, current, draft)
+                        if merged != current:
+                            if delivery_text(output) != current:
+                                raise DeliveryConflict('文件在保存前再次变化')
+                            _write_atomic(output, merged)
+                    else:
+                        try:
+                            _write_atomic(output, draft, overwrite=False)
+                        except FileExistsError:
+                            if delivery_text(output) != draft:
+                                raise
                 else:
                     output = export_runtime_artifact(artifact, destination)
                 self.runtime.record_project_archive(task_id, item['id'], str(output))
-                archived[item['id']] = str(output)
+                latest[str(output)] = item['id']
             except (OSError, ValueError, KeyError) as error:
+                if output is not None:
+                    blocked_paths.add(output)
+                conflict = isinstance(error, (DeliveryConflict, FileExistsError))
+                reason = ('目标文件已存在' if isinstance(error, FileExistsError) else
+                          str(error) if isinstance(error, DeliveryConflict) else type(error).__name__)
                 self.runtime.event(task_id, item['session_id'], 'project_archive_failed',
-                                   {'artifact_id': item['id'], 'reason': type(error).__name__})
+                                   {'artifact_id': item['id'], 'reason': reason, 'conflict': conflict})
 
     def _project_delivery_directory(self, task_id):
         state = Path(self.runtime.store.path).resolve().parent
@@ -2048,6 +2118,8 @@ class RuntimeService:
         task['artifacts'] = self.runtime.artifacts(task_id)
         if 'project_directory' in task or self.inbox_archive is not None:
             archived = self.runtime.project_archives(task_id)
+            if failures := self.runtime.project_archive_failures(task_id):
+                task['delivery_failures'] = failures
             for artifact in task['artifacts']:
                 if artifact['id'] in archived:
                     artifact['archive_path'] = archived[artifact['id']]

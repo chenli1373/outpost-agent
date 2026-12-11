@@ -3132,6 +3132,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
                     **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
 
+        @app.post('/runtime/tasks/{task_id}/delivery/retry')
+        async def retry_runtime_delivery(task_id: int):
+            if not managed_runtime:
+                raise HTTPException(404, '此任务未启用自动归档')
+            return runtime_service.retry_delivery(task_id)
+
         @app.get('/runtime/tasks/{task_id}/artifacts/{artifact_id}')
         async def runtime_artifact(task_id: int, artifact_id: int):
             return runtime_service.read_artifact(task_id, artifact_id)
@@ -3502,11 +3508,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     @app.get('/runtime/inbox')
-    def runtime_inbox(query: str = Query(default='', max_length=255)):
+    def runtime_inbox(query: str = Query(default='', max_length=255), source: Literal['电脑', '微信'] | None = None,
+                      start: datetime | None = None, end: datetime | None = None,
+                      before: int | None = Query(default=None, gt=0)):
         if material_inbox is None:
             return []
         runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
-        return material_inbox.list(runtime, query=query)
+        return material_inbox.list(runtime, query=query, source=source, before=before,
+                                   start=start.isoformat() if start else None, end=end.isoformat() if end else None)
 
     @app.post('/runtime/inbox/defer')
     def defer_runtime_inbox(ids: Annotated[list[int], Body(embed=True, min_length=1, max_length=100)]):

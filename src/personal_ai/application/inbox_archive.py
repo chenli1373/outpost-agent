@@ -87,11 +87,15 @@ class InboxArchive:
         with self.store.session() as db:
             db.executemany('UPDATE inbox_materials SET deferred=1 WHERE id=?', ((number,) for number in ids))
 
-    def list(self, runtime, *, query=''):
+    def list(self, runtime, *, query='', source=None, start=None, end=None, before=None, limit=100):
         with self.store.session() as db:
             rows = db.execute('''SELECT * FROM inbox_materials
-                WHERE instr(lower(name),lower(?))>0 OR instr(lower(path),lower(?))>0
-                ORDER BY id DESC LIMIT 100''', (query, query)).fetchall()
+                WHERE (instr(lower(name),lower(?))>0 OR instr(lower(path),lower(?))>0)
+                AND (? IS NULL OR source=?)
+                AND (? IS NULL OR julianday(received_at)>=julianday(?))
+                AND (? IS NULL OR julianday(received_at)<julianday(?))
+                AND (? IS NULL OR id<?)
+                ORDER BY id DESC''', (query, query, source, source, start, start, end, end, before, before))
             result = []
             for row in rows:
                 path = Path(row['path'])
@@ -105,4 +109,6 @@ class InboxArchive:
                 tasks = [dict(item) | {'files': list(dict.fromkeys(runtime.project_archives(item['task_id']).values()))}
                          for item in linked]
                 result.append(dict(row) | {'tasks': tasks})
+                if len(result) == limit:
+                    break
             return result
