@@ -9,6 +9,7 @@ from time import monotonic
 from unicodedata import category
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.error import HTTPError
+from urllib.request import getproxies, proxy_bypass
 
 from .registry import PiToolBinding
 from .web_text import PageText
@@ -68,12 +69,16 @@ def web_display_url(value):
     return target + ('?…' if parsed.query else '')
 
 
-def _connect_public(address, timeout, source_address=None):
-    host, port = address
-    deadline = monotonic() + timeout
+def _public_records(host, port):
     records = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     for _, _, _, _, target in records:
         _public_address(target[0])
+    return records
+
+
+def _connect_public(address, timeout, source_address=None):
+    deadline = monotonic() + timeout
+    records = _public_records(*address)
     # Connect to the exact address we checked. HTTP Host and TLS SNI still use the hostname.
     last_error = OSError('未解析到可用地址')
     for family, kind, protocol, _, target in records:
@@ -93,6 +98,40 @@ def _connect_public(address, timeout, source_address=None):
     raise last_error
 
 
+def _connect_through_proxy(proxy, address, timeout):
+    deadline = monotonic() + timeout
+    records = _public_records(*address)
+    last_error = OSError('未解析到可用地址')
+    for ip in dict.fromkeys(record[4][0] for record in records):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError('代理连接超过时限')
+        tunnel = HTTPConnection(proxy.hostname, proxy.port or 80, timeout=remaining)
+        # Pin the CONNECT destination. The outer HTTPS connection still uses the origin for TLS.
+        tunnel.set_tunnel(f'[{ip}]' if ':' in ip else ip, address[1])
+        try:
+            tunnel.connect()
+        except OSError as error:
+            last_error = error
+            tunnel.close()
+        else:
+            return tunnel.sock
+    raise last_error
+
+
+def _https_proxy(endpoint):
+    if endpoint.scheme != 'https' or proxy_bypass(endpoint.netloc):
+        return None
+    value = getproxies().get('https')
+    if not value:
+        return None
+    proxy = urlsplit(value if '://' in value else f'http://{value}')
+    if (proxy.scheme == 'http' and proxy.hostname and proxy.username is None
+            and proxy.port != 0 and proxy.path in {'', '/'} and not proxy.query and not proxy.fragment):
+        return proxy
+    return None
+
+
 def fetch_bytes(url, limit, *, direct=False, deadline=None, html_limit=None):
     deadline = monotonic() + 20 if deadline is None else deadline
     for hop in range(6):
@@ -102,7 +141,12 @@ def fetch_bytes(url, limit, *, direct=False, deadline=None, html_limit=None):
             raise TimeoutError('联网读取超过总时限')
         connection_type = HTTPSConnection if endpoint.scheme == 'https' else HTTPConnection
         connection = connection_type(endpoint.hostname, endpoint.port, timeout=timeout)
-        connection._create_connection = _connect_public
+        proxy = _https_proxy(endpoint)
+        if proxy is None:
+            connection._create_connection = _connect_public
+        else:
+            connection._create_connection = lambda address, timeout, source_address=None: _connect_through_proxy(
+                proxy, address, timeout)
         try:
             request_target = urlunsplit(('', '', endpoint.path or '/', endpoint.query, ''))
             connection.request('GET', request_target, headers={'User-Agent': 'Outpost/1.0'})
