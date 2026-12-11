@@ -5,6 +5,8 @@ import re
 import pty
 from threading import Thread
 
+import pytest
+
 from rich.cells import chop_cells
 
 from personal_ai.interfaces.cli import terminal
@@ -133,9 +135,10 @@ def test_session_status_is_below_input_and_commands_are_not_echoed(monkeypatch, 
     assert echoed == [('你 >', '普通聊天')]
 
 
-def test_mouse_scroll_history_and_back_to_bottom(monkeypatch):
+@pytest.mark.parametrize('height', [12, 8])
+def test_mouse_scroll_history_and_back_to_bottom(monkeypatch, height):
     stdout = StringIO()
-    size = os.terminal_size((64, 12))
+    size = os.terminal_size((64, height))
     monkeypatch.setattr(terminal.sys, 'stdout', stdout)
     monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: size))
     monkeypatch.setattr(terminal.Composer, 'available', True)
@@ -166,6 +169,11 @@ def test_mouse_scroll_history_and_back_to_bottom(monkeypatch):
             assert f'\x1b[{row};{left}H ↓ Back to bottom · esc ' in output
             assert '保留草稿' in output
             assert left == (size.columns - 1 - terminal.cell_len(terminal._BACK_TO_BOTTOM)) // 2 + 1
+
+            os.write(mouse.fileno(), b'\x1b[<65;8;3M')
+            assert composer.key(0.2) is None and not composer.scroll_visible
+            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
+            assert composer.key(0.2) is None and composer.scroll_visible
 
             # A redraw during streaming preserves the history position.
             anchor = composer.scroll_end

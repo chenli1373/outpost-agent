@@ -588,10 +588,10 @@ class Composer:
                 return
         if button not in (64, 65) or self.scroll_frame is None:
             return
-        top, _, _, preview, _ = self.scroll_frame
+        _, _, _, preview, _ = self.scroll_frame
         total = len(self.transcript) + len(preview)
         end = self.scroll_end if self.scroll_end is not None else total
-        end = max(top - 1, end + (-3 if button == 64 else 3))
+        end += -3 if button == 64 else 3
         if end >= total:
             self.scroll_to_bottom()
         else:
@@ -606,7 +606,9 @@ class Composer:
         if total < top or self.scroll_end >= total:
             self.scroll_to_bottom()
             return
-        end = self.scroll_end = max(top - 1, self.scroll_end)
+        # Compact footers place the badge on the last transcript row.
+        history_rows = top - 1 - int(badge_row < top)
+        end = self.scroll_end = max(history_rows, self.scroll_end)
         history = [*self.transcript, *preview]
         console, _, (background, _) = self.transcript_console(width)
         label = Text(_BACK_TO_BOTTOM, style=background + console.get_style('chat.scroll'))
@@ -614,7 +616,7 @@ class Composer:
         left = (width - label.cell_len) // 2 + 1
         self.scroll_button = badge_row, left, left + label.cell_len - 1
         with console.capture() as capture:
-            for row, line in enumerate(history[end - top + 1:end], 1):
+            for row, line in enumerate(history[end - history_rows:end], 1):
                 text = Text.from_ansi(line)
                 text.truncate(width, overflow='ellipsis')
                 console.print(f'\x1b[{row};1H', text, sep='', end='', markup=False)
@@ -822,7 +824,9 @@ class Composer:
             footer[-1].stylize('cli.accent', 0, model_end)
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
-        badge_row = top + input_offset - 1 if padded_prompt else None
+        badge_row = top - 1 if top > 2 else None
+        if padded_prompt:
+            badge_row = top + input_offset - 1
         self.draw_bottom(size, footer, cursor=cursor, badge_row=badge_row)
 
     def draw_bottom(self, size, lines, *, cursor=None, badge_row=None):
