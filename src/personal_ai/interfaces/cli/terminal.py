@@ -484,31 +484,39 @@ class Composer:
         console.print()
 
     @staticmethod
-    def tool_header(name, status, detail=''):
-        shell = name == 'bash'
-        if status == '检查中':
-            marker, action = 'dim', '执行中' if shell else '调用中'
-        elif status == '完成':
-            marker, action = 'bold green', '已执行' if shell else '已调用'
+    def tool_header(name, status, detail='', summary=''):
+        if name == 'web_fetch':
+            running, done, failed = '正在读取网页', '读取网页', '网页读取失败'
+        elif name == 'bash':
+            running, done, failed = '正在运行', '已运行', '运行失败'
+            detail = detail or name
         else:
-            marker, action = 'bold red', '执行失败' if shell else '调用失败'
-        header = Text.assemble(('▸ ', marker), (action, 'bold' if status in ('检查中', '完成') else 'bold red'),
-                               f' {name}', overflow='ellipsis', no_wrap=True)
-        if detail:
-            header.append(' · ' + detail, style='dim')
+            running, done, failed = f'正在运行 {name}', f'运行 {name}', f'{name} 运行失败'
+
+        if status == '检查中':
+            action, style = running, 'dim'
+        elif status == '完成':
+            action, style = done, 'dim'
+        else:
+            action, style = failed, 'red'
+        targets = [line for line in detail.splitlines() if line]
+        if name == 'web_fetch' and len(targets) > 1:
+            action += f'（{len(targets)} 个）'
+        header = Text(action, style=style)
+        if targets:
+            header.append(' ' + ' · '.join(targets), style='dim')
+        if summary:
+            header.append(' · ' + summary, style='dim')
         return header
 
     def tool_result(self, name, status, summary='', detail=''):
         console, _, _ = self.transcript_console(self.size().columns)
-        if name == 'web_fetch' and detail:
-            console.print(self.tool_header(name, status))
-            for url in detail.splitlines():
-                console.print(Text('  ↳ ' + url, style='underline', overflow='fold'))
+        header = self.tool_header(name, status, detail, summary)
+        if name == 'web_fetch':
+            console.print(header, overflow='fold')
         else:
-            console.print(self.tool_header(name, status, detail))
-        if summary:
-            console.print(Text('  └ ' + summary, style='dim', overflow='ellipsis', no_wrap=True))
-        console.print()
+            header.truncate(console.width, overflow='ellipsis')
+            console.print(header)
 
     def clear(self):
         if self.footer:
@@ -721,8 +729,10 @@ class Composer:
         preview_height = top - 2 - len(tool_lines)
         preview = preview[-preview_height:] if preview_height else []
         for name, detail in tool_lines:
+            header = self.tool_header(name, '检查中', detail)
+            header.truncate(width, overflow='ellipsis')
             with console.capture() as capture:
-                console.print(self.tool_header(name, '检查中', detail.replace('\n', ' · ')), end='')
+                console.print(header, end='')
             preview.append(capture.get())
         # Allocate space before drawing, so only empty rows can enter scrollback during redraw.
         # The reply starts at the current transcript cursor and reaches the bottom only when it grows.
