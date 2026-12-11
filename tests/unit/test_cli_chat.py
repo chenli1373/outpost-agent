@@ -1,6 +1,7 @@
 from http.client import IncompleteRead
 from hashlib import sha256
 from json import JSONDecodeError
+import os
 from pathlib import Path
 import subprocess
 
@@ -319,6 +320,8 @@ def test_session_picker_preview_is_bounded_and_keeps_selection(monkeypatch, caps
     paths = []
 
     def call_api(path):
+        if path == '/runtime/models':
+            return {}
         if path.split('?', 1)[0] == '/runtime/skills/diagnostics':
             return {'skill_directories_with_invalid_names': []}
         if path.startswith('/runtime/model-balance'):
@@ -344,8 +347,9 @@ def test_session_picker_preview_is_bounded_and_keeps_selection(monkeypatch, caps
     if missing:
         assert '暂时无法预览会话' in output
     else:
-        assert output.count('Agent > 历史回复') == 4
-        assert 'Agent（未完成） > 已中断的回复' in output
+        assert output.count('历史回复') == 4
+        assert 'Agent' not in output
+        assert '已中断的回复（未完成）' in output
         assert '你 > ' + '章' * 300 + '…' in output
         assert '过早消息' not in output
         assert '\x1b[2J' not in output
@@ -369,6 +373,8 @@ def test_session_picker_keeps_the_previous_list_after_a_failed_refresh(monkeypat
     queries = []
 
     def call_api(path):
+        if path == '/runtime/models':
+            return {}
         if path.startswith('/runtime/sessions'):
             queries.append(path)
             if len(queries) == 2:
@@ -414,6 +420,8 @@ def test_session_picker_switches_scope_with_search_even_when_results_are_empty(m
     queries = []
 
     def call_api(path):
+        if path == '/runtime/models':
+            return {}
         if path.split('?', 1)[0] == '/runtime/skills/diagnostics':
             return {'skill_directories_with_invalid_names': []}
         route = urlsplit(path)
@@ -493,7 +501,7 @@ def test_terminal_session_picker_searches_outside_recent_rows_within_scope(monke
     runtime_chat(call_api, project_key='fixture', resume='')
 
     assert queries == [{'project_key': ['fixture']}, {'project_key': ['fixture'], 'title_contains': [term]}]
-    assert '你 > 旧会话历史' in capsys.readouterr().out
+    assert '旧会话历史' in capsys.readouterr().out
 
 
 def test_session_picker_previews_the_same_compacted_history_it_opens(monkeypatch, capsys):
@@ -528,10 +536,11 @@ def test_session_picker_previews_the_same_compacted_history_it_opens(monkeypatch
     output = capsys.readouterr().out
     assert '压缩前正文' not in output
     assert output.count('对话已压缩。') == 2
-    assert 'Agent > 已保存的摘要' in output  # compact picker preview
-    assert 'Agent\n已保存的摘要' in output  # opened transcript
-    assert 'Agent（未完成） > 未完成的新正文' in output
-    assert 'Agent（未完成）\n未完成的新正文' in output
+    assert '  已保存的摘要' in output
+    assert '• 已保存的摘要' in output
+    assert '未完成的新正文（未完成）' in output
+    assert '以上为未完成的输出。' in output
+    assert 'Agent' not in output
 
 
 @pytest.mark.parametrize('startup_target', ['', '模糊查询', '同名会话'])
@@ -549,6 +558,8 @@ def test_terminal_session_picker_renames_selected_row_without_opening_it(monkeyp
     renamed = []
 
     def call_api(path, *, method='GET', body=None):
+        if path == '/runtime/models':
+            return {}
         if path.split('?', 1)[0] == '/runtime/skills/diagnostics':
             return {'skill_directories_with_invalid_names': []}
         if path.startswith('/runtime/model-balance'):
@@ -756,6 +767,8 @@ def test_explicit_resume_attaches_to_running_background_session(monkeypatch, cap
     calls = []
 
     def call_api(path):
+        if path == '/runtime/models':
+            return {}
         if path.split('?', 1)[0] == '/runtime/skills/diagnostics':
             return {'skill_directories_with_invalid_names': []}
         if path.startswith('/runtime/model-balance?'):
@@ -894,6 +907,7 @@ def test_chat_returns_control_without_cancelling(status, monkeypatch, capsys):
         raise KeyboardInterrupt
 
     monkeypatch.setattr('personal_ai.interfaces.cli.terminal.sleep', interrupt)
+    monkeypatch.setattr('builtins.input', lambda _: '/exit')
     runtime_chat(call_api, 7)
     assert calls == ['/runtime/tasks/7']
     assert f'状态：{status}' in capsys.readouterr().out
@@ -935,7 +949,7 @@ def test_chat_returns_to_input_when_task_needs_recovery(monkeypatch, capsys, dur
 
 
 def test_chat_opens_paused_history_then_creates_a_task_on_first_message(monkeypatch, capsys):
-    inputs = iter(['/help', '/resume', '11', '提前追问', '/new', '/status', '新任务', '/exit'])
+    inputs = iter(['/help', '/resume', '11', '提前追问', '', '/new', '/status', '新任务', '/exit'])
     monkeypatch.setattr('builtins.input', lambda _: next(inputs))
     writes = []
 
@@ -953,7 +967,7 @@ def test_chat_opens_paused_history_then_creates_a_task_on_first_message(monkeypa
 
     runtime_chat(call_api)
     output = capsys.readouterr().out
-    assert all(value in output for value in ('#11', '旧问题', '状态：paused', '尚不能追问', '尚未提交任务', '新回复'))
+    assert all(value in output for value in ('#11', '旧问题', '状态：paused', '恢复任务，排队发送这条消息', '尚未提交任务', '新回复'))
     assert writes == [('/runtime/tasks', {'prompt': '新任务'})]
 
 
@@ -1459,6 +1473,7 @@ def test_chat_keeps_draft_and_allows_task_lookup_after_uncertain_submission(monk
 
 def test_chat_keeps_followup_draft_when_opened_session_is_still_paused(monkeypatch, capsys):
     inputs = iter(['/resume 11', '尚未发送的追问', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: '')
     drafts = []
 
     def read(_self, _label, draft, _candidates):
@@ -1475,7 +1490,151 @@ def test_chat_keeps_followup_draft_when_opened_session_is_still_paused(monkeypat
     monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
     runtime_chat(call_api)
     assert drafts == ['', '', '尚未发送的追问']
-    assert '尚不能追问' in capsys.readouterr().out
+    assert '恢复任务，排队发送这条消息' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('prompt', ['继续，给你权限', '帮我看看这个网页', '继续'])
+def test_chat_followup_after_declined_web_approval(monkeypatch, capsys, prompt):
+    inputs = iter([prompt, '/exit'])
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', lambda *_: next(inputs))
+    task = {'id': 7, 'mode': 'interactive', 'status': 'blocked',
+            'attempts': [{'id': 9, 'reason': 'web_approval_not_granted'}]}
+    posts = []
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            posts.append((path, body))
+            task.update(status='completed', result='已处理')
+        return task.copy()
+
+    runtime_chat(call_api, 7)
+    assert posts == [('/runtime/tasks/7/followup', {'prompt': prompt})]
+    assert '需要联网时会重新弹出授权' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('state', 'detail', 'next_step'), [
+    ('blocked', {'pending_write_approval': True}, '查看文件覆盖审批'),
+    ('blocked', {'pending_initial_authorization': {'tool': 'read'}}, '查看工具授权'),
+    ('awaiting_user', {'pending_confirmation': {'id': 3}}, '核实上一步操作结果'),
+    ('completed', {'usage': {'model_turns_remaining': 0}}, '模型调用额度已用完'),
+    ('context_limit', {'context_compaction_available': False}, '上下文已达上限'),
+    ('iteration_limit', {}, '上一轮已达到执行回合上限'),
+    ('completed', {'mode': 'background'}, '在新对话中发送这条消息'),
+    ('output_limit', {}, '把这条消息作为续写要求'),
+    ('failed', {'attempts': [{'reason': 'provider_connection'}]}, '用原会话已有资料处理这条消息'),
+    ('blocked', {'attempts': [{'reason': 'tool_budget_exhausted'}]}, '工具额度已用完'),
+    ('failed', {'attempts': [{'reason': 'local_failure'}]}, '在新对话中发送这条消息'),
+])
+def test_chat_keeps_draft_and_explains_why_followup_is_blocked(monkeypatch, capsys, state, detail, next_step):
+    inputs = iter(['新的补充', '/exit'])
+    drafts = []
+    monkeypatch.setattr('builtins.input', lambda _: '')
+
+    def read(_self, _label, draft, _candidates):
+        drafts.append(draft)
+        return next(inputs)
+
+    def call_api(path, *, method='GET', body=None):
+        assert path == '/runtime/tasks/7' and method == 'GET'
+        return {'id': 7, 'mode': 'interactive', 'status': state, 'result': '前一轮回复'} | detail
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
+    runtime_chat(call_api, 7)
+    assert drafts == ['', '新的补充']
+    assert next_step in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('after', ['paused', 'deleted', 'budget', 'unchanged'])
+def test_chat_handles_followup_rejected_after_state_changes(monkeypatch, capsys, after):
+    from urllib.error import HTTPError
+
+    inputs = iter(['改成只给结论', '/exit'])
+    drafts, sends = [], []
+    previous = {'id': 7, 'mode': 'interactive', 'status': 'completed', 'result': '前一轮结果'}
+
+    def read(_self, _label, draft, _candidates):
+        drafts.append(draft)
+        return next(inputs)
+
+    def call_api(path, *, method='GET', body=None):
+        assert path == '/runtime/tasks/7' or path == '/runtime/tasks/7/followup'
+        if method == 'POST':
+            sends.append(body)
+            raise HTTPError(path, 409, 'conflict', {}, None)
+        if sends:
+            if after == 'deleted':
+                raise HTTPError(path, 404, 'missing', {}, None)
+            if after == 'paused':
+                return previous | {'status': 'paused'}
+            if after == 'budget':
+                return previous | {'usage': {'model_turns_remaining': 0}}
+        return previous.copy()
+
+    monkeypatch.setattr('builtins.input', lambda _: '')
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
+    runtime_chat(call_api, 7)
+    assert sends == [{'prompt': '改成只给结论'}]
+    assert drafts == ['', '改成只给结论']
+    assert {'paused': '恢复任务，排队发送', 'deleted': '原会话已删除',
+            'budget': '原会话的模型调用额度已用完', 'unchanged': '输入已保留'}[after] in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('state', 'detail', 'selection', 'expected'), [
+    ('completed', {'usage': {'model_turns_remaining': 0}}, '1',
+     ('/runtime/tasks', {'prompt': '改为只列关键结论'})),
+    ('completed', {'mode': 'background'}, '1',
+     ('/runtime/tasks', {'prompt': '改为只列关键结论'})),
+    ('output_limit', {}, '1',
+     ('/runtime/tasks/7/continue-output?expected_model_call_id=23', {'instruction': '改为只列关键结论'})),
+    ('blocked', {'attempts': [{'reason': 'tool_budget_exhausted'}]}, '1',
+     ('/runtime/tasks/7/followup', {'prompt': '改为只列关键结论', 'existing_material_only': True})),
+    ('paused', {}, '1', ('/runtime/tasks/7/resume', None)),
+])
+def test_followup_action_uses_original_message(monkeypatch, state, detail, selection, expected):
+    writes = []
+    inputs = iter(['改为只列关键结论', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: selection)
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', lambda *_: next(inputs))
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            writes.append((path, body))
+            return {'task_id': 8 if path == '/runtime/tasks' else 7}
+        if path.endswith('/partial-response?latest_only=true'):
+            return {'available': True, 'model_call_id': 23}
+        task = {'id': 8 if path.endswith('/8') else 7, 'mode': 'interactive', 'result': '完成'}
+        return task | ({'status': 'completed'} if writes else {'status': state} | detail)
+
+    runtime_chat(call_api, 7)
+    assert writes[0] == expected
+    if state == 'paused':
+        assert writes[1:] == [('/runtime/tasks/7/followup', {'prompt': '改为只列关键结论'})]
+    else:
+        assert len(writes) == 1
+
+
+def test_followup_opens_confirmation_and_preserves_message(monkeypatch):
+    inputs = iter(['还有一个要求', '/exit'])
+    answers = iter(['1', 'cancelled'])
+    drafts, writes = [], []
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+
+    def read(_self, _label, draft, _candidates):
+        drafts.append(draft)
+        return next(inputs)
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            writes.append((path, body))
+        task = {'id': 7, 'mode': 'interactive'}
+        if writes:
+            return task | {'status': 'cancelled'}
+        return task | {'status': 'awaiting_user', 'pending_confirmation': {'id': 14}}
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
+    runtime_chat(call_api, 7)
+    assert writes == [('/runtime/tasks/7/resolve', {'resolution': 'cancelled', 'tool_record_id': 14})]
+    assert drafts == ['', '还有一个要求']
 
 
 @pytest.mark.parametrize('allowed', [True, False])
@@ -1515,6 +1674,7 @@ def test_chat_lets_server_decide_followup_after_context_limit(monkeypatch, capsy
 @pytest.mark.parametrize(('prompt', 'case', 'notice'), [
     ('continue', 'completed', '已拼接全文'),
     ('继续', 'completed', '已拼接全文'),
+    ('继续写，后面只保留结论', 'completed', '已拼接全文'),
     ('继续', 'missing', '没有已保存的截断正文'),
     ('继续', 'stale', '调用编号已变化'),
     ('continue', 'timeout', '续写请求结果未确认'),
@@ -1529,6 +1689,7 @@ def test_chat_continues_saved_output_after_explicit_request(monkeypatch, capsys,
     def call_api(path, *, method='GET', body=None):
         if method == 'POST':
             posts.append(path)
+            assert body == ({'instruction': prompt} if prompt.startswith('继续写') else None)
             if case == 'timeout':
                 raise TimeoutError
             if case == 'stale':
@@ -1999,8 +2160,9 @@ def test_stream_poll_recovers_without_replaying_output_or_losing_composer(monkey
     assert 'private' not in output
 
 
-def test_stream_up_restores_queued_message_as_unsent_draft(monkeypatch):
-    keys = iter([('text', '继续解释'), 'enter', 'up', None])
+@pytest.mark.parametrize('restore_key', ['up', 'edit_queued'])
+def test_stream_restores_queued_message_as_unsent_draft(monkeypatch, restore_key):
+    keys = iter([('text', '继续解释'), 'enter', restore_key, None])
     now = iter(range(4))
     renders = []
     finished = False
@@ -2185,8 +2347,8 @@ def test_model_command_preserves_input_and_queries_selection_after_transport_fai
     assert task['model_selection']['alias'] == 'first'
     output = capsys.readouterr().out
     assert '输入已保留' in output and '/model 核对' in output
-    assert ('second  relay/m2（当前）' if current == 'second' else 'first  relay/m1（当前）') in output
-    assert '下一轮使用' not in output and 'private' not in output
+    assert ('m2  ·  relay（当前）' if current == 'second' else 'm1  ·  relay（当前）') in output
+    assert '你已切换到' not in output and 'private' not in output
 
 
 def test_chat_can_retry_failed_provider_task_after_explicit_confirmation(monkeypatch, capsys):
@@ -2207,6 +2369,42 @@ def test_chat_can_retry_failed_provider_task_after_explicit_confirmation(monkeyp
     runtime_chat(call_api, 7)
     assert ('/runtime/tasks/7/retry?expected_attempt_id=9', 'POST') in calls
     assert '当前任务无法用 /retry' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('confirmed', [True, False])
+def test_natural_continue_explains_and_confirms_restart(monkeypatch, capsys, confirmed):
+    inputs = iter(['继续', 'y' if confirmed else 'n', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    posts = []
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            posts.append(path)
+        return {'id': 7, 'mode': 'interactive', 'status': 'failed',
+                'attempts': [{'id': 9, 'reason': 'local_failure'}]}
+
+    runtime_chat(call_api, 7)
+    assert posts == (['/runtime/tasks/7/retry?expected_attempt_id=9'] if confirmed else [])
+    assert '用原始任务要求重新执行' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('status', 'reason'), [('failed', 'provider_connection'),
+                                                 ('blocked', 'tool_budget_exhausted'),
+                                                 ('blocked', 'tool_proposal_limit')])
+@pytest.mark.parametrize('prompt', ['继续，GitHub 连不上就用已有资料', '接着做'])
+def test_natural_continue_uses_existing_material(monkeypatch, prompt, status, reason):
+    inputs = iter([prompt, '/exit'])
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', lambda *_: next(inputs))
+    posts = []
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            posts.append((path, body))
+        return {'id': 7, 'mode': 'interactive', 'status': status,
+                'attempts': [{'id': 9, 'reason': reason}]}
+
+    runtime_chat(call_api, 7)
+    assert posts == [('/runtime/tasks/7/followup', {'prompt': prompt, 'existing_material_only': True})]
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'reset', 'http_503', 'truncated', 'invalid_json'])
@@ -3037,3 +3235,725 @@ def test_compact_uncertain_http_response_keeps_chat_open_for_checkpoint_lookup(m
     output = capsys.readouterr().out
     assert '压缩结果待确认，请用 /checkpoints 核对。' in output
     assert '暂无上下文压缩检查点。' in output
+
+
+def test_model_directory_selection_keeps_terminal_autocomplete(monkeypatch, capsys):
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', property(lambda _: True))
+    inputs = iter(['/model', '/exit'])
+    selections = iter([1, 0])
+
+    def read(_self, _label, _draft, complete, **_options):
+        assert any(value.strip() == '/model' and description for value, _, description in complete('/m'))
+        return next(inputs)
+
+    monkeypatch.setattr(Composer, 'read', read)
+    monkeypatch.setattr(Composer, 'choose', lambda *_: next(selections))
+    current = {'alias': 'relay', 'endpoint': 'relay', 'model': 'old', 'official_directory': False}
+
+    def call_api(path, *, method='GET', body=None):
+        if path.startswith('/runtime/skills/diagnostics'):
+            return {'skill_directories_with_invalid_names': []}
+        if path == '/runtime/skills':
+            return []
+        if path == '/runtime/models':
+            return {'current': current, 'models': [current], 'model_directory': True}
+        if path.startswith('/runtime/model-directory?'):
+            if method == 'POST':
+                assert body == {'model': 'new'}
+                return {'alias': 'auto-new', 'model': 'new',
+                        'limit_sources': {'context_window': 'temporary', 'max_output_tokens': 'temporary'},
+                        'context_window': 32000, 'max_output_tokens': 23808, 'output_target': 32000}
+            return {'models': [{'model': 'new'}]}
+        assert path.startswith('/runtime/model-balance')
+        return {}
+
+    runtime_chat(call_api)
+    assert capsys.readouterr().out == '  你已切换到 new\n\n'
+
+
+@pytest.mark.parametrize('answer', ['', 'y'])
+def test_delete_current_workspace_chat_requires_confirmation(monkeypatch, capsys, answer):
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    entries = iter(['/delete', answer, '/exit'])
+    labels = []
+    calls = []
+
+    def read(_self, label, *_):
+        labels.append(label)
+        return next(entries)
+
+    monkeypatch.setattr(Composer, 'read', read)
+
+    def call_api(path, *, method='GET'):
+        if method == 'DELETE':
+            calls.append(path)
+            return {'deleted': True}
+        return {'skill_directories_with_invalid_names': []}
+
+    runtime_chat(call_api, workspace_chat=True)
+    assert '总会话' in labels[1]
+    assert calls == (['/daily-chat'] if answer == 'y' else [])
+    assert ('已打开空白对话' in capsys.readouterr().out) is (answer == 'y')
+
+
+def test_resume_fullscreen_groups_directories_and_opens_highlighted_session(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', property(lambda _: True))
+    monkeypatch.setattr(Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(Composer, 'size', staticmethod(lambda: os.terminal_size((80, 8))))
+    commands = iter(['/resume', '/exit'])
+    keys = iter(['down', 'down', 'enter'])
+    monkeypatch.setattr(Composer, 'read', lambda *_: next(commands))
+    monkeypatch.setattr(Composer, 'key', lambda *_: next(keys))
+    paths = []
+
+    def call_api(path):
+        if path == '/runtime/models':
+            return {}
+        paths.append(path)
+        if path.startswith('/runtime/skills/diagnostics'):
+            return {'skill_directories_with_invalid_names': []}
+        if path == '/runtime/sessions?picker=true':
+            return [{'session_id': number, 'task_id': number, 'directory': directory,
+                     'title': '同名会话', 'status': 'completed', 'updated_at': f'2026-12-09T15:0{hour}:00+08:00'}
+                    for number, directory, hour in ((8, '/repo/a', 4), (7, '/repo/b', 3), (6, '/repo/a', 2))]
+        if path == '/runtime/sessions/7':
+            return {'session_id': 7, 'task_id': 7, 'messages': [{'role': 'user', 'content': '选中的聊天'}]}
+        if path == '/runtime/tasks/7':
+            return {'id': 7, 'mode': 'interactive', 'status': 'completed'}
+        assert path.startswith('/runtime/model-balance')
+        return {}
+
+    runtime_chat(call_api, directory_project='/repo/a')
+
+    output = capsys.readouterr().out
+    page = output.split('\x1b[?1049h')[1].split('\x1b[?1049l')[0]
+    assert '/repo/a' in page and '/repo/b' in page
+    assert page.index('#8') < page.index('#6') < page.index('#7')
+    assert any('› 同名会话' in row and '#7' in row and '12-09' in row for row in page.splitlines())
+    assert '选中的聊天' in output.split('\x1b[?1049l')[1]
+
+
+@pytest.mark.parametrize(('command', 'chosen', 'expected_draft'), [('/help', 1, '/new '), ('/skills', 0, '$reader ')])
+def test_command_and_skill_picker_prefill_without_submitting(monkeypatch, command, chosen, expected_draft):
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', property(lambda _: True))
+    drafts = []
+
+    def read(_self, _label, draft, _complete):
+        drafts.append(draft)
+        return command if len(drafts) == 1 else '/exit'
+
+    def choose(_self, label, options, _selected):
+        assert '回车填入' in label
+        assert options[chosen].startswith(expected_draft)
+        if command == '/skills':
+            assert options == ['$reader  v1  阅读材料']
+        return chosen
+
+    monkeypatch.setattr(Composer, 'read', read)
+    monkeypatch.setattr(Composer, 'choose', choose)
+
+    def api(path):
+        if path == '/runtime/models':
+            return {}
+        if path.startswith('/runtime/skills/diagnostics'):
+            return {'skill_directories_with_invalid_names': []}
+        if path == '/runtime/skills':
+            return [{'alias': 'reader', 'version': 'v1', 'scope': 'installed', 'description': '阅读材料'}]
+        pytest.fail(path)
+
+    runtime_chat(api)
+    assert drafts == ['', expected_draft]
+
+
+def test_task_picker_prioritizes_pending_and_cancel_avoids_opening(monkeypatch):
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', property(lambda _: True))
+    commands = iter(['/tasks', '/exit'])
+    monkeypatch.setattr(Composer, 'read', lambda *_: next(commands))
+
+    def choose(_self, label, options, selected):
+        assert '回车打开' in label and selected == 0
+        assert options[0].startswith('需要处理  #4  授权工具')
+        assert options[1].startswith('已结束  #3')
+        return None
+
+    monkeypatch.setattr(Composer, 'choose', choose)
+
+    def api(path):
+        if path == '/runtime/models':
+            return {}
+        if path.startswith('/runtime/skills/diagnostics'):
+            return {'skill_directories_with_invalid_names': []}
+        if path == '/runtime/tasks':
+            return [{'id': 3, 'status': 'completed', 'title': '已结束任务'},
+                    {'id': 4, 'status': 'awaiting_user', 'pending_action': 'authorize_tool', 'title': '待授权任务'}]
+        pytest.fail(path)
+
+    runtime_chat(api)
+
+
+@pytest.mark.parametrize('action', ['enter', 'tab', 'escape', 'escape_after_applied', 'steer_conflict', 'steer_rejected'])
+def test_working_chat_steers_or_queues_and_only_replays_unused_steering(monkeypatch, capsys, action):
+    from urllib.error import HTTPError
+
+    text = '最后只给我结论'
+    keys = [('text', text), 'tab' if action == 'tab' else 'enter',
+            'escape' if action.startswith('escape') else None]
+    keys = iter(keys)
+    now = iter(range(20))
+    task = {'id': 7, 'mode': 'interactive', 'status': 'running', 'steering_ready': True}
+    writes = []
+    steer_id = None
+    finished = False
+
+    def key(_self, _timeout):
+        nonlocal finished
+        value = next(keys)
+        finished = value is None
+        return value
+
+    def call_api(path, *, method='GET', body=None):
+        nonlocal steer_id
+        if path.endswith('/steer'):
+            assert method == 'POST' and body['prompt'] == text
+            assert steer_id is None
+            steer_id = body['id']
+            writes.append('steer')
+            if action == 'steer_conflict':
+                raise HTTPError(path, 409, 'conflict', {}, None)
+            return {'queued': True}
+        if '/interrupt?' in path:
+            assert path.endswith(f'steer_id={steer_id}')
+            writes.append('interrupt')
+            return task | {'status': 'interrupted', 'steering_applied': action == 'escape_after_applied'}
+        if path.endswith('/followup'):
+            assert body == {'prompt': text}
+            writes.append('followup')
+            raise EOFError
+        if finished:
+            progress = []
+            if steer_id and action != 'steer_conflict':
+                event = 'steering_rejected' if action == 'steer_rejected' else 'steering_applied'
+                progress.append({'type': event, 'id': steer_id, 'sequence': 1})
+            return task | {'status': 'completed', 'result': '当前轮结束', 'progress': progress}
+        return task
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: next(now))
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.key', key)
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', lambda *_: '/exit')
+    runtime_chat(call_api, 7)
+    assert writes == {
+        'enter': ['steer'], 'tab': ['followup'], 'escape': ['steer', 'interrupt', 'followup'],
+        'escape_after_applied': ['steer', 'interrupt'], 'steer_conflict': ['steer', 'followup'],
+        'steer_rejected': ['steer', 'followup'],
+    }[action]
+    if finished:
+        assert '当前轮结束' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('key', ['tab', 'enter'])
+def test_multiple_pending_inputs_keep_their_order_when_a_turn_ends(monkeypatch, key):
+    prompts = ['第一条消息', '第二条消息']
+    keys = iter([('text', prompts[0]), key, ('text', prompts[1]), key, None])
+    running = {'id': 7, 'mode': 'interactive', 'status': 'running', 'steering_ready': True}
+    completed = running | {'status': 'completed', 'result': '结束', 'steering_applied': False, 'progress': []}
+    turn_finished = False
+    clock = 0
+    delivered = []
+    submitted = []
+
+    def read_key(_self, _timeout):
+        nonlocal clock, turn_finished
+        clock += 1
+        value = next(keys)
+        turn_finished = value is None
+        return value
+
+    def call_api(path, *, method='GET', body=None):
+        if path.endswith('/steer'):
+            submitted.append(body['prompt'])
+            return {'queued': True}
+        if path.endswith('/followup'):
+            delivered.append(body['prompt'])
+            return {}
+        return completed if turn_finished else running
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: clock)
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.key', read_key)
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', lambda *_: '/exit')
+    runtime_chat(call_api, 7)
+
+    assert submitted == (prompts if key == 'enter' else [])
+    assert delivered == prompts
+
+
+@pytest.mark.parametrize('pause', [True, False])
+def test_pause_order_recognized_only_as_standalone_request(monkeypatch, capsys, pause):
+    text = '先暂停一下' if pause else '把「先暂停一下」翻译成英文'
+    keys = iter([('text', text), 'enter', None])
+    inputs = iter(['接着做。', '/exit'] if pause else ['/exit'])
+    state = {'id': 7, 'mode': 'interactive', 'status': 'running', 'steering_ready': True}
+    writes = []
+    finished = False
+    clock = iter(range(30))
+
+    def key(_self, _timeout):
+        nonlocal finished
+        value = next(keys)
+        finished = value is None
+        return value
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            writes.append((path.rsplit('/', 1)[-1], body))
+            if path.endswith('/pause'):
+                state['status'] = 'paused'
+            elif path.endswith('/resume'):
+                state['status'] = 'completed'
+                state['result'] = '原任务完成'
+        if finished:
+            return state | {'status': 'completed', 'result': '原任务完成', 'steering_applied': True}
+        return state.copy()
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: next(clock))
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.key', key)
+    monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', lambda *_: next(inputs))
+    runtime_chat(call_api, 7)
+    assert [action for action, _ in writes] == (['pause', 'resume'] if pause else ['steer'])
+    if pause:
+        assert '任务 #7 已暂停' in capsys.readouterr().out
+    else:
+        assert writes[0][1]['prompt'] == text
+
+
+@pytest.mark.parametrize('scenario', ['fallback_enter', 'same_text', 'detach_running', 'detach_completed'])
+def test_runtime_chat_preserves_queued_message_and_separate_draft(monkeypatch, capsys, scenario):
+    route = '/runtime/tasks/7'
+    queued = '先给结论'
+    draft = queued if scenario == 'same_text' else '另一条草稿'
+    running = {'id': 7, 'mode': 'interactive', 'status': 'running'}
+    completed = running | {'status': 'completed', 'result': '当前轮结束'}
+    detaching = scenario.startswith('detach')
+    keys = [('text', queued), 'tab', ('text', draft)]
+    keys += ['detach'] if detaching else ['enter']
+    if scenario != 'detach_completed':
+        keys.append(None)
+    keys = iter(keys)
+    writes = []
+    drafts = []
+    finished = False
+    clock = 0
+
+    def key(_self, _timeout):
+        nonlocal finished, clock
+        clock += 1
+        value = next(keys)
+        finished = value is None
+        return value
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            writes.append((path, body))
+            return {}
+        assert path == route or path.startswith(f'{route}?progress_after=')
+        if finished or (scenario == 'detach_completed' and writes):
+            return completed
+        return running
+
+    def read(_self, _label, current_draft, _candidates):
+        drafts.append(current_draft)
+        if detaching and len(drafts) == 1:
+            assert writes == [(f'{route}/detach', None)]
+            return '/tasks 7'
+        return '/exit'
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: clock)
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.key', key)
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', read)
+    runtime_chat(call_api, 7)
+
+    expected = [(f'{route}/detach', None)] if detaching else []
+    assert writes == expected + [(f'{route}/followup', {'prompt': queued})]
+    assert drafts == (['', draft] if detaching else [draft])
+    if not detaching:
+        assert '当前输入已保留' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('command', ['/model', '/model remote'])
+def test_daily_model_switch_rejects_other_endpoint_and_keeps_original(monkeypatch, capsys, command):
+    current = {'alias': 'local', 'endpoint': 'main', 'model': 'Local Model'}
+    remote = {'alias': 'remote', 'endpoint': 'other', 'model': 'Remote Model'}
+    inputs = iter([command, *(['2'] if command == '/model' else []), '你好 呀', '/exit'])
+    replies = []
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        if path == '/runtime/models':
+            return {'current': current, 'models': [current, remote]}
+        assert path == '/daily-chat' and method == 'POST'
+        replies.append(body)
+        return {'message_id': 2, 'messages': [{'id': 2, 'content': '你好'}]}
+
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    runtime_chat(api, model_alias='local', workspace_chat=True)
+
+    assert replies == [{'prompt': '你好 呀', 'model_alias': 'local', 'workspace_routing': True}]
+    output = capsys.readouterr().out
+    assert '日常聊天只能切换同一端点的模型' in output
+    assert '你已切换到' not in output
+    if command == '/model':
+        assert 'Remote Model  ·  other（仅新任务）' in output
+
+
+def test_daily_status_distinguishes_current_model_from_last_reply(monkeypatch, capsys):
+    current = {'alias': 'default', 'endpoint': 'main', 'model': 'First Model'}
+    second = {'alias': 'second', 'endpoint': 'main', 'model': 'Second Model'}
+    commands = iter(['你好 呀', '/model second', '/status', '/new', '/status', '/exit'])
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        if path == '/runtime/models':
+            return {'current': current, 'models': [current, second]}
+        if path == '/daily-chat/model':
+            assert method == 'PUT' and body == {'alias': 'second'}
+            return second
+        if path == '/daily-chat' and method == 'POST':
+            return {'message_id': 2, 'messages': [{'id': 2, 'content': '你好'}], 'model_alias': 'default',
+                    'usage': {'reported_tokens': 1234, 'token_status': 'partial',
+                              'token_breakdown': {'input': {'tokens': 1000}}}}
+        if path == '/daily-chat/session' and method == 'PUT':
+            assert body == {'action': 'new'}
+            return {'updated': True}
+        assert path in ('/runtime/model-balance?alias=second', '/runtime/model-balance?alias=default')
+        return {'status': 'unavailable', 'reason': 'unsupported'}
+
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    runtime_chat(api, workspace_chat=True)
+
+    output = capsys.readouterr().out
+    first_status, new_status = output.split('已打开空白对话。')
+    assert '你已切换到 Second Model' in first_status
+    assert '当前会话：日常聊天' in first_status
+    assert '当前模型：Second Model' in first_status
+    assert '上一轮用量：闲聊上轮  ·  First Model  ·  Token 1,234（部分）  ·  输入 1,000' in first_status
+    assert '账户余额：不可查询' in first_status
+    assert '上一轮用量：未知' in new_status
+    assert '当前模型：First Model' in new_status
+    assert '尚未提交任务' not in output
+
+
+def test_resume_daily_session_reports_new_api_and_uses_returned_model(monkeypatch, capsys):
+    commands = iter(['/resume 总会话', '你好 呀', '/exit'])
+    selection = {'alias': 'auto-new', 'model': 'first-model'}
+    requests = []
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        if path == '/runtime/sessions?picker=true&include_daily_chat=true':
+            return [{'session_id': 'daily-chat:7'}]
+        if path == '/daily-chat/session':
+            assert method == 'PUT' and body == {'action': 'open', 'session_id': 7}
+            return {'updated': True, 'model_selection': selection, 'api_changed': True}
+        assert path == '/daily-chat'
+        if method == 'GET':
+            return {'messages': [{'id': 1, 'role': 'user', 'content': '上一轮'}]}
+        requests.append(body)
+        return {'message_id': 2, 'messages': [{'id': 2, 'content': '你好'}]}
+
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    runtime_chat(api, model_alias='previous-model', workspace_chat=True)
+    assert requests == [{'prompt': '你好 呀', 'model_alias': 'auto-new', 'workspace_routing': True}]
+    assert '检测到 API 已更换，已切换到 first-model。' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('case', ['discussion', 'handoff', 'unmentioned', 'ambiguous', 'resume', 'paused_resume'])
+def test_workspace_model_routes_work_with_directory_and_session_checks(monkeypatch, capsys, case):
+    from urllib.parse import parse_qs, urlsplit
+
+    prompt = '如果去 ~/project 查看进度，你会怎么做？' if case == 'discussion' else '去 ~/project 看一下进度'
+    commands = iter([prompt, *(['2'] if case == 'paused_resume' else []), '继续聊点 别的', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    requests = []
+    submitted = []
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        requests.append((path, method, body))
+        if path == '/daily-chat':
+            assert method == 'POST' and body['workspace_routing'] is True
+            result = {'message_id': 7, 'messages': [{'id': 7, 'content': '可以先看记录。'}]}
+            if body['prompt'] == prompt and case != 'discussion':
+                result['work_route'] = {'action': 'resume' if case in ('ambiguous', 'resume', 'paused_resume') else 'project',
+                                        'target': '~/unmentioned' if case == 'unmentioned' else '~/project'}
+            return result
+        if path.startswith('/runtime/project-sessions?'):
+            target = parse_qs(urlsplit(path).query)['project_path'][0]
+            assert target in ('当前目录', '~/project')
+            sessions = [{'task_id': 41, 'session_id': 13, 'title': '旧任务'}]
+            if case == 'ambiguous':
+                sessions.append({'task_id': 42, 'session_id': 14, 'title': '另一个旧任务'})
+            return {'directory': '/workspace/current' if target == '当前目录' else '/home/user/project',
+                    'sessions': sessions}
+        if path.startswith('/runtime/project-permissions?'):
+            return {'trusted': True}
+        if path in ('/runtime/tasks', '/runtime/tasks/41/followup'):
+            assert method == 'POST'
+            submitted.append((path, body))
+            return {'task_id': 41}
+        if path == '/runtime/tasks/41/detach?work_route_reply_id=7':
+            assert method == 'POST'
+            return {'task_id': 41}
+        assert path == '/runtime/tasks/41' and method == 'GET'
+        status = 'running'
+        if case == 'paused_resume':
+            status = 'paused'
+        elif case == 'resume' and not submitted:
+            status = 'completed'
+        return {'id': 41, 'mode': 'interactive', 'status': status}
+
+    runtime_chat(api, workspace_chat=True)
+
+    output = capsys.readouterr().out
+    assert ('已交办后台任务 #41' in output) == (case in ('handoff', 'resume'))
+    assert sum(path == '/daily-chat' for path, _, _ in requests) == 2
+    if case == 'handoff':
+        assert submitted == [('/runtime/tasks', {'prompt': prompt, 'project_path': '/home/user/project', 'directory_trust': 'saved'})]
+    elif case == 'resume':
+        assert submitted == [('/runtime/tasks/41/followup', {'prompt': prompt, 'directory_trust': 'saved'})]
+    else:
+        assert submitted == []
+    if case == 'ambiguous':
+        assert '/resume 13' in output and '/resume 14' in output
+    if case == 'paused_resume':
+        assert '打开项目会话并带上这条消息' in output
+    if case == 'unmentioned':
+        assert '请告诉我目标项目' in output
+        assert not any(path.startswith('/runtime/project-sessions?') for path, _, _ in requests)
+
+
+def test_workspace_model_routes_current_directory_into_runtime(monkeypatch, capsys):
+    prompt = '麻烦把 README 过一遍，顺手理顺结构。'
+    commands = iter([prompt, '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        if path == '/daily-chat' and method == 'POST':
+            assert body == {'prompt': prompt, 'workspace_routing': True}
+            return {'work_route': {'action': 'current', 'target': ''}}
+        if path.startswith('/runtime/project-sessions?'):
+            return {'directory': '/workspace/current', 'sessions': []}
+        if path.startswith('/runtime/project-permissions?'):
+            return {'trusted': True}
+        if path == '/runtime/tasks' and method == 'POST':
+            assert body == {'prompt': prompt, 'project_path': '/workspace/current', 'directory_trust': 'saved'}
+            return {'task_id': 7}
+        assert path == '/runtime/tasks/7' and method == 'GET'
+        return {'id': 7, 'status': 'completed', 'result': '已经整理。', 'artifacts': []}
+
+    runtime_chat(api, workspace_chat=True)
+
+    output = capsys.readouterr().out
+    assert f'开始：{prompt}' in output
+    assert '已经整理。' in output
+
+
+@pytest.mark.parametrize('via', ['shortcut', 'picker', 'notification'])
+def test_proactive_chat_routes_replies_and_returns_to_original_draft(monkeypatch, capsys, via):
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    history = [{'id': 8, 'role': 'assistant', 'source': 'proactive', 'content': '主动会话中的问候'}]
+    commands = iter(['/delete', 'n', '主动聊天中的回复', '/back'])
+    drafts = []
+    requests = []
+
+    def read_prompt(self, _label, draft, _candidates):
+        drafts.append(draft)
+        if via == 'shortcut' and len(drafts) == 1:
+            self.open_proactive_draft = '总会话的草稿'
+            return '/proactive'
+        if via == 'picker' and len(drafts) == 1:
+            return '/resume'
+        return '/exit'
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        requests.append((path, method))
+        if path.startswith('/runtime/sessions?'):
+            assert 'include_daily_chat=true' in path
+            return [{'session_id': 'proactive-chat:3', 'status': '未读', 'title': '主动聊天'}]
+        if path == '/proactive-chat/session':
+            return {'id': 3, 'unread': True}
+        if path == '/proactive-chat/session/3/read/8':
+            assert method == 'PUT'
+            assert '主动会话中的问候' in capsys.readouterr().out
+            return {'read': True}
+        assert path == '/proactive-chat/session/3'
+        if method == 'GET':
+            return {'messages': history}
+        assert method == 'POST' and body == {'prompt': '主动聊天中的回复'}
+        return {'message_id': 9, 'messages': [{'id': 9, 'role': 'assistant', 'content': '接着聊吧'}]}
+
+    monkeypatch.setattr(Composer, 'read_prompt', read_prompt)
+    monkeypatch.setattr(Composer, 'read', lambda *args, **kwargs: next(commands))
+    monkeypatch.setattr('builtins.input', lambda _: 'proactive-chat:3')
+    runtime_chat(api, workspace_chat=True, resume='proactive-chat:3' if via == 'notification' else None)
+    assert not any(method == 'DELETE' for _, method in requests)
+    assert drafts[-1] == ('总会话的草稿' if via == 'shortcut' else '')
+
+
+def test_styled_progress_keeps_commentary_tools_and_final_reply_in_order(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', True)
+    monkeypatch.setattr(Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(Composer, 'key', lambda *_: None)
+    monkeypatch.setattr(Composer, 'read', lambda *_: '/exit')
+    active_calls = []
+    activity = []
+
+    def render(self, _):
+        active_calls.append(dict(self.active_tools))
+        activity.append(self.activity)
+
+    monkeypatch.setattr(Composer, 'render', render)
+    task = {'id': 7, 'mode': 'interactive', 'status': 'running'}
+
+    def call_api(path):
+        if path == '/runtime/tasks/7':
+            return task
+        if path == '/runtime/tasks/7?progress_after=0':
+            return task | {'progress': [
+                {'sequence': 1, 'type': 'text', 'text': '先查文件。'},
+                {'sequence': 2, 'type': 'tool', 'call_id': 'a', 'name': 'bash', 'status': '检查中', 'detail': 'git status --short'},
+                {'sequence': 3, 'type': 'tool', 'call_id': 'b', 'name': 'read', 'status': '检查中'},
+            ]}
+        if path == '/runtime/tasks/7?progress_after=3':
+            return task | {'progress': [
+                {'sequence': 4, 'type': 'tool', 'call_id': 'a', 'name': 'bash', 'status': '完成', 'summary': '已返回'},
+            ]}
+        if path == '/runtime/tasks/7?progress_after=4':
+            return task | {'status': 'completed', 'result': '检查结束。', 'progress': [
+                {'sequence': 5, 'type': 'tool', 'call_id': 'b', 'name': 'read', 'status': '未完成'},
+                {'sequence': 6, 'type': 'text', 'text': '检查结束。'},
+            ]}
+        if path.startswith(('/runtime/models', '/runtime/skills/diagnostics')):
+            return {'skill_directories_with_invalid_names': []}
+        raise AssertionError(path)
+
+    runtime_chat(call_api, 7)
+    assert {'a': ('bash', 'git status --short'), 'b': ('read', '')} in active_calls
+    assert {'b': ('read', '')} in active_calls
+    assert any(line.startswith('工作中') and 'Esc 中断' in line for line in activity)
+    output = capsys.readouterr().out
+    expected = ('• 先查文件。', '已运行 git status --short · 已返回', 'read 运行失败', '• 检查结束。')
+    assert all(output.count(text) == 1 for text in expected)
+    assert [output.index(text) for text in expected] == sorted(output.index(text) for text in expected)
+
+
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_web_fetch_authorization_is_confirmed_and_scoped_to_one_task(monkeypatch, capsys, confirmed):
+    status_path = '/runtime/tasks/7'
+    inputs = iter(['/authorize web_fetch https://example.com', '/authorize web_fetch', 'y' if confirmed else '', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    writes = []
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            writes.append((path, body))
+            return {}
+        assert path == status_path
+        return {'id': 7, 'mode': 'interactive', 'status': 'blocked', 'permission': {'state': 'declared'}}
+
+    runtime_chat(call_api, 7)
+    assert '此任务可读取公开 HTTP(S) 网页' in capsys.readouterr().out
+    if confirmed:
+        (path, grant), = writes
+        assert path == status_path + '/authorize'
+        assert grant == {'capabilities': ['network.read'], 'initial': True, 'expires_at': grant['expires_at']}
+    else:
+        assert not writes
+
+
+@pytest.mark.parametrize('keys, approved', [
+    ([('text', 'y')], True),
+    ([('text', 'n')], False),
+    (['enter'], False),
+    (['up', 'enter'], True),
+    (['up', 'down', 'enter'], False),
+    ([('text', '1')], True),
+    ([('text', '2')], False),
+    (['up', 'escape'], False),
+    (['paste_start', ('text', 'y'), 'paste_end', 'escape'], False),
+])
+def test_chat_prompts_when_web_fetch_is_proposed(monkeypatch, capsys, keys, approved):
+    from contextlib import nullcontext
+
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    path = '/runtime/tasks/7'
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setattr(Composer, 'available', True)
+    monkeypatch.setattr(Composer, 'active', lambda _: nullcontext())
+    keys = iter([None, *keys])
+    monkeypatch.setattr(Composer, 'key', lambda *_: next(keys))
+
+    def exit_chat(composer, *_):
+        assert composer.approval_url == ''
+        return '/exit'
+
+    monkeypatch.setattr(Composer, 'read', exit_chat)
+    writes = []
+    frames = []
+    monkeypatch.setattr(Composer, 'render', lambda composer, _: frames.append(composer.approval_url))
+
+    task = {'id': 7, 'mode': 'interactive', 'status': 'running'}
+    request = {'id': 'a' * 32, 'tool': 'web_fetch', 'url': 'https://example.com/'}
+
+    def call_api(target, *, method='GET', body=None):
+        if method == 'POST':
+            assert frames[-1] == request['url']
+            writes.append((target, body))
+            return {}
+        if target == path:
+            return task
+        if target == f'{path}?progress_after=0':
+            if writes:
+                return task | {'status': 'completed', 'result': '已结束。'}
+            return task | {'pending_web_approval': request}
+        if target.startswith(('/runtime/models', '/runtime/skills/diagnostics')):
+            return {'skill_directories_with_invalid_names': []}
+        raise AssertionError(target)
+
+    runtime_chat(call_api, 7)
+    assert writes == [(f'{path}/web-approval', {'request_id': request['id'], 'approved': approved})]
+    assert request['url'] not in capsys.readouterr().out
+
+
+def test_chat_can_continue_legacy_web_interrupt_in_same_task(monkeypatch, capsys):
+    inputs = iter(['继续', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    task = {'id': 7, 'mode': 'interactive', 'status': 'awaiting_user', 'interrupted_web_resume_available': True,
+            'pending_confirmation': {'id': 29, 'tool': 'web_fetch', 'call_id': 'call-1'}}
+    mutations = []
+
+    def call_api(path, *, method='GET', body=None):
+        if method == 'POST':
+            mutations.append((path, body))
+            task.update(status='completed', pending_confirmation=None, interrupted_web_resume_available=False, result='已续接')
+        return task.copy()
+
+    runtime_chat(call_api, 7)
+    assert mutations == [('/runtime/tasks/7/followup', {'prompt': '继续'})]
+    assert '网页读取已中断。输入「继续」可以接着做。' in capsys.readouterr().out

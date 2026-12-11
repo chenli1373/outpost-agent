@@ -212,6 +212,34 @@ def test_model_switch_preserves_transcript_and_records_the_selected_profile(tmp_
 
     assert received == [('first-id', ['第一轮']), ('second-id', ['第一轮', '完成', '接续'])]
 
+    changed_catalog = ModelCatalog.model_validate({'default': 'first', 'models': {
+        'first': options | {'base_url': 'http://127.0.0.1:2/v1', 'model': 'configured-default'},
+    }})
+    changed_runner = changed_catalog.runner(state, 'first', workspace=workspace)
+    queries = []
+
+    def directory(url, protocol, credential):
+        queries.append(url)
+        return {'z-first-from-api': {}, 'a-second-from-api': {}}
+
+    monkeypatch.setattr('personal_ai.interfaces.http.api.fetch_models', directory)
+    with TestClient(create_app(state, inbox, 'test-token', changed_runner, model_catalog=changed_catalog),
+                    headers=headers) as client:
+        assert client.get(path).json()['restore_model'] is True
+        assert queries == []
+        restored = client.post(f'{path}/restore-model').raise_for_status().json()
+        assert restored['api_changed'] is True
+        assert restored['model_selection']['model'] == 'z-first-from-api'
+        assert not client.get(path).json().get('restore_model')
+        assert len(received) == 2
+        client.post(f'{path}/followup', json={'prompt': '换 API 后继续'}).raise_for_status()
+        wait_until_completed(client, path)
+        trace = client.get(f'{path}/trace').json()
+        assert [call['model_selection']['model'] for call in trace['model_calls']] == [
+            'first-id', 'second-id', 'z-first-from-api']
+    assert queries == ['http://127.0.0.1:2/v1']
+    assert received[-1] == ('z-first-from-api', ['第一轮', '完成', '接续', '完成', '换 API 后继续'])
+
 
 @pytest.mark.parametrize('action', ['followup', 'retry', 'recover', 'endpoint'])
 def test_direct_pi_task_keeps_its_model_across_restart(tmp_path, monkeypatch, action):

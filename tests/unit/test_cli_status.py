@@ -167,3 +167,36 @@ def test_chat_status_reports_known_usage_and_budgets_without_balance():
     assert '输入 1,000（部分） / 输出 234' in status
     assert '回合 2/8（余 6）' in status and '工具 0/4' in status
     assert '上下文余 25,000/50,000 字符' in status and '余额' not in status
+
+
+def test_chat_activity_distinguishes_work_approval_and_background_tasks():
+    from personal_ai.interfaces.cli.status import format_chat_activity
+
+    assert format_chat_activity(elapsed=65) == '工作中（1 分 05 秒 · Esc 中断）'
+    assert format_chat_activity({'pending_web_approval': {'tool': 'web_fetch'}}) == '等待联网授权'
+    assert format_chat_activity({'pending_initial_authorization': {'tool': 'web_fetch'}}) == '等待授权'
+    assert format_chat_activity({'pending_write_approval': {'tool': 'write'}}) == '等待确认'
+    assert format_chat_activity(background_count=2) == '等待 2 个后台任务结束 · /tasks 查看'
+    assert format_chat_activity() == ''
+
+
+def test_interrupted_web_read_status_offers_continuation():
+    from personal_ai.interfaces.cli.status import format_chat_activity, format_chat_status
+
+    task = {'status': 'awaiting_user', 'interrupted_web_resume_available': True,
+            'pending_confirmation': {'tool': 'web_fetch'}}
+    assert format_chat_activity(task) == '网页读取已中断'
+    assert format_chat_status(task).startswith('已中断')
+    assert '可输入「继续」' in format_runtime_status(task)
+    assert '待确认' not in format_runtime_status(task)
+
+
+def test_chat_footer_keeps_a_compact_summary_and_marks_character_context():
+    from personal_ai.interfaces.cli.status import format_chat_footer
+
+    assert format_chat_footer(None) == ''
+    assert format_chat_footer({'status': 'daily_reply', 'usage': {'reported_tokens': 0}}) == 'Token 0'
+    assert format_chat_footer({'status': 'completed', 'model_selection': {'alias': 'deepseek'}, 'usage': {
+        'reported_tokens': 1583, 'token_status': 'partial', 'context_chars_remaining': 7500,
+        'context_chars_limit': 10000, 'model_turns': 2, 'model_turn_limit': 8,
+    }}) == 'Token 1,583（部分）  ·  字符上下文剩 75%  ·  回合 2/8'

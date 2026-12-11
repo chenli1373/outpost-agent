@@ -86,7 +86,7 @@ def test_global_rules_reject_indirect_or_special_files_before_creating_tasks(tmp
         rules.unlink()
         import os
         os.mkfifo(rules)
-        with pytest.raises(StateConflict, match='需要普通文件'):
+        with pytest.raises(StateConflict, match='需要无硬链接的普通文件'):
             await service.submit('首次任务')
         with runtime.store.session() as db:
             assert db.execute('SELECT count(*) FROM runtime_tasks').fetchone()[0] == 0
@@ -1459,6 +1459,32 @@ def test_completed_progress_is_available_to_the_final_poll_and_resets_for_follow
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(('start_event', 'elapsed'), [('session_started', 30), ('user_message', 20),
+                                                    ('output_continuation_requested', 10)])
+def test_completed_turn_duration_uses_latest_round_start(tmp_path, start_event, elapsed):
+    async def run():
+        runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+        service = RuntimeService(runtime, ImmediateAdapter)
+        handle = await service.submit('计时测试')
+        await service.wait(handle.task_id)
+        end_time = datetime(2026, 12, 11, tzinfo=timezone.utc)
+        with runtime.store.session() as db:
+            db.execute('DELETE FROM runtime_events WHERE session_id=?', (handle.session_id,))
+            def event(kind, offset, detail=None):
+                runtime._event(db, handle.task_id, handle.session_id, kind, detail or {},
+                               created_at=(end_time + timedelta(seconds=offset)).isoformat())
+            event('session_started', -30)
+            if start_event != 'session_started':
+                event('user_message', -20)
+            if start_event == 'output_continuation_requested':
+                event(start_event, -10)
+            event('steering_applied', -5)
+            event('session_finished', 0, {'status': 'completed'})
+        assert service.status(handle.task_id, after=0)['turn_duration_seconds'] == elapsed
+
+    asyncio.run(run())
+
+
 def test_reference_history_preserves_original_input_across_reopen_and_fork(tmp_path):
     async def run():
         workspace = tmp_path / 'runtime-workspace'
@@ -2234,7 +2260,7 @@ def test_completed_diagnosis_uses_tool_limits_that_followup_will_apply(tmp_path)
 @pytest.mark.parametrize(('mode', 'turns', 'expected'), [
     ('interactive', 1, '模型派发额度已用完（1/1）'),
     ('interactive', 2, '可在当前会话追问'),
-    ('background', 2, '后台任务不支持原会话追问'),
+    ('background', 2, '原后台任务有独立记录'),
 ])
 def test_completed_diagnosis_matches_followup_availability(tmp_path, mode, turns, expected):
     async def run():
@@ -3355,5 +3381,33 @@ def test_background_weekly_diagnosis_provides_artifact_review_commands(tmp_path)
                                           model='test', findings=['核对来源'])
         diagnosis = service.diagnose(handle.task_id, review_sources={scope: 'weekly'})
         assert f'{command} --saved' in diagnosis['next_action']
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('has_unconfirmed_write', [False, True])
+def test_legacy_web_interrupt_can_continue_only_without_unconfirmed_writes(tmp_path, has_unconfirmed_write):
+    async def run():
+        runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+        service = RuntimeService(runtime, ImmediateAdapter)
+        task = runtime.create_task('读网页')
+        session = runtime.create_session(task)
+        runtime.append_message(session, Message('user', '读网页'))
+        if has_unconfirmed_write:
+            runtime.record_tool_call(task, session, ToolCall('edit', 'write'), status='unknown', side_effect='filesystem')
+        read = runtime.record_tool_call(task, session, ToolCall('fetch', 'web_fetch'),
+                                        status='unknown', reason='harness_worker_disconnected', side_effect='none')
+        assert runtime.reconcile_interrupted_tools(task, session)
+        assert service.status(task)['interrupted_web_resume_available'] is not has_unconfirmed_write
+
+        handle = await service.followup(task, '继续')
+        if has_unconfirmed_write:
+            assert handle is None
+            assert runtime.pending_confirmation(task)['id'] == read
+            return
+        assert handle.session_id == session
+        assert (await service.wait(task)).status == 'completed'
+        assert runtime.tool_call_record(session, 'fetch')['status'] == 'cancelled'
+        assert [m.content for m in runtime.messages(session) if m.role == 'user'] == ['读网页', '继续']
 
     asyncio.run(run())

@@ -77,6 +77,13 @@ def test_service_start_recovers_proactive_reservation(tmp_path, dispatched):
             assert call['stop_reason'] == 'interrupted'
 
 
+def proactive_history(client):
+    status = client.get('/proactive-chat').raise_for_status().json()
+    entry = client.get('/proactive-chat/session').raise_for_status().json()
+    history = client.get(f"/proactive-chat/session/{entry['id']}").raise_for_status().json()
+    return history | {'status': status, 'session': entry}
+
+
 def test_proactive_scheduler_preserves_duplicate_accounting_across_restart(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from time import monotonic, sleep
@@ -111,7 +118,7 @@ def test_proactive_scheduler_preserves_duplicate_accounting_across_restart(tmp_p
     def wait_for_generation(client, count):
         deadline = monotonic() + 3
         while True:
-            result = client.get('/daily-chat').raise_for_status().json()
+            result = proactive_history(client)
             status = result['status']
             if status['generated_count'] == count and status['generation_status'] == 'idle':
                 return result
@@ -120,6 +127,7 @@ def test_proactive_scheduler_preserves_duplicate_accounting_across_restart(tmp_p
 
     with TestClient(app(), headers=AUTH) as client:
         client.put('/proactive-chat', json={'enabled': True}).raise_for_status()
+        client.get('/proactive-chat/session', params={'client': 'a' * 32, 'foreground': True}).raise_for_status()
         clock += timedelta(hours=2)
         first, = wait_for_generation(client, 1)['messages']
         clock += timedelta(hours=2)
@@ -129,7 +137,7 @@ def test_proactive_scheduler_preserves_duplicate_accounting_across_restart(tmp_p
         assert first['content'] in prompts[-1]
         assert duplicate['messages'] == [first]
         assert duplicate['status']['generations'][0]['error'] == 'duplicate_proactive_message'
-        assert notices == [first['id']]
+        assert notices == []
 
     with TestClient(app(), headers=AUTH) as client:
         restored = wait_for_generation(client, 2)
@@ -137,12 +145,12 @@ def test_proactive_scheduler_preserves_duplicate_accounting_across_restart(tmp_p
         assert restored['status']['usage']['attempted_dispatches'] == 2
         assert restored['status']['unanswered_count'] == 1
         assert datetime.fromisoformat(restored['status']['next_due_at']) == clock + timedelta(hours=2)
-        assert notices == [first['id']]
+        assert notices == []
 
         clock += timedelta(hours=2)
         final = wait_for_generation(client, 3)
         assert [message['content'] for message in final['messages']] == ['聊聊架构？', '聊聊测试？']
-        assert notices == [message['id'] for message in final['messages']]
+        assert notices == [final['session']['id']]
         assert final['status']['usage']['attempted_dispatches'] == 3
         assert final['status']['pause_reason'] == 'unanswered'
 
@@ -230,7 +238,7 @@ def test_proactive_scheduler_skips_due_chat_while_ticket_needs_attention(
         with store.session() as db:
             db.execute('UPDATE proactive_chat_state SET next_due_at=? WHERE id=1', (before,))
         deadline = monotonic() + 2
-        while not (messages := client.get('/daily-chat').raise_for_status().json()['messages']):
+        while not (messages := proactive_history(client)['messages']):
             assert monotonic() < deadline
             sleep(0.02)
         message, = messages
@@ -290,7 +298,8 @@ def test_due_proactive_chat_with_missing_credential_waits_for_next_interval(tmp_
         assert status['generated_count'] == status['usage']['attempted_dispatches'] == 0
 
 
-def test_real_pi_daily_chat_has_no_tools_and_retains_model_usage(tmp_path):
+@pytest.mark.parametrize('reply', [False, True])
+def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, reply):
     import asyncio
     from datetime import datetime, timedelta, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -329,6 +338,11 @@ def test_real_pi_daily_chat_has_no_tools_and_retains_model_usage(tmp_path):
                      'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': '要不要聊聊模块边界？'},
                                   'finish_reason': 'stop'}],
                      'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}
+            if reply:
+                chunk['choices'][0].update(delta={'role': 'assistant', 'tool_calls': [
+                    {'index': 0, 'id': 'route-1', 'type': 'function', 'function': {
+                        'name': 'route_work', 'arguments': json.dumps({'action': 'project', 'target': '~/fixture'})}}]},
+                    finish_reason='tool_calls')
             self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
     with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint:
         thread = Thread(target=endpoint.serve_forever, daemon=True)
@@ -339,22 +353,40 @@ def test_real_pi_daily_chat_has_no_tools_and_retains_model_usage(tmp_path):
         }}}))
         runner = PiRunner(state, 'fixture', 'fixture', None, session_cwd=workspace, replay_shell=True)
         try:
-            message = asyncio.run(generate_proactive_chat(records, runner, model='fixture'))
+            if reply:
+                inbox = tmp_path / 'inbox'
+                inbox.mkdir()
+                app = create_app(state, inbox, 'token', runner=runner, interval=60, launch_directory=workspace)
+                with TestClient(app, headers=AUTH) as client:
+                    result = client.post('/daily-chat', json={
+                        'prompt': '去 ~/fixture 看一下进度', 'workspace_routing': True,
+                    }).raise_for_status().json()
+                    assert result['work_route'] == {'action': 'project', 'target': '~/fixture'}
+                    assert result['usage']['reported_tokens'] == 15
+                    assert client.get('/runtime/tasks').raise_for_status().json() == []
+                message = result['message_id']
+            else:
+                routes = []
+                message = asyncio.run(generate_proactive_chat(records, runner, model='fixture', work_routes=routes))
         finally:
             endpoint.shutdown()
             thread.join()
     assert message is not None
     request, = requests
-    assert not request.get('tools')
+    if reply:
+        assert [tool['function']['name'] for tool in request['tools']] == ['route_work']
+    else:
+        assert not request.get('tools')
+        assert routes == []
+        assert records.get()['usage']['reported_tokens'] == 15
+        assert records.get()['usage']['attempted_dispatches'] == 1
     assert request['max_completion_tokens'] == 512
-    assert records.get()['usage']['reported_tokens'] == 15
-    assert records.get()['usage']['attempted_dispatches'] == 1
-    assert records.messages()[-1]['source'] == 'proactive'
+    assert records.messages(proactive_session=not reply)[-1]['source'] == ('work_route' if reply else 'proactive')
     assert runner.session_cwd == workspace and runner.replay_shell
     assert sentinel.read_text() == '不应读取或修改'
 
 
-def test_daily_reply_and_settings_withdraw_only_proactive_notification(tmp_path, monkeypatch):
+def test_daily_reply_preserves_notification_and_pause_withdraws_it(tmp_path, monkeypatch):
     import asyncio
     from threading import Event
 
@@ -384,12 +416,8 @@ def test_daily_reply_and_settings_withdraw_only_proactive_notification(tmp_path,
         assert entered.wait(2)
         response = client.post('/daily-chat', headers=AUTH, json={'prompt': '我回来了'})
         assert response.status_code == 200
-        assert withdrawn.wait(2)
+        assert not withdrawn.is_set()
         assert response.json()['messages'][-1]['content'] == '继续聊。'
-        entered.clear()
-        withdrawn.clear()
-        client.portal.call(queue_notification)
-        assert entered.wait(2)
         assert client.put('/proactive-chat', headers=AUTH, json={'paused': True}).status_code == 200
         assert withdrawn.wait(2)
 
@@ -523,7 +551,7 @@ def test_suspend_withdraws_pending_proactive_notification_only(tmp_path, monkeyp
     monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'test')
 
     async def send(number, title, command):
-        is_proactive = command == 'daily-chat'
+        is_proactive = command == 'proactive-chat-open'
         (proactive_started if is_proactive else task_started).set()
         try:
             await asyncio.Event().wait()
@@ -879,15 +907,15 @@ def test_failed_desktop_notification_keeps_original_proactive_message_available(
         while '的桌面通知发送失败' not in caplog.text:
             assert monotonic() < deadline
             sleep(0.02)
-        history = client.get('/daily-chat').raise_for_status().json()
+        history = proactive_history(client)
         message, = history['messages']
         assert message['source'] == 'proactive' and message['content'] == '今天要不要聊聊模块划分？'
-        assert client.get(f'/daily-chat/{message["id"]}').raise_for_status().json() == message
-        assert notices == [('有一条新的日常消息', message['id'], 'daily-chat')]
+        assert client.get(f'/daily-chat/{message["id"]}').status_code == 404
+        assert notices == [('主动聊天有一条未读消息', history['session']['id'], 'proactive-chat-open')]
         status = history['status']
         assert status['sent_count'] == status['generated_count'] == status['usage']['attempted_dispatches'] == 1
     with TestClient(create_app(state, inbox, 'token', runner=runner), headers=AUTH) as client:
-        history = client.get('/daily-chat').raise_for_status().json()
+        history = proactive_history(client)
         assert history['messages'] == [message]
         assert history['status']['usage']['attempted_dispatches'] == 1
     assert len(calls) == len(notices) == 1
@@ -925,6 +953,9 @@ def test_memory_settings_preserve_unanswered_pause_until_user_sends_message(tmp_
             assert current['unanswered_count'] == 2
             assert current['last_user_at'] == before['last_user_at']
         client.post('/daily-chat', json={'prompt': '继续聊吧'}).raise_for_status()
+        assert client.get('/proactive-chat').json()['pause_reason'] == 'unanswered'
+        session_id = client.get('/proactive-chat/session').json()['id']
+        client.post(f'/proactive-chat/session/{session_id}', json={'prompt': '继续这个话题'}).raise_for_status()
         current = client.get('/proactive-chat').raise_for_status().json()
         assert current['pause_reason'] == 'none'
         assert current['unanswered_count'] == 0
@@ -998,3 +1029,288 @@ def test_proactive_scheduler_waits_for_current_overwrite_decision(tmp_path, monk
         retry_deferred = wait_until(lambda status: status['next_due_at'] != sent['next_due_at'])
         assert retry_deferred['generated_count'] == retry_deferred['sent_count'] == 1
         assert retry_deferred['usage']['attempted_dispatches'] == 1
+
+
+def test_workspace_chat_footer_shows_latest_reply_usage(tmp_path, monkeypatch):
+    from personal_ai.adapters.pi.profiles import ModelCatalog
+    from personal_ai.adapters.pi.runner import PiRunner, WorkerResult
+    from personal_ai.domain.usage import TokenUsage
+    from personal_ai.interfaces.cli import chat
+
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    catalog = ModelCatalog.model_validate({'default': 'fixture', 'models': {'fixture': {
+        'endpoint': 'fixture', 'base_url': 'https://fixture.example/v1', 'protocol': 'openai-completions',
+        'credential_env': 'DAILY_FIXTURE_API_KEY', 'model': 'fixture-model',
+        'context_window': 16000, 'max_output_tokens': 512,
+    }}})
+    monkeypatch.setenv('DAILY_FIXTURE_API_KEY', 'fixture')
+    monkeypatch.setenv('TERM', 'xterm')
+    results = iter([
+        WorkerResult(text='你好', tokens=42, tokens_partial=True, token_usage=TokenUsage(input=30, output=12)),
+        WorkerResult(text='很高兴见到你'),
+    ])
+
+    async def budget(self):
+        return ContextBudget(16000, 512)
+
+    async def run(self, prompt, on_dispatch):
+        on_dispatch()
+        return next(results)
+
+    monkeypatch.setattr(PiRunner, 'budget', budget)
+    monkeypatch.setattr(PiRunner, 'run', run)
+    prompts = iter(['你好', '介绍一下你自己', '/exit'])
+    statuses = []
+    footers = []
+
+    from contextlib import nullcontext
+    from time import sleep
+
+    class RecordingComposer(chat.Composer):
+        available = True
+        active = staticmethod(nullcontext)
+
+        def render(self, label):
+            pass
+
+        def key(self, timeout):
+            sleep(timeout)
+
+        def read_prompt(self, label, draft, candidates):
+            statuses.append(self.status)
+            footers.append(self.session_status)
+            return next(prompts)
+
+        def message(self, speaker, content, *, markdown):
+            pass
+
+    monkeypatch.setattr(chat, 'Composer', RecordingComposer)
+    runner = PiRunner(tmp_path, 'fixture', 'fixture-model', None)
+    app = create_app(tmp_path, inbox, 'token', runner=runner, model_catalog=catalog, interval=60)
+    with TestClient(app, headers=AUTH) as client:
+        def call_api(path, *, method='GET', body=None, timeout=None):
+            return client.request(method, path, json=body).raise_for_status().json()
+
+        chat.runtime_chat(call_api, workspace_chat=True)
+
+    assert footers[0].startswith('fixture-model 思考未知 · ')
+    assert footers[0].endswith(' · 新会话')
+    assert footers[1].endswith(' · 你好')
+    assert footers[2] == footers[1]
+    assert statuses == ['', 'Token 42（部分）', 'Token 未知']
+
+
+def test_delete_daily_chat_starts_fresh_after_restart(tmp_path):
+    state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+    state.mkdir()
+    inbox.mkdir()
+    calls = []
+
+    async def runner(prompt):
+        calls.append(prompt)
+        return '日常回复'
+
+    def app():
+        return create_app(state, inbox, 'token', runner=runner, context_budget=ContextBudget(20000, 1000), interval=60)
+
+    with TestClient(app()) as client:
+        sent = client.post('/daily-chat', headers=AUTH, json={'prompt': '旧聊天内容'}).raise_for_status().json()
+        message_id = sent['message_id']
+        assert client.delete('/daily-chat').status_code == 401
+        assert client.delete('/daily-chat', headers=AUTH).raise_for_status().json() == {'deleted': True}
+        assert client.get(f'/daily-chat/{message_id}', headers=AUTH).status_code == 404
+        assert client.get('/daily-chat', headers=AUTH).json()['messages'] == []
+        assert len(calls) == 1
+    with TestClient(app()) as client:
+        sent = client.post('/daily-chat', headers=AUTH, json={'prompt': '新聊天内容'}).raise_for_status().json()
+        assert sent['message_id'] > message_id
+        assert [row['content'] for row in sent['messages']] == ['新聊天内容', '日常回复']
+        assert '旧聊天内容' not in calls[-1]
+
+
+def test_daily_sessions_isolate_context_and_restore_archives_after_restart(tmp_path):
+    state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+    state.mkdir()
+    inbox.mkdir()
+    prompts = []
+
+    async def runner(prompt):
+        prompts.append(prompt)
+        return '测试回复'
+
+    def app():
+        return create_app(state, inbox, 'token', runner=runner, context_budget=ContextBudget(20000, 1000), interval=60)
+
+    with TestClient(app()) as client:
+        client.post('/daily-chat', headers=AUTH, json={'prompt': '第一段专用内容'}).raise_for_status()
+        client.put('/daily-chat/session', headers=AUTH, json={'action': 'archive'}).raise_for_status()
+        client.put('/daily-chat/session', headers=AUTH, json={'action': 'new'}).raise_for_status()
+        client.post('/daily-chat', headers=AUTH, json={'prompt': '第二段专用内容'}).raise_for_status()
+        assert '第一段专用内容' not in prompts[-1]
+
+    from personal_ai.persistence.database import Store
+    from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
+
+    records = ProactiveChatRecords(Store(state / 'tickets.sqlite3'))
+    first, = records.sessions(archived=True)
+    second, = records.sessions()
+    assert first['id'] != second['id']
+    with TestClient(app()) as client:
+        client.put('/daily-chat/session', headers=AUTH,
+                   json={'action': 'open', 'session_id': first['id']}).raise_for_status()
+        client.post('/daily-chat', headers=AUTH, json={'prompt': '继续第一段'}).raise_for_status()
+        assert '第一段专用内容' in prompts[-1] and '第二段专用内容' not in prompts[-1]
+        client.delete('/daily-chat', headers=AUTH).raise_for_status()
+        assert client.get('/daily-chat', headers=AUTH, params={'session_id': first['id']}).json()['messages'] == []
+    assert [row['id'] for row in records.sessions()] == [second['id']]
+    with records.store.session() as db:
+        assert db.execute('SELECT count(*) FROM daily_chat_messages WHERE session_id=?', (first['id'],)).fetchone()[0] == 0
+
+
+def test_daily_session_migration_keeps_only_visible_history(tmp_path):
+    from personal_ai.persistence.database import Store
+    from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
+
+    store = Store(tmp_path / 'legacy.sqlite3')
+    with store.session() as db:
+        db.executescript('''CREATE TABLE daily_chat_messages (
+            id INTEGER PRIMARY KEY, role TEXT NOT NULL, source TEXT NOT NULL,
+            content TEXT NOT NULL, created_at TEXT NOT NULL);
+            INSERT INTO daily_chat_messages VALUES (1,'user','user','旧版已隐藏','2026-12-07T08:00:00+00:00');
+            INSERT INTO daily_chat_messages VALUES (2,'user','user','旧版仍可见','2026-12-08T08:00:00+00:00');
+            CREATE TABLE proactive_chat_state (
+            id INTEGER PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
+            unanswered_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            hidden_through_message_id INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO proactive_chat_state VALUES (1,0,0,'2026-12-08T08:00:00+00:00',1);
+        ''')
+    records = ProactiveChatRecords(store)
+    active, = records.sessions()
+    assert [message['content'] for message in records.messages()] == ['旧版仍可见']
+    records.delete_conversation()
+    assert records.sessions() == [] and records.message(1) is None
+    with store.session() as db:
+        assert db.execute('SELECT id,session_id FROM daily_chat_messages').fetchall()[0][:] == (1, None)
+    assert ProactiveChatRecords(store).sessions() == []
+
+
+def test_daily_session_model_survives_restart_and_follows_replacement_api_order(tmp_path, monkeypatch):
+    from personal_ai.adapters.pi.profiles import ModelCatalog
+    from personal_ai.persistence.database import Store
+    from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
+
+    state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+    state.mkdir()
+    inbox.mkdir()
+    monkeypatch.setenv('FIXTURE_DAILY_SESSION_KEY', 'fixture')
+    calls = []
+
+    async def generate(records, selected, **kwargs):
+        calls.append(selected.model)
+        generation = records.reserve(source='reply')
+        return records.complete(generation, '日常回复')
+
+    monkeypatch.setattr('personal_ai.interfaces.http.api.generate_proactive_chat', generate)
+    model_ids = ['z-returned-first', 'a-returned-second']
+    queries = []
+
+    def fetch(url, protocol, key):
+        queries.append(url)
+        return dict.fromkeys(model_ids, {})
+
+    monkeypatch.setattr('personal_ai.interfaces.http.api.fetch_models', fetch)
+
+    def app(port):
+        profile = {'endpoint': 'relay', 'base_url': f'http://127.0.0.1:{port}/v1',
+                   'protocol': 'openai-completions', 'credential_env': 'FIXTURE_DAILY_SESSION_KEY',
+                   'context_window': 32000, 'max_output_tokens': 8192}
+        catalog = ModelCatalog.model_validate({'default': 'first', 'models': {
+            'first': profile | {'model': 'first-id'}, 'second': profile | {'model': 'second-id'}}})
+        return create_app(state, inbox, 'token', runner=catalog.runner(state, catalog.default, workspace=state),
+                          model_catalog=catalog, interval=60)
+
+    with TestClient(app(1), headers=AUTH) as client:
+        client.put('/daily-chat/model', json={'alias': 'second'}).raise_for_status()
+        client.post('/daily-chat', json={'prompt': '第一段会话'}).raise_for_status()
+        client.put('/daily-chat/session', json={'action': 'new'}).raise_for_status()
+        client.post('/daily-chat', json={'prompt': '第二段会话'}).raise_for_status()
+    assert calls == ['second-id', 'first-id']
+
+    records = ProactiveChatRecords(Store(state / 'tickets.sqlite3'))
+    second, first = records.sessions()
+
+    def reopen(client, session):
+        return client.put('/daily-chat/session', json={'action': 'open', 'session_id': session['id']})
+
+    with TestClient(app(1), headers=AUTH) as client:
+        assert reopen(client, first).raise_for_status().json()['model_selection']['alias'] == 'second'
+        assert reopen(client, second).raise_for_status().json()['model_selection']['alias'] == 'first'
+    assert queries == []
+    with TestClient(app(2), headers=AUTH) as client:
+        model_ids.clear()
+        assert reopen(client, first).status_code == 409
+        assert client.get('/daily-chat').json()['session_title'] == '第二段会话'
+        assert records.session_model(first['id'])['model'] == 'second-id'
+        model_ids.extend(['z-returned-first', 'a-returned-second'])
+        restored = reopen(client, first).raise_for_status().json()
+        assert restored['api_changed'] is True
+        assert restored['model_selection']['model'] == 'z-returned-first'
+        assert client.post('/daily-chat', json={'prompt': '继续第一段'}).raise_for_status().json()['model_alias'] == restored['model_selection']['alias']
+        assert reopen(client, first).raise_for_status().json()['api_changed'] is False
+    assert calls == ['second-id', 'first-id', 'z-returned-first']
+    assert queries == ['http://127.0.0.1:2/v1'] * 2
+
+
+def test_proactive_session_unread_context_disable_and_delete(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from personal_ai.persistence.database import Store
+    from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
+
+    state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+    state.mkdir()
+    inbox.mkdir()
+    start = datetime(2026, 12, 10, 8, tzinfo=timezone.utc)
+    now = [start]
+    records = ProactiveChatRecords(Store(state / 'tickets.sqlite3'), clock=lambda: now[0],
+                                   interval=lambda low, high: low)
+    records.user_activity(content='只允许留在总会话的测试标记')
+    records.configure(enabled=True)
+    session_id = records.proactive_session()['id']
+    for content in ('主动聊天第一条', '主动聊天第二条'):
+        now[0] += timedelta(hours=2)
+        last_message = records.complete(records.reserve(), content)
+    prompts = []
+
+    async def runner(prompt):
+        prompts.append(prompt)
+        return '可以聊工作感受。要执行工作，请回总会话。'
+
+    path = f'/proactive-chat/session/{session_id}'
+    with TestClient(create_app(state, inbox, 'token', runner=runner, interval=60,
+                              context_budget=ContextBudget(20000, 1000)), headers=AUTH) as client:
+        assert client.get('/proactive-chat/session').json() == {'id': session_id, 'unread': True}
+        assert client.get(f'/daily-chat?session_id={session_id}').status_code == 404
+        client.get(path).raise_for_status()
+        client.post('/daily-chat', json={'prompt': '总会话继续发言'}).raise_for_status()
+        assert client.get('/proactive-chat/session').json()['unread']
+        client.put(f'{path}/read/{last_message}').raise_for_status()
+        assert not client.get('/proactive-chat/session').json()['unread']
+        assert client.get('/proactive-chat').json()['pause_reason'] == 'unanswered'
+        client.put('/proactive-chat', json={'enabled': False}).raise_for_status()
+        client.post(path, json={'prompt': '帮我修改这个文件', 'workspace_routing': True}).raise_for_status()
+        assert client.get('/proactive-chat').json()['pause_reason'] == 'none'
+        assert '主动聊天第一条' in prompts[-1]
+        assert '只允许留在总会话的测试标记' not in prompts[-1]
+        assert 'route_work' not in prompts[-1]
+        assert '回总会话重新发送' in prompts[-1]
+        client.put('/proactive-chat', json={'enabled': True}).raise_for_status()
+        assert client.get('/proactive-chat/session').json() == {'id': session_id, 'unread': False}
+        client.delete(path).raise_for_status()
+        assert client.get('/proactive-chat').json()['enabled'] == 0
+        assert client.get(path).status_code == 404
+        assert client.get('/daily-chat').json()['messages'][0]['content'] == '只允许留在总会话的测试标记'
+        client.put('/proactive-chat', json={'enabled': True}).raise_for_status()
+        entry = client.get('/proactive-chat/session').json()
+        assert entry['id'] != session_id and not entry['unread']
+        assert client.get(f"/proactive-chat/session/{entry['id']}").json()['messages'] == []

@@ -519,6 +519,42 @@ def test_attention_lists_current_background_overwrite_without_showing_content(tm
         assert client.get('/attention', headers=AUTH).raise_for_status().json() == []
 
 
+@pytest.mark.parametrize('case', ['overwrite', 'initial_grant', 'resolved_failure', 'unresolved', 'cancelled'])
+def test_followup_uses_same_session_after_stopped_operation(tmp_path, case):
+    runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task = runtime.create_task('整理报告', model_call_limit=3)
+    session = runtime.create_session(task)
+    runtime.append_message(session, Message('user', '整理报告'))
+    if case == 'overwrite':
+        reason = 'overwrite_requires_explicit_authorization'
+        record = runtime.record_tool_call(
+            task, session, ToolCall('write-1', 'write', {'path': 'report.md'}), status='denied',
+            reason=reason, side_effect='none', edit_preview={'path': 'report.md', 'diff': '+ 新稿'})
+        runtime.finish(task, session, 'blocked', reason=reason)
+        assert runtime.append_followup(task, '改存新文件', max_turns=3) is None
+        assert runtime.reject_overwrite(task, record)
+    elif case == 'initial_grant':
+        runtime.finish(task, session, 'blocked', reason='permission_not_authorized')
+        assert runtime.append_followup(task, '继续读取', max_turns=3) is None
+        permission = PermissionBroker()
+        assert permission.authorize({'document.read'}, expires_at=datetime.now(timezone.utc) + timedelta(minutes=10))
+        runtime.set_permission(task, permission)
+    elif case in {'resolved_failure', 'unresolved'}:
+        record = runtime.record_tool_call(task, session, ToolCall('write-1', 'write', {'path': 'report.md'}),
+                                          status='dispatched', side_effect='filesystem')
+        assert runtime.reconcile_interrupted_tools(task, session)
+        if case == 'unresolved':
+            assert runtime.append_followup(task, '改存新文件', max_turns=3) is None
+            return
+        assert runtime.resolve_unknown_tool(task, 'failed', tool_record_id=record) == session
+        assert runtime.repeats_unknown_tool_call(task, ToolCall('write-2', 'write', {'path': 'report.md'}))
+    else:
+        runtime.finish(task, session, 'cancelled', reason='cancelled')
+    assert runtime.append_followup(task, '改为只列出关键结论', max_turns=3) == session
+    assert runtime.messages(session)[-1].content == '改为只列出关键结论'
+    assert len(runtime.attempts(task)) == 1
+
+
 def test_attention_lists_only_current_background_confirmation(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()
@@ -4479,7 +4515,7 @@ def test_management_proposal_confirmation_keeps_frozen_parameters(tmp_path):
         assert management.status(task_id, number)['status'] == 'authorized'
 
 
-def test_remote_skill_routes_cannot_install_or_inspect(tmp_path):
+def test_github_skill_routes_reject_unsupported_path_field(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()
     runner = PiRunner(tmp_path, 'fixture', 'fixture', None)
@@ -4487,7 +4523,9 @@ def test_remote_skill_routes_cannot_install_or_inspect(tmp_path):
         before = client.get('/skill-library').json()
         for path in ('/skill-library/github', '/skill-library/github/inspect'):
             response = client.post(path, json={'repository': 'owner/repo', 'path': 'skills/reader'})
-            assert response.status_code in {404, 405}, response.text
+            assert response.status_code == 422, response.text
+            assert any(error['loc'] == ['body', 'path'] and error['type'] == 'extra_forbidden'
+                       for error in response.json()['detail'])
         assert client.get('/skill-library').json() == before
 
 
@@ -4725,7 +4763,8 @@ def test_partial_reply_and_call_usage_commit_atomically(tmp_path):
     assert runtime.partial_response(task)['available'] is False
 
 
-def test_output_continuation_keeps_session_budget_and_assembles_only_after_completion(tmp_path):
+@pytest.mark.parametrize('instruction', [None, '继续写，后面只保留结论'])
+def test_output_continuation_keeps_session_budget_and_assembles_only_after_completion(tmp_path, instruction):
     runtime = RuntimeStore(Store(tmp_path / 'tickets.sqlite3'))
     task = runtime.create_task('完整导读', mode='interactive', model_call_limit=3, tool_call_limit=0, tool_proposal_limit=0)
     session = runtime.create_session(task)
@@ -4755,7 +4794,8 @@ def test_output_continuation_keeps_session_budget_and_assembles_only_after_compl
         for source, expected_status in ((first, 'output_limit'), (None, 'completed')):
             if source is None:
                 source = runtime.partial_response(task)['model_call_id']
-            response = client.post(route, headers=AUTH, params={'expected_model_call_id': source}).raise_for_status().json()
+            options = {'json': {'instruction': instruction}} if instruction else {}
+            response = client.post(route, headers=AUTH, params={'expected_model_call_id': source}, **options).raise_for_status().json()
             assert response['session_id'] == session
             deadline = monotonic() + 5
             while runtime.task(task)['status'] == 'running':
@@ -4782,8 +4822,73 @@ def test_output_continuation_keeps_session_budget_and_assembles_only_after_compl
     assert any(message.content == '第二段\n' for message in calls[1])
     for messages, prefix in zip(calls, (first_text, first_text + '第二段\n'), strict=True):
         assert messages[-1].name == 'output_continuation'
-        assert messages[-1].content.endswith(json.dumps(prefix[-160:], ensure_ascii=False))
+        boundary = json.dumps(prefix[-160:], ensure_ascii=False)
+        if instruction:
+            assert f'{boundary}\n用户对剩余正文的补充要求' in messages[-1].content
+            assert messages[-1].content.endswith(instruction)
+        else:
+            assert messages[-1].content.endswith(boundary)
     assert runtime.task(task)['tool_calls'] == runtime.task(task)['tool_proposals'] == 0
+
+
+@pytest.mark.parametrize('case', ['provider', 'web_denied', 'unknown_write', 'budget', 'revoked'])
+def test_existing_material_followup_reuses_context_without_tool_access(tmp_path, case):
+    runtime = RuntimeStore(Store(tmp_path / 'tickets.sqlite3'))
+    task = runtime.create_task('查找资料', model_call_limit=1 if case == 'budget' else 3)
+    session = runtime.create_session(task)
+    runtime.append_message(session, Message('user', '查找资料'))
+    runtime.append_message(session, Message('assistant', '已知事实 A'))
+    call = runtime.start_model_call(task, session, 1)
+    runtime.finish_model_call(call, status='failed', stop_reason='provider_connection', tokens=10)
+    if case == 'unknown_write':
+        record = runtime.record_tool_call(task, session, ToolCall('write-1', 'write', {'path': '稿件.md'}),
+                                          status='dispatched', side_effect='filesystem')
+        runtime.finish_tool_call(record, status='unknown', reason='tool_result_missing')
+    if case == 'revoked':
+        permission = PermissionBroker()
+        permission.revoke()
+        runtime.set_permission(task, permission)
+    status = 'blocked' if case == 'web_denied' else 'failed'
+    runtime.finish(task, session, status, reason='web_approval_not_granted' if case == 'web_denied' else 'provider_connection')
+    calls = []
+
+    class Adapter:
+        def bind_runtime(self, **binding):
+            assert binding['gateway'] is binding['policy'] is binding['permission'] is None
+
+        async def send(self, messages, tools):
+            calls.append(messages)
+            assert tools == ()
+            return ModelTurn(text='结论 A', tokens=11)
+
+    def forbidden_factory():
+        pytest.fail('只用已有资料的轮次不应创建工具网关或工具策略')
+
+    service = RuntimeService(runtime, Adapter, gateway_factory=forbidden_factory, policy_factory=forbidden_factory)
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    app = create_app(tmp_path, inbox, 'test-token', runtime_service=service, interval=0.01)
+    with TestClient(app) as client:
+        prompt = '继续，GitHub 连不上就用已有资料'
+        response = client.post(f'/runtime/tasks/{task}/followup', headers=AUTH,
+                               json={'prompt': prompt, 'existing_material_only': True})
+        if case in {'unknown_write', 'budget', 'revoked'}:
+            assert response.status_code == 409
+            assert runtime.task(task)['status'] == status
+            assert len(runtime.model_calls(task)) == 1
+            assert not calls
+            return
+        assert response.raise_for_status().json()['session_id'] == session
+        deadline = monotonic() + 5
+        while runtime.task(task)['status'] == 'running':
+            assert monotonic() < deadline
+            sleep(0.01)
+        assert runtime.task(task)['status'] == 'completed'
+    messages, = calls
+    assert any(message.content == '已知事实 A' for message in messages)
+    assert prompt in messages[-1].content
+    assert len(runtime.attempts(task)) == 1
+    assert [call['tokens'] for call in runtime.model_calls(task)] == [10, 11]
 
 
 @pytest.mark.parametrize('case', ['exhausted', 'missing', 'revoked', 'stale'])
@@ -4959,3 +5064,75 @@ def test_diagnosis_reports_current_unrecovered_write_denial(tmp_path, status, st
         assert denial_reason in diagnosis['next_action']
         assert f'runtime-trace {task}' in diagnosis['next_action']
     assert (runtime.call_trace(task), runtime.events(task)) == before
+
+
+def test_archive_and_delete_project_session(tmp_path):
+    from hashlib import sha256
+
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    db_path = tmp_path / 'runtime.sqlite3'
+    runtime = RuntimeStore(Store(db_path))
+    project = {'observation_scope': str(inbox), 'project_key': '项目甲', 'project_directory': str(tmp_path)}
+    task, session = runtime.create_submission('旧会话', 'Python 旧任务', system_messages=lambda _: (), **project)
+    other, other_session = runtime.create_submission('其他会话', 'Python 其他任务', system_messages=lambda _: (), **project)
+    runtime.mark_chat_detached(task)
+    route = f'/runtime/sessions/{session}'
+    params = {'project_key': '项目甲', 'q': 'Python'}
+    app = create_app(tmp_path, inbox, 'test-token', runtime_service=RuntimeService(runtime, lambda: None))
+    with TestClient(app) as client:
+        assert client.delete(route).status_code == 401
+        runtime.start_attempt(task, session)
+        assert client.delete(route, headers=AUTH).status_code == 409
+        runtime.complete_reply(task, session, '原项目结果', turn_detail={})
+        runtime.set_project_schedule(task, interval_seconds=60, due_at=1e12, repetitions=2)
+        assert client.delete(route, headers=AUTH).status_code == 409
+        runtime.remove_project_schedule(task)
+        assert any(row['task_id'] == task for row in client.get('/runtime/sessions/index', headers=AUTH, params=params).json())
+        assert client.put(route + '/archive?archived=true', headers=AUTH).raise_for_status().json() == {'archived': True}
+        assert client.get(route, headers=AUTH).raise_for_status().json()['archived']
+        assert [row['task_id'] for row in client.get('/runtime/sessions', headers=AUTH).json()] == [other]
+        assert [row['task_id'] for row in client.get('/runtime/sessions?archived=true', headers=AUTH).json()] == [task]
+        assert client.put(route + '/archive?archived=false', headers=AUTH).raise_for_status().json() == {'archived': False}
+        assert client.delete(route, headers=AUTH).raise_for_status().json() == {'deleted': True}
+        assert client.delete(route, headers=AUTH).status_code == 404
+        assert client.get(route, headers=AUTH).status_code == 404
+        assert client.get(f'/runtime/sessions/{other_session}', headers=AUTH).status_code == 200
+        assert [row['task_id'] for row in client.get('/runtime/sessions', headers=AUTH).json()] == [other]
+        for suffix in ('search', 'index'):
+            assert {row['task_id'] for row in client.get(f'/runtime/sessions/{suffix}', headers=AUTH, params=params).json()} == {other}
+    reopened = RuntimeStore(Store(db_path))
+    assert reopened.background_tasks() == []
+    assert [row['task_id'] for row in reopened.project_sessions(str(tmp_path))] == [other]
+    assert [row['task_id'] for row in reopened.interactive_sessions(project_digests=[sha256('项目甲'.encode()).hexdigest()])] == [other]
+    with reopened.store.session() as db:
+        assert db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task,)).fetchone() is None
+        assert db.execute('SELECT * FROM runtime_messages WHERE session_id=?', (session,)).fetchall() == []
+        assert db.execute('SELECT * FROM runtime_artifacts WHERE task_id=?', (task,)).fetchall() == []
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+    next_task, next_session = reopened.create_submission('下一个', '下一个', system_messages=lambda _: ())
+    assert next_task > other and next_session > other_session
+
+
+def test_session_picker_includes_all_visible_sessions_with_directory_metadata(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    visible = {}
+    for number in range(23):
+        directory = str(tmp_path / str(number % 2)) if number else None
+        task, session = runtime.create_submission('同名记录', '测试', system_messages=lambda _: (),
+                                                  project_directory=directory)
+        if number == 22:
+            runtime.finish(task, session, 'cancelled')
+            runtime.delete_interactive(task, session)
+        else:
+            visible[session] = directory
+    service = RuntimeService(runtime, lambda: None)
+    with TestClient(create_app(tmp_path, inbox, 'test-token', runtime_service=service)) as client:
+        assert client.get('/runtime/sessions?picker=true').status_code == 401
+        standard = client.get('/runtime/sessions', headers=AUTH).raise_for_status().json()
+        assert len(standard) == 20 and 'directory' not in standard[0]
+        grouped = client.get('/runtime/sessions?picker=true', headers=AUTH).raise_for_status().json()
+        assert {item['session_id']: item['directory'] for item in grouped} == visible
+        assert all(item['updated_at'] for item in grouped)

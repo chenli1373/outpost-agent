@@ -215,13 +215,17 @@ def test_pi_model_adapter_bridges_native_tool_policy_and_events(
                 await asyncio.wait_for(observing.wait(), 1)
                 return WorkerResult(text='整理完成', tokens=7)
 
+        progress = []
         adapter = PiModelAdapter(Runner(), tool_hook_timeout=0.01)
+        adapter.progress = progress.append
         adapter.bind_runtime(task_id=task_id, session_id=session_id, runtime=runtime,
                              policy=PolicyReview(allowed_roots=(tmp_path,)), permission=permission)
         failed = []
         adapter.bind_tool_hooks(RuntimeHooks({'after_tool_call': after_tool, 'after_tool_failure': failed.append}))
         result = await asyncio.wait_for(adapter.send([Message('user', '读取资料')], PI_TOOL_BINDINGS), 2)
         assert observed == [('call-1', 'failed' if is_error else 'ok')]
+        assert progress[0]['detail'] == ('notes.md' if start_before_review else str(tmp_path / 'notes.md'))
+        assert progress[1]['detail'] == str(tmp_path / 'notes.md')
         assert [(item['tool_call_id'], item['status']) for item in failed] == ([('call-1', 'failed')] if is_error else [])
         return result, runtime.events(task_id), runtime.messages(session_id)
 
@@ -2399,3 +2403,165 @@ def test_pi_native_tool_hook_cancels_and_allows_next_review(tmp_path, stop):
     assert second == {'allowed': True}
     assert [row['status'] for row in runtime.tool_calls(task_id)] == ['denied', 'dispatched']
     assert runtime.task(task_id)['tool_calls'] == 1
+
+
+@pytest.mark.parametrize('decision, batch', [
+    ('approve', False), ('approve', True), ('fetch_failed', True), ('decline', True), ('disconnect', False),
+    ('unattended', False), ('budget', True), ('interrupt_fetch', False),
+])
+def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch):
+    unattended = decision == 'unattended'
+    urls = ['https://example.com/', 'https://example.com/two?token=fixture#fragment'] if batch else ['https://example.com/']
+    approved = decision in {'approve', 'fetch_failed', 'interrupt_fetch'}
+
+    from personal_ai.domain.calls import ToolResult
+
+    async def run():
+        project = tmp_path / 'project'
+        project.mkdir()
+        runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+        if unattended:
+            runtime.project_permission_mode('unattended')
+        fetches = []
+        decisions = []
+        disconnect = asyncio.Event()
+        fetch_started = asyncio.Event()
+        submissions = []
+
+        class Gateway:
+            async def execute(self, call, binding):
+                assert binding.capability == 'network.read'
+                fetches.extend(call.arguments['urls'] if batch else [call.arguments['url']])
+                if decision == 'interrupt_fetch':
+                    fetch_started.set()
+                    await asyncio.Future()
+                return ToolResult('failed' if decision == 'fetch_failed' else 'ok', '网页内容')
+
+        class Runner:
+            async def run(self, prompt, on_dispatch=None, *, extra_env=None, on_event=None):
+                submissions.append(prompt)
+                if decision == 'interrupt_fetch' and len(submissions) == 2:
+                    assert '帮我看看这个网页' in prompt and '继续' in prompt
+                    return WorkerResult(text='续接了原任务。', tokens=12)
+                if unattended:
+                    assert 'web_fetch' not in extra_env['PERSONAL_AI_TOOL_NAMES'].split(',')
+                    return WorkerResult(text='没有公开网页可读。', tokens=12)
+                assert 'web_fetch' in extra_env['PERSONAL_AI_GRANTED_TOOL_NAMES'].split(',')
+                if not decisions:
+                    assert '直接提议调用 web_fetch' in prompt
+                    assert '入口页已覆盖时立即作答' in prompt
+                    assert '截断本身不构成继续读取的理由' in prompt
+                reader, writer = await asyncio.open_connection(
+                    extra_env['PERSONAL_AI_TOOL_HOST'], int(extra_env['PERSONAL_AI_TOOL_PORT']))
+                try:
+                    call_id = f'fetch-{len(submissions)}'
+                    request = {'id': 'bridge', 'tool_call_id': call_id, 'tool': 'web_fetch',
+                               'token': extra_env['PERSONAL_AI_MCP_TOKEN'],
+                               'arguments': {'urls': urls} if batch else {'url': urls[0]}}
+                    on_event({'type': 'tool_execution_start', 'toolName': 'web_fetch',
+                              'toolCallId': call_id, 'args': request['arguments']})
+                    writer.write((json.dumps(request) + '\n').encode())
+                    await writer.drain()
+                    if decision == 'disconnect':
+                        await disconnect.wait()
+                    else:
+                        response = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+                        assert 'result' in response, response
+                        decisions.append(response['result']['allowed'])
+                        on_event({'type': 'tool_execution_end', 'toolName': 'web_fetch', 'toolCallId': call_id,
+                                  'isError': not response['result']['allowed'] or decision == 'fetch_failed',
+                                  'result': {'content': [{'type': 'text', 'text': '网页内容'}]}})
+                        if decision == 'budget':
+                            assert response['result']['reason'] == 'tool_budget_exhausted'
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                if decision == 'disconnect':
+                    async with asyncio.timeout(2):
+                        while not runtime.tool_calls(task_id):
+                            await asyncio.sleep(0.01)
+                return WorkerResult(text='阅读结束。', tokens=12)
+
+        service = RuntimeService(runtime, lambda: PiModelAdapter(Runner()), gateway_factory=Gateway,
+                                 permission_factory=PermissionBroker, policy_factory=PolicyReview)
+        handle = await service.submit('帮我看看这个网页', project_path=project,
+                                      directory_trust=service.directory_identity(project),
+                                      tool_call_limit=1 if decision == 'budget' else len(urls))
+        task_id = handle.task_id
+        if unattended:
+            await service.wait(task_id)
+            assert fetches == [] and decisions == []
+            assert 'pending_web_approval' not in service.status(task_id)
+            return
+        if decision == 'budget':
+            await service.wait(task_id)
+            assert fetches == [] and decisions == [False]
+            assert runtime.task(task_id)['tool_calls'] == 0
+            assert 'pending_web_approval' not in service.status(task_id)
+            return
+
+        async with asyncio.timeout(5):
+            while 'pending_web_approval' not in (status := service.status(task_id, after=0)):
+                await asyncio.sleep(0.01)
+        pending = status['pending_web_approval']
+        assert pending['url'] == urls[0]
+        assert pending.get('urls', [pending['url']]) == urls
+        assert status['status'] == 'running'
+        assert status['permission']['state'] == 'declared'
+        assert fetches == [] and decisions == []
+        assert service.call_trace(task_id)['tool_calls'] == []
+        assert not await service.resolve_web_approval(task_id, '0' * 32, True)
+        if decision == 'disconnect':
+            disconnect.set()
+        else:
+            assert await service.resolve_web_approval(task_id, pending['id'], approved)
+        if decision == 'interrupt_fetch':
+            await asyncio.wait_for(fetch_started.wait(), timeout=5)
+            assert await service.interrupt(task_id)
+            assert service.status(task_id)['status'] == 'interrupted'
+            assert service.status(task_id)['pending_confirmation'] is None
+            record, = runtime.tool_calls(task_id)
+            assert (record['status'], record['side_effect']) == ('cancelled', 'none')
+            resumed = await service.followup(task_id, '继续', directory_trust=service.directory_identity(project))
+            assert resumed.session_id == handle.session_id
+            assert (await service.wait(task_id)).text == '续接了原任务。'
+            assert len(runtime.attempts(task_id)) == 1 and fetches == urls
+            return
+        result = await service.wait(task_id)
+        assert not await service.resolve_web_approval(task_id, pending['id'], True)
+        assert len(submissions) == 1
+        assert len(service.status(task_id)['attempts']) == 1
+        assert 'pending_web_approval' not in service.status(task_id)
+        if approved:
+            progress = [event for event in service.status(task_id, after=0)['progress'] if event['type'] == 'tool']
+            details = 'https://example.com/\nhttps://example.com/two?…' if batch else 'https://example.com/'
+            assert [(event['status'], event['detail']) for event in progress] == [
+                ('检查中', details), ('未完成' if decision == 'fetch_failed' else '完成', details)]
+            assert result.status == 'completed'
+            assert decisions == [True] and fetches == urls
+            assert runtime.task(task_id)['tool_calls'] == len(urls)
+            assert len(service.call_trace(task_id)['tool_calls']) == 1
+        else:
+            assert fetches == []
+            assert result.status == 'blocked'
+            assert service.status(task_id)['permission']['state'] == 'declared'
+            assert decisions == ([] if decision == 'disconnect' else [False])
+        if decision == 'decline':
+            resumed = await service.followup(task_id, '继续，给你权限',
+                                             directory_trust=service.directory_identity(project))
+            assert resumed.session_id == handle.session_id
+            async with asyncio.timeout(5):
+                while 'pending_web_approval' not in (status := service.status(task_id, after=0)):
+                    await asyncio.sleep(0.01)
+            new_request = status['pending_web_approval']
+            assert new_request['id'] != pending['id'] and new_request['url'] == pending['url']
+            assert '重新提出网页读取申请' in submissions[-1]
+            assert fetches == [] and status['permission']['state'] == 'declared'
+            assert not await service.resolve_web_approval(task_id, pending['id'], True)
+            assert await service.resolve_web_approval(task_id, new_request['id'], True)
+            assert (await service.wait(task_id)).status == 'completed'
+            assert fetches == urls and decisions == [False, True]
+            assert len(runtime.attempts(task_id)) == 1
+            assert runtime.task(task_id)['tool_calls'] == len(urls)
+
+    asyncio.run(run())

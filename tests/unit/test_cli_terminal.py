@@ -1,8 +1,11 @@
 from io import StringIO
 from contextlib import nullcontext
 import os
+import re
 import pty
 from threading import Thread
+
+from rich.cells import chop_cells
 
 from personal_ai.interfaces.cli import terminal
 
@@ -29,7 +32,7 @@ def test_composer_reads_fragmented_bracketed_paste_and_utf8_from_pty(monkeypatch
         composer = terminal.Composer()
         with composer.active():
             os.write(output.fileno(), b'\x1b[20')
-            writer = Thread(target=os.write, args=(output.fileno(), '0~第一行\n\x02\x1b[D第二行\x1b[201~\n'.encode()))
+            writer = Thread(target=os.write, args=(output.fileno(), '0~第一行\n\x02\x1b[D第二行\x1b[201~\n第三行\r'.encode()))
             # Force the first escape sequence to span two terminal reads.
             real_read = os.read
 
@@ -49,7 +52,9 @@ def test_composer_reads_fragmented_bracketed_paste_and_utf8_from_pty(monkeypatch
             else:
                 raise AssertionError('缺少提交键')
             writer.join(timeout=1)
-        assert composer.text == '第一行\n[D第二行'
+            os.write(output.fileno(), b'\x1b[1;3A\x1b[1;2D')
+            assert composer.key(0.2) == composer.key(0.2) == 'edit_queued'
+        assert composer.text == '第一行\n[D第二行\n第三行'
 
 
 def test_completion_hint_is_displayed_but_tab_inserts_only_skill_name(monkeypatch):
@@ -105,3 +110,454 @@ def test_live_reply_renders_latest_visible_markdown_beyond_first_screen(monkeypa
     assert '新行' in output and '粗体' in output
     assert '段首标记' not in output and '**' not in output and '|' not in output
     assert '\x1b[19;1H' in output and '\x1b[20;1H' in output
+
+
+def test_session_status_is_below_input_and_commands_are_not_echoed(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 12))))
+    composer = terminal.Composer()
+    composer.status = '就绪  ·  Token —'
+    composer.session_status = 'fixture-model high · ~/project · 当前会话'
+    monkeypatch.setattr(composer, 'key', lambda _: 'enter')
+    echoed = []
+    monkeypatch.setattr(composer, 'message', lambda speaker, text: echoed.append((speaker, text)))
+    for command in ('/resume', ' /model fixture', '/unknown', '$reader'):
+        assert composer.read_prompt('你 > ', command, lambda _: []) == command
+    output = capsys.readouterr().out
+    assert '\x1b[10;1H\x1b[2K就绪' in output
+    assert '\x1b[11;1H\x1b[2K你 > ' in output
+    assert '\x1b[12;1H\x1b[2Kfixture-model high · ~/project · 当前会话' in output
+    assert not echoed
+    assert composer.read_prompt('你 > ', '普通聊天', lambda _: []) == '普通聊天'
+    assert echoed == [('你 >', '普通聊天')]
+
+
+def test_mouse_scroll_history_and_back_to_bottom(monkeypatch):
+    stdout = StringIO()
+    size = os.terminal_size((64, 12))
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: size))
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    master, slave = pty.openpty()
+    with os.fdopen(master, 'rb', buffering=0) as mouse, os.fdopen(slave, 'rb', buffering=0) as keyboard:
+        monkeypatch.setattr(terminal.sys, 'stdin', keyboard)
+        composer = terminal.Composer()
+        composer.status = '工作中 · Esc 中断'
+        composer.palette_checked = True
+        composer.reset('保留草稿')
+        composer.render('› ')
+        with composer.active():
+            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
+            assert composer.key(0.2) is None and not composer.scroll_visible
+            composer.clear()
+            for index in range(12):
+                composer.message('', f'历史消息 {index}', markdown=True)
+            composer.render('› ')
+            stdout.truncate(0)
+            stdout.seek(0)
+
+            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
+            assert composer.key(0.2) is None and composer.scroll_visible
+            output = stdout.getvalue()
+            assert '\x1b[?1049h' in output and '历史消息 11' not in output
+            row, left, _ = composer.scroll_button
+            assert f'\x1b[{row};{left}H ↓ Back to bottom · esc ' in output
+            assert '保留草稿' in output
+            assert left == (size.columns - 1 - terminal.cell_len(terminal._BACK_TO_BOTTOM)) // 2 + 1
+
+            # A redraw during streaming preserves the history position.
+            anchor = composer.scroll_end
+            composer.clear()
+            composer.message('', '后台收到新消息', markdown=True)
+            composer.render('› ')
+            assert composer.scroll_visible and composer.scroll_end == anchor
+            os.write(mouse.fileno(), f'\x1b[<0;{left};{row}M'.encode())
+            assert composer.key(0.2) is None and not composer.scroll_visible
+
+            os.write(mouse.fileno(), b'\x1b[<64;8;3M\x1b')
+            assert composer.key(0.2) is None and composer.scroll_visible
+            assert composer.key(0.2) is None and not composer.scroll_visible
+            assert composer.text == '保留草稿'
+            os.write(mouse.fileno(), b'\x1b')
+            assert composer.key(0.2) == 'escape'
+
+            composer.approval_url = 'https://example.com'
+            composer.render('› ')
+            os.write(mouse.fileno(), b'\x1b[<64;8;3M\x1b')
+            assert composer.key(0.2) is None and not composer.scroll_visible
+            assert composer.key(0.2) == 'escape'
+        assert '\x1b[?1000l' in stdout.getvalue()
+
+
+def test_footer_renders_multiline_draft_as_real_lines(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((50, 12))))
+    composer = terminal.Composer()
+    composer.status = '生成中 · Token 24'
+    composer.session_status = 'model · ~/project · 当前会话'
+    composer.reset('第一段\n第二段')
+
+    composer.render('你 > ')
+
+    output = stdout.getvalue()
+    assert '\x1b[10;1H\x1b[2K你 > 第一段' in output
+    assert '\x1b[11;1H\x1b[2K     第二段' in output
+    assert '↵' not in output
+    assert output.endswith('\x1b[11;12H')
+
+    stdout.seek(0)
+    stdout.truncate()
+    draft = '开头\n' + '测试内容\n' * 12 + '最后一行'
+    composer.reset(draft)
+    composer.render('你 > ')
+    output = stdout.getvalue()
+    assert '开头' not in output
+    assert '生成中 · Token 24' in output
+    assert '最后一行' in output
+    assert output.endswith('\x1b[11;14H')
+    assert composer.text == draft
+
+
+def test_approval_panel_replaces_footer_until_closed(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    composer = terminal.Composer()
+    composer.status = 'Token 24'
+    composer.activity = '等待联网授权'
+    composer.session_status = '当前会话'
+    composer.preview = '正在查阅资料。'
+    composer.reset('保留这段草稿')
+    composer.approval_url = 'https://example.com/one\nhttps://example.com/two'
+    composer.render('› ')
+    output = stdout.getvalue()
+    assert output.index('正在查阅资料。') < output.index('等待授权')
+    assert all(text not in output for text in ('Token 24', '当前会话', '保留这段草稿'))
+    assert '允许读取 2 个公开网页？' in output and 'Enter 确认 · Esc 拒绝' in output
+    assert '1. 同意本任务联网 30 分钟' in output and '› 2. 拒绝' in output
+    rows = [line.strip() for line in re.split(r'\x1b\[\d+;1H\x1b\[2K', output)[1:]]
+    first_choice = next(i for i, line in enumerate(rows) if line.startswith('1. '))
+    assert rows[first_choice - 1] == rows[first_choice + 1] == ''
+    assert 'https://example.com/one' in output and 'https://example.com/two' in output
+
+    stdout.seek(0)
+    stdout.truncate()
+    composer.approval_url = ''
+    composer.render('› ')
+    output = stdout.getvalue()
+    assert output.startswith('\x1b8\r\x1b[J')
+    assert '等待授权' not in output and '保留这段草稿' in output
+    assert 'Token 24' in output and '当前会话' in output
+
+
+def test_question_mark_opens_inline_keymap_and_escape_closes_it(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    composer = terminal.Composer()
+    composer.status = '就绪 · Token —'
+    composer.session_status = '当前会话'
+    keys = iter([('text', '?'), None, 'escape', 'enter'])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+
+    assert composer.read_prompt('你 > ', '', lambda _: []) == ''
+    output = stdout.getvalue()
+    assert '快捷键' in output
+    assert 'Ctrl+J' in output
+    assert all(arrow not in output for arrow in '↑↓←→')
+    panel = output.split('快捷键', 1)[1]
+    assert output.rfind('就绪 · Token —', 0, output.index('快捷键')) != -1
+    assert '\x1b[22;1H\x1b[2K$' in panel
+    assert '\x1b[23;1H\x1b[2K你 > ' in panel
+    assert composer.handle_keymap(('text', '?'))
+    lines = composer.keymap_lines(79, 20)
+    heading, first, second = (line.plain for line in lines[1:4])
+    first_start = second_start = 0
+    for label, key1, key2, action1, action2 in (
+        ('输入与编辑', 'Enter', 'Ctrl+J', '发送', '换行'),
+        ('任务执行中', 'Enter', 'Tab', '补充本轮', '排到下轮'),
+        ('会话选择器', 'Enter', 'Esc', '打开会话', '返回'),
+        ('退出', 'Ctrl+C', 'Ctrl+D', '退出', '空草稿退出'),
+    ):
+        column = terminal.cell_len(heading[:heading.index(label)])
+        first_key = first.index(key1, first_start)
+        second_key = second.index(key2, second_start)
+        assert terminal.cell_len(first[:first_key]) == terminal.cell_len(second[:second_key]) == column
+        first_action = first.index(action1, first_key + len(key1))
+        second_action = second.index(action2, second_key + len(key2))
+        assert terminal.cell_len(first[:first_action]) == terminal.cell_len(second[:second_action])
+        first_start = first_action + len(action1)
+        second_start = second_action + len(action2)
+    composer.handle_keymap('escape')
+    assert 'Esc 关闭' in output
+    assert '\x1b[?1049' not in output
+    assert composer.keymap_offset is None
+    assert '?' not in output
+
+
+def test_keymap_keeps_question_marks_in_messages_and_paste(monkeypatch):
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    composer = terminal.Composer()
+    composer.status = '就绪'
+    monkeypatch.setattr(composer, 'message', lambda *_: None)
+    keys = iter([('text', '怎么用'), ('text', '?'), 'enter', 'paste_start', ('text', '?'), 'paste_end', 'enter'])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    assert composer.read_prompt('你 > ', '', lambda _: []) == '怎么用?'
+    assert composer.read_prompt('你 > ', '', lambda _: []) == '?'
+    assert composer.keymap_offset is None
+
+
+def test_codex_style_transcript_uses_hanging_indents_and_tool_colors(monkeypatch):
+    class TerminalOutput(StringIO):
+        def isatty(self):
+            return True
+
+    stdout = TerminalOutput()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((44, 16))))
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    monkeypatch.delenv('NO_COLOR', raising=False)
+    composer = terminal.Composer()
+    composer.background = (30, 30, 30)
+    composer.message('你', '第一行\n第二行')
+    composer.message('', '第一段 **粗体**\n\n第二段 `code`', markdown=True)
+    composer.tool_result('read', '完成', '已返回', 'notes.md')
+    composer.tool_result('bash', '未完成')
+    output = stdout.getvalue()
+    plain = terminal.Text.from_ansi(output).plain
+    assert '\x1b[48;2;66;66;66m' in output
+    assert '› 第一行' in plain and '\n  第二行' in plain
+    lines = [line.rstrip() for line in plain.splitlines()]
+    first = lines.index('• 第一段 粗体')
+    assert lines[first:first + 3] == ['• 第一段 粗体', '', '  第二段 code']
+    assert '运行 read notes.md · 已返回' in plain
+    assert '\x1b[2m运行 read' in output
+    assert '\x1b[31m运行失败' in output
+    assert '运行失败 bash' in plain
+
+
+def test_web_tool_activity_is_plain_dim_and_single_line(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(stdout, 'isatty', lambda: True)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((120, 24))))
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.delenv('NO_COLOR', raising=False)
+    composer = terminal.Composer()
+    urls = 'https://example.com/one\nhttps://example.com/two'
+    composer.tool_result('web_fetch', '完成', '返回 80 字符', urls)
+    composer.tool_result('bash', '完成', detail='git status --short')
+    ansi = stdout.getvalue()
+    assert '\x1b[2m读取网页' in ansi
+    assert all(not span.style.underline for span in terminal.Text.from_ansi(ansi).spans
+               if isinstance(span.style, terminal.Style))
+    assert terminal.Text.from_ansi(ansi).plain.splitlines() == [
+        '读取网页（2 个） https://example.com/one · https://example.com/two · 返回 80 字符',
+        '已运行 git status --short',
+    ]
+
+    stdout.seek(0)
+    stdout.truncate(0)
+    composer.active_tools['fetch'] = ('web_fetch', urls)
+    composer.draw_bottom(os.terminal_size((28, 12)), [terminal.Text('› ')])
+    preview = terminal.Text.from_ansi(stdout.getvalue()).plain
+    assert re.search(r'正在读取网页（2 个） https?[^\n]*…\n', preview)
+
+
+def test_transcript_markdown_indents_and_spaces_list_items(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    terminal.Composer().message('', '## 核对标题\n\n第一段 **粗体**，还有 `code`。\n\n'
+                                   '- 第一项\n- 第二项\n\n> 引用原文\n\n'
+                                   '```python,example\nprint(42)\n```\n\n检查结束。', markdown=True)
+    assert [line.rstrip() for line in stdout.getvalue().splitlines()][:11] == [
+        '• 核对标题', '', '  第一段 粗体，还有 code。', '', '  • 第一项', '', '  • 第二项', '',
+        '  > 引用原文', '', '  print(42)',
+    ]
+
+
+def test_transcript_wraps_wide_chinese_tables_without_losing_text(monkeypatch, capsys):
+    details = ('按提纲生成带目录、标题层级、页码、表格、页眉的正式文档。'
+               '比较并修改已有文档，保留修订记录和批注，再检查导出版式。')
+    markdown = ('## 办公技能\n\n| Skill | 用途 | 具体能帮你做的事 |\n|---|---|---|\n'
+                f'| `docx` | Word 文档读写与编辑 | {details} |\n'
+                '| `xlsx` | Excel 表格创建、编辑、分析 | 从零建表并验证公式。 |')
+    row_heights = {}
+    for width in (50, 100, 200):
+        monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((width, 24))))
+        composer = terminal.Composer()
+        composer.message('', markdown, markdown=True)
+        transcript = capsys.readouterr().out.splitlines()
+        start = next(index for index, line in enumerate(transcript) if 'docx' in line)
+        end = next(index for index, line in enumerate(transcript) if 'xlsx' in line)
+        assert transcript[0].strip() == '• 办公技能'
+        assert not transcript[end - 1].strip()
+        column = terminal.cell_len(transcript[start].split('按', 1)[0])
+        parts = [''.join(chop_cells(line, column)[1:]).strip() for line in transcript[start:end - 1]]
+        assert ''.join(parts) == details
+        rendered_width = max(terminal.cell_len(line) for line in transcript)
+        assert rendered_width < width
+        if width == 200:
+            assert rendered_width > 114
+        row_heights[width] = len(parts)
+    assert row_heights[50] > row_heights[100] > row_heights[200] == 1
+
+
+def test_transcript_keeps_short_tables_compact_on_wide_terminals(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((200, 24))))
+    composer = terminal.Composer()
+    composer.message('', '| Skill | 用途 |\n|---|---|\n| `pdf` | 读写 |', markdown=True)
+    transcript = capsys.readouterr().out.splitlines()
+    assert any(re.search(r'pdf +读写', line) for line in transcript)
+    assert max(terminal.cell_len(line) for line in transcript) < 24
+
+
+def test_pending_messages_show_above_prompt_without_becoming_history(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    composer = terminal.Composer()
+    composer.status = '工作中'
+    composer.pending_steers = ('这轮只给结论', '再补一张表')
+    composer.queued_messages = ('下一轮写文档', '再下一轮校对')
+    composer.render('› ')
+    screen = capsys.readouterr().out
+    assert screen.index('将在下一次工具调用后发送') < screen.index('这轮只给结论') < screen.index('再补一张表') < screen.index('排队中的后续消息')
+    assert screen.index('下一轮写文档') < screen.index('再下一轮校对') < screen.index('Shift+←') < screen.rindex('› ')
+    assert not composer.history and not composer.text
+
+
+def test_chat_footer_preserves_session_and_does_not_repeat_marker_when_draft_scrolls(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((40, 12))))
+    composer = terminal.Composer()
+    composer.command_input = True
+    composer.status = '就绪'
+    composer.session_status = 'deepseek-flash high · /home/user/very-long/path/project · 新会话'
+    composer.render('› ')
+    output = stdout.getvalue()
+    assert '› 输入你的问题或任务' in output
+    assert '…/project · 新会话' in output
+    assert composer.text == '' and output.endswith('\x1b[10;3H')
+
+    stdout.seek(0)
+    stdout.truncate()
+    composer.reset('第一行\n' + '中间\n' * 10 + '最后一行')
+    composer.render('› ')
+    output = stdout.getvalue()
+    assert '›' not in output and '第一行' not in output
+    assert '最后一行' in output and output.endswith('\x1b[10;11H')
+
+
+def test_activity_line_stays_above_input_and_session_metadata(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 12))))
+    composer = terminal.Composer()
+    composer.status = 'Token 24'
+    composer.activity = '等待授权'
+    composer.session_status = 'fixture-model · ~/project · 当前会话'
+    composer.render('你 > ')
+    output = capsys.readouterr().out
+    assert '\x1b[9;1H\x1b[2K• 等待授权' in output
+    assert '\x1b[10;1H\x1b[2KToken 24' in output
+    assert '\x1b[11;1H\x1b[2K你 > ' in output
+    assert '\x1b[12;1H\x1b[2Kfixture-model' in output
+
+
+def test_directory_trust_overlay_keeps_safe_selection_and_draft(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((50, 9))))
+    composer = terminal.Composer()
+    composer.status = 'Token 24'
+    composer.reset('保留草稿')
+    composer.cursor = 2
+    keys = iter(['paste_start', ('text', '1'), 'enter', 'paste_end', 'enter'])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+
+    assert composer.choose('是否信任此项目目录？', ['始终信任', '仅本次信任', '取消'], 2,
+                           details=['/workspace/project'], numbered=True) == 2
+    assert (composer.text, composer.cursor) == ('保留草稿', 2)
+    output = capsys.readouterr().out
+    assert '› 3. 取消' in output and '/workspace/project' in output
+    assert '1. 始终信任' in output and '2. 仅本次信任' in output and 'Esc 返回' in output
+    assert 'Token 24' not in output and '保留草稿' not in output
+
+
+def test_fetch_result_keeps_each_target_and_wraps_long_urls(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((42, 12))))
+    terminal.Composer().tool_result('web_fetch', '未完成', detail=(
+        'https://example.com/' + 'a' * 90 + '/end\nhttps://example.org/two'))
+    output = capsys.readouterr().out
+    assert '网页读取失败（2 个）' in output and '/end' in output
+    assert 'https://example.org/two' in output
+    assert all(terminal.cell_len(line) <= 42 for line in output.splitlines())
+
+
+def test_session_picker_keeps_selection_and_footer_at_different_sizes():
+    sessions = [{'session_id': index, 'directory': f'/workspace/{index // 2}/project-{index // 2}',
+                 'title': f'同步记录 {index} ' + '中文标题' * 8, 'status': 'completed',
+                 'updated_at': '2026-12-09T15:04:00+08:00'} for index in range(12)]
+    for width, height in [(120, 26), (60, 18), (38, 8), (24, 4), (20, 2)]:
+        lines, start = terminal.session_picker_lines(sessions, 9, 0, width, height,
+                                                       directory_label=lambda item: item['directory'],
+                                                       title='恢复会话', scope='所有项目')
+        assert len(lines) == height
+        assert all(line.cell_len <= width for line in lines)
+        assert start <= 9 and any('› 同步记录 9' in line.plain for line in lines)
+        if height >= 3:
+            assert lines[-1].plain.startswith('  ↑↓ 选择')
+        if width >= 60:
+            selected = next(index for index, line in enumerate(lines) if '› 同步记录 9' in line.plain)
+            assert '#9 · 已完成 · 2026-12-09' in lines[selected + 1].plain
+
+
+def test_approval_and_session_selection_use_the_same_full_row_background(monkeypatch):
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    monkeypatch.delenv('NO_COLOR', raising=False)
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(stdout, 'isatty', lambda: True)
+    size = os.terminal_size((64, 18))
+    for background in ((48, 10, 36), (250, 250, 250)):
+        composer = terminal.Composer()
+        composer.background = background
+        console, _, (panel, _) = composer.transcript_console(size.columns)
+        selection = console.get_style('cli.selection')
+        assert panel.bgcolor != selection.bgcolor and not selection.reverse
+        sessions = [{'session_id': 9, 'status': 'completed', 'title': '中文会话'}]
+        rows, _ = terminal.session_picker_lines(sessions, 0, 0, size.columns, size.lines,
+                                                 directory_label=lambda _: '/workspace',
+                                                 title='恢复会话', scope='所有项目')
+        console.print(*rows, sep='\n', end='', crop=False)
+        composer.render_choices(size, '是否信任此项目目录？', ['始终信任', '取消'], 1, numbered=True)
+        output = stdout.getvalue()
+        lines = [terminal.Text.from_ansi(line) for line in re.split(r'\n|\x1b\[\d+;1H\x1b\[2K', output)]
+        for label, width in [('› 中文会话', size.columns), ('› 2. 取消', size.columns - 1)]:
+            row = next(line for line in lines if label in line.plain)
+            assert row.cell_len == width
+            assert row.spans[-1].end == len(row.plain)
+            assert row.spans[-1].style.bgcolor == selection.bgcolor
+            assert all(not span.style.reverse for span in row.spans)
+        stdout.seek(0)
+        stdout.truncate(0)
+
+
+def test_chat_footer_fits_metrics_on_one_row(monkeypatch, capsys):
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((42, 16))))
+    composer = terminal.Composer()
+    composer.status = 'Token 12,800  ·  字符上下文剩 52%  ·  回合 4/8  ·  工具 2/4'
+    composer.session_status = 'deepseek high · ~/project · 任务会话'
+    composer.activity = '工作中（12 秒 · Esc 中断）'
+    composer.render('› ')
+    screen = capsys.readouterr().out
+    assert '工作中' in screen and 'Token 12,800  ·  字符上下文剩 52%' in screen
+    assert '回合 4/8' not in screen and '工具 2/4' not in screen
+    assert screen.index('工作中') < screen.index('Token 12,800') < screen.index('deepseek high')

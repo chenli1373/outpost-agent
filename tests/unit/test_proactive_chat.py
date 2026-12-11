@@ -68,7 +68,7 @@ def test_two_sent_messages_without_response_block_even_after_midnight(chat):
     assert records.reserve() is None
     clock[0] += timedelta(days=1)
     assert records.reserve() is None
-    records.user_activity()
+    records.user_activity(content='回来了', proactive_session=True)
     clock[0] += timedelta(hours=2)
     assert records.reserve() is not None
 
@@ -144,16 +144,16 @@ def test_background_chat_uses_fixed_history_and_measured_shared_budget(chat):
         calls.append(prompt)
         return '今天想聊什么？'
     first = asyncio.run(generate_proactive_chat(records, runner, model='test', budget=ContextBudget(20000, 1000)))
-    assert records.messages()[0]['source'] == 'proactive'
-    assert first == records.messages()[0]['id']
-    records.user_activity(content='聊架构')
-    asyncio.run(generate_proactive_chat(records, runner, model='test', budget=ContextBudget(20000, 1000), source='reply'))
+    assert records.messages(proactive_session=True)[0]['source'] == 'proactive'
+    assert first == records.messages(proactive_session=True)[0]['id']
+    records.user_activity(content='聊架构', proactive_session=True)
+    asyncio.run(generate_proactive_chat(records, runner, model='test', budget=ContextBudget(20000, 1000), source='reply', proactive_session=True))
     assert '聊架构' in calls[-1]
     assert '缺少依据时用「上次」' in calls[0]
     assert '缺少依据时用「上次」' not in calls[-1]
     assert records.get()['generated_count'] == 1
     assert records.store.automatic_usage()['used'] == 1
-    assert len(records.messages()) == 3
+    assert len(records.messages(proactive_session=True)) == 3
 
 
 def test_repeated_unanswered_proactive_message_is_charged_once_without_second_delivery(chat):
@@ -182,7 +182,7 @@ def test_repeated_unanswered_proactive_message_is_charged_once_without_second_de
 
     chat[1][0] += timedelta(hours=2)
     third = generate()
-    assert [message['id'] for message in records.messages()] == notifications == [first, third]
+    assert [message['id'] for message in records.messages(proactive_session=True)] == notifications == [first, third]
     assert records.get()['pause_reason'] == 'unanswered'
 
 
@@ -211,7 +211,7 @@ def test_notify_failure_keeps_committed_message(chat):
         raise OSError('notification unavailable')
     with pytest.raises(OSError):
         asyncio.run(generate_proactive_chat(records, runner, model='test', budget=ContextBudget(20000, 1000), notify=notify))
-    assert records.messages()[0]['content'] == '已保存'
+    assert records.messages(proactive_session=True)[0]['content'] == '已保存'
     assert records.get()['sent_count'] == 1
 
 
@@ -374,13 +374,15 @@ def test_user_activity_does_not_resume_manual_pause_after_unanswered_pause_is_di
         records.complete(generation, '你好')
         clock[0] += timedelta(hours=2)
     assert records.get()['pause_reason'] == 'unanswered'
-    records.user_activity()
+    records.user_activity(content='总会话消息')
+    assert records.get()['paused'] == 1
+    records.user_activity(content='主动聊天回复', proactive_session=True)
     assert records.get()['paused'] == 0
     assert records.get()['pause_reason'] == 'none'
 
 
 @pytest.mark.parametrize('previously_manual', [False, True])
-def test_resume_reports_unanswered_pause_until_user_activity(chat, previously_manual):
+def test_explicit_resume_clears_unanswered_pause(chat, previously_manual):
     records, clock = chat
     due(chat)
     for _ in range(2):
@@ -390,11 +392,7 @@ def test_resume_reports_unanswered_pause_until_user_activity(chat, previously_ma
         records.configure(paused=True)
 
     state = records.configure(paused=False)
-    assert (state['paused'], state['pause_reason']) == (1, 'unanswered')
-    assert state['unanswered_count'] == 2
-    assert not records.ready()
-    records.user_activity(content='继续聊')
-    state = records.get()
+    assert state['unanswered_count'] == 0
     assert (state['paused'], state['pause_reason']) == (0, 'none')
     assert not records.ready()
     clock[0] += timedelta(hours=2)
@@ -530,13 +528,13 @@ def test_daily_chat_continues_when_optional_memory_read_fails(chat, source, monk
     monkeypatch.setattr(memory, 'active_for', unavailable)
 
     async def runner(prompt):
-        assert '聊聊今天的工作' in prompt
+        assert ('聊聊今天的工作' in prompt) == (source == 'reply')
         assert '喜欢研究工具恢复' not in prompt
         return '继续日常聊天'
 
     asyncio.run(generate_proactive_chat(records, runner, model='test', memory=memory, source=source,
                                        budget=ContextBudget(20000, 1000)))
-    assert records.messages()[-1]['content'] == '继续日常聊天'
+    assert records.messages(proactive_session=source == 'proactive')[-1]['content'] == '继续日常聊天'
     assert records.get()['usage']['attempted_dispatches'] == 1
     assert '日常聊天记忆读取失败' in caplog.text
     assert 'private storage detail' not in caplog.text

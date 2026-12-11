@@ -210,7 +210,7 @@ def test_user_activity_withdraws_running_proactive_worker_but_preserves_task_not
         proactive = tuple(desktop.proactive_jobs)
         desktop.withdraw_proactive()
         await asyncio.gather(*proactive, return_exceptions=True)
-        assert workers['daily-chat'].stopped.is_set()
+        assert workers['proactive-chat-open'].stopped.is_set()
         assert not workers['runtime-show'].stopped.is_set()
         assert not desktop.proactive_jobs
         await desktop.close()
