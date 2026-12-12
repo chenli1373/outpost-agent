@@ -1278,7 +1278,7 @@ class RuntimeService:
         return True
 
     async def authorize(self, task_id, capabilities, *, expires_at, read_files=None, write_roots=None,
-                        initial=False, renew=False, skill_scripts=None):
+                        initial=False, renew=False, skill_scripts=None, office=False):
         if capabilities:
             with self.runtime.store.session() as db:
                 if self.runtime.store.active_multiturn_replay(db, task_id):
@@ -1303,8 +1303,14 @@ class RuntimeService:
                 session_id = self.runtime.latest_session(task_id)['id']
         elif task_id not in self._jobs:
             return False
-        if broker is None or (initial and broker.effective_state != 'declared'):
+        if broker is None:
             return False
+        if initial and broker.effective_state != 'declared':
+            # 已安装 Skill 默认可读包内资源。只有明确确认办公脚本时才追加执行权。
+            if not (office and broker.effective_state == 'authorized'
+                    and broker.capabilities == {'document.read'} and not broker.skill_scripts):
+                return False
+            expires_at = min(expires_at, broker.expires_at)
         if skill_scripts and self.runtime.task(task_id)['skill_scope'] != 'installed':
             raise ValueError('脚本授权仅适用于任务固定的已安装 Skill')
         before = replace(broker)
@@ -1321,20 +1327,41 @@ class RuntimeService:
                    (not Path(path).is_relative_to(bound) or Path(path).is_relative_to(state))
                    for path in (proposed.write_roots or ())):
                 raise ValueError('项目写入授权超出会话绑定范围')
-        if self.policy_factory is not None and read_files is not None and 'document.read' in proposed.capabilities:
+        if office:
+            if not self.policy_factory or not initial or not skill_scripts:
+                raise ValueError('办公授权需要固定的办公 Skill')
+            from ..runtime.office import EXTENSIONS
+            if read_files is None:
+                proposed.read_files = frozenset()
+            elif any(Path(name).suffix.lower() not in EXTENSIONS or protected_project_path(Path(name))
+                     for name in proposed.read_files):
+                raise ValueError('办公输入包含不支持的格式或受保护的路径')
+            else:
+                # 用户已逐项确认这些文件，沿用引用材料的目录和私有状态边界。
+                _, proposed, _ = self._add_references('', proposed, proposed.read_files, Path(bound) if bound else None)
+        if office or (self.policy_factory is not None and read_files is not None and 'document.read' in proposed.capabilities):
             policy = await self._task_policy(self.runtime.task(task_id), proposed, session_id=session_id)
             if broker != before or self.runtime.permission_broker(task_id) != before:
                 raise StateConflict('路径预检期间授权已变化，请重新核对当前权限')
-            for path in proposed.read_files:
+            if office:
+                if not policy.office_skill or policy.docker_sandbox is None:
+                    raise ValueError('请先使用 $pdf、$docx 或 $xlsx 启动已安装的办公 Skill 任务')
+                if not policy.docker_sandbox.office_image:
+                    raise ValueError('办公镜像未配置，请先运行 office/build.sh')
+            for path in proposed.read_files or ():
                 # 仅预检路径；不消耗工具预算，也不把文件读取作为授权的副作用。
                 decision = policy._read({'path': path})
                 if not decision.allowed:
                     guidance = ('请在提交任务时用 --reference 引用材料；--read-file 只收紧文件范围，不扩展可读目录。'
                                 if decision.reason == 'path_outside_authorized_roots' else '该路径仍受执行策略限制。')
                     raise ValueError(f'读取授权不可生效：{path}（{decision.reason}）。{guidance}')
+        if office:
+            proposed.capabilities = proposed.capabilities | {'document.read'}
+            proposed.read_files = proposed.read_files | frozenset(map(str, policy.skill_read_paths))
         self.runtime.set_permission(task_id, proposed, session_id=session_id,
                                     event_type='permission_renewed' if renew else 'permission_authorized')
         # The running adapter keeps a reference to the original broker.
+        broker.read_roots = proposed.read_roots
         broker.state, broker.capabilities, broker.expires_at, broker.read_files, broker.write_roots, broker.skill_scripts = (
             proposed.state, proposed.capabilities, proposed.expires_at, proposed.read_files, proposed.write_roots, proposed.skill_scripts,
         )

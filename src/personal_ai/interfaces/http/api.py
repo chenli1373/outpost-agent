@@ -594,6 +594,7 @@ class ProjectSkillBinding(BaseModel):
 
 
 class RuntimeAuthorization(BaseModel):
+    office: bool = Field(default=False, strict=True)
     skill_scripts: bool | None = Field(default=None, strict=True)
     renew: bool = Field(default=False, strict=True)
     initial: bool = Field(default=False, strict=True)
@@ -3396,6 +3397,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'read_files': request.read_files, 'write_roots': request.write_roots,
                 'skill_scripts': request.skill_scripts,
             }.items() if value is not None}
+            if request.office:
+                expected = ['shell.command'] + (['document.read'] if request.read_files else [])
+                if (not request.initial or request.capabilities != expected or not request.skill_scripts
+                        or request.write_roots is not None):
+                    raise HTTPException(422, '办公授权只支持固定脚本和逐项指定的输入文件')
+                scope['office'] = True
             if request.renew:
                 if request.initial:
                     raise HTTPException(422, '首次授权与续期不能同时请求')
@@ -3403,7 +3410,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.initial:
                 capability = request.capabilities[0] if len(request.capabilities) == 1 else None
                 valid_scope = (
-                    capability == 'document.read' and request.read_files is not None and request.write_roots is None
+                    request.office or capability == 'document.read' and request.read_files is not None and request.write_roots is None
                     or capability in {'artifact.edit', 'artifact.write'} and request.write_roots is not None
                     and request.read_files is None
                     or capability == 'shell.command' and not (set(scope) - {'skill_scripts'})

@@ -61,9 +61,34 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 输入 `/sandbox` 可查看当前状态和空闲倒计时。启动 Outpost 时默认加载沙箱配置，显示「待命」。启动、查看状态、普通聊天、文件工具和联网工具都不会连接 Docker。待命状态不代表本机环境已通过检查。
 
-当前接入的是经授权的 `pwd` 和 `printf`。首条命令通过审查并排到执行名额后，Outpost 才连接本机 Docker，在断网的 gVisor 容器内执行。容器里的 `/work` 是临时工作目录。同一轮内可复用容器，每条命令结束后重新计时。连续空闲 60 秒就删除容器，随后需要时用同一工作目录重建。等待联网审批、轮次结束、取消或超时时会提前释放。轮次结束会清理临时目录。镜像和共享 Docker 服务保留。
+基础命令 `pwd`、`printf` 和已适配的办公 Skill 脚本通过授权后可在沙箱中执行。首条命令通过审查并排到执行名额后，Outpost 才连接本机 Docker，在断网的 gVisor 容器内执行。容器里的 `/work` 是临时工作目录。同一轮内可复用容器，每条命令结束后重新计时。连续空闲 60 秒就删除容器，随后需要时用同一工作目录重建。等待联网审批、轮次结束、取消或超时时会提前释放。轮次结束会清理临时目录。镜像和共享 Docker 服务保留。
 
 执行需要本机 `/usr/bin/docker`、可访问的 `/var/run/docker.sock`、已注册的 `outpost-gvisor` 运行时和本地镜像。启用套接字激活的系统可在首次使用时唤醒 Docker。默认镜像为已验证的 Linux amd64 版 `node:20-alpine`，固定 ID 为 `sha256:11cedc39e663e7c5d5cb9cc77a461a0d2adc25537b94e6831a6108f09cb2001b`。其他部署可在 `.env` 设置 `OUTPOST_SANDBOX_IMAGE_ID`，填写已验证本地镜像的完整 `sha256:` ID。Outpost 不会自动拉取镜像或请求 sudo。环境不可用时命令会报错，禁止转到宿主机执行，聊天仍可继续。
+
+### PDF、Word 和 Excel
+
+首次部署在安装目录执行以下两步。构建需要联网下载依赖，文档处理时容器断网。将第二行的路径替换为本机已有的 Skill 来源目录，其中应有 `pdf`、`docx` 和 `xlsx` 三个子目录及各自的 `SKILL.md`、`LICENSE.txt` 和 `scripts/`。Excel 包需包含 `scripts/recalc.py` 及配套的 `office/`。
+
+```bash
+./office/build.sh
+.venv/bin/python office/prepare.py ~/.codex/skills
+```
+
+构建脚本将本地镜像 ID 写入 `office/.image-id`。可在 `.env` 中通过 `OUTPOST_OFFICE_IMAGE_ID` 指向已验证的同构镜像。适配器在 `office/.skills/` 生成中文入口，保留上游说明、许可证和脚本，已有目录不会被覆盖。本地包和镜像 ID 不随 Git 分发。重启 Outpost 后用 `/skills` 查看，首次使用须确认导入。若同名 Skill 已安装，先核对来源，原版本不会被静默替换。
+
+例如，启动 Outpost 后按以下顺序操作。
+
+1. 输入 `$xlsx 将本月表格 B2 改为 7，保留 B3 的公式并核对结果应为 14，输出核对版.xlsx`，确认导入。
+2. 输入 `/authorize office "本月 表格.xlsx"`，核对将交给当前任务的文件和模型可见范围后确认。相对路径按启动目录解析，多个文件逐项列出。新建文件无需输入材料，直接用 `/authorize office`。
+3. 输入「继续执行刚才的任务」。用 `/artifacts` 查看脚本交付包，用 `/export 编号` 导出 ZIP。原件保持不变。
+
+| 调用 | 常用操作 |
+| --- | --- |
+| `$pdf` | 生成中文 PDF、提取文本和表格、扫描件 OCR、按页合并、拆分和旋转 |
+| `$docx` | 新建报告、填充模板、替换同一格式片段内的文字、追加表格并生成 PDF 预览 |
+| `$xlsx` | 编辑单元格、公式重算与预期值核对、柱状图、CSV 和表格去重及分组汇总 |
+
+每次调用固定一个 Skill 版本。Pi 通过已有的 `bash` 运行包内脚本。只读副本在 `/inputs`，中间文件在 `/work`，交付到 `/outputs` 的 PDF、DOCX、XLSX 归档为 ZIP。输入最多 32 个文件、合计 32 MiB，交付最多 256 个文件、合计 32 MiB。脚本输出和获准材料内容可能进入当前模型上下文。处理机密文件前请核对模型端点。使用普通 Office 文档，避免带宏、签名、嵌入对象或外部工作簿链接的文件。汇总模式只提取数据，交付前需核对关键数字和预览排版。
 
 ## 本地配置与数据
 

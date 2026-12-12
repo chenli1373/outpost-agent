@@ -17,6 +17,7 @@ class ToolDecision:
     edit_snapshot: bytes | None = None
     shell_argv: tuple[str, ...] | None = None
     read_snapshot: bytes | None = None
+    office_argv: tuple[str, ...] | None = None
 
 
 def protected_project_path(path):

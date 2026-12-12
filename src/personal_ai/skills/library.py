@@ -638,6 +638,11 @@ class SkillLibrary:
                 if item['alias'] in project_aliases:
                     item['install_alias'] = 'personal-' + sha256(os.fsencode(item['directory'])).hexdigest()
             sources.extend(personal)
+        # 本地适配包与普通外部 Skill 采用相同的首次导入、快照和授权流程。
+        office = Path(__file__).resolve().parents[3] / 'office/.skills'
+        seen = {item['alias'] for item in sources}
+        sources.extend(item for item in self._discover_source_root(office, 'local-source', issues=issues)
+                       if item['alias'] not in seen and 'install_alias' not in item)
         return sources
 
     @staticmethod

@@ -65,7 +65,7 @@ class PolicyReview:
         self.private_roots = tuple(Path(root).resolve() for root in self.private_roots)
 
     def review(self, call: ToolCall, binding: PiToolBinding, *, require_existing_read=False,
-               approved_overwrite=None, verified_skill_resource=False) -> ToolDecision:
+               approved_overwrite=None, verified_skill_resource=False, recheck=False) -> ToolDecision:
         arguments = call.arguments
         replay_digests = self.replay_read_digests
         if replay_digests is not None:
@@ -161,7 +161,7 @@ class PolicyReview:
                 and Path(arguments['path']) not in self.replay_write_results
                 and not Path(arguments['path']).exists()):
             return ToolDecision(False, 'read_target_missing')
-        return self._reserve_call(decision)
+        return decision if recheck else self._reserve_call(decision)
 
     def _reserve_call(self, decision):
         if self.max_tool_calls is not None:
@@ -200,6 +200,10 @@ class PolicyReview:
             return ToolDecision(False, 'protected_read_path')
         return ToolDecision(True)
 
+    @property
+    def office_skill(self):
+        return self.skill_root is not None and self.skill_root / 'outpost-office-v1' in self.skill_read_paths
+
     def _bash(self, arguments):
         command = arguments.get('command')
         if not isinstance(command, str) or not command.strip():
@@ -208,7 +212,26 @@ class PolicyReview:
             tokens = shlex.split(command)
         except ValueError:
             return ToolDecision(False, 'invalid_command_arguments')
+        if (self.docker_sandbox and arguments.get('timeout', 30) > 120
+                and (self.office_skill or tokens and tokens[0] in self.allowed_commands)):
+            return ToolDecision(False, 'sandbox_timeout_exceeds_120_seconds')
         if not tokens or tokens[0] not in self.allowed_commands:
+            if self.office_skill:
+                if self.docker_sandbox is None:
+                    return ToolDecision(False, 'office_sandbox_unavailable')
+                if (len(tokens) < 2 or tokens[0] not in ('python', 'python3', 'node')
+                        or any('\x00' in token for token in tokens)):
+                    return ToolDecision(False, 'office_requires_packaged_script')
+                script = Path(tokens[1])
+                if not script.is_absolute():
+                    script = self.skill_root / script
+                if (not script.is_relative_to(self.skill_root / 'scripts') or script not in self.skill_read_paths
+                        or '..' in script.parts or script.suffix not in (
+                            ('.js', '.mjs', '.cjs') if tokens[0] == 'node' else ('.py',))):
+                    return ToolDecision(False, 'office_requires_packaged_script')
+                relative = script.relative_to(self.skill_root)
+                executable = '/usr/bin/node' if tokens[0] == 'node' else '/opt/venv/bin/python'
+                return ToolDecision(True, office_argv=(executable, f'/inputs/skill/{relative}', *tokens[2:]))
             if self.skill_shell is None:
                 return ToolDecision(False, 'command_not_authorized')
             try:

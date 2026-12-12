@@ -32,6 +32,7 @@ from ...persistence.repositories.runtime import RuntimeStore
 from ...policy.permissions import WEB_FETCH_ONCE, ToolDecision
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
+from ...runtime.office import OfficeInputs, freeze_delivery, input_name, material_paths
 from ...runtime.context.summary import SUMMARY_PREFIX
 from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
@@ -90,7 +91,8 @@ class PiModelAdapter:
         self._permission: PermissionBroker | None = None
         self._model_call_id = None
         self._pi_tool_records = {}
-        self._sandbox_approvals = set()
+        self._sandbox_approvals = {}
+        self._office_inputs = None
         self._sandbox_turn = None
         self._pi_tool_arguments = {}
         self._web_progress_targets = {}
@@ -155,6 +157,9 @@ class PiModelAdapter:
             return
         shell = self._prepare_skill_shell()
         if shell is None:
+            if (self._policy and self._policy.office_skill and self._permission.skill_scripts
+                    and self._before_script_dispatch is not None):
+                await self._before_script_dispatch()
             return
         from ...artifacts.script_environment import ScriptEnvironmentError
         from ...persistence.database import StateConflict
@@ -350,6 +355,7 @@ class PiModelAdapter:
             self._pending_rebuild_observation = None
             self._denied_pi_calls.clear()
             self._sandbox_approvals.clear()
+            self._office_inputs = None
             if self._sandbox_turn is not None:
                 sandbox_turn, self._sandbox_turn = self._sandbox_turn, None
                 try:
@@ -401,6 +407,8 @@ class PiModelAdapter:
         if policy is None:
             return None
         policy.skill_shell = None
+        if policy.office_skill:
+            return None
         if (permission is None or permission.effective_state != 'authorized' or not permission.skill_scripts
                 or policy.skill_root is None or self.runner.session_cwd is None):
             return None
@@ -481,6 +489,13 @@ class PiModelAdapter:
                 guidance += f' 当前 Skill 调用正文的绝对路径是 {path}。'
 
         shell = self._prepare_skill_shell()
+        if self._policy and self._policy.office_skill and permission.skill_scripts and 'bash' in names:
+            mapping = {path: '/inputs/' + input_name(i, path)
+                       for i, path in enumerate(material_paths(self._policy, permission), 1)}
+            guidance += (' 本轮办公脚本在离线容器中运行。通过 bash 调用 python scripts/outpost.py 加单个 JSON 参数，'
+                         '也可运行已安装包的配套脚本。只读输入映射为 ' + json.dumps(mapping, ensure_ascii=False)
+                         + '。中间文件写 /work，交付到 /outputs 的 PDF、DOCX、XLSX 会冻结为 ZIP。'
+                         '只报告实际完成的检查，不能将渲染成功当作人工验版通过。')
         if shell is not None and 'bash' in names:
             guidance += (f' 当前已授权本 Skill 的隔离脚本执行，可使用 node、python3 或 python 加包内脚本路径；脚本相对路径以固定 Skill 根目录为基准，亦可使用绝对路径。'
                          f'脚本工作目录是 {shell.workspace}，输入输出参数中的相对路径以此为基准，中间文件和生成文件放在这里；'
@@ -940,7 +955,7 @@ class PiModelAdapter:
         decision = self._policy.review(call, binding, require_existing_read=name == 'read',
                                        verified_skill_resource=verified_skill_resource,
                                        **({'approved_overwrite': overwrite} if overwrite else {}))
-        if decision.shell_argv is not None and not self._permission.skill_scripts:
+        if (decision.shell_argv or decision.office_argv) and not self._permission.skill_scripts:
             return self._deny(call, 'skill_script_not_authorized')
         if not decision.allowed:
             if self._permission.unattended and decision.reason == 'overwrite_requires_explicit_authorization':
@@ -968,6 +983,18 @@ class PiModelAdapter:
                 if decision.edit_preview:
                     project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
         script_environment = script_workspace = script_inputs = None
+        if decision.office_argv:
+            if not self._policy.docker_sandbox.office_image:
+                return self._deny(call, '办公镜像未配置，请先运行 office/build.sh')
+            try:
+                if self._office_inputs is None:
+                    self._office_inputs = OfficeInputs.capture(
+                        self._policy, self._permission, self._turn_registry.get('read'))
+            except (ValueError, OSError, SandboxError) as error:
+                return self._deny(call, f'办公材料准备失败：{error}')
+            script_inputs = self._office_inputs.snapshot
+            script_environment = {'office_image': self._policy.docker_sandbox.office_image,
+                                  'skill_digest': self._office_inputs.package.digest}
         if decision.shell_argv is not None:
             if self._script_binding is None:
                 return self._deny(call, 'script_environment_not_prepared')
@@ -1053,38 +1080,56 @@ class PiModelAdapter:
                 self._pi_replay_paths[call.id] = replay_path
             return {'allowed': True, 'read_snapshot_path' if name == 'read' else 'write_replay_path': replay_path}
         if name == 'bash' and decision.shell_argv is None and self._policy.docker_sandbox is not None:
-            self._sandbox_approvals.add(call.id)
+            self._sandbox_approvals[call.id] = decision.office_argv
             return {'allowed': True, 'docker_sandbox': True}
         return {'allowed': True, **({'shell_argv': decision.shell_argv} if decision.shell_argv is not None else {})}
 
     async def _execute_sandbox_command(self, call_id):
         if not isinstance(call_id, str) or call_id not in self._sandbox_approvals:
             return {'allowed': False, 'reason': '缺少本次沙箱命令的审查记录'}
-        self._sandbox_approvals.remove(call_id)
+        office_argv = self._sandbox_approvals.pop(call_id)
+        inputs = self._office_inputs if office_argv else None
         arguments = self._pi_tool_arguments[call_id]
         call = ToolCall(call_id, 'bash', arguments)
         binding = self._turn_registry.get('bash')
 
         def authorized():
-            decision = self._policy.review(call, binding)
+            # 复核当前命令范围，避免每次排队和交付检查都消耗一个工具名额。
+            decision = self._policy.review(call, binding, recheck=True)
             return (self._permission.review(call, binding).allowed and decision.allowed
-                    and decision.shell_argv is None)
+                    and decision.shell_argv is None and decision.office_argv == office_argv
+                    and (not office_argv or inputs is not None and inputs.authorized(
+                        self._policy, self._permission, self._turn_registry.get('read'))))
+
+        def collect(directory):
+            target = Path(self._tool_input_files.enter_context(
+                TemporaryDirectory(prefix='office-output-', dir=self.runner.state)))
+            manifest = freeze_delivery(directory, target)
+            if manifest:
+                self._script_output_roots[call_id] = target
 
         sandbox = self._policy.docker_sandbox
         if self._sandbox_turn is None:
-            self._sandbox_turn = DockerSandboxTurn(sandbox, self.runner.state)
+            self._sandbox_turn = DockerSandboxTurn(sandbox, self.runner.state, office_inputs=inputs)
         try:
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(180 if office_argv else 90):
+                if office_argv and self._sandbox_turn.office_inputs is None:
+                    await self._sandbox_turn.use_office(inputs)
+                image = sandbox.office_image if self._sandbox_turn.office_inputs is not None else sandbox.image
                 result = await self._sandbox_turn.run(
-                    shlex.split(arguments['command']), timeout=arguments.get('timeout', 30), authorize=authorized,
+                    office_argv or shlex.split(arguments['command']), timeout=arguments.get('timeout', 30),
+                    authorize=authorized, collect=collect if office_argv else None,
                     on_started=lambda: self._event('docker_sandbox_command',
-                                                  {'tool_call_id': call_id, 'image': sandbox.image}),
+                                                  {'tool_call_id': call_id, 'image': image}),
                 )
         except TimeoutError:
             return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
         except (OSError, SandboxError) as error:
             self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
-            return {'allowed': True, 'status': 'failed', 'text': 'Docker 任务沙箱无法执行，请检查本机沙箱配置'}
+            message = 'Docker 任务沙箱无法执行，请检查本机沙箱配置'
+            if office_argv:
+                message = '办公沙箱执行或交付校验失败，未交付本次结果。请检查镜像、输入权限及输出格式。'
+            return {'allowed': True, 'status': 'failed', 'text': message}
         text = result.output
         if result.truncated:
             text += '\n［命令输出已截断］'

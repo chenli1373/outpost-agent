@@ -207,7 +207,7 @@ _COMMANDS = {
     '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认周报或研究项目的长期偏好',
     '/learn': '用 /learn <长期要求> 提交项目周报 Skill 修订',
     '/resolve': '查看待确认的工具结果并记录处理决定',
-    '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash 或 web_fetch；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
+    '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash 或 web_fetch；办公脚本：/authorize office [文件…]；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
     '/skill-manage': '核对并授权安装操作：local / list / detail；approve 确认提案，status 查询，run 执行已授权任务',
     '/retry': '确认后重新执行当前受阻任务',
     '/approve': '查看覆盖文件的预览并决定是否批准本次操作',
@@ -1068,16 +1068,34 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print('续期已保存；任务尚未重新执行。可继续追问，受阻任务可用 /retry。')
             return
         binding = next((item for item in (*PI_TOOL_BINDINGS, WEB_FETCH_TOOL) if item.pi_name == tool), None)
-        script_request = tool == 'bash' and raw_path.strip() == 'scripts'
+        office = tool == 'office'
+        if office:
+            binding = next(item for item in PI_TOOL_BINDINGS if item.pi_name == 'bash')
+        script_request = office or tool == 'bash' and raw_path.strip() == 'scripts'
         if binding is None or (not script_request and bool(raw_path.strip()) != (tool not in {'bash', 'web_fetch'})):
             print(_COMMANDS['/authorize'])
             return
-        if call_api(path)['permission']['state'] != 'declared':
+        if not office and call_api(path)['permission']['state'] != 'declared':
             print('当前任务已处理首次授权。用 /permissions 查看授权状态。')
             return
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0)
         body = {'initial': True, 'capabilities': [binding.capability], 'expires_at': expires_at.isoformat()}
-        if tool == 'bash':
+        if office:
+            try:
+                base = Path(directory_project) if directory_project else Path.cwd()
+                files = [(base / Path(name).expanduser()).resolve(strict=True) for name in shell_split(raw_path)]
+                if len(files) > 32 or not all(path.is_file() for path in files):
+                    raise ValueError
+            except (OSError, ValueError, RuntimeError):
+                print('请逐项指定最多 32 个文件，含空格的路径用引号包住。')
+                return
+            body.update(office=True, skill_scripts=True)
+            scope = '固定办公 Skill 的断网脚本及基础命令。产物另存，脚本输出和授权文件内容可能进入当前模型上下文。'
+            if files:
+                body['capabilities'].append('document.read')
+                body['read_files'] = list(dict.fromkeys(map(str, files)))
+                scope += '\n只读材料\n' + '\n'.join(body['read_files'])
+        elif tool == 'bash':
             scope = '工作区内通过策略审查的命令（' + '、'.join(sorted(RUNTIME_SHELL_COMMANDS)) + '）'
             if script_request:
                 body['skill_scripts'] = True

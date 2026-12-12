@@ -32,7 +32,8 @@ class SandboxResult:
 class DockerSandbox:
     """一个 Runtime 共用一个队列。执行阶段退出时释放名额和容器。"""
 
-    def __init__(self, image: str, *, state: Path):
+    def __init__(self, image: str, *, state: Path, office_image: str | None = None):
+        self.office_image = office_image
         self._status = 'standby'
         self._deadline = None
         self.image = image
@@ -43,7 +44,13 @@ class DockerSandbox:
 
     @classmethod
     def from_environment(cls, *, state: Path):
-        return cls(os.environ.get('OUTPOST_SANDBOX_IMAGE_ID') or DEFAULT_IMAGE_ID, state=state)
+        office = os.environ.get('OUTPOST_OFFICE_IMAGE_ID')
+        if not office:
+            try:
+                office = (Path(__file__).resolve().parents[3] / 'office/.image-id').read_text('ascii').strip()
+            except (OSError, UnicodeError):
+                office = None
+        return cls(os.environ.get('OUTPOST_SANDBOX_IMAGE_ID') or DEFAULT_IMAGE_ID, state=state, office_image=office)
 
     def status(self):
         remaining = None
@@ -52,13 +59,13 @@ class DockerSandbox:
         return {'status': self._status, 'idle_seconds': IDLE_SECONDS, 'remaining_seconds': remaining}
 
     @asynccontextmanager
-    async def _lease(self, authorize):
+    async def _lease(self, authorize, image):
         async with self._slot:
             if not authorize():
                 raise SandboxError('任务命令授权已失效')
             self._status = 'warming'
             try:
-                if not re.fullmatch(r'sha256:[a-f0-9]{64}', self.image):
+                if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
                     raise SandboxError('沙箱必须使用固定的本地 Docker 镜像 ID')
                 yield
             except (SandboxError, OSError, TimeoutError):
@@ -97,7 +104,7 @@ class DockerSandbox:
         return SandboxResult(code, output.decode('utf-8', errors='replace'), truncated)
 
     @asynccontextmanager
-    async def phase(self, directory: Path, *, authorize):
+    async def phase(self, directory: Path, *, authorize, office=False):
         """挂载 Runtime 已隔离的 inputs、work、outputs 三个同级目录。"""
         if os.getuid() == 0:
             raise SandboxError('任务沙箱需要以普通系统用户运行 Outpost')
@@ -110,7 +117,10 @@ class DockerSandbox:
                 raise SandboxError(f'沙箱目录 {name} 无法安全挂载')
             mode = ',readonly' if name == 'inputs' else ''
             mounts.extend(('--mount', f'type=bind,source={path},target=/{name}{mode}'))
-        async with self._lease(authorize):
+        image = self.office_image if office else self.image
+        if not image:
+            raise SandboxError('未配置办公镜像，请先运行 office/build.sh')
+        async with self._lease(authorize, image):
             if not self._checked_previous_containers:
                 await self._recover_containers()
             if self._cleanup_pending is not None:
@@ -129,7 +139,7 @@ class DockerSandbox:
                     '--pids-limit=128', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                     '--log-driver=none', '--no-healthcheck', '--user', f'{os.getuid()}:{os.getgid()}',
                     '--workdir=/work', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m', *mounts,
-                    '--entrypoint=/bin/sleep', self.image, 'infinity', timeout=20))
+                    '--entrypoint=/bin/sleep', image, 'infinity', timeout=20))
                 try:
                     created = await asyncio.shield(creation)
                 except asyncio.CancelledError:
@@ -220,7 +230,8 @@ class DockerSandboxTurn:
 
     idle_seconds = IDLE_SECONDS
 
-    def __init__(self, sandbox: DockerSandbox, state: Path):
+    def __init__(self, sandbox: DockerSandbox, state: Path, *, office_inputs=None):
+        self.office_inputs = office_inputs
         self._sandbox = sandbox
         self._state = state
         self._files = None
@@ -232,7 +243,7 @@ class DockerSandboxTurn:
         self._closed = False
         self._failed = False
 
-    async def run(self, argv, *, timeout, authorize, on_started):
+    async def run(self, argv, *, timeout, authorize, on_started, collect=None):
         async with self._lock:
             if self._closed or self._failed or self._remaining <= 0:
                 raise SandboxError('沙箱执行阶段已结束')
@@ -246,15 +257,22 @@ class DockerSandboxTurn:
                     self._files = TemporaryDirectory(prefix='sandbox-', dir=self._state)
                     for name in ('inputs', 'work', 'outputs'):
                         (Path(self._files.name) / name).mkdir()
+                    if self.office_inputs is not None:
+                        self.office_inputs.stage(Path(self._files.name) / 'inputs')
                 if self._phase is None:
                     self._phase = await self._resources.enter_async_context(
-                        self._sandbox.phase(Path(self._files.name), authorize=authorize),
+                        self._sandbox.phase(Path(self._files.name), authorize=authorize,
+                                            office=self.office_inputs is not None),
                     )
                 loop = asyncio.get_running_loop()
                 started = loop.time()
                 try:
                     result = await self._phase.run(argv, timeout=min(timeout, self._remaining),
                                                    authorize=authorize, on_started=on_started)
+                    if collect is not None and result.exit_code == 0:
+                        if not authorize():
+                            raise SandboxError('交付前授权已失效')
+                        collect(Path(self._files.name) / 'outputs')
                 finally:
                     self._remaining -= loop.time() - started
             except (TimeoutError, asyncio.CancelledError, SandboxError, OSError, ValueError):
@@ -274,6 +292,16 @@ class DockerSandboxTurn:
             except (SandboxError, OSError, TimeoutError):
                 # DockerSandbox retains ownership of a failed removal for retry.
                 self._failed = True
+
+    async def use_office(self, inputs):
+        # 首条命令可能只是 pwd。切换镜像时保留本轮已消耗的执行时间。
+        async with self._lock:
+            if self.office_inputs is None:
+                await self._release()
+                if self._files is not None:
+                    self._files.cleanup()
+                    self._files = None
+                self.office_inputs = inputs
 
     async def suspend(self):
         async with self._lock:
