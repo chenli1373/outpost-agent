@@ -511,6 +511,7 @@ class Composer:
         self.palette = None
         self.drawn_size = None
         self.keymap_offset = None
+        self.skill_picker = False
         self.approval_url = ''
         self.approval_choice = False
 
@@ -907,7 +908,54 @@ class Composer:
             title.append(f' (v{version})', style='dim')
         console.print(title, Text('     ' + directory, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
 
+    def skill_popup_lines(self, width, height):
+        if height < 1:
+            return []
+        if not self.matches:
+            rows = [Text('  no matches', 'dim')]
+        else:
+            # Codex reserves separate rows for overflow above and below the visible skills.
+            overflow = height >= 4
+            count = min(8, len(self.matches), max(1, height - (3 if overflow else 1)))
+            start = max(0, self.index - count + 1)
+            visible = self.matches[start:start + count]
+            names = [candidate[1:].rstrip() for candidate, _, _ in visible]
+            name_width = min(max(map(cell_len, names)), max(1, width * 7 // 10 - 4))
+            rows = [Text('↑' if start else '')] if overflow and len(self.matches) > count else []
+            for index, (name, (_, _, description)) in enumerate(zip(names, visible), start):
+                chosen = index == self.index
+                row = Text('› ' if chosen else '  ', 'cli.command.selection' if chosen else '')
+                name_text = Text(name)
+                name_text.truncate(name_width, overflow='ellipsis')
+                row.append(name_text)
+                if width - name_width >= 10:
+                    row.append(' ' * (name_width - name_text.cell_len + 2))
+                    row.append('[Skill]' + (' ' + description if description else ''),
+                               'not bold' if chosen else 'dim')
+                row.truncate(width, overflow='ellipsis', pad=chosen)
+                rows.append(row)
+            if overflow and len(self.matches) > count:
+                rows.append(Text('↓' if start + count < len(self.matches) else ''))
+        if len(rows) < height:
+            rows.append(Text.assemble('  ', ('enter', 'cli.report.key'), (' insert · ', 'dim'),
+                                      ('esc', 'cli.report.key'), (' close', 'dim')))
+        return rows
+
+    def choose_skill(self, skills):
+        def candidates(text):
+            query = text.removeprefix('$').casefold()
+            return [(f'${alias} ', len(alias) + 2, description) for alias, description in skills
+                    if query in alias.casefold()]
+
+        self.skill_picker = True
+        try:
+            return self.read('› ', '$', candidates, cancel_on_escape=True)
+        finally:
+            self.skill_picker = False
+
     def completion_lines(self, width, height):
+        if self.skill_picker:
+            return self.skill_popup_lines(width, height)
         count = min(8, height, len(self.matches))
         if count < 1:
             return []
@@ -1417,6 +1465,10 @@ class Composer:
                         continue
                     if key == 'escape' and cancel_on_escape and not self.pasting:
                         return None
+                    if self.skill_picker and key in ('enter', 'tab') and not self.pasting:
+                        if self.matches:
+                            return self.matches[self.index][0]
+                        continue
                     if key == 'enter':
                         text = self.text
                         if self.command_input and text.startswith('/') and self.matches and not self.pasted_images:

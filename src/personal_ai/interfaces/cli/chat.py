@@ -3340,13 +3340,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             label += '  来源 ' + ' '.join(source.translate(_TERMINAL_CONTROLS).split())
                         label = label.translate(_TERMINAL_CONTROLS)
                         if command == '/skills' and styled_chat and skill.get('scope') not in _SKILL_SOURCE_SCOPES:
-                            picker_rows.append((alias, label.replace('\n', ' ').replace('\t', ' ')))
+                            description = ' '.join(skill.get('description', '').translate(_TERMINAL_CONTROLS).split())
+                            picker_rows.append((alias, description))
+                            if skill.get('source_entry_update'):
+                                print(label)
                         else:
                             print(label)
-                    if picker_rows:
-                        choice = composer.choose('Skill  ↑/↓ 选择 · 回车填入 · Esc 返回',
-                                                 [label for _, label in picker_rows], 0)
-                        draft = previous_draft if choice is None else f'${picker_rows[choice][0]} '
+                    if command == '/skills' and styled_chat:
+                        choice = composer.choose_skill(picker_rows)
+                        draft = previous_draft if choice is None else choice
                     elif not skills:
                         print('暂无可用 Skill。')
                     continue
