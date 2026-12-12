@@ -14,6 +14,7 @@ from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import Message
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
+from .session_inputs import SessionInputs
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
 
@@ -431,6 +432,7 @@ class RuntimeStore:
 
         with store.session() as db:
             initialize_history_index(db)
+        self.inputs = SessionInputs(store)
 
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
@@ -781,12 +783,14 @@ class RuntimeStore:
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
-                        existing_material_only=False):
+                        existing_material_only=False, record_input=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if self.store.active_multiturn_replay(db, task_id) != harness_replay:
                 raise StateConflict('当前追问由原任务逐轮复验管理')
+            if record_input is None and not harness_replay and self.inputs.first(db, task_id):
+                raise StateConflict('已有消息排队，请用 /queue 查看，或等它处理完再提交')
             task = db.execute('''SELECT mode,status,model_call_limit FROM runtime_tasks
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
             if task is None:
@@ -876,8 +880,9 @@ class RuntimeStore:
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
             self._snapshot_project_rules(db, session_id, project_rules, now)
             self.set_project_round_access(task_id, project_access, db=db)
-            db.execute("INSERT INTO runtime_messages(session_id,role,content,created_at,input_text) VALUES (?,'user',?,?,?)",
-                       (session_id, prompt, now, input_text))
+            message_id = self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
+            if record_input is not None:
+                record_input(db, task_id, session_id, message_id)
             db.execute("UPDATE runtime_sessions SET status='running',updated_at=? WHERE id=?", (now, session_id))
             db.execute("UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=? WHERE id=?",
                        (now, session['attempt_id']))
@@ -3047,6 +3052,8 @@ class RuntimeStore:
     def select_model(self, task_id, expected, selection, *, restoring=False, api_changed=False):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            if self.inputs.first(db, task_id):
+                raise StateConflict('请先处理排队消息，再切换模型')
             if restoring and self.store.active_multiturn_replay(db, task_id):
                 return False
             if api_changed and db.execute('SELECT 1 FROM runtime_project_schedules WHERE task_id=? AND remaining>0',

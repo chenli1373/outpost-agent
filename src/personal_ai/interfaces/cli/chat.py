@@ -124,6 +124,7 @@ _COMMANDS = {
     '/archive': '归档当前会话，可在 /resume --archived 恢复',
     '/delete': '确认后删除当前会话并回到空白对话',
     '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
+    '/queue': '查看排队消息，/queue add <文字> 排队，/queue undo <编号> 取回电脑端输入',
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
@@ -315,6 +316,33 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if queue:
             return '排队中 > '
         return '回车补充 · Tab 排队 > ' if task.get('steering_ready') else '待发送 > '
+
+    def manage_queue(path, number, command):
+        """命令处理后返回需要放回输入框的草稿。"""
+        try:
+            if command == '/queue':
+                rows = call_api(f'{path}/queue')
+                if not rows:
+                    print('本会话没有排队消息。')
+                for row in rows:
+                    state = '未发送，取回后可编辑' if row['status'] == 'draft' else '排队中'
+                    preview = (row['prompt'] or '来自其他入口').translate(_TERMINAL_CONTROLS)
+                    print(f"#{row['id']} {state} · {preview[:100]}")
+            elif match := re.fullmatch(r'/queue +undo +([1-9][0-9]{0,17})', command):
+                return call_api(f'{path}/queue/{match[1]}', method='DELETE')['prompt']
+            elif match := re.fullmatch(r'/queue +add +(.+)', command, re.S):
+                text = match[1].strip()
+                if text.startswith(('/', '$')) or _REFERENCE.search(text):
+                    print('仅支持普通文字排队，请单独提交命令或文件引用。')
+                    return text
+                receipt = call_api(f'{path}/queue', method='POST', body={'id': uuid4().hex, 'prompt': text})
+                print(f"已在任务 #{number} 排队，消息 #{receipt['id']}。", flush=True)
+            else:
+                print(_COMMANDS['/queue'])
+        except _LOOKUP_ERRORS:
+            print_error('操作未确认，请用 /queue 核对当前队列。')
+            return command
+        return ''
 
     def request_daily_reply(body, endpoint='/daily-chat', *, queue):
         nonlocal draft
@@ -1507,6 +1535,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     text = composer.text.strip()
                                     if not text:
                                         continue
+                                    if key == 'enter' and text.split(maxsplit=1)[0] == '/queue':
+                                        composer.reset(manage_queue(path, task_id, text))
+                                        continue
                                     if key == 'enter' and _PAUSE_ORDER.fullmatch(text):
                                         try:
                                             task = call_api(f'{path}/pause', method='POST')
@@ -1557,6 +1588,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         else:
                                             steering[steer_id] = (text, True)
                                             composer.reset()
+                                    elif (task.get('shared_inputs') and not text.startswith(('/', '$'))
+                                          and not _REFERENCE.search(text) and not queue_in_composer):
+                                        composer.reset(manage_queue(path, task_id, '/queue add ' + text))
                                     elif styled_chat or key == 'tab' or not queue or queue_in_composer:
                                         if queue_in_composer:
                                             queue.clear()
@@ -1935,6 +1969,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     break
                 if workspace_chat and command == '/briefings' and not args:
                     show_briefings()
+                    continue
+                if command == '/queue':
+                    if not control_context:
+                        print('请先打开任务会话。')
+                    else:
+                        draft = manage_queue(path, task_id, prompt)
                     continue
                 if workspace_chat and command == '/project':
                     parts = args[0].split(maxsplit=1) if args else []
@@ -3472,6 +3512,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 if task['status'] == 'paused':
                                     call_api(f'{path}/resume', method='POST')
                             if action in {'resume', 'queue'}:
+                                if action == 'queue' and task.get('shared_inputs') and queueable:
+                                    draft = manage_queue(path, task_id, '/queue add ' + prompt)
+                                    opened_history = False
+                                    break
                                 # Re-enter the running composer with the original input already queued.
                                 if queueable:
                                     draft = previous_draft if queued_prompt else ''

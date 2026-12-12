@@ -449,6 +449,13 @@ class RuntimeSteerRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
 
 
+class QueuedText(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+    id: SteeringId
+    prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+
+
 class DailyChatSessionChange(BaseModel):
     action: Literal['new', 'open', 'archive']
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -1552,6 +1559,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if desktop_notifications is not None and desktop_notifications.available and isinstance(runtime_service, RuntimeService):
                 for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
                     desktop_notifications.finished(reminder)
+            if isinstance(runtime_service, RuntimeService):
+                try:
+                    await runtime_service.dispatch_inputs(require_task_model)
+                except OperationalError:
+                    logger.warning('消息队列暂时不可用，下次轮询重试')
             if managed_runtime and launch_directory is not None:
                 await runtime_service.dispatch_project_schedules(datetime.now(timezone.utc).timestamp(),
                                                                  validate_model=frozen_runner)
@@ -2664,6 +2676,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if alias not in model_catalog.models or model_catalog.selection(alias) != saved:
                         task['restore_model'] = True
             task['thinking_level'] = display_thinking_level(task.get('model_selection'))
+            if (isinstance(runtime_service, RuntimeService) and runtime_service.shared_session
+                    and runtime_service.shared_session(task_id)):
+                task['shared_inputs'] = True
             if steer_id is not None:
                 task['steering_applied'] = runtime_service.runtime.steering_applied(task_id, steer_id)
             return task
@@ -2678,6 +2693,24 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 focus = request.focus.strip() if request.focus is not None else None
                 return await runtime_service.summarize(task_id, focus=focus)
             return await runtime_service.compact(task_id)
+
+        @app.get('/runtime/tasks/{task_id}/queue')
+        def pending_inputs(task_id: int):
+            return runtime_service.runtime.inputs.pending(task_id)
+
+        @app.delete('/runtime/tasks/{task_id}/queue/{number}')
+        def withdraw_input(task_id: int, number: int):
+            return {'prompt': runtime_service.runtime.inputs.withdraw(task_id, number)}
+
+        @app.post('/runtime/tasks/{task_id}/queue', status_code=202)
+        async def queue_input(task_id: int, request: QueuedText):
+            require_task_model(task_id)
+            receipt = runtime_service.runtime.inputs.enqueue(task_id, request.id, request.prompt)
+            if proactive is not None:
+                proactive.user_activity(proactive_only=True)
+                cancel_proactive_chat()
+            wake.set()
+            return receipt
 
         @app.post('/runtime/tasks/{task_id}/steer')
         async def steer_runtime_task(task_id: int, request: RuntimeSteerRequest):

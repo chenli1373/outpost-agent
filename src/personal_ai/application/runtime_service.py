@@ -89,6 +89,7 @@ class RuntimeService:
             raise ValueError('max_tool_proposals must be non-negative')
         self.runtime = runtime
         self.discovery = DiscoveryRecords(runtime.store)
+        self.shared_session: Callable[[int], bool] | None = None
         self.adapter_factory = adapter_factory
         self.model_adapter_factory = model_adapter_factory
         self.model_budget_factory = model_budget_factory
@@ -451,7 +452,7 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None,
-                       directory_trust=None, existing_material_only=False):
+                       directory_trust=None, existing_material_only=False, record_input=None):
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
         if existing_material_only:
@@ -520,13 +521,35 @@ class RuntimeService:
                                                   work_rules=None if harness_replay else self._global_work_rules(),
                                                   project_rules=project_rules,
                                                   scheduled_due=scheduled_due, project_access=project_access,
-                                                  reference_entries=reference_entries)
+                                                  reference_entries=reference_entries, record_input=record_input)
         if session_id is None:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
             permission, task_id, bound_root, project_access), paused=start_paused)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules is not None))
+
+    async def dispatch_inputs(self, validate_model):
+        """每个会话只取队首，沿用正常续办的权限、预算和模型检查。"""
+        inputs = self.runtime.inputs
+        for item in inputs.ready():
+            task_id = item['task_id']
+            if task_id in self._jobs or self.is_compacting(task_id):
+                continue
+            if item['task_status'] != 'completed' or item['session_archived']:
+                inputs.hold(task_id)
+                continue
+
+            def accept(db, task, session, message):
+                inputs.accept(db, task, session, 'local', item['request_id'])
+
+            try:
+                validate_model(task_id)
+                handle = await self.followup(task_id, item['prompt'], record_input=accept)
+            except (StateConflict, KeyError, ValueError):
+                handle = None
+            if handle is None:
+                inputs.hold(task_id)
 
     async def dispatch_project_schedules(self, now, *, validate_model, grace_seconds=60):
         for schedule in self.runtime.due_project_schedules(now):
@@ -535,7 +558,7 @@ class RuntimeService:
                 self.runtime.skip_project_schedule(task_id, due, now, 'outside_window')
                 continue
             task = self.runtime.task(task_id)
-            if task['status'] in {'running', 'paused'}:
+            if self.runtime.inputs.has_pending(task_id) or task['status'] in {'running', 'paused'}:
                 continue
             try:
                 validate_model(task['model_selection'])
