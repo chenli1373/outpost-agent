@@ -3,87 +3,165 @@
 from rich.cells import cell_len
 from rich.text import Text
 
-from .terminal import TERMINAL_CONTROLS
+from .terminal import TERMINAL_CONTROLS, outpost_version
 
 
-STATUS_TABS = ('概览', '配置', '会话', '任务')
+STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks')
 TASKS_TAB = len(STATUS_TABS) - 1
+# The same column is used on every page, even when the pages are loaded lazily.
+_LABEL_WIDTH = cell_len('已记住的只读范围')
 
 
 def _clean(value):
     return ' '.join(str(value).translate(TERMINAL_CONTROLS).split())
 
 
-def _draw(composer, size, tab, rows, offset, selected):
-    width = max(1, min(84, size.columns - 1))
-    # Leave one terminal row for the cursor after the last printed line.
-    boxed = width >= 24 and size.lines >= 8
-    inner = width - 4 if boxed else width
-    height = max(0, min(14, size.lines - (7 if boxed else 3)))
-    tabs = Text()
-    if inner >= 28:
-        for index, name in enumerate(STATUS_TABS):
-            if index:
-                tabs.append('  ')
-            style = 'cli.command.selection' if index == tab else 'cli.status.secondary'
-            tabs.append(f' {name} ', style)
-    else:
-        tabs.append(f' {STATUS_TABS[tab]} ', 'cli.command.selection')
-    if selected is not None:
-        offset = min(offset, selected)
-        offset = max(offset, selected - height + 1)
-    offset = min(offset, max(0, len(rows) - height))
-    lines = [tabs]
-    if boxed:
-        lines.append(Text())
-    for index, (task_id, label, value) in enumerate(rows[offset:offset + height], offset):
+def _tab_bar(width, active):
+    first, last = active, active + 1
+
+    def occupied(start, stop):
+        return (sum(len(name) + 2 for name in STATUS_TABS[start:stop]) + stop - start - 1
+                + (2 if start > 0 else 0) + (2 if stop < len(STATUS_TABS) else 0))
+
+    while first and occupied(first - 1, last) <= width:
+        first -= 1
+    while last < len(STATUS_TABS) and occupied(first, last + 1) <= width:
+        last += 1
+    line = Text()
+    if first and occupied(first, last) <= width:
+        line.append('‹ ', 'dim')
+    for index in range(first, last):
+        if index > first:
+            line.append(' ')
+        line.append(f' {STATUS_TABS[index]} ', 'cli.report.tab' if index == active else 'dim')
+    if last < len(STATUS_TABS) and occupied(first, last) <= width:
+        line.append(' ›', 'dim')
+    return line
+
+
+def _report_lines(console, width, rows, *, tasks=False):
+    label_width = min(_LABEL_WIDTH, width // 3)
+    value_column = label_width + 3
+    lines = []
+    for task_id, label, value in rows:
+        label = _clean(label)
         if task_id is not None:
-            active = selected == index
-            row = Text(f'{"›" if active else " "} {_clean(label)}', 'cli.accent' if active else '')
+            line = Text(label)
             if value:
-                row.append(f'  ·  {_clean(value)}', 'cli.status.secondary')
+                line.append(f'  ·  {_clean(value)}', 'dim')
+            line.truncate(width, overflow='ellipsis')
+            lines.append(line)
+        elif value is None and tasks:
+            lines.append(Text(label, 'dim', overflow='ellipsis'))
         elif value is None:
-            row = Text(_clean(label), 'bold' if tab == TASKS_TAB else 'cli.status.secondary')
+            lines.extend(Text(label, 'dim').wrap(console, width, overflow='fold'))
+        elif width - value_column < 2:
+            lines.extend(Text(f'{label}: {_clean(value)}').wrap(console, width, overflow='fold'))
         else:
-            row = Text(f'{_clean(label)}  ', 'cli.status.secondary')
-            row.append(_clean(value))
-        lines.append(row)
-    if boxed:
-        # Keep the edges in place when switching between pages of different lengths.
-        lines.extend(Text() for _ in range(height - min(height, len(rows)) + 1))
-    hint = '←/→ 切页'
-    if selected is not None:
-        hint += ' · ↑/↓ 选任务 · Enter 打开' if inner >= 50 else ' ↑/↓ Enter'
-    elif len(rows) > height:
-        hint += ' · ↑/↓ 滚动'
-    hint += ' · Esc 返回' if inner >= 34 else ' Esc'
-    lines.append(Text(hint, 'cli.status.secondary'))
-    frame = Text()
-    border = 'cli.status.secondary'
-    if boxed:
-        frame.append('╭─ ', border)
-        title = 'Outpost 状态'
-        frame.append(title, 'bold')
-        frame.append(' ' + '─' * (width - cell_len(title) - 5) + '╮\n', border)
-    for line in lines:
-        line.truncate(inner, overflow='ellipsis')
-        if boxed:
-            frame.append('│ ', border)
-        frame.append(line)
-        if boxed:
-            frame.append(' ' * (inner - line.cell_len))
-            frame.append(' │', border)
-        frame.append('\n')
-    if boxed:
-        frame.append('╰' + '─' * (width - 2) + '╯\n', border)
-    composer.draw_bottom(size, list(frame.split())[:max(1, size.lines)])
-    return offset, height
+            name = Text(label, 'dim')
+            name.truncate(label_width, overflow='ellipsis')
+            # Print the colon alongside the label and leave two cells before the value.
+            name.append(':' + ' ' * (value_column - name.cell_len - 1), 'dim')
+            value_style = 'dim' if value == '未知' else ''
+            wrapped = Text(_clean(value), value_style).wrap(console, width - value_column, overflow='fold')
+            lines.append(name.append(wrapped[0]) if wrapped else name)
+            lines.extend(Text(' ' * value_column).append(line) for line in wrapped[1:])
+    return lines
+
+
+def _footer(width, has_selection, scrollable):
+    hints = [('←/→', '切页')]
+    if has_selection:
+        hints.extend([('↑/↓', '选择'), ('Enter', '打开')])
+    elif scrollable:
+        hints.append(('↑/↓', '滚动'))
+    hints.append(('Esc', '关闭'))
+    for compact in (False, True):
+        line = Text()
+        for key, label in hints:
+            if line:
+                line.append('  ' if compact else ' · ', 'dim')
+            line.append(key, 'cli.report.key')
+            if not compact:
+                line.append(' ' + label, 'dim')
+        if line.cell_len <= width:
+            break
+    return line
+
+
+def _draw(composer, size, tab, pages, offset, selected, version):
+    width = max(1, size.columns - 1)
+    gutter = 2 if width >= 12 else 0
+    content_width = width - 2 * gutter
+    console, _, (surface, _) = composer.transcript_console(width)
+    report = _report_lines(console, content_width, pages[tab], tasks=tab == TASKS_TAB)
+    # Hold the footer in place across the loaded reports, constrained by the terminal viewport.
+    available = max(0, size.lines - 2)
+    spacious = available >= 10
+    header_rows = 4 if spacious else min(2, max(0, available - 2))
+    max_body = max(0, available - header_rows - (4 if spacious else 1))
+    desired = max(len(report), *(len(rows) for rows in pages.values()))
+    height = min(max_body, max(1, desired))
+    if selected is not None and height:
+        offset = max(min(offset, selected), selected - height + 1)
+    offset = min(offset, max(0, len(report) - height))
+
+    def surface_line(content=None, *, marker=' ', trailing=' ', focused=False):
+        line = Text(style=surface)
+        if gutter:
+            line.append(marker + ' ')
+        if content is not None:
+            content.truncate(content_width, overflow='ellipsis', pad=True)
+            if focused:
+                content.stylize('cli.command.selection')
+                if gutter:
+                    line.stylize('cli.command.selection', 0, 1)
+            line.append(content)
+        elif gutter:
+            line.append(' ' * content_width)
+        if gutter:
+            line.append(trailing + ' ', 'cli.report.mark')
+        line.truncate(width, pad=True)
+        return line
+
+    title = Text.assemble(('>_ ', 'cli.report.mark'), ('Session status', 'bold'))
+    if version and title.cell_len + len(version) + 3 <= content_width:
+        title.append(' ' * (content_width - title.cell_len - len(version) - 1))
+        title.append(f'v{version}', 'dim')
+    tabs = _tab_bar(content_width, tab)
+    frame = [surface_line()] if spacious else []
+    if header_rows > 1:
+        frame.append(surface_line(title))
+    if spacious:
+        frame.append(surface_line())
+    frame.append(surface_line(tabs))
+    if spacious:
+        frame.append(surface_line())
+    for row in range(height):
+        index = offset + row
+        focused = index == selected
+        trailing = ' '
+        if row == 0 and offset:
+            trailing = '↑'
+        if row == height - 1 and offset + height < len(report):
+            trailing = '↓'
+        frame.append(surface_line(report[index] if index < len(report) else None,
+                                  marker='›' if focused else ' ', trailing=trailing, focused=focused))
+    if spacious:
+        frame.append(surface_line())
+    if available >= 2:
+        frame.append(surface_line(_footer(content_width, selected is not None, height < len(report))))
+    if spacious:
+        frame.append(surface_line())
+    composer.draw_bottom(size, frame)
+    return offset, height, len(report)
 
 
 def show_status_panel(composer, load_page, *, start=0):
     """Return a selected task ID, or None when the panel is dismissed."""
     pages, choices, positions, offsets = {}, {}, {}, {}
     tab = start
+    version = outpost_version()
     with composer.active():
         try:
             while True:
@@ -94,7 +172,7 @@ def show_status_panel(composer, load_page, *, start=0):
                 rows, selectable = pages[tab], choices[tab]
                 selected = selectable[positions[tab]] if selectable else None
                 size = composer.size()
-                offset, height = _draw(composer, size, tab, rows, offsets[tab], selected)
+                offset, height, report_height = _draw(composer, size, tab, pages, offsets[tab], selected, version)
                 offsets[tab] = offset
                 while True:
                     key = composer.key(0.25)
@@ -121,7 +199,7 @@ def show_status_panel(composer, load_page, *, start=0):
                         position = positions[tab] + direction
                         positions[tab] = min(max(0, position), len(selectable) - 1)
                     else:
-                        offsets[tab] = min(max(0, offset + direction), max(0, len(rows) - height))
+                        offsets[tab] = min(max(0, offset + direction), max(0, report_height - height))
         except EOFError:
             return None
         finally:

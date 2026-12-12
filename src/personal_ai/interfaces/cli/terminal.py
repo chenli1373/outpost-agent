@@ -327,6 +327,16 @@ class TranscriptMarkdown(Markdown):
     }
 
 
+def outpost_version():
+    import tomllib
+
+    try:
+        with (Path(__file__).resolve().parents[4] / 'pyproject.toml').open('rb') as project:
+            return tomllib.load(project)['project']['version']
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def transcript_theme(light, selection):
     red, maroon, peach, yellow, green, teal, sapphire, blue, lavender, mauve, muted = (
         _LATTE if light else _MOCHA).split()
@@ -342,6 +352,9 @@ def transcript_theme(light, selection):
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
         'cli.selection': selection,
         # Codex 0.177.3 uses blue 100/200 for the slash menu and a dark foreground.
+        'cli.report.tab': 'bold #000000 on #dcdcdc' if light else 'bold #ffffff on #4c4c4c',
+        'cli.report.mark': '#1c64c8' if light else '#63a8f8',
+        'cli.report.key': 'bold #262626' if light else 'bold',
         'cli.command.selection': 'bold #00002e on #a4cdfb' if light else 'bold #00002e on #63a8f8',
         'cli.status.model': '#08777d' if light else teal,
         'cli.status.directory': '#337327' if light else green,
@@ -890,13 +903,8 @@ class Composer:
             return
         console, _, _ = self.transcript_console(width)
         title = Text('  >_ ').append('Outpost', style='bold')
-        try:
-            import tomllib
-            with (Path(__file__).resolve().parents[4] / 'pyproject.toml').open('rb') as project:
-                version = tomllib.load(project)['project']['version']
+        if version := outpost_version():
             title.append(f' (v{version})', style='dim')
-        except (OSError, ValueError, KeyError):
-            pass
         console.print(title, Text('     ' + directory, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
 
     def completion_lines(self, width, height):
