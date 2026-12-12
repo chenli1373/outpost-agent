@@ -377,9 +377,7 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                 yield index, Text('  ' + label, style='cli.heading')
             previous = directory
             focused = index == selected
-            headline = Text('  › ' if focused else '    ', style='cli.selection' if focused else '')
-            if focused:
-                headline.stylize('cli.heading')
+            headline = Text('  › ' if focused else '    ', style='cli.command.selection' if focused else '')
             identifier = str(item['session_id'])
             status = {'completed': '已完成', 'running': '运行中', 'paused': '已暂停', 'cancelled': '已取消',
                       'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断',
@@ -400,7 +398,7 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                 title_width = width - headline.cell_len - cell_len(compact_meta) - 2
                 if compact_meta and title_width >= 8:
                     title_text.truncate(title_width, overflow='ellipsis', pad=True)
-                    title_text.append('  ' + compact_meta, style='dim')
+                    title_text.append('  ' + compact_meta, style='not bold' if focused else 'dim')
             headline.append_text(title_text)
             if focused:
                 headline.truncate(width, overflow='ellipsis', pad=True)

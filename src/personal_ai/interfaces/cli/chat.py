@@ -1195,6 +1195,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             badge = '  [后台]' if interactive and item.get('chat_detached') else ''
             return f"#{item['session_id']}  {item['status']}{badge}  {item['title']}".translate(_TERMINAL_CONTROLS)
 
+        sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
         if not full_screen:
             for item in sessions:
                 print(label(item))
