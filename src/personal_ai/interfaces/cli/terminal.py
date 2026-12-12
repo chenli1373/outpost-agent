@@ -491,6 +491,7 @@ class Composer:
         self.queued_messages = ()
         self.pending_steers = ()
         self.command_input = False
+        self.wechat_connect_shortcut = False
         self.input_notice = ''
         self.footer = False
         self.footer_frame = None
@@ -739,7 +740,7 @@ class Composer:
             attachments = [part for part in self._draft[split:] if isinstance(part, Path)]
             self._draft[split:] = [*completed[unchanged:], *attachments]
             self.cursor = (text_positions[cursor] if cursor < unchanged else split + cursor - unchanged)
-            self.dismissed = completed
+            self.dismissed = None if completed == '/wechat ' else completed
             self.matches = []
         elif key in ('up', 'down'):
             if self.history_index == len(self.history):
@@ -1368,7 +1369,7 @@ class Composer:
         groups = (
             ('输入与编辑', (
                 ('Enter', '发送'), ('Ctrl+J', '换行'),
-                ('Alt+Enter', '换行'),
+                ('Alt+Enter', '空输入框连接微信 / 换行' if self.wechat_connect_shortcut else '换行'),
                 ('Tab', '填入补全'), ('Esc', '关闭补全'), ('Backspace', '向前删除'),
                 ('Ctrl+U', '清空草稿'), ('Ctrl+K', '删除后文'),
                 ('Delete', '向后删除'), ('Ctrl+V', '粘贴图片'), ('Ctrl+T', '粘贴文字'),
@@ -1490,6 +1491,9 @@ class Composer:
                     if key == 'open_proactive' and self.command_input and self.track_focus:
                         self.open_proactive_draft = self.snapshot()
                         return '/proactive'
+                    if (key == 'alt_enter' and self.command_input and self.wechat_connect_shortcut
+                            and not self._draft and not self.pasting):
+                        return '/wechat bind'
                     if key == 'paste_image' and self.command_input and not self.pasting:
                         self.paste_clipboard(image=True)
                         continue
@@ -1502,6 +1506,10 @@ class Composer:
                         text = self.text
                         if self.command_input and text.startswith('/') and self.matches and not self.pasted_images:
                             choice = self.matches[self.index][0].rstrip()
+                            if text.startswith('/wechat ') and text != choice:
+                                # A partial command must never grant access or disconnect an account.
+                                self.edit('tab')
+                                continue
                             if choice.startswith('/') and choice.startswith(text) and not any(c.isspace() for c in text):
                                 text = choice
                         token = text.lstrip().split(maxsplit=1)[0] if text.strip() else ''

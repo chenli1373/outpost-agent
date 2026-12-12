@@ -1124,6 +1124,8 @@ def test_workspace_chat_footer_shows_latest_reply_usage(tmp_path, monkeypatch):
     app = create_app(tmp_path, inbox, 'token', runner=runner, model_catalog=catalog, interval=60)
     with TestClient(app, headers=AUTH) as client:
         def call_api(path, *, method='GET', body=None, timeout=None):
+            if path == '/integrations/wechat':
+                return {'bound': True}
             return client.request(method, path, json=body).raise_for_status().json()
 
         chat.runtime_chat(call_api, workspace_chat=True)

@@ -7,7 +7,29 @@ import subprocess
 
 import pytest
 
-from personal_ai.interfaces.cli.chat import _worktree_projects, runtime_chat
+from personal_ai.interfaces.cli.chat import _wechat_intent, _worktree_projects, runtime_chat
+
+
+@pytest.mark.parametrize(('prompt', 'intent'), [
+    ('请帮我连接一下微信', 'bind'),
+    ('能不能把我的微信接入', 'bind'),
+    ('查看一下微信现在的连接状态', 'status'),
+    ('我想取消微信绑定', 'unbind'),
+    ('把当前会话共享给微信', 'share'),
+    ('撤回当前会话的微信共享', 'unshare'),
+    ('把当前总会话共享给微信', 'share-main'),
+    ('停止给微信共享总会话', 'unshare-main'),
+    ('把定时简报自动发到微信', 'reports-on'),
+    ('停止微信简报推送', 'reports-off'),
+    ('查看微信简报投递', 'reports'),
+    ('微信上有哪些可用会话', 'sessions'),
+    ('让微信切回主会话', 'main'),
+    ('解绑', 'unbind'),
+    ('微信解绑', 'unbind'),
+    ('连接微信后，帮我看看项目', None),
+])
+def test_wechat_natural_language_intent_uses_local_rules(prompt, intent):
+    assert _wechat_intent(prompt) == intent
 
 
 def test_resume_worktree_projects_preserve_newlines(tmp_path):
@@ -4005,3 +4027,58 @@ def test_chat_can_continue_legacy_web_interrupt_in_same_task(monkeypatch, capsys
     runtime_chat(call_api, 7)
     assert mutations == [('/runtime/tasks/7/followup', {'prompt': '继续'})]
     assert '网页读取已中断。输入「继续」可以接着做。' in capsys.readouterr().out
+
+
+def test_wechat_bind_cli_renders_qr_and_completes_poll(monkeypatch, capsys):
+    commands = iter(['/wechat bind', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    calls = []
+
+    def api(path, **kwargs):
+        calls.append((path, kwargs))
+        if path == '/integrations/wechat/binding':
+            return {'qr_content': 'synthetic-qr-content'}
+        assert path == '/integrations/wechat/binding/poll'
+        return {'status': 'confirmed'}
+
+    runtime_chat(api)
+    assert [kwargs['method'] for _, kwargs in calls] == ['POST', 'POST']
+    output = capsys.readouterr().out
+    assert '微信已绑定。' in output
+    assert 'synthetic-qr-content' not in output
+
+
+def test_wechat_subcommand_completion_needs_explicit_confirmation(monkeypatch):
+    from contextlib import nullcontext
+    from personal_ai.interfaces.cli.chat import _wechat_candidates
+    from personal_ai.interfaces.cli.terminal import Composer
+
+    composer = Composer()
+    monkeypatch.setattr(Composer, 'available', True)
+    monkeypatch.setattr(composer, 'active', nullcontext)
+    keys = iter(['enter', 'enter'])
+    seen = []
+
+    def key(_):
+        seen.append(composer.text)
+        return next(keys)
+
+    monkeypatch.setattr(composer, 'key', key)
+    assert composer.read_prompt('› ', '/wechat unb', _wechat_candidates) == '/wechat unbind'
+    assert seen == ['/wechat unb', '/wechat unbind']
+    assert len(_wechat_candidates('/wechat ')) > 8
+
+
+def test_wechat_status_explains_recovery_and_issue_type(monkeypatch, capsys):
+    commands = iter(['查看微信状态', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+
+    def api(path, **kwargs):
+        assert path == '/integrations/wechat'
+        return {'bound': True, 'connection': 'poll_error', 'summary': '微信排队 2 条',
+                'delivery_issues': [{'task_id': 5, 'kind': 'approval', 'status': 'unknown'}]}
+
+    runtime_chat(api)
+    output = capsys.readouterr().out
+    assert '自动重连' in output and '微信排队 2 条' in output
+    assert '任务 #5 · 审批提醒 · 发送结果待核对' in output

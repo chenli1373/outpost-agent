@@ -6,6 +6,8 @@ from pathlib import Path
 from ..capabilities.registry import PiToolBinding
 from ..runtime.contracts import ToolCall
 
+WEB_FETCH_ONCE = 'web_fetch_once'
+
 
 @dataclass(frozen=True)
 class ToolDecision:

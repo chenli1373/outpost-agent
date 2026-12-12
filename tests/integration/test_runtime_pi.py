@@ -2407,12 +2407,12 @@ def test_pi_native_tool_hook_cancels_and_allows_next_review(tmp_path, stop):
 
 @pytest.mark.parametrize('decision, batch', [
     ('approve', False), ('approve', True), ('fetch_failed', True), ('decline', True), ('disconnect', False),
-    ('unattended', False), ('budget', True), ('interrupt_fetch', False),
+    ('unattended', False), ('budget', True), ('interrupt_fetch', False), ('wechat_once', False),
 ])
 def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch):
     unattended = decision == 'unattended'
     urls = ['https://example.com/', 'https://example.com/two?token=fixture#fragment'] if batch else ['https://example.com/']
-    approved = decision in {'approve', 'fetch_failed', 'interrupt_fetch'}
+    approved = decision in {'approve', 'fetch_failed', 'interrupt_fetch', 'wechat_once'}
 
     from personal_ai.domain.calls import ToolResult
 
@@ -2446,7 +2446,7 @@ def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch)
                 if unattended:
                     assert 'web_fetch' not in extra_env['PERSONAL_AI_TOOL_NAMES'].split(',')
                     return WorkerResult(text='没有公开网页可读。', tokens=12)
-                assert 'web_fetch' in extra_env['PERSONAL_AI_GRANTED_TOOL_NAMES'].split(',')
+                assert 'web_fetch' in extra_env.get('PERSONAL_AI_GRANTED_TOOL_NAMES', extra_env['PERSONAL_AI_TOOL_NAMES']).split(',')
                 if not decisions:
                     assert '直接提议调用 web_fetch' in prompt
                     assert '入口页已覆盖时立即作答' in prompt
@@ -2484,9 +2484,28 @@ def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch)
 
         service = RuntimeService(runtime, lambda: PiModelAdapter(Runner()), gateway_factory=Gateway,
                                  permission_factory=PermissionBroker, policy_factory=PolicyReview)
-        handle = await service.submit('帮我看看这个网页', project_path=project,
-                                      directory_trust=service.directory_identity(project),
-                                      tool_call_limit=1 if decision == 'budget' else len(urls))
+        if decision == 'wechat_once':
+            from personal_ai.interfaces.wechat import WeChatConnector, WeChatInbound
+
+            sent = []
+
+            class Transport:
+                async def send_text(self, chat_id, text, **kwargs):
+                    sent.append(text)
+
+            connector = WeChatConnector(service, Transport())
+            generation = connector.bind('owner', 'owner')
+
+            def receive(number, text):
+                return connector.receive(WeChatInbound(str(number), 'owner', 'owner', text,
+                                                       context_token='ctx'), generation=generation)
+
+            receive(1, '帮我看看这个网页')
+            handle, = await connector.process_pending()
+        else:
+            handle = await service.submit('帮我看看这个网页', project_path=project,
+                                          directory_trust=service.directory_identity(project),
+                                          tool_call_limit=1 if decision == 'budget' else len(urls))
         task_id = handle.task_id
         if unattended:
             await service.wait(task_id)
@@ -2513,6 +2532,15 @@ def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch)
         assert not await service.resolve_web_approval(task_id, '0' * 32, True)
         if decision == 'disconnect':
             disconnect.set()
+        elif decision == 'wechat_once':
+            assert await connector.sync_replies() == 1
+            assert '仅适用于这一次读取' in sent[0]
+            assert receive(2, '有哪些任务在等我批准？').status == 'notice'
+            assert await connector.sync_replies() == 1
+            assert 'https://example.com/' in sent[-1]
+            assert receive(3, '新建一个会话').status == 'notice'
+            assert receive(4, '允许 1').status == 'notice'
+            assert receive(4, '拒绝 1').status == 'duplicate'
         else:
             assert await service.resolve_web_approval(task_id, pending['id'], approved)
         if decision == 'interrupt_fetch':
@@ -2532,6 +2560,10 @@ def test_project_web_fetch_proposal_requires_approval(tmp_path, decision, batch)
         assert len(submissions) == 1
         assert len(service.status(task_id)['attempts']) == 1
         assert 'pending_web_approval' not in service.status(task_id)
+        if decision == 'wechat_once':
+            assert service.status(task_id)['permission']['state'] == 'declared'
+            await connector.sync_replies()
+            assert any('已允许' in message for message in sent)
         if approved:
             progress = [event for event in service.status(task_id, after=0)['progress'] if event['type'] == 'tool']
             details = 'https://example.com/\nhttps://example.com/two?…' if batch else 'https://example.com/'

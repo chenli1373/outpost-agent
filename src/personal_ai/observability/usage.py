@@ -10,7 +10,7 @@ def runtime_usage(runtime, task_id, *, default_model_limit=None):
     if model_limit is None:
         model_limit = default_model_limit
     session_id = runtime.latest_session(task_id)['id'] if model_limit is not None or model_calls else None
-    session_turns = sum(row['session_id'] == session_id for row in model_calls)
+    session_turns = runtime.model_call_progress(session_id)[0] if session_id is not None else 0
     reported_tokens = [row['tokens'] for row in model_calls if row['tokens'] is not None]
     if not reported_tokens:
         token_status = 'unknown'

@@ -11,9 +11,10 @@ import re
 import sys
 from shlex import join as shell_join, split as shell_split
 from pathlib import Path
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
+from unicodedata import normalize
 from uuid import uuid4
 
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
@@ -52,6 +53,59 @@ _CONTINUE_ORDER = re.compile(r'(?:continue|继续|接着做|继续(?:刚才的|�
 _CONTINUE_WRITING = re.compile(r'(?:请)?(?:继续写|接着写|续写)(?:[，,:：][ \t]*(?P<instruction>\S[\s\S]*))?[。！!.]?')
 _EXISTING_MATERIAL_ORDER = re.compile(
     r'(?:请)?(?:继续|接着做)[，,：:][ \t]*(?:[^。！？\n]+?就)?(?:只)?用(?:已有|现有)资料[^\n]*')
+_WECHAT_REQUEST = re.compile(r'^(?:请问|麻烦你|麻烦|请你|请|我想要|我想|我要|我需要|能不能|可不可以|可以|能)?(?:先)?(?:帮我|给我)?')
+_WECHAT_END = re.compile(r'(?:一下|可以吗|行吗|好吗|吧|呀|啊|呢|吗|哈)+$')
+_WECHAT_ACTIONS = {
+    'status': '查看连接、当前会话和排队状态',
+    'bind': '用本人微信扫码绑定',
+    'sessions': '列出手机可以切换的会话',
+    'main': '让微信回到总会话',
+    'share': '开放当前任务会话',
+    'unshare': '撤回当前任务会话的共享',
+    'share-main': '共享当前电脑总会话并切换',
+    'unshare-main': '撤回电脑总会话共享',
+    'files': '查看待确认的文档上传申请',
+    'voice': '查看转写、朗读用量和回执',
+    'reports': '查看当前任务的简报投递',
+    'reports-on': '确认后开启定时简报推送',
+    'reports-off': '停止简报推送和全文取回',
+    'unbind': '解除当前微信绑定',
+}
+
+
+def _wechat_candidates(text):
+    return [(name, len(name), hint) for action, hint in _WECHAT_ACTIONS.items()
+            if (name := '/wechat ' + action).startswith(text)]
+
+
+_WECHAT_INTENTS = {
+    'reports-on': r'(?:把|将)?(?:本任务|当前任务|这个任务)?(?:的)?定时简报(?:自动)?(?:发|发送|推送)到微信|(?:开启|启用)微信简报推送',
+    'reports-off': r'(?:停止|关闭|取消)(?:向)?微信(?:发送|推送)?(?:定时)?简报(?:推送)?',
+    'reports': r'(?:查看|看看|查询)微信(?:定时)?简报(?:的)?(?:投递|推送|发送)(?:状态|记录)?',
+    'share-main': r'(?:把|将)?(?:当前)?总会话(?:共享|开放|分享)给微信|(?:共享|开放|分享)(?:当前)?总会话给微信',
+    'unshare-main': r'(?:停止|取消)(?:向|给)?微信共享(?:当前)?总会话|取消(?:总会话的微信共享|微信总会话共享)',
+    'unshare': r'(?:停止|取消|撤回)(?:向|给)?微信共享(?:本会话|当前会话|这个会话)|(?:取消|撤回)(?:本会话|当前会话|这个会话)(?:的)?微信共享',
+    'bind': r'(?:扫码)?(?:连接|绑定|接入|连上|连|绑定一下|连接一下)(?:我的|个人)?微信|(?:把|将)(?:我的|个人)?微信(?:连接|接入|绑定|连上|连起来)|(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|(?:打开|显示|生成|获取)(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|扫码(?:登录|连接|绑定)微信',
+    'status': r'(?:(?:查看|看看|查查|检查|确认)(?:一下)?)?微信(?:现在|目前)?(?:的)?(?:连接|绑定|接入)?状态|微信(?:现在|目前)?(?:是不是|有没有|是否|已经|已)?(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?|(?:看看|查查|检查|确认)(?:一下)?微信(?:现在|目前)?(?:是否|有没有)(?:连上|绑定|连接)',
+    'unbind': r'(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:我的|个人)?微信(?:连接|绑定)?|微信(?:的)?(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:连接|绑定)?|(?:断开|解除|取消)(?:我的|个人)?微信(?:的)?(?:连接|绑定)|(?:把|将)(?:我的|个人)?微信(?:断开|解绑|解除绑定)',
+    'share': r'(?:把|将)(?:本会话|这(?:个|条)会话|当前会话)(?:共享|开放|分享)给微信|(?:给|在)微信(?:共享|开放|分享)(?:本会话|这个会话|当前会话)|(?:共享|开放|分享)(?:本会话|这个会话|当前会话)给微信',
+    'sessions': r'微信(?:端|上|里)?(?:有|能用|可用|可以切换到)?(?:哪些|什么)(?:可用|已共享)?会话|(?:(?:查看|看看|列出|显示)(?:一下)?)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话列表|(?:列出|查看|看看)(?:一下)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话',
+    'main': r'(?:让|把|将)?微信(?:端|上|里)?(?:切回|切换回|切到|切换到|回到|返回|回)(?:微信(?:端)?的?)?(?:总|主)会话|(?:切回|切换回|切到|回到|返回|回)微信(?:端)?的?(?:总|主)会话',
+}
+
+
+def _wechat_intent(prompt):
+    # Match complete requests so that explanations, negations and compound tasks stay in chat.
+    if '\n' in prompt or '\r' in prompt or len(prompt) > 100:
+        return None
+    text = re.sub(r'[^\S\r\n]+', '', normalize('NFKC', prompt)).rstrip('。.!！?？')
+    text = _WECHAT_REQUEST.sub('', text, count=1).lstrip(',，')
+    text = _WECHAT_END.sub('', text)
+    if text in {'解绑', '解绑一下', '取消绑定', '断开连接'}:
+        return 'unbind'
+    if '微信' not in text:
+        return None
+    return next((action for action, pattern in _WECHAT_INTENTS.items() if re.fullmatch(pattern, text)), None)
 _RETRYABLE_TASK_STATES = {'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'}
 _TASK_LABELS = {'running': '进行中', 'paused': '已暂停', 'completed': '已完成', 'blocked': '受阻',
                 'awaiting_user': '待确认', 'interrupted': '已中断', 'failed': '失败', 'cancelled': '已取消',
@@ -132,6 +186,7 @@ _COMMANDS = {
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
     '/periodic': '/periodic [watch] <间隔秒数> <次数> [项目相对文件名...]，watch 只在有变化时生成简报，cancel 取消',
     '/proactive': '打开主动聊天，可用 enable / disable / pause / resume 设置主动开口',
+    '/wechat': '查看微信状态，输入 /wechat 和空格选择操作',
     '/briefings': '查看各项目最近的简报和归档文件',
     '/model': '打开模型选择列表，或用 /model <别名> 切换',
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
@@ -249,6 +304,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     daily_queue = deque()
     composer = Composer()
     styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
+    wechat_status_checked = False
     if styled_chat:
         composer.status = ''
 
@@ -893,6 +949,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         return choice['alias']
 
     def candidates(text):
+        if text.startswith('/wechat '):
+            return _wechat_candidates(text)
         match = re.search(r'(?<!\S)@("[^"\n]*|[^\s@"]*)$', text)
         if match:
             prefix = match[1].removeprefix('"')
@@ -1905,8 +1963,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             if count:
                                 print(f'{count} 个 Skill 因元数据无效而未加载。用 /doctor 查看入口文件。', flush=True)
                     if styled_chat:
+                        if workspace_chat and not wechat_status_checked:
+                            wechat_status_checked = True
+                            try:
+                                connection = call_api('/integrations/wechat', timeout=2)
+                            except _LOOKUP_ERRORS:
+                                pass
+                            else:
+                                composer.wechat_connect_shortcut = connection.get('bound') is False
                         refresh_activity(task)
                         status = format_chat_footer(task if task is not None else last_daily_reply)
+                        if composer.wechat_connect_shortcut:
+                            status = 'Alt+Enter 连接微信  ·  ' + status
                         composer.status = status.translate(_TERMINAL_CONTROLS)
                         if watch_proactive and proactive_unread:
                             composer.status = '主动聊天未读 Ctrl+O  ·  ' + composer.status
@@ -1964,6 +2032,180 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error(str(http_error_detail(error)))
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法打开主动聊天。')
+                    continue
+                wechat_intent = _wechat_intent(prompt) if not queued_prompt else None
+                if command == '/wechat' or wechat_intent:
+                    draft = previous_draft
+                    action = wechat_intent or (args[0].strip() if args else 'status')
+                    endpoint = '/integrations/wechat'
+                    try:
+                        if action == 'bind':
+                            from qrcode import QRCode
+
+                            start = call_api(f'{endpoint}/binding', method='POST')
+                            qr = QRCode()
+                            qr.add_data(start['qr_content'])
+                            with composer.alternate_screen():
+                                print('请用本人微信扫一扫，按手机提示确认。按 Ctrl+C 退出。', flush=True)
+                                qr.print_ascii(tty=False)
+                                sys.stdout.flush()
+                                pin = None
+                                while True:
+                                    reply = call_api(f'{endpoint}/binding/poll', method='POST', body={'pin': pin}, timeout=45)
+                                    status = reply['status']
+                                    if status == 'need_verifycode':
+                                        from getpass import getpass
+
+                                        pin = getpass('输入微信显示的验证码（直接回车退出）：').strip()
+                                        if not pin:
+                                            status = 'cancelled'
+                                            break
+                                    elif status in {'wait', 'scaned'}:
+                                        pin = None
+                                        sleep(0.5)
+                                    else:
+                                        break
+                            if status == 'confirmed':
+                                composer.wechat_connect_shortcut = False
+                                print('微信已绑定。')
+                            elif status == 'cancelled':
+                                print('已退出扫码等待。')
+                            else:
+                                print('本次绑定未完成。可以输入「连接微信」获取新二维码。')
+                        elif action == 'unbind':
+                            call_api(f'{endpoint}/binding', method='DELETE', timeout=45)
+                            composer.wechat_connect_shortcut = styled_chat and workspace_chat
+                            print('微信已解除绑定。')
+                        elif action == 'share':
+                            if task_id is None:
+                                print('请先在电脑上打开要共享的会话。')
+                            else:
+                                entry = call_api(f'{endpoint}/sessions/{task_id}', method='POST')
+                                print(f"微信可切换到会话 #{entry['session_id']}。")
+                        elif action == 'unshare':
+                            if task_id is None:
+                                print('请先在电脑上打开要取消共享的会话。')
+                            else:
+                                result = call_api(f'{endpoint}/sessions/{task_id}', method='DELETE')
+                                print('已撤回此会话的微信共享。' if result['unshared'] else '此会话当前未通过此入口共享给微信。')
+                        elif action == 'share-main':
+                            call_api(f'{endpoint}/sessions/main/share', method='PUT')
+                            print('当前日常总会话已共享给微信，微信已切换到这份会话。')
+                        elif action == 'unshare-main':
+                            call_api(f'{endpoint}/sessions/main/share', method='DELETE')
+                            print('已取消总会话共享，微信已切回微信任务会话。')
+                        elif action in {'reports', 'reports-on', 'reports-off'}:
+                            if task_id is None:
+                                print('请先打开对应的项目会话。')
+                                continue
+                            report_endpoint = f'{endpoint}/reports/{task_id}'
+                            if action == 'reports-off':
+                                call_api(report_endpoint, method='DELETE')
+                                print('已关闭此任务的微信简报推送和全文取回。')
+                                continue
+                            settings = call_api(report_endpoint)
+                            if action == 'reports-on' and not settings['active']:
+                                if not settings['generation'] or settings['revision'] is None:
+                                    print('请先绑定微信，并为此项目会话保存有待运行轮次的定时跟进计划。')
+                                    continue
+                                print(f'任务 #{task_id} 从下一次定时运行起，向当前绑定的本人微信发送前 240 字。'
+                                      '微信可按编号索取全文。每期允许在生成后 24 小时内投递，明确被拒后仅用新的消息上下文重试一次。')
+                                if composer.read('输入 y 确认 > ', '', lambda _: []).lower().strip() != 'y':
+                                    continue
+                                call_api(report_endpoint, method='PUT', body={
+                                    'generation': settings['generation'], 'revision': settings['revision'], 'confirmed': True})
+                                settings['active'] = True
+                            print('此任务已授权微信简报推送。' if settings['active'] else '此任务当前仅在本机保留简报。')
+                            states = {'pending': '等待投递', 'retry': '等你发新消息后重试', 'sending': '发送中',
+                                      'sent': '微信接口已确认', 'unknown': '发送结果待核对', 'failed': '发送失败',
+                                      'expired': '投递已过期', 'revoked': '投递授权已失效'}
+                            for record in settings['deliveries']:
+                                print(f"简报 #{record['artifact_id']} · {states[record['status']]}")
+                        elif action == 'sessions':
+                            result = call_api(f'{endpoint}/sessions')
+                            print(result['message'].translate(_TERMINAL_CONTROLS))
+                        elif action == 'main':
+                            result = call_api(f'{endpoint}/sessions/main', method='POST')
+                            print(result['message'].translate(_TERMINAL_CONTROLS))
+                        elif action == 'voice':
+                            records = call_api(f'{endpoint}/voice')['records']
+                            states = {'running': '处理中', 'completed': '已完成', 'cached': '复用已有音频',
+                                      'failed': '失败', 'unknown': '结果待核对'}
+                            deliveries = {'sending': '发送中', 'sent': '微信接口已确认', 'failed': '发送失败',
+                                          'unknown': '发送结果待核对'}
+                            if not records:
+                                print('当前绑定没有微信语音记录。')
+                            for record in records:
+                                asr = record['stage'] == 'asr'
+                                label = '转写' if asr else '合成'
+                                quantity = record['quantity']
+                                usage = ('时长未记录' if asr else '字数未记录') if quantity is None else (
+                                    f'{quantity:.2f} 秒' if asr else f'{int(quantity)} 字')
+                                delivery = deliveries.get(record['delivery'])
+                                suffix = f' · {delivery}' if delivery else ''
+                                task = f" · 任务 #{record['task_id']}" if record['task_id'] is not None else ''
+                                print(f"{label} · {states[record['status']]} · {usage}{task}{suffix}")
+                        elif action == 'files':
+                            requests = call_api(f'{endpoint}/files')['requests']
+                            decision = args[1:] if len(args) > 1 else []
+                            if decision and (len(decision) != 2 or decision[0] not in {'approve', 'deny'}
+                                             or not decision[1].isascii() or not decision[1].isdecimal()):
+                                print('用法 /wechat files [approve | deny] 编号')
+                            elif decision:
+                                candidate = next((row for row in requests if str(row['input_id']) == decision[1]), None)
+                                approve = decision[0] == 'approve'
+                                if candidate is None or approve and not candidate['digest']:
+                                    print('未找到有效文件申请，请在微信重新发送附件或检查编号。')
+                                else:
+                                    if approve:
+                                        filename = candidate['name'].translate(_TERMINAL_CONTROLS)
+                                        print(f"将上传 {filename}（{candidate['bytes']} 字节）至 DeepSeek。"
+                                              f"解析模式为 {candidate['purpose']}，页数和解析费用请以服务结果为准。"
+                                              "文档问答结果将交给原会话的模型生成回复。")
+                                        confirmation = input('输入「允许上传」确认，其余输入退出：').strip()
+                                        if confirmation != '允许上传':
+                                            continue
+                                    call_api(f"{endpoint}/files/{candidate['input_id']}", method='POST',
+                                             body={'approved': approve, 'digest': candidate['digest'] if approve else None})
+                                    print('已批准上传该文件。' if approve else '已拒绝上传。')
+                            elif requests:
+                                for request in requests:
+                                    name = request['name'].translate(_TERMINAL_CONTROLS)
+                                    question = request['question'].translate(_TERMINAL_CONTROLS)
+                                    size = f"{request['bytes']} 字节" if request['bytes'] else '文件不可用'
+                                    print(f"#{request['input_id']} · {name} · {size} · {request['purpose']}\n  {question}")
+                                print('用 /wechat files approve 编号 批准，或用 /wechat files deny 编号 拒绝。')
+                            else:
+                                print('没有待确认的微信文件上传申请。')
+                        elif action == 'status':
+                            result = call_api(endpoint)
+                            composer.wechat_connect_shortcut = styled_chat and workspace_chat and not result['bound']
+                            states = {'idle': '未连接', 'connected': '已连接', 'poll_error': '轮询暂时失败',
+                                      'credentials_unavailable': '本机凭据不可用', 'session_expired': '登录已失效'}
+                            bound = '已绑定' if result['bound'] else '未绑定'
+                            print(f"微信{bound} · {states.get(result['connection'], '状态待确认')}")
+                            if result.get('summary'):
+                                print(result['summary'].translate(_TERMINAL_CONTROLS))
+                            if result['connection'] in {'credentials_unavailable', 'session_expired'}:
+                                print('请先用 /wechat unbind 解绑，再用 /wechat bind 重新扫码。')
+                            elif result['connection'] == 'poll_error':
+                                print('正在自动重连，请稍后再查状态，无需重复发送。')
+                            for item in result['delivery_issues']:
+                                outcome = '发送结果待核对' if item['status'] == 'unknown' else '发送失败'
+                                origin = f"任务 #{item['task_id']}" if item['task_id'] else '会话操作'
+                                detail = {'queue': '排队回执', 'approval': '审批提醒', 'tool': '工具进度'}.get(item.get('kind'))
+                                if detail:
+                                    origin += ' · ' + detail
+                                print(f'{origin} · {outcome}')
+                        else:
+                            for name, hint in _WECHAT_ACTIONS.items():
+                                print(f'/wechat {name:<14} {hint}')
+                    except (KeyboardInterrupt, EOFError):
+                        print('已退出扫码等待。')
+                    except HTTPError as error:
+                        print_error(str(http_error_detail(error)))
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法操作微信连接，请查看 /wechat status。')
                     continue
                 if command == '/exit' and not args:
                     return

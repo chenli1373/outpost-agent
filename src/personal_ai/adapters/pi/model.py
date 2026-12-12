@@ -29,6 +29,7 @@ from ...domain.calls import (
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
+from ...policy.permissions import WEB_FETCH_ONCE, ToolDecision
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import SandboxError
 from ...runtime.context.summary import SUMMARY_PREFIX
@@ -894,7 +895,11 @@ class PiModelAdapter:
             if not connected or not approved:
                 self._tool_stop_reason = 'web_approval_not_granted'
                 return self._deny(call, self._tool_stop_reason)
-            permission = self._permission.review(call, binding)
+            if (approved == WEB_FETCH_ONCE and name == 'web_fetch' and len(web_urls) == 1
+                    and self._can_request_web_fetch()):
+                permission = ToolDecision(True)
+            else:
+                permission = self._permission.review(call, binding)
         if not permission.allowed:
             if (not self._permission.unattended and self._permission.effective_state == 'declared'
                     and name in {'read', 'edit', 'write', 'bash', 'web_fetch'}):

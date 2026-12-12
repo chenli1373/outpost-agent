@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
-                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=()):
+                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None):
     proactive_session = proactive_session or source == 'proactive'
     if proactive_session:
         work_routes = None
@@ -56,7 +56,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    '不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当成环境观察。'
                    '不联网、不读取文件、不执行命令。' + action_rule +
                    '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
-        history = records.messages(limit=64, proactive_session=proactive_session)
+        history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id)
         previous = history[-1] if history else None
         memory_model = memory_model or model
         memories = []
@@ -110,7 +110,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             records.fail(generation, 'duplicate_proactive_message')
             return None
         message_id = (records.complete(generation, text, work_route=True) if work_routes
-                      else records.complete(generation, text, proactive_session=proactive_session))
+                      else records.complete(generation, text, proactive_session=proactive_session, session_id=session_id))
     except asyncio.CancelledError:
         records.fail(generation, 'interrupted', release_unstarted=True)
         raise

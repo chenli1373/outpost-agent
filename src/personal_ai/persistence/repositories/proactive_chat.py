@@ -159,7 +159,8 @@ class ProactiveChatRecords:
         with self.store.session() as db:
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
-    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0):
+    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
+                      create_proactive_session=False, session_id=None):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -178,8 +179,22 @@ class ProactiveChatRecords:
                        (now.isoformat(), now.isoformat(), replied, proactive_only, replied, replied,
                         self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
             if content is not None:
+                if proactive_session and create_proactive_session:
+                    self._proactive_session(db, create=True)
                 self._append_message(db, 'user', 'user', content, now.isoformat(),
-                                     proactive_session=proactive_session, image_count=image_count)
+                                     proactive_session=proactive_session, image_count=image_count, session_id=session_id)
+
+    def active_session_id(self):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return self._active_session(db)
+
+    def require_daily_session(self, session_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            if connection.execute('''SELECT 1 FROM daily_chat_sessions WHERE id=? AND archived=0
+                AND id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)''',
+                                  (session_id,)).fetchone() is None:
+                raise StateConflict('共享的总会话已归档或删除，请在电脑端重新共享')
 
     @staticmethod
     def _active_session(db):
@@ -213,8 +228,11 @@ class ProactiveChatRecords:
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0):
-        session_id = self._proactive_session(db) if proactive_session else self._active_session(db)
+    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0, session_id=None):
+        if session_id is not None:
+            self.require_daily_session(session_id, db=db)
+        else:
+            session_id = self._proactive_session(db) if proactive_session else self._active_session(db)
         if session_id is None:
             raise StateConflict('主动聊天会话不存在')
         message_id = db.execute('''UPDATE proactive_chat_state SET last_message_id=last_message_id+1
@@ -272,7 +290,7 @@ class ProactiveChatRecords:
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
-    def complete(self, generation, text, *, work_route=False, proactive_session=False):
+    def complete(self, generation, text, *, work_route=False, proactive_session=False, session_id=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -284,7 +302,7 @@ class ProactiveChatRecords:
                 raise StateConflict('聊天生成已过期，不发送原定消息')
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
-                                              proactive_session=proactive_session or source == 'proactive')
+                                              proactive_session=proactive_session or source == 'proactive', session_id=session_id)
             db.execute("UPDATE daily_chat_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
             proactive = row['source'] == 'proactive'
             same_day = state['daily_date'] == completed_at.date().isoformat()

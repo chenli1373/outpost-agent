@@ -36,7 +36,7 @@ from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import invocation_path
 from ..skills.package import MAX_FILE_BYTES
 from ..policy.approvals import validate_resolution
-from ..policy.permissions import PermissionBroker, protected_project_path
+from ..policy.permissions import WEB_FETCH_ONCE, PermissionBroker, protected_project_path
 from .project_git import project_git_evidence
 from .project_followup import ProjectFollowup
 from .work_rules import global_work_prompt, project_directory, project_work_prompt, read_work_rules, revision
@@ -120,6 +120,7 @@ class RuntimeService:
         self._web_approvals: dict[int, tuple[dict, asyncio.Future]] = {}
         self._progress: dict[int, deque] = {}
         self._steering_adapters: dict[int, PiModelAdapter] = {}
+        self._ordered_input_tasks: set[int] = set()
         self._finished_progress: dict[int, deque] = {}
         self._persona_prompt = ''
         self._persona_store = persona_store
@@ -149,7 +150,7 @@ class RuntimeService:
                      preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
                      discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
-                     include_git=False, project_progress=False, directory_trust=None):
+                     include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False):
         if skill_trial is not None and skill_scope != 'installed':
             raise StateConflict('已安装 Skill 需要明确的独立试用授权')
         # Interactive work uses explicit caps; unattended work retains bounded defaults.
@@ -329,7 +330,7 @@ class RuntimeService:
             model_call_limit=min(model_limits, default=None),
             tool_call_limit=min(tool_limits, default=None),
             tool_proposal_limit=min(proposal_limits, default=None), context_chars_limit=self.max_context_chars,
-            prepare_messages=prepare_messages, start_paused=start_paused,
+            prepare_messages=prepare_messages, record_input=record_input, start_paused=start_paused,
             work_rules=work_rules,
             project_directory=str(bound_root) if bound_root is not None else None, project_rules=project_rules,
             project_progress=project_progress, project_access=project_access,
@@ -343,7 +344,7 @@ class RuntimeService:
                             if skill_scope == 'installed' and skill_trial is None else None,
         )
         self._schedule(task_id, session_id, permission=self._project_permission(broker, task_id, bound_root, project_access),
-                       paused=start_paused)
+                       paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules))
 
@@ -452,7 +453,7 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None,
-                       directory_trust=None, existing_material_only=False, record_input=None):
+                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False):
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
         if existing_material_only:
@@ -525,7 +526,7 @@ class RuntimeService:
         if session_id is None:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
-            permission, task_id, bound_root, project_access), paused=start_paused)
+            permission, task_id, bound_root, project_access), paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules is not None))
 
@@ -639,7 +640,9 @@ class RuntimeService:
             entries.append((str(path), preview))
         return prompt + '\n'.join(lines), updated, entries
 
-    def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None):
+    def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False):
+        if ordered_input:
+            self._ordered_input_tasks.add(task_id)
         resume_event = asyncio.Event()
         if not paused:
             resume_event.set()
@@ -755,6 +758,7 @@ class RuntimeService:
         self._interrupted_jobs.discard(job)
         self._service_stopped_jobs.discard(job)
         self._jobs.pop(task_id, None)
+        self._ordered_input_tasks.discard(task_id)
         self._resume_events.pop(task_id, None)
         self._sessions.pop(task_id, None)
         self._permissions.pop(task_id, None)
@@ -1223,7 +1227,8 @@ class RuntimeService:
 
     async def _request_web_approval(self, task_id, urls):
         if pending := self._web_approvals.get(task_id):
-            return await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
+            previous = await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
+            return previous is True
         decision = asyncio.get_running_loop().create_future()
         request = {'id': uuid4().hex, 'tool': 'web_fetch', 'url': urls[0]}
         if len(urls) > 1:
@@ -1237,6 +1242,28 @@ class RuntimeService:
         finally:
             if not decision.done():
                 decision.set_result(False)
+            if not decision.cancelled() and decision.result() == WEB_FETCH_ONCE:
+                self._web_approvals.pop(task_id, None)
+
+    def approval_requests(self):
+        return [(task, dict(request)) for task, (request, decision) in self._web_approvals.items()
+                if not decision.done() and self.runtime.task(task)['status'] == 'running']
+
+    def resolve_web_fetch_once(self, task_id, request_id, approved):
+        pending = self._web_approvals.get(task_id)
+        if (pending is None or pending[0]['id'] != request_id or pending[1].done()
+                or pending[0]['tool'] != 'web_fetch' or 'urls' in pending[0]):
+            return False
+        task = self.runtime.task(task_id)
+        broker = self._permissions.get(task_id)
+        if (task['status'] != 'running' or task['mode'] != 'interactive' or broker is None
+                or broker.unattended or broker.effective_state != 'declared'):
+            return False
+        with self.runtime.store.session() as db:
+            if self.runtime.store.active_multiturn_replay(db, task_id):
+                return False
+        pending[1].set_result(WEB_FETCH_ONCE if approved else False)
+        return True
 
     async def resolve_web_approval(self, task_id, request_id, approved):
         pending = self._web_approvals.get(task_id)
@@ -1421,7 +1448,8 @@ class RuntimeService:
         task = self.runtime.task(task_id)
         adapter = self._steering_adapters.get(task_id)
         job = self._jobs.get(task_id)
-        if task['status'] != 'running' or adapter is None or job is None or job.cancelling():
+        if (task_id in self._ordered_input_tasks or task['status'] != 'running' or adapter is None
+                or job is None or job.cancelling()):
             return False
         if self.runtime.steering_applied(task_id, steer_id):
             return True
@@ -1926,9 +1954,7 @@ class RuntimeService:
 
     def pending_web_requests(self):
         """仅列出仍在等待决定的请求编号。网址与查询内容留在原任务内。"""
-        return [{'task_id': task, 'request_id': request['id']}
-                for task, (request, decision) in self._web_approvals.items()
-                if not decision.done() and self.runtime.task(task)['status'] == 'running']
+        return [{'task_id': task, 'request_id': request['id']} for task, request in self.approval_requests()]
 
     def background_write_approvals(self):
         return self.runtime.background_write_approvals()
@@ -2246,7 +2272,7 @@ class RuntimeService:
                 if task['mode'] == 'interactive':
                     task['turn_duration_seconds'] = self.runtime.completed_turn_duration(session_id)
         adapter = self._steering_adapters.get(task_id)
-        if adapter is not None and adapter.steering_ready:
+        if task_id not in self._ordered_input_tasks and adapter is not None and adapter.steering_ready:
             task['steering_ready'] = True
         if after is not None:
             progress = self._progress.get(task_id, self._finished_progress.get(task_id, ()))

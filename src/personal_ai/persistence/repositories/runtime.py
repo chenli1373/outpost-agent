@@ -451,7 +451,7 @@ class RuntimeStore:
                           permission=None, start_paused=False,
                           input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
-                          project_rules=None, project_progress=False, project_access=None, **task_options):
+                          project_rules=None, project_progress=False, project_access=None, record_input=None, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -482,7 +482,9 @@ class RuntimeStore:
                 self._append_message(db, session_id, Message('system', content), now)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now, new_session=True)
             self._snapshot_project_rules(db, session_id, project_rules, now)
-            self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
+            message_id = self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
+            if record_input is not None:
+                record_input(db, task_id, session_id, message_id)
             self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated)
             if skill_catalog:
                 project_key = task_options.get('project_key')
@@ -733,7 +735,10 @@ class RuntimeStore:
                 return self.model_call_progress(session_id, db=connection)
         row = db.execute('SELECT COUNT(*), COALESCE(MAX(turn), 0) FROM runtime_model_calls WHERE session_id=?',
                          (session_id,)).fetchone()
-        return tuple(row)
+        auxiliary = db.execute("""SELECT COUNT(*) FROM model_calls
+            WHERE kind='wechat_document' AND budget_bucket='runtime_session' AND budget_owner=?""",
+            (session_id,)).fetchone()[0]
+        return row[0] + auxiliary, row[1]
 
     def extend_model_budget(self, task_id, *, expected_total, total_limit, service_limit):
         if (any(type(value) is not int or value < 0 for value in (expected_total, total_limit))
@@ -879,7 +884,6 @@ class RuntimeStore:
                     AND due_at=? AND remaining>0 RETURNING task_id''', (task_id, scheduled_due)).fetchone()
                 if claimed is None:
                     return None
-                self._event(db, task_id, session_id, 'project_schedule_dispatched', {'due_at': scheduled_due})
                 self.mark_chat_detached(task_id, db=db)
             for row in interrupted_reads:
                 db.execute("UPDATE runtime_tool_calls SET status='cancelled' WHERE id=?", (row['id'],))
@@ -890,6 +894,10 @@ class RuntimeStore:
             self._snapshot_project_rules(db, session_id, project_rules, now)
             self.set_project_round_access(task_id, project_access, db=db)
             message_id = self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
+            if scheduled_due is not None:
+                revision, _ = current_plan(db, task_id)
+                self._event(db, task_id, session_id, 'project_schedule_dispatched',
+                            {'due_at': scheduled_due, 'revision': revision, 'input_id': message_id})
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
@@ -1754,6 +1762,16 @@ class RuntimeStore:
             self._event(db, task_id, session_id, 'model_turn', turn_detail)
             self._event(db, task_id, session_id, 'artifact_written', {'artifact_id': artifact['id']})
             self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
+            dispatch = db.execute('''SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?
+                AND type='project_schedule_dispatched' ORDER BY id DESC LIMIT 1''', (task_id, session_id)).fetchone()
+            if dispatch is not None:
+                scheduled = json.loads(dispatch['detail'])
+                latest_input = db.execute("SELECT MAX(id) FROM runtime_messages WHERE session_id=? AND role='user'",
+                                          (session_id,)).fetchone()[0]
+                if scheduled.get('input_id') == latest_input and latest_input is not None:
+                    self._event(db, task_id, session_id, 'project_schedule_result',
+                                {'dispatch_id': dispatch['id'], 'revision': scheduled['revision'],
+                                 'due_at': scheduled['due_at'], 'artifact_id': artifact['id']})
             self._observe_reply(db, artifact, text)
             return artifact
 

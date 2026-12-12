@@ -26,6 +26,8 @@ from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_prof
 from ...skills.library import SkillLibrary
 from ...skills.package_revision import PackageCandidates
 from ...application.inbox_archive import InboxArchive
+from ..wechat import WeChatConnector
+from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.runtime_service import normalize_session_name
@@ -379,6 +381,10 @@ class SkillDecision(BaseModel):
     evaluation_id: int | None = None
 
 
+class WeChatPin(BaseModel):
+    pin: str | None = Field(default=None, pattern=r'^[0-9]{1,12}$')
+
+
 class RuntimeImage(BaseModel):
     path: str = Field(min_length=1, max_length=4096, pattern=r'\S')
     mime_type: str | None = Field(default=None, pattern=r'^image/(?:png|jpeg|webp|bmp)$')
@@ -619,7 +625,7 @@ class PersonaBindingRequest(BaseModel):
 
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
                context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
-               work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None, skill_install_root=None):
+               work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None, skill_install_root=None, wechat_client=None):
     registered_mcp_tools = frozenset(f'mcp:{spec.name}:{tool}' for spec in mcp_registry.list() if spec.replay_mounts
                                      for tool, _ in spec.tool_risks) if mcp_registry is not None else frozenset()
     active: dict[int, asyncio.Task] = {}
@@ -648,6 +654,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     replay_monitors: set[asyncio.Task] = set()
     isolated_replays: dict[int, asyncio.Task] = {}
     intake_pause_generation = dict.fromkeys(workflows, 0)
+    clawbot = None
 
     async def run_exclusive(job, *args):
         async with auxiliary:
@@ -1623,7 +1630,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox
+        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot
         with (state / 'service.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1797,6 +1804,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     tool_config = {
                         "policy_factory": lambda: PolicyReview(allowed_roots=roots, writable_roots=roots,
                                                                protected_roots=tuple(sources.values()),
+                                                               private_roots=(state / 'wechat', store.path,
+                                                                              store.path.with_name(store.path.name + '-wal'),
+                                                                              store.path.with_name(store.path.name + '-shm'),
+                                                                              store.path.with_name(store.path.name + '-journal')),
                                                                allowed_commands=RUNTIME_SHELL_COMMANDS,
                                                                docker_sandbox=sandbox),
                         "permission_factory": PermissionBroker,
@@ -1824,11 +1835,61 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             evaluations.recover()
             if isinstance(runtime_service, RuntimeService):
                 await lifecycle().startup(discovery)
+            wechat_jobs = []
+            if managed_runtime or wechat_client is not None and isinstance(runtime_service, RuntimeService):
+                clawbot = ClawBot(state / 'wechat' / 'account.json', client=wechat_client, inbox=material_inbox)
+
+                def prepare_wechat_image(generation, name, selection):
+                    alias = frozen_catalog_alias(selection)
+                    if alias is None or model_catalog is None or not (
+                        model_catalog.models[alias].official_deepseek and selection['model'] == 'deepseek-flash'
+                    ):
+                        raise StateConflict('当前会话需使用 DeepSeek 官方 Flash 模型才能分析微信图片')
+                    return clawbot.prepare_image(generation, name)
+
+                clawbot.connector = WeChatConnector(
+                    runtime_service, clawbot,
+                    select_model=lambda: model_choice(model_catalog.default) if model_catalog else native_selection(),
+                    validate_model=require_task_model,
+                    proactive_reply=reply_wechat_proactive,
+                    daily_reply=reply_wechat_main,
+                    proactive_latest=lambda: next((row['content'] for row in reversed(
+                        proactive.messages(limit=20, proactive_session=True)) if row['source'] == 'proactive'), None),
+                    prepare_image=prepare_wechat_image,
+                    documents=clawbot,
+                )
+
+                async def dispatch_wechat():
+                    while True:
+                        if clawbot.status == 'connected':
+                            await clawbot.connector.process_pending()
+                            await clawbot.connector.sync_replies()
+                        await asyncio.sleep(0.5)
+
+                async def dispatch_wechat_proactive():
+                    while True:
+                        if clawbot.status == 'connected':
+                            await clawbot.connector.process_proactive()
+                        await asyncio.sleep(0.5)
+
+                async def dispatch_wechat_documents():
+                    while True:
+                        if clawbot.status == 'connected':
+                            await clawbot.connector.process_document()
+                        await asyncio.sleep(0.5)
+
+                wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
+                               asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
+                               asyncio.create_task(dispatch_wechat_documents())]
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
             finally:
                 scheduler.cancel()
+                for job in wechat_jobs:
+                    job.cancel()
+                if wechat_jobs:
+                    await asyncio.gather(*wechat_jobs, return_exceptions=True)
                 try:
                     with suppress(asyncio.CancelledError):
                         await scheduler
@@ -1894,6 +1955,110 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.exception_handler(ContextLimit)
     async def conflict(_request: Request, error: StateConflict):
         return JSONResponse({'detail': str(error)}, status_code=409)
+
+    def require_clawbot():
+        if clawbot is None:
+            raise HTTPException(503, '微信接入需要运行 Outpost Runtime')
+        return clawbot
+
+    @app.get('/integrations/wechat')
+    async def wechat_status():
+        bot = require_clawbot()
+        summary = bot.connector.status_text()
+        return {'bound': summary is not None, 'connection': bot.status, 'summary': summary,
+                'delivery_issues': [{key: row[key] for key in ('status', 'kind', 'task_id', 'session_id')}
+                                    for row in bot.connector.outbound() if row['status'] in {'unknown', 'failed'}]}
+
+    @app.get('/integrations/wechat/voice')
+    async def wechat_voice_usage():
+        return {'records': await asyncio.to_thread(require_clawbot().connector.voice_usage)}
+
+    class WeChatReportGrant(BaseModel):
+        confirmed: Literal[True]
+        generation: str = Field(pattern=r'^[0-9a-f]{32}$')
+        revision: int = Field(strict=True, gt=0, lt=2**63)
+
+    @app.get('/integrations/wechat/reports/{task_id}')
+    async def wechat_report_settings(task_id: int):
+        return require_clawbot().connector.report_settings(task_id)
+
+    @app.put('/integrations/wechat/reports/{task_id}')
+    async def enable_wechat_reports(task_id: int, grant: WeChatReportGrant):
+        await require_clawbot().connector.set_report_delivery(task_id, generation=grant.generation, revision=grant.revision)
+        return {'active': True}
+
+    @app.delete('/integrations/wechat/reports/{task_id}')
+    async def disable_wechat_reports(task_id: int):
+        await require_clawbot().connector.set_report_delivery(task_id)
+        return {'active': False}
+
+    class WeChatDocumentDecision(BaseModel):
+        approved: bool = Field(strict=True)
+        digest: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+    @app.get('/integrations/wechat/files')
+    async def wechat_files():
+        return {'requests': await asyncio.to_thread(require_clawbot().connector.document_requests)}
+
+    @app.post('/integrations/wechat/files/{input_id}')
+    async def decide_wechat_file(input_id: int, decision: WeChatDocumentDecision):
+        await asyncio.to_thread(require_clawbot().connector.decide_document, input_id, **decision.model_dump())
+        return {'approved': decision.approved}
+
+    @app.post('/integrations/wechat/binding')
+    async def begin_wechat_binding():
+        try:
+            return await require_clawbot().begin_binding()
+        except StateConflict:
+            raise
+        except (OSError, ValueError) as error:
+            raise HTTPException(502, '无法获取微信二维码，请稍后重试') from error
+
+    @app.post('/integrations/wechat/binding/poll')
+    async def poll_wechat_binding(request: WeChatPin):
+        try:
+            return await require_clawbot().binding_step(request.pin)
+        except StateConflict:
+            raise
+        except (OSError, ValueError) as error:
+            raise HTTPException(502, '微信绑定失败，请重新发起扫码') from error
+
+    @app.delete('/integrations/wechat/binding')
+    async def unbind_wechat():
+        return {'unbound': await require_clawbot().unbind()}
+
+    @app.get('/integrations/wechat/sessions')
+    async def list_wechat_sessions():
+        return {'message': require_clawbot().connector.local_session_control()}
+
+    @app.post('/integrations/wechat/sessions/main')
+    async def select_wechat_main_session():
+        return {'message': require_clawbot().connector.local_session_control(to_main=True)}
+
+    @app.put('/integrations/wechat/sessions/main/share')
+    async def share_wechat_main_session():
+        connector = require_clawbot().connector
+        async with daily_reply_lock:
+            if connector.binding() is None:
+                raise StateConflict('请先连接微信')
+            session_id = proactive.active_session_id()
+            await connector.share_daily_session(session_id)
+        return {'session_id': session_id}
+
+    @app.delete('/integrations/wechat/sessions/main/share')
+    async def unshare_wechat_main_session():
+        connector = require_clawbot().connector
+        async with daily_reply_lock:
+            await connector.share_daily_session(None)
+        return {'unshared': True}
+
+    @app.post('/integrations/wechat/sessions/{task_id}')
+    async def share_wechat_session(task_id: int):
+        return {'session_id': require_clawbot().connector.share_session(task_id)}
+
+    @app.delete('/integrations/wechat/sessions/{task_id}')
+    async def unshare_wechat_session(task_id: int):
+        return {'unshared': await require_clawbot().connector.unshare_session(task_id)}
 
     @app.get('/runtime/skills/diagnostics')
     async def runtime_skill_diagnostics(
@@ -3471,8 +3636,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
-    def daily_model_choice(alias=None, *, proactive_session=False):
-        if not proactive_session and alias is None and (saved := proactive.session_model()) is not None:
+    def daily_model_choice(alias=None, *, proactive_session=False, session_id=None):
+        if not proactive_session and alias is None and (saved := proactive.session_model(session_id)) is not None:
             selection, _ = session_model_alternatives(saved, daily=True)
             if selection != saved:
                 raise StateConflict('会话绑定的模型配置已变化，请用 /resume 重新打开会话')
@@ -3482,13 +3647,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
-    async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=()):
+    async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
+                             session_id=None, validate_share=None):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
         selection = native_selection()
         if model_catalog is not None:
-            selection = daily_model_choice(model_alias, proactive_session=proactive_session)
+            selection = daily_model_choice(model_alias, proactive_session=proactive_session, session_id=session_id)
             selected, _ = frozen_runner(selection)
             identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
@@ -3506,11 +3672,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.runtime.has_active_tasks()
             return False
         def validate_chat_model():
-            current = (daily_model_choice(model_alias, proactive_session=proactive_session)
+            if validate_share is not None:
+                validate_share()
+            current = (daily_model_choice(model_alias, proactive_session=proactive_session, session_id=session_id)
                        if model_catalog is not None else native_selection())
             if current != selection:
                 raise StateConflict('日常聊天模型配置已变化，请重新发送')
-        def notify_proactive(_message_id):
+        def notify_proactive(message_id):
+            if clawbot is not None and clawbot.status == 'connected':
+                clawbot.connector.enqueue_proactive_reminder(message_id)
             if desktop_notifications is not None and not any(
                     expires > monotonic() for expires in foreground_chat_clients.values()):
                 desktop_notifications.proactive(proactive.proactive_session()['id'])
@@ -3519,9 +3689,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
-                budget=context_budget, source=source, memory=memory, memory_model=memory_identity, validate_model=validate_chat_model,
+                budget=context_budget, source=source, memory=memory if session_id is None else None,
+                memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None, images=images)
+                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id)
             return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
@@ -3661,19 +3832,48 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_main_chat(request: DailyChatPrompt):
         return await reply_daily_chat(request)
 
-    async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None):
+    async def reply_wechat_proactive(text, generation):
+        return await reply_wechat_chat(text, generation)
+
+    async def reply_wechat_main(text, generation, session_id):
+        return await reply_wechat_chat(text, generation, session_id=session_id)
+
+    async def reply_wechat_chat(text, generation, *, session_id=None):
+        try:
+            result = await reply_daily_chat(DailyChatPrompt(prompt=text), wechat_generation=generation, session_id=session_id)
+        except HTTPException as error:
+            raise StateConflict('微信聊天回复失败') from error
+        reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
+        if reply is None:
+            raise StateConflict('微信聊天回复不可用')
+        return reply
+
+    async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '日常聊天不接受外部材料引用，请通过正式任务入口办理')
+
+        def validate_share():
+            binding = clawbot.connector.binding()
+            if binding is None or binding['generation'] != wechat_generation:
+                raise StateConflict('微信绑定已失效')
+            if session_id is not None:
+                if binding['daily_session_id'] != session_id:
+                    raise StateConflict('微信总会话共享已变更')
+                proactive.require_daily_session(session_id)
+
         async with daily_reply_lock:
-            is_proactive = proactive_session_id is not None
-            if is_proactive:
+            is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
+            if wechat_generation is not None:
+                validate_share()
+            elif is_proactive:
                 require_proactive_session(proactive_session_id)
             if model_catalog is not None or request.model_alias is not None:
-                choice = daily_model_choice(request.model_alias, proactive_session=is_proactive)
-                if not is_proactive and proactive.session_model() != choice:
+                choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
+                if not is_proactive and session_id is None and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            proactive.user_activity(content=request.prompt, proactive_session=is_proactive, image_count=len(request.images))
+            proactive.user_activity(content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
+                                    create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id)
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
@@ -3683,7 +3883,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             try:
                 message_id, persona_name, selection = await run_daily_chat(
                     source='reply', model_alias=request.model_alias, work_routes=work_routes,
-                    proactive_session=is_proactive,
+                    proactive_session=is_proactive, session_id=session_id,
+                    validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images))
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
@@ -3705,7 +3906,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
-            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive), 'persona_name': persona_name,
+            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=session_id), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
