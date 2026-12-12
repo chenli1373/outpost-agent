@@ -29,7 +29,8 @@ from . import http_error_detail
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
-                     format_turn_duration, runtime_status_fields, runtime_status_guidance)
+                     format_turn_duration, runtime_status_guidance)
+from .status_panel import TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
@@ -1437,6 +1438,166 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             for message in history['messages'] if message['role'] == 'user'
         ]
 
+    def background_task_groups(result):
+        groups = {'需要处理': [], '进行中': [], '已结束': []}
+        for item in result:
+            status = item['status']
+            action = _TASK_ACTIONS.get(item.get('pending_action'))
+            state, hint = action or (_TASK_LABELS.get(status, status), '')
+            if action or status in ('awaiting_user', 'blocked', 'paused'):
+                group = '需要处理'
+                if not hint:
+                    hint = {'awaiting_user': '打开任务核对待确认事项',
+                            'blocked': '打开任务查看受阻原因',
+                            'paused': '打开任务后可继续'}.get(status, '')
+            elif status == 'running':
+                group = '进行中'
+                if item['id'] != task_id:
+                    watched_tasks.add(item['id'])
+                if item.get('recovered'):
+                    hint = '已从上次进度接续'
+            else:
+                group = '已结束'
+                if item.get('has_artifacts'):
+                    hint = '打开后用 /artifacts 查看产物'
+            reason = item.get('recovery_block_message', '')
+            title = item['title'].partition('\n')[0].strip() or '未命名任务'
+            groups[group].append((item['id'], state, title, ' · '.join(filter(None, (hint, reason)))))
+        return groups
+
+    def status_endpoint(task, alias):
+        if task is not None:
+            return f"/runtime/tasks/{task['id']}?refresh_balance=true"
+        query = '?' + urlencode({'alias': alias}) if alias else ''
+        return '/runtime/model-balance' + query
+
+    def status_pages(task):
+        snapshot = task or {}
+        daily = task is None and workspace_chat
+        choices = footer_models or {}
+        default = (choices.get('daily_model') if daily else None) or choices.get('current') or {}
+        alias = model_alias or default.get('alias')
+        selection = (snapshot.get('model_selection') or {}) if task is not None else next(
+            (item for item in choices.get('models', ()) if item['alias'] == alias),
+            default if alias == default.get('alias') else {'alias': alias},
+        )
+        model = selection.get('model') or selection.get('alias') or '未知'
+        thinking = snapshot.get('thinking_level') if task is not None else choices.get('thinking_levels', {}).get(
+            alias, choices.get('thinking_level') if alias == default.get('alias') else None,
+        )
+        directory = snapshot.get('project_directory')
+
+        def load(tab):
+            nonlocal snapshot
+            fields = []
+            if tab == 0:
+                try:
+                    current = call_api(status_endpoint(task, alias if daily else model_alias))
+                except _LOOKUP_ERRORS as error:
+                    current = None
+                    balance_error = ('不可查询（当前模型未配置或运行时未启用）'
+                                     if task is None and isinstance(error, HTTPError) and error.code == 404
+                                     else '暂时无法查询')
+                if task is not None and current is not None:
+                    snapshot = current
+                fields = [('当前模型', model), ('思考程度', thinking or '未知')]
+                source = (last_daily_reply or {}) if daily else snapshot
+                usage = source.get('usage') or {}
+                count = usage.get('reported_tokens')
+                if count is None:
+                    tokens = '未知'
+                else:
+                    tokens = f'{count:,}' + ('（部分）' if usage.get('token_status') == 'partial' else '')
+                if daily and last_daily_reply:
+                    previous = source.get('model_selection') or {}
+                    previous_model = previous.get('model') or previous.get('alias')
+                    if previous_model:
+                        tokens += f' · {previous_model}'
+                fields.append(('上一轮 Token' if daily else '任务 Token', tokens))
+                breakdown = usage.get('token_breakdown') or {}
+                counts = []
+                for key, label in (('input', '输入'), ('output', '输出'), ('cache_read', '缓存读'),
+                                   ('cache_write', '缓存写'), ('reasoning', '其中推理')):
+                    item = breakdown.get(key) or {}
+                    if (amount := item.get('tokens')) is not None:
+                        suffix = '（部分）' if item.get('status') == 'partial' else ''
+                        counts.append(f'{label} {amount:,}{suffix}')
+                if counts:
+                    fields.append(('Token 明细', ' / '.join(counts)))
+                remaining, limit = usage.get('context_chars_remaining'), usage.get('context_chars_limit')
+                if remaining is not None and limit:
+                    ratio = min(1, max(0, remaining / limit))
+                    filled = round(ratio * 10)
+                    fields.append(('上下文余量', f'{"█" * filled}{"░" * (10 - filled)} {ratio:.0%} · 按字符估算'))
+                else:
+                    fields.append(('上下文余量', '未知'))
+                for key, limit_key, label in (('model_turns', 'model_turn_limit', '模型回合'),
+                                              ('tool_calls', 'tool_call_limit', '工具调用'),
+                                              ('tool_proposals', 'tool_proposal_limit', '工具提议')):
+                    maximum = usage.get(limit_key)
+                    used = usage.get(key)
+                    if used is not None:
+                        text = f'{used}/{maximum}（余 {maximum - used}）' if maximum is not None else str(used)
+                        fields.append((label, text))
+                balance = (current or {}) if task is None else usage.get('account_balance') or {}
+                if current is None and balance:
+                    balance = balance | {'stale': True}
+                if current is None and not balance:
+                    fields.append(('账户余额', balance_error))
+                else:
+                    fields.extend((label, value or None) for line in format_account_balance(balance).split(' | ')
+                                  for label, _, value in [line.partition('：')])
+            elif tab == 1:
+                fields = [('模型连接', selection.get('endpoint') or '未知'),
+                          ('工作目录', directory or directory_project or str(Path.cwd()))]
+                if directory:
+                    query = urlencode({'project_path': directory})
+                    try:
+                        settings = call_api(f'/runtime/project-permissions?{query}')
+                        mode = {'interactive': '交互审批', 'unattended': '无人值守'}.get(settings.get('mode'), '未知')
+                        fields.extend([('审批模式', mode), ('目录信任', '已信任' if settings['trusted'] else '未信任')])
+                    except _LOOKUP_ERRORS:
+                        fields.append(('项目权限', '暂时无法查询'))
+                    try:
+                        paths = call_api(f"/runtime/tasks/{task['id']}/project-reads")['paths']
+                        fields.append(('已记住的只读范围', f'{len(paths)} 项 · /reads 查看' if paths else '无'))
+                    except _LOOKUP_ERRORS:
+                        fields.append(('已记住的只读范围', '暂时无法查询'))
+            elif tab == 2:
+                title = (snapshot.get('session_name') or snapshot.get('goal')) if task is not None else (
+                    pending_session_name or daily_title)
+                state = snapshot.get('status')
+                action = _TASK_ACTIONS.get(snapshot.get('pending_action'))
+                phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
+                    action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
+                fields = [('会话名称', title or '新会话'),
+                          ('会话类型', '日常聊天' if daily else '项目会话' if directory else '任务会话'),
+                          ('执行状态', phase)]
+                if task is not None:
+                    fields.insert(2, ('任务编号', f"#{task['id']}"))
+                    if action:
+                        fields.append(('下一步', action[1]))
+                    if snapshot.get('interrupted_web_resume_available'):
+                        fields.append(('下一步', '网页读取已中断，可输入「继续」'))
+                    if reason := snapshot.get('recovery_block_message'):
+                        fields.append(('恢复提示', reason))
+                    fields.extend((message, None) for message in runtime_status_guidance(snapshot))
+            else:
+                try:
+                    groups = background_task_groups(call_api('/runtime/tasks'))
+                except _LOOKUP_ERRORS:
+                    return [(None, '暂时无法查询任务，可重新打开面板。', None)]
+                rows = []
+                for group, items in groups.items():
+                    if items:
+                        rows.append((None, group, None))
+                        rows.extend((number, f'#{number}  {state}  {title}', hint)
+                                    for number, state, title, hint in items)
+                return rows or [(None, '暂无后台任务。可用 /work 交办项目任务。', None)]
+            return [(None, label, value) for label, value in fields]
+
+        return load
+
     def show_status(task):
         daily = task is None and workspace_chat
         if daily:
@@ -1465,14 +1626,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 print(('上一轮用量：' + format_chat_status(previous)).translate(_TERMINAL_CONTROLS))
             else:
                 print('上一轮用量：未知')
-        if task is None:
-            balance_alias = selected if daily else model_alias
-            options = {'alias': balance_alias} if balance_alias else {}
-            status_path = '/runtime/model-balance'
-            if options:
-                status_path += '?' + urlencode(options)
-        else:
-            status_path = f"/runtime/tasks/{task['id']}?refresh_balance=true"
+        status_path = status_endpoint(task, selected if daily else model_alias)
         try:
             current = call_api(status_path)
         except HTTPError as error:
@@ -1489,12 +1643,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return
         if daily:
             print(format_account_balance(current).translate(_TERMINAL_CONTROLS))
-        elif styled_chat:
-            print('当前会话状态')
-            fields = (['尚未提交任务。', format_account_balance(current)] if task is None
-                      else runtime_status_fields(current))
-            for field in fields:
-                print('  ' + field.translate(_TERMINAL_CONTROLS))
         else:
             status_line = ('尚未提交任务。 | ' + format_account_balance(current) if task is None
                            else format_runtime_status(current))
@@ -2580,6 +2728,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         for name, description in _COMMANDS.items():
                             print(f'{name}  {description}')
                     continue
+                if command in ('/status', '/tasks') and not args and styled_chat:
+                    draft = previous_draft
+                    start = TASKS_TAB if command == '/tasks' else 0
+                    selected_task = show_status_panel(composer, status_pages(task), start=start)
+                    if selected_task is not None:
+                        routed_input = f'/tasks {selected_task}'
+                    continue
                 if command == '/status' and not args:
                     draft = previous_draft
                     show_status(task)
@@ -2616,39 +2771,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = previous_draft
                         continue
                     if number is None:
-                        groups = {'需要处理': [], '进行中': [], '已结束': []}
-                        for item in result:
-                            status = item['status']
-                            action = _TASK_ACTIONS.get(item.get('pending_action'))
-                            state, hint = action or (_TASK_LABELS.get(status, status), '')
-                            if action or status in ('awaiting_user', 'blocked', 'paused'):
-                                group = '需要处理'
-                                if not hint:
-                                    hint = {'awaiting_user': '打开任务核对待确认事项',
-                                            'blocked': '打开任务查看受阻原因',
-                                            'paused': '打开任务后可继续'}.get(status, '')
-                            elif status == 'running':
-                                group = '进行中'
-                                if item['id'] != task_id:
-                                    watched_tasks.add(item['id'])
-                                if item.get('recovered'):
-                                    hint = '已从上次进度接续'
-                            else:
-                                group = '已结束'
-                                if item.get('has_artifacts'):
-                                    hint = '打开后用 /artifacts 查看产物'
-                            reason = item.get('recovery_block_message', '')
-                            title = item['title'].partition('\n')[0].strip() or '未命名任务'
-                            groups[group].append((item['id'], state, title, ' · '.join(filter(None, (hint, reason)))))
+                        groups = background_task_groups(result)
                         if not result:
                             print('暂无后台任务。可用 /work 交办项目任务。')
-                        elif styled_chat:
-                            rows = [(number, ' · '.join(filter(None, (f'{group}  #{number}  {state}', hint, title))))
-                                    for group, items in groups.items() for number, state, title, hint in items]
-                            selection = composer.choose('后台任务  ↑/↓ 选择 · 回车打开 · Esc 返回',
-                                                        [label.translate(_TERMINAL_CONTROLS) for _, label in rows], 0)
-                            if selection is not None:
-                                routed_input = f'/tasks {rows[selection][0]}'
                         else:
                             for group, items in groups.items():
                                 if items:
