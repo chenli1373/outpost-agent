@@ -968,7 +968,7 @@ class Composer:
             name = candidate.rstrip()
             style = ''
             if chosen:
-                style = 'cli.command.selection' if self.text.startswith('/') else 'reverse bold'
+                style = 'cli.command.selection' if self.text.startswith(('/', '$')) else 'reverse bold'
             row = Text('› ' if chosen else '  ', style=style)
             row.append(name)
             if details:

@@ -890,11 +890,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         return ' '.join(skill.get('argument-hint', '').translate(_TERMINAL_CONTROLS).split())[:120]
 
     def completion_label(skill):
-        if source := skill.get('install_source'):
-            description = skill.get('description', '')
-            return ' · '.join(' '.join(value.translate(_TERMINAL_CONTROLS).split())
-                              for value in (argument_hint(skill), description, source) if value)
-        return argument_hint(skill)
+        details = (skill.get('description'), argument_hint(skill), skill.get('install_source'))
+        cleaned = (' '.join(value.translate(_TERMINAL_CONTROLS).split()) for value in details if value)
+        return ' · '.join(filter(None, cleaned))
 
     def skill_menu(choices):
         named_versions = {skill['version'] for alias, skill in choices.items()
