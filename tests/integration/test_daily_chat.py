@@ -42,6 +42,39 @@ def test_fixed_daily_conversation_survives_restart_and_normal_reply_does_not_use
         assert client.get('/daily-chat').status_code == 401
 
 
+def test_daily_image_count_survives_restart_without_clipboard_files(tmp_path):
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
+    state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+    state.mkdir()
+    inbox.mkdir()
+
+    async def runner(prompt):
+        assert '[Image #' not in prompt
+        return '收到。'
+
+    def app():
+        return create_app(state, inbox, 'token', runner=runner, context_budget=ContextBudget(20000, 1000), interval=60)
+
+    with TemporaryDirectory(prefix='outpost-clipboard-') as clipboard, TestClient(app(), headers=AUTH) as client:
+        image = Path(clipboard) / 'fixture.png'
+        import base64
+        image.write_bytes(b'\x89PNG\r\n\x1a\n' + bytes(16))
+        payload = {'prompt': '两张图', 'images': [{'path': str(image)}] * 2}
+        assert client.post('/daily-chat', json=payload).status_code == 422
+        image.write_bytes(base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzC'
+            'MP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=='))
+        sent = client.post('/daily-chat', json=payload)
+        assert sent.raise_for_status().json()['messages'][0]['image_count'] == 2
+    with TestClient(app(), headers=AUTH) as client:
+        user, reply = client.get('/daily-chat').raise_for_status().json()['messages']
+        assert user['content'] == '两张图'
+        assert user['image_count'] == 2 and reply['image_count'] == 0
+        assert clipboard not in str(user)
+
+
 @pytest.mark.parametrize('dispatched', [False, True])
 def test_service_start_recovers_proactive_reservation(tmp_path, dispatched):
     from datetime import datetime, timedelta
@@ -1054,7 +1087,8 @@ def test_workspace_chat_footer_shows_latest_reply_usage(tmp_path, monkeypatch):
     async def budget(self):
         return ContextBudget(16000, 512)
 
-    async def run(self, prompt, on_dispatch):
+    async def run(self, prompt, on_dispatch, *, images=()):
+        assert not images
         on_dispatch()
         return next(results)
 

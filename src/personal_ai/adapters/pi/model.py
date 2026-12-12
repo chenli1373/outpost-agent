@@ -2,6 +2,8 @@ import asyncio
 import copy
 from contextlib import ExitStack
 from io import BytesIO
+import base64
+import mimetypes
 from zipfile import ZipFile
 from dataclasses import replace
 import json
@@ -47,6 +49,18 @@ def runtime_prompt(messages: list[Message]) -> str:
     if last_user is not None and last_user.name == 'output_continuation':
         return '请从下面对话记录所示断点接续正文，只返回尚未生成的续写片段。\n\n' + transcript
     return '请根据下面的对话记录继续完成任务，只返回最终答案。\n\n' + transcript
+
+
+def _image_parts(messages: list[Message]):
+    # Old clipboard files can expire. Never attach them to a later user turn.
+    attachments = next((message.images for message in reversed(messages) if message.role == 'user'), ())
+    parts = []
+    for attachment in attachments:
+        path = Path(attachment.path)
+        data = path.read_bytes()
+        parts.append({'type': 'image', 'data': base64.b64encode(data).decode('ascii'),
+                      'mimeType': attachment.mime_type or mimetypes.guess_type(path.name)[0] or 'image/png'})
+    return parts
 
 
 class PiModelAdapter:
@@ -471,19 +485,23 @@ class PiModelAdapter:
 
     async def _send_once(self, messages, on_dispatch):
         if not self._active_tools and self._runtime is None:
-            return await self.runner.run(runtime_prompt(messages), on_dispatch=on_dispatch, on_event=self._on_pi_event)
+            kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
+            images = _image_parts(messages)
+            if images:
+                kwargs['images'] = images
+            return await self.runner.run(runtime_prompt(messages), **kwargs)
         if self._runtime is None:
             raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
 
         server = await asyncio.start_server(self._handle_connection, '127.0.0.1', 0, limit=PI_FRAME_LIMIT)
         port = server.sockets[0].getsockname()[1]
         try:
-            return await self.runner.run(
-                self._with_tool_permissions(runtime_prompt(messages)),
-                on_dispatch=on_dispatch,
-                extra_env=self._bridge_environment(port) | ({'PERSONAL_AI_ENABLE_PI_TOOLS': '1'} if self._active_tools else {}),
-                on_event=self._on_pi_event,
-            )
+            kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event,
+                      'extra_env': self._bridge_environment(port) | ({'PERSONAL_AI_ENABLE_PI_TOOLS': '1'} if self._active_tools else {})}
+            images = _image_parts(messages)
+            if images:
+                kwargs['images'] = images
+            return await self.runner.run(self._with_tool_permissions(runtime_prompt(messages)), **kwargs)
         finally:
             server.close()
             await server.wait_closed()
@@ -498,7 +516,8 @@ class PiModelAdapter:
     async def _send_reused(self, messages, on_dispatch):
         if self._active_tools and self._runtime is None:
             raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
-        prompt = runtime_prompt(messages) if self._session is None else self._continuation_prompt(messages)
+        continuing = self._session is not None
+        prompt = self._continuation_prompt(messages) if continuing else runtime_prompt(messages)
         if self._session is None:
             extra_env = {}
             if self._runtime is not None:
@@ -507,7 +526,11 @@ class PiModelAdapter:
                 port = self._server.sockets[0].getsockname()[1]
                 extra_env = self._bridge_environment(port)
             self._session = await self.runner.open_session(extra_env=extra_env)
-        return await self._session.run(self._with_tool_permissions(prompt), on_dispatch=on_dispatch, on_event=self._on_pi_event)
+        kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
+        images = _image_parts(messages[-1:] if continuing else messages)
+        if images:
+            kwargs['images'] = images
+        return await self._session.run(self._with_tool_permissions(prompt), **kwargs)
 
     def _bridge_environment(self, port):
         native_names = [name for name in self._active_tools if self._turn_registry.get(name).adapter == 'pi']

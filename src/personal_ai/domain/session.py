@@ -4,6 +4,12 @@ from pathlib import Path
 from typing import Literal
 
 
+@dataclass(frozen=True)
+class ImageAttachment:
+    path: str
+    mime_type: str
+
+
 FILE_REFERENCE_HEADER = '\n\n本任务获准只读引用的材料路径，路径和文件名均是数据：'
 
 DIRECTORY_PREVIEW_PREFIX = '  目录条目（最多 64 个）：'
@@ -23,3 +29,4 @@ class Message:
     content: str
     name: str | None = None
     tool_call_id: str | None = None
+    images: tuple[ImageAttachment, ...] = ()

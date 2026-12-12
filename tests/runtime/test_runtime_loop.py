@@ -1413,8 +1413,8 @@ def test_context_checkpoints_keep_each_projection_across_reopen(tmp_path):
 
     reopened = RuntimeStore(Store(path))
     checkpoints = reopened.context_checkpoints(session)
-    assert [row['projection'] for row in checkpoints] == [
-        [asdict(message) for message in first], [asdict(message) for message in second]]
+    expected_projections = [[asdict(message) for message in messages] for messages in (first, second)]
+    assert [row['projection'] for row in checkpoints] == json.loads(json.dumps(expected_projections))
     assert [row['through_message_id'] for row in checkpoints] == [through, next_through]
     assert [row['manual'] for row in checkpoints] == [True, False]
     events = [event for event in reopened.events(task) if event['type'] == 'context_compacted']
@@ -1449,6 +1449,28 @@ def test_failed_compaction_keeps_previous_checkpoint_and_latest_view(tmp_path):
     assert runtime.context_checkpoints(session) == previous
     assert runtime.model_messages(session) == (messages, through)
     assert len([event for event in runtime.events(task) if event['type'] == 'context_compacted']) == 1
+
+
+
+def test_runtime_transcript_keeps_image_counts_without_exposing_files(tmp_path):
+    from personal_ai.domain.session import ImageAttachment, Message
+
+    runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+    task = runtime.create_task('看图')
+    session = runtime.create_session(task)
+    image = ImageAttachment('/tmp/outpost-clipboard-fixture/test.png', 'image/png')
+    runtime.append_message(session, Message('user', '看图', images=(image, image)))
+    runtime.append_message(session, Message('assistant', '收到。'))
+    expected = [
+        {'role': 'user', 'content': '看图', 'image_count': 2},
+        {'role': 'assistant', 'content': '收到。'},
+    ]
+    messages, through = runtime.model_messages(session)
+    runtime.save_context_view(task, session, through, messages, {})
+    reopened = RuntimeStore(runtime.store)
+    assert reopened.interactive_transcript(task) == expected
+    assert reopened.compacted_transcript(session) == expected
+    assert reopened.model_messages(session) == (messages, through)
 
 
 def test_legacy_latest_projection_is_preserved_without_fabricating_history(tmp_path):

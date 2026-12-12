@@ -21,7 +21,7 @@ from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPAR
                                runtime_skill_reference_prompt, runtime_skill_resources_prompt)
 from ..domain.calls import (PI_LOCAL_FAILURE_REASONS, TRANSIENT_PROVIDER_ERRORS, ModelAdapter, ToolGateway,
                             is_non_patchable_runtime_reason)
-from ..domain.session import FILE_REFERENCE_HEADER, Message, directory_reference_preview
+from ..domain.session import FILE_REFERENCE_HEADER, ImageAttachment, Message, directory_reference_preview
 from ..persistence.database import StateConflict
 from ..runtime.context import ContextLimit, compact_messages, runtime_context_bytes
 from ..runtime.engine import AgentLoop, RunResult
@@ -146,7 +146,7 @@ class RuntimeService:
     async def submit(self, prompt, *, goal=None, mode='interactive', skill_version=None,
                      skill_scope=None, project_key=None, observation_scope=None, tool_call_limit=None,
                      tool_proposal_limit=None, model_call_limit=None, start_paused=False,
-                     preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(),
+                     preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
                      discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None):
@@ -322,7 +322,7 @@ class RuntimeService:
         project_access = self._project_access_record(access)
         task_id, session_id = self.runtime.create_submission(
             task_goal, prompt, mode=mode, skill_version=skill_version, skill_scope=skill_scope,
-            input_text=input_text, reference_entries=reference_entries, session_name=session_name,
+            input_text=input_text, reference_entries=reference_entries, images=images, session_name=session_name,
             observation_scope=observation_scope, project_key=project_key, worktree_location=worktree_location,
             preference_ids=[row['id'] for row in preferences],
             memory_chars_used=memory_chars_used, memory_token_estimate=memory_token_estimate,
@@ -450,7 +450,7 @@ class RuntimeService:
         return self.runtime.extend_model_budget(task_id, expected_total=expected_total,
                                                 total_limit=total_limit, service_limit=self.max_turns)
 
-    async def followup(self, task_id, prompt, *, references=(), start_paused=False, harness_replay=False,
+    async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None,
                        directory_trust=None, existing_material_only=False, record_input=None):
         if task_id in self._jobs or self.is_compacting(task_id):
@@ -461,7 +461,7 @@ class RuntimeService:
             self._require_discovery_authorization(task_id)
             session_id = self.runtime.append_followup(
                 task_id, prompt + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
-                input_text=prompt, max_turns=self.max_turns, existing_material_only=True)
+                input_text=prompt, images=images, max_turns=self.max_turns, existing_material_only=True)
             if session_id is None:
                 return None
             self._schedule(task_id, session_id, permission=self.runtime.permission_broker(task_id))
@@ -515,7 +515,7 @@ class RuntimeService:
                 prompt += '\n\n用户已修改以下工作副本。编辑前重新读取文件，保留与本次请求无关的修改：\n' + '\n'.join(updated)
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if references and not include_git or remember or scheduled_due is not None else None,
-                                                  input_text=input_text,
+                                                  input_text=input_text, images=images,
                                                   tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals),
                                                   start_paused=start_paused, harness_replay=harness_replay,
                                                   work_rules=None if harness_replay else self._global_work_rules(),

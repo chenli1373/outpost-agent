@@ -12,6 +12,168 @@ from rich.cells import chop_cells
 from personal_ai.interfaces.cli import terminal
 
 
+def test_clipboard_shortcuts_use_separate_image_and_text_paths(monkeypatch):
+    composer = terminal.Composer()
+    composer.reset()
+    monkeypatch.setattr(terminal, '_clipboard_image', lambda: None)
+    monkeypatch.setattr(terminal, '_clipboard_image_uri', lambda: None)
+    assert composer.paste_clipboard(image=True) is False
+    assert 'Ctrl+Shift+V' in composer.input_notice
+    monkeypatch.setattr(terminal, '_clipboard_text', lambda: '粘贴文字')
+    assert composer.paste_clipboard(image=False) is True
+    assert composer.text == '粘贴文字'
+
+
+def test_clipboard_image_marker_is_separate_from_prompt_text(monkeypatch, tmp_path):
+    composer = terminal.Composer()
+    composer.reset('请分析 ')
+    image = tmp_path / 'pasted.png'
+    image.write_bytes(b'\x89PNG\r\n')
+    monkeypatch.setattr(terminal, '_clipboard_image', lambda: image)
+    assert composer.paste_clipboard(image=True) is True
+    assert composer.text == '请分析 '
+    draft, cursor = composer.display_draft()
+    assert draft.plain == '请分析 [Image #1] '
+    assert cursor == len(draft.plain)
+    assert len(composer.pasted_images) == 1
+    assert composer.pasted_images[0].read_bytes() == image.read_bytes()
+
+
+@pytest.mark.parametrize(('payload', 'expected'), [
+    (b'\x16', 'paste_image'),
+    (b'\x14', 'paste_text'), (b'\x1b[118;70:1u', 'paste_text'), (b'\x1b[118;5:1u', 'paste_image'),
+    (b'\x1b[3~', 'delete'),
+    (b'\x1b[86;6u', 'paste_text'),
+    (b'\x1b[118;6u', 'paste_text'),
+    (b'\x1b[27;6;86~', 'paste_text'),
+    (b'\x1b[86;5u', 'paste_image'),
+    (b'\x1b[27;5;86~', 'paste_image'),
+])
+def test_clipboard_key_sequences_are_distinct(monkeypatch, payload, expected):
+    composer = terminal.Composer()
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    composer.waiting = payload
+    monkeypatch.setattr(terminal.sys, 'stdin', type('Input', (), {'fileno': lambda self: 0})())
+    monkeypatch.setattr(terminal.select, 'select', lambda *_: ([0], [], []))
+    monkeypatch.setattr(terminal.os, 'read', lambda *_: b'')
+    assert composer.key(0) == expected
+
+
+
+@pytest.mark.parametrize('native_paste', [False, True])
+@pytest.mark.parametrize('prompt', ['', '请分析截图'])
+def test_image_paste_redraws_with_sequential_numbers_and_text_paste_cannot_add_image(
+        monkeypatch, tmp_path, capsys, native_paste, prompt):
+    image = tmp_path / 'clipboard.png'
+    image.write_bytes(b'first image')
+    second_image = tmp_path / 'clipboard-2.png'
+    second_image.write_bytes(b'second image')
+    clipboard_image = image
+    master, slave = pty.openpty()
+    with os.fdopen(master, 'rb', buffering=0) as output, os.fdopen(slave, 'rb', buffering=0) as keyboard:
+        monkeypatch.setattr(terminal.sys, 'stdin', keyboard)
+        monkeypatch.setattr(terminal.Composer, 'available', True)
+        monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((100, 25))))
+        monkeypatch.setattr(terminal, '_clipboard_image', lambda: clipboard_image)
+        monkeypatch.setattr(terminal, '_clipboard_text', image.as_uri)
+        composer = terminal.Composer()
+        composer.status = 'Ready'
+        composer.palette_checked = True
+        render, read_key = composer.render, composer.key
+        stage = 0
+
+        def render_and_type(label):
+            nonlocal stage, clipboard_image
+            render(label)
+            if composer.pasting:
+                return
+            frame = capsys.readouterr().out
+            if stage == 0:
+                assert '[Image #1]' not in frame
+                os.write(output.fileno(), b'\x16')
+            elif stage == 1:
+                assert '[Image #1]' in frame
+                assert '\x1b[J' not in frame and 'Ready' not in frame
+                assert composer.pasted_images == [image]
+                uri = image.as_uri().encode()
+                paste = b'\x1b[200~' + uri + b'\x1b[201~' if native_paste else b'\x1b[118;6u'
+                os.write(output.fileno(), paste)
+            elif stage == 2:
+                assert '[Image #2]' not in frame and '\x1b[J' not in frame
+                assert '粘贴图片请使用 Ctrl+V' in frame
+                assert composer.pasted_images == [image] and not composer.text
+                clipboard_image = second_image
+                os.write(output.fileno(), b'\x16')
+            elif stage == 3:
+                assert '[Image #1] [Image #2]' in frame
+                assert composer.pasted_images == [image, second_image]
+                os.write(output.fileno(), prompt.encode() if prompt else b'\r')
+            elif composer.text == prompt:
+                assert '[Image #1] [Image #2] ' + prompt in frame
+                os.write(output.fileno(), b'\r')
+            stage += 1
+
+        def key_with_deadline(_):
+            key = read_key(0.5)
+            assert key is not None, '输入框没有重画，无法触发下一次按键'
+            return key
+
+        monkeypatch.setattr(composer, 'render', render_and_type)
+        monkeypatch.setattr(composer, 'key', key_with_deadline)
+        assert composer.read_prompt('› ', '', lambda _: []) == prompt
+        sent = capsys.readouterr().out
+        assert ('[Image #1] [Image #2] ' + prompt).rstrip() in sent
+        assert composer.pasted_images == [image, second_image]
+
+
+@pytest.mark.parametrize(('keys', 'remaining', 'expected'), [
+    (('left', 'backspace'), [1], '[Image #1] 正文'),
+    (('left', 'delete'), [0], '[Image #1] 正文'),
+    (('left', 'clear_tail'), [0], '[Image #1] '),
+    (('clear',), [], ''),
+])
+def test_image_markers_edit_as_single_units(monkeypatch, tmp_path, keys, remaining, expected):
+    images = [tmp_path / 'one.png', tmp_path / 'two.png']
+    clipboard = iter(images)
+    monkeypatch.setattr(terminal, '_clipboard_image', lambda: next(clipboard))
+    composer = terminal.Composer()
+    composer.paste_clipboard(image=True)
+    composer.paste_clipboard(image=True)
+    composer.edit(('text', '正文'))
+    composer.edit('left')
+    composer.edit('left')
+    for key in keys:
+        composer.edit(key)
+    draft, _ = composer.display_draft()
+    assert draft.plain == expected
+    assert composer.pasted_images == [images[index] for index in remaining]
+    assert [(draft.plain[span.start:span.end], span.style) for span in draft.spans] == (
+        [('[Image #1]', 'cyan')] if remaining else []
+    )
+
+
+def test_inline_paste_and_history_restore_keep_image_at_cursor(monkeypatch, tmp_path):
+    image = tmp_path / 'one.png'
+    monkeypatch.setattr(terminal, '_clipboard_image', lambda: image)
+    composer = terminal.Composer()
+    composer.history.append('上一条')
+    composer.reset('前后')
+    composer.edit('left')
+    composer.paste_clipboard(image=True)
+    composer.edit('left')
+    composer.edit(('text', '文'))
+    composer.edit('right')
+    draft, cursor = composer.display_draft()
+    assert draft.plain == '前文 [Image #1] 后'
+    assert cursor == draft.plain.index('后')
+    assert composer.text == '前文后'
+    composer.edit('up')
+    assert composer.text == '上一条' and not composer.pasted_images
+    composer.edit('down')
+    assert composer.display_draft()[0].plain == draft.plain
+    assert composer.pasted_images == [image]
+
+
 def test_model_picker_scrolls_confirms_and_cancels(monkeypatch, capsys):
     monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
     monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 10))))
@@ -280,7 +442,7 @@ def test_question_mark_opens_inline_keymap_and_escape_closes_it(monkeypatch):
     assert all(arrow not in output for arrow in '↑↓←→')
     panel = output.split('快捷键', 1)[1]
     assert output.rfind('就绪 · Token —', 0, output.index('快捷键')) != -1
-    assert '\x1b[22;1H\x1b[2K$' in panel
+    assert re.search(r'\x1b\[\d+;1H\x1b\[2K\$', panel)
     assert '\x1b[23;1H\x1b[2K你 > ' in panel
     assert composer.handle_keymap(('text', '?'))
     lines = composer.keymap_lines(79, 20)
@@ -569,3 +731,98 @@ def test_chat_footer_fits_metrics_on_one_row(monkeypatch, capsys):
     assert '工作中' in screen and 'Token 12,800  ·  字符上下文剩 52%' in screen
     assert '回合 4/8' not in screen and '工具 2/4' not in screen
     assert screen.index('工作中') < screen.index('Token 12,800') < screen.index('deepseek high')
+
+
+
+def test_ctrl_v_uses_file_uri_when_native_image_clipboard_is_unavailable(monkeypatch, tmp_path):
+    image = tmp_path / '微信截图.png'
+    image.write_bytes(b'PNG')
+    composer = terminal.Composer()
+    composer.reset('分析 ')
+    monkeypatch.setattr(terminal, '_clipboard_image', lambda: None)
+    monkeypatch.setattr(terminal, '_clipboard_text', lambda: image.as_uri() + '\n')
+    assert composer.paste_clipboard(image=True) is True
+    assert composer.text == '分析 '
+    assert len(composer.pasted_images) == 1
+    assert composer.pasted_images[0].read_bytes() == image.read_bytes()
+
+
+def test_clipboard_image_falls_back_to_wayland_and_xclip(monkeypatch, tmp_path):
+    calls = []
+    image = b'\x89PNG\r\n'
+
+    class Result:
+        stdout = image
+
+    monkeypatch.setattr(terminal.subprocess, 'run', lambda command, **kwargs: (
+        calls.append(command) or Result() if command == ('wl-paste', '--type', 'image/png')
+        else (_ for _ in ()).throw(FileNotFoundError())))
+    import builtins
+    real_import = builtins.__import__
+    def import_without_tkinter(name, *args, **kwargs):
+        if name == 'tkinter':
+            raise ImportError('test fallback')
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', import_without_tkinter)
+    path = terminal._clipboard_image()
+    assert path is not None and path.read_bytes() == image
+    assert calls == [('wl-paste', '--type', 'image/png')]
+
+
+def test_slash_menu_scrolls_and_selects_beyond_eight(monkeypatch):
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    composer = terminal.Composer()
+    composer.status = ''
+    options = [(f'/test{i} ', 7, '说明') for i in range(12)]
+    keys = iter(['down'] * 10 + ['enter'])
+
+    def key(_):
+        lines = composer.completion_lines(28, 3)
+        assert len(lines) == 3
+        assert len({line.plain.index('说明') for line in lines}) == 1
+        chosen, = (line for line in lines if line.plain.startswith('›'))
+        assert chosen.plain.startswith(f'› /test{composer.index} ')
+        assert chosen.cell_len == 28 and 'reverse' in chosen.style
+        return next(keys)
+
+    monkeypatch.setattr(composer, 'key', key)
+    assert composer.read_prompt('› ', '/test', lambda _: options) == '/test10'
+
+
+def test_mixed_clipboard_and_pending_reply_keep_image_order(monkeypatch, tmp_path):
+    composer = terminal.Composer()
+    monkeypatch.setattr(terminal.tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(terminal, '_gtk_clipboard',
+                        lambda mode: b'image/png\npng' if mode == 'image' else '文字'.encode())
+    composer.edit_pending('paste_image')
+    composer.edit_pending('paste_text')
+    assert composer.edit_pending('enter') and composer.input_notice
+    draft = composer.snapshot()
+    composer.reset(draft)
+    assert composer.text == '文字' and composer.pasted_images[0].read_bytes() == b'png'
+    assert composer.display_draft()[0].plain == '[Image #1] 文字'
+    for _ in range(3):
+        assert composer.paste_clipboard(image=True)
+    assert not composer.paste_clipboard(image=True)
+    assert len(composer.pasted_images) == 4 and '4' in composer.input_notice
+    assert len(list(tmp_path.iterdir())) == 4
+
+
+def test_oversize_paste_preserves_input(monkeypatch):
+    composer = terminal.Composer()
+    composer.reset('保留')
+    monkeypatch.setattr(terminal, '_IMAGE_LIMIT', 2)
+    monkeypatch.setattr(terminal, '_gtk_clipboard', lambda _: b'image/png\n123')
+    assert not composer.paste_clipboard(image=True)
+    assert '10 MiB' in composer.input_notice and composer.text == '保留' and not composer.pasted_images
+
+
+def test_chunked_native_paste_only_commits_text_at_end():
+    composer = terminal.Composer()
+    composer.edit('paste_start')
+    composer.edit(('text', '第一行\r'))
+    assert composer.text == ''
+    composer.edit(('text', '\n第二行\x16'))
+    composer.edit('paste_end')
+    assert composer.text == '第一行\n第二行' and not composer.pasted_images

@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
-from ...domain.session import Message
+from ...domain.session import ImageAttachment, Message
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, update_block
@@ -118,6 +118,7 @@ class RuntimeStore:
                     content TEXT NOT NULL,
                     name TEXT,
                     tool_call_id TEXT,
+                    attachments TEXT NOT NULL DEFAULT '[]',
                     input_text TEXT,
                     created_at TEXT NOT NULL
                 );
@@ -304,6 +305,9 @@ class RuntimeStore:
             classification_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_task_classifications)')}
             if 'automatic' not in classification_columns:
                 db.execute('ALTER TABLE runtime_task_classifications ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0')
+            message_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_messages)')}
+            if 'attachments' not in message_columns:
+                db.execute("ALTER TABLE runtime_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
             columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tasks)')}
             if 'session_deleted_at' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_deleted_at TEXT')
@@ -445,7 +449,7 @@ class RuntimeStore:
 
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
-                          input_text=None, reference_entries=(), discovery_submission=None, skill_trial=None, skill_selection=None,
+                          input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
                           project_rules=None, project_progress=False, project_access=None, **task_options):
         with self.store.session() as db:
@@ -478,7 +482,7 @@ class RuntimeStore:
                 self._append_message(db, session_id, Message('system', content), now)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now, new_session=True)
             self._snapshot_project_rules(db, session_id, project_rules, now)
-            self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
+            self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
             self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated)
             if skill_catalog:
                 project_key = task_options.get('project_key')
@@ -595,7 +599,7 @@ class RuntimeStore:
                 overwrite = json.loads(row['preview'])
                 overwrite = {key: overwrite[key] for key in ('path', 'before_sha256', 'after_sha256')}
                 overwrite['arguments_digest'] = row['arguments_digest']
-            source = db.execute('''SELECT role,content,name,tool_call_id,input_text FROM runtime_messages
+            source = db.execute('''SELECT role,content,name,tool_call_id,attachments,input_text FROM runtime_messages
                                    WHERE session_id=? AND role IN ('system','user')
                                    AND name IS NOT 'output_continuation' ORDER BY id''',
                                 (previous['id'],)).fetchall()
@@ -608,7 +612,7 @@ class RuntimeStore:
             session_id = self.create_session(task_id, attempt=attempt['number'], db=db)
             now = _now()
             for row in source:
-                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'])
+                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'], tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]')))
                 self._append_message(db, session_id, message, now, input_text=row['input_text'])
             self.start_attempt(task_id, session_id, db=db)
             if preserve_initial_pause:
@@ -785,7 +789,7 @@ class RuntimeStore:
             return None
         return call['id']
 
-    def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None,
+    def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None, images=(),
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
                         existing_material_only=False, record_input=None):
@@ -885,7 +889,7 @@ class RuntimeStore:
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
             self._snapshot_project_rules(db, session_id, project_rules, now)
             self.set_project_round_access(task_id, project_access, db=db)
-            message_id = self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
+            message_id = self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
@@ -1870,11 +1874,11 @@ class RuntimeStore:
             checkpoint_boundaries = {row['through_message_id'] for row in source_checkpoints}
             if source_view is not None:
                 checkpoint_boundaries.add(source_view['through_message_id'])
-            for row in db.execute('''SELECT m.id,m.role,m.content,m.name,m.tool_call_id,m.input_text,m.created_at,a.format AS reply_format
+            for row in db.execute('''SELECT m.id,m.role,m.content,m.name,m.tool_call_id,m.attachments,m.input_text,m.created_at,a.format AS reply_format
                 FROM runtime_messages m LEFT JOIN runtime_artifacts a ON a.session_id=m.session_id
                   AND a.content_ref='runtime-message://' || m.id AND a.kind='runtime_response'
                 WHERE m.session_id=? AND m.id<=? ORDER BY m.id''', (reply['session_id'], reply['message_id'])):
-                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'])
+                message = Message(row['role'], row['content'], row['name'], row['tool_call_id'], tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]')))
                 number = self._append_message(db, session, message, row['created_at'], input_text=row['input_text'])
                 if message.role == 'hook_context':
                     db.execute('''INSERT INTO runtime_hook_context_files(message_id,path,sha256)
@@ -2977,16 +2981,18 @@ class RuntimeStore:
 
     @staticmethod
     def _append_message(db, session_id, message: Message, now, *, input_text=None):
-        message_id = db.execute('''INSERT INTO runtime_messages(session_id,role,content,name,tool_call_id,created_at,input_text)
-                                   VALUES (?,?,?,?,?,?,?) RETURNING id''',
-                                (session_id, message.role, message.content, message.name, message.tool_call_id, now, input_text)).fetchone()[0]
+        attachments = json.dumps([{'path': item.path, 'mime_type': item.mime_type} for item in message.images], ensure_ascii=False)
+        message_id = db.execute('''INSERT INTO runtime_messages(session_id,role,content,name,tool_call_id,attachments,created_at,input_text)
+                                   VALUES (?,?,?,?,?,?,?,?) RETURNING id''',
+                                (session_id, message.role, message.content, message.name, message.tool_call_id, attachments, now, input_text)).fetchone()[0]
         db.execute('UPDATE runtime_sessions SET updated_at=? WHERE id=?', (now, session_id))
         return message_id
 
     def messages(self, session_id):
         with self.store.session() as db:
-            return [Message(row['role'], row['content'], row['name'], row['tool_call_id'])
-                    for row in db.execute('''SELECT role,content,name,tool_call_id FROM runtime_messages
+            return [Message(row['role'], row['content'], row['name'], row['tool_call_id'],
+                           tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]')))
+                    for row in db.execute('''SELECT role,content,name,tool_call_id,attachments FROM runtime_messages
                                              WHERE session_id=? ORDER BY id''', (session_id,))]
 
     def batch_hook_stop_message(self, task_id):
@@ -3015,11 +3021,15 @@ class RuntimeStore:
                 view = db.execute('SELECT through_message_id,projection FROM runtime_context_views WHERE session_id=?',
                                   (session_id,)).fetchone()
             through = view['through_message_id'] if view else 0
-            messages = [Message(**message) for message in json.loads(view['projection'])] if view else []
-            for row in db.execute('''SELECT id,role,content,name,tool_call_id FROM runtime_messages
+            messages = []
+            if view:
+                for message in json.loads(view['projection']):
+                    message['images'] = tuple(ImageAttachment(**image) for image in message.get('images', ()))
+                    messages.append(Message(**message))
+            for row in db.execute('''SELECT id,role,content,name,tool_call_id,attachments FROM runtime_messages
                                      WHERE session_id=? AND id>? ORDER BY id''', (session_id, through)):
                 through = row['id']
-                messages.append(Message(row['role'], row['content'], row['name'], row['tool_call_id']))
+                messages.append(Message(row['role'], row['content'], row['name'], row['tool_call_id'], tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]'))))
             # The transcript and old checkpoints retain rule history. Only the newest
             # snapshot belongs in the effective context for the current round.
             rules = {}
@@ -3294,6 +3304,8 @@ class RuntimeStore:
     @staticmethod
     def _transcript_message(message):
         result = {'role': message['role'], 'content': message['content']}
+        if message['role'] == 'user' and message.get('image_count'):
+            result['image_count'] = message['image_count']
         if message['role'] == 'user' and message.get('name') == 'output_continuation':
             result['content'] = '继续'
         if message['role'] == 'assistant' and (
@@ -3314,6 +3326,7 @@ class RuntimeStore:
                     FROM tasks t JOIN runtime_events e ON e.task_id=t.id WHERE e.type='partial_response_saved'
                 )
                 SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
+                       json_array_length(m.attachments) AS image_count,
                        p.message_id IS NOT NULL AS legacy_output_limit FROM tasks t
                 JOIN runtime_messages m ON m.session_id=COALESCE(CASE WHEN t.id=? THEN ? END, (
                     SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
@@ -3332,17 +3345,18 @@ class RuntimeStore:
             through = view['through_message_id']
             inputs = defaultdict(deque)
             for row in db.execute('''
-                SELECT content, COALESCE(input_text,content) AS input_text,name FROM runtime_messages
+                SELECT role,content,COALESCE(input_text,content) AS input_text,name,
+                       json_array_length(attachments) AS image_count FROM runtime_messages
                 WHERE session_id=? AND id<=? AND role='user' ORDER BY id
             ''', (session_id, through)):
-                inputs[row['content']].append('继续' if row['name'] == 'output_continuation' else row['input_text'])
+                inputs[row['content']].append(self._transcript_message(dict(row) | {'content': row['input_text']}))
             messages = []
             for message in json.loads(view['projection']):
                 role, content = message['role'], message['content']
                 if role == 'assistant':
                     messages.append(self._transcript_message(message))
                 elif role == 'user' and inputs.get(content):
-                    messages.append({'role': role, 'content': inputs[content].popleft()})
+                    messages.append(inputs[content].popleft())
             messages.extend(self._transcript_message(dict(row)) for row in db.execute('''
                 WITH partials AS (
                     SELECT DISTINCT json_extract(e.detail,'$.message_id') AS message_id
@@ -3350,6 +3364,7 @@ class RuntimeStore:
                     WHERE s.id=? AND e.type='partial_response_saved'
                 )
                 SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
+                       json_array_length(m.attachments) AS image_count,
                        p.message_id IS NOT NULL AS legacy_output_limit FROM runtime_messages m
                 LEFT JOIN partials p ON p.message_id=m.id
                 WHERE m.session_id=? AND m.id>? AND m.role IN ('user','assistant') ORDER BY m.id

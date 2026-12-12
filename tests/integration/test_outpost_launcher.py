@@ -138,13 +138,14 @@ def test_outpost_dev_caps_provider_requests_and_isolates_exports(tmp_path):
                 sleep(0.05)
             result = subprocess.run([tmp_path / 'outpost.sh', '--max-model-calls', '1'], cwd=tmp_path,
                                     env=dict(env, OUTPOST_LAUNCH_MODE='dev'),
-                                    input='请回复测试结果\n/export 1\n第二次请求应被拦截\n/exit\n', text=True,
+                                    input='/work 当前目录 请回复测试结果\n1\n/export 1\n第二次请求应被拦截\n/exit\n', text=True,
                                     capture_output=True, timeout=40)
             assert service.poll() is None
             daily_output, _ = service.communicate('/model\n2\n介绍一下你自己\n/exit\n', timeout=15)
             assert service.returncode == 0 and 'fixture-model-result' in daily_output, daily_output
-            assert '下一轮使用 deepseek-2。' in daily_output
-            assert '日常版文件人格 > fixture-model-result' in daily_output
+            assert '你已切换到 deepseek-alternate' in daily_output
+            assert '\n你 > fixture-model-result\n' in daily_output
+            assert '日常版文件人格 >' not in daily_output
         finally:
             if service.poll() is None:
                 service.terminate()

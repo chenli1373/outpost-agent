@@ -7,6 +7,8 @@ from itertools import count
 import json
 import logging
 from pathlib import Path
+import mimetypes
+import tempfile
 import os
 from secrets import compare_digest
 from shlex import join as shell_join
@@ -37,6 +39,7 @@ from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
+from ...domain.session import ImageAttachment
 from ...domain.calls import ModelAuthenticationError, ModelDispatchBlocked, is_completed_read_error
 from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, failed_skill_validations, VALIDATION_RULES_CHANGED
 from ...capabilities.mcp import McpError
@@ -375,10 +378,50 @@ class SkillDecision(BaseModel):
     evaluation_id: int | None = None
 
 
+class RuntimeImage(BaseModel):
+    path: str = Field(min_length=1, max_length=4096, pattern=r'\S')
+    mime_type: str | None = Field(default=None, pattern=r'^image/(?:png|jpeg|webp|bmp)$')
+
+
 class RuntimePrompt(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
     references: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Field(default_factory=list, max_length=16)
+    images: list[RuntimeImage] = Field(default_factory=list, max_length=4)
     reference_configuration: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+    @field_validator('images')
+    @classmethod
+    def validate_images(cls, images):
+        checked = []
+        for image in images:
+            path = Path(image.path)
+            if (path.parent.parent != Path(tempfile.gettempdir())
+                    or not path.parent.name.startswith('outpost-clipboard-')
+                    or path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                    or path.parent.stat().st_uid != os.getuid() or path.parent.stat().st_mode & 0o077):
+                raise ValueError('图片附件必须来自当前 Outpost 剪贴板目录')
+            if path.stat().st_size > 10 * 1024 * 1024:
+                raise ValueError('图片附件不能超过 10 MiB')
+            mime_type = image.mime_type or mimetypes.guess_type(path.name)[0]
+            if mime_type not in {'image/png', 'image/jpeg', 'image/webp', 'image/bmp'}:
+                raise ValueError('只支持 PNG、JPEG、WebP 或 BMP 图片附件')
+            # Pi can silently replace an unreadable image with an omission message.
+            with path.open('rb') as stream:
+                header = stream.read(16)
+                signatures = {
+                    'image/png': header.startswith(b'\x89PNG\r\n\x1a\n'),
+                    'image/jpeg': header.startswith(b'\xff\xd8\xff'),
+                    'image/bmp': header.startswith(b'BM'),
+                    'image/webp': header.startswith(b'RIFF') and header[8:12] == b'WEBP',
+                }
+                if len(header) < 16 or not signatures[mime_type]:
+                    raise ValueError('图片格式与内容不符，请重新复制图片')
+                if mime_type == 'image/png':
+                    stream.seek(-12, os.SEEK_END)
+                    if stream.read(12) != b'\0\0\0\0IEND\xaeB`\x82':
+                        raise ValueError('PNG 图片不完整，请重新复制图片')
+            checked.append(RuntimeImage(path=str(path), mime_type=mime_type))
+        return checked
 
 
 SteeringId = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
@@ -2484,6 +2527,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['model_selection'] = selection
             if request.references:
                 submit_kwargs['references'] = request.references
+            if request.images:
+                submit_kwargs['images'] = [ImageAttachment(item.path, item.mime_type) for item in request.images]
             if request.skill_no_arguments:
                 submit_kwargs['skill_no_arguments'] = True
             if request.skill_trial:
@@ -2968,6 +3013,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.user_activity(proactive_only=True)
                 cancel_proactive_chat()
             reference_options = {'references': request.references} if request.references else {}
+            if request.images:
+                reference_options['images'] = [ImageAttachment(item.path, item.mime_type) for item in request.images]
             if request.start_paused:
                 reference_options['start_paused'] = True
             if request.directory_trust is not None:
@@ -3431,7 +3478,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
-    async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False):
+    async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=()):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
@@ -3470,7 +3517,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
                 budget=context_budget, source=source, memory=memory, memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None)
+                notify=notify_proactive if source == 'proactive' else None, images=images)
             return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
@@ -3622,7 +3669,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive)
                 if not is_proactive and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            proactive.user_activity(content=request.prompt, proactive_session=is_proactive)
+            proactive.user_activity(content=request.prompt, proactive_session=is_proactive, image_count=len(request.images))
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
@@ -3631,7 +3678,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             try:
                 message_id, persona_name, selection = await run_daily_chat(
-                    source='reply', model_alias=request.model_alias, work_routes=work_routes, proactive_session=is_proactive)
+                    source='reply', model_alias=request.model_alias, work_routes=work_routes,
+                    proactive_session=is_proactive,
+                    images=tuple(item.model_dump() for item in request.images))
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except StateConflict as error:

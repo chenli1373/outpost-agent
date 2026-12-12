@@ -91,7 +91,8 @@ class ModelProfile(BaseModel):
         return self.base_url, self.protocol, self.credential_env
 
     def pi_model(self):
-        model = {'id': self.model, 'contextWindow': self.context_window, 'maxTokens': self.effective_output_tokens}
+        model = {'id': self.model, 'contextWindow': self.context_window, 'maxTokens': self.effective_output_tokens,
+                 'input': ['text', 'image']}
         if self.responses_reasoning:
             return model | {'reasoning': True}
         if self.protocol != 'openai-completions':

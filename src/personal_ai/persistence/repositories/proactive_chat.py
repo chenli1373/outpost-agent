@@ -65,6 +65,8 @@ class ProactiveChatRecords:
                     session_id = self._active_session(db)
                     db.execute('''UPDATE daily_chat_messages SET session_id=? WHERE id>(
                         SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (session_id,))
+            if 'image_count' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_messages)')}:
+                db.execute('ALTER TABLE daily_chat_messages ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0')
             db.execute('CREATE INDEX IF NOT EXISTS daily_chat_message_session ON daily_chat_messages(session_id,id)')
             if 'enabled' in columns and db.execute('SELECT enabled FROM proactive_chat_state WHERE id=1').fetchone()[0]:
                 self._proactive_session(db, create=True)
@@ -157,7 +159,7 @@ class ProactiveChatRecords:
         with self.store.session() as db:
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
-    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False):
+    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -176,7 +178,8 @@ class ProactiveChatRecords:
                        (now.isoformat(), now.isoformat(), replied, proactive_only, replied, replied,
                         self._due(now, row['min_hours'], row['max_hours']), now.isoformat()))
             if content is not None:
-                self._append_message(db, 'user', 'user', content, now.isoformat(), proactive_session=proactive_session)
+                self._append_message(db, 'user', 'user', content, now.isoformat(),
+                                     proactive_session=proactive_session, image_count=image_count)
 
     @staticmethod
     def _active_session(db):
@@ -210,14 +213,14 @@ class ProactiveChatRecords:
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def _append_message(self, db, role, source, content, now, *, proactive_session=False):
+    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0):
         session_id = self._proactive_session(db) if proactive_session else self._active_session(db)
         if session_id is None:
             raise StateConflict('主动聊天会话不存在')
         message_id = db.execute('''UPDATE proactive_chat_state SET last_message_id=last_message_id+1
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
-        db.execute('INSERT INTO daily_chat_messages(id,role,source,content,created_at,session_id) VALUES (?,?,?,?,?,?)',
-                   (message_id, role, source, content, now, session_id))
+        db.execute('''INSERT INTO daily_chat_messages(id,role,source,content,created_at,session_id,image_count)
+            VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
         return message_id
 
     @staticmethod
@@ -407,7 +410,7 @@ class ProactiveChatRecords:
 
     def message(self, message_id):
         with self.store.session() as db:
-            row = db.execute('''SELECT id,role,source,content,created_at FROM daily_chat_messages
+            row = db.execute('''SELECT id,role,source,content,created_at,image_count FROM daily_chat_messages
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
@@ -417,7 +420,7 @@ class ProactiveChatRecords:
                 session_id = self._proactive_session(db) or 0
             elif session_id is not None and session_id == self._proactive_session(db):
                 raise KeyError(session_id)
-            visible = """SELECT id,role,source,content,created_at FROM daily_chat_messages
+            visible = """SELECT id,role,source,content,created_at,image_count FROM daily_chat_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             if limit is None:
                 return [dict(row) for row in db.execute(visible + ' ORDER BY id', (session_id,))]

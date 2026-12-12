@@ -114,9 +114,9 @@ class PiRunner:
             if not available:
                 raise WorkerError('本轮开发验收已达到模型请求上限或额度记录不可用', reason='dev_model_budget')
 
-    async def run(self, prompt, on_dispatch=None, *, extra_env=None, on_event=None):
+    async def run(self, prompt, on_dispatch=None, *, images=(), extra_env=None, on_event=None):
         self.check_development_budget()
-        stdout = await self.exchange({'prompt': prompt}, on_dispatch, extra_env=extra_env, on_event=on_event)
+        stdout = await self.exchange({'prompt': prompt, **({'images': list(images)} if images else {})}, on_dispatch, extra_env=extra_env, on_event=on_event)
         records = [line for line in stdout.splitlines() if line.strip()]
         if not records:
             raise WorkerError('Pi returned no structured result')
@@ -336,7 +336,7 @@ class PiSession:
         except OSError as error:
             raise WorkerError('Cannot start the local Pi session adapter; check npm dependencies') from error
 
-    async def run(self, prompt, on_dispatch=None, *, on_event=None):
+    async def run(self, prompt, on_dispatch=None, *, images=(), on_event=None):
         self.runner.check_development_budget()
         if self.closed:
             raise WorkerError('Pi session is closed', reason='session_closed')
@@ -345,7 +345,7 @@ class PiSession:
         try:
             async with asyncio.timeout(PI_CALL_TIMEOUT):
                 process.stdin.write(json.dumps({'prompt': prompt, 'enable_tools': bool(
-                    self.env.get('PERSONAL_AI_TOOL_PORT'))}).encode() + b'\n')
+                    self.env.get('PERSONAL_AI_TOOL_PORT')), **({'images': list(images)} if images else {})}).encode() + b'\n')
                 await process.stdin.drain()
                 while True:
                     line = await process.stdout.readline()
@@ -434,7 +434,7 @@ async def authorized_call(runner, prompt, before_dispatch):
 
 
 async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
-                        dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None,
+                        dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
                         authorize_in_transaction=None, validate_result=None, work_routes=None):
     call_id = started = None
     reason, tokens, tokens_partial = 'failed', None, False
@@ -449,8 +449,10 @@ async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', 
 
     try:
         if isinstance(runner, PiRunner):
-            result = (await runner.run(prompt, dispatch, extra_env={'PERSONAL_AI_WORK_ROUTING': '1'})
-                      if work_routes is not None else await runner.run(prompt, dispatch))
+            options = {'images': images} if images else {}
+            if work_routes is not None:
+                options['extra_env'] = {'PERSONAL_AI_WORK_ROUTING': '1'}
+            result = await runner.run(prompt, dispatch, **options)
             if work_routes is not None and result.work_route is not None:
                 work_routes.append(result.work_route)
             text = result.text

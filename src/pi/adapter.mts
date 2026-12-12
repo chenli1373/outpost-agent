@@ -103,7 +103,7 @@ try {
         if (cancelling || permission.done || permission.value !== '{"dispatch":true}') {
           throw new Error('Model dispatch was not authorized');
         }
-        const disposition = await client.prompt(input.prompt);
+        const disposition = await client.prompt(input.prompt, input.images);
         if (disposition === 'handled') throw new Error('Pi handled prompt without starting a run');
         await settled.promise;
         const messages = await client.getMessages();

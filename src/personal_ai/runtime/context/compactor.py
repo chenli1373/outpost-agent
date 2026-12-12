@@ -190,7 +190,7 @@ def project_skill_repetitions(messages, fixed_messages=(), *, batch_calls=()):
                 continue
             if projected is messages:
                 projected = list(messages)
-            projected[index] = Message(message.role, content, message.name, message.tool_call_id)
+            projected[index] = Message(message.role, content, message.name, message.tool_call_id, message.images)
         else:
             seen.add(key)
     return projected
@@ -270,7 +270,7 @@ def retained_skill_results(messages, max_chars, max_bytes, *, tail_identity=None
                         break
                     continue
                 text = preview
-                message = Message(message.role, text, message.name, message.tool_call_id)
+                message = Message(message.role, text, message.name, message.tool_call_id, message.images)
             retained[index] = message
             char_room -= len(text)
             size = len(text.encode())
@@ -389,7 +389,7 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
         tool_stats['tool_chars_after'] += len(content)
         if changed:
             tool_stats['tool_results_compacted'] += 1
-            projected[i] = Message(message.role, content, message.name, message.tool_call_id)
+            projected[i] = Message(message.role, content, message.name, message.tool_call_id, message.images)
             total += measure(content) - measure(message.content)
 
     if total <= max_chars:
@@ -416,7 +416,7 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
                 if byte_budget:
                     prefix, suffix = prefix.decode('utf-8', errors='ignore'), suffix.decode('utf-8', errors='ignore')
                 projected[latest_reply] = Message(reply.role, prefix + marker + suffix,
-                                                  reply.name, reply.tool_call_id)
+                                                  reply.name, reply.tool_call_id, reply.images)
                 detail['assistant_replies_compacted'] = 1
                 if total - measure(reply.content) + limit <= max_chars:
                     return [item for i, item in enumerate(projected) if i not in discarded], detail | {

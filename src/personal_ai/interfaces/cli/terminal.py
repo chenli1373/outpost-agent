@@ -1,18 +1,23 @@
 """Terminal composer for interactive Runtime sessions."""
 
+import base64
 import codecs
 import os
 import re
 import select
+import subprocess
 import sys
 import termios
+import tempfile
 import tty
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import islice, zip_longest
+from pathlib import Path
 from textwrap import indent
 from time import monotonic, sleep
+from urllib.parse import unquote, urlparse
 
 from rich.cells import cell_len, chop_cells, set_cell_size
 from pygments.token import Comment, Keyword, Name, Number, Operator, String, Token
@@ -26,9 +31,12 @@ from rich.theme import Theme
 
 
 _ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
-                b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left',
+                b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left', b'\x1b[3~': 'delete',
                 b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
-                b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out', b'\x1b\n': 'newline', b'\x1b\r': 'newline'}
+                b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out',
+                b'\x1b[27;6;86~': 'paste_text', b'\x1b[27;6;118~': 'paste_text',
+                b'\x1b[27;5;86~': 'paste_image', b'\x1b[27;5;118~': 'paste_image',
+                b'\x1b\n': 'alt_enter', b'\x1b\r': 'alt_enter'}
 TERMINAL_CONTROLS = dict.fromkeys((set(range(32)) - {9, 10}) | set(range(127, 160)))
 
 _MOUSE_PREFIX = b'\x1b[<'
@@ -38,6 +46,14 @@ _MOUSE_ON = '\x1b[?1000h\x1b[?1006h'
 _MOUSE_OFF = '\x1b[?1006l\x1b[?1000l'
 _BACK_TO_BOTTOM = ' ↓ Back to bottom · esc '
 
+# CSI-u distinguishes Shift even when the legacy terminal code is Ctrl+V.
+for code in (86, 118):
+    for modifier, action in ((5, 'paste_image'), (6, 'paste_text')):
+        for locks in (0, 64, 128, 192):
+            for event in ('', ':1'):
+                _ESCAPE_KEYS[f'\x1b[{code};{modifier + locks}{event}u'.encode()] = action
+_ESCAPE_KEYS.update({b'\x1b[27u': 'escape', b'\x1b[13;2u': 'newline',
+                     b'\x1b[13;3u': 'alt_enter', b'\x1b[106;5u': 'newline'})
 _PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
 
@@ -45,6 +61,194 @@ _BACKGROUND_REPLY = re.compile(rb'\x1b\]11;rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2
 # Codex selects Catppuccin Mocha or Latte based on the terminal background.
 _MOCHA = '#f38ba8 #eba0ac #fab387 #f9e2af #a6e3a1 #94e2d5 #74c7ec #89b4fa #b4befe #cba6f7 #9399b2'
 _LATTE = '#d20f39 #e64553 #fe640b #df8e1d #40a02b #179299 #209fb5 #1e66f5 #7287fd #8839ef #7c7f93'
+
+
+_CLIPBOARD_TEXT_ERROR = '剪贴板里没有文字。粘贴图片请使用 Ctrl+V。'
+_IMAGE_MIME_TYPES = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp', '.bmp': 'image/bmp',
+}
+
+
+_IMAGE_LIMIT = 10 * 1024 * 1024
+
+# GTK reads both Wayland and X11 selections without opening a Tk window.
+# Use the system interpreter for distro-provided PyGObject, isolated from the project.
+_GTK_SELECTION = """
+import sys
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, Gdk
+clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+if sys.argv[1] == 'text':
+    text = clipboard.wait_for_text()
+    if text is None:
+        text = '\\n'.join(clipboard.wait_for_uris() or ())
+    sys.stdout.buffer.write(text.encode())
+else:
+    for mime in sys.argv[2:]:
+        atom = Gdk.Atom.intern(mime, False)
+        if clipboard.wait_is_target_available(atom):
+            selection = clipboard.wait_for_contents(atom)
+            if selection and selection.get_length() > 0:
+                sys.stdout.buffer.write(mime.encode() + b'\\n' + selection.get_data())
+                break
+"""
+
+
+def _gtk_clipboard(mode):
+    if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        return None
+    try:
+        return subprocess.run(
+            ('/usr/bin/python3', '-I', '-c', _GTK_SELECTION, mode, *dict.fromkeys(_IMAGE_MIME_TYPES.values())),
+            check=True, capture_output=True, timeout=2,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+_CLIPBOARD_TK_SCRIPT = r"""
+import base64
+import sys
+import tkinter as tk
+
+mode = sys.argv[1]
+root = tk.Tk()
+root.withdraw()
+try:
+    if mode == "text":
+        value = root.clipboard_get()
+        sys.stdout.write(base64.b64encode(value.encode("utf-8")).decode("ascii"))
+    else:
+        targets = str(root.tk.call("selection", "get", "-selection", "CLIPBOARD", "-type", "TARGETS"))
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/bmp"):
+            if mime not in targets.split():
+                continue
+            encoded = root.tk.call("selection", "get", "-selection", "CLIPBOARD", "-type", mime)
+            data = bytes(int(token, 16) for token in str(encoded).split() if token.startswith("0x"))
+            if data:
+                sys.stdout.write(mime + "\n" + base64.b64encode(data).decode("ascii"))
+                break
+finally:
+    root.destroy()
+"""
+
+
+def _tk_clipboard(mode):
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        return None
+    try:
+        result = subprocess.run(
+            (sys.executable, "-c", _CLIPBOARD_TK_SCRIPT, mode),
+            check=True,
+            capture_output=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout
+
+
+def _clipboard_text():
+    native = _gtk_clipboard('text')
+    if native is not None:
+        return native.decode(errors='replace') or None
+    result = _tk_clipboard("text")
+    if result:
+        try:
+            return base64.b64decode(result).decode("utf-8", errors="replace")
+        except (ValueError, UnicodeDecodeError):
+            pass
+    for command in (('wl-paste', '--no-newline', '--type', 'text'),
+                    ('xclip', '-selection', 'clipboard', '-o'),
+                    ('xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-o')):
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        try:
+            return result.stdout.decode('utf-8')
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _clipboard_image():
+    native = _gtk_clipboard('image')
+    if native:
+        mime, _, data = native.partition(b'\n')
+        if data and mime.decode('ascii', errors='replace') in _IMAGE_MIME_TYPES.values():
+            return _save_clipboard_image(data, mime.decode('ascii'))
+    result = _tk_clipboard("image") if native is None else None
+    if result:
+        try:
+            mime, encoded = result.split(b"\n", 1)
+            data = base64.b64decode(encoded)
+            if data:
+                return _save_clipboard_image(data, mime.decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    for command in (("wl-paste", "--type", "image/png"),
+                    ("wl-paste", "--type", "image/jpeg"),
+                    ("wl-paste", "--type", "image/webp"),
+                    ("wl-paste", "--type", "image/bmp"),
+                    ("xclip", "-selection", "clipboard", "-t", "image/png", "-o"),
+                    ("xclip", "-selection", "clipboard", "-t", "image/jpeg", "-o"),
+                    ("xclip", "-selection", "clipboard", "-t", "image/webp", "-o"),
+                    ("xclip", "-selection", "clipboard", "-t", "image/bmp", "-o")):
+        try:
+            result = subprocess.run(command, check=True, capture_output=True, timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.stdout:
+            return _save_clipboard_image(result.stdout, command[2] if command[0] == "wl-paste" else command[4])
+    return None
+
+
+def _image_path_from_uri(text):
+    values = [item.strip() for item in text.splitlines() if item.strip()]
+    if values and values[0] in ('copy', 'cut'):
+        values.pop(0)
+    if len(values) != 1 or not values[0].lower().startswith('file://'):
+        return None
+    try:
+        parsed = urlparse(values[0])
+    except ValueError:
+        return None
+    if parsed.netloc not in {'', 'localhost'}:
+        return None
+    path = Path(unquote(parsed.path))
+    return path if path.suffix.lower() in _IMAGE_MIME_TYPES else None
+
+
+def _clipboard_image_uri():
+    text = _clipboard_text()
+    path = _image_path_from_uri(text) if text else None
+    if path is not None:
+        try:
+            if not path.is_file():
+                return None
+            with path.open('rb') as image:
+                data = image.read(_IMAGE_LIMIT + 1)
+        except (OSError, ValueError):
+            return None
+        if data:
+            return _save_clipboard_image(data, _IMAGE_MIME_TYPES[path.suffix.lower()])
+    return None
+
+
+def _save_clipboard_image(data, mime):
+    if len(data) > _IMAGE_LIMIT:
+        raise OverflowError('每张图片最多 10 MiB，请缩小图片后再粘贴。')
+    suffix = mime.rsplit('/', 1)[-1].replace('jpeg', 'jpg')
+    directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
+    path = directory / f'pasted.{suffix}'
+    path.write_bytes(data)
+    return path
 
 
 def print_terminal_block(text, *, flush=False, error=False):
@@ -265,12 +469,13 @@ class Composer:
         self.history = []
         self.waiting = b''
         self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-        self.text = ''
+        self._draft: list[str | Path] = []
         self.cursor = 0
         self.pasting = False
+        self.paste_buffer = ''
         self.index = 0
         self.history_index = 0
-        self.history_draft = ''
+        self.history_draft: list[str | Path] = []
         self.matches = []
         self.dismissed = None
         self.drawn = False
@@ -281,11 +486,15 @@ class Composer:
         self.open_proactive_draft = None
         self.status = None
         self.session_status = ''
+        self.welcomed = False
         self.activity = ''
         self.queued_messages = ()
         self.pending_steers = ()
         self.command_input = False
+        self.input_notice = ''
         self.footer = False
+        self.footer_frame = None
+        self.draft_dirty = False
         self.preview = ''
         self.active_tools = {}
         self.background = None
@@ -305,20 +514,108 @@ class Composer:
     def available(self):
         return sys.stdin.isatty() and sys.stdout.isatty()
 
+    @property
+    def text(self):
+        return ''.join(part for part in self._draft if isinstance(part, str))
+
+    @property
+    def pasted_images(self):
+        return [part for part in self._draft if isinstance(part, Path)]
+
     def reset(self, text=''):
-        self.text = text
+        self.pasting = False
+        self.draft_dirty = True
+        self._draft = list(text)
         self.cursor = len(text)
         self.index = 0
         self.history_index = len(self.history)
-        self.history_draft = text
+        self.history_draft = self._draft.copy()
         self.matches = []
         self.dismissed = None
         self.keymap_offset = None
+        self.input_notice = ''
+        self.paste_buffer = ''
+
+    def snapshot(self):
+        return tuple(self._draft) if self.pasted_images else self.text
+
+    def edit_pending(self, key):
+        # Streaming queues and live steering accept text only. Never strip attachments.
+        if self.input_notice:
+            self.draft_dirty = True
+            self.input_notice = ''
+        if key in ('paste_image', 'paste_text'):
+            self.paste_clipboard(image=key == 'paste_image')
+            return True
+        if self.pasted_images and key in ('enter', 'tab', 'edit_queued', 'up'):
+            self.input_notice = '图片已保留，等本轮结束后按 Enter 发送。'
+            self.draft_dirty = True
+            return True
+        return False
+
+    def paste_clipboard(self, *, image):
+        self.draft_dirty = True
+        self.input_notice = ''
+        if image:
+            if len(self.pasted_images) >= 4:
+                self.input_notice = '每条消息最多附加 4 张图片，请先删除一张。'
+                return False
+            try:
+                path = _clipboard_image() or _clipboard_image_uri()
+            except OverflowError as error:
+                self.input_notice = str(error)
+                return False
+            except OSError:
+                self.input_notice = '图片保存失败，请检查临时目录的权限和空间。'
+                return False
+            if path is None:
+                self.input_notice = '剪贴板里没有图片。粘贴文字请使用 Ctrl+Shift+V。'
+                return False
+            self._draft.insert(self.cursor, path)
+            self.cursor += 1
+            return True
+        text = _clipboard_text()
+        if not text or _image_path_from_uri(text) is not None:
+            self.input_notice = _CLIPBOARD_TEXT_ERROR
+            return False
+        self.edit(('text', text.replace('\r\n', '\n').replace('\r', '\n')))
+        return True
+
+    def display_draft(self):
+        parts = []
+        spans = []
+        offset = cursor = 0
+        for index, part in enumerate(self._draft):
+            if isinstance(part, Path):
+                if parts and not parts[-1][-1].isspace():
+                    parts.append(' ')
+                    offset += 1
+                label = f'[Image #{len(spans) + 1}]'
+                spans.append((offset, offset + len(label)))
+                display = label
+            else:
+                if index and isinstance(self._draft[index - 1], Path) and not part.isspace():
+                    parts.append(' ')
+                    offset += 1
+                display = part
+            if index == self.cursor:
+                cursor = offset
+            parts.append(display)
+            offset += len(display)
+        if self._draft and isinstance(self._draft[-1], Path):
+            parts.append(' ')
+            offset += 1
+        if self.cursor == len(self._draft):
+            cursor = offset
+        draft = Text(''.join(parts))
+        for start, end in spans:
+            draft.stylize('cyan', start, end)
+        return draft, cursor
 
     @contextmanager
     def alternate_screen(self):
         self.clear()
-        print('\x1b[?1049h', end='', flush=True)
+        print('\x1b[?1049h\x1b[2J\x1b[H', end='', flush=True)
         status, on_idle = self.status, self.on_idle
         self.status, self.on_idle = None, None
         try:
@@ -336,6 +633,7 @@ class Composer:
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
         mouse = self.status is not None and os.environ.get('TERM') != 'dumb'
+        enhanced = self.status is not None and os.environ.get('TERM') != 'dumb'
         tty.setcbreak(fd, termios.TCSANOW)
         try:
             # Keep Enter (CR) distinct from Ctrl+J (LF) in cbreak mode.
@@ -344,13 +642,13 @@ class Composer:
             termios.tcsetattr(fd, termios.TCSANOW, active)
             if self.status is not None and not self.palette_checked:
                 self.read_background(fd)
-            print('\x1b[?2004h' + ('\x1b[?1004h' if self.track_focus else '')
+            print(('\x1b[>1u' if enhanced else '') + '\x1b[?2004h' + ('\x1b[?1004h' if self.track_focus else '')
                   + (_MOUSE_ON if mouse else ''), end='', flush=True)
             yield
         finally:
             self.hide_scroll()
             print((_MOUSE_OFF if mouse else '')
-                  + ('\x1b[?1004l' if self.track_focus else '') + '\x1b[?2004l', end='', flush=True)
+                  + ('\x1b[?1004l' if self.track_focus else '') + '\x1b[?2004l' + ('\x1b[<u' if enhanced else ''), end='', flush=True)
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
     def key(self, timeout):
@@ -403,50 +701,80 @@ class Composer:
                 return 'escape'
         if self.scroll_visible:
             self.scroll_to_bottom()
+        if self.pasting:
+            # Decode a whole chunk while leaving the next escape for the delimiter parser.
+            end = self.waiting.find(b'\x1b', 1)
+            end = len(self.waiting) if end == -1 else end
+            chunk, self.waiting = self.waiting[:end], self.waiting[end:]
+            return ('text', self.decoder.decode(chunk))
         byte = self.waiting[:1]
         self.waiting = self.waiting[1:]
-        if self.pasting:
-            return ('text', self.decoder.decode(byte).replace('\r', '\n'))
         special = {b'\n': 'newline', b'\r': 'enter', b'\t': 'tab', b'\x7f': 'backspace',
                    b'\x04': 'eof', b'\x0f': 'open_proactive', b'\x07': 'detach', b'\x12': 'rename', b'\x15': 'clear', b'\x0b': 'clear_tail',
-                   b'\x01': 'all_projects', b'\x02': 'current_branch', b'\x16': 'preview', b'\x17': 'all_worktrees'}
+                   b'\x01': 'all_projects', b'\x02': 'current_branch', b'\x16': 'paste_image', b'\x14': 'paste_text', b'\x17': 'all_worktrees'}
         return special.get(byte) or ('text', self.decoder.decode(byte))
 
     def edit(self, key):
-        if key in ('paste_start', 'paste_end'):
-            self.pasting = key == 'paste_start'
+        self.draft_dirty = True
+        if self.pasting and isinstance(key, tuple):
+            self.paste_buffer += key[1]
+            return
+        if key == 'paste_start':
+            self.pasting = True
+            self.paste_buffer = ''
+        elif key == 'paste_end':
+            self.pasting = False
+            self._finish_bracketed_paste()
         elif key == 'escape' and self.matches:
             self.dismissed = self.text
             self.matches = []
         elif key in ('up', 'down') and self.matches:
             self.index = (self.index + (-1 if key == 'up' else 1)) % len(self.matches)
         elif key == 'tab' and self.matches:
-            self.text, self.cursor = self.matches[self.index][:2]
-            self.dismissed = self.text
+            completed, cursor = self.matches[self.index][:2]
+            # The completion API returns plain text. Preserve the unchanged prefix and its images.
+            unchanged = len(os.path.commonprefix((self.text, completed)))
+            text_positions = [index for index, part in enumerate(self._draft) if isinstance(part, str)]
+            split = text_positions[unchanged] if unchanged < len(text_positions) else len(self._draft)
+            attachments = [part for part in self._draft[split:] if isinstance(part, Path)]
+            self._draft[split:] = [*completed[unchanged:], *attachments]
+            self.cursor = (text_positions[cursor] if cursor < unchanged else split + cursor - unchanged)
+            self.dismissed = completed
             self.matches = []
         elif key in ('up', 'down'):
             if self.history_index == len(self.history):
-                self.history_draft = self.text
+                self.history_draft = self._draft.copy()
             self.history_index = min(len(self.history), max(0, self.history_index + (-1 if key == 'up' else 1)))
-            self.text = (self.history_draft if self.history_index == len(self.history)
-                         else self.history[self.history_index])
-            self.cursor = len(self.text)
+            self._draft = (self.history_draft.copy() if self.history_index == len(self.history)
+                           else list(self.history[self.history_index]))
+            self.cursor = len(self._draft)
         elif key in ('left', 'right'):
-            self.cursor = min(len(self.text), max(0, self.cursor + (-1 if key == 'left' else 1)))
+            self.cursor = min(len(self._draft), max(0, self.cursor + (-1 if key == 'left' else 1)))
         elif key == 'backspace' and self.cursor:
-            self.text = self.text[:self.cursor - 1] + self.text[self.cursor:]
             self.cursor -= 1
+            del self._draft[self.cursor]
+        elif key == 'delete' and self.cursor < len(self._draft):
+            del self._draft[self.cursor]
         elif key == 'clear':
-            self.text, self.cursor = '', 0
+            self._draft.clear()
+            self.cursor = 0
         elif key == 'clear_tail':
-            self.text = self.text[:self.cursor]
-        elif key == 'newline' or isinstance(key, tuple):
-            chars = '\n' if key == 'newline' else key[1]
-            chars = ''.join(char for char in chars if char.isprintable() or char in '\n\t')
-            self.text = self.text[:self.cursor] + chars + self.text[self.cursor:]
+            del self._draft[self.cursor:]
+        elif key in ('newline', 'alt_enter') or isinstance(key, tuple):
+            chars = key[1] if isinstance(key, tuple) else '\n'
+            chars = [char for char in chars if char.isprintable() or char in '\n\t']
+            self._draft[self.cursor:self.cursor] = chars
             self.cursor += len(chars)
-        elif key == 'eof' and not self.text:
+        elif key == 'eof' and not self._draft:
             raise EOFError
+
+    def _finish_bracketed_paste(self):
+        # Terminal-native text paste can deliver an image as a file URI.
+        if _image_path_from_uri(self.paste_buffer) is not None:
+            self.input_notice = _CLIPBOARD_TEXT_ERROR
+        elif self.paste_buffer:
+            self.edit(('text', self.paste_buffer.replace('\r\n', '\n').replace('\r', '\n')))
+        self.paste_buffer = ''
 
     def read_background(self, fd):
         self.palette_checked = True
@@ -499,19 +827,27 @@ class Composer:
             segments.extend((prefix, *line, Segment.line()))
         console.print(Segments(segments), crop=False, end='')
 
-    def message(self, speaker, text, *, markdown=False):
+    def message(self, speaker, text, *, markdown=False, image_count=0):
         console, code, (_, background) = self.transcript_console(self.size().columns)
         with self.record_transcript(console):
             if markdown:
                 self.markdown(console, code, text)
             else:
                 options = console.options.update_width(max(1, console.width - 3))
-                lines = Text(text, tab_size=4).wrap(console, options.max_width)
+                content = Text(tab_size=4)
+                for number in range(1, image_count + 1):
+                    if content:
+                        content.append(' ')
+                    content.append(f'[Image #{number}]', style='cyan')
+                if content and text:
+                    content.append(' ')
+                content.append(text)
+                lines = content.wrap(console, options.max_width)
                 console.print(Text(' ' * console.width, style=background), crop=False)
                 for index, line in enumerate(lines):
                     prompt = Text('› ' if index == 0 else '  ', style=background)
                     if index == 0:
-                        prompt.stylize('bold dim', 0, 2)
+                        prompt.stylize('bold', 0, 2)
                     prompt.append_text(line)
                     prompt.pad_right(console.width - prompt.cell_len)
                     console.print(prompt, crop=False)
@@ -629,6 +965,7 @@ class Composer:
     def clear(self):
         self.hide_scroll()
         self.scroll_frame = None
+        self.footer_frame = None
         if self.footer:
             # The saved cursor is the transcript position before both the live reply and footer.
             print('\x1b8\r\x1b[J', end='', flush=True)
@@ -646,9 +983,51 @@ class Composer:
             size = os.terminal_size((80, 24))
         return os.terminal_size((size.columns or 80, size.lines or 24))
 
+    def welcome(self, directory):
+        width = self.size().columns - 1
+        if not sys.stdout.isatty() or width < 24 or self.size().lines < 12:
+            return
+        console, _, _ = self.transcript_console(width)
+        title = Text('  >_ ').append('Outpost', style='bold')
+        try:
+            import tomllib
+            with (Path(__file__).resolve().parents[4] / 'pyproject.toml').open('rb') as project:
+                version = tomllib.load(project)['project']['version']
+            title.append(f' (v{version})', style='dim')
+        except (OSError, ValueError, KeyError):
+            pass
+        console.print(title, Text('     ' + directory, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
+
+    def completion_lines(self, width, height):
+        count = min(8, height, len(self.matches))
+        if count < 1:
+            return []
+        start = max(0, self.index - count + 1)
+        visible = self.matches[start:start + count]
+        longest = max(cell_len(item[0].rstrip()) for item in visible)
+        lines = []
+        for index, (candidate, _, *details) in enumerate(visible, start):
+            chosen = index == self.index
+            name = candidate.rstrip()
+            row = Text('› ' if chosen else '  ', style='reverse bold' if chosen else '')
+            row.append(name)
+            if details:
+                row.append(' ' * (longest - cell_len(name) + 2))
+                row.append(' '.join(details), style='not bold' if chosen else 'dim')
+            row.truncate(width, overflow='ellipsis', pad=chosen)
+            lines.append(row)
+        return lines
+
     def render(self, label):
-        self.clear()
         size = self.size()
+        self.draft_dirty = False
+        if self.status is not None and size.lines >= 4 and size.columns >= 12 and not self.approval_url:
+            if not self.footer and self.drawn:
+                self.clear()
+            self.drawn_size = size
+            self.render_footer(label, size)
+            return
+        self.clear()
         self.drawn_size = size
         if self.approval_url:
             urls = self.approval_url.splitlines()
@@ -659,15 +1038,18 @@ class Composer:
                 hint='↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True,
             )
             return
-        if self.status is not None and size.lines >= 4 and size.columns >= 12:
-            self.render_footer(label, size)
-            return
         width = max(8, size.columns // 2 - len(label) - 2)
-        start = max(0, self.cursor - width + 2)
-        visual = self.text[start:start + width].replace('\n', '↵').replace('\t', ' ')
-        print(label + visual, end='', flush=True)
+        draft, cursor = self.display_draft()
+        start = max(0, cursor - width + 2)
+        visual = draft[start:start + width]
+        visual.plain = visual.plain.replace('\n', '↵').replace('\t', ' ')
+        if self.input_notice:
+            print_terminal_block(self.input_notice, flush=True, error=True)
+        console, _, _ = self.transcript_console(max(size.columns - 1, 1))
+        console.print(Text(label).append(visual), end='', crop=False)
+        sys.stdout.flush()
         if self.matches:
-            for index, (candidate, _, *details) in enumerate(self.matches[:8]):
+            for index, (candidate, _, *details) in enumerate(self.matches[max(0, self.index - 7):][:8], max(0, self.index - 7)):
                 display = candidate.rstrip()
                 if details and len(display) + 1 < width:
                     display += ' ' + details[0][:width - len(display) - 1]
@@ -675,7 +1057,7 @@ class Composer:
             print(f'\x1b[{min(8, len(self.matches))}A', end='')
         # Cursor position uses printable widths conservatively for common Chinese characters.
         from unicodedata import east_asian_width
-        prefix = label + visual[:self.cursor - start]
+        prefix = label + visual.plain[:cursor - start]
         columns = sum(2 if east_asian_width(char) in {'W', 'F'} else 1 for char in prefix)
         print(f'\r\x1b[{columns}C', end='', flush=True)
         self.drawn = True
@@ -741,13 +1123,16 @@ class Composer:
         lines = []
         cursor_row, cursor_column = 0, indent_width + 1
         offset = 0
-        for line in self.text.replace('\t', ' ').split('\n'):
+        draft, cursor = self.display_draft()
+        for line in draft.plain.replace('\t', ' ').split('\n'):
             for part in chop_cells(line, available) or ['']:
                 end = offset + len(part)
-                if offset <= self.cursor <= end:
+                if offset <= cursor <= end:
                     cursor_row = len(lines)
-                    cursor_column = indent_width + cell_len(part[:self.cursor - offset]) + 1
-                lines.append(part)
+                    cursor_column = indent_width + cell_len(part[:cursor - offset]) + 1
+                rendered = draft[offset:end]
+                rendered.plain = part
+                lines.append(rendered)
                 offset = end
             offset += 1  # The underlying draft still contains the explicit newline.
         _, _, (background, _) = self.transcript_console(width)
@@ -758,27 +1143,28 @@ class Composer:
                 break
             metrics.append(separator, style='dim').append(field)
         metrics.truncate(width, overflow='ellipsis')
+        if label == '› ' and rows >= 10:
+            if self.input_notice or self.matches:
+                metrics = Text()
+            elif self.command_input and not metrics and not self.activity and self.keymap_offset is None:
+                metrics = Text('  ').append('?', style='bold').append(' 查看按键 · Ctrl+V 图片 · Ctrl+Shift+V 文字', style='dim')
         session_rows = bool(self.session_status)
         padded_prompt = label == '› ' and rows >= 10
         padding_rows = 2 if padded_prompt else 0
         activity_rows = bool(self.activity)
-        chrome_rows = rows - 2 - session_rows - padding_rows - activity_rows
+        notice_rows = bool(self.input_notice)
+        chrome_rows = rows - 2 - session_rows - padding_rows - activity_rows - notice_rows
         # Leave room for input and status while keeping the newest pending messages visible.
         pending = self.pending_input_lines(width, max(0, chrome_rows - 1))
         show_metrics = bool(metrics) and chrome_rows > len(pending)
-        spare_rows = rows - show_metrics - session_rows - padding_rows - activity_rows - len(pending) - 1
+        spare_rows = rows - show_metrics - session_rows - padding_rows - activity_rows - notice_rows - len(pending) - 1
         input_height = min(len(lines), rows // 2, spare_rows)
         first_line = min(max(0, cursor_row - input_height + 1), len(lines) - input_height)
-        hints = self.matches[:min(8, spare_rows - input_height)]
-        footer = []
-        for index, (candidate, _, *details) in enumerate(hints):
-            marker = '›' if index == self.index else ' '
-            option = Text(f'{marker} {candidate.rstrip()}', style='bold' if index == self.index else '')
-            if details:
-                option.append('  ' + ' '.join(details), style='dim')
-            footer.append(option)
+        footer = self.completion_lines(width, spare_rows - input_height)
         if activity_rows:
             footer.append(Text('• ', style='cli.accent').append(self.activity, style='bold'))
+        if self.input_notice:
+            footer.append(Text('• ' + self.input_notice, style='cli.error', overflow='ellipsis', no_wrap=True))
         if show_metrics:
             if metrics.plain.startswith(('失败', '受阻', '上下文超限', '输出达上限', '回合达上限')):
                 metrics.stylize('cli.error', 0, len(metrics.plain.split('  ·  ', 1)[0]))
@@ -793,15 +1179,17 @@ class Composer:
         input_offset = len(footer)
         for index, line in enumerate(lines[first_line:first_line + input_height], start=first_line):
             prefix = label if index == 0 else ' ' * indent_width
-            prompt = Text(prefix + line, style=background)
+            prompt = Text(prefix, style=background).append(line)
             if prefix.startswith('›'):
-                prompt.stylize('bold dim', 0, 2)
-            if self.command_input and label == '› ' and not self.text:
+                prompt.stylize('bold', 0, 2)
+            if self.command_input and label == '› ' and not draft:
                 prompt.append('输入你的问题或任务', style='dim')
             footer.append(prompt)
         if padded_prompt:
             footer.append(Text(' ', style=background))
         if self.session_status:
+            margin = '  ' if label == '› ' and width >= 32 else ''
+            width -= len(margin)
             session_status = self.session_status
             fields = session_status.split(' · ', 2)
             if len(fields) == 3 and width >= 24 and cell_len(session_status) > width:
@@ -818,10 +1206,7 @@ class Composer:
                 model = Text(model, overflow='ellipsis')
                 model.truncate(budget - title.cell_len - project.cell_len)
                 session_status = ' · '.join((model.plain, project.plain, title.plain))
-            footer.append(Text(session_status, style='dim', overflow='ellipsis'))
-            model_end = len(session_status.split(' · ', 1)[0])
-            footer[-1].stylize('not dim', 0, model_end)
-            footer[-1].stylize('cli.accent', 0, model_end)
+            footer.append(Text(margin + session_status, overflow='ellipsis'))
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
         badge_row = top - 1 if top > 2 else None
@@ -852,18 +1237,41 @@ class Composer:
         # Allocate space before drawing, so only empty rows can enter scrollback during redraw.
         # The reply starts at the current transcript cursor and reaches the bottom only when it grows.
         reserve = len(preview) + len(lines)
-        output = ['\r', '\n' * reserve, f'\x1b[{reserve}A', '\x1b7']
-        output.extend(line + '\n' for line in preview)
+        footer_rows = []
         for row, line in enumerate(lines, top):
             with console.capture() as capture:
                 line.truncate(width, pad=True)
                 console.print(line, end='')
-            output.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
-        if badge_row is not None and self.keymap_offset is None and not self.matches:
-            self.scroll_frame = top, badge_row, width, transcript_preview, output[1 + len(preview):]
+            footer_rows.append(f'\x1b[{row};1H\x1b[2K{capture.get()}')
+        layout = size, top, tuple(preview), cursor is not None
+        if self.footer_frame is not None and self.footer_frame[0] == layout:
+            # Keep the existing footer and scrollback in place while editing a draft.
+            output = [line for line, old in zip(footer_rows, self.footer_frame[1]) if line != old]
+        elif (cursor and self.footer_frame is not None and self.footer_frame[0][3] and self.footer_frame[0][0] == size
+              and self.footer_frame[0][1] <= top and self.footer_frame[0][2] == tuple(preview)):
+            output = [f'\x1b[{row};1H\x1b[2K' for row in range(self.footer_frame[0][1], top)]
+            output.extend(footer_rows)
+        else:
+            if (cursor and self.footer_frame and self.footer_frame[0][3]
+                    and self.footer_frame[0][0] == size and not preview and not self.footer_frame[0][2]):
+                # Growing a draft can scroll old input into history. Erase only its previous rows.
+                output = [f'\x1b[{row};1H\x1b[2K' for row in range(self.footer_frame[0][1], rows + 1)]
+                output.append('\x1b8\r')
+            else:
+                output = ['\x1b8\r\x1b[J'] if self.footer else []
+            output.extend(('\r', '\n' * reserve, f'\x1b[{reserve}A', '\x1b7'))
+            output.extend(line + '\n' for line in preview)
+            output.extend(footer_rows)
         row, column = cursor or (rows, 1)
-        output.append(f'\x1b[{row};{column}H')
-        print(''.join(output), end='', flush=True)
+        position = f'\x1b[{row};{column}H'
+        self.scroll_frame = None
+        if badge_row is not None and self.keymap_offset is None and not self.matches:
+            self.scroll_frame = top, badge_row, width, transcript_preview, [*footer_rows, position]
+        self.footer_frame = layout, footer_rows
+        frame = ''.join(output) + position
+        if output and sys.stdout.isatty() and os.environ.get('TERM') != 'dumb':
+            frame = '\x1b[?2026h\x1b[?25l' + frame + '\x1b[?25h\x1b[?2026l'
+        print(frame, end='', flush=True)
         self.footer = True
         self.drawn = True
         self.render_scroll()
@@ -943,7 +1351,7 @@ class Composer:
     def handle_keymap(self, key):
         if key is None:
             return False
-        if not self.pasting and not self.text and key == ('text', '?'):
+        if not self.pasting and not self._draft and key == ('text', '?'):
             self.clear()
             self.keymap_offset = None if self.keymap_offset is not None else 0
             return True
@@ -959,9 +1367,11 @@ class Composer:
     def keymap_lines(self, width, height):
         groups = (
             ('输入与编辑', (
-                ('Enter', '发送'), ('Ctrl+J', '换行'), ('Alt+Enter', '换行'),
+                ('Enter', '发送'), ('Ctrl+J', '换行'),
+                ('Alt+Enter', '换行'),
                 ('Tab', '填入补全'), ('Esc', '关闭补全'), ('Backspace', '向前删除'),
                 ('Ctrl+U', '清空草稿'), ('Ctrl+K', '删除后文'),
+                ('Delete', '向后删除'), ('Ctrl+V', '粘贴图片'), ('Ctrl+T', '粘贴文字'),
                 ('@', '引用文件'), ('$', '选择 Skill'),
                 *((('Ctrl+O', '打开主动聊天'),) if self.track_focus else ()),
             )),
@@ -1002,7 +1412,7 @@ class Composer:
         visible = height - 1
         offset = min(self.keymap_offset, max(0, len(lines) - visible))
         self.keymap_offset = offset
-        title = Text.assemble(('快捷键', 'bold'), ('  ·  Esc 关闭', 'dim'))
+        title = Text.assemble(('快捷键', 'bold'), ('  ·  Ctrl+V 粘贴图片  ·  Ctrl+Shift+V 粘贴文字  ·  Esc 关闭', 'dim'))
         if 0 < visible < len(lines):
             title.append('  ·  可滚动', style='dim')
         return [title, *lines[offset:offset + visible]]
@@ -1058,42 +1468,65 @@ class Composer:
         with self.active():
             try:
                 while True:
-                    if self.on_idle is not None:
+                    if self.on_idle is not None and not self.pasting:
                         self.on_idle()
                     if not self.pasting and self.text != self.dismissed:
-                        matches = candidates(self.text)[:8]
+                        matches = list(candidates(self.text))
                         if matches != self.matches:
-                            self.clear()
+                            self.draft_dirty = True
                             self.matches, self.index = matches, 0
                     # Drain buffered paste bytes before redrawing the draft.
-                    needs_redraw = not self.drawn or (self.status is not None and self.drawn_size != self.size())
-                    if needs_redraw and not (self.pasting and self.waiting):
+                    needs_redraw = self.draft_dirty or not self.drawn or (self.status is not None and self.drawn_size != self.size())
+                    if needs_redraw and not self.pasting:
                         self.render(label)
                     key = self.key(1 if self.on_idle is not None or self.status is not None else None)
                     if key is None:
                         continue
+                    if key not in {'paste_image', 'paste_text'} and self.input_notice:
+                        self.draft_dirty = True
+                        self.input_notice = ''
                     if self.command_input and self.status is not None and self.handle_keymap(key):
                         continue
                     if key == 'open_proactive' and self.command_input and self.track_focus:
-                        self.open_proactive_draft = self.text
+                        self.open_proactive_draft = self.snapshot()
                         return '/proactive'
+                    if key == 'paste_image' and self.command_input and not self.pasting:
+                        self.paste_clipboard(image=True)
+                        continue
+                    if key == 'paste_text' and self.command_input and not self.pasting:
+                        self.paste_clipboard(image=False)
+                        continue
                     if key == 'escape' and cancel_on_escape and not self.pasting:
                         return None
                     if key == 'enter':
                         text = self.text
+                        if self.command_input and text.startswith('/') and self.matches and not self.pasted_images:
+                            choice = self.matches[self.index][0].rstrip()
+                            if choice.startswith('/') and choice.startswith(text) and not any(c.isspace() for c in text):
+                                text = choice
+                        token = text.lstrip().split(maxsplit=1)[0] if text.strip() else ''
+                        if (self.command_input and self.pasted_images and token.startswith('/')
+                                and '/' not in token[1:] and token != '/work'):
+                            self.input_notice = '此命令不能带图片。请删除图片或改为普通消息。'
+                            self.draft_dirty = True
+                            continue
                         self.clear()
                         if self.command_input:
-                            token = text.lstrip().split(maxsplit=1)[0] if text.strip() else ''
-                            if not token or token.startswith('$') or (
+                            if token.startswith('$') or (
                                 token.startswith('/') and ('/' not in token[1:] or ':' in token)
                             ):
+                                return text
+                            image_count = len(self.pasted_images)
+                            if image_count:
+                                self.message(label.rstrip(), text, image_count=image_count)
+                                return text
+                            if not token:
                                 return text
                         if self.status is not None and text.strip():
                             self.message(label.rstrip(), text)
                         else:
                             print(label + text)
                         return text
-                    self.clear()
                     self.edit(key)
             finally:
                 self.clear()

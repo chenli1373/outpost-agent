@@ -90,7 +90,7 @@ async function runPrompt(input, model) {
     output({ ready_to_dispatch: true });
     const permission = await nextRequest();
     if (cancelling || permission.dispatch !== true) throw new Error('Model dispatch was not authorized');
-    const disposition = await client.prompt(input.prompt);
+    const disposition = await client.prompt(input.prompt, input.images);
     if (disposition === 'handled') throw new Error('Pi handled prompt without starting a run');
     output({ steering_ready: true });
     for (;;) {

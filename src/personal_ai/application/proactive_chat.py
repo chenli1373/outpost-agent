@@ -1,6 +1,9 @@
 """日常会话回复、交办建议与受限的主动聊天。"""
 
 import asyncio
+import base64
+import mimetypes
+from pathlib import Path
 from copy import copy
 import json
 import logging
@@ -15,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
-                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False):
+                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=()):
     proactive_session = proactive_session or source == 'proactive'
     if proactive_session:
         work_routes = None
@@ -90,10 +93,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 current = {row['id']: row for row in memory.active_for('global')}
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
                     raise StateConflict('日常聊天使用的个人记忆已失效或变更')
+        image_parts = []
+        for image in images:
+            path = Path(image['path'])
+            image_parts.append({'type': 'image', 'data': base64.b64encode(path.read_bytes()).decode('ascii'),
+                                'mimeType': image.get('mime_type') or mimetypes.guess_type(path.name)[0] or 'image/png'})
         text = await measured_call(records.store, runner, prompt, kind='daily_chat', owner=generation,
                                    attempt=1, model=model, stage='Chat', authorize=authorize,
                                    automatic=source == 'proactive', work_routes=work_routes,
-                                   save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db))
+                                   save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)
         authorize()
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')
