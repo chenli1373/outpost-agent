@@ -27,7 +27,7 @@ from ...application.inbox_archive import InboxArchive
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.runtime_service import RuntimeHandle, normalize_session_name
-from ...application.work_rules import project_directory
+from ...application.project_work import ProjectWork
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
@@ -2383,38 +2383,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         item['source_entry_update'] = update
             return choices + project_choices + discovered
 
-        def resolve_project_path(value):
-            if value == '当前目录' and launch_directory is not None:
-                return project_directory(launch_directory)
-            requested = Path(value).expanduser()
-            if not requested.is_absolute():
-                alias = runtime_service.runtime.project_alias(value)
-                if alias is None:
-                    raise StateConflict('请使用已登记的短名、项目绝对路径或「当前目录」')
-                if project_directory(alias) != Path(alias):
-                    raise StateConflict('登记目录已指向其他位置，请重新登记')
-                return Path(alias)
-            return project_directory(requested)
+        def project_work():
+            return ProjectWork(runtime_service.runtime, launch_directory)
 
         @app.put('/runtime/project-alias')
         def register_project_alias(request: RuntimeProjectAlias):
-            if request.name == '当前目录' or not Path(request.path).expanduser().is_absolute():
-                raise StateConflict('请提供项目短名和绝对路径')
-            root = project_directory(request.path)
-            runtime_service.runtime.set_project_alias(request.name, str(root))
-            return {'name': request.name, 'directory': str(root)}
+            directory = project_work().register(request.name, request.path)
+            return {'name': request.name, 'directory': directory}
 
         @app.get('/runtime/project-sessions')
         def list_project_sessions(project_path: str, progress_only: bool = False):
-            root = resolve_project_path(project_path)
-            return {'directory': str(root), 'sessions': runtime_service.runtime.project_sessions(
-                str(root), progress_only=progress_only)}
+            return project_work().sessions(project_path, progress_only=progress_only)
 
         @app.get('/runtime/project-short-name')
         def find_project_short_name(name: str):
-            if runtime_service.runtime.project_alias(name) is None:
-                return None
-            return list_project_sessions(name)
+            return project_work().sessions(name, alias_only=True)
 
         @app.get('/runtime/project-briefings')
         def list_project_briefings():
@@ -2436,30 +2419,27 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.get('/runtime/tasks/{task_id}/project-schedule')
         def get_project_schedule(task_id: int):
-            runtime_service.runtime.task(task_id)
-            return runtime_service.runtime.project_schedule(task_id)
+            return project_work().schedule(task_id)
 
         @app.put('/runtime/tasks/{task_id}/project-schedule')
         async def save_project_schedule(task_id: int, request: RuntimeProjectSchedule):
-            if not managed_runtime or launch_directory is None or runtime_service.runtime.project_directory(task_id) is None:
+            if not managed_runtime:
                 raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
-            require_task_model(task_id)
-            now = datetime.now(timezone.utc).timestamp()
-            runtime_service.runtime.set_project_schedule(task_id, interval_seconds=request.interval_seconds,
-                due_at=now + request.interval_seconds, repetitions=request.repetitions)
+            schedule = project_work().set_schedule(
+                task_id, interval_seconds=request.interval_seconds, repetitions=request.repetitions,
+                validate_model=require_task_model)
             wake.set()
-            return runtime_service.runtime.project_schedule(task_id)
+            return schedule
 
         @app.delete('/runtime/tasks/{task_id}/project-schedule')
         def cancel_project_schedule(task_id: int):
-            runtime_service.runtime.task(task_id)
-            runtime_service.runtime.remove_project_schedule(task_id)
+            project_work().cancel_schedule(task_id)
             return {'cancelled': True}
 
         @app.get('/runtime/project-permissions')
         def get_project_permissions(project_path: str | None = None):
             return {'mode': runtime_service.runtime.project_permission_mode()} | (
-                runtime_service.directory_trust(resolve_project_path(project_path)) if project_path else {})
+                runtime_service.directory_trust(project_work().resolve(project_path)) if project_path else {})
 
         @app.put('/runtime/project-permissions')
         def update_project_permissions(mode: Literal['interactive', 'unattended']):
@@ -2467,7 +2447,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.put('/runtime/project-trust')
         def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
-            root = resolve_project_path(project_path)
+            root = project_work().resolve(project_path)
             if action == 'always' and runtime_service.directory_identity(root) != identity:
                 raise StateConflict('项目目录已变化，请重新确认信任')
             return runtime_service.directory_trust(root, action)
@@ -2482,16 +2462,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if bound is None:
                     return None
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
-            return runtime_service.project_rule_preview(resolve_project_path(project_path))
+            return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
             if request.project_path is not None:
-                if request.mode != 'interactive':
-                    raise StateConflict('请先建立交互项目会话')
-                bound = str(resolve_project_path(request.project_path))
-                if request.project_key is not None and request.project_key != bound:
-                    raise StateConflict('任务的项目标识与绑定目录不一致')
+                bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
             elif request.project_rules_choice is not None:
                 raise StateConflict('确认工作规则前须指定绑定目录')
@@ -2727,15 +2703,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/detach')
         async def detach_runtime_chat(task_id: int, work_route_reply_id: int | None = Query(default=None, gt=0)):
-            runtime_service.runtime.mark_chat_detached(task_id)
-            result = {'task_id': task_id}
-            if work_route_reply_id is not None:
-                directory = runtime_service.runtime.project_directory(task_id)
-                if directory is None:
-                    raise StateConflict('交办回执需要项目会话')
-                result['receipt_saved'] = proactive.record_work_receipt(
-                    work_route_reply_id, f'已交办后台任务 #{task_id} · {directory}。用 /tasks {task_id} 查看最新状态。')
-            return result
+            return project_work().detach(task_id, proactive, reply_id=work_route_reply_id)
 
         @app.post('/runtime/tasks/{task_id}/fork', status_code=201)
         async def fork_runtime_task(task_id: int, request: RuntimeFork):

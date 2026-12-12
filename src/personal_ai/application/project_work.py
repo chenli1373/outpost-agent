@@ -1,0 +1,96 @@
+"""项目交办的入口无关规则。目录解析不授予访问权限。"""
+
+from pathlib import Path
+from time import time
+
+from ..persistence.database import StateConflict
+from ..persistence.repositories.proactive_chat import ProactiveChatRecords
+from ..persistence.repositories.runtime import RuntimeStore
+from .work_rules import project_directory
+
+
+class ProjectWork:
+    def __init__(self, runtime: RuntimeStore, launch_directory: Path | None):
+        self.runtime = runtime
+        self.launch_directory = launch_directory
+
+    def resolve(self, value: str) -> Path:
+        if value == '当前目录' and self.launch_directory is not None:
+            return project_directory(self.launch_directory)
+        requested = Path(value).expanduser()
+        if requested.is_absolute():
+            return project_directory(requested)
+        alias = self.runtime.project_alias(value)
+        if alias is None:
+            raise StateConflict('请使用已登记的短名、项目绝对路径或「当前目录」')
+        return self._registered_root(alias)
+
+    @staticmethod
+    def _registered_root(alias: str) -> Path:
+        if project_directory(alias) != Path(alias):
+            raise StateConflict('登记目录已指向其他位置，请重新登记')
+        return Path(alias)
+
+    def register(self, name: str, path: str) -> str:
+        if name == '当前目录' or not Path(path).expanduser().is_absolute():
+            raise StateConflict('请提供项目短名和绝对路径')
+        directory = str(project_directory(path))
+        self.runtime.set_project_alias(name, directory)
+        return directory
+
+    def sessions(self, value: str, *, progress_only=False, alias_only=False):
+        if alias_only:
+            alias = self.runtime.project_alias(value)
+            if alias is None:
+                return None
+            root = self._registered_root(alias)
+        else:
+            root = self.resolve(value)
+        directory = str(root)
+        return {'directory': directory,
+                'sessions': self.runtime.project_sessions(directory, progress_only=progress_only)}
+
+    def binding(self, path: str, *, mode: str, project_key: str | None) -> str:
+        if mode != 'interactive':
+            raise StateConflict('请先建立交互项目会话')
+        directory = str(self.resolve(path))
+        if project_key is not None and project_key != directory:
+            raise StateConflict('任务的项目标识与绑定目录不一致')
+        return directory
+
+    def schedule(self, task_id: int):
+        self.runtime.task(task_id)
+        return self.runtime.project_schedule(task_id)
+
+    def set_schedule(self, task_id: int, *, interval_seconds: int, repetitions: int, validate_model):
+        if self.launch_directory is None or self.runtime.project_directory(task_id) is None:
+            raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
+        validate_model(task_id)
+        self.runtime.set_project_schedule(task_id, interval_seconds=interval_seconds,
+                                          due_at=time() + interval_seconds, repetitions=repetitions)
+        return self.runtime.project_schedule(task_id)
+
+    def cancel_schedule(self, task_id: int):
+        self.runtime.task(task_id)
+        self.runtime.remove_project_schedule(task_id)
+
+    def detach(self, task_id: int, chat: ProactiveChatRecords, *, reply_id: int | None = None):
+        result = {'task_id': task_id}
+        if reply_id is None:
+            self.runtime.mark_chat_detached(task_id)
+            return result
+
+        self.runtime.task(task_id)
+        directory = self.runtime.project_directory(task_id)
+        if directory is None:
+            raise StateConflict('交办回执需要项目会话')
+        receipt = f'已交办后台任务 #{task_id} · {directory}。用 /tasks {task_id} 查看最新状态。'
+        # 正式服务共用状态库。独立注入的 Runtime 可能使用不同的数据库。
+        if self.runtime.store.path != chat.store.path:
+            self.runtime.mark_chat_detached(task_id)
+            result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt)
+        else:
+            with self.runtime.store.session() as db:
+                self.runtime.mark_chat_detached(task_id, db=db)
+                result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt, db=db)
+        return result

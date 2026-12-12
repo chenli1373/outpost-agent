@@ -398,8 +398,8 @@ class ProactiveChatRecords:
                 ORDER BY role!='user',id LIMIT 1''').fetchone()
             return row[0] if row else None
 
-    def record_work_receipt(self, message_id, text):
-        with self.store.session() as db:
+    def record_work_receipt(self, message_id, text, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE daily_chat_messages SET source='work_receipt', content=?
                 WHERE id=? AND source='work_route'
                 AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""", (text, message_id))
