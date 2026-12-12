@@ -57,7 +57,7 @@ def _provider_failure(record):
 
 class WorkRoute(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['current', 'project', 'resume']
+    action: Literal['current', 'project', 'resume', 'web']
     target: str = Field(max_length=4096)
     progress: bool | None = Field(default=None, strict=True)
 

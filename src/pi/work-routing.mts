@@ -4,12 +4,12 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'route_work',
     label: '选择任务去向',
-    description: '用户明确要求执行时才调用。当前目录用 current，另一个项目的新任务用 project，续办该项目的任务用 resume。日常聊天、询问做法和假设场景直接用文字回答。目标不明确时先问用户。',
+    description: '用户明确要求执行时才调用。当前目录用 current，另一个项目的新任务用 project，续办该项目的任务用 resume。用户明确要求读取、总结或分析给出的公开 HTTP(S) 链接，且未要求在本地项目内操作时，用 web。日常聊天、询问做法和假设场景直接用文字回答。目标不明确时先问用户。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['current', 'project', 'resume'] },
-        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。' },
+        action: { type: 'string', enum: ['current', 'project', 'resume', 'web'] },
+        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。web 时逐字引用用户本轮给出的一个链接。当前目录用空字符串。' },
         progress: { type: 'boolean', description: '用户交办的是项目进度跟进或续办该进度会话时设为 true。' },
       },
       required: ['action', 'target'], additionalProperties: false,

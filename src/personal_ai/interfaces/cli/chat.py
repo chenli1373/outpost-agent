@@ -21,7 +21,7 @@ from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
-from ...capabilities.network import WEB_FETCH_TOOL
+from ...capabilities.network import WEB_FETCH_TOOL, validate_public_url
 from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
@@ -44,6 +44,7 @@ _INBOX_RECEIPT_DATE = re.compile(
     r'(?:收到|发来|发给你|放进|上传|投放|传来)(?:的)?'
 )
 _REFERENCE = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|([^\s@"]+))')
+_WEB_SCHEME = re.compile(r'https?://', re.IGNORECASE)
 _WORK_TARGET = re.compile(r'^(?:"([^"\n]+)"|(\S+))\s+(\S.*)$', re.DOTALL)
 _PERIODIC_ORDER = re.compile(r'^(?:请)?每(?:隔)?\s*([0-9]{1,6})\s*(秒|分钟|小时|天)(?:自动)?跟进(?:本|当前)?(?:项目)?进度'
                              r'[，, ]*(?:共|持续)\s*([0-9]{1,3})\s*次[。！!]?$')
@@ -2339,7 +2340,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     continue
-                if workspace_chat and task is None and not args and not command.startswith('/') and len(command) <= 50:
+                if (workspace_chat and task is None and not args and len(command) <= 50
+                        and not command.startswith('/') and not _WEB_SCHEME.search(command)):
                     try:
                         target = call_api('/runtime/project-short-name?' + urlencode({'name': command}))
                     except _LOOKUP_ERRORS:
@@ -3838,9 +3840,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 display_message(reply['content'])
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
-                        elif work_route is not None:
-                            new_project = '当前目录' if work_route['action'] == 'current' else work_route['target']
-                            start_new = True
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
@@ -3854,11 +3853,27 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if work_route is None and not inbox_paths:
                         task_id, opened_history = None, False
                         break
-                    if work_route is not None and work_route['action'] != 'current' and not (
-                            new_project and re.search(r'(?<![a-zA-Z0-9_./~+-])' + re.escape(new_project)
-                                                      + r'(?![a-zA-Z0-9_./~+-])', prompt)):
-                        print('请告诉我目标项目的路径或已登记短名。')
-                        continue
+                    if work_route is not None:
+                        action, target = work_route['action'], work_route['target']
+                        # Older routing prompts can return a web link as a project target.
+                        web_task = action == 'web' or (action in {'project', 'resume'} and _WEB_SCHEME.match(target))
+                        mentioned = target and re.search(r'(?<![a-zA-Z0-9_./~+-])' + re.escape(target)
+                                                         + r'(?![a-zA-Z0-9_./~+-])', prompt)
+                        if web_task:
+                            try:
+                                validate_public_url(target)
+                            except ValueError:
+                                mentioned = False
+                            if not mentioned:
+                                print_error('请在消息里附上要读取的公开网页链接。原输入已保留。')
+                                draft = submitted_draft
+                                continue
+                        elif action == 'current' or mentioned:
+                            new_project = '当前目录' if action == 'current' else target
+                            start_new = True
+                        else:
+                            print('请告诉我目标项目的路径或已登记短名。')
+                            continue
                 if workspace_chat and command == '/git':
                     if not args or not _REFERENCE.search(args[0]):
                         print(_COMMANDS['/git'])
