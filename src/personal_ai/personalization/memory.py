@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Literal
@@ -115,9 +116,10 @@ class Memory:
                 return existing['id']
             return self.insert(db, value, 'candidate', source_ticket)
 
-    def remember(self, value: MemoryValue):
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
+    def remember(self, value: MemoryValue, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
                           (value.scope, value.key)).fetchone():
                 raise StateConflict('A confirmed value exists; correct or disable it explicitly')

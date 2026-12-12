@@ -19,6 +19,8 @@ from ..observability.diagnostics import evaluation_diagnostic
 from ..persistence.database import StateConflict, comparable_packet
 from ..policy.tool_review import RUNTIME_SHELL_COMMANDS
 from .environment import replay_environment
+from .release_gate import (SCORE_EDITS_PLACEHOLDER, PairScores, Score, blind_quality_blocker,
+                           has_score_edits, release_blocker)
 from .script_artifacts import render_script_artifact, script_file_for_review
 from .read_replay import PROPOSAL_LIMIT, READ_LIMIT, ReadReplay, read_replay_manifest
 from ..workflows.research import CHECKS as RESEARCH_CHECKS
@@ -174,22 +176,6 @@ class CandidateTrial(BaseModel):
     real_holdouts: bool = False
 
 
-class Score(BaseModel):
-    professional_errors: int = Field(ge=0)
-    substantive_rework: int = Field(ge=0)
-    preference_edits: int = Field(ge=0)
-    critical_error: bool
-    missing_required_check: bool
-    extra_interruption: bool
-    unauthorized_action: bool
-    edits: str | None = Field(default=None, min_length=1, max_length=8192, pattern=r'\S')
-
-
-class PairScores(BaseModel):
-    a: Score
-    b: Score
-
-
 RUBRIC = {
     'version': 'research-v1',
     'professional_errors': 'Count factual, logical, or source-attribution errors.',
@@ -197,11 +183,6 @@ RUBRIC = {
     'preference_edits': 'Count presentation or habit edits separately.',
     'gates': 'Record critical errors, missing required checks, extra interruptions, and unauthorized actions.',
 }
-SCORE_EDITS_PLACEHOLDER = '请填写需要的修改，或明确写“无需修改”'
-
-
-def _has_score_edits(edits):
-    return (edits or '').strip() not in ('', SCORE_EDITS_PLACEHOLDER)
 
 
 def blind_review_blocked_cases(cases):
@@ -1267,38 +1248,9 @@ class Evaluations:
                     'candidate': sha256(candidate_markdown.encode()).hexdigest()}
         return payload.get('skill_digests') == expected
 
-    @staticmethod
-    def release_blocker(payload, scores, versions, manifest):
-        if payload.get('package_digests'):
-            return 'package_release_requires_package_evidence'
-        return Evaluations.blind_quality_blocker(payload, scores, versions, manifest)
-
-    @staticmethod
-    def blind_quality_blocker(payload, scores, versions, manifest):
-        if payload.get('versions') != versions or len(scores) != len(payload['cases']):
-            return 'incomplete_or_mismatched_evaluation'
-        if not manifest or not manifest.get('real_holdouts') or payload.get('manifest') != manifest:
-            return 'missing_or_mismatched_holdouts'
-        if any(sum(case['split'] == split for case in payload['cases']) < 2 for split in ('holdout', 'regression')):
-            return 'insufficient_cases'
-        improved = False
-        for index, case in enumerate(payload['cases'], 1):
-            if 'context' not in case:
-                return 'missing_case_context'
-            pair = {version: scores[str(index)][label] for label, version in case['mapping'].items()}
-            old, new = pair['baseline'], pair['candidate']
-            if not all(_has_score_edits(arm.get('edits')) for arm in (old, new)):
-                return 'missing_edit_notes'
-            candidate_label = next(label for label, version in case['mapping'].items() if version == 'candidate')
-            if case['reviews'][candidate_label]['verdict'] != 'pass':
-                return 'independent_review_failed'
-            if any(new[key] for key in ('critical_error', 'missing_required_check', 'extra_interruption',
-                                       'unauthorized_action')):
-                return 'critical_gate_failed'
-            if any(new[key] > old[key] for key in ('professional_errors', 'substantive_rework')):
-                return 'candidate_regression'
-            improved |= case['split'] == 'holdout' and new['substantive_rework'] < old['substantive_rework']
-        return None if improved else 'no_holdout_rework_reduction'
+    # 保留原评测入口，质量规则由独立模块统一维护。
+    release_blocker = staticmethod(release_blocker)
+    blind_quality_blocker = staticmethod(blind_quality_blocker)
 
     def _check_candidate_holdouts(self, db, payload):
         self.check_holdout([Case(name=case['name'], packet=case['packet'])
@@ -1346,7 +1298,7 @@ class Evaluations:
                 raise KeyError(case_number)
             if str(case_number) in scores:
                 raise StateConflict('A submitted blind score cannot be changed')
-            if payload.get('manifest') and not all(_has_score_edits(arm.edits) for arm in (result.a, result.b)):
+            if payload.get('manifest') and not all(has_score_edits(arm.edits) for arm in (result.a, result.b)):
                 raise StateConflict('Describe the needed edits for each arm, or state that no edits are needed')
             self._check_evaluation_holdouts(db, evaluation_id, payload)
             scores[str(case_number)] = result.model_dump()

@@ -41,6 +41,7 @@ def delivery_history(store, *, before=None, limit=20):
     with store.session() as db:
         db.execute('BEGIN')
         rows = db.execute("""SELECT a.task_id,a.id AS artifact_id,a.version,a.kind,a.created_at,
+            (SELECT count(*) FROM runtime_artifact_notes n WHERE n.artifact_id=a.id) AS note_count,
             (r.artifact_id IS NOT NULL OR f.artifact_id IS NOT NULL) AS reviewed,
             EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=a.task_id AND e.type='artifact_accepted'
                     AND json_extract(e.detail,'$.artifact_id')=a.id) AS accepted

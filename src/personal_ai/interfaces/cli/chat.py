@@ -147,6 +147,8 @@ _COMMANDS = {
     '/export': '用 /export <产物编号> 导出',
     '/accept': '用 /accept <产物编号> 接受',
     '/revise': '用 /revise <修改意见> 修订当前产物',
+    '/feedback': '用 /feedback <成果编号> [意见] 查看或记录本稿意见，仅保存在本机',
+    '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认周报或研究项目的长期偏好',
     '/learn': '用 /learn <长期要求> 提交项目周报 Skill 修订',
     '/resolve': '查看待确认的工具结果并记录处理决定',
     '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash 或 web_fetch；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
@@ -2002,6 +2004,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     labels.append('已审查')
                                 if item['accepted']:
                                     labels.append('已接受')
+                                if item.get('note_count'):
+                                    labels.append(f"本次意见 {item['note_count']} 条")
                                 print(f"成果 #{item['artifact_id']} v{item['version']} · {' · '.join(labels)}"
                                       f" · /tasks {item['task_id']}")
                             if page['next_before']:
@@ -2419,6 +2423,36 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     data = call_api(path)['permission'] if task is not None else None
                     print(json.dumps(data, ensure_ascii=False, indent=2).translate(_TERMINAL_CONTROLS)
                           if data else '尚未提交任务。')
+                    continue
+                if command in ('/feedback', '/prefer'):
+                    draft = previous_draft
+                    parts = args[0].split(maxsplit=2 if command == '/prefer' else 1) if args else []
+                    if (not task or not parts or not re.fullmatch(r'[1-9][0-9]{0,18}', parts[0])
+                            or int(parts[0]) >= 2**63 or command == '/prefer' and len(parts) != 3):
+                        print(_COMMANDS[command])
+                        continue
+                    target = f'{path}/artifacts/{parts[0]}'
+                    try:
+                        if command == '/prefer':
+                            print('保存到此成果所属的周报或研究项目。后续任务可按已有共享授权使用，删除会话不会删除偏好。')
+                            if composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() != 'y':
+                                continue
+                            receipt = call_api(f'{target}/preference', method='POST', body={
+                                'key': parts[1], 'text': parts[2], 'confirmed': True})
+                            print(f"已保存项目偏好 #{receipt['memory_id']}。当前任务的记忆快照保持不变。")
+                        elif len(parts) == 2:
+                            receipt = call_api(f'{target}/feedback', method='POST', body={'text': parts[1]})
+                            print(f"已记录成果 #{parts[0]} 第 {receipt['artifact_version']} 版的本次意见，仅保存在本机。")
+                        else:
+                            notes = call_api(f'{target}/feedback')['notes']
+                            if not notes:
+                                print('这份成果还没有本次意见。')
+                            for note in notes:
+                                print(f"#{note['id']} · {note['text']}".translate(_TERMINAL_CONTROLS))
+                    except HTTPError as error:
+                        print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    except _LOOKUP_ERRORS:
+                        print_error('查询或保存结果未确认，请用 /feedback <成果编号> 或 /memory 核对。')
                     continue
                 if command == '/learn':
                     scope = task.get('skill_scope') if task else None

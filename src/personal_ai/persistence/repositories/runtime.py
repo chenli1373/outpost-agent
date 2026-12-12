@@ -234,6 +234,13 @@ class RuntimeStore:
                     content_ref TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS runtime_artifact_notes (
+                    id INTEGER PRIMARY KEY,
+                    artifact_id INTEGER NOT NULL REFERENCES runtime_artifacts(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(artifact_id, text)
+                );
                 CREATE TABLE IF NOT EXISTS runtime_reply_reviews (
                     artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
                     verdict TEXT NOT NULL,
@@ -2022,6 +2029,45 @@ class RuntimeStore:
                 self._observe_reply(db, row, row['content'])
         return {'task_id': task_id, 'workflow': workflow, 'status': 'confirmed'}
 
+    @staticmethod
+    def feedback_source(db, task_id, artifact_id):
+        row = db.execute("""SELECT a.task_id,a.id AS artifact_id,a.version AS artifact_version,
+            a.session_id,a.kind,s.attempt_id,r.skill_version,t.status,s.status AS session_status
+            FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
+            JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
+            JOIN runtime_attempts r ON r.id=s.attempt_id AND r.task_id=t.id
+            WHERE a.task_id=? AND a.id=? AND t.session_deleted_at IS NULL""", (task_id, artifact_id)).fetchone()
+        if not row:
+            raise KeyError((task_id, artifact_id))
+        if row['kind'] not in ('runtime_response', 'runtime_file'):
+            raise StateConflict('只能关联助手回复或已核验文件，不能用编辑前快照代替')
+        if row['status'] != 'completed' or row['session_status'] != 'completed':
+            raise StateConflict('请先完成对应的任务和执行轮次')
+        return {k: row[k] for k in ('task_id', 'artifact_id', 'artifact_version', 'session_id',
+                                    'kind', 'attempt_id', 'skill_version')}
+
+    @staticmethod
+    def feedback_scope(db, task_id):
+        row = db.execute("""SELECT observation_scope, project_digest FROM runtime_tasks
+            WHERE id=? AND skill_scope IN ('weekly','research')""", (task_id,)).fetchone()
+        return tuple(row) if row and all(row) else None
+
+    @staticmethod
+    def artifact_notes(db, artifact_id):
+        return [dict(row) for row in db.execute("""SELECT id,text,created_at FROM runtime_artifact_notes
+            WHERE artifact_id=? ORDER BY id""", (artifact_id,))]
+
+    @staticmethod
+    def add_artifact_note(db, artifact_id, text):
+        db.execute("""INSERT INTO runtime_artifact_notes(artifact_id,text) VALUES (?,?)
+            ON CONFLICT(artifact_id,text) DO NOTHING""", (artifact_id, text))
+        return db.execute('SELECT id FROM runtime_artifact_notes WHERE artifact_id=? AND text=?',
+                          (artifact_id, text)).fetchone()[0]
+
+    def link_preference(self, db, source, memory_id):
+        self._event(db, source['task_id'], source['session_id'], 'project_preference_confirmed',
+                    source | {'memory_id': memory_id})
+
     def accept_artifact(self, task_id, artifact_id):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -3062,8 +3108,8 @@ class RuntimeStore:
                 LIMIT 1
             """).fetchone() is not None
 
-    def task(self, task_id):
-        with self.store.session() as db:
+    def task(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             row = db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
             if row is None:
                 raise KeyError(task_id)
@@ -3141,7 +3187,7 @@ class RuntimeStore:
                            ON CONFLICT(kind) DO UPDATE SET id=max(id,excluded.id)''', (kind,))
         db.execute(f'UPDATE runtime_tasks SET previous_task_id=NULL WHERE previous_task_id IN ({tasks})', (ids,))
         for key, selection, tables in (
-            ('artifact_id', artifacts, ('runtime_file_review_comparisons', 'runtime_file_reviews', 'runtime_file_snapshots',
+            ('artifact_id', artifacts, ('runtime_artifact_notes', 'runtime_file_review_comparisons', 'runtime_file_reviews', 'runtime_file_snapshots',
                                         'runtime_reply_reviews', 'runtime_script_snapshots', 'runtime_edit_snapshots')),
             ('tool_record_id', tools, ('runtime_edit_previews', 'runtime_read_evidence', 'runtime_script_inputs',
                                       'runtime_script_workspaces', 'runtime_script_environments')),

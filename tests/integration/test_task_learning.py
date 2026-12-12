@@ -1,0 +1,160 @@
+from hashlib import sha256
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+
+from personal_ai.application.project_memory import ProjectMemory
+from personal_ai.application.task_learning import TaskLearning
+from personal_ai.interfaces.cli.chat import runtime_chat
+from personal_ai.interfaces.http.api import create_app
+from personal_ai.persistence.database import StateConflict, Store
+from personal_ai.personalization.memory import Memory
+from personal_ai.runtime import RuntimeService, RuntimeStore
+
+
+def completed(runtime, *, project='甲', inbox='weekly', skill='weekly'):
+    task, session = runtime.create_submission('周报', '第一稿', system_messages=lambda _: (),
+        project_key=project, skill_scope=skill, observation_scope=inbox, skill_version='weekly-v1')
+    artifact = runtime.complete_reply(task, session, '原稿内容', turn_detail={})
+    return task, session, artifact['id']
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    return RuntimeStore(Store(tmp_path / 'tickets.sqlite3'))
+
+
+def test_notes_are_local_idempotent_and_deleted_with_session(runtime):
+    task, session, first = completed(runtime)
+    other, _, wrong = completed(runtime, project='乙')
+    original = runtime.messages(session)
+    learning = TaskLearning(runtime)
+    receipt = learning.comment(task, first, '本稿删掉最后一段')
+    assert learning.comment(task, first, '本稿删掉最后一段') == receipt
+    assert receipt['attempt_id'] == runtime.attempts(task)[0]['id']
+    assert runtime.messages(session) == original
+    assert not runtime.accepted_artifact_ids(task)
+    assert not Memory(runtime.store).list()
+    assert '本稿删掉' not in str(runtime.events(task))
+    with pytest.raises(KeyError):
+        learning.comment(task, wrong, '错误的成果')
+    assert not learning.notes(other, wrong)['notes']
+    runtime.append_followup(task, '第二稿', max_turns=5)
+    second = runtime.complete_reply(task, session, '新稿内容', turn_detail={})['id']
+    learning = TaskLearning(RuntimeStore(Store(runtime.store.path)))
+    assert not learning.notes(task, second)['notes']
+    note, = learning.notes(task, first)['notes']
+    assert note['text'] == '本稿删掉最后一段'
+    runtime.delete_interactive(task, session)
+    with runtime.store.session() as db:
+        assert not db.execute('SELECT * FROM runtime_artifact_notes').fetchall()
+
+
+def test_preferences_are_bound_to_source_project_model_and_future_context(runtime):
+    task, session, first = completed(runtime)
+    memory = Memory(runtime.store)
+    learning = TaskLearning(runtime)
+    project = runtime.task(task)['project_digest']
+    receipt = learning.prefer(memory, task, first, 'summary', '摘要用列表')
+    context = ProjectMemory(memory)
+    assert runtime.task(task)['preference_ids'] == '[]'
+    assert not context.context('weekly', project, 'test', '周报')
+    runtime.store.set_auto('weekly', True)
+    assert not context.context('weekly', project, 'test', '周报')
+    memory.set_sharing('weekly', 'test', True)
+    row, = context.context('weekly', project, 'test', '周报')
+    assert row['id'] == receipt['memory_id'] and row['value'] == '摘要用列表'
+    for source, digest, model in [('weekly', sha256('乙'.encode()).hexdigest(), 'test'),
+                                  ('research', project, 'test'), ('weekly', project, 'other')]:
+        assert not context.context(source, digest, model, '周报')
+    assert not memory.active_for('global')
+    with pytest.raises(StateConflict):
+        learning.prefer(memory, task, first, 'summary', '覆盖旧偏好')
+    assert len(memory.list()) == 1
+    event, = [e for e in runtime.events(task) if e['type'] == 'project_preference_confirmed']
+    assert event['detail'] == receipt
+    assert '摘要用列表' not in str(event)
+    memory.set_sharing('weekly', 'test', False)
+    assert not context.context('weekly', project, 'test')
+    runtime.delete_interactive(task, session)
+    assert len(memory.list()) == 1
+
+
+def test_preference_and_source_receipt_rollback_together(runtime, monkeypatch):
+    task, _, first = completed(runtime)
+    memory = Memory(runtime.store)
+
+    def fail(*args):
+        raise sqlite3.OperationalError('模拟写入失败')
+
+    monkeypatch.setattr(runtime, 'link_preference', fail)
+    with pytest.raises(sqlite3.OperationalError):
+        TaskLearning(runtime).prefer(memory, task, first, 'summary', '摘要用列表')
+    assert not memory.list()
+
+
+def test_weekly_revision_freezes_selected_version_only(runtime):
+    task, session, first = completed(runtime)
+    runtime.append_followup(task, '第二稿', max_turns=5)
+    second = runtime.complete_reply(task, session, '新稿内容', turn_detail={})['id']
+    learning = TaskLearning(runtime)
+    learning.comment(task, first, '仅留本地')
+    _, origin = learning.weekly_source(task, first, 'weekly', '甲')
+    assert origin['artifact_id'] == first and first != second
+    assert origin['artifact_version'] == runtime.artifacts(task)[0]['version']
+    assert origin['content'] == '原稿内容' and '仅留本地' not in str(origin)
+    assert origin['content_sha256'] == sha256('原稿内容'.encode()).hexdigest()
+    for inbox, project in [('weekly', '乙'), ('elsewhere', '甲')]:
+        with pytest.raises(StateConflict):
+            learning.weekly_source(task, first, inbox, project)
+
+
+def test_feedback_http_requires_explicit_confirmation_and_never_falls_back_to_global(runtime, tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    task, _, first = completed(runtime, inbox=str(inbox), skill='research')
+    plain, _, other = completed(runtime, project=None)
+    service = RuntimeService(runtime, lambda: pytest.fail('不调用模型'))
+    headers = {'Authorization': 'Bearer test-token'}
+    route = f'/runtime/tasks/{task}/artifacts/{first}'
+    with TestClient(create_app(tmp_path, inbox, 'test-token', runtime_service=service)) as client:
+        assert client.get(route + '/feedback').status_code == 401
+        assert client.post(route + '/feedback', json={'text': '仅本次'}).status_code == 401
+        client.post(route + '/feedback', headers=headers, json={'text': '仅本次'}).raise_for_status()
+        assert client.get(route + '/feedback', headers=headers).json()['notes'][0]['text'] == '仅本次'
+        history = client.get('/runtime/deliveries', headers=headers).raise_for_status().json()
+        assert '仅本次' not in str(history)
+        assert {i['artifact_id']: i['note_count'] for i in history['items']} == {first: 1, other: 0}
+        pref = {'key': 'summary', 'text': '简洁', 'confirmed': True}
+        for change, code in [({'confirmed': False}, 409), ({'confirmed': 1}, 422),
+                             ({'scope': 'global'}, 422), ({'text': '密码=示例'}, 409)]:
+            assert client.post(route + '/preference', headers=headers, json=pref | change).status_code == code
+        assert client.post(f'/runtime/tasks/{plain}/artifacts/{other}/preference',
+                           headers=headers, json=pref).status_code == 409
+        assert not Memory(runtime.store).list()
+        client.post(route + '/preference', headers=headers, json=pref).raise_for_status()
+        assert not Memory(runtime.store).sharing(inbox, 'test')
+        Memory(runtime.store).set_sharing(inbox, 'test', True)
+        details = client.get(f'/memories?task_id={plain}', headers=headers).raise_for_status().json()
+        assert not details['sharing'] and not details['diagnostics']['sharing']
+
+
+def test_cli_does_not_forward_local_notes_to_learn(monkeypatch, capsys):
+    commands = iter(['/feedback 8 这次删一段', '/feedback 8', '/prefer 8 tone 简短', 'n',
+                     '/prefer 8 tone 简短', 'y', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(commands))
+    posted = []
+
+    def api(path, *, method='GET', body=None):
+        if method == 'POST':
+            posted.append((path, body))
+            return {'artifact_version': 1, 'memory_id': 3}
+        if path.endswith('/feedback'):
+            return {'notes': [{'id': 1, 'text': '这次删一段'}]}
+        return {'id': 7, 'status': 'completed', 'mode': 'interactive', 'result': '稿件'}
+
+    runtime_chat(api, 7)
+    assert posted == [('/runtime/tasks/7/artifacts/8/feedback', {'text': '这次删一段'}),
+                      ('/runtime/tasks/7/artifacts/8/preference', {'key': 'tone', 'text': '简短', 'confirmed': True})]
+    assert '这次删一段' in capsys.readouterr().out
