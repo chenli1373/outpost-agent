@@ -29,6 +29,7 @@ from ...application.package_revision_service import execute_package_revision
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
+from ...application.task_decisions import TaskDecisions
 from ...application.project_work import ProjectWork
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
@@ -1932,6 +1933,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     if runtime_service is not None or managed_runtime:
+        @app.get('/runtime/todo')
+        async def runtime_todo():
+            return TaskDecisions(runtime_service).pending()
+
+        @app.get('/runtime/deliveries')
+        def runtime_deliveries(before: int | None = Query(default=None, gt=0, lt=2**63)):
+            return TaskDecisions(runtime_service).history(before=before)
+
         @app.get('/runtime/tasks')
         async def list_runtime_background():
             return runtime_service.background_tasks()
@@ -3238,9 +3247,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/web-approval')
         async def resolve_runtime_web_approval(task_id: int, request: RuntimeWebApproval):
-            if not await runtime_service.resolve_web_approval(task_id, request.request_id, request.approved):
-                raise HTTPException(409, '联网审批请求已失效，请查看当前任务。')
-            return runtime_service.status(task_id)
+            return await TaskDecisions(runtime_service).decide_web(task_id, request.request_id, request.approved)
 
         @app.post('/runtime/tasks/{task_id}/revoke')
         async def revoke_runtime_task(task_id: int):
@@ -3276,17 +3283,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/tasks/{task_id}/approve-write/{tool_record_id}', status_code=202)
         async def approve_runtime_write(task_id: int, tool_record_id: int):
             require_task_model(task_id)
-            handle = await runtime_service.retry(task_id, overwrite_record_id=tool_record_id)
-            if handle is None:
-                raise HTTPException(409, '没有匹配的覆盖提议或写权限已失效')
-            return {'task_id': handle.task_id, 'session_id': handle.session_id,
-                    'status': runtime_service.status(handle.task_id)['status']}
+            return await TaskDecisions(runtime_service).approve_write(task_id, tool_record_id)
 
         @app.post('/runtime/tasks/{task_id}/reject-write/{tool_record_id}')
         async def reject_runtime_write(task_id: int, tool_record_id: int):
-            if not runtime_service.runtime.reject_overwrite(task_id, tool_record_id):
-                raise HTTPException(409, '覆盖提议已变化或已处理')
-            return runtime_service.status(task_id)
+            return TaskDecisions(runtime_service).reject_write(task_id, tool_record_id)
 
         @app.post('/runtime/tasks/{task_id}/resolve', status_code=202)
         async def resolve_runtime_confirmation(task_id: int, request: RuntimeConfirmation):
@@ -4449,35 +4450,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     result.append({'type': 'runtime_classification', 'task_id': task_id, 'candidate': candidate,
                                    'source': scope_names[item['authorized_scope']],
                                    'action': f'核对后用 runtime-confirm-workflow {task_id} {candidate} 确认'})
-        if source is None and isinstance(runtime_service, RuntimeService):
-            for item in runtime_service.runtime.pending_initial_authorizations():
-                number = item['task_id']
-                result.append({**item, 'type': 'runtime_initial_authorization',
-                               'missing': '工具等待首次授权',
-                               'action': f'打开 runtime-chat {number}，用 /authorize 指定权限范围'})
         if source is None and runtime_service is not None:
-            for item in runtime_service.background_confirmations():
-                number = item['task_id']
-                record = item['tool_record_id']
-                result.append({**item, 'type': 'runtime_confirmation',
-                               'missing': '工具执行结果需要人工确认',
-                               'action': f'查看 runtime-show {number}，核实后用 runtime-resolve {number} '
-                                         f'succeeded|failed|cancelled --tool-record-id {record} 记录结果',
-                               'otherwise': '任务继续等待，不重放工具'})
-            for item in runtime_service.background_write_approvals():
-                number = item['task_id']
-                record = item['tool_record_id']
-                result.append({**item, 'type': 'runtime_write_approval',
-                               'missing': '覆盖已有文件需要你批准',
-                               'action': f'用 runtime-show {number} 查看 diff，确认后用 '
-                                         f'runtime-approve-write {number} {record} 批准本次覆盖',
-                               'otherwise': '保留现有文件'})
-            for item in runtime_service.background_recoveries():
-                number = item['task_id']
-                result.append({**item, 'type': 'runtime_recovery',
-                               'missing': '后台任务尚未被当前服务接管',
-                               'action': f'用 runtime-show {number} 查看，决定继续后用 runtime-recover {number} 接管',
-                               'otherwise': '不自动接管；接管后原暂停任务仍保持暂停'})
+            result.extend(TaskDecisions(runtime_service).pending())
         return result
 
     def observation_project(project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S')):

@@ -14,6 +14,7 @@ from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import Message
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
+from .deliveries import archive_states
 from .session_inputs import SessionInputs
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
@@ -1116,22 +1117,7 @@ class RuntimeStore:
 
     def project_archive_failures(self, task_id):
         with self.store.session() as db:
-            rows = db.execute("""SELECT type, detail FROM runtime_events WHERE task_id=? AND
-                type IN ('project_archive_failed','project_artifact_archived','project_archive_retried',
-                         'delivery_conflict_resolved') ORDER BY id""",
-                              (task_id,)).fetchall()
-        failures = {}
-        for row in rows:
-            detail = json.loads(row['detail'])
-            number = detail.get('artifact_id')
-            if row['type'] == 'project_archive_failed':
-                failures[number] = detail
-            elif row['type'] == 'delivery_conflict_resolved':
-                for resolved in detail['artifact_ids']:
-                    failures.pop(resolved, None)
-            else:
-                failures.pop(number, None)
-        return list(failures.values())
+            return [failure for _, failure in archive_states(db, [task_id]).values() if failure is not None]
 
     def record_project_archive(self, task_id, artifact_id, path):
         self.event(task_id, None, 'project_artifact_archived', {'artifact_id': artifact_id, 'path': path})
@@ -2435,7 +2421,7 @@ class RuntimeStore:
                 WHERE a.task_id=? AND a.id=? AND a.kind='runtime_file' ''', (task_id, artifact_id)).fetchone()
             if file is not None:
                 return self._artifact_row(file) | {'content': file['content'].decode('utf-8')}
-            row = db.execute('''SELECT a.*,s.attempt_id,m.content
+            row = db.execute('''SELECT a.*,s.attempt_id,NULL AS file_path,m.content
                                 FROM runtime_artifacts AS a
                                 JOIN runtime_sessions AS s ON s.id=a.session_id AND s.task_id=a.task_id
                                 JOIN runtime_messages AS m ON m.session_id=s.id AND m.role='assistant'

@@ -1946,6 +1946,12 @@ class RuntimeService:
         except (OSError, ValueError) as error:
             raise StateConflict('无法预览已保存的文件，仍可查看交付记录') from error
 
+    def pending_web_requests(self):
+        """仅列出仍在等待决定的请求编号。网址与查询内容留在原任务内。"""
+        return [{'task_id': task, 'request_id': request['id']}
+                for task, (request, decision) in self._web_approvals.items()
+                if not decision.done() and self.runtime.task(task)['status'] == 'running']
+
     def background_write_approvals(self):
         return self.runtime.background_write_approvals()
 

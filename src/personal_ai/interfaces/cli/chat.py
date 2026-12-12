@@ -124,6 +124,8 @@ _COMMANDS = {
     '/archive': '归档当前会话，可在 /resume --archived 恢复',
     '/delete': '确认后删除当前会话并回到空白对话',
     '/work': '交办新任务：/work <目录短名、绝对路径或当前目录> <任务>',
+    '/todo': '查看后台审批、待接管任务和保存失败的成果',
+    '/deliveries': '查看成果版本、保存和接受记录，/deliveries <成果编号> 查看更早记录',
     '/queue': '查看排队消息，/queue add <文字> 排队，/queue undo <编号> 取回电脑端输入',
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
@@ -1969,6 +1971,40 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     break
                 if workspace_chat and command == '/briefings' and not args:
                     show_briefings()
+                    continue
+                if command in ('/todo', '/deliveries'):
+                    draft = previous_draft
+                    try:
+                        if command == '/todo' and not args:
+                            items = call_api('/runtime/todo')
+                            if not items:
+                                print('暂无待处理的任务。')
+                            for item in items:
+                                number = item.get('artifact_id')
+                                suffix = f' · 成果 #{number}' if number else ''
+                                print(f"{item['missing']}{suffix} · /tasks {item['task_id']}")
+                        elif command == '/deliveries' and (not args or (
+                                re.fullmatch(r'[1-9][0-9]{0,18}', args[0]) and int(args[0]) < 2**63)):
+                            query = f'?before={args[0]}' if args else ''
+                            page = call_api('/runtime/deliveries' + query)
+                            if not page['items']:
+                                print('暂无可查看的成果记录。')
+                            states = {'generated': '已生成', 'saved': '已保存', 'failed': '保存失败',
+                                      'conflict': '文件冲突', 'keep': '保留原件', 'separate': '冲突已另存处理'}
+                            for item in page['items']:
+                                labels = [states[item['state']]]
+                                if item['reviewed']:
+                                    labels.append('已审查')
+                                if item['accepted']:
+                                    labels.append('已接受')
+                                print(f"成果 #{item['artifact_id']} v{item['version']} · {' · '.join(labels)}"
+                                      f" · /tasks {item['task_id']}")
+                            if page['next_before']:
+                                print(f"更早记录 · /deliveries {page['next_before']}")
+                        else:
+                            print(_COMMANDS[command])
+                    except _LOOKUP_ERRORS:
+                        print_error(f'查询失败，请稍后重试 {command}。')
                     continue
                 if command == '/queue':
                     if not control_context:
