@@ -1,5 +1,6 @@
 """按 SQLite 接收顺序排列同一任务的输入。外部渠道仅保留引用。"""
 
+from contextlib import nullcontext
 from hashlib import sha256
 
 from ..database import StateConflict
@@ -90,8 +91,8 @@ class SessionInputs:
                 AND NOT EXISTS (SELECT 1 FROM runtime_input_queue p WHERE p.task_id=q.task_id
                     AND p.status='queued' AND p.id<q.id) ORDER BY q.id""").fetchall()
 
-    def hold(self, task_id):
-        with self.store.session() as db:
+    def hold(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             db.execute("""UPDATE runtime_input_queue SET status='draft'
                 WHERE task_id=? AND status='queued' AND source='local'""", (task_id,))
 

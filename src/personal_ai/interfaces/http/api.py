@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import fcntl
 from hashlib import sha256
@@ -26,13 +26,14 @@ from ...skills.package_revision import PackageCandidates
 from ...application.inbox_archive import InboxArchive
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
-from ...application.runtime_service import RuntimeHandle, normalize_session_name
+from ...application.runtime_service import normalize_session_name
+from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
+from ...application.task_lifecycle import TaskLifecycle
 from ...application.project_work import ProjectWork
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
-from ...domain.session import directory_reference_preview
-from ...domain.calls import ModelAuthenticationError, ModelDispatchBlocked, ToolCall, is_completed_read_error
+from ...domain.calls import ModelAuthenticationError, ModelDispatchBlocked, is_completed_read_error
 from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, failed_skill_validations, VALIDATION_RULES_CHANGED
 from ...capabilities.mcp import McpError
 from ...capabilities.mcp.isolated import selected_servers
@@ -109,80 +110,6 @@ def _check_runtime_cli_replay_ready(store, repair, *, db=None):
     check_applied_runtime_source(repair, applied)
     store.check_runtime_repair_origin(repair['trigger'], db=db)
     return store.check_runtime_repair_replay_turns(repair['trigger']['task_id'], db=db)
-
-
-def _check_runtime_cli_replay_constraints(store, runtime_service, trigger, *, db=None, input_turn=None, followups=()):
-    task_id = trigger['task_id']
-    with (store.session() if db is None else nullcontext(db)) as db:
-        permission = None
-        if runtime_service.permission_factory:
-            permission = runtime_service.runtime.permission_broker(task_id, db=db)
-            state = permission.effective_state
-            if state not in {'declared', 'authorized'}:
-                issue = {'expired': '已过期', 'revoked': '已撤回'}.get(state, '无效')
-                raise StateConflict(f'原始 Runtime 任务授权{issue}，请核对原任务授权后再复验')
-        attempts = trigger['evidence'].get('attempt_ids', [])
-        writes = store.runtime_replay_writes(db, task_id, attempts[-1]) if attempts else []
-        if not followups:
-            writes = [row for row in writes if row['status'] in {'new_file', 'edit'}]
-        if followups or writes:
-            allowed = {'document.read'} | {f"artifact.{row['tool']}" for row in writes if 'tool' in row}
-            if writes and (permission is None or not runtime_service.policy_factory):
-                raise StateConflict('逐轮隔离写入需要任务授权和工具审查')
-            if permission is not None and (permission.capabilities - allowed or permission.skill_scripts):
-                raise StateConflict('普通追问逐轮复验需要有效的只读权限范围' if not writes
-                                    else '逐轮隔离写入仅支持原任务中使用的文件授权')
-            if followups and len(followups[-1]) == 5 and (permission is None or permission.effective_state != 'authorized'
-                                          or not permission.capabilities):
-                raise StateConflict('包含撤权的逐轮复验需要有效的只读授权' if not writes
-                                    else '包含撤权的逐轮复验需要有效的文件授权')
-        if not attempts or not isinstance(runtime_service, RuntimeService):
-            return
-        directories = list(store.runtime_repair_initial_directories(db, task_id, attempts[-1])) if input_turn in (None, 1) else []
-        for turn in followups[max(0, (input_turn or 1) - 2):]:
-            if len(turn) >= 3:
-                directories.extend(turn[2])
-        for directory, preview in directories:
-            path = Path(directory)
-            if (permission is None or permission.effective_state != 'authorized'
-                    or 'document.read' not in permission.capabilities
-                    or not any(path.is_relative_to(root) for root in permission.read_roots)):
-                raise StateConflict('当前授权不覆盖原目录预览，请核对材料授权范围')
-            try:
-                resolved = path.resolve(strict=True)
-                current_preview = directory_reference_preview(path) if resolved == path else None
-            except (OSError, ValueError, RuntimeError) as error:
-                raise StateConflict('原目录无法核对，请检查原材料') from error
-            if current_preview != preview:
-                raise StateConflict('原目录预览已变化，无法复验')
-        reads = store.runtime_repair_original_reads(db, task_id, attempts[-1])
-        first_mutations = {}
-        for row in sorted(writes, key=lambda row: row['input_turn']):
-            if row['status'] in {'new_file', 'edit'}:
-                first_mutations.setdefault(row['path'], row)
-        if input_turn is not None:
-            reads = [row for row in reads if row['input_turn'] >= input_turn]
-            writes = [row for row in writes if row['input_turn'] >= input_turn]
-        for row in writes:
-            if (row['status'] not in {'new_file', 'edit'} or permission is None or not permission.review(
-                    ToolCall(str(row['id']), row['tool'], {'path': row['path']}),
-                    ToolRegistry().get(row['tool'])).allowed):
-                raise StateConflict(f'当前授权或证据无法复验原写入记录 {row["id"]}')
-        if reads and permission is not None:
-            binding = ToolRegistry().get('read')
-            for row in reads:
-                call = ToolCall(str(row['id']), 'read', {'path': row['path']})
-                mutation = first_mutations.get(row['path'])
-                frozen_read = mutation is not None and (
-                    mutation['input_turn'] < row['input_turn']
-                    or (mutation['input_turn'] == row['input_turn'] and store.replay_mutation_read_matches(row, mutation))
-                    or (mutation['input_turn'] > row['input_turn'] and mutation.get('before_sha256') == row['sha256']))
-                if not permission.review(call, binding, replay_output=frozen_read).allowed:
-                    raise StateConflict(f'当前授权无法读取原材料，请核对原读取记录 {row["id"]} 和任务授权范围')
-        required = len({(row['input_turn'] if input_turn is not None else None, row['path'], row['sha256'])
-                        for row in reads})
-        store.check_runtime_repair_read_budget(db, task_id, required + len(writes), call_cap=runtime_service.max_tool_calls,
-                                               proposal_cap=runtime_service.max_tool_proposals)
 
 
 class ReviewFormatDecision(BaseModel):
@@ -1906,16 +1833,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             store.recover()
             evaluations.recover()
             if isinstance(runtime_service, RuntimeService):
-                runtime_service.runtime.reconcile_startup_calls()
-                for task_id in discovery.queued_tasks():
-                    try:
-                        await runtime_service.resume_persisted(
-                            task_id, validate_model=require_task_model if managed_runtime else None)
-                    except StateConflict:
-                        runtime_service.runtime.event(task_id, None, 'discovery_queue_blocked',
-                                                      {'reason': 'model_configuration_changed'})
-                await runtime_service.recover_background_projects(
-                    validate_model=require_task_model if managed_runtime else None)
+                await lifecycle().startup(discovery)
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
@@ -2723,16 +2641,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/interrupt')
         async def interrupt_runtime_task(task_id: int, compaction: bool = False, steer_id: SteeringId | None = None):
-            if compaction:
-                if not await runtime_service.interrupt(task_id, compaction=True):
-                    raise StateConflict('当前没有运行中的手动摘要')
-                return {'interrupt_requested': True}
-            if not await runtime_service.interrupt(task_id) and steer_id is None:
-                raise StateConflict('当前没有运行中的交互轮')
-            task = runtime_service.status(task_id)
-            if steer_id is not None:
-                task['steering_applied'] = runtime_service.runtime.steering_applied(task_id, steer_id)
-            return task
+            return await lifecycle().interrupt(task_id, compaction=compaction, steer_id=steer_id)
 
         @app.post('/runtime/tasks/{task_id}/detach')
         async def detach_runtime_chat(task_id: int, work_route_reply_id: int | None = Query(default=None, gt=0)):
@@ -2837,20 +2746,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_repair_rollback(repair_id: int):
             return rollback_runtime_repair(store, repair_id)
 
-        def check_multiturn_replay_budget(db, task_id, required, *, session_id=None):
-            task = db.execute('SELECT model_call_limit FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
-            limit = task['model_call_limit'] if task['model_call_limit'] is not None else runtime_service.max_turns
-            used = runtime_service.runtime.model_call_progress(session_id, db=db)[0] if session_id is not None else 0
-            if limit is not None and used + required > limit:
-                raise StateConflict('原任务复验模型额度不足，无法完成所有已记录的输入轮次')
-
         def check_cli_replay_dispatch_readiness(trigger, followups):
             require_task_model(trigger['task_id'])
-            _check_runtime_cli_replay_constraints(store, runtime_service, trigger,
-                                                  input_turn=1 if followups else None, followups=followups)
+            check_replay_constraints(store, runtime_service, trigger,
+                                     input_turn=1 if followups else None, followups=followups)
             if followups and isinstance(runtime_service, RuntimeService):
                 with store.session() as db:
-                    check_multiturn_replay_budget(db, trigger['task_id'], len(followups) + 1)
+                    check_replay_budget(runtime_service, db, trigger['task_id'], len(followups) + 1)
 
         def monitor_runtime_cli_replay(repair_id, handle, *, followups=(), model_selection=None):
             started = store.get_repair(repair_id)['history'][-1]
@@ -2929,10 +2831,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             if runtime_service.runtime.task(handle.task_id)['model_selection'] != model_selection:
                                 raise StateConflict('复验期间模型配置已变化')
                             with store.session() as db:
-                                check_multiturn_replay_budget(db, handle.task_id, len(followups) + 2 - input_turn,
-                                                              session_id=handle.session_id)
-                                _check_runtime_cli_replay_constraints(store, runtime_service, repair['trigger'],
-                                                                      db=db, input_turn=input_turn, followups=followups)
+                                check_replay_budget(runtime_service, db, handle.task_id, len(followups) + 2 - input_turn,
+                                                    session_id=handle.session_id)
+                                check_replay_constraints(store, runtime_service, repair['trigger'],
+                                                         db=db, input_turn=input_turn, followups=followups)
                             if len(turn) == 5 and not await runtime_service.revoke(handle.task_id):
                                 raise StateConflict('复验无法在原追问边界撤回工具权限')
                             if prompt is None:
@@ -3012,8 +2914,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             trigger = repair['trigger']
             task_id = trigger['task_id']
             require_task_model(task_id)
-            _check_runtime_cli_replay_constraints(store, runtime_service, trigger, input_turn=1 if followups else None,
-                                                  followups=followups)
+            check_replay_constraints(store, runtime_service, trigger, input_turn=1 if followups else None,
+                                     followups=followups)
             attempts = trigger['evidence'].get('attempt_ids', [])
             model_selection = None
             if followups:
@@ -3021,15 +2923,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('当前 Runtime 缺少逐轮复验能力')
                 model_selection = runtime_service.runtime.task(task_id)['model_selection']
                 with store.session() as db:
-                    check_multiturn_replay_budget(db, task_id, len(followups) + 1)
+                    check_replay_budget(runtime_service, db, task_id, len(followups) + 1)
 
             def validate_retry(*, db):
                 if _check_runtime_cli_replay_ready(store, repair, db=db) != followups:
                     raise StateConflict('原任务追问已变化，请重新检查复验条件')
-                _check_runtime_cli_replay_constraints(store, runtime_service, trigger, db=db,
-                                                      input_turn=1 if followups else None, followups=followups)
+                check_replay_constraints(store, runtime_service, trigger, db=db,
+                                         input_turn=1 if followups else None, followups=followups)
                 if followups:
-                    check_multiturn_replay_budget(db, task_id, len(followups) + 1)
+                    check_replay_budget(runtime_service, db, task_id, len(followups) + 1)
 
             def record_retry(task_id, attempt_id, *, db):
                 record = {'stage': 'cli_replay_started', 'replay_task_id': task_id,
@@ -3284,61 +3186,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'task_id': task_id, 'artifact_id': artifact_id,
                     'reviewed_kind': 'runtime_response', **review.model_dump()}
 
+        def lifecycle():
+            return TaskLifecycle(lambda: store, runtime_service, validate_model=require_task_model if managed_runtime else None,
+                                 monitor_replay=monitor_runtime_cli_replay)
+
         @app.post('/runtime/tasks/{task_id}/pause')
         async def pause_runtime_task(task_id: int):
-            if not await runtime_service.pause(task_id):
-                raise HTTPException(409, 'Runtime task cannot be paused in its current state')
-            return runtime_service.status(task_id)
-
-        def paused_runtime_cli_replay(task_id):
-            if not isinstance(runtime_service, RuntimeService):
-                return None
-            if runtime_service.runtime.task(task_id)['status'] != 'paused':
-                return None
-            with store.session() as db:
-                for repair in store.list_repairs(runtime_task_id=task_id):
-                    if repair['status'] != 'cli_replay_running':
-                        continue
-                    detail = store.get_repair(repair['id'])
-                    started = detail['history'][-1]
-                    if not started.get('initial_pause'):
-                        continue
-                    attempt_id = started['replay_attempt_id']
-                    session = store.runtime_replay_waiting_for_resume(db, task_id, attempt_id)
-                    if session:
-                        return detail, RuntimeHandle(task_id, session['id'], attempt_id)
-            return None
+            return await lifecycle().pause(task_id)
 
         @app.post('/runtime/tasks/{task_id}/resume')
         async def resume_runtime_task(task_id: int):
-            require_task_model(task_id)
-            if replay := paused_runtime_cli_replay(task_id):
-                detail, _ = replay
-                started = detail['history'][-1]
-                followups = ()
-                if replay_turns := started.get('expected_turns'):
-                    with store.session() as db:
-                        check_multiturn_replay_budget(db, task_id, replay_turns)
-                        origin = detail['trigger']['evidence']['attempt_ids'][-1]
-                        followups = store.check_runtime_repair_replay_turns(task_id, attempt_id=origin, db=db)
-                    if len(followups) + 1 != replay_turns or (
-                        replay_turns > 1 and
-                        sha256(json.dumps(followups).encode()).hexdigest() != started['followups_digest']
-                    ):
-                        raise StateConflict('原任务追问已变化，无法继续逐轮复验')
-                applied = next(entry for entry in reversed(detail['history']) if entry.get('stage') == 'applied')
-                check_applied_runtime_source(detail, applied)
-                _check_runtime_cli_replay_constraints(store, runtime_service, detail['trigger'],
-                                                      input_turn=1 if followups else None, followups=followups)
-            if not await runtime_service.resume(task_id):
-                raise HTTPException(409, 'Runtime task cannot be resumed in its current state')
-            return runtime_service.status(task_id)
+            return await lifecycle().resume(task_id)
 
         @app.post('/runtime/tasks/{task_id}/cancel')
         async def cancel_runtime_task(task_id: int):
-            if not await runtime_service.cancel(task_id):
-                raise HTTPException(409, 'Runtime task cannot be cancelled in its current state')
-            return runtime_service.status(task_id)
+            return await lifecycle().cancel(task_id)
 
         @app.post('/runtime/tasks/{task_id}/authorize')
         async def authorize_runtime_task(task_id: int, request: RuntimeAuthorization):
@@ -3388,24 +3250,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/recover')
         async def recover_runtime_task(task_id: int):
-            options = {'validate_model': require_task_model} if managed_runtime else {}
-            replay = paused_runtime_cli_replay(task_id)
-            followups = ()
-            model_selection = None
-            if replay is not None:
-                detail, handle = replay
-                started = detail['history'][-1]
-                if (started.get('expected_turns') or 0) > 1:
-                    origin_attempt = detail['trigger']['evidence']['attempt_ids'][-1]
-                    followups = store.check_runtime_repair_replay_turns(task_id, attempt_id=origin_attempt)
-                    if sha256(json.dumps(followups).encode()).hexdigest() != started['followups_digest']:
-                        raise StateConflict('原任务追问已变化，无法接管逐轮复验')
-                    model_selection = started['model_selection']
-            if not await runtime_service.resume_persisted(task_id, **options):
-                raise HTTPException(409, 'Runtime task cannot be recovered in its current state')
-            if replay is not None:
-                monitor_runtime_cli_replay(detail['id'], handle, followups=followups, model_selection=model_selection)
-            return runtime_service.status(task_id)
+            return await lifecycle().recover(task_id)
 
         @app.post('/runtime/tasks/{task_id}/continue-output', status_code=202)
         async def continue_runtime_output(task_id: int,
@@ -4323,7 +4168,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                  if started.get(key) is not None})
                     replay_task_id = item.get('replay_task_id', task_id)
                     if (repair['status'] == 'cli_replay_running' and isinstance(runtime_service, RuntimeService)
-                            and paused_runtime_cli_replay(replay_task_id)):
+                            and paused_replay(store, runtime_service, replay_task_id)):
                         result.append(item | {'type': 'runtime_cli_replay_running',
                                               'missing': '原始 CLI 任务复验等待首次恢复',
                                               'action': (f'如已重启服务，先用 runtime-recover {replay_task_id} 接管，'

@@ -109,7 +109,6 @@ class RuntimeService:
         self._notify_scheduler = notify_scheduler
         self._jobs: dict[int, asyncio.Task] = {}
         self._suspending = set()
-        self._awaiting_initial_resume: set[int] = set()
         self._interrupted_jobs = set()
         self._service_stopped_jobs = set()
         self._focused_compactions: dict[int, asyncio.Task] = {}
@@ -664,9 +663,7 @@ class RuntimeService:
 
     def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None):
         resume_event = asyncio.Event()
-        if paused:
-            self._awaiting_initial_resume.add(task_id)
-        else:
+        if not paused:
             resume_event.set()
         self._resume_events[task_id] = resume_event
         self._sessions[task_id] = session_id
@@ -697,8 +694,9 @@ class RuntimeService:
                 raise StateConflict('后台任务的原目录授权已失效，需重新确认目录后才能恢复。')
         if validate_model is not None:
             validate_model(task_id)
-        self.runtime.cap_tool_budgets(task_id, self.max_tool_calls, self.max_tool_proposals)
-        self.runtime.event(task_id, plan.session_id, 'task_recovered', {'status': plan.status})
+        if not self.runtime.record_recovery(task_id, plan.session_id, plan.status,
+                                            self.max_tool_calls, self.max_tool_proposals):
+            return False
         self._schedule(task_id, plan.session_id, permission=permission, paused=plan.status == 'paused')
         return True
 
@@ -775,9 +773,9 @@ class RuntimeService:
     def _remember(self, task_id, job):
         if self._jobs.get(task_id) is not job:
             return
+        self._suspending.discard(task_id)
         self._interrupted_jobs.discard(job)
         self._service_stopped_jobs.discard(job)
-        self._awaiting_initial_resume.discard(task_id)
         self._jobs.pop(task_id, None)
         self._resume_events.pop(task_id, None)
         self._sessions.pop(task_id, None)
@@ -1355,11 +1353,12 @@ class RuntimeService:
         self.runtime.set_permission(task_id, proposed, session_id=session_id, event_type='permission_revoked')
         broker.state = proposed.state
         return True
+
     async def pause(self, task_id):
         job = self._jobs.get(task_id)
         event = self._resume_events.get(task_id)
         session_id = self._sessions.get(task_id)
-        if job is None or event is None or session_id is None:
+        if job is None or job.done() or job.cancelling() or event is None or session_id is None:
             return False
         if not self.runtime.pause(task_id, session_id):
             return False
@@ -1377,11 +1376,10 @@ class RuntimeService:
         job = self._jobs.get(task_id)
         event = self._resume_events.get(task_id)
         session_id = self._sessions.get(task_id)
-        if job is None or event is None or session_id is None:
+        if job is None or job.done() or job.cancelling() or event is None or session_id is None:
             return False
         if not self.runtime.resume(task_id, session_id):
             return False
-        self._awaiting_initial_resume.discard(task_id)
         event.set()
         await self.hooks.emit('task_resumed', task_id=task_id, session_id=session_id)
         return True
@@ -2276,8 +2274,9 @@ class RuntimeService:
         for compaction in compactions:
             if not compaction.done() and not compaction.cancelling():
                 compaction.cancel()
-        for task_id in self._awaiting_initial_resume:
-            if not self._jobs[task_id].cancelling():
+        # 初始暂停和用户主动暂停都必须等用户显式继续，不能在停服时转成取消。
+        for task_id, ready in self._resume_events.items():
+            if not ready.is_set() and not self._jobs[task_id].cancelling():
                 self._suspending.add(task_id)
         with self.runtime.store.session() as db:
             for row in db.execute('SELECT task_id FROM discovery_suggestions WHERE task_id IS NOT NULL'):

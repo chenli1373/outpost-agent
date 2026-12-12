@@ -643,12 +643,8 @@ class RuntimeStore:
                                WHERE s.id=? AND s.task_id=?''', (session_id, task_id)).fetchone()
             if row is None or row['attempt_id'] is None:
                 raise KeyError((task_id, session_id))
-            db.execute('UPDATE runtime_tasks SET status=?,context_chars_used=NULL,updated_at=? WHERE id=?',
-                       ('running', now, task_id))
-            db.execute('''UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=?
-                          WHERE id=?''', (now, row['attempt_id']))
-            db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?',
-                       ('running', now, session_id))
+            self._transition(db, task_id, session_id, 'running', now)
+            db.execute('UPDATE runtime_tasks SET context_chars_used=NULL WHERE id=?', (task_id,))
             self._event(db, task_id, session_id, 'attempt_restarted', {
                 'attempt': row['attempt'], 'attempt_id': row['attempt_id'],
             })
@@ -883,10 +879,7 @@ class RuntimeStore:
             message_id = self._append_message(db, session_id, Message('user', prompt), now, input_text=input_text)
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
-            db.execute("UPDATE runtime_sessions SET status='running',updated_at=? WHERE id=?", (now, session_id))
-            db.execute("UPDATE runtime_attempts SET status='running',reason=NULL,updated_at=? WHERE id=?",
-                       (now, session['attempt_id']))
-            db.execute("UPDATE runtime_tasks SET status='running',updated_at=? WHERE id=?", (now, task_id))
+            self._transition(db, task_id, session_id, 'running', now)
             self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
                               existing_material_only=existing_material_only)
@@ -1664,12 +1657,8 @@ class RuntimeStore:
                     status = 'awaiting_user'
                 elif validate_resume is not None:
                     validate_resume(task_id)
+            self._transition(db, task_id, session_id, status, now, reason=reason)
             db.execute('UPDATE runtime_tool_calls SET resolution=? WHERE id=?', (resolution, row['id']))
-            db.execute('UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=?', (status, now, task_id))
-            db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?', (status, now, session_id))
-            db.execute('''UPDATE runtime_attempts SET status=?,reason=?,updated_at=?
-                          WHERE id=(SELECT attempt_id FROM runtime_sessions WHERE id=?)''',
-                       (status, reason, now, session_id))
             if resolution == 'succeeded':
                 content = json.dumps({
                     'tool_record_id': row['id'], 'tool': row['tool'], 'tool_call_id': row['call_id'],
@@ -2661,6 +2650,26 @@ class RuntimeStore:
                 ORDER BY t.id
             ''', {'task_id': task_id, 'background_only': background_only, 'project_only': project_only})]
 
+    @staticmethod
+    def _current_executor(db, task_id, session_id):
+        row = db.execute("""SELECT s.id, s.attempt_id, s.status, t.status AS task_status
+            FROM runtime_sessions s JOIN runtime_tasks t ON t.id=s.task_id
+            WHERE t.id=? AND s.role='executor' ORDER BY s.attempt DESC,s.id DESC LIMIT 1""",
+            (task_id,)).fetchone()
+        return row if row and row['id'] == session_id else None
+
+    def record_recovery(self, task_id, session_id, status, calls, proposals):
+        """模型校验后再次核对执行轮次，额度与接管记录同时生效。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = self._current_executor(db, task_id, session_id)
+            if (not current or status not in ('running', 'paused') or current['status'] != status
+                    or current['task_status'] != status):
+                return False
+            self.cap_tool_budgets(task_id, calls, proposals, db=db)
+            self._event(db, task_id, session_id, 'task_recovered', {'status': status})
+            return True
+
     def recovery_block_message(self, task_id):
         with self.store.session() as db:
             row = db.execute('''SELECT type,detail FROM runtime_events WHERE task_id=?
@@ -3417,11 +3426,26 @@ class RuntimeStore:
             if row is not None:
                 self._finish(db, task_id, session_id, 'interrupted', 'user_interrupted', _now())
 
-    def _finish(self, db, task_id, session_id, status, reason, now, *, context_preflight=None):
-        db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?', (status, now, session_id))
-        db.execute('''UPDATE runtime_attempts SET status=?,reason=?,updated_at=?
-                      WHERE id=(SELECT attempt_id FROM runtime_sessions WHERE id=?)''', (status, reason, now, session_id))
+    def _transition(self, db, task_id, session_id, status, now, *, reason=None, expected=None):
+        """在调用方事务中同步任务、执行会话与尝试，拒绝已被替代的执行。"""
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        current = self._current_executor(db, task_id, session_id)
+        if expected is not None and (
+                not current or current['task_status'] != expected or current['status'] != expected):
+            return False
+        if current is None:
+            raise StateConflict('执行会话已变化，不能用旧会话更新任务')
+        if status not in {'completed', 'awaiting_user', 'running', 'paused'}:
+            self.inputs.hold(task_id, db=db)
         db.execute('UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=?', (status, now, task_id))
+        db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?', (status, now, session_id))
+        db.execute('UPDATE runtime_attempts SET status=?,reason=?,updated_at=? WHERE id=?',
+                   (status, reason, now, current['attempt_id']))
+        return True
+
+    def _finish(self, db, task_id, session_id, status, reason, now, *, context_preflight=None):
+        self._transition(db, task_id, session_id, status, now, reason=reason)
         detail = {'status': status, 'reason': reason}
         if context_preflight is not None:
             detail['context_preflight'] = context_preflight
@@ -3439,15 +3463,11 @@ class RuntimeStore:
     def _set_control_state(self, task_id, session_id, status, event_type, *, db=None):
         now = _now()
         with (self.store.session() if db is None else nullcontext(db)) as db:
-            changed = db.execute(
-                'UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=? AND status=?',
-                (status, now, task_id, 'running' if status == 'paused' else 'paused'),
-            ).rowcount
-            if changed:
-                db.execute('UPDATE runtime_sessions SET status=?,updated_at=? WHERE id=?',
-                           (status, now, session_id))
-                self._event(db, task_id, session_id, event_type, {'status': status})
-            return bool(changed)
+            expected = 'running' if status == 'paused' else 'paused'
+            if not self._transition(db, task_id, session_id, status, now, expected=expected):
+                return False
+            self._event(db, task_id, session_id, event_type, {'status': status})
+            return True
 
     def mcp_identities(self, task_id):
         with self.store.session() as db:
