@@ -349,6 +349,12 @@ def transcript_theme(light, selection):
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
         'cli.selection': selection,
+        # Codex 0.177.3 uses blue 100/200 for the slash menu and a dark foreground.
+        'cli.command.selection': 'bold #00002e on #a4cdfb' if light else 'bold #00002e on #63a8f8',
+        'cli.status.model': '#08777d' if light else teal,
+        'cli.status.directory': '#337327' if light else green,
+        'cli.status.session': mauve,
+        'cli.status.secondary': '#666666' if light else '#a6a6a6',
         'chat.scroll': '#2357a0' if light else '#62a0ea',
         'cli.accent': '#2357a0' if light else '#a6c8ff',
         'cli.heading': 'bold #2357a0' if light else 'bold #a6c8ff',
@@ -1010,7 +1016,10 @@ class Composer:
         for index, (candidate, _, *details) in enumerate(visible, start):
             chosen = index == self.index
             name = candidate.rstrip()
-            row = Text('› ' if chosen else '  ', style='reverse bold' if chosen else '')
+            style = ''
+            if chosen:
+                style = 'cli.command.selection' if self.text.startswith('/') else 'reverse bold'
+            row = Text('› ' if chosen else '  ', style=style)
             row.append(name)
             if details:
                 row.append(' ' * (longest - cell_len(name) + 2))
@@ -1049,7 +1058,12 @@ class Composer:
         console, _, _ = self.transcript_console(max(size.columns - 1, 1))
         console.print(Text(label).append(visual), end='', crop=False)
         sys.stdout.flush()
-        if self.matches:
+        if self.matches and self.text.startswith('/'):
+            lines = self.completion_lines(console.width, 8)
+            for line in lines:
+                console.print(Text('\n').append(line), end='', crop=False)
+            print(f'\x1b[{len(lines)}A', end='')
+        elif self.matches:
             for index, (candidate, _, *details) in enumerate(self.matches[max(0, self.index - 7):][:8], max(0, self.index - 7)):
                 display = candidate.rstrip()
                 if details and len(display) + 1 < width:
@@ -1206,8 +1220,16 @@ class Composer:
                     project.truncate(max(6, budget // 3))
                 model = Text(model, overflow='ellipsis')
                 model.truncate(budget - title.cell_len - project.cell_len)
-                session_status = ' · '.join((model.plain, project.plain, title.plain))
-            footer.append(Text(margin + session_status, overflow='ellipsis'))
+                fields = (model.plain, project.plain, title.plain)
+            status = Text(margin, overflow='ellipsis')
+            if len(fields) == 3:
+                for index, (field, style) in enumerate(zip(fields, ('model', 'directory', 'session'))):
+                    if index:
+                        status.append(' · ', style='cli.status.secondary')
+                    status.append(field, style=f'cli.status.{style}')
+            else:
+                status.append(session_status, style='cli.status.secondary')
+            footer.append(status)
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
         badge_row = top - 1 if top > 2 else None
