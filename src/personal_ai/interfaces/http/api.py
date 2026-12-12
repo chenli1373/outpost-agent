@@ -31,6 +31,7 @@ from ...application.runtime_replay import check_replay_budget, check_replay_cons
 from ...application.task_lifecycle import TaskLifecycle
 from ...application.task_decisions import TaskDecisions
 from ...application.project_work import ProjectWork
+from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
@@ -453,6 +454,7 @@ class RuntimeProjectReadScope(BaseModel):
 
 
 class RuntimeProjectSchedule(BaseModel):
+    watch_files: list[str] | None = Field(default=None, max_length=12)
     interval_seconds: int = Field(strict=True, ge=10, le=31 * 86400)
     repetitions: int = Field(strict=True, ge=2, le=100)
     confirmed: Literal[True]
@@ -1487,6 +1489,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if desktop_notifications is not None and desktop_notifications.available and isinstance(runtime_service, RuntimeService):
                 for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
                     desktop_notifications.finished(reminder)
+                if not any(expires > monotonic() for expires in foreground_chat_clients.values()):
+                    for reminder in claim_notices(runtime_service.runtime):
+                        desktop_notifications.finished(reminder)
             if isinstance(runtime_service, RuntimeService):
                 try:
                     await runtime_service.dispatch_inputs(require_task_model)
@@ -2366,7 +2371,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
             schedule = project_work().set_schedule(
                 task_id, interval_seconds=request.interval_seconds, repetitions=request.repetitions,
-                validate_model=require_task_model)
+                validate_model=require_task_model, watch_files=request.watch_files)
             wake.set()
             return schedule
 
@@ -3616,7 +3621,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 foreground_chat_clients[client] = now + 8
             else:
                 foreground_chat_clients.pop(client, None)
-        return proactive.proactive_session()
+        result = proactive.proactive_session()
+        if client and foreground and isinstance(runtime_service, RuntimeService):
+            if notices := claim_notices(runtime_service.runtime):
+                result = result | {'watch_notices': notices}
+        return result
 
     def require_proactive_session(session_id):
         if proactive.proactive_session()['id'] != session_id:

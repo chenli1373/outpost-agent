@@ -15,6 +15,7 @@ from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import Message
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .deliveries import archive_states
+from .project_watch import current_plan, finish_watch, update_block
 from .session_inputs import SessionInputs
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
@@ -968,7 +969,7 @@ class RuntimeStore:
             return frozenset(row['path'] for row in db.execute(
                 'SELECT path FROM runtime_project_read_roots WHERE task_id=?', (task_id,)))
 
-    def set_project_schedule(self, task_id, *, interval_seconds, due_at, repetitions):
+    def set_project_schedule(self, task_id, *, interval_seconds, due_at, repetitions, watch_files=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             task = db.execute('SELECT session_deleted_at FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
@@ -978,7 +979,7 @@ class RuntimeStore:
                 VALUES (?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET interval_seconds=excluded.interval_seconds,
                 due_at=excluded.due_at,remaining=excluded.remaining''', (task_id, interval_seconds, due_at, repetitions))
             self._event(db, task_id, None, 'project_schedule_saved', {'interval_seconds': interval_seconds,
-                        'due_at': due_at, 'repetitions': repetitions})
+                        'due_at': due_at, 'repetitions': repetitions, 'watch_files': watch_files})
 
     def remove_project_schedule(self, task_id):
         with self.store.session() as db:
@@ -987,16 +988,39 @@ class RuntimeStore:
 
     def project_schedule(self, task_id):
         with self.store.session() as db:
+            db.execute('BEGIN')
             row = db.execute('SELECT * FROM runtime_project_schedules WHERE task_id=?', (task_id,)).fetchone()
-        return dict(row) if row else None
+            if row is None:
+                return None
+            _, files = current_plan(db, task_id)
+            return dict(row) if files is None else dict(row) | {'watch_files': files}
+
+    def schedule_is_current(self, plan):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            return current_plan(db, plan['task_id'])[0] == plan['revision'] and bool(db.execute('''
+                SELECT 1 FROM runtime_project_schedules q JOIN runtime_tasks t ON t.id=q.task_id
+                WHERE task_id=? AND due_at=? AND remaining>0 AND t.session_archived=0 AND t.session_deleted_at IS NULL
+            ''', (plan['task_id'], plan['due_at'])).fetchone())
 
     def due_project_schedules(self, now):
         with self.store.session() as db:
-            return [dict(row) for row in db.execute('''SELECT * FROM runtime_project_schedules
-                WHERE remaining>0 AND due_at<=? ORDER BY due_at LIMIT 20''', (now,))]
+            db.execute('BEGIN')
+            plans = []
+            for row in db.execute('''SELECT q.* FROM runtime_project_schedules q
+                    JOIN runtime_tasks t ON t.id=q.task_id
+                    WHERE remaining>0 AND due_at<=? AND t.session_deleted_at IS NULL AND t.session_archived=0
+                    ORDER BY due_at LIMIT 20''', (now,)):
+                revision, files = current_plan(db, row['task_id'])
+                plans.append(dict(row) | {'revision': revision, 'watch_files': files})
+            return plans
 
-    def skip_project_schedule(self, task_id, due, now, reason):
+    def skip_project_schedule(self, task_id, due, now, reason, *, revision=None):
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current, files = current_plan(db, task_id)
+            if revision is not None and revision != current:
+                return
             row = db.execute('''SELECT interval_seconds,remaining FROM runtime_project_schedules
                 WHERE task_id=? AND due_at=? AND remaining>0''', (task_id, due)).fetchone()
             if row is None:
@@ -1006,6 +1030,8 @@ class RuntimeStore:
             changed = db.execute('''UPDATE runtime_project_schedules SET remaining=remaining-?,due_at=due_at+?
                 WHERE task_id=? AND due_at=?''', (missed, missed * interval, task_id, due)).rowcount
             if changed:
+                if files is not None:
+                    update_block(self, db, task_id, None if reason == 'unchanged' else reason)
                 self._event(db, task_id, None, 'project_schedule_skipped', {'due_at': due, 'count': missed, 'reason': reason})
 
     def initialize_delivery_directories(self):
@@ -2762,6 +2788,7 @@ class RuntimeStore:
                 SELECT :task_id,:session_id,'desktop_reminder_queued',json_object('outcome_event_id',outcome.id),:now
                 FROM outcome WHERE EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.id=outcome.id AND json_extract(e.detail,'$.status')=:status
+                        AND coalesce(json_extract(e.detail,'$.watch'),0)=0
                 ) AND NOT EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.task_id=:task_id AND e.type='desktop_reminder_queued'
                     AND e.detail=json_object('outcome_event_id',outcome.id)
@@ -3438,6 +3465,7 @@ class RuntimeStore:
         evidence = self.store.runtime_replay_snapshot(db, task_id, session_id, status)
         if evidence is not None:
             detail['replay_evidence'] = evidence
+        finish_watch(self, db, task_id, session_id, detail)
         self._event(db, task_id, session_id, 'session_finished', detail)
 
     def pause(self, task_id, session_id):

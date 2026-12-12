@@ -2,6 +2,7 @@
 
 from ..persistence.database import StateConflict
 from ..persistence.repositories.deliveries import delivery_history, pending_deliveries
+from ..persistence.repositories.project_watch import active_blocks
 from .runtime_service import RuntimeService
 
 
@@ -13,6 +14,14 @@ class TaskDecisions:
         service = self.service
         result = []
         if isinstance(service, RuntimeService):
+            for item in active_blocks(service.runtime.store):
+                missing = {
+                    'confirmation_or_configuration': '跟进受阻，请核对授权、项目规则和模型设置',
+                    'material_unavailable': '跟进材料未核实，请核对文件、大小和读取权限',
+                    'session_not_ready': '跟进受阻，请核对任务状态和剩余额度',
+                }[item['reason']]
+                result.append({**item, 'type': 'runtime_watch', 'missing': missing,
+                               'action': f"打开 /tasks {item['task_id']}，用 /periodic 查看跟进计划"})
             for item in service.pending_web_requests():
                 result.append({**item, 'type': 'runtime_web_approval', 'missing': '联网请求等待确认',
                                'action': f"打开 /tasks {item['task_id']} 核对本次联网请求"})

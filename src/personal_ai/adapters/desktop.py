@@ -10,6 +10,8 @@ import sys
 
 logger = logging.getLogger(__name__)
 _TITLES = {
+    'project_watch_blocked': '项目跟进受阻，请查看待办',
+    'project_watch_changed': '项目任务状态有变化，请查看简报',
     'completed': '任务已完成',
     'failed': '任务失败',
     'blocked': '任务需要处理',

@@ -38,6 +38,7 @@ from ..skills.package import MAX_FILE_BYTES
 from ..policy.approvals import validate_resolution
 from ..policy.permissions import PermissionBroker, protected_project_path
 from .project_git import project_git_evidence
+from .project_followup import ProjectFollowup
 from .work_rules import global_work_prompt, project_directory, project_work_prompt, read_work_rules, revision
 
 
@@ -551,30 +552,7 @@ class RuntimeService:
                 inputs.hold(task_id)
 
     async def dispatch_project_schedules(self, now, *, validate_model, grace_seconds=60):
-        for schedule in self.runtime.due_project_schedules(now):
-            task_id, due = schedule['task_id'], schedule['due_at']
-            if now - due > min(grace_seconds, schedule['interval_seconds']):
-                self.runtime.skip_project_schedule(task_id, due, now, 'outside_window')
-                continue
-            task = self.runtime.task(task_id)
-            if self.runtime.inputs.has_pending(task_id) or task['status'] in {'running', 'paused'}:
-                continue
-            try:
-                validate_model(task['model_selection'])
-                permission = self.runtime.permission_broker(task_id)
-                bound = self.runtime.project_directory(task_id)
-                trusted = bound and self.directory_trust(Path(bound))['trusted']
-                if (self.runtime.project_round_access(task_id) and not trusted
-                        or not trusted and permission.effective_state in {'revoked', 'expired'}):
-                    raise StateConflict('定时跟进的工具授权已撤销或过期')
-                handle = await self.followup(task_id,
-                    '按已确认的定时计划跟进本项目进度。根据本会话记录及现有只读授权整理简报。'
-                    '资料不足时说明缺口。', scheduled_due=due)
-            except StateConflict:
-                self.runtime.skip_project_schedule(task_id, due, now, 'confirmation_or_configuration')
-            else:
-                if handle is None:
-                    self.runtime.skip_project_schedule(task_id, due, now, 'session_not_ready')
+        await ProjectFollowup(self).dispatch(now, validate_model=validate_model, grace_seconds=grace_seconds)
 
     @staticmethod
     def _with_read_roots(permission, roots):

@@ -6,6 +6,7 @@ from time import time
 from ..persistence.database import StateConflict
 from ..persistence.repositories.proactive_chat import ProactiveChatRecords
 from ..persistence.repositories.runtime import RuntimeStore
+from ..policy.permissions import protected_project_path
 from .work_rules import project_directory
 
 
@@ -62,12 +63,22 @@ class ProjectWork:
         self.runtime.task(task_id)
         return self.runtime.project_schedule(task_id)
 
-    def set_schedule(self, task_id: int, *, interval_seconds: int, repetitions: int, validate_model):
+    def set_schedule(self, task_id: int, *, interval_seconds: int, repetitions: int, validate_model, watch_files=None):
         if self.launch_directory is None or self.runtime.project_directory(task_id) is None:
             raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
+        if watch_files is not None:
+            if len(watch_files) > 12:
+                raise StateConflict('每次跟进最多指定 12 个文本文件')
+            for name in watch_files:
+                path = Path(name)
+                if (not path.parts or path.is_absolute() or '..' in path.parts or protected_project_path(path)
+                        or len(name) > 512 or not name.isprintable() or str(path) != name):
+                    raise StateConflict('跟进文件必须使用项目内的普通相对路径')
+            watch_files = list(dict.fromkeys(watch_files))
         validate_model(task_id)
         self.runtime.set_project_schedule(task_id, interval_seconds=interval_seconds,
-                                          due_at=time() + interval_seconds, repetitions=repetitions)
+                                          due_at=time() + interval_seconds, repetitions=repetitions,
+                                          watch_files=watch_files)
         return self.runtime.project_schedule(task_id)
 
     def cancel_schedule(self, task_id: int):

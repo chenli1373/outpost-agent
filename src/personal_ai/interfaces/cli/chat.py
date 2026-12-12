@@ -9,7 +9,7 @@ import json
 import os
 import re
 import sys
-from shlex import join as shell_join
+from shlex import join as shell_join, split as shell_split
 from pathlib import Path
 from time import monotonic, perf_counter
 from urllib.error import HTTPError, URLError
@@ -130,7 +130,7 @@ _COMMANDS = {
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
-    '/periodic': '定时跟进：/periodic <间隔秒数> <次数>，也可查看或用 /periodic cancel 取消',
+    '/periodic': '/periodic [watch] <间隔秒数> <次数> [项目相对文件名...]，watch 只在有变化时生成简报，cancel 取消',
     '/proactive': '打开主动聊天，可用 enable / disable / pause / resume 设置主动开口',
     '/briefings': '查看各项目最近的简报和归档文件',
     '/model': '打开模型选择列表，或用 /model <别名> 切换',
@@ -551,7 +551,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         next_presence = now + 3
         try:
             query = urlencode({'client': presence_id, 'foreground': str(composer.focused).lower()})
-            unread = call_api('/proactive-chat/session?' + query, timeout=1).get('unread', False)
+            presence = call_api('/proactive-chat/session?' + query, timeout=1)
+            unread = presence.get('unread', False)
+            for notice in presence.get('watch_notices', ()):
+                composer.clear()
+                label = '跟进受阻，查看 /todo' if notice['status'] == 'project_watch_blocked' else '项目任务状态有变化'
+                print(f"{label} · /tasks {notice['task_id']}", flush=True)
         except (*_LOOKUP_ERRORS, HTTPError):
             return
         if unread != proactive_unread and composer.status is not None:
@@ -2079,7 +2084,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('请先打开要定期跟进的项目会话。')
                         continue
                     endpoint = f'{path}/project-schedule'
-                    parts = args[0].split() if args else []
+                    try:
+                        parts = shell_split(args[0]) if args else []
+                    except ValueError:
+                        print_error('请核对文件名两侧的引号。')
+                        continue
+                    watching = parts[:1] == ['watch']
+                    files = parts[3:] if watching else None
+                    if watching:
+                        parts = parts[1:3]
+                        if len(parts) != 2:
+                            print(_COMMANDS['/periodic'])
+                            continue
                     try:
                         if parts == ['cancel']:
                             call_api(endpoint, method='DELETE')
@@ -2094,18 +2110,29 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             selection = task.get('model_selection') or {}
                             print(f"沿用模型 {selection.get('alias', '当前模型')} 与当前预算。每次最多 3 轮，使用届时有效的只读授权，结果归入此会话。"
                                   .translate(_TERMINAL_CONTROLS))
-                            print('服务运行时处理到期计划，最长补跑窗口 60 秒。')
+                            if watching:
+                                print('首次建立基线，以后仅在指定文件或同项目任务变化时生成简报。无变化也计一次检查，离线多期合并。')
+                                print(('指定文本文件（每份最多 256 KiB） · ' + ('、'.join(files) or '无，仅检查任务状态'))
+                                      .translate(_TERMINAL_CONTROLS))
+                            else:
+                                print('服务运行时处理到期计划，最长补跑窗口 60 秒。')
                             if composer.read('输入 y 确认 > ', '', lambda _: []).lower().strip() != 'y':
                                 continue
-                            result = call_api(endpoint, method='PUT', body={
-                                'interval_seconds': seconds, 'repetitions': repetitions, 'confirmed': True})
-                            watched_tasks.add(task_id)
+                            body = {'interval_seconds': seconds, 'repetitions': repetitions, 'confirmed': True}
+                            if watching:
+                                body['watch_files'] = files
+                            result = call_api(endpoint, method='PUT', body=body)
+                            if not watching:
+                                watched_tasks.add(task_id)
                         elif not parts:
                             result = call_api(endpoint)
                         else:
                             print(_COMMANDS['/periodic'])
                             continue
                         if result and result['remaining']:
+                            if 'watch_files' in result:
+                                print(('按变化跟进 · ' + ('、'.join(result['watch_files']) or '仅检查任务状态'))
+                                      .translate(_TERMINAL_CONTROLS))
                             due = datetime.fromtimestamp(result['due_at']).astimezone().isoformat(timespec='seconds')
                             print(f"下次跟进 {due}，剩余 {result['remaining']} 次。")
                         else:

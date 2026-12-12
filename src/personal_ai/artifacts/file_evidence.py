@@ -45,7 +45,13 @@ def frozen_new_write_status(path, content, digest, preview, *, edit_before=None)
 
 def capture_verified_file(preview):
     """返回本次读到且匹配预期的原始字节；失败时不返回正文。"""
-    path = Path(preview['path'])
+    if not isinstance(preview['after_sha256'], str):
+        return None, 'file_evidence_hash_mismatch'
+    return read_evidence_file(Path(preview['path']), expected=preview['after_sha256'])
+
+
+def read_evidence_file(path, *, expected=None):
+    """调用方先核对授权。逐级拒绝符号链接，只读有大小上限的文本。"""
     if not path.is_absolute() or '..' in path.parts:
         return None, 'file_evidence_invalid_path'
     descriptor = None
@@ -64,7 +70,7 @@ def capture_verified_file(preview):
             content = stream.read(FILE_EVIDENCE_LIMIT + 1)
         if len(content) > FILE_EVIDENCE_LIMIT:
             return None, 'file_evidence_limit'
-        if sha256(content).hexdigest() != preview['after_sha256']:
+        if expected is not None and sha256(content).hexdigest() != expected:
             return None, 'file_evidence_hash_mismatch'
         if b'\0' in content:
             return None, 'file_evidence_not_text'
