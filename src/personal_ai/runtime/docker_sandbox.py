@@ -2,13 +2,20 @@
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import math
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+
+# V5 已验证的 linux/amd64 node:20-alpine，禁止按可变标签拉取。
+DEFAULT_IMAGE_ID = 'sha256:11cedc39e663e7c5d5cb9cc77a461a0d2adc25537b94e6831a6108f09cb2001b'
+IDLE_SECONDS = 60
 
 
 class SandboxError(RuntimeError):
@@ -26,13 +33,41 @@ class DockerSandbox:
     """一个 Runtime 共用一个队列。执行阶段退出时释放名额和容器。"""
 
     def __init__(self, image: str, *, state: Path):
-        if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
-            raise ValueError('沙箱必须使用固定的本地 Docker 镜像 ID')
+        self._status = 'standby'
+        self._deadline = None
         self.image = image
         self._owner_label = 'org.outpost.sandbox-owner=' + sha256(os.fsencode(state.resolve())).hexdigest()
         self._checked_previous_containers = False
         self._slot = asyncio.Lock()
         self._cleanup_pending = None
+
+    @classmethod
+    def from_environment(cls, *, state: Path):
+        return cls(os.environ.get('OUTPOST_SANDBOX_IMAGE_ID') or DEFAULT_IMAGE_ID, state=state)
+
+    def status(self):
+        remaining = None
+        if self._status == 'warm' and self._deadline is not None:
+            remaining = max(0, math.ceil(self._deadline - asyncio.get_running_loop().time()))
+        return {'status': self._status, 'idle_seconds': IDLE_SECONDS, 'remaining_seconds': remaining}
+
+    @asynccontextmanager
+    async def _lease(self, authorize):
+        async with self._slot:
+            if not authorize():
+                raise SandboxError('任务命令授权已失效')
+            self._status = 'warming'
+            try:
+                if not re.fullmatch(r'sha256:[a-f0-9]{64}', self.image):
+                    raise SandboxError('沙箱必须使用固定的本地 Docker 镜像 ID')
+                yield
+            except (SandboxError, OSError, TimeoutError):
+                self._status = 'unavailable'
+                raise
+            finally:
+                self._deadline = None
+                if self._status != 'unavailable':
+                    self._status = 'standby'
 
     @staticmethod
     async def _docker(*args, timeout):
@@ -75,15 +110,14 @@ class DockerSandbox:
                 raise SandboxError(f'沙箱目录 {name} 无法安全挂载')
             mode = ',readonly' if name == 'inputs' else ''
             mounts.extend(('--mount', f'type=bind,source={path},target=/{name}{mode}'))
-        async with self._slot:
-            if not authorize():
-                raise SandboxError('任务命令授权已失效')
+        async with self._lease(authorize):
             if not self._checked_previous_containers:
                 await self._recover_containers()
             if self._cleanup_pending is not None:
                 await self._remove(self._cleanup_pending)
             if not authorize():
                 raise SandboxError('任务命令授权已失效')
+            self._status = 'warming'
             name = 'outpost-task-' + uuid4().hex
             self._cleanup_pending = name
             try:
@@ -106,6 +140,7 @@ class DockerSandbox:
                     raise SandboxError('未找到本机 Docker 客户端') from error
                 self._require_success(created, '创建')
                 self._require_success(await self._docker('container', 'start', name, timeout=20), '启动')
+                self._status = 'warm'
                 yield _Phase(self, name, authorize)
             finally:
                 if self._cleanup_pending is not None:
@@ -133,6 +168,7 @@ class DockerSandbox:
             raise SandboxError(f'{action}任务容器失败：{result.output.strip()}')
 
     async def _remove(self, name):
+        self._status = 'releasing'
         result = await self._docker('container', 'rm', '--force', name, timeout=20)
         if result.exit_code and f'No such container: {name}' not in result.output:
             self._require_success(result, '清理')
@@ -148,7 +184,7 @@ class _Phase:
         self._failed = False
         self._lock = asyncio.Lock()
 
-    async def run(self, argv: Sequence[str], *, timeout: float = 120):
+    async def run(self, argv: Sequence[str], *, timeout: float = 120, authorize=None, on_started=None):
         if (isinstance(argv, (str, bytes)) or not argv
                 or any(not isinstance(arg, str) or '\x00' in arg for arg in argv)
                 or not argv[0] or argv[0].startswith('-')
@@ -157,10 +193,13 @@ class _Phase:
         async with self._lock:
             if self._failed or self._remaining <= 0 or self._sandbox._cleanup_pending != self._name:
                 raise SandboxError('执行阶段已经结束')
-            if not self._authorize():
+            if not (authorize or self._authorize)():
                 raise SandboxError('任务命令授权已失效')
             loop = asyncio.get_running_loop()
             started = loop.time()
+            self._sandbox._status = 'running'
+            if on_started is not None:
+                on_started()
             try:
                 return await self._sandbox._docker('container', 'exec', self._name, *argv,
                                                    timeout=min(timeout, self._remaining))
@@ -172,6 +211,90 @@ class _Phase:
                 raise
             finally:
                 self._remaining -= loop.time() - started
+                if self._sandbox._status == 'running':
+                    self._sandbox._status = 'warm'
+
+
+class DockerSandboxTurn:
+    """同一轮的获准命令共用目录和可用容器。空闲时归还沙箱名额。"""
+
+    idle_seconds = IDLE_SECONDS
+
+    def __init__(self, sandbox: DockerSandbox, state: Path):
+        self._sandbox = sandbox
+        self._state = state
+        self._files = None
+        self._phase = None
+        self._resources = AsyncExitStack()
+        self._idle = None
+        self._lock = asyncio.Lock()
+        self._remaining = 600.0
+        self._closed = False
+        self._failed = False
+
+    async def run(self, argv, *, timeout, authorize, on_started):
+        async with self._lock:
+            if self._closed or self._failed or self._remaining <= 0:
+                raise SandboxError('沙箱执行阶段已结束')
+            if self._idle is not None:
+                self._idle.cancel()
+                self._idle = None
+            try:
+                if not authorize():
+                    raise SandboxError('任务命令授权已失效')
+                if self._files is None:
+                    self._files = TemporaryDirectory(prefix='sandbox-', dir=self._state)
+                    for name in ('inputs', 'work', 'outputs'):
+                        (Path(self._files.name) / name).mkdir()
+                if self._phase is None:
+                    self._phase = await self._resources.enter_async_context(
+                        self._sandbox.phase(Path(self._files.name), authorize=authorize),
+                    )
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                try:
+                    result = await self._phase.run(argv, timeout=min(timeout, self._remaining),
+                                                   authorize=authorize, on_started=on_started)
+                finally:
+                    self._remaining -= loop.time() - started
+            except (TimeoutError, asyncio.CancelledError, SandboxError, OSError, ValueError):
+                self._failed = True
+                await self._release()
+                raise
+            self._sandbox._deadline = loop.time() + self.idle_seconds
+            self._idle = asyncio.create_task(self._release_when_idle())
+            return result
+
+    async def _release_when_idle(self):
+        await asyncio.sleep(self.idle_seconds)
+        async with self._lock:
+            self._idle = None
+            try:
+                await self._release()
+            except (SandboxError, OSError, TimeoutError):
+                # DockerSandbox retains ownership of a failed removal for retry.
+                self._failed = True
+
+    async def suspend(self):
+        async with self._lock:
+            await self._release()
+
+    async def _release(self):
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        self._phase = None
+        await self._resources.aclose()
+
+    async def close(self):
+        async with self._lock:
+            self._closed = True
+            try:
+                await self._release()
+            finally:
+                if self._files is not None:
+                    self._files.cleanup()
+                    self._files = None
 
 
 async def _settle(task):

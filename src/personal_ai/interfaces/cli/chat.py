@@ -193,6 +193,7 @@ _COMMANDS = {
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
     '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '查看项目权限，切换交互审批或无人值守，或撤销目录信任', '/mcp': '查看已登记的本地 MCP',
+    '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
     '/trace': '展开当前任务的工具调用状态和原因',
@@ -3000,6 +3001,25 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('目标文件已存在，原文件保持原样。可用 runtime-export 的 --destination 指定其他目录。')
                     except (OSError, ValueError) as error:
                         print_error(f'导出失败：{error}'.translate(_TERMINAL_CONTROLS))
+                    continue
+                if command == '/sandbox' and not args:
+                    data = call_api('/runtime/sandbox')
+                    status = data['status']
+                    labels = {
+                        'standby': '待命 · 首条获准命令触发预热',
+                        'warming': '正在预热',
+                        'running': '命令执行中',
+                        'warm': '已就绪',
+                        'releasing': '正在释放容器',
+                        'unavailable': '上次操作失败 · 请检查本机 Docker、outpost-gvisor 和固定镜像',
+                        'disabled': '当前服务未接入任务沙箱',
+                    }
+                    detail = labels.get(status, '状态未知')
+                    if data.get('remaining_seconds') is not None:
+                        detail += f" · 继续空闲 {data['remaining_seconds']} 秒后释放容器"
+                    elif status in ('standby', 'running'):
+                        detail += f" · 空闲 {data['idle_seconds']} 秒后释放容器"
+                    print(f'任务沙箱  {detail}')
                     continue
                 if command in ('/mcp', '/doctor') and not args:
                     path = '/runtime' + command

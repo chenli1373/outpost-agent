@@ -1797,8 +1797,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise ModelDispatchBlocked() from error
 
                 tool_config = {}
-                sandbox_image = os.environ.get('OUTPOST_SANDBOX_IMAGE_ID')
-                sandbox = DockerSandbox(sandbox_image, state=state) if sandbox_image else None
                 if runner.session_cwd is not None:
                     roots = (runner.session_cwd,)
                     tool_config = {
@@ -1946,6 +1944,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)],
                   docs_url=None, redoc_url=None, openapi_url=None)
     managed_runtime = runtime_service is None and isinstance(runner, PiRunner)
+    sandbox = DockerSandbox.from_environment(state=state) if managed_runtime else None
+
+    @app.get('/runtime/sandbox')
+    async def sandbox_status():
+        return sandbox.status() if sandbox is not None else {'status': 'disabled'}
 
     @app.exception_handler(KeyError)
     async def missing(_request: Request, error: KeyError):

@@ -48,6 +48,7 @@ class PolicyReview:
     skill_load_names: frozenset[str] = frozenset()
     skill_management_request_ids: frozenset[str] = frozenset()
     outside_workspace_read_exclusions: tuple[Path, ...] = ()
+    private_roots: tuple[Path, ...] = ()
     project_delivery_root: Path | None = None
     project_runtime_state: Path | None = None
     replay_read_digests: dict[Path, set[str]] | None = None
@@ -61,6 +62,7 @@ class PolicyReview:
         self.allowed_roots = tuple(Path(root).resolve() for root in self.allowed_roots)
         self.writable_roots = tuple(Path(root).resolve() for root in self.writable_roots)
         self.protected_roots = tuple(Path(root).resolve() for root in self.protected_roots)
+        self.private_roots = tuple(Path(root).resolve() for root in self.private_roots)
 
     def review(self, call: ToolCall, binding: PiToolBinding, *, require_existing_read=False,
                approved_overwrite=None, verified_skill_resource=False) -> ToolDecision:
@@ -182,7 +184,7 @@ class PolicyReview:
         path = self._path(arguments)
         if path is None:
             return ToolDecision(False, 'path_required')
-        if self._other_task_delivery(path):
+        if self._other_task_delivery(path) or self._under(path, self.private_roots):
             return ToolDecision(False, 'protected_read_path')
         if self.hook_context_root is not None and path.is_relative_to(self.hook_context_root):
             if self.hook_context_read is not None and self.hook_context_read(path):
@@ -239,7 +241,7 @@ class PolicyReview:
         if (self.project_runtime_state is not None and path.is_relative_to(self.project_runtime_state)
                 and not path.is_relative_to(self.project_delivery_root)):
             return ToolDecision(False, 'protected_path')
-        if self._other_task_delivery(path) or self._under(path, self.protected_roots + self.read_only_roots):
+        if self._other_task_delivery(path) or self._under(path, self.protected_roots + self.read_only_roots + self.private_roots):
             return ToolDecision(False, 'protected_path')
         return ToolDecision(True)
 

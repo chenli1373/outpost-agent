@@ -31,7 +31,7 @@ from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
 from ...policy.permissions import WEB_FETCH_ONCE, ToolDecision
 from ...runtime.context import ContextLimit
-from ...runtime.docker_sandbox import SandboxError
+from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
 from ...runtime.context.summary import SUMMARY_PREFIX
 from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
@@ -91,6 +91,7 @@ class PiModelAdapter:
         self._model_call_id = None
         self._pi_tool_records = {}
         self._sandbox_approvals = set()
+        self._sandbox_turn = None
         self._pi_tool_arguments = {}
         self._web_progress_targets = {}
         self._pi_file_targets = {}
@@ -349,6 +350,12 @@ class PiModelAdapter:
             self._pending_rebuild_observation = None
             self._denied_pi_calls.clear()
             self._sandbox_approvals.clear()
+            if self._sandbox_turn is not None:
+                sandbox_turn, self._sandbox_turn = self._sandbox_turn, None
+                try:
+                    await sandbox_turn.close()
+                except (OSError, SandboxError, TimeoutError) as error:
+                    self._event('docker_sandbox_cleanup_failed', {'detail': str(error)})
             self._tool_batch_payloads.clear()
             self._tool_input_files.close()
             observers, self._tool_observers = self._tool_observers, []
@@ -456,6 +463,10 @@ class PiModelAdapter:
                          '只有缺少支撑交付的具体事实、或用户明确要求核对原文时，再读取相关页面。'
                          '网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
                          '直接用已有资料回答，并明确未核实的细节。')
+        if ('bash' in names and self._policy is not None and self._policy.docker_sandbox is not None
+                and not permission.skill_scripts):
+            guidance += (' 获准的 pwd 和 printf 在断网任务沙箱的 /work 中执行，无法据此定位宿主项目目录。'
+                         '沙箱按需启动，无需发送探测命令。')
         if 'read' in names:
             if 'skill' in names:
                 guidance += ('需要 Skill 配套文件时，先调用 skill 加载该 Skill，再按回包给出的配套目录和文件路径读取。'
@@ -890,6 +901,11 @@ class PiModelAdapter:
                 read_roots=self._permission.read_roots | {str(shell.workspace)}).review(call, binding)
         if (not permission.allowed and name == 'web_fetch' and self.request_web_approval is not None
                 and self._can_request_web_fetch() and reader is not None):
+            if self._sandbox_turn is not None:
+                try:
+                    await self._sandbox_turn.suspend()
+                except (OSError, SandboxError, TimeoutError) as error:
+                    self._event('docker_sandbox_cleanup_failed', {'detail': str(error)})
             connected, approved = await self._observe_while_connected(
                 reader, self.request_web_approval(web_urls))
             if not connected or not approved:
@@ -1055,21 +1071,20 @@ class PiModelAdapter:
                     and decision.shell_argv is None)
 
         sandbox = self._policy.docker_sandbox
-        # 这条路径仅运行已获准的基础命令，任务材料后续由专用交接路径提供。
-        with TemporaryDirectory(prefix='sandbox-', dir=self.runner.state) as folder:
-            directory = Path(folder)
-            for name in ('inputs', 'work', 'outputs'):
-                (directory / name).mkdir()
-            try:
-                async with asyncio.timeout(90):
-                    async with sandbox.phase(directory, authorize=authorized) as phase:
-                        self._event('docker_sandbox_command', {'tool_call_id': call_id, 'image': sandbox.image})
-                        result = await phase.run(shlex.split(arguments['command']), timeout=arguments.get('timeout', 30))
-            except TimeoutError:
-                return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
-            except (OSError, SandboxError) as error:
-                self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
-                return {'allowed': True, 'status': 'failed', 'text': 'Docker 任务沙箱无法执行，请检查本机沙箱配置'}
+        if self._sandbox_turn is None:
+            self._sandbox_turn = DockerSandboxTurn(sandbox, self.runner.state)
+        try:
+            async with asyncio.timeout(90):
+                result = await self._sandbox_turn.run(
+                    shlex.split(arguments['command']), timeout=arguments.get('timeout', 30), authorize=authorized,
+                    on_started=lambda: self._event('docker_sandbox_command',
+                                                  {'tool_call_id': call_id, 'image': sandbox.image}),
+                )
+        except TimeoutError:
+            return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
+        except (OSError, SandboxError) as error:
+            self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
+            return {'allowed': True, 'status': 'failed', 'text': 'Docker 任务沙箱无法执行，请检查本机沙箱配置'}
         text = result.output
         if result.truncated:
             text += '\n［命令输出已截断］'
