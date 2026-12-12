@@ -12,6 +12,7 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 import re
+import shlex
 import sys
 import sysconfig
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
 from ...runtime.context import ContextLimit
+from ...runtime.docker_sandbox import SandboxError
 from ...runtime.context.summary import SUMMARY_PREFIX
 from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
@@ -87,6 +89,7 @@ class PiModelAdapter:
         self._permission: PermissionBroker | None = None
         self._model_call_id = None
         self._pi_tool_records = {}
+        self._sandbox_approvals = set()
         self._pi_tool_arguments = {}
         self._web_progress_targets = {}
         self._pi_file_targets = {}
@@ -344,6 +347,7 @@ class PiModelAdapter:
         finally:
             self._pending_rebuild_observation = None
             self._denied_pi_calls.clear()
+            self._sandbox_approvals.clear()
             self._tool_batch_payloads.clear()
             self._tool_input_files.close()
             observers, self._tool_observers = self._tool_observers, []
@@ -636,7 +640,15 @@ class PiModelAdapter:
                 request = None
                 try:
                     request = json.loads(line)
-                    if request.get('kind') == 'pi_tool_batch':
+                    if request.get('kind') == 'pi_sandbox_command':
+                        if request.get('token') != self._mcp_token:
+                            return
+                        connected, result = await self._observe_while_connected(
+                            reader, self._execute_sandbox_command(request.get('tool_call_id')),
+                        )
+                        if not connected:
+                            return
+                    elif request.get('kind') == 'pi_tool_batch':
                         connected, batch_context = await self._observe_while_connected(
                             reader, self._observe_tool_batch(request),
                         )
@@ -1019,7 +1031,46 @@ class PiModelAdapter:
             if isolated_write or replay_output:
                 self._pi_replay_paths[call.id] = replay_path
             return {'allowed': True, 'read_snapshot_path' if name == 'read' else 'write_replay_path': replay_path}
+        if name == 'bash' and decision.shell_argv is None and self._policy.docker_sandbox is not None:
+            self._sandbox_approvals.add(call.id)
+            return {'allowed': True, 'docker_sandbox': True}
         return {'allowed': True, **({'shell_argv': decision.shell_argv} if decision.shell_argv is not None else {})}
+
+    async def _execute_sandbox_command(self, call_id):
+        if not isinstance(call_id, str) or call_id not in self._sandbox_approvals:
+            return {'allowed': False, 'reason': '缺少本次沙箱命令的审查记录'}
+        self._sandbox_approvals.remove(call_id)
+        arguments = self._pi_tool_arguments[call_id]
+        call = ToolCall(call_id, 'bash', arguments)
+        binding = self._turn_registry.get('bash')
+
+        def authorized():
+            decision = self._policy.review(call, binding)
+            return (self._permission.review(call, binding).allowed and decision.allowed
+                    and decision.shell_argv is None)
+
+        sandbox = self._policy.docker_sandbox
+        # 这条路径仅运行已获准的基础命令，任务材料后续由专用交接路径提供。
+        with TemporaryDirectory(prefix='sandbox-', dir=self.runner.state) as folder:
+            directory = Path(folder)
+            for name in ('inputs', 'work', 'outputs'):
+                (directory / name).mkdir()
+            try:
+                async with asyncio.timeout(90):
+                    async with sandbox.phase(directory, authorize=authorized) as phase:
+                        self._event('docker_sandbox_command', {'tool_call_id': call_id, 'image': sandbox.image})
+                        result = await phase.run(shlex.split(arguments['command']), timeout=arguments.get('timeout', 30))
+            except TimeoutError:
+                return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
+            except (OSError, SandboxError) as error:
+                self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
+                return {'allowed': True, 'status': 'failed', 'text': 'Docker 任务沙箱无法执行，请检查本机沙箱配置'}
+        text = result.output
+        if result.truncated:
+            text += '\n［命令输出已截断］'
+        if result.exit_code:
+            text += f'\n命令退出码 {result.exit_code}'
+        return {'allowed': True, 'status': 'failed' if result.exit_code else 'ok', 'text': text}
 
     async def _run_before_tool_hook(self, call, binding, reader):
         loop = asyncio.get_running_loop()

@@ -16,7 +16,7 @@ type Review = { allowed: boolean; reason?: string; overwrite?: ApprovedOverwrite
   read_snapshot_path?: string;
   write_replay_path?: string;
   additional_context?: string; skill_description?: string | null;
-  skill?: SkillPage; budget_notice?: string; context_chars_limit?: number | null; shell_argv?: string[] };
+  skill?: SkillPage; budget_notice?: string; context_chars_limit?: number | null; shell_argv?: string[]; docker_sandbox?: boolean };
 type McpTool = { name: string; description: string; schema: Record<string, unknown>; timeout_ms?: number };
 const mcpTools: McpTool[] = JSON.parse(process.env.PERSONAL_AI_MCP_TOOLS ?? '[]');
 const mcpNames = new Set(mcpTools.map(tool => tool.name));
@@ -241,7 +241,7 @@ export default function (pi: ExtensionAPI) {
       },
     });
   }
-  const approvedShell = new Map<string, string[] | undefined>();
+  const approvedShell = new Map<string, string[] | 'docker' | undefined>();
   if (process.env.PERSONAL_AI_REPLAY_SHELL === '1' && process.env.PERSONAL_AI_TOOL_NAMES?.split(',').includes('bash')) {
     const bash = createBashToolDefinition(process.cwd(), {
       shellPath: '/bin/bash',
@@ -258,7 +258,9 @@ export default function (pi: ExtensionAPI) {
       promptSnippet: '执行已授权的 Shell 命令', promptGuidelines: [] });
   }
   if (process.env.PERSONAL_AI_REPLAY_SHELL !== '1' && process.env.PERSONAL_AI_TOOL_NAMES?.split(',').includes('bash')) {
-    registerReviewedBash(pi, approvedShell);
+    registerReviewedBash(pi, approvedShell, (id, signal) => askPython({
+      kind: 'pi_sandbox_command', token: contextToken, tool_call_id: id,
+    }, signal, false, 135000));
   }
   const approvedWrites = new Map<string, ApprovedOverwrite>();
   const replayWrites = new Map<string, { logical: string; physical: string }>();
@@ -315,7 +317,7 @@ export default function (pi: ExtensionAPI) {
           ? { terminate: true } : {}) };
     }
     if (event.toolName === 'bash' && process.env.PERSONAL_AI_REPLAY_SHELL !== '1') {
-      approvedShell.set(event.toolCallId, review.shell_argv);
+      approvedShell.set(event.toolCallId, review.docker_sandbox ? 'docker' : review.shell_argv);
     }
     if (review.project_file) projectFiles.set(event.toolCallId, review.project_file);
     if (event.toolName === 'write' && review.overwrite) approvedWrites.set(event.toolCallId, review.overwrite);

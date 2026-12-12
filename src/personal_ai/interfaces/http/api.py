@@ -75,6 +75,7 @@ from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
 from ...runtime import PiModelAdapter, RuntimeService, RuntimeStore
 from ...runtime.hooks import RuntimeHooks
+from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
 from ...adapters.pi.balance import balance_route, query_balance
 from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, authorized_call, measured_call
@@ -1789,12 +1790,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise ModelDispatchBlocked() from error
 
                 tool_config = {}
+                sandbox_image = os.environ.get('OUTPOST_SANDBOX_IMAGE_ID')
+                sandbox = DockerSandbox(sandbox_image, state=state) if sandbox_image else None
                 if runner.session_cwd is not None:
                     roots = (runner.session_cwd,)
                     tool_config = {
                         "policy_factory": lambda: PolicyReview(allowed_roots=roots, writable_roots=roots,
                                                                protected_roots=tuple(sources.values()),
-                                                               allowed_commands=RUNTIME_SHELL_COMMANDS),
+                                                               allowed_commands=RUNTIME_SHELL_COMMANDS,
+                                                               docker_sandbox=sandbox),
                         "permission_factory": PermissionBroker,
                     }
                 runtime_service = RuntimeService(

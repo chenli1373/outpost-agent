@@ -11,6 +11,7 @@ from ..artifacts.file_evidence import FILE_EVIDENCE_LIMIT, capture_verified_file
 from ..capabilities.registry import PiToolBinding
 from ..capabilities.skill_shell import SkillShell, SkillShellError
 from ..runtime.contracts import ToolCall
+from ..runtime.docker_sandbox import DockerSandbox
 from .permissions import ToolDecision
 
 
@@ -34,6 +35,7 @@ class PolicyReview:
     read_only_roots: tuple[Path, ...] = ()
     task_delivery_root: Path | None = None
     allowed_commands: frozenset[str] = frozenset()
+    docker_sandbox: DockerSandbox | None = None
     max_tool_calls: int | None = None
     skill_shell: SkillShell | None = None
     skill_root: Path | None = None

@@ -1,7 +1,11 @@
 import { createBashToolDefinition, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 // 每次审查只供对应的 toolCallId 消费一次，不按命令文本共用批准。
-export function registerReviewedBash(pi: ExtensionAPI, approved: Map<string, string[] | undefined>) {
+export function registerReviewedBash(
+  pi: ExtensionAPI,
+  approved: Map<string, string[] | 'docker' | undefined>,
+  runInDocker: (id: string, signal?: AbortSignal) => Promise<{ allowed: boolean; status?: string; text?: string; reason?: string }>,
+) {
   const options = { shellPath: '/bin/bash', exposeSessionEnvironment: false };
   const base = createBashToolDefinition(process.cwd(), options);
   pi.registerTool({ ...base,
@@ -14,6 +18,15 @@ export function registerReviewedBash(pi: ExtensionAPI, approved: Map<string, str
       }
       const argv = approved.get(id);
       approved.delete(id);
+      if (argv === 'docker') {
+        try {
+          const result = await runInDocker(id, signal);
+          return { content: [{ type: 'text', text: result.text ?? result.reason ?? '沙箱命令无输出' }],
+            details: undefined, isError: !result.allowed || result.status !== 'ok' };
+        } catch {
+          return { content: [{ type: 'text', text: '沙箱执行连接已中断' }], details: undefined, isError: true };
+        }
+      }
       const tool = argv === undefined ? base : createBashToolDefinition(ctx.cwd, {
         ...options,
         spawnHook({ cwd }) {
