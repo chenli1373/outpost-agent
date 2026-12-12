@@ -865,6 +865,8 @@ class Composer:
     def tool_header(name, status, detail='', summary=''):
         if name == 'web_fetch':
             running, done, failed = '正在读取网页', '读取网页', '网页读取失败'
+        elif name == 'web_search':
+            running, done, failed = '正在搜索资料', '搜索资料', '资料搜索失败'
         elif name == 'bash':
             running, done, failed = '正在运行', '已运行', '运行失败'
             detail = detail or name

@@ -1812,7 +1812,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         "permission_factory": PermissionBroker,
                     }
                 runtime_service = RuntimeService(
-                    runtime_store, lambda: create_model_adapter(runner), gateway_factory=NetworkGateway,
+                    runtime_store, lambda: create_model_adapter(runner), gateway_factory=NetworkGateway.from_environment,
                     model_adapter_factory=create_selected_adapter,
                     skill_resolver=resolve_runtime_skill, skill_resources=skill_library.runtime_resources, skill_management=SkillManagement(skill_library),
                     model_skill_resolver=resolve_model_skill, model_budget_factory=probe_selected_budget,

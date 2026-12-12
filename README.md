@@ -16,7 +16,7 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 ```
 
-在 `.env` 填写 API Key。使用 DeepSeek 官方 API 时，填 `DEEPSEEK_API_KEY` 即可。使用中转站时，填 `RELAY_BASE_URL` 和 `RELAY_API_KEY`，按中转站要求设置 `RELAY_PROTOCOL`。如果中转站不提供模型目录，再填写 `RELAY_MODEL`。完整配置项见 [`.env.example`](.env.example)。
+在 `.env` 填写 API Key。使用 DeepSeek 官方 API 时，填 `DEEPSEEK_API_KEY` 即可。使用中转站时，填 `RELAY_BASE_URL` 和 `RELAY_API_KEY`，按中转站要求设置 `RELAY_PROTOCOL`。如果中转站不提供模型目录，再填写 `RELAY_MODEL`。网页搜索和网页读取统一使用 DeepSeek 官方接口，需要另外配置 `DEEPSEEK_API_KEY`。完整配置项见 [`.env.example`](.env.example)。
 
 确认 `~/.local/bin` 在 `PATH` 中，然后到你要工作的目录运行 `outpost`。用 `outpost --continue` 续接该项目最近的会话。
 

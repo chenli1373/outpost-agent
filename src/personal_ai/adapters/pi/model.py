@@ -448,9 +448,15 @@ class PiModelAdapter:
         ), tuple(sorted(files)), self._frozen_script_environment)
         return policy.skill_shell
 
-    def _can_request_web_fetch(self):
-        return ('web_fetch' in self._mcp_tools and self._permission.effective_state == 'declared'
+    def _can_request_network(self, name):
+        return (name in self._mcp_tools and self._permission.effective_state == 'declared'
                 and not self._permission.unattended)
+
+    def _can_request_web_fetch(self):
+        return self._can_request_network('web_fetch')
+
+    def _can_request_web_search(self):
+        return self._can_request_network('web_search')
 
     def _with_tool_permissions(self, prompt):
         if not self._active_tools:
@@ -463,9 +469,10 @@ class PiModelAdapter:
                      or binding.capability == 'skill.load' and permission.effective_state in {'declared', 'authorized'})
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
-        if self._can_request_web_fetch():
-            guidance += ' 如需读取公开网页，直接提议调用 web_fetch。系统会先请用户确认联网授权。'
-        if 'web_fetch' in names or self._can_request_web_fetch():
+        if self._can_request_web_fetch() or self._can_request_web_search():
+            guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会先请用户确认联网授权。'
+        if ('web_fetch' in names or self._can_request_web_fetch() or
+                'web_search' in names or self._can_request_web_search()):
             guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。'
                          '简单概览或推荐只需核实用途及来源，入口页已覆盖时立即作答。'
                          '只有缺少支撑交付的具体事实、或用户明确要求核对原文时，再读取相关页面。'
@@ -578,6 +585,8 @@ class PiModelAdapter:
             granted = set(self._granted_tools)
             if self._can_request_web_fetch():
                 granted.add('web_fetch')  # Provider visibility only. The broker still gates execution.
+            if self._can_request_web_search():
+                granted.add('web_search')  # Provider visibility only. The broker still gates execution.
             env['PERSONAL_AI_GRANTED_TOOL_NAMES'] = ','.join([
                 *(name for name in native_names if name in granted),
                 *(alias for alias, binding in self._mcp_tools.items() if binding.pi_name in granted),
@@ -875,13 +884,20 @@ class PiModelAdapter:
         if schema_error:
             return self._deny(call, schema_error)
         web_urls = []
+        network_call = name in {'web_fetch', 'web_search'}
         if name == 'web_fetch':
             try:
                 web_urls, _ = web_fetch_options(arguments)
             except ValueError as error:
                 return self._deny(call, str(error))
+        elif name == 'web_search':
+            if (not isinstance(arguments.get('query'), str) or not arguments['query'].strip() or
+                    len(arguments['query']) > 4096):
+                return self._deny(call, 'query_required')
+        if network_call:
             task = self._runtime.task(self._task_id)
-            if task['tool_call_limit'] is not None and task['tool_calls'] + len(web_urls) > task['tool_call_limit']:
+            request_count = len(web_urls) if name == 'web_fetch' else 1
+            if task['tool_call_limit'] is not None and task['tool_calls'] + request_count > task['tool_call_limit']:
                 return self._deny(call, 'tool_budget_exhausted')
         if (binding.capability == 'skill.load' and isinstance(self._gateway, SkillInvocation)
                 and arguments['name'] in self._gateway.catalog and not self._gateway.offers(arguments['name'])):
@@ -914,15 +930,15 @@ class PiModelAdapter:
             # 脚本授权包含本任务工作文件；派生范围只用于本次读取，不改写原材料授权。
             permission = replace(self._permission,
                 read_roots=self._permission.read_roots | {str(shell.workspace)}).review(call, binding)
-        if (not permission.allowed and name == 'web_fetch' and self.request_web_approval is not None
-                and self._can_request_web_fetch() and reader is not None):
+        if (not permission.allowed and network_call and self.request_web_approval is not None
+                and self._can_request_network(name) and reader is not None):
             if self._sandbox_turn is not None:
                 try:
                     await self._sandbox_turn.suspend()
                 except (OSError, SandboxError, TimeoutError) as error:
                     self._event('docker_sandbox_cleanup_failed', {'detail': str(error)})
             connected, approved = await self._observe_while_connected(
-                reader, self.request_web_approval(web_urls))
+                reader, self.request_web_approval(web_urls, name, arguments.get('query')))
             if not connected or not approved:
                 self._tool_stop_reason = 'web_approval_not_granted'
                 return self._deny(call, self._tool_stop_reason)
@@ -933,7 +949,7 @@ class PiModelAdapter:
                 permission = self._permission.review(call, binding)
         if not permission.allowed:
             if (not self._permission.unattended and self._permission.effective_state == 'declared'
-                    and name in {'read', 'edit', 'write', 'bash', 'web_fetch'}):
+                    and name in {'read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'}):
                 self._tool_stop_reason = permission.reason
             return self._deny(call, permission.reason)
         self._event('tool_reviewed', {'tool': name, 'call_id': call.id, 'status': 'delegated_to_policy'})
@@ -1226,12 +1242,15 @@ class PiModelAdapter:
             detail_key = {'bash': 'command', 'read': 'path', 'edit': 'path', 'write': 'path', 'skill': 'name'}.get(progress['name'])
             if detail_key and isinstance(arguments, dict) and isinstance(detail := arguments.get(detail_key), str):
                 progress['detail'] = detail[:500]
-            if progress['name'] == 'web_fetch':
+            if progress['name'] in {'web_fetch', 'web_search'}:
                 call_id = progress['call_id']
                 if status == '检查中' and isinstance(arguments, dict):
                     try:
-                        urls, _ = web_fetch_options(arguments)
-                        self._web_progress_targets[call_id] = '\n'.join(map(web_display_url, urls))
+                        if progress['name'] == 'web_fetch':
+                            urls, _ = web_fetch_options(arguments)
+                            self._web_progress_targets[call_id] = '\n'.join(map(web_display_url, urls))
+                        elif isinstance(arguments.get('query'), str):
+                            self._web_progress_targets[call_id] = arguments['query'][:500]
                     except ValueError:
                         pass
                 detail = (self._web_progress_targets.get(call_id) if status == '检查中'

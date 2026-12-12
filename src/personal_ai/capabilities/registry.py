@@ -29,8 +29,11 @@ PI_TOOL_BINDINGS = (
 
 class ToolRegistry:
     def __init__(self, bindings=PI_TOOL_BINDINGS):
-        self._bindings = {binding.capability: binding for binding in bindings}
-        self._names = {binding.pi_name: binding for binding in bindings}
+        self._bindings = {}
+        self._names = {}
+        self._extras = {}
+        for binding in bindings:
+            self.register(binding)
 
     def get(self, name):
         """Resolve either Personal AI capability or the original Pi tool name."""
@@ -40,13 +43,16 @@ class ToolRegistry:
             return self._names[name]
 
     def list(self):
-        return tuple(self._bindings.values())
+        return tuple((*self._bindings.values(), *self._extras.values()))
 
     def register(self, binding: PiToolBinding):
-        if binding.capability in self._bindings or binding.pi_name in self._names:
+        if binding.pi_name in self._names:
             raise ValueError(f'Tool is already registered: {binding.pi_name}')
-        self._bindings[binding.capability] = binding
         self._names[binding.pi_name] = binding
+        if binding.capability in self._bindings:
+            self._extras[binding.pi_name] = binding
+        else:
+            self._bindings[binding.capability] = binding
 
     def validate(self, call, binding):
         """Validate the small argument contract before policy sees a tool call."""

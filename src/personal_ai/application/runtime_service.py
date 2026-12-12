@@ -12,7 +12,7 @@ from typing import Callable
 from unicodedata import category
 
 from ..adapters.pi.model import PiModelAdapter
-from ..capabilities.network import WEB_FETCH_TOOL
+from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
 from ..artifacts.delivery import DeliveryConflict, delivery_text, delivery_title, merge_delivery
 from ..artifacts.exports import _write_atomic, export_runtime_artifact
@@ -852,6 +852,7 @@ class RuntimeService:
                          or (task['mode'] == 'interactive' and permission.effective_state == 'declared'
                              and not permission.unattended and not replay and replay_files is None))):
                 management_registry = ToolRegistry()
+                management_registry.register(DEEPSEEK_SEARCH_TOOL)
                 management_registry.register(WEB_FETCH_TOOL)
             if self.skill_management is not None and not existing_material_only:
                 requests = self.skill_management.requests(task_id)
@@ -1225,14 +1226,18 @@ class RuntimeService:
                 policy.protected_roots += (path.parent,)
         return policy
 
-    async def _request_web_approval(self, task_id, urls):
+    async def _request_web_approval(self, task_id, urls, tool='web_fetch', query=None):
         if pending := self._web_approvals.get(task_id):
             previous = await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
             return previous is True
         decision = asyncio.get_running_loop().create_future()
-        request = {'id': uuid4().hex, 'tool': 'web_fetch', 'url': urls[0]}
-        if len(urls) > 1:
-            request['urls'] = urls
+        request = {'id': uuid4().hex, 'tool': tool}
+        if tool == 'web_search':
+            request['query'] = query
+        else:
+            request['url'] = urls[0]
+            if len(urls) > 1:
+                request['urls'] = urls
         self._web_approvals[task_id] = request, decision
         try:
             # Leave time for the tool to run before the Pi bridge's own deadline.

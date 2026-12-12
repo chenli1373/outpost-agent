@@ -21,7 +21,7 @@ from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
-from ...capabilities.network import WEB_FETCH_TOOL, validate_public_url
+from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url
 from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
@@ -208,7 +208,7 @@ _COMMANDS = {
     '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认周报或研究项目的长期偏好',
     '/learn': '用 /learn <长期要求> 提交项目周报 Skill 修订',
     '/resolve': '查看待确认的工具结果并记录处理决定',
-    '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash 或 web_fetch；办公脚本：/authorize office [文件…]；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
+    '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash、web_search 或 web_fetch；办公脚本：/authorize office [文件…]；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
     '/skill-manage': '核对并授权安装操作：local / list / detail；approve 确认提案，status 查询，run 执行已授权任务',
     '/retry': '确认后重新执行当前受阻任务',
     '/approve': '查看覆盖文件的预览并决定是否批准本次操作',
@@ -1068,12 +1068,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             call_api(f'{path}/authorize', method='POST', body=body)
             print('续期已保存；任务尚未重新执行。可继续追问，受阻任务可用 /retry。')
             return
-        binding = next((item for item in (*PI_TOOL_BINDINGS, WEB_FETCH_TOOL) if item.pi_name == tool), None)
+        binding = next((item for item in (*PI_TOOL_BINDINGS, DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL) if item.pi_name == tool), None)
         office = tool == 'office'
         if office:
             binding = next(item for item in PI_TOOL_BINDINGS if item.pi_name == 'bash')
         script_request = office or tool == 'bash' and raw_path.strip() == 'scripts'
-        if binding is None or (not script_request and bool(raw_path.strip()) != (tool not in {'bash', 'web_fetch'})):
+        if binding is None or (not script_request and bool(raw_path.strip()) != (tool not in {'bash', 'web_fetch', 'web_search'})):
             print(_COMMANDS['/authorize'])
             return
         if not office and call_api(path)['permission']['state'] != 'declared':
@@ -1101,8 +1101,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             if script_request:
                 body['skill_scripts'] = True
                 scope += '；当前固定 Skill 的隔离脚本，只使用获准材料和独立临时输出目录，不开放宿主网络或原件写入'
-        elif tool == 'web_fetch':
-            scope = '此任务可读取公开 HTTP(S) 网页，不上传文件、不登录网站。'
+        elif tool in {'web_fetch', 'web_search'}:
+            scope = ('此任务可读取公开 HTTP(S) 网页或使用 DeepSeek 官方搜索，不上传文件、不登录网站。')
         else:
             try:
                 target = Path(raw_path.strip()).expanduser().resolve(strict=True)
@@ -1560,9 +1560,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 check_watched_tasks()
                                 approval = task.get('pending_web_approval')
                                 urls = [url.translate(_TERMINAL_CONTROLS) for url in
-                                        (approval.get('urls') or [approval['url']])] if approval else []
+                                        (approval.get('urls') or [approval['url']])] if approval and 'url' in approval else []
+                                approval_target = '\n'.join(urls) if urls else str(approval.get('query', '')).translate(_TERMINAL_CONTROLS) if approval else ''
                                 if styled_chat:
-                                    targets = '\n'.join(urls)
+                                    targets = approval_target
                                     approval_id = approval['id'] if approval else None
                                     if shown_approval != approval_id or composer.approval_url != targets:
                                         shown_approval = approval_id
@@ -1576,8 +1577,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     if in_line:
                                         print()
                                         in_line = False
-                                    print('web_fetch 请求读取 ' + '\n'.join(urls), flush=True)
-                                    print('允许此任务在 30 分钟内读取公开网页。按 Y 同意，N 或 Esc 拒绝。', flush=True)
+                                    action = 'web_search 请求搜索' if approval.get('tool') == 'web_search' else 'web_fetch 请求读取'
+                                    print(action + ' ' + approval_target, flush=True)
+                                    print('允许此任务在 30 分钟内使用 DeepSeek 官方联网工具。按 Y 同意，N 或 Esc 拒绝。', flush=True)
                                 refresh_activity(task, started=activity_started)
                                 if styled_chat and not composer.pasting and (
                                         composer.draft_dirty or not composer.drawn or composer.drawn_size != composer.size()):
