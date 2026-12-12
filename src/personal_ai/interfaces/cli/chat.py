@@ -974,23 +974,25 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return options
         if any(char.isspace() for char in text):
             return []
-        if not text.startswith(('/', '$')):
+        if text.startswith('/'):
+            options = [(name + ' ', len(name) + 1, description)
+                       for name, description in _COMMANDS.items() if name.startswith(text)]
+            if text == '/':
+                first = ('/model', '/permissions', '/skills', '/new', '/resume', '/compact', '/status', '/help')
+                rank = {name: position for position, name in enumerate(first)}
+                options.sort(key=lambda item: rank.get(item[0].rstrip(), len(rank)))
+            return options
+        if not text.startswith('$'):
             return []
-        prefix = text[0]
-        options = [(name + ' ', len(name) + 1, description)
-                   for name, description in _COMMANDS.items() if name.startswith(text)]
-        if text == '/':
-            first = ('/model', '/permissions', '/skills', '/new', '/resume', '/compact', '/status', '/help')
-            rank = {name: position for position, name in enumerate(first)}
-            options.sort(key=lambda item: rank.get(item[0].rstrip(), len(rank)))
+        options = []
         if monotonic() >= next_skill_check:
             try:
                 refresh_skills()
             except _LOOKUP_ERRORS:
                 return options
         for alias, hint in available_skills.items():
-            name = prefix + alias
-            if name.startswith(text) and name not in _COMMANDS:
+            name = '$' + alias
+            if name.startswith(text):
                 option = (name + ' ', len(name) + 1)
                 options.append((*option, hint) if hint else option)
         return options
