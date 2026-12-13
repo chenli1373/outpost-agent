@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from ..capabilities.registry import PiToolBinding
 from ..runtime.contracts import ToolCall
+from ..domain.session import protected_project_path
 
 if TYPE_CHECKING:
     from .project_checks import ProjectCheck, ProjectGrant
@@ -24,13 +25,6 @@ class ToolDecision:
     read_snapshot: bytes | None = None
     office_argv: tuple[str, ...] | None = None
     project_check: 'ProjectCheck | None' = None
-
-
-def protected_project_path(path):
-    return any(part in {'.ssh', '.aws', '.gnupg', '.git', '.codex', '.git-credentials', '.netrc', '.npmrc',
-                        '.pypirc', '.docker', '.kube', 'id_rsa', 'id_ed25519', 'credentials.json', '.env'}
-               or part.startswith('.env.') or part.endswith(('.pem', '.key', '.p12', '.pfx'))
-               for part in path.parts)
 
 
 @dataclass

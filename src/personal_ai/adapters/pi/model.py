@@ -506,7 +506,8 @@ class PiModelAdapter:
                  and self._turn_registry.get(name).capability in capabilities]
         names.extend(alias for alias, binding in self._mcp_tools.items() if binding.capability in capabilities
                      or binding.capability == 'skill.load' and permission.effective_state in {'declared', 'authorized'})
-        if permission.project_grant and self._granted_tools is not None:
+        if (permission.project_access is not None and permission.state != 'revoked'
+                and self._granted_tools is not None and permission.project_access()):
             names.extend(name for name in self._granted_tools if name not in names and name in {'read', 'edit', 'write', 'bash'})
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
@@ -542,7 +543,8 @@ class PiModelAdapter:
                     guidance += '路径限定的 Skill 在读取对应文件后才出现。先单独读取材料，下一轮按工具目录中的确切名称加载，不填空名或猜测名称。'
                 guidance += ('需要 Skill 配套文件时，先调用 skill 加载该 Skill，再按回包给出的配套目录和文件路径读取。'
                              '项目材料和 Skill 配套文件分别使用各自的已授权路径。')
-            guidance += ('任务明确指定读取行段或分段过程时，首次读取就按要求填写 offset（从第 1 行起）和 limit（行数），'
+            guidance += ('read 只能读取普通文件，不能列目录。根据目录条目选择相关文件，不能猜文件名。找不到材料时直接询问文件名。'
+                         '任务明确指定读取行段或分段过程时，首次读取就按要求填写 offset（从第 1 行起）和 limit（行数），'
                          '按指定顺序读取各段。没有指定行段且需要通读文件时，首次调用 read 使用默认读取范围。'
                          '遇到分页提示，按提示中的 offset 继续。通读时，读取成功且没有分页或截断提示时，直接使用已返回的内容完成任务。')
             path = self._policy.skill_invocation_path if self._policy is not None else None

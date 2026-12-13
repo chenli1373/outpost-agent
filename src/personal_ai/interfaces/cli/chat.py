@@ -30,6 +30,7 @@ from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
+from ...domain.work_dialogue import uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
 from .memory import format_memories, memory_query
@@ -1145,6 +1146,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             except (OSError, ValueError, RuntimeError):
                 print(f'找不到引用材料 {path}。'.translate(_TERMINAL_CONTROLS))
                 return None
+        if not references and trusted and project_root and uses_current_directory(prompt):
+            references.append(str(project_root))
         if not references:
             return {}
         choices = call_api('/runtime/models' if task is None else f"/runtime/tasks/{task['id']}/models")
