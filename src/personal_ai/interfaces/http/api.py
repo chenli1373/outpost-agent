@@ -454,7 +454,7 @@ class QueuedText(BaseModel):
 class DailyWorkChange(BaseModel):
     action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
                     'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
-                    'overview', 'archives', 'inspect_item', 'reference', 'unreference']
+                    'overview', 'archives', 'inspect_item', 'reference', 'unreference', 'transition']
     source: int | None = Field(default=None, gt=0, le=2**63 - 1)
     last: int | None = Field(default=None, gt=0, le=2**63 - 1)
     number: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -4302,8 +4302,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
                 if not is_proactive and session_id is None and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            proactive.user_activity(content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
-                                    create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id)
+            work_changes = proactive.user_activity(
+                content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
+                create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id)
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
@@ -4340,6 +4341,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
+                    **({'work_changes': work_changes} if work_changes else {}),
                     **({'work_route': work_routes[0].model_dump(exclude_none=True)} if work_routes else {})}
 
     @app.get('/proactive-chat')

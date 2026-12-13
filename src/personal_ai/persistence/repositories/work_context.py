@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from ...domain.work_dialogue import parse_turn
 from ..database import StateConflict
 from . import work_items
 
@@ -77,8 +78,9 @@ class WorkContext:
             item_number = work_items.focus(db, owner)
         rows = db.execute('''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-            SELECT m.id,m.session_id,m.role,m.source,m.content,i.kind,c.replacement
+            SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement
             FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+            LEFT JOIN daily_work_segments seg ON seg.message=m.id
             LEFT JOIN daily_work_members w ON w.message=m.id
             LEFT JOIN daily_work_index i ON i.message=m.id
             LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
@@ -146,6 +148,10 @@ class WorkContext:
             current = work_items.focus(db, owner)
             members = dict(db.execute('SELECT message,number FROM daily_work_members WHERE message BETWEEN ? AND ?',
                                       (history[0]['id'], history[-1]['id'])))
+            segments = dict(db.execute('SELECT message,start FROM daily_work_segments WHERE message BETWEEN ? AND ?',
+                                       (history[0]['id'], history[-1]['id'])))
+            history = [dict(row, content=row['content'][segments[row['id']]:]) if row['id'] in segments else row
+                       for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
                       for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
             earlier = self._entries(db, owner, before=history[0]['id'], query=history[-1]['content'])
@@ -180,6 +186,11 @@ class WorkContext:
             db.execute('BEGIN IMMEDIATE')
             owner = self._current(db)
             work_items.archive_accepted(db, source if action == 'continue' else owner)
+            if action == 'transition':
+                turn = parse_turn(text)
+                if not turn or turn.has_request:
+                    raise StateConflict('请在总会话中发送完整请求。')
+                return {'works': work_items.transition(db, owner, turn)}
             if action in ('reference', 'unreference'):
                 current = work_items.focus(db, owner)
                 if not current or not number or not self._entries(db, owner, exact=number):

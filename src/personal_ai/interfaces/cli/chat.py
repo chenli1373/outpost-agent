@@ -2322,6 +2322,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 confirm=lambda label: composer.read(label, '', lambda _: []).strip() in ('确认', 'y'))
                         except HTTPError as error:
                             print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                            if intent[0] in ('transition', 'focus', 'start'):
+                                draft = submitted_draft
                             continue
                         except _LOOKUP_ERRORS:
                             print_error('未收到交接结果，请说“查看交接记录”核对。')
@@ -4319,6 +4321,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if queued_prompt:
                             draft = previous_draft
                         result, duration = request_daily_reply(body, queue=daily_queue)
+                        if changes := result.get('work_changes'):
+                            notice = '  ·  '.join(f"{row['title']}（{row['state']}）" for row in changes)
+                            print(notice.translate(_TERMINAL_CONTROLS))
                         daily_title, daily_title_loaded = result.get('session_title'), True
                         last_daily_reply = {
                             'status': 'daily_reply', 'usage': result.get('usage'),

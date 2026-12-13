@@ -1,6 +1,7 @@
 """总会话内的工作焦点。状态按接续线保存，原消息归属随消息冻结。"""
 import re
 
+from ...domain.work_dialogue import parse_turn, title_key
 from ..database import StateConflict
 
 SCHEMA = '''
@@ -12,6 +13,10 @@ CREATE TABLE IF NOT EXISTS daily_work_items (
     PRIMARY KEY(owner,number)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS daily_work_focus ON daily_work_items(owner) WHERE state='当前';
+CREATE TABLE IF NOT EXISTS daily_work_segments (
+    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    start INTEGER NOT NULL CHECK(start>0)
+);
 CREATE TABLE IF NOT EXISTS daily_work_members (
     message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
     number INTEGER NOT NULL
@@ -60,9 +65,8 @@ def update(db, owner, action, text='', number=None):
         if action == 'undo_finish':
             candidates = listing(db, owner, archived=True, limit=1)
         elif title or number:
-            candidates = [dict(row) for row in db.execute('''SELECT * FROM daily_work_items
-                WHERE owner=? AND (number=? OR (? IS NULL AND instr(title,?)>0))''', (owner, number, number, title))]
-            candidates = [row for row in candidates if row['title'] == title] or candidates
+            item = _resolve(db, owner, f'#{number}' if number else title)
+            candidates = [item] if item else []
         else:
             candidates = [row for row in listing(db, owner, limit=1) if row['state'] == '当前']
         if len(candidates) != 1:
@@ -84,28 +88,87 @@ def update(db, owner, action, text='', number=None):
     return dict(number=number, title=title, state=state, note=note[:160])
 
 
+def _resolve(db, owner, title, *, exact=False):
+    key = title_key(title)
+    if not key:
+        return None
+    if re.fullmatch(r'#[1-9]\d{0,17}', key):
+        return db.execute('SELECT * FROM daily_work_items WHERE owner=? AND number=?', (owner, int(key[1:]))).fetchone()
+    matches = []
+    for item in db.execute('SELECT * FROM daily_work_items WHERE owner=?', (owner,)):
+        name = title_key(item['title'])
+        if name == key or (not exact and len(key) >= 2 and key in name):
+            matches.append(item)
+    matches = [item for item in matches if item['title'] == title] or [
+        item for item in matches if title_key(item['title']) == key] or matches
+    if len(matches) > 1:
+        labels = '、'.join(f"#{item['number']} {item['title']}" for item in matches[:5])
+        raise StateConflict(f'你想继续哪一项？{labels}。请把名称换成完整名称或编号，工作状态保持不变。')
+    return matches[0] if matches else None
+
+
+def transition(db, owner, turn):
+    """跟状态变更和消息写入共用事务。不能确定目标时，两项工作均保持原样。"""
+    changed = []
+    current = focus(db, owner)
+    if turn.previous:
+        previous = _resolve(db, owner, turn.previous, exact=turn.action in ('finish', 'cancel_item'))
+        if not previous or previous['number'] != current:
+            raise StateConflict('前半句没有对应到当前工作。请说“查看工作清单”核对名称。')
+    target = _resolve(db, owner, turn.target, exact=turn.mode == 'start') if turn.target else None
+    if turn.mode == 'known' and not target:
+        return []
+    if turn.mode == 'resume' and not target:
+        raise StateConflict(f'没找到“{turn.target}”。可以说“查看工作清单”或“查看归档”，再用完整名称切回。')
+    if target and turn.action and current == target['number']:
+        raise StateConflict('两处说的是同一项工作。请说明要继续还是暂时放下。')
+    if target and target['state'] in CLOSED and turn.mode == 'start':
+        raise StateConflict('同名工作已经归档。可以说“重新打开工作名”，或给新工作换个名字。')
+    if turn.action:
+        changed.append(update(db, owner, turn.action, '\n' + turn.reason))
+    if target and target['number'] == current:
+        return changed
+    if target:
+        changed.append(update(db, owner, 'focus', number=target['number']))
+    elif turn.target:
+        changed.append(update(db, owner, 'start', turn.target))
+    return changed
+
+
 def attach(db, owner, message, role, text):
     # 只在用户明确划分主题时自动分组，助手输出不能改变焦点或结项。
+    changed = []
     if role == 'user':
         archive_accepted(db, owner)
-        match = re.match(r'^(?:我们)?(?:独立任务[：:]|新工作[：:]|另一个任务[：:]|(?:先|另外|现在|接下来)(?:讨论|聊聊|说说|谈谈|处理|准备))\s*([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
-        switch = re.match(r'^(?:我们)?(?:切回|回到|继续讨论|接着聊)([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
-        if (not match and not switch and not focus(db, owner)
-                and not db.execute('SELECT 1 FROM daily_work_sources WHERE owner=?', (owner,)).fetchone()
-                and not db.execute('SELECT 1 FROM daily_chat_messages WHERE session_id=? AND id<?',
-                                   (owner, message)).fetchone()):
-            match = re.match(r'^(?:请|麻烦)?(?:帮我|替我|给我)((?:整理|准备|写|制作|修改|安排|规划|分析|调查|核对)[^，,。！？：:\n]{1,30})(?:[，,。：:]|$)', text)
-        if match or switch:
-            title = (match or switch)[1].strip()
-            row = db.execute('SELECT number,state FROM daily_work_items WHERE owner=? AND title=?', (owner, title)).fetchone()
-            if row and (switch or row['state'] not in CLOSED):
-                update(db, owner, 'focus', number=row[0])
-            elif not row and match and title:
-                created = update(db, owner, 'start', title)
-                if text.startswith(('独立任务：', '独立任务:')):
-                    db.execute('INSERT INTO daily_work_standalone VALUES (?,?)', (owner, created['number']))
+        turn = parse_turn(text)
+        if turn and turn.has_request:
+            changed = transition(db, owner, turn)
+            if turn.offset:
+                db.execute('INSERT INTO daily_work_segments VALUES (?,?)', (message, turn.offset))
+        else:
+            _start_topic(db, owner, message, text)
     if number := focus(db, owner):
         db.execute('INSERT INTO daily_work_members VALUES (?,?)', (message, number))
+    return changed
+
+
+def _start_topic(db, owner, message, text):
+    match = re.match(r'^(?:我们)?(?:独立任务[：:]|新工作[：:]|另一个任务[：:]|(?:先|另外|现在|接下来)(?:讨论|聊聊|说说|谈谈|处理|准备))\s*([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
+    switch = re.match(r'^(?:我们)?(?:切回|回到|继续讨论|接着聊)([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
+    if (not match and not switch and not focus(db, owner)
+            and not db.execute('SELECT 1 FROM daily_work_sources WHERE owner=?', (owner,)).fetchone()
+            and not db.execute('SELECT 1 FROM daily_chat_messages WHERE session_id=? AND id<?',
+                               (owner, message)).fetchone()):
+        match = re.match(r'^(?:请|麻烦)?(?:帮我|替我|给我)((?:整理|准备|写|制作|修改|安排|规划|分析|调查|核对)[^，,。！？：:\n]{1,30})(?:[，,。：:]|$)', text)
+    if match or switch:
+        title = (match or switch)[1].strip()
+        row = db.execute('SELECT number,state FROM daily_work_items WHERE owner=? AND title=?', (owner, title)).fetchone()
+        if row and (switch or row['state'] not in CLOSED):
+            update(db, owner, 'focus', number=row[0])
+        elif not row and match and title:
+            created = update(db, owner, 'start', title)
+            if text.startswith(('独立任务：', '独立任务:')):
+                db.execute('INSERT INTO daily_work_standalone VALUES (?,?)', (owner, created['number']))
 
 
 def archive_accepted(db, owner):

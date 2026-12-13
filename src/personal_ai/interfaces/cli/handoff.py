@@ -2,6 +2,8 @@
 import re
 from urllib.parse import urlencode
 
+from ...domain.work_dialogue import parse_turn
+
 
 _ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事项': 'start', '开始一项新工作': 'start',
                  '重新打开': 'focus', '切回': 'focus', '恢复工作': 'focus', '继续工作事项': 'focus',
@@ -23,6 +25,8 @@ def _item_intent(text):
     if text in ('取消这项工作', '这件事不做了', '这个任务不需要了', '这个工作取消了'):
         return 'cancel_item', {}
     if match := re.fullmatch(r'(?:这个任务|这项工作|这个|这件事)?(?:先放一放|先放一下|先搁置|暂时搁置|先放一边|等我验收|等待验收|等待确认|等待条件)(?:[，,：:](.{1,160}))?', text):
+        if match[1] and re.search('帮我|切回|回到|继续|另外|请|看看|能不能|[？?]', match[1]):
+            return None
         head = re.split('[，,：:]', text)[0]
         action = 'review' if '验收' in head else 'wait' if '等待' in head else 'hold'
         return action, {'text': '\n' + (match[1] or '')}
@@ -43,6 +47,11 @@ def _display_works(display, works):
 
 def handoff_intent(prompt):
     text = re.sub(r'^(?:请|麻烦|帮我|我们|那就)+', '', prompt.strip().rstrip('。！!'))
+    if turn := parse_turn(prompt.strip()):
+        if turn.has_request and turn.mode != 'known':
+            return None
+        if not turn.has_request and (turn.previous or turn.target or turn.reason or text.endswith(('先这样吧', '先到这里', '先不做了'))):
+            return 'transition', {'text': prompt.strip()}
     if item := _item_intent(text.rstrip('？?') if '哪些' in text else text):
         return item
     if text in ('/handoff', '查看交接记录', '查看工作记录', '看看交接记录', '查看交接详情', '上次讨论到哪了', '上次讨论到哪了？'):
@@ -95,7 +104,10 @@ def handle_handoff(api, intent, *, display, choose, confirm):
     result = api('/daily-chat/work', method='POST', body={'action': action, **params})
     if action in ('continue', 'show', 'inspect_item'):
         _display_works(display, result.get('works', []))
-    if action in ('reference', 'unreference'):
+    if action == 'transition':
+        _display_works(display, result['works'])
+        display('可以直接继续。' if result['works'][-1]['state'] == '当前' else '已记下。后台任务不受影响。')
+    elif action in ('reference', 'unreference'):
         display('已引用到当前工作。' if action == 'reference' else '已取消引用。')
     elif action in ('overview', 'archives', 'undo_finish', 'wait', 'review', *_ITEM_ACTIONS.values()) and action != 'inspect_item':
         _display_works(display, result['works'])

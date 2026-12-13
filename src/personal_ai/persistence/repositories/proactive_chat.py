@@ -183,8 +183,10 @@ class ProactiveChatRecords(WorkContext):
             if content is not None:
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
-                self._append_message(db, 'user', 'user', content, now.isoformat(),
-                                     proactive_session=proactive_session, image_count=image_count, session_id=session_id)
+                changes = []
+                self._append_message(db, 'user', 'user', content, now.isoformat(), proactive_session=proactive_session,
+                                     image_count=image_count, session_id=session_id, work_changes=changes)
+                return changes
 
     def active_session_id(self):
         with self.store.session() as db:
@@ -230,7 +232,8 @@ class ProactiveChatRecords(WorkContext):
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0, session_id=None):
+    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
+                        session_id=None, work_changes=None):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
             self.require_daily_session(session_id, db=db)
@@ -245,7 +248,9 @@ class ProactiveChatRecords(WorkContext):
         if not proactive_session:
             db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message_id, classify(role, content)))
         if local_chat:
-            work_items.attach(db, session_id, message_id, role, content)
+            changes = work_items.attach(db, session_id, message_id, role, content)
+            if work_changes is not None:
+                work_changes.extend(changes)
         return message_id
 
     @staticmethod
