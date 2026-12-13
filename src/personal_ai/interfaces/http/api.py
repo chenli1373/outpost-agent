@@ -454,7 +454,7 @@ class QueuedText(BaseModel):
 class DailyWorkChange(BaseModel):
     action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
                     'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
-                    'overview', 'archives', 'inspect_item', 'reference', 'unreference', 'transition']
+                    'overview', 'archives', 'inspect_item', 'reference', 'unreference', 'transition', 'summary']
     source: int | None = Field(default=None, gt=0, le=2**63 - 1)
     last: int | None = Field(default=None, gt=0, le=2**63 - 1)
     number: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -4200,6 +4200,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 for work in result['works']:
                     note = ' · ' + work['note'] if work['note'] else ''
                     lines.append(f"    #{work['number']} · {work['state']} · {work['title']}{note}")
+            if result['summary']:
+                lines.extend(['', '## 当前工作摘要', ''])
+                for fact in result['summary']:
+                    lines.append(f"    {fact['section']} · {fact['text']}（记录 #{fact['id']}）")
+                lines.extend(['', '## 历史摘录（可能包含已更新的要求）'])
             for item in result['items']:
                 lines.extend(['', f"## {item['kind']} · 会话 {item['session']} · 消息 {item['id']}", '',
                               '    ' + item['text'].replace('\n', '\n    ')])

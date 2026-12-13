@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from ...domain.work_dialogue import parse_turn
+from ...domain.work_summary import WorkSummary
 from ..database import StateConflict
 from . import work_items
 
@@ -71,7 +72,7 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, query='', exact=None, search=False, item_number=None):
+    def _entries(db, owner, *, before=None, query='', exact=None, search=False, item_number=None, summary=None):
         if not owner:
             return []
         if item_number is None and not exact and not search:
@@ -91,6 +92,8 @@ class WorkContext:
         terms = _terms(query[:200])
         for row in rows:
             text = row['replacement'] or row['content']
+            if summary is not None and (row['role'] == 'user' or row['replacement']):
+                summary.add(row['id'], text)
             kind = '用户更正' if row['replacement'] else row['kind'] or classify(row['role'], text)
             if row['source'] == 'work_receipt' and not row['replacement']:
                 kind = '任务状态'
@@ -154,7 +157,15 @@ class WorkContext:
                        for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
                       for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
-            earlier = self._entries(db, owner, before=history[0]['id'], query=history[-1]['content'])
+            summary = WorkSummary() if current else None
+            earlier = self._entries(db, owner, before=history[0]['id'], query=history[-1]['content'], summary=summary)
+            # 短对话已完整提供。交接或长对话时，再补充筛选之前提取的重要约束和进度。
+            if summary and (earlier or len(recent) > 16):
+                for row in recent[:-1]:
+                    if row['role'] == 'user':
+                        summary.add(row['id'], row['content'])
+                if facts := summary.rows(include_revoked=True):
+                    earlier.append({'当前工作摘要': facts})
             for row in recent:
                 if row['source'] == 'work_receipt' and row['id'] not in changes:
                     row['content'] = _task_info(db, row['content'])
@@ -205,6 +216,13 @@ class WorkContext:
                 else:
                     db.execute('DELETE FROM daily_work_refs WHERE owner=? AND number=? AND message=?', (owner, current, number))
                 return {'session': owner}
+            if action == 'summary':
+                current = work_items.focus(db, owner)
+                if not current:
+                    return {'works': [], 'summary': []}
+                summary = WorkSummary()
+                self._entries(db, owner, summary=summary)
+                return {'works': work_items.listing(db, owner, limit=1), 'summary': summary.rows()}
             if action in work_items.ACTIONS:
                 if action in ('overview', 'archives'):
                     return {'works': work_items.listing(db, owner, archived=action == 'archives')}
@@ -250,7 +268,9 @@ class WorkContext:
                 db.execute('''DELETE FROM daily_work_changes WHERE owner=? AND message IN
                     (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
                 db.execute('DELETE FROM daily_work_sources WHERE owner=?', (owner,))
-            items = self._entries(db, owner, query=text, search=bool(text and action == 'show'))
+            summary = WorkSummary() if action in ('continue', 'export') and work_items.focus(db, owner) else None
+            items = self._entries(db, owner, query=text, search=bool(text and action == 'show'), summary=summary)
             if action == 'export' or action == 'show' and not text:
                 items.extend(self._references(db, owner, work_items.focus(db, owner)))
-            return {'session': owner, 'works': work_items.listing(db, owner, limit=8), 'items': items}
+            return {'session': owner, 'works': work_items.listing(db, owner, limit=8), 'items': items,
+                    'summary': summary.rows() if summary else []}

@@ -12,6 +12,8 @@ _ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事
 
 
 def _item_intent(text):
+    if re.fullmatch(r'(?:查看|看看|显示|回顾)?(?:当前|这项)?工作(?:的)?(?:摘要|进展|进度|小结)|(?:现在|我们|这项工作)?(?:做到哪了|进展到哪了|还有什么没做完)[？?]?', text):
+        return 'summary', {}
     if match := re.fullmatch(r'(引用|取消引用)(?:工作)?记录\s*#?(\d{1,18})', text):
         return ('reference' if match[1] == '引用' else 'unreference'), {'number': int(match[2])}
     if text in ('查看工作清单', '查看当前工作', '还有哪些工作没做完', '看看未完成的工作', '还有哪些工作没完成', '工作清单'):
@@ -104,7 +106,19 @@ def handle_handoff(api, intent, *, display, choose, confirm):
     result = api('/daily-chat/work', method='POST', body={'action': action, **params})
     if action in ('continue', 'show', 'inspect_item'):
         _display_works(display, result.get('works', []))
-    if action == 'transition':
+    if action == 'summary':
+        if not result['works']:
+            display('还没有选定当前工作。说“查看工作清单”可以找到之前的事项。')
+            return
+        _display_works(display, result['works'])
+        if not result['summary']:
+            display('暂时没有提取到明确的目标或进度。可以说“查看工作记录”回顾原话。')
+            return
+        for fact in result['summary']:
+            display(f"  {fact['section']} · {fact['text']}  #{fact['id']}")
+        number = result['summary'][-1]['id']
+        display(f'可说“查看原文 {number}”或“更正工作记录 {number} …”。')
+    elif action == 'transition':
         _display_works(display, result['works'])
         display('可以直接继续。' if result['works'][-1]['state'] == '当前' else '已记下。后台任务不受影响。')
     elif action in ('reference', 'unreference'):
@@ -137,6 +151,14 @@ def handle_handoff(api, intent, *, display, choose, confirm):
     elif action == 'continue':
         display(f"已在新会话接续总会话 #{selected['id']}")
         items = result['items']
+        if summary := result.get('summary'):
+            latest = {fact['section']: fact for fact in summary}
+            labels = ('目标', '未解决', '下一步') if latest.keys() & {'目标', '未解决', '下一步'} else tuple(latest)[-2:]
+            for label in labels:
+                if label in latest:
+                    display(f"  {label} · {latest[label]['text']}")
+            display('可以直接继续，或说“查看工作摘要”核对进度和要求。旧授权不会转移。')
+            return True
         recent = [item for item in items if item['kind'] in ('用户变更', '用户更正', '目标与进度', '任务状态')]
         if items and (not recent or items[-1] != recent[-1]):
             recent.append(items[-1])
