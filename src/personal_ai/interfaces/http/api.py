@@ -4141,7 +4141,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
-                             session_id=None, validate_share=None, draft_base=None):
+                             session_id=None, validate_share=None, draft_base=None, hints=None):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
@@ -4185,7 +4185,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 budget=context_budget, source=source, memory=memory if session_id is None else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base)
+                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints)
             return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
@@ -4489,8 +4489,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 work_selection=selection, answer_to=request.answer_to)
             work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
+            hints = {}
             try:
-                message_id, persona_name, selection = await run_daily_chat(
+                message_id, persona_name, selection = await run_daily_chat(hints=hints,
                     source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
                     proactive_session=is_proactive, session_id=session_id,
                     validate_share=validate_share if wechat_generation is not None else None,
@@ -4519,6 +4520,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
+                    **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
                     **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes else {})}
 

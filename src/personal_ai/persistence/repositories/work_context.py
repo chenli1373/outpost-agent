@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
 from ..database import StateConflict
@@ -76,7 +77,7 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None):
+    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None, recall=False):
         if not owner:
             return []
         if item_number is None and not exact and not search:
@@ -96,10 +97,15 @@ class WorkContext:
         items = []
         questions = {}
         terms = _terms(query[:200])
+        keywords = anchors(query) if not search and not exact else ()
         for row in rows:
             text = row['replacement'] or row['content']
+            original = text
+            text, relevance = excerpt(text, keywords)
+            if recall and (not relevance or row['source'] == 'work_receipt'):
+                continue
             if summary is not None and (row['role'] == 'user' or row['replacement']):
-                summary.add(row['id'], text)
+                summary.add(row['id'], original)
             kind = '用户更正' if row['replacement'] else row['kind'] or classify(row['role'], text)
             if row['question'] and not row['replacement']:
                 questions[row['id']] = row['question']
@@ -113,11 +119,12 @@ class WorkContext:
             if kind == '助手回复' and not exact and text.strip('。！! .') in ('好', '好的', '收到', '明白', '可以'):
                 continue
             score = len(terms & _terms(text[:1500])) if terms else 0
+            score += 80 * relevance
             if query and (position := text.lower().find(query.lower())) >= 0:
                 score += 100
                 if position >= 260 and len(text) > 480:
                     text = '…' + text[position-80:position+380] + '…'
-            if not exact and len(text) > 480:
+            if not exact and not relevance and len(text) > 480:
                 text = text[:260] + ' … ' + text[-200:]
             items.append((score, {'id': row['id'], 'session': row['session_id'], 'kind': kind, 'text': text}))
         if exact:
@@ -127,6 +134,8 @@ class WorkContext:
         def take(pairs):
             for _, item in pairs:
                 selected[item['id']] = item
+        if recall:
+            return [item for _, item in sorted(items, key=lambda entry: (entry[0], entry[1]['id']))[-3:]]
         take(items[:1])
         take(items[-5:])
         for kind in ('用户变更', '用户更正', '用户选择', '用户回答', '用户要求', '目标与进度', '任务状态'):
@@ -153,12 +162,9 @@ class WorkContext:
         return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
                 for ref in refs for item in self._entries(db, owner, exact=ref[0])]
 
-    def conversation_context(self, history, *, identity=None):
+    def conversation_context(self, history, *, identity=None, byte_limit=24000, hints=None):
         with self.store.session() as db:
             owner = self._current(db)
-            # 对长对话保留最近完整轮次，更早部分按原文引用和相关性筛选。
-            if len(history) == 64 or sum(len(row['content']) for row in history) > 24000:
-                history = history[-16:]
             changes = dict(db.execute('SELECT message,replacement FROM daily_work_changes WHERE owner=?', (owner,)))
             current = work_items.focus(db, owner)
             members = dict(db.execute('SELECT message,number FROM daily_work_members WHERE message BETWEEN ? AND ?',
@@ -169,6 +175,11 @@ class WorkContext:
                        for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
                       for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
+            if recent:
+                if hints is not None and pressure(recent, lambda text: classify('user', text) == '用户变更', byte_limit):
+                    hints['long_work'] = (owner, current)
+                recent = recent[recent_start(recent, byte_limit):]
+                history = recent
             snapshot = None
             if current and db.execute('SELECT 1 FROM daily_dream_policy WHERE owner=? AND identity=?',
                                       (owner, identity)).fetchone():
@@ -177,10 +188,15 @@ class WorkContext:
             if snapshot:
                 recent = [row for row in recent if row['id'] > through or row['source'] == 'work_receipt'
                           or row in recent[-3:]]
-            summary = WorkSummary() if current else None
+            summary = WorkSummary() if current or len(history) >= 16 else None
             earlier = self._entries(db, owner, before=history[0]['id'], after=through,
                                     query=history[-1]['content'], summary=summary)
             if snapshot:
+                # 空闲摘要没有保留全部细节，明确的编号或短语按原工作范围回查。
+                if anchors(history[-1]['content']):
+                    visible = {row['id'] for row in recent + earlier}
+                    matches = self._entries(db, owner, before=through + 1, query=history[-1]['content'], recall=True)
+                    earlier.extend(item for item in matches if item['id'] not in visible)
                 # 跨批次的简短选择可能指向上一批末尾的方案，整理失败时同样需要这段原话。
                 if through < history[0]['id']:
                     boundary = self._entries(db, owner, exact=through)
@@ -201,7 +217,7 @@ class WorkContext:
             overview = work_items.listing(db, owner, limit=8)
             if overview:
                 earlier.append({'未完成工作': overview, '当前事项编号': current or None})
-            return recent, earlier
+            return distinct_history(recent, earlier)
 
     def _summary(self, db, owner, number):
         snapshot = work_dreams.latest(db, owner, number)

@@ -372,6 +372,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     skill_task_id = None
     installation_receipts = {}
     viewed_versions = {}
+    suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
     daily_title_loaded = False
@@ -4418,8 +4419,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 display_message(reply['content'])
-                                if len(result['messages']) in (64, 65):
-                                    print('对话较长，早期内容将按需选取。可以直接说“换个新会话继续”。')
+                                scope = tuple(result.get('long_work', ()))
+                                if scope and scope not in suggested_handoffs:
+                                    suggested_handoffs.add(scope)
+                                    print('这件事已经聊了不少。可以继续聊，或说“换个新会话继续”，已有要求和稿件会跟过去。')
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
                                 daily_question_id = offer_question(reply['content'], daily_queue, reply['id'])
