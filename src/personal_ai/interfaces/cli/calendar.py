@@ -402,7 +402,7 @@ def show_calendar(call_api, request, *, display, confirm):
         if network:
             display('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
         else:
-            display('绑定 github-sampling 和 github-growth，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
+            display('绑定 github-star-tracker，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
             display("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
             display(f"与 {options['period_days']} 天前的实际计数比较，取净增长前 {options['limit']} 名，最多等 {options['wait_seconds']} 秒。")
             if options['period_days'] == 7:

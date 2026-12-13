@@ -144,12 +144,65 @@ class InstallDirectory:
                     repo.rmdir()
                 raise
 
+    @property
+    def personal(self):
+        return self.root / 'personal'
+
+    def personal_group(self):
+        # An older, flat Skill can itself be named personal.
+        return (_directory(self.root) and _directory(self.personal)
+                and not any((self.personal / name).exists() or (self.personal / name).is_symlink()
+                            for name in ('SKILL.md', 'repository.json')))
+
+    def publish_personal(self, name, package, register, *, previous=None):
+        """Publish the exact bytes approved for import. Never replace independent edits."""
+        with self.locked():
+            if not self.personal.exists() and not self.personal.is_symlink():
+                self.personal.mkdir(mode=0o700)
+            if not self.personal_group():
+                raise StateConflict('个人 Skill 目录被占用或为符号链接，请检查 personal/')
+            target = self.personal / name
+            if target.is_symlink():
+                raise StateConflict('个人 Skill 不能是符号链接')
+            backup = None
+            if target.exists():
+                try:
+                    digest = read_package(target).digest
+                except SkillFormatError as error:
+                    raise StateConflict('个人 Skill 目录已占用，未覆盖') from error
+                if digest == package.digest:
+                    return register(target)
+                if digest != previous:
+                    raise StateConflict('个人 Skill 同名或已在本地修改，未覆盖，请检查 personal/ 下的文件')
+                backup = self._archive(target)
+            with TemporaryDirectory(prefix='.staging-', dir=self.personal) as temp:
+                staged = Path(temp) / 'package'
+                for item in package.files:
+                    path = staged / item.path
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(item.content)
+                if backup:
+                    target.rename(backup)
+                try:
+                    staged.rename(target)
+                    try:
+                        return register(target)
+                    except Exception:
+                        target.rename(staged)
+                        raise
+                except Exception:
+                    if backup:
+                        backup.rename(target)
+                    raise
+
     def paths(self):
         if not _directory(self.root):
             return
         for outer in sorted(self.root.iterdir()):
             if not _directory(outer) or outer.name.startswith('.'):
                 continue
+            if outer == self.personal and self.personal_group():
+                continue  # Personal sources require confirmation, never auto-register as external.
             if _json(outer / 'repository.json'):
                 yield from (child for child in sorted(outer.iterdir())
                             if not child.name.startswith('.') and _directory(child))

@@ -22,6 +22,7 @@ from .path_scope import skill_path_patterns
 from .registry import initialize_version_tables
 
 
+_OFFICE_SOURCES = Path(__file__).resolve().parents[3] / 'office/.skills'
 _SKILL_ALIAS = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}')
 
 
@@ -626,6 +627,18 @@ class SkillLibrary:
         personal_root = Path.home() / '.personal-ai'
         personal = ([] if self.install_directory and self.install_directory.root == personal_root / 'skills' else
                     self._discover_config_sources(personal_root, 'local-source', issues=issues))
+        shared = self.install_directory or InstallDirectory(personal_root / 'skills')
+        if shared.personal_group():
+            grouped = self._discover_source_root(shared.personal, 'local-source', issues=issues)
+            for item in grouped:
+                item['category'] = 'personal'
+                # A fork keeps the upstream SKILL.md intact. Its directory owns the new alias.
+                name = Path(item['directory']).name
+                if _SKILL_ALIAS.fullmatch(name) and name != item['alias']:
+                    item['alias'] = name
+                    item.pop('alternate_alias', None)
+                    item.pop('directory_alias', None)
+            personal.extend(grouped)
         if personal:
             with self.store.session() as db:
                 rows = db.execute('''SELECT alias, source_locator FROM skill_library
@@ -639,9 +652,8 @@ class SkillLibrary:
                     item['install_alias'] = 'personal-' + sha256(os.fsencode(item['directory'])).hexdigest()
             sources.extend(personal)
         # 本地适配包与普通外部 Skill 采用相同的首次导入、快照和授权流程。
-        office = Path(__file__).resolve().parents[3] / 'office/.skills'
         seen = {item['alias'] for item in sources}
-        sources.extend(item for item in self._discover_source_root(office, 'local-source', issues=issues)
+        sources.extend(item for item in self._discover_source_root(_OFFICE_SOURCES, 'local-source', issues=issues)
                        if item['alias'] not in seen and 'install_alias' not in item)
         return sources
 
@@ -839,7 +851,7 @@ class SkillLibrary:
         with self.store.session() as db:
             rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,l.alias,
                     json_extract(i.source, '$.install_path') AS install_path,
-                    l.source_kind,
+                    l.source_kind, l.category, json_extract(i.source, '$.repository') AS repository,
                     CASE WHEN l.source_kind='local' THEN l.source_locator END AS local_source,
                     CASE WHEN json_type(metadata, '$.name')='text'
                          THEN json_extract(metadata, '$.name') END AS declared_name,
@@ -869,6 +881,10 @@ class SkillLibrary:
                         markdown = _first_skill_line(document.markdown)
                         backfill.append((markdown, row['id']))
             item = _invocation_metadata(dict(row), markdown)
+            if row['category']:
+                item['category'] = row['category']
+            if row['source_kind'] == 'github' and row['repository']:
+                item['repository'] = row['repository']
             if row['install_path']:
                 item['install_source'] = row['install_path'] + '/SKILL.md'
                 if row['source_kind'] == 'filesystem':
@@ -877,7 +893,7 @@ class SkillLibrary:
                 item['storage_alias'] = row['alias']
             if row['local_source']:
                 source = Path(row['local_source'])
-                if source.parent == Path.home().resolve() / '.personal-ai' / 'skills':
+                if row['category'] == 'personal' or source.parent == Path.home().resolve() / '.personal-ai' / 'skills':
                     item['personal_source'] = True
                 elif source.parent.parts[-2:] == ('.claude', 'skills'):
                     item['project_source'] = True
@@ -1082,10 +1098,16 @@ class SkillLibrary:
 
     def install_local(self, directory, *, personal=False, alias=None, for_invocation=False, expected_entry_sha256=None,
                       rules_path=None):
+        directory = Path(directory).expanduser().absolute()
+        shared = self.install_directory
+        grouped = shared and directory.parent == shared.personal
+        if grouped:
+            if not shared.personal_group():
+                raise StateConflict('无效的个人 Skill 分组')
+            personal = True
         if rules_path is not None and not personal:
             raise StateConflict('此入口仅维护个人 Skill 的版本验收规则')
         rules = self._read_acceptance_rules(rules_path) if rules_path is not None else None
-        directory = Path(directory).expanduser().absolute()
         try:
             package = read_package(directory)
             metadata = package.document.metadata
@@ -1099,6 +1121,38 @@ class SkillLibrary:
                 raise StateConflict('Skill 入口已变化，请重新调用并确认导入。')
         source = {'kind': 'local', 'path': str(directory.resolve()), 'content_sha256': package.digest,
                   'license': metadata.get('license'), 'adapted': False}
+        if shared and personal:
+            with self.store.session() as db:
+                old = db.execute(f"""SELECT l.category,i.source FROM skill_library l
+                    LEFT JOIN skill_installations i ON i.rowid=({_DEFAULT_INSTALLATION_ROW})
+                    WHERE l.source_kind='local' AND l.source_locator=?""", (source['path'],)).fetchone()
+            if old and old['category'] != 'personal':
+                raise StateConflict('外部 Skill 请明确创建个人分支')
+            if grouped or old:
+                # Preserve already registered local identities and their frozen project versions.
+                if old and old['source']:
+                    prior = json.loads(old['source'])
+                    for key in ('origin', 'upstream_skill_id', 'upstream_version', 'upstream_source'):
+                        if key in prior:
+                            source[key] = prior[key]
+                if grouped and not old and alias is None and _SKILL_ALIAS.fullmatch(directory.name):
+                    alias = directory.name
+            else:
+                name = alias if alias is not None else metadata.get('name', directory.name)
+                if not isinstance(name, str) or not _SKILL_ALIAS.fullmatch(name):
+                    raise StateConflict('请指定有效的个人 Skill 别名')
+                target = str((shared.personal / name).resolve())
+                with self.store.session() as db:
+                    prior = db.execute(f"""SELECT i.digest FROM skill_library l JOIN skill_installations i
+                        ON i.rowid=({_DEFAULT_INSTALLATION_ROW}) WHERE l.source_kind='local' AND l.source_locator=?
+                        AND json_extract(i.source,'$.imported_from')=?""", (target, source['path'])).fetchone()
+
+                def register(path):
+                    managed = source | {'path': str(path.resolve()), 'imported_from': source['path']}
+                    return self._register(package, managed, managed['path'], name, category='personal',
+                                          alias=name, rules=rules)
+
+                return shared.publish_personal(name, package, register, previous=prior['digest'] if prior else None)
         return self._register(package, source, source['path'], directory.name,
                               category='personal' if personal else 'external', alias=alias, rules=rules)
 
@@ -1113,6 +1167,15 @@ class SkillLibrary:
                   'upstream_version': version, 'upstream_source': origin['source'],
                   'license': origin['source'].get('license'), 'content_sha256': package.digest,
                   'adapted': False}
+        if self.install_directory:
+            if not isinstance(alias, str) or not _SKILL_ALIAS.fullmatch(alias):
+                raise StateConflict('请指定有效的个人 Skill 别名')
+
+            def register(path):
+                managed = source | {'kind': 'local', 'origin': 'personal-fork', 'path': str(path.resolve())}
+                return self._register(package, managed, managed['path'], alias, category='personal', alias=alias)
+
+            return self.install_directory.publish_personal(alias, package, register)
         return self._register(package, source, json.dumps([version, alias]), alias,
                               category='personal', alias=alias)
 
@@ -1241,6 +1304,10 @@ class SkillLibrary:
                 os.replace(link, named)
 
     def _with_named_path(self, item):
+        if self.install_directory and item['category'] == 'personal' and item['source']['kind'] == 'local':
+            path = Path(item['source']['path'])
+            if path.parent == self.install_directory.personal:
+                return item | {'skill_path': str(path / 'SKILL.md')}
         if self.install_directory and (relative := item['source'].get('install_path')):
             return item | {'skill_path': str(self.install_directory.root / relative / 'SKILL.md')}
         named = Path(self.store.path).resolve().parent / 'skills' / item['alias']

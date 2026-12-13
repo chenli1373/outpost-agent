@@ -954,15 +954,33 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     def argument_hint(skill):
         return ' '.join(skill.get('argument-hint', '').translate(_TERMINAL_CONTROLS).split())[:120]
 
+    def skill_group(skill):
+        if skill.get('category') == 'personal':
+            return '个人技能'
+        if skill.get('category') == 'builtin':
+            return '产品内置'
+        if skill.get('scope') == 'project-source' or skill.get('project_source'):
+            return '项目技能'
+        if repo := skill.get('repository'):
+            return ' '.join(repo.translate(_TERMINAL_CONTROLS).split())
+        if skill.get('category') == 'external' or skill.get('scope') == 'local-source':
+            return '外部技能'
+        return ''
+
     def completion_label(skill):
-        details = (skill.get('description'), argument_hint(skill), skill.get('install_source'))
+        details = (skill_group(skill), '待导入' if skill.get('scope') in _SKILL_SOURCE_SCOPES else '',
+                   skill.get('description'), argument_hint(skill), skill.get('install_source'))
         cleaned = (' '.join(value.translate(_TERMINAL_CONTROLS).split()) for value in details if value)
         return ' · '.join(filter(None, cleaned))
 
     def skill_menu(choices):
         named_versions = {skill['version'] for alias, skill in choices.items()
                           if skill.get('storage_alias') and alias != skill['storage_alias']}
-        return ((alias, skill) for alias, skill in choices.items()
+        def order(pair):
+            group = skill_group(pair[1])
+            return ({'个人技能': 0, '项目技能': 1, '产品内置': 3}.get(group, 2), group)
+
+        return ((alias, skill) for alias, skill in sorted(choices.items(), key=order)
                 if alias != skill.get('storage_alias') or skill['version'] not in named_versions)
 
     def skill_choices(skills):
@@ -3478,6 +3496,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         continue
                     shown = set()
                     picker_rows = []
+                    previous_group = None
                     for alias, skill in skill_menu(skills):
                         if id(skill) in shown:
                             continue
@@ -3486,6 +3505,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         suffix = ' ' + hint if hint else ''
                         if skill.get('scope') in _SKILL_SOURCE_SCOPES:
                             install = ['install-skill', skill['directory']]
+                            if skill.get('category') == 'personal':
+                                install.append('--personal')
                             install_alias = source_install_alias(skill, alias, skills)
                             if 'install_alias' in skill or install_alias != skill['alias']:
                                 install.extend(('--alias', install_alias))
@@ -3503,12 +3524,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if source := skill.get('install_source'):
                             label += '  来源 ' + ' '.join(source.translate(_TERMINAL_CONTROLS).split())
                         label = label.translate(_TERMINAL_CONTROLS)
-                        if command == '/skills' and styled_chat and skill.get('scope') not in _SKILL_SOURCE_SCOPES:
+                        group = skill_group(skill)
+                        if command == '/skills' and styled_chat:
                             description = ' '.join(skill.get('description', '').translate(_TERMINAL_CONTROLS).split())
-                            picker_rows.append((alias, description))
+                            if skill.get('scope') in _SKILL_SOURCE_SCOPES:
+                                description = '待导入 · ' + description
+                            picker_rows.append((alias, description, group) if group else (alias, description))
                             if skill.get('source_entry_update'):
                                 print(label)
                         else:
+                            if group and previous_group != group:
+                                print(group)
+                            previous_group = group
                             print(label)
                     if command == '/skills' and styled_chat:
                         choice = composer.choose_skill(picker_rows)
@@ -3884,7 +3911,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         continue
                     if choice.get('scope') in _SKILL_SOURCE_SCOPES:
                         directory = choice['directory']
-                        print(f'首次调用将导入外部 Skill {directory}。'.translate(_TERMINAL_CONTROLS))
+                        personal = choice.get('category') == 'personal'
+                        origin = '个人' if personal else '外部'
+                        print(f'首次调用将导入{origin} Skill {directory}。'.translate(_TERMINAL_CONTROLS))
                         if input('确认导入并提交任务？[y/N] ').strip().lower() != 'y':
                             draft = prompt
                             continue
@@ -3894,6 +3923,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             continue
                         install_alias = source_install_alias(choice, alias, skills)
                         install_request = {'directory': directory, 'alias': install_alias, 'for_invocation': True}
+                        if personal:
+                            install_request['personal'] = True
                         if entry_sha256 := choice.get('entry_sha256'):
                             install_request['expected_entry_sha256'] = entry_sha256
                         next_skill_check = 0.0

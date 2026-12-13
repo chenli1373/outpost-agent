@@ -273,8 +273,8 @@ class GithubStars:
 
 class StarChanges:
     label = '公开仓库 Star 变化'
-    template = 'github-growth'
-    sampling_template = 'github-sampling'
+    template = 'github-star-tracker'
+    sampling_template = template
 
     def __init__(self, stars):
         self.stars = stars

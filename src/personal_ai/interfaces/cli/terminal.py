@@ -921,11 +921,31 @@ class Composer:
             overflow = height >= 4
             count = min(8, len(self.matches), max(1, height - (3 if overflow else 1)))
             start = max(0, self.index - count + 1)
+            # Headers take space, but never participate in keyboard navigation.
+            budget = max(1, height - (3 if overflow else 1))
+            def window_size(items):
+                groups = [item[3] if len(item) > 3 else '' for item in items]
+                return len(items) + sum(bool(g) and g != prev for g, prev in zip(groups, [''] + groups))
+
             visible = self.matches[start:start + count]
-            names = [candidate[1:].rstrip() for candidate, _, _ in visible]
+            while len(visible) > 1 and window_size(visible) > budget:
+                if start + len(visible) - 1 > self.index:
+                    visible.pop()
+                else:
+                    visible.pop(0)
+                    start += 1
+            count = len(visible)
+            names = [item[0][1:].rstrip() for item in visible]
             name_width = min(max(map(cell_len, names)), max(1, width * 7 // 10 - 4))
             rows = [Text('↑' if start else '')] if overflow and len(self.matches) > count else []
-            for index, (name, (_, _, description)) in enumerate(zip(names, visible), start):
+            previous_group = ''
+            for index, (name, (_, _, description, *origin)) in enumerate(zip(names, visible), start):
+                group = origin[0] if origin else ''
+                if group and group != previous_group and budget > 1:
+                    header = Text('  ' + group, 'bold dim')
+                    header.truncate(width, overflow='ellipsis')
+                    rows.append(header)
+                previous_group = group
                 chosen = index == self.index
                 row = Text('› ' if chosen else '  ', 'cli.command.selection' if chosen else '')
                 name_text = Text(name)
@@ -933,7 +953,7 @@ class Composer:
                 row.append(name_text)
                 if width - name_width >= 10:
                     row.append(' ' * (name_width - name_text.cell_len + 2))
-                    row.append('[Skill]' + (' ' + description if description else ''),
+                    row.append(description if group else '[Skill]' + (' ' + description if description else ''),
                                'not bold' if chosen else 'dim')
                 row.truncate(width, overflow='ellipsis', pad=chosen)
                 rows.append(row)
@@ -947,8 +967,8 @@ class Composer:
     def choose_skill(self, skills):
         def candidates(text):
             query = text.removeprefix('$').casefold()
-            return [(f'${alias} ', len(alias) + 2, description) for alias, description in skills
-                    if query in alias.casefold()]
+            return [(f'${alias} ', len(alias) + 2, description, *origin) for alias, description, *origin in skills
+                    if query in alias.casefold() or any(query in group.casefold() for group in origin)]
 
         self.skill_picker = True
         try:
