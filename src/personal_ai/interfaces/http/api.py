@@ -30,7 +30,8 @@ from ..wechat import WeChatConnector
 from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
-from ...application.calendar_tasks import CalendarTasks, WEEKLY_TITLE, next_weekly
+from ...application.scheduled_skills import ScheduledSkills
+from ...application.calendar_tasks import CalendarTasks, SHANGHAI
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -516,7 +517,18 @@ class RuntimeProjectReadScope(BaseModel):
     confirmed: Literal[True]
 
 
+class CalendarSkill(BaseModel):
+    alias: str = Field(min_length=1, max_length=128)
+    version: str = Field(min_length=1, max_length=256)
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    script: bool = Field(strict=True)
+    image: str | None = None
+
+
 class CalendarRequest(BaseModel):
+    daily_available: bool = Field(default=False, strict=True)
+    skill: CalendarSkill | None = None
+    after_plan: int | None = Field(default=None, strict=True, ge=1, le=999999999999)
     report_source: Literal['web', 'github_stars'] | None = None
     period_days: Literal[1, 7] = 7
     limit: int = Field(default=5, strict=True, ge=1, le=20)
@@ -1722,7 +1734,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             persona = PersonaStore(store, persona_file)
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
-                calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs")
+                calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs",
+                                               skills=ScheduledSkills(skill_library, sandbox))
 
                 def create_model_adapter(selected_runner, *, supports_tools=True):
                     return PiModelAdapter(selected_runner, reuse_session=True, authorize_dispatch=authorize_runtime_dispatch,
@@ -1941,18 +1954,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
                                asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
                                asyncio.create_task(dispatch_wechat_documents())]
-            collector = (asyncio.create_task(calendar_tasks.stars.collect(
-                calendar_tasks.github_authorized, calendar_tasks.samples_authorized,
-                calendar_tasks.legacy_collection_authorized))
-                         if calendar_tasks is not None else None)
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
             finally:
                 scheduler.cancel()
-                if collector is not None:
-                    collector.cancel()
-                    await asyncio.gather(collector, return_exceptions=True)
                 for job in wechat_jobs:
                     job.cancel()
                 if wechat_jobs:
@@ -1961,6 +1967,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     with suppress(asyncio.CancelledError):
                         await scheduler
                 finally:
+                    if calendar_tasks is not None:
+                        await calendar_tasks.close()
                     try:
                         if chat_job is not None:
                             chat_job.cancel()
@@ -2591,6 +2599,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def list_calendar():
             return require_calendar().list()
 
+        @app.get('/runtime/schedules/skill')
+        def preview_scheduled_skill(alias: str, script: bool = False):
+            return require_calendar().skills.resolve(alias, script)[0]
+
         @app.get('/runtime/schedules/github')
         def github_collection_status():
             calendar = require_calendar()
@@ -2656,6 +2668,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def create_calendar(request: CalendarRequest):
             local = require_calendar()
             excluded = {'creation_key', 'confirmed'}
+            if not request.daily_available:
+                excluded.add('daily_available')
+            if request.skill is None:
+                excluded.add('skill')
+            if request.after_plan is None:
+                excluded.add('after_plan')
             if request.report_source is None:
                 # Preserve idempotency for cards created before report sources were added.
                 excluded.update(('report_source', 'period_days', 'limit', 'wait_seconds'))
@@ -2678,21 +2696,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(422, '仓库计数任务不使用网页工具')
                 if request.wait_seconds >= request.window:
                     raise HTTPException(422, '资料等待时间须短于补跑窗口')
-            if request.github_stars and request.kind != 'weekly':
-                raise HTTPException(422, '仅技术周报可启用 GitHub 采集')
-            if request.kind == 'weekly':
-                planned = next_weekly(now)
-                if due_at is not None and due_at != planned:
-                    raise StateConflict('确认期间已跨过本期起点，请重新核对时间')
-                if request.window != 86400 or not request.network:
-                    raise HTTPException(422, '技术周报需确认公开联网与 24 小时补跑窗口')
-                due_at, repeat = planned, 7 * 86400
-            elif not request.text.strip() or due_at is None:
+            if request.kind == 'weekly' or request.github_stars:
+                raise HTTPException(422, '组合周报已停止新建，请分别创建普通计划。')
+            if not request.text.strip() or due_at is None:
                 raise HTTPException(422, '请提供任务内容和明确时间')
-            if due_at <= now or expiry.timestamp() <= due_at:
+            binding = request.skill.model_dump(exclude_none=True) if request.skill else None
+            script = binding and binding['script']
+            if binding:
+                if (request.kind != 'task' or request.report_source not in (None, 'web') or
+                        (script and (request.network or request.tool_calls or request.model_alias))):
+                    raise HTTPException(422, 'Skill 执行方式与任务授权不一致')
+                await asyncio.to_thread(local.skills.check, binding)
+            if request.daily_available:
+                midnight = datetime.now(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                if due_at != midnight or repeat != 86400 or request.window != 86400 or expiry.timestamp() <= now:
+                    raise HTTPException(422, '每天首次在线计划须从北京时间今天零点起算，请重新核对。')
+            elif due_at <= now or expiry.timestamp() <= due_at:
                 raise HTTPException(422, '首次执行必须晚于当前时间，授权须覆盖首次执行')
             selection = None
-            if request.kind == 'reminder':
+            if request.kind == 'reminder' or script:
                 if request.network or request.tool_calls:
                     raise HTTPException(422, '提醒计划无需联网或工具额度')
             else:
@@ -2703,8 +2725,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
             spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
-            spec.update(title=WEEKLY_TITLE if request.kind == 'weekly' else request.text.strip()[:80],
+            spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
+            if template := getattr(local.sources.get(request.report_source), 'template', None):
+                spec['transform'] = await asyncio.to_thread(local.skills.install_template, template)
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
             wake.set()
             return plan

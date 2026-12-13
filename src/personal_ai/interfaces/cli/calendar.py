@@ -3,9 +3,10 @@
 import re
 from datetime import datetime, timedelta
 from uuid import uuid4
+from urllib.parse import urlencode
 
-from ...application.github_stars import MAX_REQUESTS, PAGES
-from ...application.calendar_tasks import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
+from ...skills.scheduled.repository_counts import MAX_REQUESTS, PAGES
+from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
 
 
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
@@ -18,7 +19,8 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
 
-_REASONS = {'waiting_for_source': '等待本期数据采集',
+_REASONS = {'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
+            'skill_unavailable': '原 Skill 不再可用，请重新确认版本', 'waiting_for_source': '等待本期数据采集',
             'waiting_for_budget': '等待服务每日自动模型额度',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
             'window_elapsed': '已过补跑窗口', 'authorization_expired': '授权已过期',
@@ -29,6 +31,7 @@ _REASONS = {'waiting_for_source': '等待本期数据采集',
 
 
 _NUMBER = r'(?:[0-9]{1,4}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
+_DAILY = re.compile(r'^(?:请)?每天(?:第一次|首次)?(?:开机|启动|打开)(?:\s*Outpost)?\s*(?:后|时)[，, ]*(提醒我|帮我)\s*(\S.*)$', re.I)
 _RELATIVE = re.compile(rf'^(?:请)?({_NUMBER})\s*(秒|分钟|小时)后[，, ]*(提醒我|帮我)\s*(\S.*)$')
 _CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|每天|每周[一二三四五六日天])\s*'
                     rf'(早上|上午|下午|晚上)?\s*({_NUMBER})(?:点(半|\d{{1,2}}分?)?|[:：](\d{{2}}))'
@@ -96,7 +99,7 @@ def calendar_intent(text):
         return 'github'
     if text in ('查看定时任务额度', '查看自动任务额度'):
         return 'budget'
-    if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text):
+    if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text) or _DAILY.fullmatch(text):
         return text
     if text in ('查看定时任务', '我的定时任务', '列出定时任务'):
         return ''
@@ -130,7 +133,6 @@ def _due(match, now):
 
 
 def _preview(call_api, due, display):
-    from urllib.parse import urlencode
     info = call_api('/runtime/schedules/weekly-preview?' + urlencode({'due': due.isoformat()}))
     display(f"统计 {info['first'][:10]} 00:00 至 {info['end'][:10]} 00:00（北京时间，不含结束时刻）")
     coverage = '；'.join(info['problems']) or f"两端可核对 {info['coverage']} 个仓库"
@@ -199,6 +201,12 @@ def show_calendar(call_api, request, *, display, confirm):
         for plan in plans:
             due = _time(plan['due']) if plan['due'] is not None else '无下一期'
             display(f"#{plan['id']} {plan['spec']['title']} · {_STATES[plan['state']]} · {due}")
+            if plan['spec'].get('daily_available'):
+                display('  每天首次在线时执行')
+            if skill := plan['spec'].get('skill') or plan['spec'].get('transform'):
+                display(f"  Skill · {skill['alias']} · {skill['digest'][:12]} · " + ('断网脚本' if skill['script'] else '模型'))
+            if parent := plan['spec'].get('after_plan'):
+                display(f'  等待同日计划 #{parent} 完成')
             if source := plan['spec'].get('report_source'):
                 display('  本地报告 · ' + ('公开网页' if source == 'web' else 'GitHub 公开仓库计数'))
             if plan['spec']['kind'] == 'weekly':
@@ -305,6 +313,10 @@ def show_calendar(call_api, request, *, display, confirm):
     if request in ('weekly', '创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
         display('请分别创建计划，例如「每周一上午11点前给我生成 GitHub 周报」和「每周一上午9点帮我联网整理 AI 技术周报」。')
         return
+    elif match := _DAILY.fullmatch(request):
+        due, repeat = now.replace(hour=0, minute=0, second=0, microsecond=0), 86400
+        kind = 'reminder' if match[1] == '提醒我' else 'task'
+        text = match[2].strip()
     elif match := _RELATIVE.fullmatch(request):
         seconds = _number(match[1]) * {'秒': 1, '分钟': 60, '小时': 3600}[match[2]]
         due, repeat = now + timedelta(seconds=seconds), None
@@ -317,7 +329,8 @@ def show_calendar(call_api, request, *, display, confirm):
     else:
         display(HELP)
         return
-    if due <= now:
+    daily = bool(_DAILY.fullmatch(request))
+    if due <= now and not daily:
         display('这个时间已经过去，请重新指定。')
         return
     deadline = None
@@ -331,13 +344,29 @@ def show_calendar(call_api, request, *, display, confirm):
     if kind == 'task' and re.search(r'github\s*[与和、&+]\s*ai\s*(?:技术)?周报', text, re.I):
         display('请分别创建 GitHub 和 AI 两份计划，以便独立授权和交付。')
         return
-    options = _report_options(text) if kind == 'task' else None
+    extra = {'daily_available': True} if daily else {}
+    if match := re.fullmatch(r'(?:等|等待)(?:计划|定时任务)\s*[#＃]?(\d{1,12})\s*完成后[，, ]*(.+)', text):
+        extra['after_plan'] = int(match[1])
+        text = match[2]
+    script = False
+    if kind == 'task' and (match := re.fullmatch(
+            r'(?:使用|用|调用)?\s*(?:(脚本|技能|Skill)\s*\$?|\$)([a-z0-9][a-z0-9_-]{0,99})[，, ]+(.+)', text, re.I)):
+        script = match[1] == '脚本'
+        extra['skill'] = call_api(path + '/skill?' + urlencode({'alias': match[2], 'script': script}))
+        text = match[3].strip()
+    elif kind == 'task' and re.search(r'\$[a-zA-Z_]|^(?:用|使用|调用)(?:技能|脚本|Skill)\s*[a-zA-Z]', text):
+        display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
+        return
+    options = _report_options(text) if kind == 'task' and not script else None
+    if extra.get('skill') and options and options['report_source'] != 'web':
+        display('此数据源已有独立处理流程，请单独创建计划。')
+        return
     if options:
         options['period_days'] = 1 if '日报' in text or (repeat == 86400 and '周报' not in text) else 7
         if deadline and 'wait_seconds' in options:
             options['wait_seconds'] = max(0, int((deadline - due).total_seconds()) - 600)
     alias = None
-    if kind != 'reminder':
+    if kind != 'reminder' and not script:
         model = call_api('/runtime/models').get('current') or {}
         alias = model.get('alias')
         if not alias:
@@ -345,13 +374,24 @@ def show_calendar(call_api, request, *, display, confirm):
             return
     expires = due + timedelta(days=30 if repeat else 1)
     network = bool(options and options['report_source'] == 'web')
-    window = 86400 if options else 3600
+    window = 86400 if options or daily else 3600
     model_calls = 8 if network else 2
     tool_calls = 8 if network else 0
     display(f'定时任务确认 · {text}')
-    display(f'首次 {due.isoformat(timespec="seconds")} · Asia/Shanghai · '
-            + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
+    if daily:
+        display('确认后执行今天这期。以后每天北京时间零点起，Outpost 首次在线时执行一次，整天离线则跳过。')
+    else:
+        display(f'首次 {due.isoformat(timespec="seconds")} · Asia/Shanghai · '
+                + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
     display(f'有效至 {expires.isoformat(timespec="seconds")} · 补跑窗口 {window // 3600} 小时 · 本机留存')
+    if parent := extra.get('after_plan'):
+        display(f'等待北京时间同日计划 #{parent} 成功，超出补跑窗口则跳过，不读取前置任务内容。')
+    if binding := extra.get('skill'):
+        display(f"固定已安装 Skill · {binding['alias']} · {binding['digest'][:12]}")
+        if script:
+            display('断网沙箱运行 scripts/schedule.cjs，读取任务要求和本计划上期状态，保存新状态和本地报告。无需模型，取消计划时清除状态。')
+        else:
+            display('向模型提供此版本的 Skill 正文和任务要求，不执行包内脚本。')
     if alias:
         display(f'模型 {alias} · 每期最多 {model_calls} 次模型调用、{tool_calls} 次联网调用、300 秒')
         _budget(call_api, display)
@@ -362,19 +402,20 @@ def show_calendar(call_api, request, *, display, confirm):
         if network:
             display('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
         else:
+            display('绑定 github-growth Skill，断网沙箱计算排名，首次使用保存本地版本。')
             display("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
             display(f"与 {options['period_days']} 天前的实际计数比较，取净增长前 {options['limit']} 名，最多等 {options['wait_seconds']} 秒。")
             if options['period_days'] == 7:
                 display('缺少七天前的可比数据时，依次尝试八天前、六天前的快照。')
             display('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
-    else:
+    elif 'skill' not in extra:
         display('资料与工具范围 无')
     if not confirm():
         return
     plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
                     'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
-                    'network': network, **(options or {}),
+                    'network': network, **extra, **(options or {}),
                     'creation_key': uuid4().hex, 'confirmed': True})
     display(f"计划 #{plan['id']} 已保存。")
 
