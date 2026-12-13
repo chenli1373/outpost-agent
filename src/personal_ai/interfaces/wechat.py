@@ -13,6 +13,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from . import wechat_inbox
+from ..domain.questions import model_question
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
@@ -437,12 +438,13 @@ class WeChatConnector:
                     result += '\n请核对附件，然后另发一条消息说明如何处理。'
                 db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (result, item['id']))
                 return WeChatReceipt(event.message_id, 'notice')
-            if daily and not event.transcribed and not event.quotes and not event.intake_notice and not attachment:
-                answer = self._work_answer(db, item)
+            if not event.transcribed and not event.quotes and not event.intake_notice and not attachment:
+                answer = self._question_answer(db, item)
                 if answer is True:
                     return WeChatReceipt(event.message_id, 'queued')
                 if answer:
-                    db.execute("UPDATE wechat_private_inputs SET status='daily_reply',text=? WHERE id=?", (answer, item['id']))
+                    db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?',
+                               ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
             if not event.transcribed and self._approval_control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
@@ -729,7 +731,7 @@ class WeChatConnector:
         return None
 
     @staticmethod
-    def _work_answer(db, item):
+    def _question_answer(db, item):
         previous = db.execute('''SELECT i.id, i.work_question, i.selection, o.status FROM wechat_private_inputs i
             LEFT JOIN wechat_private_outbox o ON o.input_id=i.id
             WHERE i.generation=? AND i.id<? ORDER BY i.id DESC LIMIT 1''', (item['generation'], item['id'])).fetchone()
@@ -743,12 +745,18 @@ class WeChatConnector:
         answer = normalize('NFKC', item['text']).strip().rstrip('。！!')
         if answer in ('取消', '算了', '都不是', '不选了'):
             return '已取消选择。可以直接告诉我新的要求。'
-        choices = menu['works']
         number = re.fullmatch(r'(?:选|选择|就选)?\s*第?\s*([1-9]\d?|[一二三四五六七八九])\s*(?:个|项)?(?:[，,：: ]+(.{1,4000}))?', answer, re.S)
-        note = ''
         if number:
             value = number[1]
             index = int(value) if value.isdigit() else '零一二三四五六七八九'.index(value)
+        if 'option_count' in menu:
+            # 保留用户原话，选项内容不作为用户命令重新提交。
+            if menu['option_count'] and number and index > menu['option_count']:
+                return '没有这个选项，可以直接说你的要求。'
+            return None
+        choices = menu['works']
+        note = ''
+        if number:
             if index > len(choices):
                 return '列表里没有这个编号，请重新发送刚才的问题。'
             chosen = choices[index-1]
@@ -1316,6 +1324,7 @@ class WeChatConnector:
                 if kind == 'tool':
                     key += f":{row['tool_id']}:{row['phase']}"
                 client_id = sha256(key.encode()).hexdigest()[:32]
+                question = None
                 if kind == 'queue':
                     text = f"已排队 · {row['title']}。这条消息会在轮到它时处理。"
                 elif kind == 'approval':
@@ -1327,6 +1336,12 @@ class WeChatConnector:
                 else:
                     label = f"[{row['title']} · 任务 #{row['task_id']}]\n" if row['reply'] else ''
                     text = label + (row['reply'] or row['text'])
+                    if not row['work_question'] and (row['reply'] or row['status'] == 'daily_reply'
+                            or row['selection'] == 'proactive' and text.startswith('[主动聊天]\n')):
+                        question = model_question(row['reply'] or text.removeprefix('[主动聊天]\n'))
+                        if question:
+                            hint = '回复编号，也可以直接说新的要求' if question.choices else '直接回复你的回答'
+                            text += f'\n\n{hint}。5 分钟内回复“取消”可退出。'
                     if not text and row['finish_status']:
                         detail = {
                             'failed': '本轮执行失败', 'blocked': '本轮执行受阻', 'cancelled': '本轮已取消',
@@ -1373,6 +1388,10 @@ class WeChatConnector:
                             db.execute('UPDATE wechat_tool_notices SET status=? WHERE input_id=? AND tool_id=? AND phase=?',
                                        (status, row['id'], row['tool_id'], row['phase']))
                         else:
+                            if status == 'sent' and question:
+                                menu = {'option_count': len(question.choices), 'expires': time() + _FOLLOWUP_SECONDS}
+                                db.execute('UPDATE wechat_private_inputs SET work_question=? WHERE id=?',
+                                           (json.dumps(menu), row['id']))
                             db.execute('UPDATE wechat_private_outbox SET status=?,provider_id=? WHERE input_id=?',
                                        (status, provider_id, row['id']))
             while report := self._claim_report():

@@ -1424,6 +1424,7 @@ class Composer:
         if height >= 7:
             lines.append(Text(inset + '问题 1/1（1 个待回答）', style=muted))
         prompt = surface + console.get_style('cli.report.mark')
+        freeform = len(options) == 1
         replacement = selected == len(options) - 1
         lines.append(Text(inset + question, style=prompt, overflow='ellipsis'))
         show_notes = writing or bool(self.text)
@@ -1434,7 +1435,7 @@ class Composer:
         count = max(1, min(len(options), height - len(lines) - 1 - 2 * spacing - 3 * show_notes))
         first = min(max(0, selected - count + 1), len(options) - count)
         col = min(max(cell_len(name) for name, _ in options) + 7, max(8, inner * 3 // 5))
-        for index in range(first, first + count):
+        for index in range(first, first + (0 if freeform else count)):
             name, detail = options[index]
             focused = index == selected
             style = selected_style if focused else surface
@@ -1453,6 +1454,8 @@ class Composer:
             visible = chop_cells(left, available)[-1] if left else ''
             line = Text(inset + '› ', style=surface)
             placeholder = '输入新的要求，按 Enter 发送' if replacement else '输入补充要求'
+            if freeform:
+                placeholder = '输入回答，按 Enter 发送'
             line.append(visible + text[self.cursor:] if text else placeholder, style=surface if text else muted)
             lines.extend([blank, line, blank])
             if writing:
@@ -1460,7 +1463,9 @@ class Composer:
         elif spacing:
             lines.append(blank)
         hint = 'Tab 返回选项 | Enter 提交 | Esc 取消' if writing else '↑↓ 选择 | Tab 补充要求 | Enter 提交 | Esc 取消'
-        if replacement and writing:
+        if freeform:
+            hint = 'Enter 发送 | Esc 取消'
+        elif replacement and writing:
             hint = 'Enter 发送 | ↑↓ 切换选项 | Esc 取消'
         lines.append(Text(inset + hint, style=muted, overflow='ellipsis'))
         if spacing:
@@ -1468,7 +1473,7 @@ class Composer:
         self.drawn_size = size
         self.draw_bottom(size, lines[-height:], cursor=cursor)
 
-    def ask_work(self, question, choices, selected=0):
+    def ask_question(self, question, choices, selected=0):
         options = [*choices, ('都不是', '直接输入新的要求')]
         drafts = {}
         writing = selected == len(choices)

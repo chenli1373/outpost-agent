@@ -24,6 +24,7 @@ from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
 from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url
 from ...capabilities.registry import PI_TOOL_BINDINGS
+from ...domain.questions import model_question
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
@@ -447,6 +448,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print(f'你 > {content}' if user else content)
         if interrupted:
             print('以上为未完成的输出。')
+
+    def offer_question(content, pending):
+        if not styled_chat or pending or draft:
+            return
+        question = model_question(content.translate(_TERMINAL_CONTROLS))
+        if question and (answer := composer.ask_question(question.title, question.choices)):
+            pending.append(question.answer(*answer))
 
     def display_history_message(message):
         display_message(message['content'], user=message['role'] == 'user',
@@ -881,8 +889,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
     def open_proactive(session_id=None):
         nonlocal draft, watch_proactive
+        unread = proactive_unread
         if session_id is None:
-            session_id = call_api('/proactive-chat/session')['id']
+            entry = call_api('/proactive-chat/session')
+            session_id = entry['id']
+            unread = entry.get('unread', unread)
         if session_id is None:
             print('主动聊天尚未开启。')
             return
@@ -901,6 +912,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             if last_proactive is not None:
                 call_api(f"{path}/read/{last_proactive['id']}", method='PUT')
             pending = deque()
+            if last_proactive and history[-1] == last_proactive and unread:
+                offer_question(last_proactive['content'], pending)
             while True:
                 if pending:
                     text = pending.popleft()
@@ -937,6 +950,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         display_history_message(message)
                         if duration is not None:
                             composer.turn_duration(format_turn_duration(duration))
+                        offer_question(message['content'], pending)
                         break
         finally:
             draft, composer.status, composer.session_status, composer.history, watch_proactive, composer.activity = saved
@@ -2143,6 +2157,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             display_message('已保存：\n' + '\n'.join(f'- {path}' for path in files))
                         if (duration := task.get('turn_duration_seconds')) is not None:
                             composer.turn_duration(format_turn_duration(duration))
+                        if not _followup_options(task):
+                            offer_question(result, queue)
                     else:
                         print((result[len(streamed):] if result.startswith(streamed) else result).translate(_TERMINAL_CONTROLS))
                         if unified_inbox and files:
@@ -4327,7 +4343,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         (' · 推荐' if row['number'] == question['suggested'] else '')) for row in works]
                             title = '你说的是哪件事？'
                             if styled_chat:
-                                answer = composer.ask_work(title, choices)
+                                answer = composer.ask_question(title, choices)
                             else:
                                 print(title)
                                 for number, (name, detail) in enumerate(choices, 1):
@@ -4369,6 +4385,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     print('对话较长，早期内容将按需选取。可以直接说“换个新会话继续”。')
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
+                                offer_question(reply['content'], daily_queue)
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))

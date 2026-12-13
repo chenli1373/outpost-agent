@@ -36,6 +36,7 @@ from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
 from ...runtime.office import OfficeInputs, freeze_delivery, input_name, material_paths
 from ...runtime.context.summary import SUMMARY_PREFIX
+from ...domain.questions import QUESTION_GUIDE
 from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
 from ...runtime.hooks import emit_compaction_hook, emit_observation, observe_tool_batch, record_auto_compaction_block
@@ -495,6 +496,8 @@ class PiModelAdapter:
         return self._can_request_network('web_search')
 
     def _with_tool_permissions(self, prompt):
+        if self._permission is not None and not self._permission.unattended:
+            prompt = QUESTION_GUIDE + prompt
         if not self._active_tools:
             return prompt
         permission = self._permission

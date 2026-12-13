@@ -10,6 +10,7 @@ import logging
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
+from ..domain.questions import QUESTION_GUIDE
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
 from ..personalization.memory import canonical_memory_kind
@@ -52,6 +53,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        if work_routes is not None and isinstance(runner, PiRunner) else
                        ('这里是主动聊天。可以聊工作感受。用户要求执行任务时，提示回总会话重新发送。'
                         if proactive_session else '用户提出任务时说明应通过正式任务入口办理。'))
+        if source == 'reply':
+            instruction += QUESTION_GUIDE
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
                    '不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当成环境观察。'
                    '不联网、不读取文件、不执行命令。' + action_rule +
