@@ -253,7 +253,27 @@ class ProactiveChatRecords(WorkContext):
                 work_dreams.touch(db, session_id, number)
             if work_changes is not None:
                 work_changes.extend(changes)
+        elif work_selection and not proactive_session:
+            plan = work_items.recall_plan(db, session_id, work_selection.get('original', content), appended=True, shared=True)
+            if (not plan or plan['stamp'] != work_selection['stamp'] or
+                    work_selection['number'] not in {item['number'] for item in plan['works']}):
+                raise StateConflict('工作清单已变化，请重新提问。')
+            db.execute('INSERT INTO daily_shared_questions VALUES (?,?)', (message_id, work_selection['number']))
         return message_id
+
+    def shared_history(self, session_id, history):
+        # 手机选中的问题只读取共享会话中的原话，不读取电脑的接续摘要、资料或记忆。
+        with self.store.session() as db:
+            question = db.execute('SELECT number FROM daily_shared_questions WHERE message=?', (history[-1]['id'],)).fetchone()
+            if not question:
+                return history
+            rows = db.execute("""SELECT m.id,m.role,m.source,substr(m.content,coalesce(s.start,0)+1) AS content
+                FROM daily_chat_messages m JOIN daily_work_members w ON w.message=m.id
+                LEFT JOIN daily_work_segments s ON s.message=m.id
+                LEFT JOIN daily_work_changes c ON c.message=m.id AND c.owner=m.session_id
+                WHERE m.session_id=? AND w.number=? AND m.source IN ('user','reply') AND c.message IS NULL
+                ORDER BY m.id DESC LIMIT 63""", (session_id, question[0]))
+            return list(reversed([dict(row) for row in rows])) + history[-1:]
 
     @staticmethod
     def _ready(row, now, count):

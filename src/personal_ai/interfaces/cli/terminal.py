@@ -1412,6 +1412,112 @@ class Composer:
             title.append('  ·  可滚动', style='dim')
         return [title, *lines[offset:offset + visible]]
 
+    def render_question(self, size, question, options, selected, writing):
+        width = max(1, size.columns - 1)
+        height = max(1, size.lines - 1)
+        console, _, (surface, _) = self.transcript_console(width)
+        muted = surface + Style(dim=True)
+        selected_style = console.get_style('cli.command.selection')
+        inset = '  ' if width >= 20 else ''
+        inner = max(1, width - 2 * len(inset))
+        lines = []
+        if height >= 7:
+            lines.append(Text(inset + '问题 1/1（1 个待回答）', style=muted))
+        prompt = surface + console.get_style('cli.report.mark')
+        replacement = selected == len(options) - 1
+        lines.append(Text(inset + question, style=prompt, overflow='ellipsis'))
+        show_notes = writing or bool(self.text)
+        spacing = height >= len(options) + 7 + 3 * show_notes
+        blank = Text(' ', style=surface)
+        if spacing:
+            lines = [blank, *lines, blank]
+        count = max(1, min(len(options), height - len(lines) - 1 - 2 * spacing - 3 * show_notes))
+        first = min(max(0, selected - count + 1), len(options) - count)
+        col = min(max(cell_len(name) for name, _ in options) + 7, max(8, inner * 3 // 5))
+        for index in range(first, first + count):
+            name, detail = options[index]
+            focused = index == selected
+            style = selected_style if focused else surface
+            label = Text(f"{'›' if focused else ' '} {index+1}. {name}", style=style)
+            if inner >= 32:
+                label.truncate(col-2, overflow='ellipsis')
+                label.append(' ' * (col-label.cell_len) + detail, style=style if focused else muted)
+            label.truncate(inner, overflow='ellipsis', pad=True)
+            lines.append(Text(inset, style=surface).append_text(label))
+        cursor = None
+        if show_notes:
+            # Keep the caret in view, even on narrow terminals with wide characters.
+            available = max(1, inner - 3)
+            text = self.text.replace('\n', '↵').replace('\t', ' ')
+            left = text[:self.cursor]
+            visible = chop_cells(left, available)[-1] if left else ''
+            line = Text(inset + '› ', style=surface)
+            placeholder = '输入新的要求，按 Enter 发送' if replacement else '输入补充要求'
+            line.append(visible + text[self.cursor:] if text else placeholder, style=surface if text else muted)
+            lines.extend([blank, line, blank])
+            if writing:
+                cursor = (max(1, size.lines - 2 - int(spacing)), min(width, len(inset)+3+cell_len(visible)))
+        elif spacing:
+            lines.append(blank)
+        hint = 'Tab 返回选项 | Enter 提交 | Esc 取消' if writing else '↑↓ 选择 | Tab 补充要求 | Enter 提交 | Esc 取消'
+        if replacement and writing:
+            hint = 'Enter 发送 | ↑↓ 切换选项 | Esc 取消'
+        lines.append(Text(inset + hint, style=muted, overflow='ellipsis'))
+        if spacing:
+            lines.append(blank)
+        self.drawn_size = size
+        self.draw_bottom(size, lines[-height:], cursor=cursor)
+
+    def ask_work(self, question, choices, selected=0):
+        options = [*choices, ('都不是', '直接输入新的要求')]
+        drafts = {}
+        writing = selected == len(choices)
+        saved, position = self.snapshot(), self.cursor
+        self.reset()
+        with self.active():
+            try:
+                while True:
+                    if not self.pasting:
+                        self.render_question(self.size(), question, options, selected, writing)
+                    key = self.key(0.5)
+                    if key is None:
+                        if self.on_idle and not self.pasting:
+                            self.on_idle()
+                        continue
+                    if self.pasting or key in ('paste_start', 'paste_end', 'paste_text'):
+                        writing = True
+                        if key == 'paste_text' and not self.pasting:
+                            self.paste_clipboard(image=False)
+                        else:
+                            self.edit(key)
+                    elif key in ('escape', 'eof'):
+                        return None
+                    elif key == 'tab':
+                        writing = selected == len(choices) or not writing
+                    elif key == 'enter':
+                        if selected != len(choices) or self.text.strip():
+                            return selected, self.text.strip()
+                    elif key in ('up', 'down') or (
+                        isinstance(key, tuple) and not writing and key[1] in tuple('123456789')
+                        and int(key[1]) <= len(options)
+                    ):
+                        drafts[selected] = self.snapshot(), self.cursor
+                        if isinstance(key, tuple):
+                            selected = int(key[1]) - 1
+                        else:
+                            selected = (selected + (1 if key == 'down' else -1)) % len(options)
+                        text, offset = drafts.get(selected, ('', 0))
+                        self.reset(text)
+                        self.cursor = offset
+                        writing = selected == len(choices) or bool(text)
+                    elif isinstance(key, tuple) or key in ('left', 'right', 'backspace', 'delete', 'clear', 'clear_tail'):
+                        writing = True
+                        self.edit(key)
+            finally:
+                self.clear()
+                self.reset(saved)
+                self.cursor = position
+
     def choose(self, label, options, selected, *, details=(), numbered=False, shortcuts=None):
         if not options:
             return None

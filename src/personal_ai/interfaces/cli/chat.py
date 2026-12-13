@@ -4323,17 +4323,33 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         result, duration = request_daily_reply(body, queue=daily_queue)
                         if question := result.get('work_question'):
                             works = question['works']
-                            labels = []
-                            for work in works:
-                                hint = ' · 可能是这项' if work['number'] == question['suggested'] else ''
-                                labels.append(f"{work['title']} · {work['state']}{hint}".translate(_TERMINAL_CONTROLS))
-                            index = permission_menu('你说的是哪件事？选好后我会接着处理刚才那句话。', labels + ['都不是，返回修改'])
-                            if index is None or index == len(works):
+                            choices = [(row['title'].translate(_TERMINAL_CONTROLS), row['state'] +
+                                        (' · 推荐' if row['number'] == question['suggested'] else '')) for row in works]
+                            title = '你说的是哪件事？'
+                            if styled_chat:
+                                answer = composer.ask_work(title, choices)
+                            else:
+                                print(title)
+                                for number, (name, detail) in enumerate(choices, 1):
+                                    print(f'{number}. {name} · {detail}')
+                                value = input('输入编号，可在后面补充要求；也可以直接输入新的要求，回车取消 › ').strip()
+                                match = re.fullmatch(r'([1-9]\d{0,3})(?:\s+(.+))?', value)
+                                answer = (len(works), value) if value else None
+                                if match and int(match[1]) <= len(works):
+                                    answer = int(match[1]) - 1, match[2] or ''
+                            if not answer or answer[0] > len(works) or (answer[0] == len(works) and not answer[1]):
                                 draft = merge_drafts(submitted_draft, *daily_queue, draft)
                                 daily_queue.clear()
-                                print('没有切换工作，这句话还没发送。')
+                                print('没有切换工作，已保留原话。')
                                 continue
-                            body['work_selection'] = {'stamp': question['stamp'], 'number': works[index]['number']}
+                            index, note = answer
+                            if index == len(works):
+                                # A replacement follows the ordinary input path, including any further clarification.
+                                routed_input, routed_images = note, input_images
+                                continue
+                            body['work_selection'] = {'stamp': question['stamp'], 'number': works[index]['number'], 'note': note}
+                            if note:
+                                prompt = user_input = prompt + '\n补充要求：' + note
                             result, duration = request_daily_reply(body, queue=daily_queue)
                         if changes := result.get('work_changes'):
                             notice = '  ·  '.join(f"{row['title']}（{row['state']}）" for row in changes)

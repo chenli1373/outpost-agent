@@ -62,6 +62,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         work = []
         if history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model)
+        elif history and session_id is not None and not proactive_session:
+            history = records.shared_history(session_id, history)
         memories = []
         if memory is not None and memory.sharing('daily-chat', memory_model):
             try:

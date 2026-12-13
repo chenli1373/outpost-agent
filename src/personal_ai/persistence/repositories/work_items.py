@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS daily_work_members (
     message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
     number INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS daily_shared_questions (
+    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS daily_work_standalone (
     owner INTEGER, number INTEGER, PRIMARY KEY(owner,number),
     FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
@@ -202,7 +206,7 @@ def archive_accepted(db, owner):
             update(db, owner, 'finish', number=row['number'])
 
 
-def recall_plan(db, owner, text, *, appended=False):
+def recall_plan(db, owner, text, *, appended=False, shared=False):
     target = recall_target(text)
     if target is None or not owner:
         return None
@@ -210,6 +214,12 @@ def recall_plan(db, owner, text, *, appended=False):
     if turn and turn.action:
         return None
     works = listing(db, owner)
+    if shared:
+        # 微信只能看到共享会话本身已经讨论过的工作，避免跨接续来源泄露标题。
+        visible = {row[0] for row in db.execute("""SELECT DISTINCT w.number FROM daily_work_members w
+            JOIN daily_chat_messages m ON m.id=w.message JOIN daily_work_items i ON i.number=w.number
+            WHERE m.session_id=? AND i.owner=? AND i.origin=? AND m.role='user'""", (owner, owner, owner))}
+        works = [item for item in works if item['number'] in visible]
     if not works or (works[0]['state'] == '当前' and (not target or len(works) == 1)):
         return None
     exact = [item for item in works if title_key(item['title']) == target]
@@ -220,7 +230,7 @@ def recall_plan(db, owner, text, *, appended=False):
         return None
     options = matches or works[:8]
     # 确认只适用于原话及当前会话的这一版工作清单。
-    revision = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+    revision = db.execute('SELECT count(*) FROM daily_chat_messages WHERE session_id=?', (owner,)).fetchone()[0]
     stamp = sha256(repr((owner, revision - int(appended), text, works)).encode()).hexdigest()
     return {'owner': owner, 'stamp': stamp, 'semantic': semantic,
             'automatic': len(matches) == 1 and bool(exact) and len(target) > 1,
@@ -228,7 +238,7 @@ def recall_plan(db, owner, text, *, appended=False):
 
 
 def select_recall(db, owner, text, selection):
-    plan = recall_plan(db, owner, text, appended=True)
+    plan = recall_plan(db, owner, selection.get('original', text), appended=True)
     if (not plan or plan['stamp'] != selection['stamp']
             or selection['number'] not in {row['number'] for row in plan['works']}):
         raise StateConflict('工作清单或消息已更新，请重新发送这句话。')

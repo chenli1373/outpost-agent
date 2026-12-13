@@ -475,6 +475,7 @@ class DailyChatSessionChange(BaseModel):
 
 
 class WorkSelection(BaseModel):
+    note: str = Field(default='', max_length=4000)
     stamp: str = Field(pattern=r'^[0-9a-f]{64}$')
     number: int = Field(gt=0, le=2**63-1, strict=True)
 
@@ -4339,12 +4340,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_wechat_proactive(text, generation):
         return await reply_wechat_chat(text, generation)
 
-    async def reply_wechat_main(text, generation, session_id):
-        return await reply_wechat_chat(text, generation, session_id=session_id)
+    async def reply_wechat_main(text, generation, session_id, *, selection=None):
+        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection)
 
-    async def reply_wechat_chat(text, generation, *, session_id=None):
+    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None):
         try:
-            result = await reply_daily_chat(DailyChatPrompt(prompt=text), wechat_generation=generation, session_id=session_id)
+            result = await reply_daily_chat(DailyChatPrompt(prompt=text, work_selection=selection),
+                                            wechat_generation=generation, session_id=session_id)
+            if 'work_question' in result:
+                return result
         except HTTPException as error:
             raise StateConflict('微信聊天回复失败') from error
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
@@ -4382,19 +4386,28 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             selection = request.work_selection.model_dump() if request.work_selection else None
-            if selection and (wechat_generation is not None or is_proactive):
+            if selection and is_proactive:
                 raise StateConflict('请在电脑总会话中选择工作。')
-            if not selection and not is_proactive and wechat_generation is None:
+            if not selection and not is_proactive:
                 with store.session() as db:
-                    plan = work_items.recall_plan(db, proactive._current(db), request.prompt)
+                    plan = work_items.recall_plan(db, session_id or proactive._current(db), request.prompt,
+                                                  shared=session_id is not None)
                 if plan and plan['automatic']:
                     selection = {'number': plan['works'][0]['number'], 'stamp': plan['stamp']}
                 elif plan:
-                    async with auxiliary:
-                        suggested = await recommend(proactive, plan, request.prompt, resolve_daily_model, context_budget)
+                    suggested = None
+                    if session_id is None:
+                        async with auxiliary:
+                            suggested = await recommend(proactive, plan, request.prompt, resolve_daily_model, context_budget)
                     return {'work_question': {'works': plan['works'], 'stamp': plan['stamp'], 'suggested': suggested}}
+            content = request.prompt
+            if selection and (note := selection.get('note', '').strip()):
+                content += '\n补充要求：' + note
+                selection['original'] = request.prompt
+                if len(content) > 100000:
+                    raise StateConflict('补充后的消息过长，请缩短后重试。')
             work_changes = proactive.user_activity(
-                content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
+                content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection)
             work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None

@@ -173,6 +173,9 @@ class WeChatConnector:
                 db.execute('ALTER TABLE wechat_document_questions ADD COLUMN material_id INTEGER')
             if 'attachment_hint' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN attachment_hint TEXT')
+            if 'work_question' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN work_question TEXT')
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN work_answer TEXT')
             if 'session_choices' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN session_choices TEXT')
             if 'queue_notice' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
@@ -234,6 +237,7 @@ class WeChatConnector:
                 for row in db.execute("""SELECT i.id FROM wechat_private_inputs i JOIN wechat_private_binding b
                         ON b.generation=i.generation WHERE b.active=1 AND i.status='queued'""").fetchall():
                     self.runtime.inputs.release_external(db, f"wechat:{row['id']}")
+                db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE work_question IS NOT NULL')
                 changed = db.execute('UPDATE wechat_private_binding SET active=0 WHERE active=1').rowcount
             return bool(changed)
 
@@ -315,6 +319,8 @@ class WeChatConnector:
                 binding = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
                 if binding is None:
                     raise StateConflict('请先连接微信')
+                db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE generation=? AND work_question IS NOT NULL',
+                           (binding['generation'],))
                 selection = f'daily:{session_id}' if session_id is not None else 'main'
                 db.execute('''UPDATE wechat_private_inputs SET status='notice',text='总会话共享已变更，请重新发送。'
                     WHERE generation=? AND selection LIKE 'daily:%' AND selection<>?
@@ -431,6 +437,13 @@ class WeChatConnector:
                     result += '\n请核对附件，然后另发一条消息说明如何处理。'
                 db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (result, item['id']))
                 return WeChatReceipt(event.message_id, 'notice')
+            if daily and not event.transcribed and not event.quotes and not event.intake_notice and not attachment:
+                answer = self._work_answer(db, item)
+                if answer is True:
+                    return WeChatReceipt(event.message_id, 'queued')
+                if answer:
+                    db.execute("UPDATE wechat_private_inputs SET status='daily_reply',text=? WHERE id=?", (answer, item['id']))
+                    return WeChatReceipt(event.message_id, 'notice')
             if not event.transcribed and self._approval_control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
             resume = None if event.transcribed else self._web_resume(db, item)
@@ -625,6 +638,8 @@ class WeChatConnector:
 
     @staticmethod
     def _select_session(db, generation, row):
+        db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE generation=? AND work_question IS NOT NULL',
+                   (generation,))
         db.execute('UPDATE wechat_private_binding SET selection=?,task_id=? WHERE generation=? AND active=1',
                    (row['selection'], row['task_id'], generation))
         return f"已切换到 {row['title']}。"
@@ -712,6 +727,41 @@ class WeChatConnector:
             if hint['expires'] > time():
                 return hint['attachment']
         return None
+
+    @staticmethod
+    def _work_answer(db, item):
+        previous = db.execute('''SELECT i.id, i.work_question, i.selection, o.status FROM wechat_private_inputs i
+            LEFT JOIN wechat_private_outbox o ON o.input_id=i.id
+            WHERE i.generation=? AND i.id<? ORDER BY i.id DESC LIMIT 1''', (item['generation'], item['id'])).fetchone()
+        if (not previous or previous['selection'] != item['selection'] or previous['status'] != 'sent'
+                or not previous['work_question']):
+            return None
+        db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE id=?', (previous['id'],))
+        menu = json.loads(previous['work_question'])
+        if menu['expires'] <= time():
+            return None
+        answer = normalize('NFKC', item['text']).strip().rstrip('。！!')
+        if answer in ('取消', '算了', '都不是', '不选了'):
+            return '已取消选择。可以直接告诉我新的要求。'
+        choices = menu['works']
+        number = re.fullmatch(r'(?:选|选择|就选)?\s*第?\s*([1-9]\d?|[一二三四五六七八九])\s*(?:个|项)?(?:[，,：: ]+(.{1,4000}))?', answer, re.S)
+        note = ''
+        if number:
+            value = number[1]
+            index = int(value) if value.isdigit() else '零一二三四五六七八九'.index(value)
+            if index > len(choices):
+                return '列表里没有这个编号，请重新发送刚才的问题。'
+            chosen = choices[index-1]
+            note = number[2] or ''
+        else:
+            matched = [row for row in choices if normalize('NFKC', row['title']) == answer]
+            if len(matched) != 1:
+                return None
+            chosen = matched[0]
+        payload = {'stamp': menu['stamp'], 'number': chosen['number'], 'note': note}
+        db.execute("UPDATE wechat_private_inputs SET text=?,work_answer=?,status='daily_queued' WHERE id=?",
+                   (menu['prompt'], json.dumps(payload, ensure_ascii=False), item['id']))
+        return True
 
     @staticmethod
     def _previous_choices(db, item):
@@ -1068,9 +1118,16 @@ class WeChatConnector:
         if row is None:
             return
         status = 'notice'
+        question = None
         try:
             if row['status'] == 'daily_running':
-                text = await self.daily_reply(row['text'], row['generation'], int(row['selection'].split(':')[1]))
+                kwargs = {'selection': json.loads(row['work_answer'])} if row['work_answer'] else {}
+                text = await self.daily_reply(row['text'], row['generation'], int(row['selection'].split(':')[1]), **kwargs)
+                if isinstance(text, dict) and 'work_question' in text:
+                    menu = text['work_question']
+                    question = json.dumps(dict(menu, prompt=row['text'], expires=time()+_FOLLOWUP_SECONDS), ensure_ascii=False)
+                    lines = [f"{i}. {work['title']}（{work['state']}）" for i, work in enumerate(menu['works'], 1)]
+                    text = '\n'.join(['你说的是哪件事？', *lines, '5 分钟内回复编号或工作名，也可以说“选第二个，只说进度”。回复“取消”退出。'])
                 status = 'daily_reply'
             else:
                 reply = await self.proactive_reply(row['text'], row['generation'])
@@ -1079,7 +1136,8 @@ class WeChatConnector:
             text = ('总会话暂时无法回复，请在电脑端查看会话或重新共享。' if row['status'] == 'daily_running'
                     else '主动聊天暂时无法回复，请在电脑端查看会话。')
         with self.store.session() as db:
-            db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?', (status, text, row['id']))
+            db.execute('UPDATE wechat_private_inputs SET status=?,text=?,work_question=?,work_answer=NULL WHERE id=?',
+                       (status, text, question, row['id']))
 
     @staticmethod
     def _approval_text(number, task_id, request):
