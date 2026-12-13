@@ -233,7 +233,7 @@ class RuntimeService:
                             f'需要生成文件时，默认在 {self._project_delivery_directory(task_id)} 内申请写入。'
                             '如用户明确指定项目内目的地，按该范围另行审批。'
                             if bound_root is not None else '')
-                if self.inbox_archive is not None:
+                if self.inbox_archive is not None and not sandbox_office:
                     location += (f'\n任务产物工作目录为 {self._project_delivery_directory(task_id)}。'
                                  '需要交付文件时在该目录生成，已有产物需修改、续写或覆盖时使用原文件名；'
                                  '用户明确要求另写或另存时才创建另一份。工作目录之外的写入仍须按现有范围审批。')
@@ -273,6 +273,7 @@ class RuntimeService:
         broker = calendar_permission or (self.permission_factory() if self.permission_factory else None)
         state = Path(self.runtime.store.path).resolve().parent
         resource_root = None
+        sandbox_office = False
         project_root = None
         if project_key and (skill_catalog or (render_installed_skill and
                 ('${CLAUDE_PROJECT_DIR}' in skill['markdown'] or '${CLAUDE_PROJECT_DIR}' in argument_prompt))):
@@ -321,6 +322,9 @@ class RuntimeService:
                 raise StateConflict('当前模型不支持读取 Skill 资源')
             resources = await asyncio.to_thread(self.skill_resources, skill_version)
             resource_root = resources['root']
+            # 独立办公任务由容器交付，宿主的项目目录不是脚本参数。
+            sandbox_office = (render_installed_skill and not bound_root and skill_trial is None
+                              and resource_root / 'outpost-office-v1' in resources['files'])
             resource_prompt = runtime_skill_resources_prompt(resource_root)
             files = frozenset(str(path) for path in resources['files'])
             deadline = datetime.now(timezone.utc) + timedelta(minutes=30)

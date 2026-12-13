@@ -154,6 +154,7 @@ def workbook(spec, sources, target):
         last = chart_last_row(sheet)
         previous_charts = len(sheet._charts)
         chart = BarChart()
+        chart.type = 'col'
         chart.title = spec['chart']
         chart.add_data(Reference(sheet, min_col=2, max_col=sheet.max_column, min_row=1,
                                  max_row=last), titles_from_data=True)
@@ -190,7 +191,9 @@ def workbook(spec, sources, target):
                 if not (category and value and matches(category.f, 1) and matches(value.f, col)):
                     return False
             return True
-        require(any(correct_range(chart) for chart in charts), '图表数据范围回读不一致')
+        require(any(isinstance(chart, BarChart) and chart.type == 'col' and correct_range(chart)
+                    for chart in charts), '柱状图类型或数据范围回读不一致')
+        result['chart_type'] = '纵向柱状图'
         result['chart_range'] = f'A2:{get_column_letter(sheet.max_column)}{last}'
     return result | {'sheet': sheet.title, 'rows': sheet.max_row, 'formulas': len(formulas),
             'values': {f'{t}!{a}': values[t][a].value for t, a in formulas[:50]}}
