@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from ...capabilities import McpError, ToolRegistry
 from ...capabilities.mcp.isolated import open_mcp_tools
-from ...capabilities.network import fetch_identity, web_display_url, web_fetch_options
+from ...capabilities.network import fetch_identity, search_model_view, web_display_url, web_fetch_options
 from ...capabilities.skill_shell import ScriptRuntime, SkillShell
 from ...domain.calls import (
     TRANSIENT_PROVIDER_ERRORS, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
@@ -269,6 +269,7 @@ class PiModelAdapter:
 
     async def _send(self, messages, tools, registry, gateway):
         self._observed_tool_calls.clear()
+        self._missing_pages.clear()
         self._tool_stop_reason = None
         self._unsupported_project_command = False
         self._turn_started_output = False
@@ -527,6 +528,8 @@ class PiModelAdapter:
         office = self._policy and self._policy.office_skill and permission.skill_scripts and 'bash' in names
         if 'read' in names and not (office and permission.smart_command and not self._policy.skill_invocation_path):
             if 'skill' in names:
+                if isinstance(self._gateway, SkillInvocation) and self._gateway.path_scoped:
+                    guidance += '路径限定的 Skill 在读取对应文件后才出现。先单独读取材料，下一轮按工具目录中的确切名称加载，不填空名或猜测名称。'
                 guidance += ('需要 Skill 配套文件时，先调用 skill 加载该 Skill，再按回包给出的配套目录和文件路径读取。'
                              '项目材料和 Skill 配套文件分别使用各自的已授权路径。')
             guidance += ('任务明确指定读取行段或分段过程时，首次读取就按要求填写 offset（从第 1 行起）和 limit（行数），'
@@ -866,7 +869,9 @@ class PiModelAdapter:
         decision = await self._review(request, reader)
         if not decision['allowed']:
             return decision
-        call = ToolCall(request['tool_call_id'], binding.pi_name, request['arguments'])
+        call_id = request['tool_call_id']
+        # A batch may have lost previously failed pages during review. Execute only the reviewed set.
+        call = ToolCall(call_id, binding.pi_name, self._pi_tool_arguments[call_id])
         record_id = self._pi_tool_records.pop(call.id)
         gateway = self._gateway if binding.adapter == 'harness' else self._turn_gateway
         execution = asyncio.create_task(gateway.execute(call, binding))
@@ -882,8 +887,10 @@ class PiModelAdapter:
                 )
                 return None
             result = execution.result()
+            if binding.pi_name == 'web_fetch' and call.arguments != request['arguments']:
+                result = replace(result, summary='已跳过本轮返回过 404 的地址，仅请求其余页面。\n' + result.summary)
             content = {'status': result.status, 'summary': result.summary}
-            if binding.pi_name == 'web_fetch' and result.status == 'failed' and isinstance(result.data, dict):
+            if binding.pi_name == 'web_fetch' and isinstance(result.data, dict):
                 self._missing_pages.update(fetch_identity(url) for url in result.data.get('missing_urls', ()))
             if binding.pi_name == 'web_fetch' and result.status == 'ok' and isinstance(result.data, dict):
                 content['data'] = {'read_urls': result.data.get('read_urls', [])}
@@ -907,10 +914,12 @@ class PiModelAdapter:
                 side_effect=binding.side_effect, content=json.dumps(content, ensure_ascii=False))
             if call.name == 'web_search' and result.status == 'ok' and self.search_sources:
                 self.search_sources(call.arguments.get('query'), result.data)
+            visible = (search_model_view(result.summary) if call.name == 'web_search' and result.status == 'ok'
+                       else result.summary)
             self._observe_tool_result(call.id, call.name, result.status, binding.side_effect,
-                                      result.summary, call.arguments)
+                                      visible, call.arguments)
             return {'allowed': True, 'status': result.status,
-                    'text': result.summary if result.status == 'ok' or binding.adapter == 'harness' else 'MCP 工具调用失败',
+                    'text': visible if result.status == 'ok' or binding.adapter == 'harness' else 'MCP 工具调用失败',
                     **({'skill': content['skill']} if 'skill' in content else {})}
         finally:
             self._pi_tool_arguments.pop(call.id, None)
@@ -970,8 +979,14 @@ class PiModelAdapter:
         if name == 'web_fetch':
             try:
                 web_urls, _ = web_fetch_options(arguments)
-                if len(web_urls) == 1 and fetch_identity(web_urls[0]) in self._missing_pages:
-                    return self._deny(call, '本轮该页面已返回 404，请使用其他来源或已取得的 content 正文。')
+                if self._missing_pages:
+                    pending = [url for url in web_urls if fetch_identity(url) not in self._missing_pages]
+                    if not pending:
+                        return self._deny(call, '本轮所请求页面已返回 404，请使用其他来源或已取得的 content 正文。')
+                    if len(pending) != len(web_urls):
+                        web_urls = pending
+                        arguments = {**arguments, 'urls': pending}
+                        call = ToolCall(call.id, name, arguments)
             except ValueError as error:
                 return self._deny(call, str(error))
         elif name == 'web_search':

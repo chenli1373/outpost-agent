@@ -80,6 +80,7 @@ class SkillInvocation:
         self.resource_root = Path(runtime.store.path).resolve().parent / 'skill-resources' if runtime else None
         self.path_scoped = any('paths' in item for item in catalog.values())
         self._offered = {name for name, item in catalog.items() if 'paths' not in item}
+        self._listing = None
 
     def path_activations(self, path):
         if not self.path_scoped or self.project_root is None:
@@ -98,7 +99,11 @@ class SkillInvocation:
                      and matches_skill_path(relative, item['paths']))
 
     def refresh_catalog(self):
-        self._offered.update(self.runtime.activated_skill_names(self.session_id) & self.catalog.keys())
+        if len(self._offered) < len(self.catalog):
+            activated = self.runtime.activated_skill_names(self.session_id) & self.catalog.keys()
+            if not activated.issubset(self._offered):
+                self._offered.update(activated)
+                self._listing = None
         return self.binding().description if self._offered else None
 
     def offers(self, name):
@@ -131,6 +136,9 @@ class SkillInvocation:
         return skill
 
     def binding(self):
+        # Only reuse the frozen catalog's display text. Loading still verifies the current binding.
+        if self._listing is not None:
+            return self._listing
         description = ['仅在任务需要时按名称加载当前项目固定的 Skill 正文。工具权限仍须经过任务授权。',
                        '遇到分页提示时使用相同名称和参数，将 offset 设为提示值继续读取。']
         selection = self.task['model_selection'] or {}
@@ -157,7 +165,8 @@ class SkillInvocation:
                 description.append(f'{name}：{summary}')
                 remaining -= len(summary)
                 described.add(identity)
-        return replace(SKILL_TOOL, description='\n'.join(description))
+        self._listing = replace(SKILL_TOOL, description='\n'.join(description))
+        return self._listing
 
     async def execute(self, call, binding):
         if binding.capability != SKILL_TOOL.capability:
