@@ -194,7 +194,7 @@ _COMMANDS = {
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
-    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '查看项目权限，切换交互审批、智能审批或无人值守，或撤销目录信任', '/mcp': '查看已登记的本地 MCP',
+    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任与交互、智能、无人值守模式，/permissions review 开启独立网页审批，review off 关闭', '/mcp': '查看已登记的本地 MCP',
     '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
@@ -291,6 +291,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         plain_print('请输入会话名称或 ID。')
         raise SystemExit(1)
     session_project = project_key or directory_project
+    review_revision = None
     opened_history = False
     draft = ''
     pending_session_name = session_name
@@ -1540,6 +1541,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if used is not None:
                         text = f'{used}/{maximum}（余 {maximum - used}）' if maximum is not None else str(used)
                         fields.append((label, text))
+                if usage.get('approval_reviews'):
+                    fields.append(('独立审批', f"{usage['approval_reviews']} 次（已计入模型用量）"))
                 balance = (current or {}) if task is None else usage.get('account_balance') or {}
                 if current is None and balance:
                     balance = balance | {'stale': True}
@@ -2825,6 +2828,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             result = call_api(f'/runtime/project-trust?{revoke}', method='PUT')
                             print(f"已撤销目录信任 · {result['directory']}".translate(_TERMINAL_CONTROLS))
                             continue
+                        if args and args[0] in ('review', 'review off'):
+                            enable = args[0] == 'review'
+                            if enable:
+                                print('独立审批 · 本次 CLI 的始终信任项目。仅审查你直接提交的单个公开 HTTPS 地址。')
+                                print('当前任务模型将另收本轮短文本及地址，不带历史、文件或工具。每轮最多 1 次，共 3 次，计入模型用量。')
+                                print('通过后由 DeepSeek 读取该地址一次。关闭用 /permissions review off，切换权限模式也会关闭。')
+                                if input('允许上述审批和单次读取？[y/N] ').strip().lower() != 'y':
+                                    continue
+                            endpoint = '/runtime/approval-review?' + urlencode({'enabled': enable})
+                            review_revision = call_api(endpoint, method='PUT')['revision']
+                            print('独立网页审批已开启，额度用完自动恢复人工审批。' if review_revision else '独立网页审批已关闭。')
+                            continue
                         modes = ('interactive', 'unattended', 'smart', 'office')
                         if args:
                             if args[0] not in modes:
@@ -2870,6 +2885,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 continue
                             options['fingerprint'] = profile['fingerprint']
                         call_api('/runtime/project-permissions?' + urlencode(options), method='PUT')
+                        review_revision = None
                         label = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}[mode]
                         if mode == 'smart':
                             print('仅启用办公智能审批。' if office_only else '已启用智能审批。项目检查仅限始终信任的目录。')
@@ -4175,6 +4191,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         body['images'] = [{'path': str(path)} for path in input_images]
                     if directory_trust:
                         body['directory_trust'] = directory_trust
+                        if (review_revision and directory_trust == 'saved' and not work_route and not inbox_paths
+                                and (command == '/work' or task and not command.startswith('/'))):
+                            body['approval_review'] = review_revision
                     if include_git:
                         body['include_git'] = True
                     if continued_project is not None:

@@ -493,6 +493,7 @@ class RuntimeClassificationRequest(BaseModel):
 
 
 class RuntimeFollowupRequest(RuntimePrompt):
+    approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
     start_paused: bool = Field(default=False, strict=True)
     project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
@@ -531,6 +532,7 @@ class RuntimeBudgetRequest(BaseModel):
 
 
 class RuntimeTaskRequest(RuntimePrompt):
+    approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     session_name: str | None = Field(default=None, max_length=200)
     goal: str | None = Field(default=None, max_length=100_000, pattern=r'\S')
     mode: Literal['interactive', 'background'] = 'interactive'
@@ -1822,6 +1824,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     hooks=RuntimeHooks({'task_finished': remind_runtime_outcome}) if desktop_notifications else None,
                     **tool_config,
                 )
+                from ...application.approval_review import ApprovalReviewer
+                runtime_service.approval_reviewer = ApprovalReviewer(runtime_service, frozen_runner)
             if runtime_service is not None:
                 set_persona_store = getattr(runtime_service, 'set_persona_store', None)
                 if set_persona_store is not None:
@@ -2533,6 +2537,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             project_work().cancel_schedule(task_id)
             return {'cancelled': True}
 
+        @app.put('/runtime/approval-review')
+        async def configure_approval_review(enabled: bool):
+            if not managed_runtime:
+                raise HTTPException(409, '此服务不支持独立审批')
+            if enabled and not os.environ.get('DEEPSEEK_API_KEY', '').strip():
+                raise HTTPException(409, '请先配置 DeepSeek 网页读取服务。未开启独立审批。')
+            reviewer = runtime_service.approval_reviewer
+            return {'revision': reviewer.configure(enabled), 'remaining': reviewer.remaining}
+
         @app.get('/runtime/project-permissions')
         def get_project_permissions(project_path: str | None = None):
             profile = runtime_service.runtime.office_trust()
@@ -2560,14 +2573,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '请核对沙箱镜像与办公包。') from error
 
         @app.put('/runtime/project-permissions')
-        def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
+        async def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
                                        fingerprint: str | None = None, project_checks: bool = False):
             profile = None
             if mode == 'smart':
                 profile = preview_smart_trust() if project_checks else preview_office_trust()
                 if profile['fingerprint'] != fingerprint:
                     raise HTTPException(409, '办公环境未确认或已经变化，请重新核对。')
-            return {'mode': runtime_service.runtime.project_permission_mode(mode, profile=profile)}
+            updated = runtime_service.runtime.project_permission_mode(mode, profile=profile)
+            if managed_runtime:
+                runtime_service.approval_reviewer.configure(False)
+            return {'mode': updated}
 
         @app.put('/runtime/project-trust')
         def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
@@ -2741,6 +2757,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if managed_runtime and request.skill_scope == 'installed' and not request.skill_trial:
                 submit_kwargs['smart_office'] = True
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
+            if managed_runtime and request.approval_review:
+                runtime_service.approval_reviewer.bind(handle, request)
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': runtime_service.status(handle.task_id)['status'],
                     **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
@@ -3232,6 +3250,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.existing_material_only:
                 reference_options['existing_material_only'] = True
             handle = await runtime_service.followup(task_id, request.prompt, **reference_options)
+            if handle and managed_runtime and request.approval_review:
+                runtime_service.approval_reviewer.bind(handle, request)
             if handle is None:
                 raise HTTPException(409, '这条消息未发送。请确认任务状态，原输入仍可编辑。')
             return {'task_id': handle.task_id, 'session_id': handle.session_id,

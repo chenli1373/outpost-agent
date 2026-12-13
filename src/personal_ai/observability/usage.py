@@ -5,16 +5,18 @@ from ..runtime.context import runtime_context_bytes
 def runtime_usage(runtime, task_id, *, default_model_limit=None):
     task = runtime.task(task_id)
     model_calls = runtime.model_calls(task_id)
+    reviews = runtime.approval_calls(task_id)
+    all_calls = model_calls + reviews
     tool_calls = runtime.tool_calls(task_id)
     model_limit = task['model_call_limit']
     if model_limit is None:
         model_limit = default_model_limit
     session_id = runtime.latest_session(task_id)['id'] if model_limit is not None or model_calls else None
     session_turns = runtime.model_call_progress(session_id)[0] if session_id is not None else 0
-    reported_tokens = [row['tokens'] for row in model_calls if row['tokens'] is not None]
+    reported_tokens = [row['tokens'] for row in all_calls if row['tokens'] is not None]
     if not reported_tokens:
         token_status = 'unknown'
-    elif len(reported_tokens) == len(model_calls) and not any(row['tokens_partial'] for row in model_calls):
+    elif len(reported_tokens) == len(all_calls) and not any(row['tokens_partial'] for row in all_calls):
         token_status = 'known'
     else:
         token_status = 'partial'
@@ -30,12 +32,13 @@ def runtime_usage(runtime, task_id, *, default_model_limit=None):
     if model_calls and model_calls[-1]['session_id'] == session_id:
         pi_context = runtime.latest_pi_context_view(task_id, model_calls[-1]['id'])
     return {
-        'model_calls': len(model_calls),
+        'model_calls': len(all_calls),
+        **({'approval_reviews': len(reviews)} if reviews else {}),
         'model_turns': session_turns,
         'model_turn_limit': model_limit,
         'model_turns_remaining': None if model_limit is None else max(model_limit - session_turns, 0),
         'reported_tokens': sum(reported_tokens) if reported_tokens else None,
-        'token_breakdown': aggregate_token_usage([row['token_usage'] for row in model_calls]),
+        'token_breakdown': aggregate_token_usage([row['token_usage'] for row in all_calls]),
         'token_status': token_status,
         'tool_calls': used,
         'tool_call_records': len(tool_calls),

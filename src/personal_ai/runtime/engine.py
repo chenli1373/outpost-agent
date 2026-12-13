@@ -173,6 +173,11 @@ class AgentLoop:
             batch_compacted = False
             batch_reminder = None
             for turn_number in islice(count(last_turn + 1), remaining):
+                # 轮内独立审批也占用任务模型额度。
+                if (limit is not None and turn_number > last_turn + 1
+                        and self.runtime.model_call_progress(session_id)[0] >= limit):
+                    self.runtime.finish(task_id, session_id, 'iteration_limit', reason='max_turns')
+                    return RunResult('iteration_limit', None, turn_number - 1, 'max_turns')
                 if self.before_turn is not None:
                     await self.before_turn()
                 messages, through = self.runtime.model_messages(session_id)

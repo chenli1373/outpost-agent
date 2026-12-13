@@ -742,7 +742,7 @@ class RuntimeStore:
         row = db.execute('SELECT COUNT(*), COALESCE(MAX(turn), 0) FROM runtime_model_calls WHERE session_id=?',
                          (session_id,)).fetchone()
         auxiliary = db.execute("""SELECT COUNT(*) FROM model_calls
-            WHERE kind='wechat_document' AND budget_bucket='runtime_session' AND budget_owner=?""",
+            WHERE kind IN ('wechat_document','approval_review') AND budget_bucket='runtime_session' AND budget_owner=?""",
             (session_id,)).fetchone()[0]
         return row[0] + auxiliary, row[1]
 
@@ -2595,6 +2595,13 @@ class RuntimeStore:
             return [dict(row) | {'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None}
                     for row in db.execute(
                 'SELECT * FROM runtime_model_calls WHERE task_id=? ORDER BY id', (task_id,))]
+
+    def approval_calls(self, task_id):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT tokens,tokens_partial,token_usage FROM model_calls
+                                 WHERE kind='approval_review' AND owner=?""", (task_id,))
+            return [dict(row) | {'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None}
+                    for row in rows]
 
     def script_input_snapshot(self, task_id, tool_record_id):
         with self.store.session() as db:

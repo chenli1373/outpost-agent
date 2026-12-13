@@ -118,6 +118,8 @@ class RuntimeService:
         self._sessions: dict[int, int] = {}
         self._permissions: dict[int, object] = {}
         self._web_approvals: dict[int, tuple[dict, asyncio.Future]] = {}
+        self.approval_reviewer = None
+        self._reviewing_web = set()
         self._progress: dict[int, deque] = {}
         self._steering_adapters: dict[int, PiModelAdapter] = {}
         self._ordered_input_tasks: set[int] = set()
@@ -1019,6 +1021,8 @@ class RuntimeService:
                                   status=result.status, reason=result.reason)
             return result
         finally:
+            if self.approval_reviewer:
+                self.approval_reviewer.pending.pop(task_id, None)
             if pending := self._web_approvals.pop(task_id, None):
                 pending[1].cancel()
             self._steering_adapters.pop(task_id, None)
@@ -1292,6 +1296,17 @@ class RuntimeService:
         if pending := self._web_approvals.get(task_id):
             previous = await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
             return previous is True
+        deadline = asyncio.get_running_loop().time() + 120
+        if task_id in self._reviewing_web:
+            return False
+        if self.approval_reviewer and task_id in self.approval_reviewer.pending:
+            self._reviewing_web.add(task_id)
+            try:
+                verdict = await self.approval_reviewer.decide(task_id, urls, tool)
+            finally:
+                self._reviewing_web.discard(task_id)
+            if verdict is not None:
+                return verdict
         decision = asyncio.get_running_loop().create_future()
         request = {'id': uuid4().hex, 'tool': tool}
         if tool == 'web_search':
@@ -1303,7 +1318,8 @@ class RuntimeService:
         self._web_approvals[task_id] = request, decision
         try:
             # Leave time for the tool to run before the Pi bridge's own deadline.
-            return await asyncio.wait_for(asyncio.shield(decision), timeout=120)
+            async with asyncio.timeout_at(deadline):
+                return await asyncio.shield(decision)
         except TimeoutError:
             return False
         finally:
@@ -1547,7 +1563,10 @@ class RuntimeService:
             return False
         if self.runtime.steering_applied(task_id, steer_id):
             return True
-        return adapter.steer(steer_id, text)
+        accepted = adapter.steer(steer_id, text)
+        if accepted and self.approval_reviewer:
+            self.approval_reviewer.pending.pop(task_id, None)
+        return accepted
 
     async def interrupt(self, task_id, *, compaction=False):
         if compaction:
