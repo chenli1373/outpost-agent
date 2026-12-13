@@ -3,6 +3,7 @@ import re
 from urllib.parse import urlencode
 
 from ...domain.work_dialogue import parse_turn
+from .status import _chat_phase
 
 
 _ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事项': 'start', '开始一项新工作': 'start',
@@ -51,6 +52,10 @@ def _display_works(display, works):
 
 def handoff_intent(prompt):
     text = re.sub(r'^(?:请|麻烦|帮我|我们|那就)+', '', prompt.strip().rstrip('。！!'))
+    query = text.rstrip('？?').removeprefix('帮我')
+    if re.fullmatch(r'(?:查看|看看|找找|列出|列一下|看一下)?(?:当前|这项|这个|刚才|这次|之前)?(?:工作|任务)?(?:的)?(?:工作成果|交付文件|工作材料|原始材料|产物|成果|生成的文件|做的文件|写的文件|保存的文件|刚保存的文件|稿件|所有版本|历史版本|交办记录)(?:在哪(?:里|儿)?|有哪些|放哪了)?', query) or re.fullmatch(
+            r'(?:当前|这项|这个|刚才|这次)(?:工作|任务)?(?:都)?(?:(?:用|参考|生成|交付|做)了(?:哪些|什么)(?:文件|材料|资料|图片)|做得怎么样了|做到哪了|做完了吗)', query):
+        return 'outputs', {}
     for action, expressions in {
         'dream_on': ('开启空闲整理', '打开自动整理', '空闲时帮我整理工作摘要', '开启自动整理工作摘要', '有空就帮我整理工作进度'),
         'dream_off': ('关闭空闲整理', '关闭自动整理', '不要自动整理工作摘要', '停止自动整理工作摘要'),
@@ -130,6 +135,40 @@ def _dream_control(api, action, display, confirm):
 
 def handle_handoff(api, intent, *, display, choose, confirm):
     action, params = intent
+    if action == 'outputs':
+        data = api('/daily-chat/work-outputs')
+        tasks, drafts = data['tasks'], data.get('drafts', [])
+        if drafts:
+            numbers = {item['id']: item['version'] for item in drafts}
+            latest = {item['root']: item['id'] for item in drafts}
+            for item in drafts:
+                origin = f" · 根据第{numbers[item['base']]}版修改" if item['base'] in numbers else ''
+                tag = ' · 最新' if latest[item['root']] == item['id'] else ''
+                display(f"第{item['version']}版{origin}{tag}  {item['title']}")
+                if item.get('saved'):
+                    display('  上次保存到 ' + item['saved'])
+            display('可以说“看看第一版”“把最新版改短一点”或“保存最新版”。')
+        if not tasks and not drafts:
+            display('这件事还没有可查的交办记录。如果是在别的会话做的，可以说“继续上一个会话的工作”。')
+        for task in tasks:
+            display(f"任务 #{task['id']} · {_chat_phase(task)}")
+            for file in task['files']:
+                label = f"第{file['version']}版"
+                base = f" · 根据第{file['base']}版修改" if file['base'] else ''
+                if file['latest']:
+                    display(f"  {label} · 最新交付{base}  {file['path']}")
+                else:
+                    display(f"  {label} · 历史版本{base}  {file['name']}")
+            if task.get('delivery_issue'):
+                display('  有文件未能交付。请在原任务里核对保存位置和同名文件。')
+            elif task.get('capture_issue'):
+                display('  有文件写入后未能核实。请先检查原任务中的文件再使用。')
+            elif not task['files']:
+                display('  暂无文件交付记录。' if task['status'] != 'completed' else '  没有单独交付文件，可以查看任务中的回复。')
+            for item in task['inputs']:
+                names = item['names'] + ([f"{item['images']} 张图片"] if item['images'] else [])
+                display('  提交的材料  ' + '、'.join(names))
+        return
     if action.startswith('dream_'):
         return _dream_control(api, action, display, confirm)
     if action in ('current', 'previous', 'choose'):
@@ -241,7 +280,10 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         if items and (not recent or items[-1] != recent[-1]):
             recent.append(items[-1])
         for entry in recent[-3:]:
-            display(f"  {entry['kind']} · {' '.join(entry['text'].split())[:120]}")
+            text = ' '.join(entry['text'].split())[:120]
+            if entry['kind'] == '任务状态':
+                text = re.sub(r'^(任务 #\d+ · )([a-z_]+)', lambda m: m[1] + _chat_phase({'status': m[2]}), text)
+            display(f"  {entry['kind']} · {text}")
         display('可以直接继续，或说“查看交接记录”。旧工具授权不会转移。')
         return True
     elif not result['items'] and params.get('text'):
@@ -253,3 +295,90 @@ def handle_handoff(api, intent, *, display, choose, confirm):
             display(f"#{entry['id']} · {entry['kind']} · 来自会话 {entry['session']}\n  {entry['text']}")
         number = result['items'][-1]['id']
         display(f'可说“查看原文 {number}”“更正工作记录 {number} 改为周五”或“导出交接文档”。')
+
+
+def _show_version(api, selected, display):
+    message = selected['id']
+    path = (f"/daily-chat/work-files/{selected['task']}/{message}" if selected.get('task')
+            else f'/daily-chat/drafts/{message}')
+    display(f"{selected['title']} · 第{selected['version']}版\n" + api(path)['content'])
+
+
+def select_version(api, intent, *, choose, display, viewed=None):
+    from ...domain.work_versions import version_index
+    action, ref = intent
+    data = api('/daily-chat/work-outputs')
+    versions = list(data.get('drafts', []))
+    for task in data.get('tasks', []):
+        for file in task['files']:
+            if file['kind'] == 'runtime_script_bundle':
+                continue
+            versions.append(dict(file, task=task['id'], root=(task['id'], file['root']),
+                                 title=f"{file['name']} · 任务 #{task['id']}"))
+    latest = {}
+    for row in versions:
+        latest[row['root']] = row['version']
+    candidates = [row for row in versions if row['version'] == version_index(ref, latest[row['root']])]
+    if not candidates:
+        display('当前工作没有找到这个版本。可以说“查看工作成果”核对已有版本。')
+        return
+    scope = tuple(data.get('scope', ()))
+    previous = (viewed or {}).get(scope)
+    def pick(title, items):
+        return choose(title, [f"{row['title']} · 第{row['version']}版" for row in items])
+
+    if action == 'others':
+        if len(candidates) < 3:
+            display('当前工作没有另外两份可查看的文字稿。可以说“查看工作成果”。')
+            return
+        if previous not in latest or len(candidates) != 3:
+            if len(candidates) == 3:
+                skip = pick('这次要跳过哪一份？', candidates)
+                if skip is None:
+                    return
+                previous = candidates[skip]['root']
+            else:
+                selected = []
+                for title in ('先看哪一份？', '另一份呢？'):
+                    index = pick(title, candidates)
+                    if index is None:
+                        return
+                    selected.append(candidates.pop(index))
+                candidates = selected
+                previous = None
+        for item in candidates:
+            if item['root'] != previous:
+                _show_version(api, item, display)
+        return
+    index = 0
+    if len(candidates) > 1:
+        index = pick('你说的是哪一份？', candidates)
+        if index is None:
+            return
+    selected = candidates[index]
+    message = selected['id']
+    label = f"第{selected['version']}版"
+    if action == 'view':
+        _show_version(api, selected, display)
+        if viewed is not None:
+            viewed[scope] = selected['root']
+        return
+    if task_id := selected.get('task'):
+        path = f'/daily-chat/work-files/{task_id}/{message}'
+        if action == 'revise':
+            model = api(f'/runtime/tasks/{task_id}/models')['current'] or {}
+            if not model.get('configuration'):
+                display('请先在原任务中确认模型，再继续修改。')
+                return
+            display(f"将把《{selected['name']}》{label}和修改要求发给原任务的模型 {model['model']}（{model['endpoint']}），沿用任务历史。新稿单独保存，原文件不动。")
+            if choose('要继续吗？', ['返回', '确认并另存新版']) == 1:
+                return {'path': path + '/revise', 'configuration': model['configuration']}
+        elif action == 'save':
+            display('这是任务交付的文件。' + ('保存位置 ' + selected['path'] if selected['latest'] else '可说“查看' + label + '”核对历史正文。'))
+        return
+    if action == 'save':
+        result = api(f'/daily-chat/drafts/{message}/save', method='POST')
+        display(f"{label}已另存到 {result['path']}")
+    else:
+        display(f"以{label}为底稿，原来的版本都会保留。")
+        return message

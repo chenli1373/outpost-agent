@@ -8,10 +8,10 @@ import re
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
 from ..database import StateConflict
-from . import work_dreams, work_items
+from . import work_dreams, work_items, work_outputs
 
 
-SCHEMA = '''
+SCHEMA = work_outputs.SCHEMA + '''
 CREATE TABLE IF NOT EXISTS daily_work_sources (
     owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
     origin INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
@@ -51,11 +51,11 @@ def _terms(text):
     return set(re.findall(r'(?=([\u4e00-\u9fff]{2}))', text)) | set(re.findall('[a-z0-9_]{2,}', text.lower()))
 
 
-def _task_info(db, text):
-    match = re.match(r'已交办后台任务 #(\d+) ', text)
-    if not match or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
+def _task_info(db, message, text):
+    link = db.execute('SELECT task FROM daily_work_tasks WHERE receipt=?', (message,)).fetchone()
+    number = link[0] if link else work_outputs.task_number(text)
+    if not number or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return text
-    number = int(match[1])
     task = db.execute('SELECT status FROM runtime_tasks WHERE id=? AND session_deleted_at IS NULL', (number,)).fetchone()
     if not task:
         return f'任务 #{number} 已不可用'
@@ -142,7 +142,7 @@ class WorkContext:
         result = [item for _, item in items[-20:]] if search else [selected[key] for key in sorted(selected)]
         for item in result:
             if item['kind'] == '任务状态':
-                item['text'] = _task_info(db, item['text'])
+                item['text'] = _task_info(db, item['id'], item['text'])
         return result
 
     def _references(self, db, owner, current):
@@ -196,7 +196,7 @@ class WorkContext:
                     earlier.append({'当前工作摘要': facts})
             for row in recent:
                 if row['source'] == 'work_receipt' and row['id'] not in changes:
-                    row['content'] = _task_info(db, row['content'])
+                    row['content'] = _task_info(db, row['id'], row['content'])
             earlier.extend(self._references(db, owner, current))
             overview = work_items.listing(db, owner, limit=8)
             if overview:
@@ -213,6 +213,30 @@ class WorkContext:
         delta = summary.rows() or [{'section': '新增原话', 'id': row['id'], 'text': row['text']}
                                    for row in entries if row['kind'].startswith('用户')][-3:]
         return {'snapshot': snapshot, 'summary': snapshot['facts'] + delta}
+
+    def work_results(self):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            owner = self._current(db)
+            return {'tasks': work_outputs.outputs(db, owner), 'drafts': work_outputs.drafts(db, owner),
+                    'scope': [owner, work_items.focus(db, owner)]}
+
+    def record_draft_path(self, message, path):
+        with self.store.session() as db:
+            db.execute('INSERT INTO daily_saved_drafts VALUES (?,?)', (message, str(path)))
+
+    def work_draft(self, message):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            for item in work_outputs.drafts(db, self._current(db), message=message):
+                if item['id'] == message:
+                    return item
+            raise StateConflict('这份稿子已经移除或不在当前工作里。请重新选择。')
+
+    def work_outputs(self):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            return work_outputs.outputs(db, self._current(db))
 
     def work_options(self, query=''):
         stamp = ''

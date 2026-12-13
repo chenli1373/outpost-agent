@@ -28,7 +28,8 @@ from ...domain.questions import model_question
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from .handoff import handoff_intent, handle_handoff
+from .handoff import handoff_intent, handle_handoff, select_version
+from ...domain.work_versions import version_request
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
 from .memory import format_memories, memory_query
@@ -370,6 +371,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     active_project = session_project
     skill_task_id = None
     installation_receipts = {}
+    viewed_versions = {}
     last_daily_reply = None
     daily_title = None
     daily_title_loaded = False
@@ -2332,7 +2334,26 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
+                draft_base = None
                 if workspace_chat and task is None and not input_images:
+                    if version := version_request(prompt):
+                        try:
+                            draft_base = select_version(call_api, version, viewed=viewed_versions,
+                                choose=lambda title, labels: permission_menu(title, [s.translate(_TERMINAL_CONTROLS) for s in labels]),
+                                display=lambda text: print(text.translate(_TERMINAL_CONTROLS)))
+                            if isinstance(draft_base, dict):
+                                submitted = call_api(draft_base['path'], method='POST', body={
+                                    'prompt': prompt, 'reference_configuration': draft_base['configuration']})
+                                task_id, opened_history = submitted['task_id'], False
+                                break
+                        except HTTPError as error:
+                            draft_base = None
+                            print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                        except _LOOKUP_ERRORS:
+                            draft_base = None
+                            print_error('暂时无法核对版本，请查看工作成果后重试。')
+                        if not draft_base:
+                            continue
                     if prompt in ('新建会话', '新开一个会话', '新建总会话', '换个会话', '开个新会话', '新开总会话'):
                         selected = permission_menu('新会话从哪里开始？', ['延续当前工作', '开始空白对话', '接续其他历史工作'])
                         if selected is None:
@@ -4106,6 +4127,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if pending_session_name:
                         body['session_name'] = pending_session_name
                     try:
+                        if workspace_chat and task_id is None and (link := call_api('/daily-chat/work-link').get('work_link')):
+                            body['work_link'] = link
                         submitted = call_api('/runtime/tasks', method='POST', body=body)
                         task_id = submitted['task_id']
                         if submitted.get('global_rules_updated'):
@@ -4340,6 +4363,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                       and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True}
+                        if draft_base:
+                            body['draft_base'] = draft_base
                         if answer_to is not None:
                             body['answer_to'] = answer_to
                         if input_images:
@@ -4569,6 +4594,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = submitted_draft
                         continue
                     body = {'prompt': prompt} | references
+                    if workspace_chat and task is None and not background_handoff:
+                        link = result.get('work_link') if work_route else call_api('/daily-chat/work-link').get('work_link')
+                        if link:
+                            body['work_link'] = link
                     if input_images:
                         body['images'] = [{'path': str(path)} for path in input_images]
                     if directory_trust:

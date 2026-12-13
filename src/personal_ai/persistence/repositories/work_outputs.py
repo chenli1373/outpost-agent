@@ -1,0 +1,124 @@
+"""从已交办的任务查阅材料与交付记录，不读取用户文件。"""
+import json
+from pathlib import Path
+import re
+
+from . import deliveries, work_items
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS daily_saved_drafts (
+    message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    path TEXT PRIMARY KEY
+);
+CREATE INDEX IF NOT EXISTS saved_draft_message ON daily_saved_drafts(message);
+CREATE TABLE IF NOT EXISTS daily_work_drafts (
+    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    root INTEGER NOT NULL, base INTEGER, version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daily_work_tasks (
+    receipt INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    task INTEGER NOT NULL, input_id INTEGER
+);
+'''
+
+
+def task_number(text):
+    match = re.match(r'已交办后台任务 #(\d{1,18}) ', text)
+    return int(match[1]) if match else None
+
+
+def outputs(db, owner):
+    if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
+        return []
+    rows = db.execute('''WITH scope(origin,through) AS (
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT m.id,m.content,l.task FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+        LEFT JOIN daily_work_tasks l ON l.receipt=m.id
+        LEFT JOIN daily_work_members w ON w.message=m.id
+        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+        WHERE m.source='work_receipt' AND c.message IS NULL AND coalesce(w.number,0)=? ORDER BY m.id DESC''',
+        (owner, owner, owner, work_items.focus(db, owner)))
+    tasks = {}
+    for row in rows:
+        if number := row['task'] or task_number(row['content']):
+            tasks.setdefault(number, []).append(row['id'])
+    if not tasks:
+        return []
+    ids = json.dumps(list(tasks))
+    result = {row['id']: dict(row, receipts=tasks[row['id']], inputs=[], files=[]) for row in db.execute('''
+        SELECT id,status FROM runtime_tasks WHERE session_deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))''', (ids,))}
+    if not result:
+        return []
+    ids = json.dumps(list(result))
+    for row in db.execute('''SELECT s.task_id,m.id,i.names,json_array_length(m.attachments) AS images
+            FROM runtime_sessions s JOIN runtime_messages m ON m.session_id=s.id
+            LEFT JOIN runtime_input_materials i ON i.input_id=m.id
+            WHERE s.task_id IN (SELECT value FROM json_each(?)) AND m.role='user'
+            AND (i.names IS NOT NULL OR m.attachments!='[]') ORDER BY m.id''', (ids,)):
+        result[row['task_id']]['inputs'].append(dict(id=row['id'], names=json.loads(row['names'] or '[]'), images=row['images']))
+    states = deliveries.archive_states(db, list(result))
+    for (task, _), (_, failure) in states.items():
+        if failure is not None:
+            result[task]['delivery_issue'] = True
+    for row in db.execute("""SELECT DISTINCT task_id FROM runtime_events WHERE type='artifact_capture_failed'
+            AND task_id IN (SELECT value FROM json_each(?))""", (ids,)):
+        result[row['task_id']]['capture_issue'] = True
+    series = {}
+    for row in db.execute('''SELECT a.task_id,a.id,a.kind,r.base,f.path AS source,f.sha256,
+            json_extract(p.preview,'$.before_sha256') AS original,json_extract(e.detail,'$.path') AS path
+            FROM runtime_events e JOIN runtime_artifacts a ON a.id=json_extract(e.detail,'$.artifact_id') AND a.task_id=e.task_id
+            LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+            LEFT JOIN runtime_file_revisions r ON r.result=a.id
+            LEFT JOIN runtime_edit_previews p ON p.tool_record_id=f.tool_record_id
+            WHERE e.type='project_artifact_archived' AND (a.kind IN ('runtime_file','runtime_script_bundle') OR r.base IS NOT NULL)
+            AND e.task_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,e.id''', (ids,)):
+        if states[row['task_id'], row['id']][0] in ('saved', 'separate'):
+            files = result[row['task_id']]['files']
+            if files and files[-1]['id'] == row['id']:
+                files.pop()
+            files.append(dict(id=row['id'], path=row['path'], name=Path(row['path']).name, kind=row['kind'],
+                              source=row['source'], parent=row['base'], sha256=row['sha256'], original=row['original']))
+    for task in result.values():
+        known = {}
+        for file in task['files']:
+            parent = known.get(file.pop('parent'))
+            source = file.pop('source') or file['path']
+            key = (task['id'], source) if not parent else parent[0]
+            versions, hashes = series.setdefault(key, ([], {}))
+            base = hashes.get(file.pop('original'))
+            if parent:
+                file['name'] = parent[1]['name']
+                base = parent[1]['version']
+            file.update(version=len(versions)+1, base=base, latest=True,
+                        root=versions[0]['id'] if versions else file['id'])
+            if versions:
+                versions[-1]['latest'] = False
+            versions.append(file)
+            known[file['id']] = key, file
+            if digest := file.pop('sha256'):
+                hashes[digest] = file['version']
+    return [result[number] for number in tasks if number in result]
+
+
+def drafts(db, owner, *, message=None):
+    if not owner:
+        return []
+    rows = db.execute('''WITH scope(origin,through) AS (
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT m.id,d.root,d.base,d.version,CASE WHEN m.id=? THEN m.content ELSE substr(m.content,1,128) END AS content,
+            (SELECT path FROM daily_saved_drafts s WHERE s.message=m.id ORDER BY rowid DESC LIMIT 1) AS saved
+        FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+        JOIN daily_work_drafts d ON d.message=m.id
+        LEFT JOIN daily_work_members w ON w.message=m.id
+        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+        WHERE c.message IS NULL AND coalesce(w.number,0)=? AND (? IS NULL OR m.id=?) ORDER BY m.id''',
+        (owner, owner, message, owner, work_items.focus(db, owner), message, message))
+    result = []
+    for row in rows:
+        item = dict(row)
+        text = item.pop('content')
+        item['title'] = ' '.join(text.strip('# *\n').split())[:40]
+        if message is not None:
+            item['content'] = text
+        result.append(item)
+    return result

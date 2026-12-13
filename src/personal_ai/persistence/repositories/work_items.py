@@ -187,22 +187,24 @@ def archive_accepted(db, owner):
     rows = db.execute('''WITH scope(origin,through) AS (
         SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
         SELECT i.number, max(m.content) FILTER(WHERE m.role='user') AS request,
-            max(m.content) FILTER(WHERE m.source='work_receipt') AS receipt
+            max(m.content) FILTER(WHERE m.source='work_receipt') AS receipt, max(link.task) AS linked
         FROM daily_work_standalone i JOIN daily_work_members w ON w.number=i.number
         JOIN daily_chat_messages m ON m.id=w.message JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
         LEFT JOIN daily_work_changes c ON c.owner=i.owner AND c.message=m.id
+        LEFT JOIN daily_work_tasks link ON link.receipt=m.id
         WHERE i.owner=?
         GROUP BY i.number HAVING count(*)=2 AND count(c.message)=0 AND receipt IS NOT NULL''', (owner, owner, owner))
     for row in rows.fetchall():
         match = re.match(r'已交办后台任务 #(\d+) ', row['receipt'])
-        if not match or not row['request']:
+        task_id = row['linked'] or (int(match[1]) if match else None)
+        if not task_id or not row['request']:
             continue
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
             return
         if db.execute('''SELECT 1 FROM runtime_tasks t JOIN runtime_events e ON e.task_id=t.id
             WHERE t.id=? AND t.status='completed' AND t.session_deleted_at IS NULL AND e.type='artifact_accepted'
             AND json_extract(e.detail,'$.artifact_id')=(SELECT max(id) FROM runtime_artifacts
-                WHERE task_id=t.id AND kind='runtime_response')''', (int(match[1]),)).fetchone():
+                WHERE task_id=t.id AND kind='runtime_response')''', (task_id,)).fetchone():
             update(db, owner, 'finish', number=row['number'])
 
 

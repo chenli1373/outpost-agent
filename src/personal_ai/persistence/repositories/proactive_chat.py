@@ -8,7 +8,8 @@ import time
 
 from ...domain.questions import model_question
 from ..database import StateConflict
-from . import work_dreams, work_items
+from . import work_dreams, work_items, work_outputs
+from ...domain.work_versions import draft_request
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -359,7 +360,7 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
-    def complete(self, generation, text, *, work_route=False, proactive_session=False, session_id=None):
+    def complete(self, generation, text, *, work_route=False, proactive_session=False, session_id=None, draft_base=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -372,6 +373,18 @@ class ProactiveChatRecords(WorkContext):
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
+            if source == 'reply' and not proactive_session and session_id is None and not model_question(text):
+                owner = self._current(db)
+                request = db.execute("SELECT content FROM daily_chat_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (owner,)).fetchone()
+                if draft_base:
+                    versions = work_outputs.drafts(db, owner)
+                    base = next((v for v in versions if v['id'] == draft_base), None)
+                    if not base:
+                        raise StateConflict('原稿已经移除或工作已切换，请重新选择。')
+                    latest = max(v['version'] for v in versions if v['root'] == base['root'])
+                    db.execute('INSERT INTO daily_work_drafts VALUES (?,?,?,?)', (message_id, base['root'], draft_base, latest + 1))
+                elif request and draft_request(request[0]):
+                    db.execute('INSERT INTO daily_work_drafts VALUES (?,?,NULL,1)', (message_id, message_id))
             db.execute("UPDATE daily_chat_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
             proactive = row['source'] == 'proactive'
             same_day = state['daily_date'] == completed_at.date().isoformat()
@@ -488,11 +501,40 @@ class ProactiveChatRecords(WorkContext):
                 ORDER BY role!='user',id LIMIT 1''').fetchone()
             return row[0] if row else None
 
-    def record_work_receipt(self, message_id, text, *, db=None):
+    def work_link(self, reply=None):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            owner = self._current(db)
+            number = work_items.focus(db, owner)
+            return {'owner': owner or 0, 'number': number, 'reply': reply}
+
+    def link_input(self, link):
+        def record(db, task_id, session_id, input_id):
+            owner = self._current(db)
+            if (owner or 0) != link.owner or work_items.focus(db, owner) != link.number:
+                raise StateConflict('当前工作已切换，请确认要接着做哪件事，再发一次。')
+            text = f'已交办任务 #{task_id}。可以问“这项工作做得怎么样了？”'
+            if link.reply:
+                member = db.execute('SELECT number FROM daily_work_members WHERE message=?', (link.reply,)).fetchone()
+                if (member[0] if member else 0) != link.number:
+                    raise StateConflict('交办消息来自另一项工作。请先切回原来的工作。')
+                if not self.record_work_receipt(link.reply, text, db=db, task_id=task_id, input_id=input_id):
+                    raise StateConflict('这次交办已经处理过，或会话已切换。请先查看工作进度。')
+            else:
+                if not link.number:
+                    owner = self._active_session(db)
+                    work_items.update(db, owner, 'start', f'交办任务 #{task_id}')
+                receipt = self._append_message(db, 'assistant', 'work_receipt', text, self.clock().isoformat())
+                db.execute('INSERT INTO daily_work_tasks VALUES (?,?,?)', (receipt, task_id, input_id))
+        return record
+
+    def record_work_receipt(self, message_id, text, *, db=None, task_id=None, input_id=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE daily_chat_messages SET source='work_receipt', content=?
                 WHERE id=? AND source='work_route'
                 AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""", (text, message_id))
+            if updated.rowcount and task_id:
+                db.execute('INSERT INTO daily_work_tasks VALUES (?,?,?)', (message_id, task_id, input_id))
             return updated.rowcount == 1
 
     def message(self, message_id):

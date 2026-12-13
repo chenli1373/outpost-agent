@@ -482,6 +482,7 @@ class WorkSelection(BaseModel):
 
 
 class DailyChatPrompt(RuntimePrompt):
+    draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     work_selection: WorkSelection | None = None
     workspace_routing: bool = False
@@ -524,7 +525,14 @@ class RuntimeClassificationRequest(BaseModel):
     allow_model_review: Literal[True]
 
 
+class WorkLink(BaseModel):
+    owner: int = Field(ge=0, le=2**63-1)
+    number: int = Field(ge=0, le=2**63-1)
+    reply: int | None = Field(default=None, gt=0, le=2**63-1)
+
+
 class RuntimeFollowupRequest(RuntimePrompt):
+    work_link: WorkLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
     start_paused: bool = Field(default=False, strict=True)
@@ -643,6 +651,7 @@ class RuntimeBudgetRequest(BaseModel):
 
 
 class RuntimeTaskRequest(RuntimePrompt):
+    work_link: WorkLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     session_name: str | None = Field(default=None, max_length=200)
     goal: str | None = Field(default=None, max_length=100_000, pattern=r'\S')
@@ -3102,6 +3111,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                'criteria': request.skill_trial_criteria}
             if managed_runtime and request.skill_scope == 'installed' and not request.skill_trial:
                 submit_kwargs['smart_office'] = True
+            if request.work_link:
+                if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
+                    raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
+                submit_kwargs['record_input'] = proactive.link_input(request.work_link)
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             if managed_runtime and request.approval_review:
                 runtime_service.approval_reviewer.bind(handle, request)
@@ -3595,6 +3608,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 reference_options['include_git'] = True
             if request.existing_material_only:
                 reference_options['existing_material_only'] = True
+            if request.work_link:
+                if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
+                    raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
+                reference_options['record_input'] = proactive.link_input(request.work_link)
             handle = await runtime_service.followup(task_id, request.prompt, **reference_options)
             if handle and managed_runtime and request.approval_review:
                 runtime_service.approval_reviewer.bind(handle, request)
@@ -3623,6 +3640,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not managed_runtime:
                 raise HTTPException(404, '此任务未启用自动归档')
             return runtime_service.delivery_conflict(task_id, artifact_id, decision=decision)
+
+        @app.get('/daily-chat/work-files/{task_id}/{artifact_id}')
+        async def view_work_file(task_id: int, artifact_id: int):
+            if not managed_runtime:
+                raise StateConflict('当前没有启用文件交付。')
+            _, text = runtime_service.work_file(proactive, task_id, artifact_id)
+            return {'content': text}
+
+        @app.post('/daily-chat/work-files/{task_id}/{artifact_id}/revise', status_code=202)
+        async def revise_work_file(task_id: int, artifact_id: int, request: RuntimePrompt):
+            if not managed_runtime or request.references or request.images:
+                raise StateConflict('本轮只能修改选中的文字稿。')
+            current = require_task_model(task_id, check_reference=True)
+            if not current or not request.reference_configuration or current['configuration'] != request.reference_configuration:
+                raise StateConflict('任务模型已变化，请重新确认。')
+            handle = await runtime_service.revise_work_file(proactive, task_id, artifact_id, request.prompt)
+            if handle is None:
+                raise StateConflict('原任务正忙，请稍后再试。')
+            return {'task_id': handle.task_id}
 
         @app.get('/runtime/tasks/{task_id}/artifacts/{artifact_id}')
         async def runtime_artifact(task_id: int, artifact_id: int, published: bool = False, retained: bool = False):
@@ -4105,7 +4141,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
-                             session_id=None, validate_share=None):
+                             session_id=None, validate_share=None, draft_base=None):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
@@ -4149,7 +4185,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 budget=context_budget, source=source, memory=memory if session_id is None else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id)
+                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base)
             return message_id, profile.name, selection
 
     @app.put('/daily-chat/memories/sharing')
@@ -4238,6 +4274,35 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/daily-chat/work-options')
     async def work_options(query: str = Query(default='', max_length=60)):
         return proactive.work_options(query)
+
+    @app.get('/daily-chat/work-outputs')
+    async def daily_work_outputs():
+        return proactive.work_results()
+
+    @app.get('/daily-chat/drafts/{message}')
+    async def daily_draft(message: Annotated[int, Field(gt=0, le=2**63-1)]):
+        return proactive.work_draft(message)
+
+    @app.post('/daily-chat/drafts/{message}/save')
+    async def save_daily_draft(message: Annotated[int, Field(gt=0, le=2**63-1)]):
+        from ...artifacts.exports import _write_atomic
+        if not project_archive_root:
+            raise StateConflict('当前没有设置交付目录。')
+        item = proactive.work_draft(message)
+        folder = Path(project_archive_root).resolve() / 'drafts'
+        if folder.resolve() != folder:
+            raise StateConflict('保存位置已发生变化，未写入文件。')
+        target = folder / f"稿件-{item['root']}-第{item['version']}版-{uuid4().hex[:8]}.md"
+        try:
+            _write_atomic(target, item['content'], overwrite=False)
+        except OSError as error:
+            raise StateConflict('保存失败，原文仍在聊天中，请检查保存目录。') from error
+        proactive.record_draft_path(message, target)
+        return {'path': str(target)}
+
+    @app.get('/daily-chat/work-link')
+    async def daily_work_link():
+        return {'work_link': proactive.work_link() if managed_runtime else None}
 
     @app.post('/daily-chat/work')
     async def daily_work(request: DailyWorkChange):
@@ -4414,6 +4479,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 selection['original'] = request.prompt
                 if len(content) > 100000:
                     raise StateConflict('补充后的消息过长，请缩短后重试。')
+            if request.draft_base:
+                if is_proactive or wechat_generation is not None or selection or request.answer_to:
+                    raise StateConflict('请在当前总会话中单独选择稿件。')
+                proactive.work_draft(request.draft_base)
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
@@ -4422,7 +4491,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             try:
                 message_id, persona_name, selection = await run_daily_chat(
-                    source='reply', model_alias=request.model_alias, work_routes=work_routes,
+                    source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
                     proactive_session=is_proactive, session_id=session_id,
                     validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images))
@@ -4451,7 +4520,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
                     **({'work_changes': work_changes} if work_changes else {}),
-                    **({'work_route': work_routes[0].model_dump(exclude_none=True)} if work_routes else {})}
+                    **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes else {})}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

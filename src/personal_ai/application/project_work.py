@@ -108,7 +108,7 @@ class ProjectWork:
         else:
             with self.runtime.store.session() as db:
                 self.runtime.mark_chat_detached(task_id, db=db)
-                result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt, db=db)
+                result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt, db=db, task_id=task_id)
         return result
 
     def watch_targets(self):

@@ -1544,7 +1544,7 @@ class PiModelAdapter:
                         side_effect=side_effect,
                         script_output_root=self._script_output_roots.pop(call_id, None),
                         project_file=project_file if replay_path is None else None, native_read_path=native_read_path,
-                        replay_file_path=replay_path,
+                        replay_file_path=replay_path, project_permission=self._permission if replay_path is None else None,
                         skill_activations=(self._gateway.path_activations(project_file)
                                            if project_file is not None and isinstance(self._gateway, SkillInvocation)
                                            else ()),

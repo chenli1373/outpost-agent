@@ -3,7 +3,7 @@ import base64
 import re
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +41,15 @@ class RuntimeStore:
         self.office_grants = {}  # 仅限当前运行实例，服务重启后不恢复执行权。
         with store.session() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS runtime_file_revisions (
+                    input_id INTEGER PRIMARY KEY REFERENCES runtime_messages(id) ON DELETE CASCADE,
+                    base INTEGER NOT NULL REFERENCES runtime_artifacts(id),
+                    result INTEGER UNIQUE REFERENCES runtime_artifacts(id)
+                );
+                CREATE TABLE IF NOT EXISTS runtime_input_materials (
+                    input_id INTEGER PRIMARY KEY REFERENCES runtime_messages(id) ON DELETE CASCADE,
+                    names TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runtime_output_continuations (
                     source_call_id INTEGER PRIMARY KEY REFERENCES runtime_model_calls(id),
                     session_id INTEGER NOT NULL REFERENCES runtime_sessions(id),
@@ -494,7 +503,7 @@ class RuntimeStore:
             message_id = self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
-            self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated,
+            self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, rules_updated=rules_updated,
                               round_model_ceiling=initial_turn_ceiling)
             if skill_catalog:
                 project_key = task_options.get('project_key')
@@ -911,7 +920,7 @@ class RuntimeStore:
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
-            self._input_event(db, task_id, session_id, prompt, reference_entries, followup=True,
+            self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
                               existing_material_only=existing_material_only)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
@@ -1274,8 +1283,11 @@ class RuntimeStore:
     def global_rules_updated(self, session_id):
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
 
-    def _input_event(self, db, task_id, session_id, prompt, reference_entries, *, followup=False, rules_updated=False,
+    def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
                      round_model_ceiling=None, existing_material_only=False):
+        if reference_entries:
+            names = [Path(path).name for path, _ in reference_entries]
+            db.execute('INSERT INTO runtime_input_materials VALUES (?,?)', (message_id, json.dumps(names, ensure_ascii=False)))
         detail = {'chars': len(prompt)}
         if followup:
             detail['followup'] = True
@@ -1550,9 +1562,24 @@ class RuntimeStore:
                 self._finish(db, task_id, session_id, 'awaiting_user', 'tool_result_missing', now)
             return pending is not None
 
+    def _capture_permission(self, db, task_id, active):
+        # 本轮目录信任只存在内存中。保留数据库中的撤销、过期和范围约束，不恢复旧轮次授权。
+        broker = self.permission_broker(task_id, db=db)
+        if not active or not active.project_access or broker.effective_state in ('expired', 'revoked'):
+            return broker
+        row = db.execute("""SELECT directory,identity,read_only FROM runtime_project_round_access
+            JOIN runtime_project_sessions USING(task_id) WHERE task_id=?""", (task_id,)).fetchone()
+        delivery = Path(self.store.path).resolve().parent / 'runtime-workspace' / 'project-delivery' / str(task_id)
+        if (not row or Path(row['directory']) != active.project_root or row['identity'] != active.project_identity
+                or active.project_delivery != delivery):
+            return broker
+        return replace(broker, project_root=active.project_root, project_identity=active.project_identity,
+                       project_delivery=delivery, project_access=active.project_access,
+                       project_read_only=active.project_read_only or bool(row['read_only']))
+
     def finish_tool_call(self, tool_call_id, *, status, reason=None, side_effect=None, content=None,
                          edit_preview=None, script_output_root=None, project_file=None, skill_activations=(),
-                         native_read_path=None, replay_file_path=None):
+                         native_read_path=None, replay_file_path=None, project_permission=None):
         replay_write_output = None
         now = _now()
         with self.store.session() as db:
@@ -1585,7 +1612,7 @@ class RuntimeStore:
                 from ...capabilities.registry import ToolRegistry
                 from ...domain.calls import ToolCall
 
-                permission = self.permission_broker(call['task_id'], db=db)
+                permission = self._capture_permission(db, call['task_id'], project_permission)
                 read = ToolCall(call['call_id'], 'read', {'path': native_read_path})
                 if permission.review(read, ToolRegistry().get('read'), replay_output=replay_file_path is not None).allowed:
                     digest = sha256(json.loads(content)['summary'].encode('utf-8')).hexdigest()
@@ -1603,7 +1630,7 @@ class RuntimeStore:
                     from ...runtime.contracts import ToolCall
 
                     binding = ToolRegistry().get(call['tool'])
-                    grant = self.permission_broker(call['task_id'], db=db).review(
+                    grant = self._capture_permission(db, call['task_id'], project_permission).review(
                         ToolCall(call['call_id'], call['tool'], {'path': preview['path']}), binding)
                     capture = preview if replay_file_path is None else preview | {'path': replay_file_path}
                     raw, failure = capture_verified_file(capture) if grant.allowed else (None, grant.reason)
@@ -1820,6 +1847,8 @@ class RuntimeStore:
                                     (session_id, text, now)).fetchone()[0]
             artifact = self._record_artifact(db, task_id, session_id, 'runtime_response', 'text/plain',
                                              f'runtime-message://{message_id}', 1, now)
+            db.execute('''UPDATE runtime_file_revisions SET result=? WHERE result IS NULL AND input_id=(
+                SELECT max(id) FROM runtime_messages WHERE session_id=? AND role='user')''', (artifact['id'], session_id))
             self._event(db, task_id, session_id, 'model_turn', turn_detail)
             self._event(db, task_id, session_id, 'artifact_written', {'artifact_id': artifact['id']})
             self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
