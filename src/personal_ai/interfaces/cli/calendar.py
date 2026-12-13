@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from ...application.github_stars import MAX_REQUESTS, PAGES
 from ...application.calendar_tasks import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
 
 
@@ -61,6 +62,10 @@ def calendar_intent(text):
     text = text.strip().rstrip('。')
     if re.fullmatch(r'(?:请)?(?:帮我)?(?:创建|订阅|开启)\s*(?:github\s*[与和、&+]\s*ai\s*)?(?:技术)?周报', text, re.I):
         return 'weekly'
+    if match := re.fullmatch(r'(开启|关闭)周报\s*[#＃]?(\d{1,12})\s*的?\s*github\s*采集', text, re.I):
+        return f'github {"on" if match[1] == "开启" else "off"} {match[2]}'
+    if re.fullmatch(r'(?:查看)?github\s*(?:采集状态|增长榜状态)', text, re.I):
+        return 'github'
     if text in ('查看定时任务额度', '查看自动任务额度'):
         return 'budget'
     if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text):
@@ -116,6 +121,41 @@ def _budget(call_api, display):
 
 def show_calendar(call_api, request, *, display, confirm):
     path = '/runtime/schedules'
+    if match := re.fullmatch(r'github (on|off) (\d{1,12})', request):
+        enabled, number = match[1] == 'on', match[2]
+        label = '开启' if enabled else '关闭'
+        display(f'{label}周报 #{number} 的 GitHub 采集 · 不改动其他周报授权')
+        if enabled:
+            display('在计划有效期内每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名），保留 8 周快照和长期上榜依据。')
+        if confirm():
+            result = call_api(f'{path}/{number}/github', method='PUT', body={'enabled': enabled, 'confirmed': True})
+            display(f"周报 #{number} · {_STATES[result['state']]} · 已{label}采集授权")
+        return
+    if request == 'github':
+        info = call_api(path + '/github')
+        display('GitHub 采集 · ' + ('启用' if info['active'] else '未启用'))
+        if info.get('auth_failed'):
+            display('认证失败，已停止采集。请更新 .env 中的 GITHUB_TOKEN 并重启。')
+        elif info.get('token_configured'):
+            display('已配置 GITHUB_TOKEN · 仅查询公开仓库')
+        else:
+            display('匿名查询 · 可在 .env 配置 GITHUB_TOKEN 后重启')
+        display(f"候选 {info['pool']:,} 个 · 周快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
+        run = info['sweep']
+        if run:
+            display(f"{_time(run['day'])[:10]} · 进度 {run['page']}/{PAGES} 页 · 缺 {run['skipped']} 页 · "
+                    f"请求 {run['requests']}/{MAX_REQUESTS} 次")
+            if run['error']:
+                display(f"最近请求未成功 · {run['error']}")
+            if run['requests'] >= MAX_REQUESTS and (run['page'] < PAGES or info['deferred']):
+                display('今日请求额度已用完，明天重新采集。')
+            elif info['active'] and not info.get('auth_failed') and (run['page'] < PAGES or info['deferred']) and run['error']:
+                display(f"下一次请求不早于 {_time(run['next_at'])}")
+            if info['active'] and info['deferred'] and run['requests'] < MAX_REQUESTS:
+                display(f"常规分页结束后，剩余额度内尝试补采 {info['deferred']} 页。")
+        display('用「开启周报 1 的 GitHub 采集」或「关闭周报 1 的 GitHub 采集」管理对应计划。')
+        display('请保持服务在北京时间周一 00:00 至 00:15 运行。相邻两周有可比计数后出榜。')
+        return
     if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
         _budget(call_api, display)
         if match[1]:
@@ -131,6 +171,8 @@ def show_calendar(call_api, request, *, display, confirm):
         for plan in plans:
             due = _time(plan['due']) if plan['due'] is not None else '无下一期'
             display(f"#{plan['id']} {plan['spec']['title']} · {_STATES[plan['state']]} · {due}")
+            if plan['spec']['kind'] == 'weekly':
+                display('  GitHub 自动采集 · ' + ('已授权' if plan['spec'].get('github_stars') else '未授权'))
             history = call_api(f"{path}/{plan['id']}")
             if history:
                 last = history[0]
@@ -259,13 +301,16 @@ def show_calendar(call_api, request, *, display, confirm):
         _budget(call_api, display)
     if kind == 'weekly':
         _preview(call_api, due, display)
-    display('材料范围 公开网页 · 只读 DeepSeek 联网' if kind == 'weekly' else '资料与工具范围 无')
+        display('同时启用 GitHub 官方公开数据采集 · 每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名） · 目标 5,000 个仓库')
+        display('服务运行期间每周一 00:00–00:15 采集，保留 8 周快照，长期保留上榜依据。/schedule github 查看进度。')
+    display('材料范围 公开网页 · DeepSeek 联网和 GitHub 公开仓库元数据' if kind == 'weekly' else '资料与工具范围 无')
     if not confirm():
         return
     plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
                     'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
-                    'network': kind == 'weekly', 'creation_key': uuid4().hex, 'confirmed': True})
+                    'network': kind == 'weekly', 'github_stars': kind == 'weekly',
+                    'creation_key': uuid4().hex, 'confirmed': True})
     display(f"计划 #{plan['id']} 已保存。")
 
 

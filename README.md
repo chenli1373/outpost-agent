@@ -48,9 +48,19 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 用 `/schedule` 查看计划，用 `/schedule history 1` 查看第 1 个计划的执行记录和文件路径。把 `history` 换成 `pause`、`resume`、`cancel` 或 `run` 可暂停、恢复、取消或立即运行。服务停止时不执行，恢复后只在窗口内补跑最近一期。普通任务窗口为 1 小时，周报为 24 小时。
 
-周报每周一北京时间 09:00 开始生成，统计上一自然周，最多调用模型 8 次、联网 8 次、执行 300 秒。`/schedule run 1 2026-12-07` 可指定已经到来的周一期次。补做单个缺失模块可用「补做周报 1 2026-12-07 GitHub 增长榜」，沿用原期次的授权、窗口和剩余额度，保留原版。HTML 与 Markdown 留在本机。
+周报每周一北京时间 09:00 开始生成，统计上一自然周，生成报告最多调用模型 8 次、DeepSeek 联网工具 8 次、执行 300 秒。`/schedule run 1 2026-12-07` 可指定已经到来的周一期次。补做单个缺失模块可用「补做周报 1 2026-12-07 GitHub 增长榜」，沿用原期次的授权、窗口和剩余额度，保留原版。HTML 与 Markdown 留在本机。
 
-GitHub 榜单仅统计两端都有可靠计数的仓库。日常版从 `~/personal-ai-data/outputs/scheduled/github-star-snapshots/YYYY-MM-DD.json` 读取自行核实的周一零点快照，缺数据时显示缺失日期。下方是格式示例，数字仅为演示。
+### GitHub 增长榜
+
+订阅周报时，确认卡会同时列出 GitHub 公开数据采集授权。旧计划保持原权限。先用 `/schedule` 查看计划编号，然后输入「开启周报 1 的 GitHub 采集」或「关闭周报 1 的 GitHub 采集」。输入「查看 GitHub 采集状态」或 `/schedule github` 查看候选数、当前进度、快照数量和占用空间。也支持 `/schedule github on 1` 和 `/schedule github off 1`。
+
+- 授权生效且 Outpost 服务运行时，每天通过 GitHub 官方 API 更新候选库。将公开仓库按创建时间分成五组，每组按 Star 总数取最多 1,000 个。分页变化、重复项目、限流等都可能使实际数量少于 5,000。所有有效计划共用每日最多 60 次 GitHub 请求。仅采集不消耗模型或 DeepSeek 联网额度。
+- 推荐在安装目录 `.env` 中设置 `GITHUB_TOKEN` 后重启。GitHub Settings → Developer settings → Personal access tokens → Fine-grained tokens 中创建仅访问公开仓库的令牌，不添加额外权限。未配置时匿名查询，认证失败后停止采集，更新令牌并重启可恢复。
+- 请让同一份日常数据对应的服务在北京时间每周一 00:00 至 00:15 保持运行。仅在这个窗口内收到的计数进入快照。中断后从已保存进度续采，过期无法补记。模型生成周报仍需要单独设置自动调用额度。
+- 相邻两个周一都有数据的仓库按 GitHub ID 匹配，按期末减期初的 Star 净增长排序，取已覆盖仓库前五。报告列出实际采集时间和覆盖缺口。周一零点是计划边界，分批读取的时间和 GitHub 索引更新可能存在偏差。
+- `github-stars.sqlite3` 与主状态库同目录，保留近 8 周计数，长期保留各期上榜依据。每次更新只保留当前候选的 ID、名称和短简介。暂停、取消或到期的计划停止授权，若有其他已启用的周报，采集继续。
+
+没有自动榜单时，日常版仍可从 `~/personal-ai-data/outputs/scheduled/github-star-snapshots/YYYY-MM-DD.json` 读取自行核实的周一零点快照，缺数据时显示缺失日期。下方是格式示例，数字仅为演示。
 
 ```json
 {"observed_at":"2026-12-07T00:00:00+08:00","source":"核对记录编号","repositories":{"org/repo":{"stars":100,"description_zh":"项目简介"}}}

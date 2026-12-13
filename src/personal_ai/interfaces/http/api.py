@@ -517,6 +517,7 @@ class RuntimeProjectReadScope(BaseModel):
 
 
 class CalendarRequest(BaseModel):
+    github_stars: bool = Field(default=False, strict=True)
     kind: Literal['reminder', 'task', 'weekly']
     text: str = Field(default='', max_length=4000)
     due: datetime | None = None
@@ -529,6 +530,11 @@ class CalendarRequest(BaseModel):
     model_alias: str | None = None
     network: bool = Field(default=False, strict=True)
     creation_key: str = Field(min_length=20, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    confirmed: Literal[True]
+
+
+class GithubCollectionChange(BaseModel):
+    enabled: bool = Field(strict=True)
     confirmed: Literal[True]
 
 
@@ -1931,11 +1937,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
                                asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
                                asyncio.create_task(dispatch_wechat_documents())]
+            collector = (asyncio.create_task(calendar_tasks.stars.collect(calendar_tasks.github_authorized))
+                         if calendar_tasks is not None else None)
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
             finally:
                 scheduler.cancel()
+                if collector is not None:
+                    collector.cancel()
+                    await asyncio.gather(collector, return_exceptions=True)
                 for job in wechat_jobs:
                     job.cancel()
                 if wechat_jobs:
@@ -2574,6 +2585,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def list_calendar():
             return require_calendar().list()
 
+        @app.get('/runtime/schedules/github')
+        def github_collection_status():
+            calendar = require_calendar()
+            return calendar.stars.status() | {
+                'active': calendar.github_authorized(datetime.now(timezone.utc).timestamp()),
+                'token_configured': bool(os.environ.get('GITHUB_TOKEN', '').strip()),
+                'auth_failed': calendar.stars.auth_failed,
+            }
+
         @app.get('/runtime/schedules/weekly-preview')
         def preview_calendar(due: datetime):
             if due.utcoffset() is None or due.weekday() != 0 or due.year < 1970:
@@ -2593,6 +2613,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                due=due.timestamp() if due else None, text=request.text)
             wake.set()
             return result
+
+        @app.put('/runtime/schedules/{plan_id}/github')
+        def change_github_collection(plan_id: int, request: GithubCollectionChange):
+            return require_calendar().set_github(plan_id, request.enabled, datetime.now(timezone.utc).timestamp())
 
         @app.post('/runtime/schedules/{plan_id}/run')
         async def run_calendar(plan_id: int, request: CalendarRunNow):
@@ -2635,6 +2659,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '计划时间和授权截止时间均须带时区')
             due_at = due.timestamp() if due is not None else None
             repeat = request.repeat_seconds
+            if request.github_stars and request.kind != 'weekly':
+                raise HTTPException(422, '仅技术周报可启用 GitHub 采集')
             if request.kind == 'weekly':
                 planned = next_weekly(now)
                 if due_at is not None and due_at != planned:

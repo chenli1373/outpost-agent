@@ -4,6 +4,7 @@ import ast
 import asyncio
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -193,10 +194,20 @@ def _https_proxy(endpoint):
     return None
 
 
-def fetch_bytes(url, limit, *, direct=False, deadline=None):
+def fetch_bytes(url, limit, *, direct=False, deadline=None, github_search=False):
     deadline = monotonic() + 20 if deadline is None else deadline
     for hop in range(6):
         endpoint = validate_public_url(url)
+        headers = {'User-Agent': 'Outpost/1.0'}
+        if github_search:
+            if not direct or (endpoint.scheme, endpoint.netloc, endpoint.path) != (
+                    'https', 'api.github.com', '/search/repositories'):
+                raise ValueError('GitHub 认证仅允许官方仓库搜索接口，禁止重定向')
+            token = os.environ.get('GITHUB_TOKEN', '').strip()
+            if token:
+                if not re.fullmatch(r'[A-Za-z0-9_]+', token):
+                    raise ValueError('GITHUB_TOKEN 格式错误')
+                headers['Authorization'] = 'Bearer ' + token
         timeout = min(20, deadline - monotonic())
         if timeout <= 0:
             raise TimeoutError('联网读取超过总时限')
@@ -210,7 +221,7 @@ def fetch_bytes(url, limit, *, direct=False, deadline=None):
                 proxy, address, timeout)
         try:
             request_target = urlunsplit(('', '', endpoint.path or '/', endpoint.query, ''))
-            connection.request('GET', request_target, headers={'User-Agent': 'Outpost/1.0'})
+            connection.request('GET', request_target, headers=headers)
             with connection.getresponse() as response:
                 if not direct and response.status in (301, 302, 303, 307, 308):
                     if hop == 5 or not (location := response.getheader('Location')):
