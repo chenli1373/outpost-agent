@@ -27,6 +27,7 @@ from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .calendar import calendar_intent, show_calendar
+from .project_watch import intent as watch_intent, show_watch
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
@@ -684,11 +685,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     proactive_unread = False
     presence_id = uuid4().hex
     next_presence = 0
+    watch_badge = ''
     watch_proactive = False
     composer.track_focus = styled_chat and workspace_chat
 
     def refresh_proactive(*, force=False):
-        nonlocal next_presence, proactive_unread
+        nonlocal next_presence, proactive_unread, watch_badge
         if not watch_proactive or not composer.track_focus:
             return
         now = monotonic()
@@ -701,8 +703,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             unread = presence.get('unread', False)
             for notice in presence.get('watch_notices', ()):
                 composer.clear()
+                if notice['status'] == 'watch_suggested':
+                    name = Path(notice['directory']).name.translate(_TERMINAL_CONTROLS)
+                    print(f'想持续了解 {name} 的进展？可以说“帮我盯着 {name} 的项目进度”。忽略即可，不会再问。', flush=True)
+                    continue
                 label = '跟进受阻，查看 /todo' if notice['status'] == 'project_watch_blocked' else '项目任务状态有变化'
+                if notice.get('topic'):
+                    label = f"{notice['topic']} · {notice['summary']}".translate(_TERMINAL_CONTROLS)
                 print(f"{label} · /tasks {notice['task_id']}", flush=True)
+                if composer.status is not None:
+                    base = composer.status.removeprefix(watch_badge)
+                    watch_badge = f"跟进 #{notice['task_id']} · 说“查看跟进”  ·  "
+                    composer.status = watch_badge + base
         except (*_LOOKUP_ERRORS, HTTPError):
             return
         if unread != proactive_unread and composer.status is not None:
@@ -2251,6 +2263,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         composer.status = status.translate(_TERMINAL_CONTROLS)
                         if watch_proactive and proactive_unread:
                             composer.status = '主动聊天未读 Ctrl+O  ·  ' + composer.status
+                        if watch_proactive and watch_badge:
+                            composer.status = watch_badge + composer.status
                         update_session_status(task, active_project)
                         if not composer.welcomed and task is None:
                             composer.welcome(composer.session_status.split(' · ', 2)[1])
@@ -2278,6 +2292,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     count, unit, repeats = periodic.groups()
                     seconds = int(count) * {'秒': 1, '分钟': 60, '小时': 3600, '天': 86400}[unit]
                     command, args = '/periodic', [f'{seconds} {repeats}']
+                if (workspace_chat and not input_images and command != '/periodic'
+                        and (watch_action := watch_intent(prompt))):
+                    try:
+                        if watch_action in ('list', 'report'):
+                            watch_badge = ''
+                        show_watch(call_api, prompt, watch_action, project=(task or {}).get('project_directory'),
+                                   model_alias=model_alias or ((task or {}).get('model_selection') or {}).get('alias'),
+                                   display=lambda message: print(message.translate(_TERMINAL_CONTROLS)),
+                                   ask=lambda label: composer.read(label, '', lambda _: []))
+                    except HTTPError as error:
+                        print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    except ValueError as error:
+                        print_error(str(error).translate(_TERMINAL_CONTROLS))
+                    except _LOOKUP_ERRORS:
+                        print_error('没能确认操作结果，请说“查看跟进”核对。')
+                    draft = previous_draft
+                    continue
                 calendar_request = (args[0] if args else '') if command == '/schedule' else (
                     calendar_intent(prompt) if workspace_chat and not input_images else None)
                 if calendar_request is not None:

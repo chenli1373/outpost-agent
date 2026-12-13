@@ -15,7 +15,7 @@ from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .deliveries import archive_states
-from .project_watch import current_plan, finish_watch, update_block
+from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
@@ -300,6 +300,8 @@ class RuntimeStore:
                 CREATE INDEX IF NOT EXISTS runtime_message_session ON runtime_messages(session_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_attempt_task ON runtime_attempts(task_id, number);
                 CREATE INDEX IF NOT EXISTS runtime_event_task ON runtime_events(task_id, id);
+                CREATE INDEX IF NOT EXISTS watch_suggestion_events ON runtime_events(id)
+                    WHERE type='watch_suggested';
                 CREATE INDEX IF NOT EXISTS runtime_model_call_task ON runtime_model_calls(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_tool_call_task ON runtime_tool_calls(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_artifact_task ON runtime_artifacts(task_id, id);
@@ -457,7 +459,8 @@ class RuntimeStore:
                           permission=None, start_paused=False,
                           input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
-                          project_rules=None, project_progress=False, project_access=None, record_input=None, **task_options):
+                          project_rules=None, project_progress=False, project_access=None, record_input=None,
+                          initial_turn_ceiling=None, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -491,7 +494,8 @@ class RuntimeStore:
             message_id = self._append_message(db, session_id, Message('user', prompt, images=tuple(images)), now, input_text=input_text)
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
-            self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated)
+            self._input_event(db, task_id, session_id, prompt, reference_entries, rules_updated=rules_updated,
+                              round_model_ceiling=initial_turn_ceiling)
             if skill_catalog:
                 project_key = task_options.get('project_key')
                 if project_key and len(skill_catalog) > 1:
@@ -1060,7 +1064,10 @@ class RuntimeStore:
                     WHERE remaining>0 AND due_at<=? AND t.session_deleted_at IS NULL AND t.session_archived=0
                     ORDER BY due_at LIMIT 20''', (now,)):
                 revision, files = current_plan(db, row['task_id'])
-                plans.append(dict(row) | {'revision': revision, 'watch_files': files})
+                plan = dict(row) | {'revision': revision, 'watch_files': files}
+                if files is not None and (config := watch_settings(db, row['task_id'], revision)):
+                    plan['settings'] = config
+                plans.append(plan)
             return plans
 
     def skip_project_schedule(self, task_id, due, now, reason, *, revision=None):
@@ -1074,9 +1081,13 @@ class RuntimeStore:
             if row is None:
                 return
             interval = row['interval_seconds']
-            missed = min(row['remaining'], int((now - due) // interval) + 1)
+            config = watch_settings(db, task_id, current) if files is not None else None
+            count_checks = not config or config.get('count_checks', True)
+            missed = int((now - due) // interval) + 1
+            if count_checks:
+                missed = min(row['remaining'], missed)
             changed = db.execute('''UPDATE runtime_project_schedules SET remaining=remaining-?,due_at=due_at+?
-                WHERE task_id=? AND due_at=?''', (missed, missed * interval, task_id, due)).rowcount
+                WHERE task_id=? AND due_at=?''', (missed if count_checks else 0, missed * interval, task_id, due)).rowcount
             if changed:
                 if files is not None:
                     update_block(self, db, task_id, None if reason == 'unchanged' else reason)

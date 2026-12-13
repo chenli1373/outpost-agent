@@ -159,7 +159,8 @@ class RuntimeService:
                      preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
                      discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False, smart_project=False,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
-                     include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None):
+                     include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
+                     watch_baseline=False):
         if skill_trial is not None and skill_scope != 'installed':
             raise StateConflict('已安装 Skill 需要明确的独立试用授权')
         # Interactive work uses explicit caps; unattended work retains bounded defaults.
@@ -292,6 +293,11 @@ class RuntimeService:
                 raise StateConflict('当前模型仅支持聊天，无法读取引用材料')
             referenced, scoped_broker, reference_entries = self._add_references(
                 prompt, broker, references, bound_root, trusted=bool(access))
+            if watch_baseline:
+                if any(path != expected or Path(path).is_dir() for (path, _), expected in zip(reference_entries, references, strict=True)):
+                    raise StateConflict('跟进文件已经变更，请重新选择。')
+                scoped_broker = replace(scoped_broker, capabilities=frozenset({'document.read'}),
+                                        read_files=frozenset(references), read_roots=frozenset(references))
             if not include_git:
                 prompt, broker = referenced, scoped_broker
         inbox_delivery = (not include_git and self.inbox_archive is not None and bound_root is None
@@ -346,6 +352,7 @@ class RuntimeService:
             tool_call_limit=min(tool_limits, default=None),
             tool_proposal_limit=min(proposal_limits, default=None), context_chars_limit=self.max_context_chars,
             prepare_messages=prepare_messages, record_input=record_input, start_paused=start_paused,
+            initial_turn_ceiling=3 if watch_baseline else None,
             work_rules=work_rules,
             project_directory=str(bound_root) if bound_root is not None else None, project_rules=project_rules,
             project_progress=project_progress, project_access=project_access,
@@ -515,7 +522,7 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
-                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False):
+                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None):
         self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
@@ -535,7 +542,9 @@ class RuntimeService:
         bound = self.runtime.project_directory(task_id)
         bound_root = Path(bound) if bound else None
         previous = self.runtime.project_rules(task_id) if bound and not harness_replay else ''
-        if scheduled_due is not None and bound_root and self.directory_trust(bound_root)['trusted']:
+        if watch_files is not None:
+            project_rules_choice = 'keep'
+        elif scheduled_due is not None and bound_root and self.directory_trust(bound_root)['trusted']:
             directory_trust = 'saved'
         access = self._directory_access(bound_root, directory_trust) if not harness_replay else None
         project_rules = (self._project_rules_for_round(bound_root, previous, project_rules_choice, automatic=bool(access))
@@ -568,6 +577,17 @@ class RuntimeService:
         if remember:
             permission = self._with_read_roots(permission, remember)
             prompt += '\n\n本轮已获准只读的会话范围：\n' + '\n'.join(f'- {path}' for path in sorted(remember))
+        watch_permission = None
+        if watch_files is not None and scheduled_due is not None and permission is not None:
+            # A scheduled check never inherits a whole-directory project grant.
+            paths = frozenset(str(bound_root / name) for name in watch_files)
+            if paths and self.directory_trust(bound_root)['trusted'] and permission.state != 'revoked':
+                saved = self._directory_access(bound_root, 'saved')
+                # Only the live worker gets the renewable grant. Never serialize a trust callback.
+                watch_permission = replace(self._with_read_roots(PermissionBroker(), paths), read_files=paths,
+                                           smart_check=lambda: self._active_project_access(bound_root, *saved))
+            permission = replace(permission, read_roots=permission.read_roots & paths,
+                                 read_files=(permission.read_files or frozenset()) & paths)
         if scheduled_due is not None and permission is not None:
             permission = replace(permission, capabilities=permission.capabilities & {'document.read'},
                                  write_roots=None, skill_scripts=False)
@@ -589,7 +609,7 @@ class RuntimeService:
         if session_id is None:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
-            permission, task_id, bound_root, project_access,
+            watch_permission or permission, task_id, bound_root, project_access,
             checks=smart_project and not start_paused and scheduled_due is None and not harness_replay
             and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
@@ -2449,7 +2469,7 @@ class RuntimeService:
         permission['state'] = PermissionBroker.from_record(permission).effective_state
         live = self._permissions.get(task_id)
         if live and live.smart_check:
-            permission.update(state=live.effective_state, smart_office=True, skill_scripts=True,
+            permission.update(state=live.effective_state, smart_office=bool(live.skill_scripts), skill_scripts=live.skill_scripts,
                               expires_at=live.expires_at.isoformat(), capabilities=sorted(live.capabilities))
         task['permission'] = permission
         if (pending := self._web_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':

@@ -39,6 +39,8 @@ from ...application.task_decisions import TaskDecisions
 from ...application.project_memory import ProjectMemory
 from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
+from ...application.project_followup import ProjectFollowup
+from ...persistence.repositories import project_watch
 from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
@@ -569,6 +571,30 @@ class CalendarRunNow(BaseModel):
 class CalendarSupplement(BaseModel):
     due: datetime
     module: Literal['github', 'news', 'deep_dive']
+    confirmed: Literal[True]
+
+
+class ProjectWatchRequest(BaseModel):
+    count_checks: bool = Field(default=True, strict=True)
+    model_config = {'extra': 'forbid'}
+    project_path: str = Field(min_length=1, max_length=4096)
+    identity: str = Field(max_length=100)
+    topic: str = Field(min_length=1, max_length=160)
+    watch_files: list[str] = Field(max_length=12)
+    interval_seconds: int = Field(strict=True, ge=10, le=31 * 86400)
+    repetitions: int = Field(strict=True, ge=2, le=100)
+    alert: Literal['important', 'blocked', 'silent']
+    model_alias: str | None = None
+    confirmed: Literal[True]
+
+
+class WatchChange(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['pause', 'resume', 'cancel', 'interval', 'correct', 'alerts', 'close']
+    version: int = Field(strict=True, ge=1)
+    interval: int | None = Field(None, strict=True, ge=10, le=31 * 86400)
+    correction: str | None = Field(None, min_length=1, max_length=500)
+    alert: Literal['important', 'blocked', 'silent'] | None = None
     confirmed: Literal[True]
 
 
@@ -2738,6 +2764,40 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             wake.set()
             return plan
 
+        @app.get('/runtime/project-watch-targets')
+        def watch_targets():
+            return project_work().watch_targets()
+
+        @app.get('/runtime/project-watch-files')
+        def watch_files(project_path: str):
+            root = project_work().resolve(project_path)
+            if not runtime_service.directory_trust(root)['trusted']:
+                raise StateConflict('请先确认项目读取权限。')
+            return project_work().watch_files(root)
+
+        @app.get('/runtime/project-watches')
+        def list_watches():
+            return project_watch.watches(runtime_service.runtime)
+
+        @app.post('/runtime/project-watches')
+        async def start_watch(request: ProjectWatchRequest):
+            if not managed_runtime or launch_directory is None:
+                raise StateConflict('请在 Outpost 中开启项目跟进。')
+            root = project_work().resolve(request.project_path)
+            selection = model_choice(request.model_alias or model_catalog.default) if model_catalog else native_selection()
+            if not selection or request.model_alias and selection['alias'] != request.model_alias:
+                raise StateConflict('指定的跟进模型不可用。')
+            return await ProjectFollowup(runtime_service).start(root, request.topic.strip(), request.watch_files,
+                request.interval_seconds, request.repetitions, request.alert, selection, request.identity,
+                count_checks=request.count_checks)
+
+        @app.put('/runtime/project-watches/{task_id}')
+        def update_watch(task_id: int, request: WatchChange):
+            project_watch.control(runtime_service.runtime, task_id, request.version, request.action,
+                                  datetime.now(timezone.utc).timestamp(), interval=request.interval,
+                                  correction=request.correction, alert=request.alert)
+            return {'changed': True}
+
         @app.get('/runtime/tasks/{task_id}/project-schedule')
         def get_project_schedule(task_id: int):
             return project_work().schedule(task_id)
@@ -4106,7 +4166,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 foreground_chat_clients.pop(client, None)
         result = proactive.proactive_session()
         if client and foreground and isinstance(runtime_service, RuntimeService):
-            if notices := claim_notices(runtime_service.runtime):
+            if notices := claim_notices(runtime_service.runtime, foreground=True):
                 result = result | {'watch_notices': notices}
         return result
 

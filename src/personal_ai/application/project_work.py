@@ -63,18 +63,23 @@ class ProjectWork:
         self.runtime.task(task_id)
         return self.runtime.project_schedule(task_id)
 
+    @staticmethod
+    def validate_files(watch_files):
+        if watch_files is None:
+            return None
+        if len(watch_files) > 12:
+            raise StateConflict('每次跟进最多指定 12 个文本文件')
+        for name in watch_files:
+            path = Path(name)
+            if (not path.parts or path.is_absolute() or '..' in path.parts or protected_project_path(path)
+                    or len(name) > 512 or not name.isprintable() or str(path) != name):
+                raise StateConflict('跟进文件必须使用项目内的普通相对路径')
+        return list(dict.fromkeys(watch_files))
+
     def set_schedule(self, task_id: int, *, interval_seconds: int, repetitions: int, validate_model, watch_files=None):
         if self.launch_directory is None or self.runtime.project_directory(task_id) is None:
             raise StateConflict('请在 Outpost 的项目会话内创建定时进度跟进')
-        if watch_files is not None:
-            if len(watch_files) > 12:
-                raise StateConflict('每次跟进最多指定 12 个文本文件')
-            for name in watch_files:
-                path = Path(name)
-                if (not path.parts or path.is_absolute() or '..' in path.parts or protected_project_path(path)
-                        or len(name) > 512 or not name.isprintable() or str(path) != name):
-                    raise StateConflict('跟进文件必须使用项目内的普通相对路径')
-            watch_files = list(dict.fromkeys(watch_files))
+        watch_files = self.validate_files(watch_files)
         validate_model(task_id)
         self.runtime.set_project_schedule(task_id, interval_seconds=interval_seconds,
                                           due_at=time() + interval_seconds, repetitions=repetitions,
@@ -105,3 +110,35 @@ class ProjectWork:
                 self.runtime.mark_chat_detached(task_id, db=db)
                 result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt, db=db)
         return result
+
+    def watch_targets(self):
+        """Only known project names. Never enumerate the user's home directory."""
+        targets = {}
+        if self.launch_directory:
+            targets[str(self.launch_directory)] = {self.launch_directory.name}
+        with self.runtime.store.session() as db:
+            for row in db.execute('''SELECT p.directory FROM runtime_project_sessions p JOIN runtime_tasks t
+                    ON t.id=p.task_id WHERE t.session_deleted_at IS NULL AND t.session_archived=0
+                    GROUP BY p.directory ORDER BY max(t.updated_at) DESC LIMIT 20'''):
+                targets.setdefault(row['directory'], {Path(row['directory']).name})
+            for row in db.execute('SELECT directory,name FROM runtime_project_aliases ORDER BY name LIMIT 100'):
+                targets.setdefault(row['directory'], {Path(row['directory']).name}).add(row['name'])
+        return [{'directory': directory, 'names': sorted(names)} for directory, names in targets.items()]
+
+    @staticmethod
+    def watch_files(root):
+        """A shallow, bounded picker for an explicitly selected trusted project."""
+        from itertools import islice
+        candidates = []
+        for folder in (root, root / 'docs', root / 'docs' / 'development'):
+            if not folder.is_dir() or folder.resolve() != folder:
+                continue
+            try:
+                for path in islice(folder.iterdir(), 500):
+                    if (not path.name.startswith('.') and path.name.isprintable() and not protected_project_path(path)
+                            and path.suffix.lower() in {'.md', '.txt', '.csv', '.rst', '.log'}
+                            and not path.is_symlink() and path.is_file() and path.stat().st_size <= 256 * 1024):
+                        candidates.append(str(path.relative_to(root)))
+            except OSError:
+                continue
+        return sorted(candidates)[:50]
