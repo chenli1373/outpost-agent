@@ -517,6 +517,10 @@ class RuntimeProjectReadScope(BaseModel):
 
 
 class CalendarRequest(BaseModel):
+    report_source: Literal['web', 'github_stars'] | None = None
+    period_days: Literal[1, 7] = 7
+    limit: int = Field(default=5, strict=True, ge=1, le=20)
+    wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
     github_stars: bool = Field(default=False, strict=True)
     kind: Literal['reminder', 'task', 'weekly']
     text: str = Field(default='', max_length=4000)
@@ -1937,7 +1941,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
                                asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
                                asyncio.create_task(dispatch_wechat_documents())]
-            collector = (asyncio.create_task(calendar_tasks.stars.collect(calendar_tasks.github_authorized))
+            collector = (asyncio.create_task(calendar_tasks.stars.collect(
+                calendar_tasks.github_authorized, calendar_tasks.samples_authorized,
+                calendar_tasks.legacy_collection_authorized))
                          if calendar_tasks is not None else None)
             scheduler = asyncio.create_task(schedule())
             try:
@@ -2649,7 +2655,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/schedules')
         async def create_calendar(request: CalendarRequest):
             local = require_calendar()
-            digest = sha256(request.model_dump_json(exclude={'creation_key', 'confirmed'}).encode()).hexdigest()
+            excluded = {'creation_key', 'confirmed'}
+            if request.report_source is None:
+                # Preserve idempotency for cards created before report sources were added.
+                excluded.update(('report_source', 'period_days', 'limit', 'wait_seconds'))
+            digest = sha256(request.model_dump_json(exclude=excluded).encode()).hexdigest()
             existing = local.existing_request(request.creation_key, digest)
             if existing is not None:
                 return existing
@@ -2659,6 +2669,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '计划时间和授权截止时间均须带时区')
             due_at = due.timestamp() if due is not None else None
             repeat = request.repeat_seconds
+            if request.report_source:
+                if request.kind != 'task' or request.github_stars:
+                    raise HTTPException(422, '报告数据源只适用于独立定时任务')
+                if request.network != (request.report_source == 'web'):
+                    raise HTTPException(422, '网页工具授权与所选数据源不符')
+                if request.report_source == 'github_stars' and request.tool_calls:
+                    raise HTTPException(422, '仓库计数任务不使用网页工具')
+                if request.wait_seconds >= request.window:
+                    raise HTTPException(422, '资料等待时间须短于补跑窗口')
             if request.github_stars and request.kind != 'weekly':
                 raise HTTPException(422, '仅技术周报可启用 GitHub 采集')
             if request.kind == 'weekly':

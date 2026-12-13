@@ -859,7 +859,8 @@ class RuntimeService:
         with self.runtime.store.session() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
                 return None
-            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind, min(json_extract(r.spec, '$.expires'),
+            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind,
+                json_extract(r.spec,'$.report_source') AS report_source, min(json_extract(r.spec, '$.expires'),
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
                 (task_id,)).fetchone()
@@ -1026,7 +1027,7 @@ class RuntimeService:
                     management_registry = ToolRegistry(())
                 if gateway is not None and 'network.read' in permission.capabilities:
                     gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
-                                                       weekly=scheduled['kind'] == 'weekly')
+                                                       weekly=scheduled['kind'] == 'weekly' or scheduled['report_source'] == 'web')
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
             if scheduled is not None and isinstance(adapter, PiModelAdapter):

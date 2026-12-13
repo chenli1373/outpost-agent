@@ -9,7 +9,7 @@ from ...application.calendar_tasks import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE
 
 
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
-        '「创建 GitHub 与 AI 技术周报」。也可用 /schedule 查看任务，'
+        '「每周一上午九点帮我联网整理科技周报」。也可用 /schedule 查看任务，'
         '/schedule history|pause|resume|cancel|run <编号> 管理，/schedule budget 查看额度。')
 _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
                     r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
@@ -18,7 +18,8 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
 
-_REASONS = {'waiting_for_budget': '等待服务每日自动模型额度',
+_REASONS = {'waiting_for_source': '等待本期数据采集',
+            'waiting_for_budget': '等待服务每日自动模型额度',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
             'window_elapsed': '已过补跑窗口', 'authorization_expired': '授权已过期',
             'offline_occurrences_coalesced': '服务离线期间跳过旧期次', 'delayed': '已延迟',
@@ -58,10 +59,37 @@ def _normalize(text):
     return text
 
 
+def _normalize_order(text):
+    match = re.fullmatch(
+        rf'((?:请)?(?:今天|明天|后天|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
+        rf'{_NUMBER}(?:点(?:半|\d{{1,2}}分?)?|[:：]\d{{2}}))\s*(之前|前)?[，, ]*'
+        r'(?:给我|为我|帮我)?\s*((?:生成|整理|制作|汇总|收集|写|出一份|一份|联网).+)', text)
+    if not match:
+        return text
+    return match[1] + '帮我' + ('截止前交付 ' if match[2] else '') + match[3]
+
+
+def _report_options(text):
+    if re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text):
+        return None
+    if re.search(r'github', text, re.I) and re.search(r'star|增长榜|增星|github\s*周报', text, re.I):
+        count = re.search(rf'(?:top\s*|前\s*)({_NUMBER})', text, re.I)
+        limit = _number(count[1]) if count else 5
+        if not 1 <= limit <= 20:
+            raise ValueError('请选择 1 至 20 个仓库。')
+        return {'report_source': 'github_stars', 'limit': limit, 'wait_seconds': 1200}
+    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|ai\s*周报', text, re.I):
+        return {'report_source': 'web'}
+    return None
+
+
 def calendar_intent(text):
     text = text.strip().rstrip('。')
-    if re.fullmatch(r'(?:请)?(?:帮我)?(?:创建|订阅|开启)\s*(?:github\s*[与和、&+]\s*ai\s*)?(?:技术)?周报', text, re.I):
+    if re.fullmatch(r'(?:请)?(?:帮我)?(?:创建|订阅|开启)\s*github\s*[与和、&+]\s*ai\s*(?:技术)?周报', text, re.I):
         return 'weekly'
+    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:订阅|创建|开启)\s*((?!每周).{1,60}周报)', text, re.I):
+        return '每周一上午九点帮我生成' + match[1]
+    text = _normalize_order(text)
     if match := re.fullmatch(r'(开启|关闭)周报\s*[#＃]?(\d{1,12})\s*的?\s*github\s*采集', text, re.I):
         return f'github {"on" if match[1] == "开启" else "off"} {match[2]}'
     if re.fullmatch(r'(?:查看)?github\s*(?:采集状态|增长榜状态)', text, re.I):
@@ -140,7 +168,7 @@ def show_calendar(call_api, request, *, display, confirm):
             display('已配置 GITHUB_TOKEN · 仅查询公开仓库')
         else:
             display('匿名查询 · 可在 .env 配置 GITHUB_TOKEN 后重启')
-        display(f"候选 {info['pool']:,} 个 · 周快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
+        display(f"候选 {info['pool']:,} 个 · 日快照 {info.get('sample_days', 0)} 份 · 旧版周快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
         run = info['sweep']
         if run:
             display(f"{_time(run['day'])[:10]} · 进度 {run['page']}/{PAGES} 页 · 缺 {run['skipped']} 页 · "
@@ -154,7 +182,7 @@ def show_calendar(call_api, request, *, display, confirm):
             if info['active'] and info['deferred'] and run['requests'] < MAX_REQUESTS:
                 display(f"常规分页结束后，剩余额度内尝试补采 {info['deferred']} 页。")
         display('用「开启周报 1 的 GitHub 采集」或「关闭周报 1 的 GitHub 采集」管理对应计划。')
-        display('请保持服务在北京时间周一 00:00 至 00:15 运行。相邻两周有可比计数后出榜。')
+        display('独立任务在每天首次启动服务时采集。旧版组合周报仍使用周一零点快照。')
         return
     if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
         _budget(call_api, display)
@@ -171,6 +199,8 @@ def show_calendar(call_api, request, *, display, confirm):
         for plan in plans:
             due = _time(plan['due']) if plan['due'] is not None else '无下一期'
             display(f"#{plan['id']} {plan['spec']['title']} · {_STATES[plan['state']]} · {due}")
+            if source := plan['spec'].get('report_source'):
+                display('  本地报告 · ' + ('公开网页' if source == 'web' else 'GitHub 公开仓库计数'))
             if plan['spec']['kind'] == 'weekly':
                 display('  GitHub 自动采集 · ' + ('已授权' if plan['spec'].get('github_stars') else '未授权'))
             history = call_api(f"{path}/{plan['id']}")
@@ -220,8 +250,16 @@ def show_calendar(call_api, request, *, display, confirm):
                 return
             description, values = _time(due.timestamp()), {'due': due.isoformat()}
         else:
+            plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
+            if plan and plan['spec']['kind'] == 'task':
+                spec = plan['spec']
+                proposed = _report_options(value) or {}
+                if (spec.get('report_source') != proposed.get('report_source') or
+                        ('limit' in proposed and proposed['limit'] != spec['limit'])):
+                    display('新要求涉及不同的数据源或排名范围，请创建新计划并核对授权。原计划未修改。')
+                    return
             description, values = value, {'text': value}
-        display(f'修改未来计划 #{number} · {description}')
+        display(f'修改未来计划 #{number} · {description} · 数据源、范围及授权保持不变')
         if confirm():
             call_api(f'{path}/{number}', method='PATCH', body=values | {'confirmed': True})
             display(f'计划 #{number} 已更新。')
@@ -257,15 +295,16 @@ def show_calendar(call_api, request, *, display, confirm):
             if run['modules']:
                 labels = _STATES | {'empty': '未发现合格内容', 'insufficient': '数据不足'}
                 for key, status in run['modules'].items():
-                    display(f'  {REPORT_MODULES[key]} · {labels.get(status, status)}')
+                    display(f'  {REPORT_MODULES.get(key, "任务报告")} · {labels.get(status, status)}')
             if run['files']:
                 for filename in run['files'].values():
                     display(f'  {filename}')
         return
     now = datetime.now(SHANGHAI)
+    request = _normalize_order(request)
     if request in ('weekly', '创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
-        kind, text, repeat = 'weekly', WEEKLY_TITLE, 604800
-        due = datetime.fromtimestamp(next_weekly(now.timestamp()), SHANGHAI)
+        display('请分别创建计划，例如「每周一上午11点前给我生成 GitHub 周报」和「每周一上午9点帮我联网整理 AI 技术周报」。')
+        return
     elif match := _RELATIVE.fullmatch(request):
         seconds = _number(match[1]) * {'秒': 1, '分钟': 60, '小时': 3600}[match[2]]
         due, repeat = now + timedelta(seconds=seconds), None
@@ -281,6 +320,22 @@ def show_calendar(call_api, request, *, display, confirm):
     if due <= now:
         display('这个时间已经过去，请重新指定。')
         return
+    deadline = None
+    if kind == 'task' and text.startswith('截止前交付 '):
+        text = text.removeprefix('截止前交付 ')
+        deadline = due
+        due = max(now + timedelta(seconds=30), deadline - timedelta(minutes=30))
+        if due >= deadline:
+            display('请再留一点时间确认计划。')
+            return
+    if kind == 'task' and re.search(r'github\s*[与和、&+]\s*ai\s*(?:技术)?周报', text, re.I):
+        display('请分别创建 GitHub 和 AI 两份计划，以便独立授权和交付。')
+        return
+    options = _report_options(text) if kind == 'task' else None
+    if options:
+        options['period_days'] = 1 if '日报' in text or (repeat == 86400 and '周报' not in text) else 7
+        if deadline and 'wait_seconds' in options:
+            options['wait_seconds'] = max(0, int((deadline - due).total_seconds()) - 600)
     alias = None
     if kind != 'reminder':
         model = call_api('/runtime/models').get('current') or {}
@@ -289,9 +344,10 @@ def show_calendar(call_api, request, *, display, confirm):
             display('请先设置可用模型。')
             return
     expires = due + timedelta(days=30 if repeat else 1)
-    window = 86400 if kind == 'weekly' else 3600
-    model_calls = 8 if kind == 'weekly' else 2
-    tool_calls = 8 if kind == 'weekly' else 0
+    network = bool(options and options['report_source'] == 'web')
+    window = 86400 if options else 3600
+    model_calls = 8 if network else 2
+    tool_calls = 8 if network else 0
     display(f'定时任务确认 · {text}')
     display(f'首次 {due.isoformat(timespec="seconds")} · Asia/Shanghai · '
             + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
@@ -299,17 +355,26 @@ def show_calendar(call_api, request, *, display, confirm):
     if alias:
         display(f'模型 {alias} · 每期最多 {model_calls} 次模型调用、{tool_calls} 次联网调用、300 秒')
         _budget(call_api, display)
-    if kind == 'weekly':
-        _preview(call_api, due, display)
-        display('同时启用 GitHub 官方公开数据采集 · 每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名） · 目标 5,000 个仓库')
-        display('服务运行期间每周一 00:00–00:15 采集，保留 8 周快照，长期保留上榜依据。/schedule github 查看进度。')
-    display('材料范围 公开网页 · DeepSeek 联网和 GitHub 公开仓库元数据' if kind == 'weekly' else '资料与工具范围 无')
+    if deadline:
+        display(f'目标交付时间 {deadline.isoformat(timespec="seconds")} 前，离线时按补跑窗口执行。')
+    if options:
+        display('按期保存 HTML 和 Markdown 到本机，不自动发送报告。')
+        if network:
+            display('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
+        else:
+            display("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
+            display(f"与 {options['period_days']} 天前的实际计数比较，取净增长前 {options['limit']} 名，最多等 {options['wait_seconds']} 秒。")
+            if options['period_days'] == 7:
+                display('缺少七天前的可比数据时，依次尝试八天前、六天前的快照。')
+            display('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
+    else:
+        display('资料与工具范围 无')
     if not confirm():
         return
     plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
                     'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
-                    'network': kind == 'weekly', 'github_stars': kind == 'weekly',
+                    'network': network, **(options or {}),
                     'creation_key': uuid4().hex, 'confirmed': True})
     display(f"计划 #{plan['id']} 已保存。")
 

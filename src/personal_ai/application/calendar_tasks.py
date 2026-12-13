@@ -6,12 +6,14 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from markdown_it import MarkdownIt
 
 from .github_stars import GithubStars
+from .scheduled_reports import StarChanges, WebResearch
 from ..artifacts.exports import _write_atomic
 from ..capabilities.network import validate_public_url, web_fetch_options, weekly_search_proxy
 from ..domain.calls import ToolResult
@@ -87,6 +89,7 @@ class CalendarTasks:
         self.store = store
         self.output_root = Path(output_root)
         self.stars = GithubStars(Path(store.path).with_name('github-stars.sqlite3'))
+        self.sources = {'web': WebResearch(), 'github_stars': StarChanges(self.stars)}
         with store.session() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS calendar_plans (
@@ -240,6 +243,8 @@ class CalendarTasks:
             if parent is None or parent['state'] != 'active' or not parent['report_data']:
                 raise StateConflict('需要已保存且计划仍启用的原版周报')
             spec = json.loads(parent['spec'])
+            if spec['kind'] != 'weekly':
+                raise StateConflict('独立计划请通过运行计划重新生成，不支持组合周报模块补做')
             window_end = (parent['queued_at'] or due) + spec['window']
             if now >= min(window_end, spec['expires']):
                 raise StateConflict('原期次已超过补做窗口或授权期限')
@@ -327,6 +332,7 @@ class CalendarTasks:
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
         for row in self._enqueue(now):
             spec = json.loads(row['spec'])
+            source = self.sources.get(spec.get('report_source'))
             if row['status'] == 'running':
                 task = runtime.runtime.task(row['task_id'])
                 if task['status'] in {'running', 'paused'}:
@@ -345,21 +351,25 @@ class CalendarTasks:
                 reason = None if ok else task['status']
                 status = 'completed' if ok else 'failed'
                 files = results = None
-                if spec['kind'] == 'weekly':
+                if spec['kind'] == 'weekly' or source:
                     session = runtime.runtime.latest_session(row['task_id'])
                     reply = runtime.runtime.last_reply(session['id']) if ok else ''
                     try:
-                        files, partial, results = self._report(row, reply, self._read_sources(session['id']))
+                        pages = self._read_sources(session['id'])
+                        if source:
+                            files, partial, results = self._task_report(row, spec, reply, pages)
+                        else:
+                            files, partial, results = self._report(row, reply, pages)
                     except OSError:
                         status, reason = 'failed', 'report_save_failed'
                     else:
                         status = 'partial' if partial else 'completed'
                 with self.store.session() as db:
                     saved = self._finish(db, row, status, reason,
-                                         delivery='local' if files or (ok and spec['kind'] != 'weekly') else 'not_delivered',
+                                         delivery='local' if files or (ok and not source and spec['kind'] != 'weekly') else 'not_delivered',
                                          files=files, report_data=results, finished=now)
                 if saved and files:
-                    self._notify(row, notify, '周报已保存' if status == 'completed' else '周报已部分生成')
+                    self._notify(row, notify, spec['title'] + ('已保存' if status == 'completed' else '已部分生成'))
                 continue
             if now >= spec['expires']:
                 with self.store.session() as db:
@@ -393,6 +403,28 @@ class CalendarTasks:
                     if saved:
                         self._notify(row, notify, '周报补充版已保存')
                 continue
+            if source:
+                inputs = source.prepare(spec, row['due'], now)
+                if inputs is None:
+                    if row['reason'] != 'waiting_for_source':
+                        with self.store.session() as db:
+                            db.execute("UPDATE calendar_runs SET reason='waiting_for_source' "
+                                       "WHERE plan_id=? AND due=? AND status='pending'", (row['plan_id'], row['due']))
+                    continue
+                spec['inputs'] = inputs
+                if 'missing' in inputs:
+                    try:
+                        files, _, results = self._task_report(row, spec, '', {})
+                    except OSError:
+                        with self.store.session() as db:
+                            self._finish(db, row, 'failed', 'report_save_failed', started=now, finished=now)
+                    else:
+                        with self.store.session() as db:
+                            saved = self._finish(db, row, 'partial', delivery='local', files=files,
+                                                 started=now, finished=now, report_data=results)
+                        if saved:
+                            self._notify(row, notify, spec['title'] + '数据不足')
+                    continue
             budget = self.store.automatic_usage()
             if budget['limit'] is None or budget['used'] >= budget['limit']:
                 if row['reason'] != 'waiting_for_budget':
@@ -409,7 +441,7 @@ class CalendarTasks:
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
-            prompt = spec['text']
+            prompt = source.prompt(spec, inputs) if source else spec['text']
             if spec['kind'] == 'weekly':
                 first, end = weekly_bounds(row['parent_due'] or row['due'])
                 prompt = f'本期模型请求上限 {spec["model_calls"]} 次，联网调用上限 {spec["tool_calls"]} 次。统计区间 {first}（含）至 {end}（不含）。\n{WEEKLY_PROMPT}'
@@ -431,10 +463,10 @@ class CalendarTasks:
             permission.authorize({'network.read'} if spec['network'] else set(), expires_at=expiry)
 
             def record(db, task_id, _session_id, _message_id):
-                count = db.execute('''UPDATE calendar_runs SET status='running',task_id=?,started=?,reason=NULL
+                count = db.execute('''UPDATE calendar_runs SET status='running',task_id=?,started=?,spec=?,reason=NULL
                     WHERE plan_id=? AND due=? AND status='pending' AND EXISTS(
                         SELECT 1 FROM calendar_plans WHERE id=? AND state='active')''',
-                    (task_id, now, row['plan_id'], row['due'], row['plan_id'])).rowcount
+                    (task_id, now, json.dumps(spec), row['plan_id'], row['due'], row['plan_id'])).rowcount
                 if not count:
                     raise StateConflict('本期已处理或计划已暂停')
 
@@ -551,10 +583,34 @@ class CalendarTasks:
             body += f'- [{title}](#module-{index}) · {labels[status]}\n'
         for index, (title, _, markdown) in enumerate(modules, 1):
             body += f'\n## {title}\n\n{markdown}\n'
+        target = self.output_root / 'scheduled' / str(row['plan_id']) / end[:10]
+        if module:
+            target /= f'补充-{module}-{row["due"]:.6f}'
+        files = self._save_report(target, body, f'{WEEKLY_TITLE} · {end[:10]}', [name for name, _, _ in modules])
+        partial = any(status in ('insufficient', 'failed') for _, status, _ in modules)
+        return files, partial, results
+
+    def _task_report(self, row, spec, reply, pages):
+        try:
+            data = json.loads(reply.strip().removeprefix('```json').removesuffix('```').strip())
+        except (ValueError, RecursionError):
+            data = {}
+        source = self.sources[spec['report_source']]
+        status, content = source.render(spec, spec['inputs'], data if isinstance(data, dict) else {}, pages,
+                                        self._ai_module)
+        stamp = datetime.fromtimestamp(row['due'], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
+        title = spec['title'].replace('\n', ' ')
+        safe_title = re.sub(r'([\[\]<>`*_])', r'\\\1', title)
+        body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {source.label}\n\n{content}\n'
+        target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
+        files = self._save_report(target, body, title)
+        return files, status not in ('completed', 'empty'), {'report': (status, content)}
+
+    @staticmethod
+    def _save_report(target, body, title, titles=()):
         renderer = MarkdownIt('commonmark', {'html': False}).enable('table')
         tokens = renderer.parse(body)
         index = 0
-        titles = [title for title, _, _ in modules]
         for pos, token in enumerate(tokens[:-1]):
             if index < len(titles) and token.type == 'heading_open' and tokens[pos + 1].content == titles[index]:
                 index += 1
@@ -562,7 +618,7 @@ class CalendarTasks:
         html = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
                 "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'<title>{WEEKLY_TITLE} · {end[:10]}</title>'
+                f'<title>{escape(title)}</title>'
                 '<style>body{max-width:50rem;margin:auto;padding:2rem 5%;color:#233343;background:#fafbfc;'
                 'font:1rem/1.8 system-ui;overflow-wrap:anywhere}h1{font-size:1.65rem;line-height:1.4}'
                 'h2{margin-top:2.5rem;border-top:2px solid #187568;padding-top:1rem}a{color:#09665f}'
@@ -572,13 +628,9 @@ class CalendarTasks:
                 '@media screen and (prefers-color-scheme:dark){body{background:#17212b;color:#e3ebf2}'
                 'a{color:#74dbcb}pre{background:#233343}}</style>'
                 + renderer.renderer.render(tokens, renderer.options, {}))
-        target = self.output_root / 'scheduled' / str(row['plan_id']) / end[:10]
-        if module:
-            target /= f'补充-{module}-{row["due"]:.6f}'
         _write_atomic(target / 'report.md', body)
         _write_atomic(target / 'report.html', html)
-        partial = any(status in ('insufficient', 'failed') for _, status, _ in modules)
-        return {'markdown': str(target / 'report.md'), 'html': str(target / 'report.html')}, partial, results
+        return {'markdown': str(target / 'report.md'), 'html': str(target / 'report.html')}
 
     def set_github(self, plan_id, enabled, now):
         with self.store.session() as db:
@@ -593,7 +645,17 @@ class CalendarTasks:
             db.execute('UPDATE calendar_plans SET spec=? WHERE id=?', (json.dumps(spec, ensure_ascii=False), plan_id))
             return {'enabled': enabled, 'state': row['state']}
 
+    def samples_authorized(self, now):
+        with self.store.session() as db:
+            return db.execute("""SELECT 1 FROM calendar_plans p WHERE state='active'
+                AND json_extract(spec,'$.report_source')='github_stars' AND json_extract(spec,'$.expires')>?
+                AND (due IS NOT NULL OR EXISTS (SELECT 1 FROM calendar_runs r WHERE r.plan_id=p.id
+                    AND r.status IN ('pending','running'))) LIMIT 1""", (now,)).fetchone() is not None
+
     def github_authorized(self, now):
+        return self.samples_authorized(now) or self.legacy_collection_authorized(now)
+
+    def legacy_collection_authorized(self, now):
         with self.store.session() as db:
             return db.execute("""SELECT 1 FROM calendar_plans WHERE state='active'
                 AND json_extract(spec,'$.kind')='weekly' AND json_extract(spec,'$.github_stars')=1

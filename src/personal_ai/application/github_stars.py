@@ -73,16 +73,19 @@ class GithubStars:
                 CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, name TEXT, description TEXT);
                 CREATE TABLE IF NOT EXISTS counts(day INTEGER,id INTEGER,stars INTEGER,observed INTEGER,
                     PRIMARY KEY(day,id)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS samples(day INTEGER,id INTEGER,stars INTEGER,observed INTEGER,
+                    PRIMARY KEY(day,id)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS rankings(day INTEGER PRIMARY KEY, report TEXT);
             ''')
             yield db
 
     def status(self):
         if not self.path.exists():
-            return {'size': 0, 'pool': 0, 'weeks': 0, 'sweep': None, 'deferred': 0}
+            return {'size': 0, 'pool': 0, 'weeks': 0, 'sample_days': 0, 'sweep': None, 'deferred': 0}
         with self.session() as db:
             latest = db.execute('SELECT * FROM sweep ORDER BY day DESC LIMIT 1').fetchone()
             return {'size': self.path.stat().st_size, 'deferred': db.execute('SELECT COUNT(*) FROM deferred').fetchone()[0], 'pool': db.execute('SELECT COUNT(*) FROM pool').fetchone()[0],
+                    'sample_days': db.execute('SELECT COUNT(DISTINCT day) FROM samples').fetchone()[0],
                     'weeks': db.execute('SELECT COUNT(DISTINCT day) FROM counts').fetchone()[0],
                     'sweep': dict(latest) if latest else None}
 
@@ -104,38 +107,70 @@ class GithubStars:
         if db.execute('SELECT 1 FROM rankings WHERE day=?', (day,)).fetchone():
             return
         first = day - WEEK
-        coverage = db.execute('''SELECT COUNT(*) FROM counts a JOIN counts b ON a.id=b.id
+        report = GithubStars._compare(db, 'counts', first, day, 5)
+        if not report:
+            return
+        db.execute('INSERT OR IGNORE INTO rankings VALUES(?,?)', (day, json.dumps(report, ensure_ascii=False)))
+
+    @staticmethod
+    def _compare(db, table, first, day, limit):
+        # Only internal table names, never take a SQL identifier from a plan.
+        if table not in ('samples', 'counts'):
+            raise ValueError('未知计数表')
+        coverage = db.execute(f'''SELECT COUNT(*) FROM {table} a JOIN {table} b ON a.id=b.id
                                  WHERE a.day=? AND b.day=?''', (first, day)).fetchone()[0]
         if not coverage:
             return
-        top = db.execute('''SELECT b.id,p.name,p.description,a.stars AS start,b.stars AS finish,
-            a.observed AS first_at,b.observed AS last_at FROM counts b JOIN counts a ON a.id=b.id
+        top = db.execute(f'''SELECT b.id,p.name,p.description,a.stars AS start,b.stars AS finish,
+            a.observed AS first_at,b.observed AS last_at FROM {table} b JOIN {table} a ON a.id=b.id
             JOIN pool p ON p.id=b.id WHERE a.day=? AND b.day=?
-            ORDER BY b.stars-a.stars DESC,b.id LIMIT 5''', (first, day)).fetchall()
+            ORDER BY b.stars-a.stars DESC,b.id LIMIT ?''', (first, day, limit)).fetchall()
 
         def total(boundary):
-            return db.execute('SELECT COUNT(*) FROM counts WHERE day=?', (boundary,)).fetchone()[0]
-        report = {'coverage': coverage, 'missing_start': total(day) - coverage,
-                  'missing_end': total(first) - coverage, 'top': [dict(row) for row in top]}
-        db.execute('INSERT OR IGNORE INTO rankings VALUES(?,?)', (day, json.dumps(report, ensure_ascii=False)))
+            return db.execute(f'SELECT COUNT(*) FROM {table} WHERE day=?', (boundary,)).fetchone()[0]
+        if not top:
+            return None
+        return {'coverage': coverage, 'missing_start': total(day) - coverage,
+                'missing_end': total(first) - coverage, 'top': [dict(row) for row in top]}
+
+    def comparison(self, now, interval_days, limit, *, wait):
+        """Return readiness and immutable inputs for one run, using observed dates only."""
+        if not self.path.exists():
+            return self.auth_failed or not wait, None
+        local = datetime.fromtimestamp(now, SHANGHAI)
+        day = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self.session() as db:
+            db.execute('BEGIN')
+            run = db.execute('SELECT page,requests FROM sweep WHERE day=?', (day,)).fetchone()
+            complete = run and (run['requests'] >= MAX_REQUESTS or (
+                run['page'] == PAGES and not db.execute('SELECT 1 FROM deferred LIMIT 1').fetchone()))
+            if wait and not self.auth_failed and not complete:
+                return False, None
+            target = day - interval_days * 86400
+            for offset in ((0, -1, 1) if interval_days > 1 else (0,)):
+                report = self._compare(db, 'samples', target + offset * 86400, day, limit)
+                if report:
+                    return True, report
+            return True, None
 
     @classmethod
     def _finish_week(cls, db, day):
         cls._archive(db, day)
         db.execute('DELETE FROM counts WHERE day<?', (day - 7 * WEEK,))
 
-    def step(self, authorized, *, clock=time.time, fetch=github_page):
+    def step(self, authorized, *, clock=time.time, fetch=github_page, sample_authorized=None, legacy_authorized=None):
         now = int(clock())
         if self.auth_failed or not authorized(now):
             return 5
         local = datetime.fromtimestamp(now, SHANGHAI)
         day = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        monday = local.weekday() == 0
+        monday = local.weekday() == 0 and (legacy_authorized is None or legacy_authorized(now))
         with self.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('INSERT OR IGNORE INTO sweep(day) VALUES(?)', (day,)).rowcount:
                 previous = day - (local.weekday() or 7) * 86400
                 self._finish_week(db, previous)
+                db.execute('DELETE FROM samples WHERE day<=?', (day - 14 * 86400,))
                 db.execute('DELETE FROM pool')
                 db.execute('DELETE FROM deferred')
             if monday and now >= day + WINDOW:
@@ -186,7 +221,10 @@ class GithubStars:
             if rows:
                 db.executemany('INSERT OR REPLACE INTO pool VALUES(?,?,?)',
                                ((key, name, desc) for key, name, _, desc in rows))
-                if monday and observed < day + WINDOW:
+                if sample_authorized and sample_authorized(observed):
+                    db.executemany('INSERT OR IGNORE INTO samples VALUES(?,?,?,?)',
+                                   ((day, key, stars, observed) for key, _, stars, _ in rows))
+                if monday and observed < day + WINDOW and (legacy_authorized is None or legacy_authorized(observed)):
                     db.executemany('INSERT OR IGNORE INTO counts VALUES(?,?,?,?)',
                                    ((day, key, stars, observed) for key, _, stars, _ in rows))
             # After one retry, move on. Spend remaining requests on failed pages only once.
@@ -211,10 +249,11 @@ class GithubStars:
 
         return min(delay, day + 86400 - observed)
 
-    async def collect(self, authorized):
+    async def collect(self, authorized, sample_authorized=None, legacy_authorized=None):
         while True:
             try:
-                delay = await asyncio.to_thread(self.step, authorized)
+                delay = await asyncio.to_thread(self.step, authorized, sample_authorized=sample_authorized,
+                                                legacy_authorized=legacy_authorized)
             except (sqlite3.Error, OSError, ValueError):
                 logging.getLogger(__name__).warning('GitHub 采集暂时不可用，稍后重试')
                 delay = 60
