@@ -6,9 +6,15 @@ import json
 import random
 import time
 
+from ...domain.questions import model_question
 from ..database import StateConflict
 from . import work_dreams, work_items
 from .work_context import SCHEMA, WorkContext, classify
+
+
+class StaleQuestion(StateConflict):
+    def __init__(self):
+        super().__init__('原问题已过期或会话已变化。请查看最新消息，直接说出你的要求。')
 
 
 class ProactiveChatRecords(WorkContext):
@@ -162,7 +168,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
     def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
-                      create_proactive_session=False, session_id=None, work_selection=None):
+                      create_proactive_session=False, session_id=None, work_selection=None, answer_to=None):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -184,9 +190,31 @@ class ProactiveChatRecords(WorkContext):
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
                 changes = []
-                self._append_message(db, 'user', 'user', content, now.isoformat(), proactive_session=proactive_session,
-                                     image_count=image_count, session_id=session_id, work_changes=changes, work_selection=work_selection)
+                if answer_to is not None:
+                    owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
+                    self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
+                message = self._append_message(db, 'user', 'user', content, now.isoformat(),
+                                               proactive_session=proactive_session, image_count=image_count,
+                                               session_id=session_id, work_changes=changes, work_selection=work_selection)
+                if answer_to is not None and not proactive_session:
+                    db.execute('INSERT INTO daily_question_answers VALUES (?,?)', (message, answer_to))
+                if answer_to is not None and session_id is not None and not proactive_session:
+                    db.execute('''INSERT INTO daily_shared_questions(message,number)
+                        SELECT ?,number FROM daily_shared_questions WHERE message=(SELECT max(id)
+                        FROM daily_chat_messages WHERE session_id=? AND id<?)''', (message, session_id, answer_to))
                 return changes
+
+    @staticmethod
+    def _validate_question(db, owner, answer_to, *, local):
+        last = db.execute('''SELECT id,source,content FROM daily_chat_messages
+            WHERE session_id=? ORDER BY id DESC LIMIT 1''', (owner,)).fetchone()
+        if (not last or last['id'] != answer_to or last['source'] not in ('reply', 'proactive')
+                or not model_question(last['content'])):
+            raise StaleQuestion()
+        if local:
+            work = db.execute('SELECT number FROM daily_work_members WHERE message=?', (answer_to,)).fetchone()
+            if (work[0] if work else 0) != work_items.focus(db, owner):
+                raise StaleQuestion()
 
     def active_session_id(self):
         with self.store.session() as db:
@@ -267,13 +295,20 @@ class ProactiveChatRecords(WorkContext):
             question = db.execute('SELECT number FROM daily_shared_questions WHERE message=?', (history[-1]['id'],)).fetchone()
             if not question:
                 return history
+            # 仅接续相邻且属于同一工作的微信问答，仍保持 64 条历史上限。
+            messages = {row[0] for row in db.execute('''SELECT message FROM daily_shared_questions
+                WHERE number=? AND message BETWEEN ? AND ?''', (question[0], history[0]['id'], history[-1]['id']))}
+            start = len(history) - 1
+            while start >= 2 and history[start-1]['source'] == 'reply' and history[start-2]['id'] in messages:
+                start -= 2
+            thread = history[start:]
             rows = db.execute("""SELECT m.id,m.role,m.source,substr(m.content,coalesce(s.start,0)+1) AS content
                 FROM daily_chat_messages m JOIN daily_work_members w ON w.message=m.id
                 LEFT JOIN daily_work_segments s ON s.message=m.id
                 LEFT JOIN daily_work_changes c ON c.message=m.id AND c.owner=m.session_id
                 WHERE m.session_id=? AND w.number=? AND m.source IN ('user','reply') AND c.message IS NULL
-                ORDER BY m.id DESC LIMIT 63""", (session_id, question[0]))
-            return list(reversed([dict(row) for row in rows])) + history[-1:]
+                ORDER BY m.id DESC LIMIT ?""", (session_id, question[0], 64 - len(thread)))
+            return list(reversed([dict(row) for row in rows])) + thread
 
     @staticmethod
     def _ready(row, now, count):

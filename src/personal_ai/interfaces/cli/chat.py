@@ -378,6 +378,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     routed_input = None
     routed_images = ()
     daily_queue = deque()
+    daily_question_id = None
     composer = Composer()
     styled_chat = composer.available and os.environ.get('TERM') != 'dumb'
     wechat_status_checked = False
@@ -449,12 +450,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if interrupted:
             print('以上为未完成的输出。')
 
-    def offer_question(content, pending):
+    def offer_question(content, pending, message_id=None):
         if not styled_chat or pending or draft:
             return
         question = model_question(content.translate(_TERMINAL_CONTROLS))
         if question and (answer := composer.ask_question(question.title, question.choices)):
             pending.append(question.answer(*answer))
+            if answer[0] < len(question.choices) or not question.choices:
+                return message_id
 
     def display_history_message(message):
         display_message(message['content'], user=message['role'] == 'user',
@@ -912,9 +915,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             if last_proactive is not None:
                 call_api(f"{path}/read/{last_proactive['id']}", method='PUT')
             pending = deque()
+            question_id = None
             if last_proactive and history[-1] == last_proactive and unread:
-                offer_question(last_proactive['content'], pending)
+                question_id = offer_question(last_proactive['content'], pending, last_proactive['id'])
             while True:
+                answer_to, question_id = question_id, None
                 if pending:
                     text = pending.popleft()
                     display_message(text, user=True)
@@ -941,7 +946,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if not text:
                     continue
                 try:
-                    result, duration = request_daily_reply({'prompt': text}, path, queue=pending)
+                    body = {'prompt': text}
+                    if answer_to is not None:
+                        body['answer_to'] = answer_to
+                    result, duration = request_daily_reply(body, path, queue=pending)
                 except HTTPError as error:
                     print_error(str(http_error_detail(error)))
                     continue
@@ -950,7 +958,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         display_history_message(message)
                         if duration is not None:
                             composer.turn_duration(format_turn_duration(duration))
-                        offer_question(message['content'], pending)
+                        question_id = offer_question(message['content'], pending, message['id'])
                         break
         finally:
             draft, composer.status, composer.session_status, composer.history, watch_proactive, composer.activity = saved
@@ -2246,6 +2254,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 startup_resume = resume is not None or open_latest
                 input_images = ()
                 queued_prompt = False
+                answer_to = None
                 if startup_resume:
                     raw_prompt = f'/resume {resume or ""}'
                     resume = None
@@ -2254,6 +2263,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     input_images, routed_images = routed_images, ()
                 elif task is None and daily_queue:
                     raw_prompt = daily_queue.popleft()
+                    answer_to, daily_question_id = daily_question_id, None
                     queued_prompt = True
                     if styled_chat and not raw_prompt.startswith(('/', '$')):
                         display_message(raw_prompt, user=True)
@@ -4330,6 +4340,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                       and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True}
+                        if answer_to is not None:
+                            body['answer_to'] = answer_to
                         if input_images:
                             body['images'] = [{'path': str(path)} for path in input_images]
                         if model_alias:
@@ -4385,7 +4397,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     print('对话较长，早期内容将按需选取。可以直接说“换个新会话继续”。')
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
-                                offer_question(reply['content'], daily_queue)
+                                daily_question_id = offer_question(reply['content'], daily_queue, reply['id'])
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))

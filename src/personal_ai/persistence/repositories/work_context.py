@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS daily_work_index (
     message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
     kind TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS daily_question_answers (
+    answer INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+    question INTEGER NOT NULL REFERENCES daily_chat_messages(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS daily_work_changes (
     owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
     message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
@@ -79,22 +83,29 @@ class WorkContext:
             item_number = work_items.focus(db, owner)
         rows = db.execute('''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-            SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement
+            SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question
             FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
             LEFT JOIN daily_work_segments seg ON seg.message=m.id
             LEFT JOIN daily_work_members w ON w.message=m.id
             LEFT JOIN daily_work_index i ON i.message=m.id
+            LEFT JOIN daily_question_answers q ON q.answer=m.id
             LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
             WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
               AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
             ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1, after))
         items = []
+        questions = {}
         terms = _terms(query[:200])
         for row in rows:
             text = row['replacement'] or row['content']
             if summary is not None and (row['role'] == 'user' or row['replacement']):
                 summary.add(row['id'], text)
             kind = '用户更正' if row['replacement'] else row['kind'] or classify(row['role'], text)
+            if row['question'] and not row['replacement']:
+                questions[row['id']] = row['question']
+                kind = '用户回答'
+            if row['role'] == 'user' and not row['replacement'] and re.match(r'^我选第[1-8]项(?:，补充要求：|$)', text):
+                kind = '用户选择'
             if row['source'] == 'work_receipt' and not row['replacement']:
                 kind = '任务状态'
             if search and query.lower() not in text.lower():
@@ -118,13 +129,14 @@ class WorkContext:
                 selected[item['id']] = item
         take(items[:1])
         take(items[-5:])
-        for kind in ('用户变更', '用户更正', '用户选择', '用户要求', '目标与进度', '任务状态'):
+        for kind in ('用户变更', '用户更正', '用户选择', '用户回答', '用户要求', '目标与进度', '任务状态'):
             matches = [entry for entry in items if entry[1]['kind'] == kind]
             take(matches[-3:])
         take(sorted((entry for entry in items if entry[0]), key=lambda entry: entry[0])[-4:])
         # 简短确认必须连同所确认的上一条建议一起提供。
         for previous, current in zip(items, items[1:]):
-            if (current[1]['id'] in selected and current[1]['kind'] == '用户选择'
+            if (current[1]['id'] in selected and current[1]['kind'] in ('用户选择', '用户回答')
+                    and questions.get(current[1]['id'], previous[1]['id']) == previous[1]['id']
                     and current[1]['session'] == previous[1]['session'] and previous[1]['kind'] == '助手回复'):
                 take([previous])
         result = [item for _, item in items[-20:]] if search else [selected[key] for key in sorted(selected)]

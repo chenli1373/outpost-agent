@@ -80,7 +80,8 @@ from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...persistence.repositories import work_dreams, work_items
 from ...application.proactive_chat import generate_proactive_chat
-from ...persistence.repositories.proactive_chat import ProactiveChatRecords
+from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
+from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
 from ...runtime import PiModelAdapter, RuntimeService, RuntimeStore
@@ -481,6 +482,7 @@ class WorkSelection(BaseModel):
 
 
 class DailyChatPrompt(RuntimePrompt):
+    answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     work_selection: WorkSelection | None = None
     workspace_routing: bool = False
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
@@ -4337,23 +4339,27 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_main_chat(request: DailyChatPrompt):
         return await reply_daily_chat(request)
 
-    async def reply_wechat_proactive(text, generation):
-        return await reply_wechat_chat(text, generation)
+    async def reply_wechat_proactive(text, generation, *, answer_to=None):
+        return await reply_wechat_chat(text, generation, answer_to=answer_to)
 
-    async def reply_wechat_main(text, generation, session_id, *, selection=None):
-        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection)
+    async def reply_wechat_main(text, generation, session_id, *, selection=None, answer_to=None):
+        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to)
 
-    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None):
+    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None):
         try:
-            result = await reply_daily_chat(DailyChatPrompt(prompt=text, work_selection=selection),
+            result = await reply_daily_chat(DailyChatPrompt(prompt=text, work_selection=selection, answer_to=answer_to),
                                             wechat_generation=generation, session_id=session_id)
             if 'work_question' in result:
                 return result
+        except StaleQuestion as error:
+            return str(error)
         except HTTPException as error:
             raise StateConflict('微信聊天回复失败') from error
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
+        if model_question(reply):
+            return {'question_id': result['message_id'], 'text': reply}
         return reply
 
     async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None):
@@ -4388,7 +4394,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selection = request.work_selection.model_dump() if request.work_selection else None
             if selection and is_proactive:
                 raise StateConflict('请在电脑总会话中选择工作。')
-            if not selection and not is_proactive:
+            if selection and request.answer_to is not None:
+                raise StateConflict('请分别提交工作选择和问题回答。')
+            if not selection and not is_proactive and request.answer_to is None:
                 with store.session() as db:
                     plan = work_items.recall_plan(db, session_id or proactive._current(db), request.prompt,
                                                   shared=session_id is not None)
@@ -4409,7 +4417,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
-                work_selection=selection)
+                work_selection=selection, answer_to=request.answer_to)
             work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             try:
