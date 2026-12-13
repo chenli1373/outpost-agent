@@ -162,7 +162,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
     def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
-                      create_proactive_session=False, session_id=None):
+                      create_proactive_session=False, session_id=None, work_selection=None):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -185,7 +185,7 @@ class ProactiveChatRecords(WorkContext):
                     self._proactive_session(db, create=True)
                 changes = []
                 self._append_message(db, 'user', 'user', content, now.isoformat(), proactive_session=proactive_session,
-                                     image_count=image_count, session_id=session_id, work_changes=changes)
+                                     image_count=image_count, session_id=session_id, work_changes=changes, work_selection=work_selection)
                 return changes
 
     def active_session_id(self):
@@ -233,7 +233,7 @@ class ProactiveChatRecords(WorkContext):
                 raise KeyError(through)
 
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
-                        session_id=None, work_changes=None):
+                        session_id=None, work_changes=None, work_selection=None):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
             self.require_daily_session(session_id, db=db)
@@ -248,7 +248,7 @@ class ProactiveChatRecords(WorkContext):
         if not proactive_session:
             db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message_id, classify(role, content)))
         if local_chat:
-            changes = work_items.attach(db, session_id, message_id, role, content)
+            changes = work_items.attach(db, session_id, message_id, role, content, work_selection)
             if number := work_items.focus(db, session_id):
                 work_dreams.touch(db, session_id, number)
             if work_changes is not None:

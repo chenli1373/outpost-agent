@@ -12,6 +12,8 @@ _ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事
 
 
 def _item_intent(text):
+    if re.fullmatch(r'(?:这个|这件事|这项工作|这个任务)?(?:先放一下|先放一放|先搁置|先放一边)[，,。 ]*(?:我)?(?:还有|有|想说)(?:另)?一?件?(?:个)?(?:别的)?事(?:情)?', text):
+        return 'hold', {}
     if re.fullmatch(r'(?:查看|看看|显示|回顾)?(?:当前|这项)?工作(?:的)?(?:摘要|进展|进度|小结)|(?:现在|我们|这项工作)?(?:做到哪了|进展到哪了|还有什么没做完)[？?]?', text):
         return 'summary', {}
     if match := re.fullmatch(r'(引用|取消引用)(?:工作)?记录\s*#?(\d{1,18})', text):
@@ -58,6 +60,8 @@ def handoff_intent(prompt):
     }.items():
         if text.rstrip('？?') in expressions:
             return action, {}
+    if re.fullmatch(r'(?:这个|这项工作|这件事|这个任务)(?:已经|也)?(?:差不多了|基本完成了|基本做完了|应该可以了)', text):
+        return 'check_finish', {}
     if turn := parse_turn(prompt.strip()):
         if turn.has_request and turn.mode != 'known':
             return None
@@ -147,6 +151,17 @@ def handle_handoff(api, intent, *, display, choose, confirm):
             display('没有找到可接续的总会话。可以说“接续历史工作”查看其他会话。')
             return
         action, params = 'continue', {'source': selected['id'], 'last': selected['last']}
+    if action == 'check_finish':
+        options = api('/daily-chat/work', method='POST', body={'action': 'overview'})['works']
+        if not options or options[0]['state'] != '当前':
+            display('当前没有选中的工作。可以说“查看工作清单”。')
+            return
+        current = options[0]
+        index = choose('这件事接下来怎么安排？', [f"保留《{current['title']}》的进度，继续做", '先放一放', '已经做完，归档'])
+        if index in (None, 0):
+            display('已保留当前进度。')
+            return
+        action, params = ('hold' if index == 1 else 'finish'), {'number': current['number']}
     if action in ('remove', 'clear') and not confirm('仅移除此会话的交接引用，保留原聊天。输入“确认”继续，回车取消 › '):
         return
     result = api('/daily-chat/work', method='POST', body={'action': action, **params})
@@ -187,7 +202,7 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         elif action in ('finish', 'cancel_item'):
             display('已归档。说“撤销归档”可恢复。后台任务不受影响。')
         elif action in ('hold', 'wait', 'review'):
-            display('已记下。后台任务不受影响。可以说“切回工作名”。')
+            display('已记下。后台任务不受影响。可以直接说下一件事，或说“切回工作名”。')
         else:
             display('可以直接继续。说“这个做完了”可归档。')
     elif action == 'inspect_item' and result['items']:

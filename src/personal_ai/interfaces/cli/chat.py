@@ -4321,6 +4321,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if queued_prompt:
                             draft = previous_draft
                         result, duration = request_daily_reply(body, queue=daily_queue)
+                        if question := result.get('work_question'):
+                            works = question['works']
+                            labels = []
+                            for work in works:
+                                hint = ' · 可能是这项' if work['number'] == question['suggested'] else ''
+                                labels.append(f"{work['title']} · {work['state']}{hint}".translate(_TERMINAL_CONTROLS))
+                            index = permission_menu('你说的是哪件事？选好后我会接着处理刚才那句话。', labels + ['都不是，返回修改'])
+                            if index is None or index == len(works):
+                                draft = merge_drafts(submitted_draft, *daily_queue, draft)
+                                daily_queue.clear()
+                                print('没有切换工作，这句话还没发送。')
+                                continue
+                            body['work_selection'] = {'stamp': question['stamp'], 'number': works[index]['number']}
+                            result, duration = request_daily_reply(body, queue=daily_queue)
                         if changes := result.get('work_changes'):
                             notice = '  ·  '.join(f"{row['title']}（{row['state']}）" for row in changes)
                             print(notice.translate(_TERMINAL_CONTROLS))

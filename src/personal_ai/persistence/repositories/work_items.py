@@ -1,7 +1,8 @@
 """总会话内的工作焦点。状态按接续线保存，原消息归属随消息冻结。"""
+from hashlib import sha256
 import re
 
-from ...domain.work_dialogue import parse_turn, title_key
+from ...domain.work_dialogue import new_topic, parse_turn, recall_target, title_key
 from ..database import StateConflict
 
 SCHEMA = '''
@@ -135,13 +136,17 @@ def transition(db, owner, turn):
     return changed
 
 
-def attach(db, owner, message, role, text):
+def attach(db, owner, message, role, text, selection=None):
     # 只在用户明确划分主题时自动分组，助手输出不能改变焦点或结项。
     changed = []
     if role == 'user':
         archive_accepted(db, owner)
         turn = parse_turn(text)
-        if turn and turn.has_request:
+        if selection:
+            changed = select_recall(db, owner, text, selection)
+        elif title := new_topic(text):
+            changed = [update(db, owner, 'start', title)]
+        elif turn and turn.has_request:
             changed = transition(db, owner, turn)
             if turn.offset:
                 db.execute('INSERT INTO daily_work_segments VALUES (?,?)', (message, turn.offset))
@@ -195,3 +200,38 @@ def archive_accepted(db, owner):
             AND json_extract(e.detail,'$.artifact_id')=(SELECT max(id) FROM runtime_artifacts
                 WHERE task_id=t.id AND kind='runtime_response')''', (int(match[1]),)).fetchone():
             update(db, owner, 'finish', number=row['number'])
+
+
+def recall_plan(db, owner, text, *, appended=False):
+    target = recall_target(text)
+    if target is None or not owner:
+        return None
+    turn = parse_turn(text)
+    if turn and turn.action:
+        return None
+    works = listing(db, owner)
+    if not works or (works[0]['state'] == '当前' and (not target or len(works) == 1)):
+        return None
+    exact = [item for item in works if title_key(item['title']) == target]
+    partial = [item for item in works if len(target) >= 2 and target in title_key(item['title'])]
+    matches = exact or partial
+    semantic = not matches and target not in ('', '*')
+    if len(matches) == 1 and matches[0]['state'] == '当前':
+        return None
+    options = matches or works[:8]
+    # 确认只适用于原话及当前会话的这一版工作清单。
+    revision = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+    stamp = sha256(repr((owner, revision - int(appended), text, works)).encode()).hexdigest()
+    return {'owner': owner, 'stamp': stamp, 'semantic': semantic,
+            'automatic': len(matches) == 1 and bool(exact) and len(target) > 1,
+            'works': [{key: row[key] for key in ('number', 'title', 'state')} for row in options]}
+
+
+def select_recall(db, owner, text, selection):
+    plan = recall_plan(db, owner, text, appended=True)
+    if (not plan or plan['stamp'] != selection['stamp']
+            or selection['number'] not in {row['number'] for row in plan['works']}):
+        raise StateConflict('工作清单或消息已更新，请重新发送这句话。')
+    if focus(db, owner) == selection['number']:
+        return []
+    return [update(db, owner, 'focus', number=selection['number'])]

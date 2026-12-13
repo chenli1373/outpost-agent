@@ -107,3 +107,44 @@ def parse_turn(text):
         return None
     return WorkTurn(action, previous, reason, title, 'resume' if resume else 'start', offset,
                     bool(text[end:].strip()) or verb in ('继续修改', '继续做', '接着做', '做', '处理', '准备'))
+
+
+# 仅识别明确的回指。普通追问、替换某个方案、假设句沿用当前上下文。
+_RECALL = re.compile(
+    r'^(?:(?:对了|说起来|还有|那|请|麻烦|你|帮我|我们|再|看看|说说|关于|把|接着|继续)[，, ]*)*'
+    r'(?:(?:上次|上回|之前|前面|先前|前几天|昨天)(?:说过|讨论过|提到|聊过|做|说|聊)?的?(?:那[个项件份张本场篇套])?'
+    r'|那[个项件份张本场篇套])(?P<name>[^，,。！？?；;\n]{0,48}?)'
+    r'(?:现在|最近|后来|到底|还)?(?:怎么样了?|弄得怎么样了?|进展如何|进度如何|做到哪了|做得怎样了?|'
+    r'进展到哪了|还有什么没做完|还记得吗|定了吗|能不能|怎么说的|的进度|的进展|你再|再改|再看|继续|接着|还要|还得|[，,。！？?])')
+
+
+def recall_target(text):
+    text = text.strip()
+    if len(text) > 1500 or re.search('如果|假如|比如|举例|不要切|不用切|别切|不切换|别回到|别恢复|会话|聊天记录', text):
+        return None
+    if re.fullmatch(r'(?:那|我们|咱们|好[的啊]?[，, ]*)*(?:继续|接着做|接着来|继续做)(?:吧|呀|一下)?[。！!]*', text):
+        return ''
+    if re.match(r'^(?:对了[，, ]*)?(?:上次|上回|之前|前面|先前|前几天|昨天)[，,。！？? ]', text):
+        return None
+    if match := _RECALL.match(text):
+        name = match['name'].strip()
+        if re.search('不用|不要|不改|不算|算了|按原|就好|不做|取消|已经|说错|同意|没问题|谢谢|不对|不行|不合适|不错|换成|可以了|选第|就用|没有|太贵|做完了|完成了', name):
+            return None
+        if name in ('', '事', '事情', '工作', '任务', '东西', '项目'):
+            return '*'
+        return title_key(name)
+    return None
+
+
+_NEW_TOPIC = re.compile(
+    r'^(?:对了[，, ]*)?(?:换个话题|说点别的|另外一件事|还有一件事|我还有个事(?:情)?|另一个事情?)'
+    r'[，,。：: ]+(?:我们|现在|先|请|麻烦)*(?:来|帮我|替我)?(?:聊聊|讨论|说说|准备|规划|整理|分析|安排|写|做|核对|修改)'
+    r'(?P<title>[^，,。：:！？?；;\n]{2,48})(?:[，,。：:；;]|$)')
+
+
+def new_topic(text):
+    match = _NEW_TOPIC.match(text.strip())
+    if match:
+        title = match['title'].strip()
+        if not re.match(r'这个|那个|一下|刚才|上次|之前|同一|它|这份|那份|怎么|是否|什么', title):
+            return title

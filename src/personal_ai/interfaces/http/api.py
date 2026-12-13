@@ -77,7 +77,8 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
-from ...persistence.repositories import work_dreams
+from ...application.work_intent import recommend
+from ...persistence.repositories import work_dreams, work_items
 from ...application.proactive_chat import generate_proactive_chat
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords
 from ...personalization.memory import Memory, MemoryValue
@@ -473,7 +474,13 @@ class DailyChatSessionChange(BaseModel):
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
+class WorkSelection(BaseModel):
+    stamp: str = Field(pattern=r'^[0-9a-f]{64}$')
+    number: int = Field(gt=0, le=2**63-1, strict=True)
+
+
 class DailyChatPrompt(RuntimePrompt):
+    work_selection: WorkSelection | None = None
     workspace_routing: bool = False
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
 
@@ -1712,7 +1719,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if runner and not dream_job and not pending and proactive and not daily_reply_lock.locked():
                     batch = work_dreams.next_batch(proactive)
                     if batch and not dream_busy():
-                        dream_job = asyncio.create_task(consolidate(proactive, batch, dream_model, dream_busy, context_budget))
+                        dream_job = asyncio.create_task(consolidate(proactive, batch, resolve_daily_model, dream_busy, context_budget))
                         dream_job.add_done_callback(lambda _: wake.set())
             except OperationalError:
                 logger.warning('工作摘要队列暂不可用')
@@ -4076,7 +4083,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return bool(daily_reply_lock.locked() or chat_job or experience_busy() or discovery.pending()
                     or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_active_tasks()))
 
-    def dream_model():
+    def resolve_daily_model():
         selection = daily_model_choice() if model_catalog else native_selection()
         return (*frozen_runner(selection), daily_chat_memory_identity(selection))
 
@@ -4085,7 +4092,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if request.action == 'dream_off':
             model = identity = ''
         else:
-            _, model, identity = dream_model()
+            _, model, identity = resolve_daily_model()
             if not runner and request.action == 'dream_on':
                 raise StateConflict('请先配置聊天模型。')
         result = work_dreams.manage(proactive, request.action, model, identity, request.confirmation)
@@ -4370,13 +4377,26 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
                 if not is_proactive and session_id is None and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            work_changes = proactive.user_activity(
-                content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
-                create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id)
             if chat_job is not None:
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
+            selection = request.work_selection.model_dump() if request.work_selection else None
+            if selection and (wechat_generation is not None or is_proactive):
+                raise StateConflict('请在电脑总会话中选择工作。')
+            if not selection and not is_proactive and wechat_generation is None:
+                with store.session() as db:
+                    plan = work_items.recall_plan(db, proactive._current(db), request.prompt)
+                if plan and plan['automatic']:
+                    selection = {'number': plan['works'][0]['number'], 'stamp': plan['stamp']}
+                elif plan:
+                    async with auxiliary:
+                        suggested = await recommend(proactive, plan, request.prompt, resolve_daily_model, context_budget)
+                    return {'work_question': {'works': plan['works'], 'stamp': plan['stamp'], 'suggested': suggested}}
+            work_changes = proactive.user_activity(
+                content=request.prompt, proactive_session=is_proactive, image_count=len(request.images),
+                create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
+                work_selection=selection)
             work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             try:
