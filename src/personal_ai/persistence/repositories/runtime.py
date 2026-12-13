@@ -1429,6 +1429,8 @@ class RuntimeStore:
                                json.dumps(sorted(arguments), ensure_ascii=False),
                                self.arguments_digest(arguments), now, status, side_effect, reason,
                                now if status == 'denied' else None)).fetchone()[0]
+            if status in ('dispatched', 'denied'):
+                self._approval_event(db, task_id, session_id, record_id, call.name, status, reason, now)
             self._save_edit_preview(db, record_id, edit_preview, edit_snapshot)
             if script_environment is not None:
                 db.execute('INSERT INTO runtime_script_environments VALUES (?,?)',
@@ -1445,9 +1447,18 @@ class RuntimeStore:
                             sha256(raw).hexdigest() if raw is not None else None, failure))
             return record_id
 
+    def _approval_event(self, db, task, session, record, tool, status, reason, now):
+        from ...policy.approval_flow import Review, current_review
+        review = current_review()
+        if review is None:
+            review = Review()
+            review.operation(tool)
+        self._event(db, task, session, 'approval_decision',
+                    {'record': record, **review.details(status, reason)}, created_at=now)
+
     def dispatch_tool_call(self, tool_record_id, *, side_effect, edit_preview=None, edit_snapshot=None):
         with self.store.session() as db:
-            row = db.execute("SELECT task_id FROM runtime_tool_calls WHERE id=? AND status='proposed'",
+            row = db.execute("SELECT task_id,session_id,tool FROM runtime_tool_calls WHERE id=? AND status='proposed'",
                              (tool_record_id,)).fetchone()
             if row is None:
                 raise KeyError(tool_record_id)
@@ -1457,6 +1468,8 @@ class RuntimeStore:
                                      WHERE id=? AND status='proposed' ''', (side_effect, tool_record_id)).rowcount
             if not changed:
                 raise KeyError(tool_record_id)
+            self._approval_event(db, row['task_id'], row['session_id'], tool_record_id,
+                                 row['tool'], 'dispatched', None, _now())
             self._save_edit_preview(db, tool_record_id, edit_preview, edit_snapshot)
             return True
 
@@ -1544,6 +1557,9 @@ class RuntimeStore:
                                  SET status=?,reason=?,side_effect=?,finished_at=?
                                  WHERE id=? RETURNING task_id,session_id,tool,call_id''',
                               (status, reason, side_effect, now, tool_call_id)).fetchone()
+            if previous['status'] == 'proposed' and status == 'denied':
+                self._approval_event(db, call['task_id'], call['session_id'], tool_call_id,
+                                     call['tool'], status, reason, now)
             self._save_edit_preview(db, tool_call_id, edit_preview, None)
             if (status == 'ok' and previous['status'] == 'dispatched' and project_file is not None
                     and call['tool'] in {'read', 'edit', 'write'}):
@@ -2618,9 +2634,27 @@ class RuntimeStore:
                     WHERE task_id=? AND type='approval_review' ORDER BY id DESC LIMIT 10""", (task_id,)):
                 detail = json.loads(row['detail'])
                 history.append({'time': row['created_at'], 'tool': detail['tool'], 'outcome': detail['outcome']})
+            counts = {'requests': 0, 'rules': 0, 'model': 0, 'denied': 0, 'human': 0}
+            decisions = []
+            for row in db.execute("""
+                    SELECT e.created_at, e.detail, c.tool, c.status FROM runtime_events e
+                    JOIN runtime_tool_calls c ON c.id=json_extract(e.detail,'$.record') AND c.task_id=e.task_id
+                    WHERE e.task_id=? AND e.type='approval_decision' ORDER BY e.id DESC""", (task_id,)):
+                item = json.loads(row['detail'])
+                counts['requests'] += 1
+                if item['layer'] == 4:
+                    counts['human'] += 1
+                elif item['outcome'] == 'deny':
+                    counts['denied'] += 1
+                elif item['layer'] == 3:
+                    counts['model'] += 1
+                else:
+                    counts['rules'] += 1
+                if len(decisions) < 10:
+                    decisions.append(item | {'time': row['created_at'], 'tool': row['tool'], 'status': row['status']})
         usage = {tool: self.store.call_usage([call for call in calls if call['stage'] == tool])
                  for tool in ('web_fetch', 'web_search')}
-        return {'history': history, 'usage': usage}
+        return {'history': history, 'usage': usage, 'counts': counts, 'decisions': decisions}
 
     def script_input_snapshot(self, task_id, tool_record_id):
         with self.store.session() as db:

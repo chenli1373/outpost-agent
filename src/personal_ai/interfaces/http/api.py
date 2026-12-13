@@ -609,6 +609,7 @@ class RuntimeAuthorization(BaseModel):
 class RuntimeWebApproval(BaseModel):
     request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     approved: bool = Field(strict=True)
+    once: bool = Field(default=False, strict=True)
 
 
 class RuntimeConfirmation(BaseModel):
@@ -2542,7 +2543,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not managed_runtime:
                 raise HTTPException(409, '此服务不支持独立审批')
             reviewer = runtime_service.approval_reviewer
-            result = {'enabled': bool(reviewer.revision), 'search': reviewer.search, 'remaining': reviewer.remaining}
+            result = {'enabled': bool(reviewer.revision), 'search': reviewer.search, 'remaining': reviewer.remaining,
+                      'delegated': reviewer.delegated, 'mode': runtime_service.runtime.project_permission_mode()}
             if task_id is not None:
                 result.update(runtime_service.runtime.approval_report(task_id))
             return result
@@ -2560,6 +2562,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def get_project_permissions(project_path: str | None = None):
             profile = runtime_service.runtime.office_trust()
             settings = {'mode': runtime_service.runtime.project_permission_mode()}
+            if managed_runtime and runtime_service.approval_reviewer.delegated:
+                settings['delegated'] = True
             if profile and profile.get('node_image'):
                 settings['project_checks'] = True
             if project_path:
@@ -2584,7 +2588,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.put('/runtime/project-permissions')
         async def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
-                                       fingerprint: str | None = None, project_checks: bool = False):
+                                       fingerprint: str | None = None, project_checks: bool = False,
+                                       delegated: bool = False):
+            if delegated and (not managed_runtime or mode != 'smart' or not project_checks):
+                raise HTTPException(422, '替我审批需要确认项目检查范围。')
+            if delegated and not os.environ.get('DEEPSEEK_API_KEY', '').strip():
+                raise HTTPException(409, '请先配置 DeepSeek 网页服务，或使用 /permissions smart 仅开启本地规则。')
             profile = None
             if mode == 'smart':
                 profile = preview_smart_trust() if project_checks else preview_office_trust()
@@ -2592,7 +2601,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(409, '办公环境未确认或已经变化，请重新核对。')
             updated = runtime_service.runtime.project_permission_mode(mode, profile=profile)
             if managed_runtime:
-                runtime_service.approval_reviewer.configure(False)
+                revision = runtime_service.approval_reviewer.configure(delegated, delegated=delegated)
+                if delegated:
+                    return {'mode': updated, 'revision': revision}
             return {'mode': updated}
 
         @app.put('/runtime/project-trust')
@@ -3493,7 +3504,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks/{task_id}/web-approval')
         async def resolve_runtime_web_approval(task_id: int, request: RuntimeWebApproval):
-            return await TaskDecisions(runtime_service).decide_web(task_id, request.request_id, request.approved)
+            return await TaskDecisions(runtime_service).decide_web(task_id, request.request_id, request.approved, once=request.once)
 
         @app.post('/runtime/tasks/{task_id}/revoke')
         async def revoke_runtime_task(task_id: int):

@@ -515,6 +515,7 @@ class Composer:
         self.approval_url = ''
         self.approval_search = False
         self.approval_choice = False
+        self.approval_once = False
 
     @property
     def available(self):
@@ -997,7 +998,7 @@ class Composer:
                 size, f'等待授权 · {title}',
                 ['同意本任务联网 30 分钟', '拒绝'], int(not self.approval_choice),
                 details=[*targets, '同意后，本任务可使用 DeepSeek 搜索和读取公开网页。'],
-                hint='↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True,
+                hint=('O 仅允许这一次 · ' if self.approval_once else '') + '↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True,
             )
             return
         width = max(8, size.columns // 2 - len(label) - 2)
@@ -1308,6 +1309,8 @@ class Composer:
             self.approval_choice = key == 'up'
         elif key == 'enter':
             return self.approval_choice
+        elif self.approval_once and key in (('text', 'o'), ('text', 'O')):
+            return 'once'
         elif key in (('text', '1'), ('text', 'y'), ('text', 'Y')):
             return True
         elif key in (('text', '2'), ('text', 'n'), ('text', 'N'), 'escape'):

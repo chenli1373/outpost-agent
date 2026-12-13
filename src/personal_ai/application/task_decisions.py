@@ -77,7 +77,11 @@ class TaskDecisions:
             raise StateConflict('覆盖提议已变化或已处理')
         return self.service.status(task_id)
 
-    async def decide_web(self, task_id, request_id, approved):
-        if not await self.service.resolve_web_approval(task_id, request_id, approved):
+    async def decide_web(self, task_id, request_id, approved, *, once=False):
+        if once:
+            resolved = self.service.resolve_web_once(task_id, request_id, approved)
+        else:
+            resolved = await self.service.resolve_web_approval(task_id, request_id, approved)
+        if not resolved:
             raise StateConflict('联网审批请求已失效，请查看当前任务。')
         return self.service.status(task_id)

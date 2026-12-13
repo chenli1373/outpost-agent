@@ -29,6 +29,7 @@ from ...domain.calls import (
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
+from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
@@ -117,6 +118,7 @@ class PiModelAdapter:
         self._active_tools = ()
         self._granted_tools = None
         self.request_web_approval = None
+        self.search_sources = None
         self._gateway = None
         self._turn_registry = self.registry
         self._mcp_tools = {}
@@ -477,7 +479,9 @@ class PiModelAdapter:
             guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
         if ('web_fetch' in names or self._can_request_web_fetch() or
                 'web_search' in names or self._can_request_web_search()):
-            guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。'
+            guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。同一轮不要重复读取同一网址或搜索同一关键词。'
+                         '若用户仅要求搜索并总结，按返回摘要直接回答，注明依据是搜索摘要，未要求阅读原文就不要追加网页读取。'
+                         '若只要求概括指定页，读取一次后根据实际内容作答，内容不符时说明局限。'
                          '简单概览或推荐只需核实用途及来源，入口页已覆盖时立即作答。'
                          '只有缺少支撑交付的具体事实、或用户明确要求核对原文时，再读取相关页面。'
                          '网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
@@ -849,6 +853,8 @@ class PiModelAdapter:
             self._runtime.finish_tool_call(
                 record_id, status=result.status, reason=None if result.status == 'ok' else 'mcp_tool_failed',
                 side_effect=binding.side_effect, content=json.dumps(content, ensure_ascii=False))
+            if call.name == 'web_search' and result.status == 'ok' and self.search_sources:
+                self.search_sources(call.arguments.get('query'), result.data)
             self._observe_tool_result(call.id, call.name, result.status, binding.side_effect,
                                       result.summary, call.arguments)
             return {'allowed': True, 'status': result.status,
@@ -861,6 +867,10 @@ class PiModelAdapter:
             await asyncio.gather(execution, disconnected, return_exceptions=True)
 
     async def _review(self, request, reader=None):
+        with reviewing():
+            return await self._review_request(request, reader)
+
+    async def _review_request(self, request, reader):
         self._turn_started_output = True
         name = request.get('tool')
         arguments = request.get('arguments')
@@ -936,6 +946,8 @@ class PiModelAdapter:
                 return self._deny(call, 'project_path_unresolvable')
         replay_output = name == 'read' and (path in self._policy.replay_output_bytes
                                             or path in self._policy.replay_write_digests)
+        review = current_review()
+        review.operation(name)
         permission = self._permission.review(call, binding, replay_output=replay_output)
         shell = self._policy.skill_shell
         if (name == 'read' and permission.reason == 'path_outside_authorized_files'
@@ -954,6 +966,11 @@ class PiModelAdapter:
             connected, approved = await self._observe_while_connected(
                 reader, self.request_web_approval(web_urls, name, arguments.get('query'),
                                                   **({'need_content': True} if arguments.get('need_content') else {})))
+            if review.recheck and not review.recheck():
+                review.layer, review.reason = 1, 'invalidated'
+                return self._deny(call, 'approval_invalidated')
+            if connected and not approved and review.reason == 'once_consumed':
+                return self._deny(call, 'once_consumed')
             if not connected or not approved:
                 self._tool_stop_reason = 'web_approval_not_granted'
                 return self._deny(call, self._tool_stop_reason)
@@ -975,6 +992,7 @@ class PiModelAdapter:
         overwrite = None
         if approval is not None and self._runtime.arguments_digest(arguments) == approval['arguments_digest']:
             self._approved_overwrite = None
+            review.layer, review.reason, review.risk = 4, 'overwrite', 'R3'
             overwrite = {key: approval[key] for key in ('path', 'before_sha256', 'after_sha256')}
         if self._overwrite_attempt and overwrite is None and binding.side_effect != 'none':
             return self._deny(call, 'overwrite_approval_scope')
@@ -989,6 +1007,10 @@ class PiModelAdapter:
         decision = self._policy.review(call, binding, require_existing_read=name == 'read',
                                        verified_skill_resource=verified_skill_resource,
                                        **({'approved_overwrite': overwrite} if overwrite else {}))
+        if decision.project_check:
+            review.reason = 'sandbox_check'
+        if decision.office_argv:
+            review.reason = 'office_package'
         if decision.project_check and not decision.project_check.matches(
                 self._permission.project_grant, self._policy.docker_sandbox):
             return self._deny(call, 'project_check_image_unavailable')

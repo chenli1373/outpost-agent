@@ -6,8 +6,9 @@ from rich.text import Text
 from .terminal import TERMINAL_CONTROLS, outpost_version
 
 
-STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks')
-TASKS_TAB = len(STATUS_TABS) - 1
+STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks', 'Permissions')
+TASKS_TAB = STATUS_TABS.index('Tasks')
+PERMISSIONS_TAB = STATUS_TABS.index('Permissions')
 # The same column is used on every page, even when the pages are loaded lazily.
 _LABEL_WIDTH = cell_len('已记住的只读范围')
 

@@ -12,6 +12,7 @@ from typing import Callable
 from unicodedata import category
 
 from ..adapters.pi.model import PiModelAdapter
+from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
 from ..artifacts.delivery import DeliveryConflict, delivery_text, delivery_title, merge_delivery
@@ -36,7 +37,7 @@ from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import invocation_path
 from ..skills.package import MAX_FILE_BYTES
 from ..policy.approvals import validate_resolution
-from ..policy.permissions import WEB_FETCH_ONCE, PermissionBroker, protected_project_path
+from ..policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, PermissionBroker, protected_project_path
 from .project_git import project_git_evidence
 from .project_followup import ProjectFollowup
 from .work_rules import global_work_prompt, project_directory, project_work_prompt, read_work_rules, revision
@@ -969,6 +970,8 @@ class RuntimeService:
                      gateway=gateway, policy=policy, permission=None if existing_material_only else permission)
             if task['mode'] == 'interactive' and isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 adapter.request_web_approval = partial(self._request_web_approval, task_id)
+                if self.approval_reviewer:
+                    adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
                 self._steering_adapters[task_id] = adapter
             loop = AgentLoop(
                 adapter, self.runtime, registry=management_registry,
@@ -1294,6 +1297,7 @@ class RuntimeService:
 
     async def _request_web_approval(self, task_id, urls, tool='web_fetch', query=None, *, need_content=False):
         if pending := self._web_approvals.get(task_id):
+            approval_decision(4, 'task_grant')
             previous = await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
             return previous is True
         deadline = asyncio.get_running_loop().time() + 120
@@ -1307,10 +1311,13 @@ class RuntimeService:
                 self._reviewing_web.discard(task_id)
             if verdict is not None:
                 return verdict
+        approval_decision(4, 'user_confirmation')
         decision = asyncio.get_running_loop().create_future()
         request = {'id': uuid4().hex, 'tool': tool}
         if tool == 'web_search':
             request['query'] = query
+            if need_content:
+                request['need_content'] = True
         else:
             request['url'] = urls[0]
             if len(urls) > 1:
@@ -1325,7 +1332,7 @@ class RuntimeService:
         finally:
             if not decision.done():
                 decision.set_result(False)
-            if not decision.cancelled() and decision.result() == WEB_FETCH_ONCE:
+            if not decision.cancelled() and decision.result() in (WEB_FETCH_ONCE, WEB_SEARCH_ONCE):
                 self._web_approvals.pop(task_id, None)
 
     def approval_requests(self):
@@ -1333,9 +1340,13 @@ class RuntimeService:
                 if not decision.done() and self.runtime.task(task)['status'] == 'running']
 
     def resolve_web_fetch_once(self, task_id, request_id, approved):
+        return self.resolve_web_once(task_id, request_id, approved, allow_search=False)
+
+    def resolve_web_once(self, task_id, request_id, approved, *, allow_search=True):
         pending = self._web_approvals.get(task_id)
         if (pending is None or pending[0]['id'] != request_id or pending[1].done()
-                or pending[0]['tool'] != 'web_fetch' or 'urls' in pending[0]):
+                or pending[0]['tool'] not in ('web_fetch', 'web_search') or 'urls' in pending[0]
+                or pending[0].get('need_content') or (not allow_search and pending[0]['tool'] != 'web_fetch')):
             return False
         task = self.runtime.task(task_id)
         broker = self._permissions.get(task_id)
@@ -1345,7 +1356,8 @@ class RuntimeService:
         with self.runtime.store.session() as db:
             if self.runtime.store.active_multiturn_replay(db, task_id):
                 return False
-        pending[1].set_result(WEB_FETCH_ONCE if approved else False)
+        once = WEB_SEARCH_ONCE if pending[0]['tool'] == 'web_search' else WEB_FETCH_ONCE
+        pending[1].set_result(once if approved else False)
         return True
 
     async def resolve_web_approval(self, task_id, request_id, approved):

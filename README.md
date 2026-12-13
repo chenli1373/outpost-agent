@@ -65,6 +65,21 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 执行需要本机 `/usr/bin/docker`、可访问的 `/var/run/docker.sock`、已注册的 `outpost-gvisor` 运行时和本地镜像。启用套接字激活的系统可在首次使用时唤醒 Docker。默认镜像为已验证的 Linux amd64 版 `node:20-alpine`，固定 ID 为 `sha256:11cedc39e663e7c5d5cb9cc77a461a0d2adc25537b94e6831a6108f09cb2001b`。其他部署可在 `.env` 设置 `OUTPOST_SANDBOX_IMAGE_ID`，填写已验证本地镜像的完整 `sha256:` ID。Outpost 不会自动拉取镜像或请求 sudo。环境不可用时命令会报错，禁止转到宿主机执行，聊天仍可继续。
 
+### 让 Outpost 替我审批
+
+电脑端输入 `/permissions`，选择交互审批、替我审批或无人值守。交互审批会询问新增权限。无人值守只在已授权范围内工作。选择替我审批（`/permissions auto`）后，请核对镜像、办公包和联网范围，确认后生效。需配置 DeepSeek 网页服务。只需要本地规则可用 `/permissions smart`。
+
+设置 `PERSONAL_AI_DEFAULT_MODEL=relay` 时，主任务和独立审批使用所选中转站模型，模型目录跳过 DeepSeek 直连配置。网页服务仍使用 `DEEPSEEK_API_KEY`。
+
+1. 先检查受保护路径、信任状态、隔离和预算。硬性限制不能由模型解除。
+2. 已授权的读写、固定办公入口和断网测试由本地规则判断。输入 `/work 当前目录 请搜索「Python asyncio」并总结`，工具逐字使用指定搜索词且无需正文时，可直接调用一次 DeepSeek 搜索。
+3. 输入 `/work 当前目录 请调研「Python asyncio」并阅读原文后总结`，本轮搜索返回的前 10 条结果中的公开 HTTPS 地址可逐个交给独立模型审查。每次批准仅限一次读取。明确拒绝的同一目标在本轮不再自动重审。
+4. 覆盖原件、扩展授权和审批不确定的请求仍需人工决定。单页读取或不附正文的搜索出现确认框时，按 `O` 只允许这一次，`Y` 允许该任务联网 30 分钟，`N` 或 `Esc` 拒绝。
+
+自动联网限电脑端始终信任的项目，直接使用 `/work` 交办或在项目中追问，每轮最长 30 分钟。不含附件、微信、后台或日常聊天转交。每次开启最多调用 3 次独立模型，可用于同一轮不同来源，调用计入任务预算。搜索和读取仍按 DeepSeek 服务计费。`/status` 的 Permissions 页区分规则批准、模型批准、自动拒绝、转交人工和工具执行结果。
+
+退出 CLI 或使用 `/permissions review off` 后，独立审批和自动搜索关闭，本地智能规则保留。用 `/permissions interactive` 一并关闭。已发出的请求和已授予的任务联网权限不会被撤回。
+
 ### 受信项目的智能审批
 
 电脑端输入 `/permissions smart`，核对镜像和范围后确认。已有的仅办公授权不会自动扩权。只想自动处理办公文件可用 `/permissions office`。输入 `/permissions interactive` 恢复交互审批。
@@ -82,7 +97,7 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 Node.js 使用默认镜像，Python 复用办公镜像。首个文件是检查目标，`--inputs` 是 Outpost 解析的依赖文件列表，无依赖时省略。只使用项目相对路径，每次最多 32 个源码和 JSON 文件，单文件最多 1 MiB、合计最多 4 MiB。每次检查都在独立断网容器中运行，所列文件以只读副本提供，结束后立即清理。测试输出会返回当前模型。缺少依赖时检查可能失败，系统不会自动安装依赖或转到宿主机执行。
 
-### 独立网页审批（默认关闭）
+### 单独启用网页审批（默认关闭）
 
 先配置 DeepSeek 联网服务并选好项目权限模式，再在电脑端选择独立审批范围。之前的读取授权不会自动扩展到搜索。
 

@@ -133,7 +133,11 @@ class ModelCatalog(BaseModel):
     @classmethod
     def from_environment(cls, discover_default=None) -> Self | None:
         models = {}
+        default = os.getenv('PERSONAL_AI_DEFAULT_MODEL')
         for alias, (url, _, model, _, _) in ENV_ENDPOINTS.items():
+            # 中转站模式下不使用联网工具的凭据发现或调用直连模型。
+            if alias == 'deepseek' and default and (default == 'relay' or default.startswith('relay-')):
+                continue
             prefix = alias.upper().replace('-', '_')
             if not os.getenv(f'{prefix}_API_KEY', '').strip():
                 continue
@@ -173,7 +177,6 @@ class ModelCatalog(BaseModel):
                     models[f'{alias}-{suffix}'] = ModelProfile.model_validate(definition)
             except ValueError:
                 raise ValueError(f'{prefix} 模型配置有误，请核对地址、模型、协议和 Token 额度') from None
-        default = os.getenv('PERSONAL_AI_DEFAULT_MODEL')
         if default and default not in models:
             raise ValueError('PERSONAL_AI_DEFAULT_MODEL 必须指向已配置凭据的模型别名')
         return cls(default=default or next(iter(models)), models=models) if models else None

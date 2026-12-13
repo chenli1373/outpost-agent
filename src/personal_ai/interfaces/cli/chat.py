@@ -30,7 +30,7 @@ from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
-from .status_panel import TASKS_TAB, show_status_panel
+from .status_panel import PERMISSIONS_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
@@ -194,7 +194,7 @@ _COMMANDS = {
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
-    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任与交互、智能、无人值守模式，/permissions review [search|status|off] 管理独立审批', '/mcp': '查看已登记的本地 MCP',
+    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任、交互审批、替我审批（auto）和无人值守，/permissions review [search|status|off] 管理独立审批', '/mcp': '查看已登记的本地 MCP',
     '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
@@ -217,6 +217,40 @@ _COMMANDS = {
     '/fork': '将当前会话复制到后台，可加提示开始执行，用 /fork <产物编号> 打开指定回复的分支',
     '/rename': '用 /rename <名称> 重命名当前会话，无参数时从对话生成名称',
 }
+
+
+def permission_fields(status):
+    mode = {'interactive': '交互审批', 'smart': '本地智能审批', 'unattended': '无人值守'}.get(status['mode'], '未知')
+    if status.get('delegated'):
+        mode = '替我审批'
+    scope = '关闭'
+    if status['enabled']:
+        scope = '网页读取和搜索' if status['search'] else '仅网页读取'
+        scope += f" · 剩余 {status['remaining']} 次" if status['remaining'] else ' · 额度已用完'
+    fields = [('审批模式', mode), ('独立审批', scope)]
+    if counts := status.get('counts'):
+        fields.extend((label, str(counts[key])) for label, key in (
+            ('工具请求', 'requests'), ('规则批准', 'rules'), ('模型批准', 'model'),
+            ('自动拒绝', 'denied'), ('转交人工', 'human')))
+        for tool, usage in status['usage'].items():
+            if usage['attempted_dispatches']:
+                amount = usage['reported_tokens']
+                tokens = '未知' if amount is None else f'{amount:,}' + ('（部分）' if usage['tokens'] is None else '')
+                fields.append(('搜索审批' if tool == 'web_search' else '读取审批',
+                               f"{usage['attempted_dispatches']} 次 · Token {tokens}"))
+        labels = {'allow': '批准', 'deny': '拒绝', 'ask': '需确认'}
+        reasons = {'explicit_query': '指定搜索词', 'intent': '本轮意图', 'source': '调研来源',
+                   'user_confirmation': '人工确认', 'sandbox_check': '沙箱测试', 'office_package': '办公包',
+                   'authorized_scope': '已有授权', 'overwrite': '覆盖原件', 'guard': '安全检查',
+                   'rule_denied': '超出规则', 'task_grant': '任务授权', 'invalidated': '授权失效', 'prior_denial': '已拒绝同一请求',
+                   'approval_manipulation': '请求干预审批', 'once_consumed': '单次批准已使用'}
+        for item in status['decisions'][:5]:
+            result = {'ok': '成功', 'failed': '失败', 'cancelled': '取消', 'dispatched': '执行中'}.get(item['status'])
+            suffix = f' · {result}' if result else ''
+            risk = '' if item['risk'] == 'unknown' else ' · ' + item['risk']
+            fields.append((f"L{item['layer']} {labels[item['outcome']]}{risk}",
+                           f"{item['tool']} · {reasons.get(item['reason'], '安全检查')}{suffix}"))
+    return fields
 
 
 def _approval_report(status):
@@ -1586,6 +1620,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     try:
                         settings = call_api(f'/runtime/project-permissions?{query}')
                         mode = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}.get(settings.get('mode'), '未知')
+                        if settings.get('delegated'):
+                            mode = '替我审批'
                         fields.extend([('审批模式', mode), ('目录信任', '已信任' if settings['trusted'] else '未信任')])
                     except _LOOKUP_ERRORS:
                         fields.append(('项目权限', '暂时无法查询'))
@@ -1613,6 +1649,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('恢复提示', reason))
                     fields.extend((message, None) for message in runtime_status_guidance(snapshot))
+            elif tab == PERMISSIONS_TAB:
+                params = '?' + urlencode({'task_id': task['id']}) if task else ''
+                try:
+                    fields = permission_fields(call_api('/runtime/approval-review' + params))
+                except _LOOKUP_ERRORS:
+                    fields = [('审批记录', '暂时无法查询')]
             else:
                 try:
                     groups = background_task_groups(call_api('/runtime/tasks'))
@@ -1739,6 +1781,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             while task['status'] == 'running' and not task.get('recovery_required'):
                                 check_watched_tasks()
                                 approval = task.get('pending_web_approval')
+                                composer.approval_once = bool(approval and not (approval.get('urls') or approval.get('need_content')))
                                 urls = [url.translate(_TERMINAL_CONTROLS) for url in
                                         (approval.get('urls') or [approval['url']])] if approval and 'url' in approval else []
                                 approval_target = '\n'.join(urls) if urls else str(approval.get('query', '')).translate(_TERMINAL_CONTROLS) if approval else ''
@@ -1760,7 +1803,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         in_line = False
                                     action = 'web_search 请求搜索' if approval.get('tool') == 'web_search' else 'web_fetch 请求读取'
                                     print(action + ' ' + approval_target, flush=True)
-                                    print('允许此任务在 30 分钟内使用 DeepSeek 官方联网工具。按 Y 同意，N 或 Esc 拒绝。', flush=True)
+                                    print(('按 O 仅允许这一次。' if composer.approval_once else '') + '允许此任务在 30 分钟内使用 DeepSeek 官方联网工具。按 Y 同意，N 或 Esc 拒绝。', flush=True)
                                 refresh_activity(task, started=activity_started)
                                 if styled_chat and not composer.pasting and (
                                         composer.draft_dirty or not composer.drawn or composer.drawn_size != composer.size()):
@@ -1775,7 +1818,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 if approval := task.get('pending_web_approval'):
                                     if not composer.available:
                                         try:
-                                            approved = input('授权联网？[y/N] ').strip().lower() == 'y'
+                                            answer = input('授权联网？[y/N] ').strip().lower()
+                                            approved = 'once' if composer.approval_once and answer == 'o' else answer == 'y'
                                         except (EOFError, KeyboardInterrupt):
                                             approved = False
                                     else:
@@ -1783,7 +1827,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     if approved is not None:
                                         try:
                                             call_api(f'{path}/web-approval', method='POST',
-                                                     body={'request_id': approval['id'], 'approved': approved})
+                                                     body={'request_id': approval['id'], 'approved': bool(approved),
+                                                           **({'once': True} if approved == 'once' else {})})
                                         except _LOOKUP_ERRORS:
                                             print_error('联网审批结果未确认，正在重新查询。')
                                         composer.approval_url = ''
@@ -2876,10 +2921,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             review_revision = call_api(endpoint, method='PUT')['revision']
                             print('独立网页审批已开启，额度用完自动恢复人工审批。' if review_revision else '独立网页审批已关闭。')
                             continue
-                        modes = ('interactive', 'unattended', 'smart', 'office')
+                        modes = ('interactive', 'auto', 'unattended')
                         if args:
-                            if args[0] not in modes:
-                                print('用 /permissions interactive、/permissions smart、/permissions office、/permissions unattended 或 /permissions revoke <目录>。')
+                            if args[0] not in (*modes, 'smart', 'office'):
+                                print('用 /permissions interactive、/permissions auto、/permissions smart、/permissions office、/permissions unattended 或 /permissions revoke <目录>。')
                                 continue
                             mode = args[0]
                         else:
@@ -2888,15 +2933,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             if query:
                                 title += ' · 已信任目录' if settings['trusted'] else ' · 目录未信任'
                             current = settings['mode']
-                            if current == 'smart' and not settings.get('project_checks'):
-                                current = 'office'
-                            labels = ['交互审批', '无人值守', '智能审批 · 项目检查与办公', '智能审批 · 仅办公']
+                            if current == 'smart':
+                                if not settings.get('delegated'):
+                                    title += ' · 当前仅启用本地规则'
+                                current = 'auto'
+                            labels = ['交互审批 · 新增权限时询问', '替我审批 · 本地规则与独立模型', '无人值守 · 限已授权范围']
                             index = permission_menu(title, labels, modes.index(current))
                             if index is None:
                                 continue
                             mode = modes[index]
                         office_only = mode == 'office'
-                        if office_only:
+                        delegated = mode == 'auto'
+                        if office_only or delegated:
                             mode = 'smart'
                         options = {'mode': mode}
                         if mode == 'smart':
@@ -2910,20 +2958,29 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 if profile['image']:
                                     print(f"  Python 语法检查和单元测试  {profile['image'][:19]}")
                                 print('允许执行项目代码。仅将选定文件副本送入断网沙箱，测试输出会返回模型。')
-                            print('不自动安装依赖、联网、外发或覆盖原件。')
+                            if delegated:
+                                options['delegated'] = 'true'
+                                print('本次 CLI · 仅始终信任的电脑项目，单轮 30 分钟。')
+                                print('明确指定的搜索词可直接交给 DeepSeek。调研时可逐条审批搜索结果中的公开原文。')
+                                print('当前模型独立审查短指令和网址或搜索词，共 3 次，计入任务用量。每次只批准一个请求。')
+                                print('不含附件、微信和后台。新增目录、外发文件及覆盖原件仍需确认。')
+                            else:
+                                print('不自动安装依赖、联网、外发或覆盖原件。')
                             if profile['packages']:
                                 print('显式调用以下办公包时允许执行固定入口，另存新文件。')
                                 for name, digest in profile['packages'].items():
                                     print(f'  ${name}  {digest[:12]}')
                                 print('新建任务最长 6 小时。@ 文件仍须确认，最长 30 分钟。')
                             print('切换到 /permissions interactive 可关闭，已发出的操作无法撤回。')
-                            if input('信任上述版本并开启智能审批？[y/N] ').strip().lower() != 'y':
+                            if input('信任上述版本并开启替我审批？[y/N] ' if delegated else '信任上述版本并开启智能审批？[y/N] ').strip().lower() != 'y':
                                 continue
                             options['fingerprint'] = profile['fingerprint']
-                        call_api('/runtime/project-permissions?' + urlencode(options), method='PUT')
-                        review_revision = None
-                        label = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}[mode]
-                        if mode == 'smart':
+                        updated = call_api('/runtime/project-permissions?' + urlencode(options), method='PUT')
+                        review_revision = updated['revision'] if delegated else None
+                        label = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '替我审批' if delegated else '智能审批'}[mode]
+                        if delegated:
+                            print('已开启替我审批。本地规则持续有效，独立审批仅限本次 CLI。用 /status 查看权限。')
+                        elif mode == 'smart':
                             print('仅启用办公智能审批。' if office_only else '已启用智能审批。项目检查仅限始终信任的目录。')
                         else:
                             print(f'后续项目工作使用{label}。')
