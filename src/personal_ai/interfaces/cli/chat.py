@@ -4147,6 +4147,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if items:
                         intent = 'show' if inbox_lookup else inbox_dialogue.action(prompt)
                         multiple = bool(re.search(r'全部|这几份|这几个|一起|都(?:用|处理|整理|总结|分析|留|先)|合并', prompt))
+                        if comparing and len(items) == 2:
+                            multiple = True
                         if intent == 'hold' and pending_reply and not chosen_rows:
                             multiple = True
                         ambiguous = len(items) > 1 and not multiple and not explicit_files
@@ -4165,9 +4167,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     files = '\n'.join(linked['files'])
                                     state = _TASK_LABELS.get(linked['status'], linked['status'])
                                     title = linked.get('session_name') or (linked.get('goal') or '').split('\n', 1)[0][:48]
-                                    handled = (linked.get('handled_at') or '')[:16].replace('T', ' ')
+                                    handled = linked.get('handled_at')
                                     if handled:
-                                        title = f'{title} · 最近交办 {handled}'
+                                        local_time = datetime.fromisoformat(handled).astimezone()
+                                        title = f'{title} · 最近交办 {local_time:%Y-%m-%d %H:%M}'
                                     print(f"  任务 #{linked['task_id']} · {state} · {title}（/tasks {linked['task_id']}）\n{files}"
                                           .translate(_TERMINAL_CONTROLS))
                             if inbox_next_page:
