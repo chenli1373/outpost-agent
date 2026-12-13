@@ -13,7 +13,7 @@ from ..skills.package import read_package, SkillPackage
 from .contracts import ToolCall
 from .docker_sandbox import SandboxError
 
-EXTENSIONS = {'.pdf', '.docx', '.xlsx', '.txt', '.csv', '.tsv', '.png', '.jpg', '.jpeg'}
+EXTENSIONS = {'.pdf', '.docx', '.xlsx', '.txt', '.md', '.csv', '.tsv', '.png', '.jpg', '.jpeg'}
 
 
 def material_paths(policy, permission):

@@ -653,7 +653,7 @@ class SkillLibrary:
             sources.extend(personal)
         # 本地适配包与普通外部 Skill 采用相同的首次导入、快照和授权流程。
         seen = {item['alias'] for item in sources}
-        sources.extend(item for item in self._discover_source_root(_OFFICE_SOURCES, 'local-source', issues=issues)
+        sources.extend(item | {'office_source': True} for item in self._discover_source_root(_OFFICE_SOURCES, 'local-source', issues=issues)
                        if item['alias'] not in seen and 'install_alias' not in item)
         return sources
 
@@ -893,6 +893,8 @@ class SkillLibrary:
                 item['storage_alias'] = row['alias']
             if row['local_source']:
                 source = Path(row['local_source'])
+                if source.parent == _OFFICE_SOURCES:
+                    item['office_source'] = True
                 if row['category'] == 'personal' or source.parent == Path.home().resolve() / '.personal-ai' / 'skills':
                     item['personal_source'] = True
                 elif source.parent.parts[-2:] == ('.claude', 'skills'):

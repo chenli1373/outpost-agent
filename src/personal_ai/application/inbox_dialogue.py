@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-_ACTION = re.compile(r'总结下|总结|概括|归纳|提重点|划重点|提个要点|整理|提炼|提取|分析|汇总|合并|翻译|对比|比较|比对|核对|转换|生成|写成|导出|找出.{0,8}(?:问题|风险)|按.{0,12}(?:任务单|要求|步骤|说明).*做')
+_ACTION = re.compile(r'总结下|总结|概括|归纳|提重点|划重点|提个要点|整理|提炼|提取|分析|汇总|合并|翻译|对比|比较|比对|比一比|比一下|看看.{0,6}差别|核对|转换|生成|写成|导出|找出.{0,8}(?:问题|风险)|按.{0,12}(?:任务单|要求|步骤|说明).*做')
 _HOLD = re.compile(r'先留着|先放着|先存起来|先不管|先放一边|改天再看|留到以后|先存着|先放一放|暂不处理|暂时不处理|先不(?:用)?处理|先别处理|回头再(?:说|看|处理)')
 _MATERIAL = r'文件|材料|附件|文档|表格|论文|报告|数据|资料|图片|收件箱|[Ii]nbox'
 _KINDS = {'表格': {'.xlsx', '.xls', '.csv'}, '图片': {'.png', '.jpg', '.jpeg', '.webp'},
@@ -30,7 +30,7 @@ def lookup(text):
     if re.search(r'开发|实现|优化|修复|如何使用|怎么用|是什么意思|帮我搜索|联网搜', text):
         return False
     # 修改上一轮交付物时沿用当前任务，避免把“刚才的报告”当成新入箱的原件。
-    if (re.search(r'刚才|刚刚|上次|上一份', text) and re.search(r'改|补充|加上|续写|另写|另存|重写', text)
+    if (re.search(r'刚才|刚刚|上次|上一份', text) and re.search(r'改|补充|加上|续写|另写|另存|重写|导出|转成|转换成|转为|保存为', text)
             and not re.search(r'收件箱|inbox|收到|发给|放进|上传|传给|发的|放的|传的', text, re.I)):
         return False
     return bool(re.search(r'收件箱|inbox|(?:微信|电脑)(?:上|里|端)?(?:刚才|刚刚|刚|昨天|今天|上周|的)?(?:发|传|放|收到|投放).{0,36}(?:' + _MATERIAL + r'|[.][a-z]{2,5}|那份|那几个|那张|那篇)', text, re.I)
@@ -59,7 +59,7 @@ def filters(text):
 
 def narrow(text, items):
     # 只用交办前指定的材料类型筛选，避免把输出格式当输入。
-    subject = re.split(r'生成|写成|整理成|转换成|导出|另存|做成|制作', text)[0]
+    subject = re.split(r'生成|写成|整理成|转换成|转成|转为|导出|另存|做成|制作', text)[0]
     if re.search('没处理|未处理|待处理|待交办|还没交办', subject):
         items = [row for row in items if not row.get('tasks') and not row.get('deferred')]
     suffixes = set().union(*(extensions for word, extensions in _KINDS.items() if word.lower() in subject.lower()))
@@ -69,7 +69,7 @@ def narrow(text, items):
     if keyword:
         term = _ACTION.split(keyword[1], maxsplit=1)[0]
         term = re.split(r'还在|在哪|找出来|帮我|处理|结果|发给我|了吗|先留着|先放着|先存起来|先不管|先放一边|改天再看|一起', term)[0].strip('的「」“”')
-        term = re.sub(r'^(?:那个|那张|那篇|那份|那批|这几个|这几份|几个|几份|三个|三份|一些)', '', term)
+        term = re.sub(r'^(?:那个|那张|那篇|那份|那批|[这那]?[几两二三][个份张]|一些)', '', term)
         term = re.sub(r'(?:文件|材料|附件|文档|表格|论文|报告|数据|资料|图片|PDF|Word|PPT)$', '', term, flags=re.I).strip('的')
         if len(term) >= 2 and term not in {'几个','所有','全部','哪些','什么','这些','几份'}:
             items = [row for row in items if term.casefold() in row['name'].casefold()]
@@ -111,3 +111,24 @@ def choices(text):
         if choice[0] not in positions:
             positions.append(choice[0])
     return positions, choice[1]
+
+
+_EXPORT = re.compile(
+    r'(?:请|再|麻烦|帮我|给我|顺便|把|将|就|也|一下|你|刚刚|刚才|上次|上一份|上一个|最新|'
+    r'这份|那份|这篇|这个|它|的|生成|写好|写|修改好|改好|改完|改|做|报告|文档|文件|结果|总结|分析|[，,\s])*+'
+    r'(?:转(?:换)?成|转为|转|导出(?:成|为)?|另存为|做成|保存为|生成一份|来一份)\s*(?:一份|个)?\s*'
+    r'(PDF|Word|DOCX)(?:格式|版|文件|文档|吧|一下|[。！!\s])*', re.I)
+
+
+def report_export(text):
+    """只接管指代当前成果的单一导出请求，保留其他任务的原始语义。"""
+    match = _EXPORT.fullmatch(text.strip()) if len(text) <= 120 else None
+    return ('pdf' if match[1].lower() == 'pdf' else 'docx') if match else None
+
+
+def saved_reports(task):
+    # 只展示已交付的正文版本。同一路径的多次编辑算一份。
+    return list(dict.fromkeys(
+        item['archive_path'] for item in reversed(task.get('artifacts', ()))
+        if item['kind'] == 'runtime_file' and item.get('archive_path')
+        and Path(item['archive_path']).suffix.lower() in {'.md', '.txt'}))

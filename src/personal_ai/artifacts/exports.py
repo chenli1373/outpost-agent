@@ -2,6 +2,9 @@ from contextlib import ExitStack
 import json
 import base64
 from hashlib import sha256
+from io import BytesIO
+import re
+from zipfile import BadZipFile, ZipFile
 import os
 from pathlib import Path
 from shlex import join as shell_join
@@ -34,11 +37,56 @@ def _write_atomic(path: Path, text: str | bytes, *, overwrite: bool = True) -> N
         temporary.unlink(missing_ok=True)
 
 
-def export_runtime_artifact(artifact: dict, destination: Path) -> Path:
+def _office_documents(files):
+    """单文档或 Word 与同名预览直接交付。其他组合仍导出完整包。"""
+    if not files or len(files) > 2:
+        return ()
+    for item in files:
+        if not re.fullmatch(r'[\w ()-][\w .()-]{0,179}\.(?:pdf|docx|xlsx)', item['path']):
+            raise ValueError('办公文件名无效')
+    if len(files) == 1:
+        return files
+    main, preview = sorted(files, key=lambda item: not item['path'].endswith('.docx'))
+    if main['path'].endswith('.docx') and preview['path'] == main['path'][:-5] + '-预览.pdf':
+        return main, preview
+    return ()
+
+
+def export_runtime_artifact(artifact: dict, destination: Path, *, office=False) -> Path:
     if artifact['format'] == 'application/zip' and artifact['kind'] == 'runtime_script_bundle':
         raw = base64.b64decode(artifact['archive_base64'], validate=True)
         if sha256(raw).hexdigest() != artifact['sha256']:
             raise ValueError('脚本产物摘要不匹配')
+        if office and (entries := _office_documents(artifact.get('files', ()))):
+            try:
+                with ZipFile(BytesIO(raw)) as bundle:
+                    if sorted(bundle.namelist()) != sorted(item['path'] for item in entries):
+                        raise ValueError('办公交付清单不匹配')
+                    documents = []
+                    for item in entries:
+                        name = item['path']
+                        if bundle.getinfo(name).file_size != item['bytes']:
+                            raise ValueError('办公文件大小不匹配')
+                        data = bundle.read(name)
+                        if sha256(data).hexdigest() != item['sha256']:
+                            raise ValueError('办公文件摘要不匹配')
+                        documents.append(data)
+            except BadZipFile as error:
+                raise ValueError('办公交付包损坏') from error
+            output = destination.resolve() / entries[0]['path']
+            for suffix in ('', f" ({artifact['id']:d})"):
+                target = output.with_stem(output.stem + suffix)
+                preview = target.with_name(target.stem + '-预览.pdf')
+                if len(entries) == 2 and os.path.lexists(preview):
+                    continue
+                try:
+                    _write_atomic(target, documents[0], overwrite=False)
+                except FileExistsError:
+                    continue
+                if len(entries) == 2:
+                    _write_atomic(preview, documents[1], overwrite=False)
+                return target
+            raise FileExistsError(output)
         output = destination.resolve() / f"runtime-{artifact['task_id']:d}-artifact-{artifact['id']:d}.zip"
         _write_atomic(output, raw, overwrite=False)
         return output
