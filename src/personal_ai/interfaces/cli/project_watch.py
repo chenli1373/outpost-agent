@@ -231,7 +231,11 @@ def show_watch(api, text, action, *, project, model_alias, display, ask):
             display('没有开启跟进。')
             return
     seconds = interval(text) or 1800
-    count = re.search(r'(?:共|检查|持续|共查)\s*([零一二两三四五六七八九十0-9]{1,3})\s*次', text)
+    count = re.search(r'(?:共查|共检查|共|持续)\s*([零一二两三四五六七八九十0-9]{1,3})\s*次', text)
+    if not count:
+        count = re.search(r'检查\s*([零一二两三四五六七八九十0-9]{1,3})\s*次', text)
+        if count and _number(count[1]) == 1 and re.search('每|隔', text[:count.start()]):
+            count = None
     count_checks = bool(count)
     repetitions = _number(count[1]) if count else 48
     files = _files(text) or _files(topic)

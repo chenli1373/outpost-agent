@@ -89,6 +89,26 @@ def _weekly_order(text):
     return '每周' + (day or '一') + clock + '帮我' + ('截止前交付 ' if deadline else '') + body
 
 
+def _spoken_time(text):
+    """保留原任务和提醒的区别，只有时间与动作都明确时才打开确认卡。"""
+    match = re.fullmatch(
+        rf'(?:麻烦你?|请你?)?\s*(过|再过|等)?\s*(半|{_NUMBER})\s*(秒钟?|分钟|个?小时)'
+        r'(以后|之后|后|再)?[，, ]*(?:再)?(提醒我|提醒一下我|帮我|替我|给我)\s*(\S.*)', text)
+    if not match:
+        return text
+    prefix, amount, unit, suffix, action, body = match.groups()
+    if not (prefix or suffix) or body.startswith(('不要', '不用', '别')):
+        return text
+    if action == '给我' and not re.match('写|整理|列|生成|总结|做|准备|算', body):
+        return text
+    unit = unit.replace('秒钟', '秒').replace('个小时', '小时')
+    if amount == '半':
+        if unit != '小时':
+            return text
+        amount, unit = '30', '分钟'
+    return amount + unit + '后' + ('提醒我' if action.startswith('提醒') else '帮我') + body
+
+
 def _normalize_order(text):
     match = re.fullmatch(
         rf'((?:请)?(?:今天|明天|后天|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
@@ -119,7 +139,7 @@ def calendar_intent(text):
         return 'weekly'
     if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:订阅|创建|开启)\s*((?!每周).{1,60}周报)', text, re.I):
         return '每周一上午九点帮我生成' + match[1]
-    text = _normalize_order(_weekly_order(text))
+    text = _normalize_order(_weekly_order(_spoken_time(text)))
     if match := re.fullmatch(r'(开启|关闭)周报\s*[#＃]?(\d{1,12})\s*的?\s*github\s*采集', text, re.I):
         return f'github {"on" if match[1] == "开启" else "off"} {match[2]}'
     if re.fullmatch(r'(?:查看)?github\s*(?:采集状态|增长榜状态)', text, re.I):
@@ -530,7 +550,7 @@ def show_calendar(call_api, request, *, display, confirm):
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
                     'network': network, **extra, **(options or {}),
                     'creation_key': uuid4().hex, 'confirmed': True})
-    display(f"计划 #{plan['id']} 已保存。")
+    display(f"计划 #{plan['id']} 已保存。说“查看计划 {plan['id']}”看结果，或“取消计划 {plan['id']}”停止后续安排。")
 
 
 def _time(value):
