@@ -64,8 +64,10 @@ def _claims_supported(text, quotes, event_date, window):
         return False
     if not _licenses(text) <= _licenses(excerpts):
         return False
+    text = re.sub(r'(?:不等同于|不等于|不代表)(?:持平|超越|超过|优于)(?:或(?:持平|超越|超过|优于))?', '', text)
     text = re.sub(r'不能(?:直接)?(?:视为|断言|说明)|不代表|不等于|并非|而非', '非', text)
     text = re.sub(r'非(?:全面)?(?:领先|超越|超过|持平|优于)', '', text)
+    text = re.sub(r'(?:不把|不能将|不要将)[“「]?(?:开放权重|开源权重|权重开放)[”」]?(?:与|和)[“「]?(?:代码开源|开源代码)[”」]?(?:合并|混为一谈|等同)', '', text)
     if _OPEN.search(_NEGATED.sub('', text)) and (not _OPEN.search(excerpts) or _NEGATED.search(excerpts)):
         return False
     if _BETTER.search(text) and not _BETTER.search(re.sub(
@@ -78,13 +80,18 @@ def _claims_supported(text, quotes, event_date, window):
     return True
 
 
-def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
-    # All excerpts must come from the same response, even when a URL changed during a run.
+def _quotes(evidence, max_length=80):
     quotes = evidence if isinstance(evidence, list) else [evidence]
     if not 1 <= len(quotes) <= 12 or not all(isinstance(q, str) for q in quotes):
-        return False
+        return []
     quotes = [' '.join(q.split()) for q in quotes]
-    if not all(12 <= len(q) <= 80 for q in quotes):
+    return quotes if all(12 <= len(q) <= max_length for q in quotes) else []
+
+
+def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
+    # All excerpts must come from the same response, even when a URL changed during a run.
+    quotes = _quotes(evidence)
+    if not quotes:
         return False
     if not _claims_supported(markdown, quotes, event_date, window):
         return False
@@ -110,6 +117,55 @@ def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
                 if not remaining:
                     return True
     return False
+
+
+def complete_excerpts(evidence, markdown, pages, *, event_date, window):
+    """Recover a clipped date or quantity adjacent to an unambiguous verbatim excerpt."""
+    quotes = _quotes(evidence, max_length=160)
+    if not quotes:
+        return None
+    if any(len(q) > 80 for q in quotes):
+        # Check the unbroken text first. Two independently matching halves are insufficient.
+        if not _claims_supported(markdown, quotes, event_date, window):
+            return None
+        parts = []
+        for q in quotes:
+            if len(q) <= 80:
+                parts.append(q)
+            else:
+                middle = len(q) // 2
+                parts.extend((q[:middle].rstrip(), q[middle:].lstrip()))
+        for page in pages:
+            if all(q in page for q in quotes) and supported_item(
+                    parts, markdown, [page], event_date=event_date, window=window):
+                return parts
+        return None
+    missing = metrics(markdown) - set().union(*(metrics(q) for q in quotes))
+    need_date = event_date not in set(_dates('\n'.join(quotes)))
+    if not missing and not need_date:
+        return None
+    for page in pages:
+        if not all(q in page for q in quotes):
+            continue
+        expanded = quotes.copy()
+        for i, q in enumerate(quotes):
+            start = page.find(q)
+            if page.find(q, start + 1) != -1 or q.endswith(('.', '。', '!', '?', '！', '？')):
+                continue
+            # Only extend to the immediately following value. A later matching number
+            # may concern another model, even if it appears in the same sentence.
+            end = start + len(q)
+            tail = page[end:start + 81]
+            offset = len(tail) - len(tail.lstrip(' :：='))
+            value = _METRIC.match(tail, offset) or _DATE.match(tail, offset)
+            if value is None or len(q) + value.end() > 80:
+                continue
+            candidate = page[start:end + value.end()]
+            if missing & metrics(candidate) or (need_date and event_date in set(_dates(candidate))):
+                expanded[i] = candidate
+        if expanded != quotes and supported_item(expanded, markdown, [page], event_date=event_date, window=window):
+            return expanded
+    return None
 
 
 def web_sources(tool, summary, data):

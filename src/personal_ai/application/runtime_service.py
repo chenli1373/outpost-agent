@@ -34,6 +34,7 @@ from ..persistence.repositories.discovery import DiscoveryRecords
 from ..observability.usage import runtime_usage
 from ..runtime.hooks import RuntimeHooks, emit_compaction_hook, emit_observation, hook_block_reason
 from ..runtime.recovery import RuntimeRecovery
+from ..runtime.report_search import ReportSearch
 from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import invocation_path
 from ..skills.package import MAX_FILE_BYTES
@@ -887,7 +888,8 @@ class RuntimeService:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
                 return None
             return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind,
-                json_extract(r.spec,'$.report_source') AS report_source, min(json_extract(r.spec, '$.expires'),
+                json_extract(r.spec,'$.report_source') AS report_source, json_extract(r.spec,'$.text') AS report_topic,
+                min(json_extract(r.spec, '$.expires'),
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
                 (task_id,)).fetchone()
@@ -1047,18 +1049,23 @@ class RuntimeService:
                     if management_registry is None:
                         management_registry = ToolRegistry()
                     management_registry.register(gateway.binding())
+            report_search = None
             if scheduled is not None:
                 if permission is None:
                     raise StateConflict('缺少本期已确认的定时授权')
                 if management_registry is None:
                     management_registry = ToolRegistry(())
                 if gateway is not None and 'network.read' in permission.capabilities:
+                    if scheduled['report_source'] == 'web':
+                        report_search = ReportSearch(scheduled['report_topic'] or task['goal'])
                     gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
+                                                       report_search=report_search,
                                                        weekly=scheduled['kind'] == 'weekly' or scheduled['report_source'] == 'web')
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
             if scheduled is not None and isinstance(adapter, PiModelAdapter):
                 adapter.reserve_scheduled_request = reserve_continuation
+                adapter.report_search = report_search
             if replay_files is not None and any(replay_files[1:]) and not isinstance(adapter, PiModelAdapter):
                 raise StateConflict('隔离产物复验需要 Pi 工具桥接')
             if hasattr(adapter, 'bind_tool_hooks'):

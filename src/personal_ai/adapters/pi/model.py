@@ -142,6 +142,8 @@ class PiModelAdapter:
         self.search_sources = None
         self.review_local = None
         self.reserve_scheduled_request = None
+        self.report_search = None
+        self._report_search_lock = asyncio.Lock()
         self._missing_pages = set()
         self._web_evidence = WebEvidence()
         self._gateway = None
@@ -870,6 +872,18 @@ class PiModelAdapter:
             await writer.wait_closed()
 
     async def _execute_mcp(self, request, binding, reader):
+        # Pi can propose a search and dependent read in the same batch. Wait until
+        # earlier searches have populated this task's cache, before reviewing the read.
+        if self.report_search is not None:
+            if binding.pi_name == 'web_search':
+                async with self._report_search_lock:
+                    return await self._execute_reviewed_mcp(request, binding, reader)
+            if binding.pi_name == 'web_fetch' and self._report_search_lock.locked():
+                async with self._report_search_lock:
+                    pass
+        return await self._execute_reviewed_mcp(request, binding, reader)
+
+    async def _execute_reviewed_mcp(self, request, binding, reader):
         request = request | {'tool': binding.pi_name}
         decision = await self._review(request, reader)
         if not decision['allowed']:
@@ -898,7 +912,7 @@ class PiModelAdapter:
             if binding.pi_name == 'web_fetch' and isinstance(result.data, dict):
                 self._missing_pages.update(fetch_identity(url) for url in result.data.get('missing_urls', ()))
             if binding.pi_name == 'web_fetch' and result.status == 'ok' and isinstance(result.data, dict):
-                content['data'] = {key: result.data[key] for key in ('read_urls', 'body_spans') if key in result.data}
+                content['data'] = {key: result.data[key] for key in ('read_urls', 'body_spans', 'from_search') if key in result.data}
             if binding.capability == 'skill.load' and result.status == 'ok':
                 content['skill'] = result.data
             reason = None if result.status == 'ok' else 'mcp_tool_failed'
@@ -919,8 +933,14 @@ class PiModelAdapter:
                 side_effect=binding.side_effect, content=json.dumps(content, ensure_ascii=False))
             if call.name == 'web_search' and result.status == 'ok' and self.search_sources:
                 self.search_sources(call.arguments.get('query'), result.data)
-            visible = (search_model_view(result.summary) if call.name == 'web_search' and result.status == 'ok'
-                       else result.summary)
+            visible = result.summary
+            if call.name == 'web_search' and result.status == 'ok':
+                if self.report_search is None:
+                    visible = search_model_view(result.summary)
+                else:
+                    visible = self.report_search.view(result.summary, call.arguments['query'])
+                    self._event('scheduled_search_view', {'call_id': call.id, 'receipt_chars': len(result.summary),
+                                                          'visible_chars': len(visible)})
             if result.status == 'ok' and call.name in ('web_search', 'web_fetch'):
                 self._web_evidence.observe(call.name, visible, result.data)
             self._observe_tool_result(call.id, call.name, result.status, binding.side_effect,

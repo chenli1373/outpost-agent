@@ -18,14 +18,15 @@ from .scheduled_reports import report_sources
 from ..runtime.docker_sandbox import SandboxError
 from ..artifacts.exports import _write_atomic
 from ..capabilities.network import web_fetch_options, weekly_search_proxy
-from ..runtime.web_evidence import supported_item, web_sources
+from ..runtime.web_evidence import complete_excerpts, supported_item, web_sources
 from ..domain.calls import ToolResult
 from ..persistence.database import StateConflict
 from ..policy.permissions import PermissionBroker
 
 
 class ScheduledNetworkGateway:
-    def __init__(self, gateway, runtime, task_id, session_id, authorized, *, weekly=False):
+    def __init__(self, gateway, runtime, task_id, session_id, authorized, *, weekly=False, report_search=None):
+        self.report_search = report_search
         self.weekly = weekly
         self.gateway = gateway
         self.runtime = runtime
@@ -38,11 +39,16 @@ class ScheduledNetworkGateway:
             return ToolResult('denied', '此联网操作不在当前定时授权内。')
         if binding.pi_name == 'web_fetch':
             try:
-                urls, _ = web_fetch_options(call.arguments)
+                urls, limit = web_fetch_options(call.arguments)
             except ValueError as error:
                 return ToolResult('failed', str(error))
             if len(urls) != 1:
                 return ToolResult('failed', '定时任务每次读取一个网页，以便精确记录重试和用量。')
+            if self.report_search is not None:
+                cached = self.report_search.expand(urls[0], limit)
+                if cached is not None:
+                    self.runtime.event(self.task_id, self.session_id, 'scheduled_search_expanded', {'call_id': call.id})
+                    return cached
         token = weekly_search_proxy.set(self.weekly and binding.pi_name == 'web_search')
         try:
             return await self._execute_with_retries(call, binding)
@@ -575,11 +581,15 @@ class CalendarTasks(ExistingReports):
                 date = datetime.strptime(day, '%Y-%m-%d').date().isoformat()
             except ValueError:
                 continue
-            if (not first[:10] <= date < end[:10] or url in seen
-                    or not supported_item(evidence, text, pages.get(url, ()),
-                                          event_date=date if require_date else None,
-                                          window=(first[:10], end[:10]))):
+            if not first[:10] <= date < end[:10] or url in seen:
                 continue
+            bodies = pages.get(url, ())
+            window = (first[:10], end[:10])
+            supplemented = False
+            if not supported_item(evidence, text, bodies, event_date=date if require_date else None, window=window):
+                if not require_date or not complete_excerpts(evidence, text, bodies, event_date=date, window=window):
+                    continue
+                supplemented = True
             label = ''
             if label_sources:
                 primary = item.get('source_type') == 'primary'
@@ -587,6 +597,8 @@ class CalendarTasks(ExistingReports):
                     continue
                 label = ('一手资料' if primary else '媒体转述' if item.get('source_type') == 'secondary'
                          else '来源性质未确认') + ' · '
+            if supplemented:
+                label += '已按原文复核引文 · '
             tokens = MarkdownIt('commonmark', {'html': False}).parse(text)
             if re.search(r'(?:https?|file|javascript|data):|\]\s*\(', text, re.I) or any(child.type in ('link_open', 'image')
                     for token in tokens for child in token.children or ()):
