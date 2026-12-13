@@ -1,5 +1,6 @@
 """Rate-limited public GitHub discovery and compact, independently retained weekly observations."""
 
+import asyncio
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from http.client import HTTPException
@@ -28,8 +29,12 @@ def github_page(day, index):
     groups = [f'>={dates[0]}']
     groups.extend(f'{older}..{newer - timedelta(days=1)}' for newer, older in zip(dates, dates[1:]))
     groups.append(f'<{dates[-1]}')
-    params = urlencode({'q': 'is:public stars:>0 created:' + groups[index % 5],
-                        'sort': 'stars', 'order': 'desc', 'per_page': 100, 'page': index // 5 + 1})
+    return fetch_page(groups[index % 5], index // 5 + 1)
+
+
+def fetch_page(created, page):
+    params = urlencode({'q': 'is:public stars:>0 created:' + created,
+                        'sort': 'stars', 'order': 'desc', 'per_page': 100, 'page': page})
     limit = 2_000_000
     _, raw = fetch_bytes('https://api.github.com/search/repositories?' + params, limit, direct=True, github_search=True)
     if len(raw) > limit:
@@ -67,6 +72,7 @@ class GithubStars:
                 CREATE TABLE IF NOT EXISTS sweep(day INTEGER PRIMARY KEY, page INTEGER DEFAULT 0,
                     tries INTEGER DEFAULT 0, requests INTEGER DEFAULT 0, next_at INTEGER DEFAULT 0,
                     skipped INTEGER DEFAULT 0, error TEXT);
+                CREATE TABLE IF NOT EXISTS in_flight(day INTEGER PRIMARY KEY, expires INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS deferred(page INTEGER PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS pool(id INTEGER PRIMARY KEY, name TEXT, description TEXT);
                 CREATE TABLE IF NOT EXISTS counts(day INTEGER,id INTEGER,stars INTEGER,observed INTEGER,
@@ -139,6 +145,9 @@ class GithubStars:
         day = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         with self.session() as db:
             db.execute('BEGIN')
+            # Reserving the final request spends the budget before its data has arrived.
+            if db.execute('SELECT 1 FROM in_flight WHERE day=? AND expires>?', (day, now)).fetchone():
+                return False, None
             run = db.execute('SELECT page,requests FROM sweep WHERE day=?', (day,)).fetchone()
             complete = run and (run['requests'] >= MAX_REQUESTS or (
                 run['page'] == PAGES and not db.execute('SELECT 1 FROM deferred LIMIT 1').fetchone()))
@@ -184,6 +193,7 @@ class GithubStars:
                 db.execute('DELETE FROM deferred')
             if monday and now >= day + WINDOW:
                 self._finish_week(db, day)
+            db.execute('DELETE FROM in_flight WHERE expires<=?', (now,))
             db.execute('DELETE FROM sweep WHERE day<?', (day - 56 * 86400,))
             run = db.execute('SELECT * FROM sweep WHERE day=?', (day,)).fetchone()
             recovering = run['page'] == PAGES
@@ -193,6 +203,7 @@ class GithubStars:
                 return min(300, day + 86400 - now)
             if run['next_at'] > now:
                 return min(run['next_at'] - now, day + 86400 - now)
+            db.execute('INSERT OR REPLACE INTO in_flight VALUES(?,?)', (day, now + 45))
             db.execute('UPDATE sweep SET requests=requests+1,next_at=? WHERE day=?', (now + 45, day))
         error, delay, rows = None, 7, []
         try:
@@ -227,6 +238,7 @@ class GithubStars:
             current = db.execute('SELECT requests FROM sweep WHERE day=?', (day,)).fetchone()
             if not current or current[0] != run['requests'] + 1:
                 return 7
+            db.execute('DELETE FROM in_flight WHERE day=?', (day,))
             if rows:
                 db.executemany('INSERT OR REPLACE INTO pool VALUES(?,?,?)',
                                ((key, name, desc) for key, name, _, desc in rows))
@@ -262,17 +274,56 @@ class GithubStars:
 class StarChanges:
     label = '公开仓库 Star 变化'
     template = 'github-growth'
+    sampling_template = 'github-sampling'
 
     def __init__(self, stars):
         self.stars = stars
+        self.schedule = None
 
     @staticmethod
     def authorized(calendar, now):
         return calendar.github_authorized(now)
 
-    def poll(self, calendar):
-        return self.stars.step(calendar.github_authorized, sample_authorized=calendar.samples_authorized,
-                               legacy_authorized=calendar.legacy_collection_authorized)
+    @staticmethod
+    def validate_pages(result):
+        pages = result.get('pages')
+        if not isinstance(pages, list) or len(pages) != PAGES:
+            raise ValueError('采集分页数量不符')
+        queries = []
+        date = r'[0-9]{4}-[0-9]{2}-[0-9]{2}'
+        for item in pages:
+            if not isinstance(item, dict) or set(item) != {'created', 'page'}:
+                raise ValueError('只允许创建日期和页码')
+            created, page = item['created'], item['page']
+            if (type(page) is not int or not 1 <= page <= 10 or not isinstance(created, str)
+                    or not re.fullmatch(rf'(?:(?:>=|<){date}|{date}\.\.{date})', created)):
+                raise ValueError('无效采集范围')
+            queries.append((created, page))
+        if len(set(queries)) != PAGES:
+            raise ValueError('存在重复采集页')
+        return queries
+
+    async def poll(self, calendar, now):
+        binding = calendar.source_binding('github_stars', now)
+        fetch = github_page  # Previously authorized schedules have no script grant.
+        if binding:
+            day = datetime.fromtimestamp(now, SHANGHAI).date()
+            if not self.schedule or self.schedule[:2] != (day, binding):
+                def authorized():
+                    return calendar.source_binding('github_stars', time.time()) == binding
+
+                result = await calendar.skills.execute(binding, {'day': day.isoformat()}, authorized)
+                self.schedule = day, binding, self.validate_pages(result)
+            pages = self.schedule[2]
+
+            def fetch(observed, index):
+                if observed != day:
+                    raise ValueError('采集日期已变化')
+                return fetch_page(*pages[index])
+
+        return await asyncio.to_thread(self.stars.step, calendar.github_authorized, fetch=fetch,
+                                       sample_authorized=calendar.samples_authorized,
+                                       legacy_authorized=calendar.legacy_collection_authorized)
 
     @staticmethod
     def selected(inputs, result, limit):

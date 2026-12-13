@@ -2727,8 +2727,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
             spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
-            if template := getattr(local.sources.get(request.report_source), 'template', None):
-                spec['transform'] = await asyncio.to_thread(local.skills.install_template, template)
+            source = local.sources.get(request.report_source)
+            for field, attr in (('transform', 'template'), ('sampling', 'sampling_template')):
+                if template := getattr(source, attr, None):
+                    spec[field] = await asyncio.to_thread(local.skills.install_template, template)
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
             wake.set()
             return plan

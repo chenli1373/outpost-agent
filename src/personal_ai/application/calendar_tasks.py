@@ -271,6 +271,15 @@ class CalendarTasks(ExistingReports):
         if not notify(row['plan_id'], title, record):
             record('unavailable')
 
+    def source_binding(self, name, now):
+        with self.store.session() as db:
+            row = db.execute("""SELECT json_extract(spec,'$.sampling') FROM calendar_plans p WHERE state='active'
+                AND json_extract(spec,'$.report_source')=? AND json_extract(spec,'$.expires')>?
+                AND json_extract(spec,'$.sampling') IS NOT NULL
+                AND (due IS NOT NULL OR EXISTS (SELECT 1 FROM calendar_runs r WHERE r.plan_id=p.id
+                    AND r.status IN ('pending','running'))) ORDER BY id DESC LIMIT 1""", (name, now)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def _poll_sources(self, now):
         # A shared feed advances one bounded page per scheduled step. No permanent collector.
         for key, source in self.sources.items():
@@ -281,8 +290,8 @@ class CalendarTasks(ExistingReports):
 
     async def _poll(self, key, source, now):
         try:
-            delay = await asyncio.to_thread(source.poll, self)
-        except (sqlite3.Error, OSError, ValueError):
+            delay = await source.poll(self, now)
+        except (StateConflict, SandboxError, sqlite3.Error, OSError, ValueError, KeyError, RecursionError):
             delay = 60
         self.next_poll[key] = now + delay
 
