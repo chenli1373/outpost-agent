@@ -7,16 +7,17 @@ import random
 import time
 
 from ..database import StateConflict
+from .work_context import SCHEMA, WorkContext, classify
 
 
-class ProactiveChatRecords:
+class ProactiveChatRecords(WorkContext):
     def __init__(self, store, *, clock=None, interval=None):
         self.store = store
         self.clock = clock or (lambda: datetime.now().astimezone())
         self.interval = interval or random.uniform
         self._last_tick = None
         with store.session() as db:
-            db.executescript('''
+            db.executescript(SCHEMA + '''
                 CREATE TABLE IF NOT EXISTS proactive_chat_state (
                     id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL DEFAULT 0,
                     paused INTEGER NOT NULL DEFAULT 0, last_user_at TEXT, next_due_at TEXT,
@@ -239,6 +240,8 @@ class ProactiveChatRecords:
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
         db.execute('''INSERT INTO daily_chat_messages(id,role,source,content,created_at,session_id,image_count)
             VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
+        if not proactive_session:
+            db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message_id, classify(role, content)))
         return message_id
 
     @staticmethod

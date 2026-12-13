@@ -451,6 +451,14 @@ class QueuedText(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
 
 
+class DailyWorkChange(BaseModel):
+    action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export']
+    source: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    last: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    number: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    text: str = Field(default='', max_length=2000)
+
+
 class DailyChatSessionChange(BaseModel):
     action: Literal['new', 'open', 'archive']
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -4161,6 +4169,35 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def delete_daily_chat():
         await switch_daily_chat('delete')
         return {'deleted': True}
+
+    @app.get('/daily-chat/work-options')
+    async def work_options(query: str = Query(default='', max_length=60)):
+        return proactive.work_options(query)
+
+    @app.post('/daily-chat/work')
+    async def daily_work(request: DailyWorkChange):
+        if daily_reply_lock.locked():
+            raise StateConflict('请等当前回复完成后再交接。')
+        async with daily_reply_lock:
+            if request.action == 'continue' and model_catalog is not None:
+                daily_model_choice(session_id=request.source)
+            result = proactive.work_action(**request.model_dump())
+            if request.action != 'export':
+                return result
+            if not project_archive_root or not result['items']:
+                raise StateConflict('暂无可导出的工作记录或未配置交付目录。')
+            from ...artifacts.exports import _write_atomic
+            root = Path(project_archive_root).resolve()
+            destination = root / 'handoffs'
+            if destination.resolve() != destination:
+                raise StateConflict('交接文档目录不得重定向。')
+            target = destination / f"交接-{result['session']}-{uuid4().hex[:8]}.md"
+            lines = ['# 工作交接', '', '以下为历史摘录，执行前请核对最新要求及任务状态。']
+            for item in result['items']:
+                lines.extend(['', f"## {item['kind']} · 会话 {item['session']} · 消息 {item['id']}", '',
+                              '    ' + item['text'].replace('\n', '\n    ')])
+            _write_atomic(target, '\n'.join(lines) + '\n', overwrite=False)
+            return {'path': str(target)}
 
     @app.get('/daily-chat/{message_id}')
     async def daily_chat_message(message_id: int):

@@ -27,6 +27,7 @@ from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
+from .handoff import handoff_intent, handle_handoff
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
 from .memory import format_memories, memory_query
@@ -183,7 +184,7 @@ _FOLLOWUP_ACTIONS = {
 
 
 _COMMANDS = {
-    '/help': '查找命令', '/new': '打开空白对话', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
+    '/help': '查找命令', '/new': '打开空白对话', '/handoff': '查看交接记录，也可以说“换个新会话继续”', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
     '/archive': '归档当前会话，可在 /resume --archived 恢复',
     '/delete': '确认后删除当前会话并回到空白对话',
@@ -2305,6 +2306,32 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
+                if workspace_chat and task is None and not input_images:
+                    if prompt in ('新建会话', '新开一个会话', '新建总会话', '换个会话', '开个新会话', '新开总会话'):
+                        selected = permission_menu('新会话从哪里开始？', ['延续当前工作', '开始空白对话', '接续其他历史工作'])
+                        if selected is None:
+                            continue
+                        prompt = ('换个新会话继续', '开始空白对话', '接续其他历史工作')[selected]
+                    if prompt in ('新建空白会话', '开始空白对话', '新开一个空白会话'):
+                        command, args = '/new', []
+                    if intent := handoff_intent(prompt):
+                        try:
+                            switched = handle_handoff(call_api, intent,
+                                choose=lambda title, labels: permission_menu(title, [s.translate(_TERMINAL_CONTROLS) for s in labels]),
+                                display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
+                                confirm=lambda label: composer.read(label, '', lambda _: []).strip() in ('确认', 'y'))
+                        except HTTPError as error:
+                            print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                            continue
+                        except _LOOKUP_ERRORS:
+                            print_error('未收到交接结果，请说“查看交接记录”核对。')
+                            continue
+                        if switched:
+                            daily_title, daily_title_loaded = None, False
+                            model_alias, footer_models, last_daily_reply = None, None, None
+                            pending_session_name, opened_history = None, False
+                            break
+                        continue
                 if workspace_chat and (periodic := _PERIODIC_ORDER.fullmatch(prompt)):
                     count, unit, repeats = periodic.groups()
                     seconds = int(count) * {'秒': 1, '分钟': 60, '小时': 3600, '天': 86400}[unit]
@@ -4303,6 +4330,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 display_message(reply['content'])
+                                if len(result['messages']) in (64, 65):
+                                    print('对话较长，早期内容将按需选取。可以直接说“换个新会话继续”。')
                                 if duration is not None:
                                     composer.turn_duration(format_turn_duration(duration))
                     except HTTPError as error:
