@@ -339,9 +339,10 @@ class WeChatConnector:
                 db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE generation=? AND work_question IS NOT NULL',
                            (binding['generation'],))
                 selection = f'daily:{session_id}' if session_id is not None else 'main'
-                db.execute('''UPDATE wechat_private_inputs SET status='notice',text='总会话共享已变更，请重新发送。'
+                db.execute('''UPDATE wechat_private_inputs SET status='notice',work_answer=NULL,
+                    text='总会话共享已变更。请先在电脑上核对处理进度，避免重复交办。'
                     WHERE generation=? AND selection LIKE 'daily:%' AND selection<>?
-                    AND status IN ('daily_queued','daily_reply','send_voice')
+                    AND status IN ('daily_queued','daily_running','daily_reply','send_voice')
                     AND NOT EXISTS(SELECT 1 FROM wechat_private_outbox WHERE input_id=wechat_private_inputs.id)''',
                            (binding['generation'], selection))
                 sessions = self._sessions(db, binding['generation'])
@@ -1190,8 +1191,9 @@ class WeChatConnector:
             text = ('总会话暂时无法回复，请在电脑端查看会话或重新共享。' if row['status'] == 'daily_running'
                     else '主动聊天暂时无法回复，请在电脑端查看会话。')
         with self.store.session() as db:
-            db.execute('UPDATE wechat_private_inputs SET status=?,text=?,work_question=?,work_answer=NULL WHERE id=?',
-                       (status, text, question, row['id']))
+            # 共享撤回时已替换为本地提示，迟到的回复不能覆盖它，即使同一会话再次共享。
+            db.execute('''UPDATE wechat_private_inputs SET status=?,text=?,work_question=?,work_answer=NULL
+                WHERE id=? AND status=?''', (status, text, question, row['id'], row['status']))
 
     @staticmethod
     def _approval_text(number, task_id, request):
