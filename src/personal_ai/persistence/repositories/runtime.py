@@ -13,7 +13,7 @@ from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
 from ...domain.session import ImageAttachment, Message
-from ...domain.calls import TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
+from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
@@ -834,7 +834,7 @@ class RuntimeStore:
             web_declined = False
             resume_stopped = False
             reason = None
-            if task['status'] == 'blocked' or existing_material_only:
+            if task['status'] in ('blocked', 'failed') or existing_material_only:
                 last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
                                   (task_id,)).fetchone()
                 reason = last['reason'] if last else None
@@ -866,6 +866,15 @@ class RuntimeStore:
             if not existing_material_only and scheduled_due is None and not harness_replay:
                 resume_stopped = task['status'] == 'cancelled' or (
                     task['status'] == 'blocked' and reason == 'user_confirmed_failed')
+                if task['status'] == 'failed' and reason in CORRECTABLE_READ_ERRORS:
+                    if self.pending_initial_authorizations(task_id=task_id, db=db):
+                        raise StateConflict('有工具授权待确认，请先处理后再继续。')
+                    if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
+                        raise StateConflict('原任务授权已失效，请先检查任务权限。')
+                    resume_stopped = True
+                    input_text = input_text or prompt
+                    prompt += ('\n\n上轮读取的目标不是可读文件。以用户本轮更正为准，沿用先前的交付要求。'
+                               '不要重复失败的读取，不重做已成功的写入。')
                 if task['status'] == 'blocked' and reason == 'permission_not_authorized':
                     resume_stopped = self.permission_broker(task_id, db=db).effective_state == 'authorized'
                 if task['status'] == 'blocked' and reason == 'overwrite_requires_explicit_authorization':

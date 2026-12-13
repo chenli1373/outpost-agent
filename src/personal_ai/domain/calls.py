@@ -4,6 +4,11 @@ from typing import Any, Literal, Protocol
 from .usage import TokenUsage
 
 
+CORRECTABLE_READ_ERRORS = frozenset({
+    'read_path_not_found', 'read_target_is_directory', 'read_target_not_regular_file', 'read_path_unresolvable',
+})
+
+
 TRANSIENT_PROVIDER_ERRORS = frozenset({
     'provider_http_429', 'provider_http_500', 'provider_http_502', 'provider_http_503',
     'provider_http_504', 'provider_http_529', 'provider_connection', 'provider_timeout', 'provider_overloaded',

@@ -25,7 +25,7 @@ from ...artifacts.exports import export_runtime_artifact
 from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url
 from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.questions import model_question
-from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
+from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .handoff import handoff_intent, handle_handoff, select_version
@@ -168,6 +168,8 @@ def _followup_options(task):
             return None
         if reason in {'tool_budget_exhausted', 'tool_proposal_limit'}:
             return '工具额度已用完', 'materials'
+    if status == 'failed' and reason in CORRECTABLE_READ_ERRORS:
+        return None
     if status == 'failed' and reason in TRANSIENT_PROVIDER_ERRORS:
         return '模型请求暂时失败', 'materials'
     if status in _RETRYABLE_TASK_STATES:
@@ -2186,6 +2188,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('以上为未完成的输出。')
                 if not opened_history:
                     show_delivery_failures(task)
+                    if (task['status'] == 'failed' and not _followup_options(task)
+                            and (task.get('attempts') or [{}])[-1].get('reason') in CORRECTABLE_READ_ERRORS):
+                        offer_question(streamed, queue)
+                        if not queue:
+                            display_message('没能读到指定文件。可以直接告诉我正确的文件名，比如“文件叫清单.txt，按刚才的要求继续”。')
                 if task['status'] != 'running' and (request_ids := installation_receipts.pop(task_id, None)):
                     try:
                         items = call_api(f'{path}/skill-management')['items']

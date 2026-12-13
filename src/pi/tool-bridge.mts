@@ -301,8 +301,8 @@ export default function (pi: ExtensionAPI) {
       if (event.toolName === 'read') {
         const readErrors: Record<string, string> = {
           read_requires_absolute_path: '读取需要绝对路径。请根据获准材料的根目录补全路径后再尝试。',
-          read_path_not_found: '获准范围内不存在该文件。请核对已读取文档中的路径，不要重复提交相同路径。',
-          read_target_is_directory: '目标是目录，read 只能读取文件。请使用已知文件路径；缺少目录浏览能力时明确报告能力缺口。',
+          read_path_not_found: '指定位置没有这个文件。没有已知的正确文件名时立即询问用户，不要猜测或改换目录重试。',
+          read_target_is_directory: '目标是目录，read 只能读取文件。请使用目录条目里的文件名，没有合适的文件名就直接问用户。',
           read_target_not_regular_file: '目标不是普通文件，read 不支持读取此类对象。',
           read_path_unresolvable: '无法解析或检查读取路径。请核对路径及文件系统状态，不要重复提交相同路径。',
         };

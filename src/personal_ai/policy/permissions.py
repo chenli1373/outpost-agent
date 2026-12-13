@@ -166,6 +166,10 @@ class PermissionBroker:
                         return ToolDecision(False, 'project_trust_revoked')
                     if capability != 'document.read' or replay_output or resolved.is_file():
                         return ToolDecision(True)
+                    if not resolved.exists():
+                        return ToolDecision(False, 'read_path_not_found')
+                    if resolved.is_dir():
+                        return ToolDecision(False, 'read_target_is_directory')
                     return ToolDecision(False, 'read_target_not_regular_file')
         state = self.effective_state
         if state == 'expired':
