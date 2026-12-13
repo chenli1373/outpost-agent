@@ -24,6 +24,20 @@ _REPORT_WINDOW = 24 * 3600
 _REPORT_EXCERPT_LENGTH = 240
 
 
+def _named_choices(answer, names):
+    """只识别完整名称及明确分隔的补充要求，保留所有歧义供调用方处理。"""
+    matches = []
+    for index, name in enumerate(names):
+        name = normalize('NFKC', name).strip()
+        if not name:
+            continue
+        match = re.fullmatch(r'(?:我选|就选|选择|选)?\s*' + re.escape(name)
+                             + r'(?:[,:\n]+\s*(.{1,4000}))?', answer, re.S)
+        if match:
+            matches.append((index, match[1] or ''))
+    return matches
+
+
 class SendRejected(Exception):
     """The provider explicitly rejected the send."""
 
@@ -741,9 +755,14 @@ class WeChatConnector:
         db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE id=?', (previous['id'],))
         menu = json.loads(previous['work_question'])
         answer = normalize('NFKC', item['text']).strip().rstrip('。！!')
-        number = re.fullmatch(r'(?:选|选择|就选)?\s*第?\s*([1-9]\d?|[一二三四五六七八九])\s*(?:个|项)?(?:[，,：: ]+(.{1,4000}))?', answer, re.S)
+        number = re.fullmatch(r'(?:选|选择|就选|我选)?\s*第?\s*([1-9]\d?|[一二三四五六七八九])\s*(?:个|项)?(?:[，,：: ]+(.{1,4000}))?', answer, re.S)
+        question = (model_question(previous['text'].removeprefix('[主动聊天]\n'))
+                    if 'question_id' in menu else None)
+        names = ([name for name, _ in question.choices] if question else
+                 [row['title'] for row in menu.get('works', ())])
+        matched = _named_choices(answer, names) if not number else []
         if menu['expires'] <= time():
-            if number and menu.get('question_id') and menu.get('option_count'):
+            if (number or matched) and (menu.get('works') or menu.get('question_id') and menu.get('option_count')):
                 return '这次选择已过期。请直接说出你的要求。'
             return None
         if answer in ('取消', '算了', '都不是', '不选了'):
@@ -757,11 +776,11 @@ class WeChatConnector:
                 return '没有这个选项，可以直接说你的要求。'
             if 'question_id' not in menu:
                 return None
-            question = model_question(previous['text'].removeprefix('[主动聊天]\n'))
             if not question:
                 return None
-            names = {normalize('NFKC', name) for name, _ in question.choices}
-            if number or not names or answer in names:
+            if len(matched) > 1:
+                return '有多个选项符合这个名称，请重新提问并按编号选择。'
+            if number or not names or matched:
                 db.execute('UPDATE wechat_private_inputs SET work_answer=? WHERE id=?',
                            (json.dumps({'answer_to': menu['question_id']}), item['id']))
             return None
@@ -773,10 +792,12 @@ class WeChatConnector:
             chosen = choices[index-1]
             note = number[2] or ''
         else:
-            matched = [row for row in choices if normalize('NFKC', row['title']) == answer]
-            if len(matched) != 1:
+            if len(matched) > 1:
+                return '有多件工作符合这个名称，请重新提问并按编号选择。'
+            if not matched:
                 return None
-            chosen = matched[0]
+            index, note = matched[0]
+            chosen = choices[index]
         payload = {'stamp': menu['stamp'], 'number': chosen['number'], 'note': note}
         db.execute("UPDATE wechat_private_inputs SET text=?,work_answer=?,status='daily_queued' WHERE id=?",
                    (menu['prompt'], json.dumps(payload, ensure_ascii=False), item['id']))
@@ -1147,7 +1168,7 @@ class WeChatConnector:
                     menu = text['work_question']
                     question = json.dumps(dict(menu, prompt=row['text'], expires=time()+_FOLLOWUP_SECONDS), ensure_ascii=False)
                     lines = [f"{i}. {work['title']}（{work['state']}）" for i, work in enumerate(menu['works'], 1)]
-                    text = '\n'.join(['你说的是哪件事？', *lines, '5 分钟内回复编号或工作名，也可以说“选第二个，只说进度”。回复“取消”退出。'])
+                    text = '\n'.join(['你说的是哪件事？', *lines, '5 分钟内回复编号或工作名，后面可以加要求，比如“选第二个，只说进度”。回复“取消”退出。'])
                 status = 'daily_reply'
             else:
                 text = await self.proactive_reply(row['text'], row['generation'], **kwargs)
