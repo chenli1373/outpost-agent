@@ -10,9 +10,9 @@ from ..application.inbox_mentions import has_inbox_filename, inbox_input_text, i
 
 
 def history(db, row):
-    return db.execute("""SELECT DISTINCT t.id,t.status FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
+    return db.execute("""SELECT t.id,t.status FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
         JOIN json_each(e.detail,'$.inbox_paths') p WHERE e.type IN ('user_message','wechat_inbox_material')
-        AND t.session_deleted_at IS NULL AND p.value=? ORDER BY t.id DESC""", (row['path'],)).fetchall()
+        AND t.session_deleted_at IS NULL AND p.value=? GROUP BY t.id ORDER BY max(e.created_at) DESC,t.id DESC""", (row['path'],)).fetchall()
 
 
 def received_ids(db, item):
@@ -93,7 +93,8 @@ def handle(connector, db, item, *, attachment=None):
         rows = [records[i] for i in ids if i in records]
         if len(rows) != len(ids):
             return notify('文件已经变化，请说“看看收件箱”重新选择。')
-        if menu.get('batch_until') and any(row['deferred'] or history(db, row) for row in rows):
+        if (menu.get('batch_until') and dialogue.action(text) != 'history'
+                and any(row['deferred'] or history(db, row) for row in rows)):
             return notify('这些材料的处理状态有变化。请说“看看收件箱”重新选择。')
     elif dialogue.lookup(text):
         query = inbox_input_text(text)
@@ -105,7 +106,8 @@ def handle(connector, db, item, *, attachment=None):
             rows = [row for _, matches in groups for row in matches]
         else:
             if re.search('没处理|未处理|待处理|待交办|还没交办', query):
-                rows = [row for row in rows if not row['deferred'] and not history(db, row)]
+                pending = inbox.upload_requests(db, rows, generation)
+                rows = [row for row in rows if not row['deferred'] and row['id'] not in pending and not history(db, row)]
             rows = dialogue.narrow(query, rows)
     else:
         return False
@@ -124,20 +126,32 @@ def handle(connector, db, item, *, attachment=None):
         connector._request_document(db, item, None, row['name'], text, material_id=row['id'])
         return True
     lines = []
+    uploads = inbox.upload_requests(db, rows[:10], generation)
     for index, row in enumerate(rows[:10], 1):
         tasks = history(db, row)
+        upload = uploads.get(row['id'])
         state = '已留存' if row['deferred'] else '未交办'
         if tasks:
             state = f"已交办 {len(tasks)} 次"
             if intent == 'history' or len(rows) == 1:
-                states = {'completed': '完成', 'failed': '失败', 'running': '处理中', 'blocked': '受阻'}
+                states = {'completed': '已完成', 'failed': '失败', 'running': '处理中', 'blocked': '受阻',
+                          'paused': '已暂停', 'awaiting_user': '待确认', 'interrupted': '已中断',
+                          'cancelled': '已取消', 'context_limit': '上下文超限', 'output_limit': '输出达上限',
+                          'iteration_limit': '回合达上限'}
                 state += ' · ' + '、'.join(f"#{t['id']} {states.get(t['status'], '待核对')}" for t in tasks[:5])
+        if upload:
+            state = (state + ' · ' if tasks else '') + dialogue.upload_label(upload)
         name = ''.join(c for c in row['name'] if c.isprintable())
         lines.append(f"{index}. {name} · {row['source']} · {row['received_at'][:16].replace('T', ' ')} · {state}")
     if len(rows) > 10:
         lines.append('只列最近 10 份。可以按日期、来源或文件名查找。')
     if len(rows) > 1:
         lines.append('可以说“第二个”或“这几份先留着”。')
+    elif (upload := uploads.get(rows[0]['id'])) and upload['status'] in {'waiting', 'approved', 'running'}:
+        if upload['status'] == 'waiting':
+            lines.append('在电脑上说“查看微信文件申请”核对文件和用途。')
+    elif intent == 'history' and tasks:
+        lines.append('可以在电脑上打开交办时的会话查看详情。')
     elif Path(rows[0]['name']).suffix.lower() in {'.pdf', '.docx', '.pptx', '.xlsx'}:
         lines.append('想怎么处理？可以说“总结一下”“提取重点”或“先留着”。')
     else:

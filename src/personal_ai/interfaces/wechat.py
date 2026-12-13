@@ -186,6 +186,8 @@ class WeChatConnector:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN inbox_menu TEXT')
             if 'material_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_document_questions)')}:
                 db.execute('ALTER TABLE wechat_document_questions ADD COLUMN material_id INTEGER')
+            db.execute('''CREATE INDEX IF NOT EXISTS wechat_document_material
+                ON wechat_document_questions(material_id,input_id DESC)''')
             if 'attachment_hint' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN attachment_hint TEXT')
             if 'work_question' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
@@ -1102,23 +1104,30 @@ class WeChatConnector:
                 JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
                 LEFT JOIN wechat_private_sessions s ON s.generation=i.generation AND s.selection=i.selection
                 LEFT JOIN runtime_tasks t ON t.id=COALESCE(i.task_id,s.task_id)
-                WHERE d.status='denied' OR (d.status='approved' AND
+                WHERE (d.status='denied' AND NOT EXISTS (
+                    SELECT 1 FROM wechat_private_inputs notice WHERE notice.generation=i.generation
+                    AND notice.source_id='document:' || d.input_id)) OR (d.status='approved' AND
                     (t.id IS NULL OR t.status NOT IN ('running','paused','awaiting_user')))
                 ORDER BY d.input_id LIMIT 1''').fetchone()
             if item is None:
                 return
+            if item['status'] == 'denied':
+                # 拒绝只产生本地回执。回执和领取在同一事务完成，轮询或重启后不再领取。
+                db.execute("""INSERT INTO wechat_private_inputs
+                    (generation,source_id,selection,task_id,context_token,status,text)
+                    VALUES (?,?,?,?,?,'notice',?)""", (item['generation'], f"document:{item['input_id']}",
+                    item['selection'], item['task_id'], item['context_token'],
+                    f"电脑端已拒绝上传申请 #{item['input_id']}，附件仍留在本机。"))
+                return
             db.execute("UPDATE wechat_document_questions SET status='running' WHERE input_id=?", (item['input_id'],))
         prompt = None
-        outcome = 'denied' if item['status'] == 'denied' else 'failed'
-        message = '电脑端已拒绝上传，附件仍留在本机。'
-        if item['status'] != 'denied':
-            try:
-                prompt = await self.documents.answer_document(item)
-                outcome = 'completed'
-                message = ''
-            except (OSError, ValueError, StateConflict) as error:
-                outcome = 'unknown' if isinstance(error, TimeoutError) else 'failed'
-                message = '文档问答未完成，请在电脑端核对附件、模型额度或 DeepSeek 请求状态。'
+        try:
+            prompt = await self.documents.answer_document(item)
+            outcome = 'completed'
+            message = ''
+        except (OSError, ValueError, StateConflict) as error:
+            outcome = 'unknown' if isinstance(error, TimeoutError) else 'failed'
+            message = '文档问答未完成，请在电脑端核对附件、模型额度或 DeepSeek 请求状态。'
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('UPDATE wechat_document_questions SET status=? WHERE input_id=?', (outcome, item['input_id']))

@@ -200,12 +200,30 @@ class InboxArchive:
                 path = Path(item['path'])
                 if path.resolve() == path and path.is_file():
                     items.append(item)
-            return [{'name': name, 'items': [self._with_tasks(db, runtime, item)
+            uploads = self.upload_requests(db, items)
+            return [{'name': name, 'items': [self._with_tasks(db, runtime, item, uploads)
                                             for item in candidates if item['in_period']]}
                     for name, candidates in inbox_requests(text, items)]
 
     @staticmethod
-    def _with_tasks(db, runtime, item):
+    def upload_requests(db, items, generation=None):
+        """每批材料只查当前绑定的申请编号和状态，优先显示尚未结束的申请。"""
+        if not items or not db.execute("SELECT 1 FROM pragma_table_info('wechat_document_questions') WHERE name='material_id'").fetchone():
+            return {}
+        rows = db.execute("""SELECT d.material_id,d.input_id,d.status FROM wechat_document_questions d
+            JOIN wechat_private_inputs i ON i.id=d.input_id
+            JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
+            WHERE d.material_id IN (SELECT value FROM json_each(?))
+            AND (? IS NULL OR b.generation=?) AND i.status<>'revoked'
+            ORDER BY d.status IN ('waiting','approved','running') DESC,d.input_id DESC""",
+            (json.dumps([item['id'] for item in items]), generation, generation))
+        latest = {}
+        for row in rows:
+            latest.setdefault(row['material_id'], {'input_id': row['input_id'], 'status': row['status']})
+        return {key: value for key, value in latest.items() if value['status'] not in ('revoked', 'completed')}
+
+    @staticmethod
+    def _with_tasks(db, runtime, item, uploads):
         linked = db.execute('''SELECT e.task_id, t.status, t.session_name, t.goal, max(e.created_at) AS handled_at
             FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
             JOIN json_each(e.detail,'$.inbox_paths') p
@@ -213,8 +231,10 @@ class InboxArchive:
             GROUP BY e.task_id ORDER BY handled_at DESC, e.task_id DESC''', (item['path'],)).fetchall() if runtime is not None else []
         tasks = [dict(task) | {'files': list(dict.fromkeys(runtime.project_archives(task['task_id']).values()))}
                  for task in linked]
+        request = uploads.get(item['id'])
+        extra = {'upload_request': request} if request else {}
         return {key: value for key, value in dict(item).items()
-                if key not in {'in_period', 'wechat_source', 'wechat_identity'}} | {'tasks': tasks}
+                if key not in {'in_period', 'wechat_source', 'wechat_identity'}} | {'tasks': tasks} | extra
 
     def list(self, runtime, *, query='', source=None, start=None, end=None, before=None, limit=100):
         with self.store.session() as db:
@@ -230,7 +250,8 @@ class InboxArchive:
                 path = Path(row['path'])
                 if path.resolve() != path or not path.is_file():
                     continue
-                result.append(self._with_tasks(db, runtime, row))
+                result.append(row)
                 if len(result) == limit:
                     break
-            return result
+            uploads = self.upload_requests(db, result)
+            return [self._with_tasks(db, runtime, row, uploads) for row in result]

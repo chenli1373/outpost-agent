@@ -900,9 +900,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             items = call_api('/runtime/inbox', timeout=1)
         except (*_LOOKUP_ERRORS, HTTPError):
             return
-        pending = {item['id']: item for item in items if not item['tasks'] and not item.get('deferred')}
+        pending = {item['id']: item for item in items if inbox_dialogue.pending_material(item)}
         inbox_question[:] = [pending[row['id']] for row in inbox_question if row['id'] in pending]
-        new = [item for item in items if item['id'] > last_inbox_id and not item['tasks'] and not item.get('deferred')]
+        new = [item for item in items if item['id'] > last_inbox_id and inbox_dialogue.pending_material(item)]
         last_inbox_id = max((last_inbox_id, *(item['id'] for item in items)))
         if new:
             if monotonic() >= inbox_deadline:
@@ -4256,11 +4256,27 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     mentioned = []
                     try:
                         following = None
-                        if pending_reply:
+                        if pending_reply and inbox_dialogue.action(prompt) == 'history':
+                            # 列表后的编号指向展示时的材料，处理状态则以两端共享的最新记录为准。
+                            ids = [row['id'] for row in (chosen_rows or inbox_question)]
+                            fresh = {}
+                            remaining = set(ids)
+                            while remaining:
+                                endpoint = '/runtime/inbox?' + urlencode({'before': max(remaining) + 1})
+                                batch = call_api(endpoint)
+                                fresh.update((row['id'], row) for row in batch if row['id'] in ids)
+                                remaining.difference_update(fresh)
+                                if len(batch) < 100 or any(number >= batch[-1]['id'] for number in remaining):
+                                    break
+                            if len(fresh) != len(ids):
+                                print('文件列表已变化，请说“看看收件箱”重新选择。')
+                                continue
+                            items = [fresh[number] for number in ids]
+                        elif pending_reply:
                             items = list(chosen_rows or inbox_question)
                             if not chosen_rows:
                                 active = {row['id'] for row in call_api('/runtime/inbox')
-                                          if not row['tasks'] and not row.get('deferred')}
+                                          if inbox_dialogue.pending_material(row)}
                                 if any(row['id'] not in active for row in items):
                                     print('待处理文件已变化，请说“看看收件箱”重新选择。')
                                     inbox_question.clear()
@@ -4298,7 +4314,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             else:
                                 print(f'还缺 {names}。请告诉我文件在哪，或放进 Inbox 后重试。')
                             continue
-                    if comparing and (explicit_inbox or explicit_files) and len(mentioned or items) + len(local_references) < 2:
+                    if (comparing and (explicit_inbox or explicit_files) and len(mentioned or items) + len(local_references) < 2
+                            and inbox_dialogue.action(prompt) == 'work'):
                         print('请指出要对比的两份材料。')
                         continue
                     if not items and (inbox_lookup or explicit_inbox):
@@ -4324,7 +4341,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                       .translate(_TERMINAL_CONTROLS))
                                 if item.get('legacy_ticket'):
                                     print(f"  来自旧收件箱，可说“查看旧工单 {item['legacy_ticket']}”。")
-                                if not item['tasks']:
+                                if upload := item.get('upload_request'):
+                                    print('  ' + inbox_dialogue.upload_label(upload))
+                                    if upload['status'] == 'waiting':
+                                        print('  说“查看微信文件申请”核对文件和用途。')
+                                elif not item['tasks']:
                                     print('  已留存，随时可以继续处理。' if item.get('deferred') else '  已收到，还未交办。')
                                 for linked in item['tasks']:
                                     files = '\n'.join(linked['files'])
@@ -4338,6 +4359,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                           .translate(_TERMINAL_CONTROLS))
                             if inbox_next_page:
                                 print('还有更多文件，可以说“下一页”。')
+                            if len(items) == 1 and (items[0].get('upload_request') or intent == 'history' and items[0]['tasks']):
+                                continue
                             if len(items) == 1:
                                 print('想怎么处理？可以说“总结一下”“提取重点”或“先留着”。')
                             else:

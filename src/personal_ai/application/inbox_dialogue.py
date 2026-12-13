@@ -6,10 +6,26 @@ import re
 
 
 _ACTION = re.compile(r'总结下|总结|概括|归纳|提重点|划重点|提个要点|整理|提炼|提取|分析|汇总|合并|翻译|对比|比较|比对|比一比|比一下|看看.{0,6}差别|核对|转换|生成|写成|导出|找出.{0,8}(?:问题|风险)|按.{0,12}(?:任务单|要求|步骤|说明).*做')
+_PROGRESS = re.compile(
+    r'(?:(?:处理|做|弄|整理|分析|汇总|总结|翻译|核对|合并|对比|比较|提取|生成|导出|转换|写|交办)'
+    r'(?:好(?:了没(?:有)?|了吗|没(?:有)?)|完(?:了没(?:有)?|了吗|没(?:有)?)|了没(?:有)?|过吗|了吗|'
+    r'到哪(?:一?步|里|儿)?了?|得怎么样了?|(?:进度|结果|记录|状态)(?=呢|在哪|如何|怎么样|[？?。！!\s]|$))|进度怎么样了?|进展如何|有结果了吗|结果出来了吗)')
+_PROGRESS_REPLY = re.compile(r'(?:请问|帮我看看|看看|查一下)?(?:这份|那份|这个|它|文件|材料|报告|现在|的|都|[，, ])*'
+                             + _PROGRESS.pattern + r'[了呢吗呀？?。！! ]*')
 _HOLD = re.compile(r'先留着|先放着|先存起来|先不管|先放一边|改天再看|留到以后|先存着|先放一放|暂不处理|暂时不处理|先不(?:用)?处理|先别处理|回头再(?:说|看|处理)')
 _MATERIAL = r'文件|材料|附件|文档|表格|论文|报告|数据|资料|图片|收件箱|[Ii]nbox'
 _KINDS = {'表格': {'.xlsx', '.xls', '.csv'}, '图片': {'.png', '.jpg', '.jpeg', '.webp'},
           '幻灯片': {'.pptx'}, 'PPT': {'.pptx'}, 'PDF': {'.pdf'}, 'Word': {'.docx'}}
+
+
+def upload_label(request):
+    labels = {'waiting': '等待电脑确认上传', 'approved': '已批准，等待处理', 'running': '文档处理中',
+              'denied': '电脑已拒绝上传', 'failed': '文档处理失败', 'unknown': '上传结果待核实'}
+    return f"微信申请 #{request['input_id']} · {labels.get(request['status'], '状态待核实')}"
+
+
+def pending_material(item):
+    return not item.get('tasks') and not item.get('deferred') and not item.get('upload_request')
 
 
 def action(text):
@@ -17,6 +33,8 @@ def action(text):
         return 'show'
     if _HOLD.search(text):
         return 'hold'
+    if _PROGRESS.search(text) and not re.search(r'(?:请|帮我|麻烦你)(?:分析|整理|总结|提取|对比|汇总|核对)(?:结果|记录)[。！! ]*$', text):
+        return 'history'
     if re.search(r'总结好了吗|总结了吗|处理完了吗|处理了吗|处理过吗|结果(?:在哪|呢|怎么样)|处理结果|历史记录|做过什么|还在吗|还没处理|放哪了|生成的.{0,10}在哪', text):
         return 'history'
     if re.search(r'别|不要|不用|暂不|先不|不想|是否|能否自动|怎么(?:实现|开发)', text):
@@ -63,10 +81,11 @@ def narrow(text, items):
     # 只用交办前指定的材料类型筛选，避免把输出格式当输入。
     subject = re.split(r'生成|写成|整理成|转换成|转成|转为|导出|另存|做成|制作', text)[0]
     if re.search('没处理|未处理|待处理|待交办|还没交办', subject):
-        items = [row for row in items if not row.get('tasks') and not row.get('deferred')]
+        items = [row for row in items if pending_material(row)]
     suffixes = set().union(*(extensions for word, extensions in _KINDS.items() if word.lower() in subject.lower()))
     if suffixes:
         items = [row for row in items if Path(row['name']).suffix.lower() in suffixes]
+    subject = _PROGRESS.split(subject, maxsplit=1)[0]
     keyword = re.search(r'(?:叫|名字里有|文件名含|有关|关于|那份|那个|那篇|那张|那批|发给你的|收到的|放进去的|收件箱里的)([^，。？！?、 ]{2,32})', subject)
     if keyword:
         term = _ACTION.split(keyword[1], maxsplit=1)[0]
@@ -86,6 +105,8 @@ _WORDS = re.compile(r'(?:请|麻烦|能不能|帮我|把|将|就|你|都|给我|
 
 def followup(text):
     # “帮我处理一下”只打开可用操作。范围不明或另有主题时交回普通对话。
+    if len(text) <= 160 and _PROGRESS_REPLY.fullmatch(text):
+        return True
     return bool(len(text) <= 160 and _WORDS.fullmatch(text)
                 and any(pattern.search(text) for pattern in (_HOLD, _ACTION, _REFERENCE)))
 
