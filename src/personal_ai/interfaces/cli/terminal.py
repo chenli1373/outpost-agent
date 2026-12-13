@@ -516,6 +516,7 @@ class Composer:
         self.approval_search = False
         self.approval_choice = False
         self.approval_once = False
+        self.approval_local = False
 
     @property
     def available(self):
@@ -993,6 +994,11 @@ class Composer:
         self.drawn_size = size
         if self.approval_url:
             targets = self.approval_url.splitlines()
+            if self.approval_local:
+                self.render_choices(size, '等待授权 · 允许这次项目操作？',
+                                    ['仅允许本次', '拒绝'], int(not self.approval_choice),
+                                    details=targets, hint='↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True)
+                return
             title = '允许搜索以下关键词？' if self.approval_search else f'允许读取 {len(targets)} 个公开网页？'
             self.render_choices(
                 size, f'等待授权 · {title}',

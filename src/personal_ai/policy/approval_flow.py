@@ -31,7 +31,7 @@ class Review:
             return {'layer': 1, 'risk': self.risk, 'outcome': 'deny', 'reason': reason}
         return {'layer': self.layer, 'risk': self.risk,
                 'outcome': 'allow' if status == 'dispatched' else 'deny',
-                'reason': self.reason if self.layer >= 3 or self.reason in ('approval_manipulation', 'once_consumed') or not reason else 'rule_denied'}
+                'reason': self.reason if self.layer >= 3 or self.reason in ('approval_manipulation', 'once_consumed', 'prior_denial') or not reason else 'rule_denied'}
 
 
 # The bridge runs the approval callback in a child asyncio task. Keep concurrent

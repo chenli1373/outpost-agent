@@ -225,7 +225,7 @@ def permission_fields(status):
         mode = '替我审批'
     scope = '关闭'
     if status['enabled']:
-        scope = '网页读取和搜索' if status['search'] else '仅网页读取'
+        scope = '项目编辑、单测与联网' if status.get('delegated') else ('网页读取和搜索' if status['search'] else '仅网页读取')
         scope += f" · 剩余 {status['remaining']} 次" if status['remaining'] else ' · 额度已用完'
     fields = [('审批模式', mode), ('独立审批', scope)]
     if counts := status.get('counts'):
@@ -236,10 +236,10 @@ def permission_fields(status):
             if usage['attempted_dispatches']:
                 amount = usage['reported_tokens']
                 tokens = '未知' if amount is None else f'{amount:,}' + ('（部分）' if usage['tokens'] is None else '')
-                fields.append(('搜索审批' if tool == 'web_search' else '读取审批',
+                fields.append(({'web_search':'搜索审批', 'edit':'编辑审批', 'bash':'测试审批'}.get(tool, '读取审批'),
                                f"{usage['attempted_dispatches']} 次 · Token {tokens}"))
         labels = {'allow': '批准', 'deny': '拒绝', 'ask': '需确认'}
-        reasons = {'explicit_query': '指定搜索词', 'intent': '本轮意图', 'source': '调研来源',
+        reasons = {'local_intent': '项目操作意图', 'explicit_query': '指定搜索词', 'intent': '本轮意图', 'source': '调研来源',
                    'user_confirmation': '人工确认', 'sandbox_check': '沙箱测试', 'office_package': '办公包',
                    'authorized_scope': '已有授权', 'overwrite': '覆盖原件', 'guard': '安全检查',
                    'rule_denied': '超出规则', 'task_grant': '任务授权', 'invalidated': '授权失效', 'prior_denial': '已拒绝同一请求',
@@ -254,14 +254,14 @@ def permission_fields(status):
 
 
 def _approval_report(status):
-    scope = '网页读取和搜索' if status['search'] else '仅网页读取'
+    scope = '项目编辑、单测与联网' if status.get('delegated') else ('网页读取和搜索' if status['search'] else '仅网页读取')
     if not status['enabled']:
         print('独立审批已关闭。')
     elif not status['remaining']:
         print('独立审批额度已用完，后续请求转人工确认。')
     else:
         print(f"本次授权 · {scope} · 剩余 {status['remaining']} 次")
-    labels = {'web_fetch': '读取', 'web_search': '搜索'}
+    labels = {'web_fetch': '读取', 'web_search': '搜索', 'edit': '编辑', 'bash': '测试'}
     for tool, usage in status.get('usage', {}).items():
         if not usage['attempted_dispatches']:
             continue
@@ -1780,11 +1780,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         try:
                             while task['status'] == 'running' and not task.get('recovery_required'):
                                 check_watched_tasks()
-                                approval = task.get('pending_web_approval')
-                                composer.approval_once = bool(approval and not (approval.get('urls') or approval.get('need_content')))
+                                local = task.get('pending_local_approval')
+                                composer.approval_local = bool(local)
+                                approval = local or task.get('pending_web_approval')
+                                composer.approval_once = bool(approval and not local and not (approval.get('urls') or approval.get('need_content')))
                                 urls = [url.translate(_TERMINAL_CONTROLS) for url in
                                         (approval.get('urls') or [approval['url']])] if approval and 'url' in approval else []
                                 approval_target = '\n'.join(urls) if urls else str(approval.get('query', '')).translate(_TERMINAL_CONTROLS) if approval else ''
+                                if local:
+                                    approval_target = local['title'].translate(_TERMINAL_CONTROLS)
                                 if styled_chat:
                                     targets = approval_target
                                     approval_id = approval['id'] if approval else None
@@ -1802,8 +1806,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         print()
                                         in_line = False
                                     action = 'web_search 请求搜索' if approval.get('tool') == 'web_search' else 'web_fetch 请求读取'
-                                    print(action + ' ' + approval_target, flush=True)
-                                    print(('按 O 仅允许这一次。' if composer.approval_once else '') + '允许此任务在 30 分钟内使用 DeepSeek 官方联网工具。按 Y 同意，N 或 Esc 拒绝。', flush=True)
+                                    print(('本次项目操作' if local else action) + ' ' + approval_target, flush=True)
+                                    print('按 Y 仅允许本次，N 或 Esc 拒绝。' if local else ('按 O 仅允许这一次。' if composer.approval_once else '') + '允许此任务在 30 分钟内使用 DeepSeek 官方联网工具。按 Y 同意，N 或 Esc 拒绝。', flush=True)
                                 refresh_activity(task, started=activity_started)
                                 if styled_chat and not composer.pasting and (
                                         composer.draft_dirty or not composer.drawn or composer.drawn_size != composer.size()):
@@ -1815,10 +1819,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     key = None
                                 if not styled_chat or key in ('enter', 'tab', 'detach', 'escape') or (approval and key):
                                     composer.clear()
-                                if approval := task.get('pending_web_approval'):
+                                if approval:
                                     if not composer.available:
                                         try:
-                                            answer = input('授权联网？[y/N] ').strip().lower()
+                                            answer = input('仅允许本次项目操作？[y/N] ' if local else '授权联网？[y/N] ').strip().lower()
                                             approved = 'once' if composer.approval_once and answer == 'o' else answer == 'y'
                                         except (EOFError, KeyboardInterrupt):
                                             approved = False
@@ -1826,13 +1830,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         approved = composer.handle_approval_key(key)
                                     if approved is not None:
                                         try:
-                                            call_api(f'{path}/web-approval', method='POST',
+                                            endpoint = 'local-approval' if local else 'web-approval'
+                                            call_api(f'{path}/{endpoint}', method='POST',
                                                      body={'request_id': approval['id'], 'approved': bool(approved),
-                                                           **({'once': True} if approved == 'once' else {})})
+                                                           **({'once': True} if local or approved == 'once' else {})})
                                         except _LOOKUP_ERRORS:
-                                            print_error('联网审批结果未确认，正在重新查询。')
+                                            print_error('审批结果未确认，正在重新查询。')
                                         composer.approval_url = ''
-                                        task.pop('pending_web_approval', None)
+                                        task.pop('pending_local_approval' if local else 'pending_web_approval', None)
                                         next_progress_check = 0.0
                                     key = None
                                 if key == 'detach':
@@ -2962,7 +2967,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 options['delegated'] = 'true'
                                 print('本次 CLI · 仅始终信任的电脑项目，单轮 30 分钟。')
                                 print('明确指定的搜索词可直接交给 DeepSeek。调研时可逐条审批搜索结果中的公开原文。')
-                                print('当前模型独立审查短指令和网址或搜索词，共 3 次，计入任务用量。每次只批准一个请求。')
+                                print('独立模型复核局部编辑、断网单测与联网，共 3 次，计入任务用量。每次只批准一个请求。')
+                                print('审批发送本轮短指令及相对文件名、改动长度、测试依赖名或网址、搜索词，不附文件正文。')
                                 print('不含附件、微信和后台。新增目录、外发文件及覆盖原件仍需确认。')
                             else:
                                 print('不自动安装依赖、联网、外发或覆盖原件。')

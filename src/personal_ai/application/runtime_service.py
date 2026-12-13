@@ -119,6 +119,7 @@ class RuntimeService:
         self._sessions: dict[int, int] = {}
         self._permissions: dict[int, object] = {}
         self._web_approvals: dict[int, tuple[dict, asyncio.Future]] = {}
+        self._local_approvals = {}
         self.approval_reviewer = None
         self._reviewing_web = set()
         self._progress: dict[int, deque] = {}
@@ -971,6 +972,9 @@ class RuntimeService:
             if task['mode'] == 'interactive' and isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 adapter.request_web_approval = partial(self._request_web_approval, task_id)
                 if self.approval_reviewer:
+                    proposal = self.approval_reviewer.pending.get(task_id)
+                    if self.approval_reviewer.delegated and proposal and proposal.session == session_id:
+                        adapter.review_local = partial(self.approval_reviewer.local, task_id, proposal)
                     adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
                 self._steering_adapters[task_id] = adapter
             loop = AgentLoop(
@@ -1026,6 +1030,8 @@ class RuntimeService:
         finally:
             if self.approval_reviewer:
                 self.approval_reviewer.pending.pop(task_id, None)
+            if pending := self._local_approvals.pop(task_id, None):
+                pending[1].cancel()
             if pending := self._web_approvals.pop(task_id, None):
                 pending[1].cancel()
             self._steering_adapters.pop(task_id, None)
@@ -1294,6 +1300,25 @@ class RuntimeService:
                 policy.skill_read_paths += (path,)
                 policy.protected_roots += (path.parent,)
         return policy
+
+    async def request_local_once(self, task_id, title):
+        if task_id in self._local_approvals:
+            return False
+        future = asyncio.get_running_loop().create_future()
+        self._local_approvals[task_id] = {'id': uuid4().hex, 'title': title}, future
+        try:
+            return await asyncio.wait_for(future, 100)
+        except TimeoutError:
+            return False
+        finally:
+            self._local_approvals.pop(task_id, None)
+
+    def resolve_local_once(self, task_id, request_id, approved):
+        pending = self._local_approvals.get(task_id)
+        if not pending or pending[0]['id'] != request_id or pending[1].done():
+            return False
+        pending[1].set_result(approved)
+        return True
 
     async def _request_web_approval(self, task_id, urls, tool='web_fetch', query=None, *, need_content=False):
         if pending := self._web_approvals.get(task_id):
@@ -2339,6 +2364,8 @@ class RuntimeService:
         task['permission'] = permission
         if (pending := self._web_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':
             task['pending_web_approval'] = pending[0]
+        if (pending := self._local_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':
+            task['pending_local_approval'] = pending[0]
         task['attempts'] = self.runtime.attempts(task_id)
         task['usage'] = runtime_usage(self.runtime, task_id, default_model_limit=self.max_turns)
         task['context_chars_limit'] = task['usage']['context_chars_limit']

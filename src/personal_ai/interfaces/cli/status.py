@@ -87,7 +87,9 @@ def format_turn_duration(elapsed):
 def format_chat_activity(task=None, *, elapsed=None, background_count=0):
     task = task or {}
     fields = []
-    if task.get('pending_web_approval'):
+    if task.get('pending_local_approval'):
+        fields.append('等待项目操作确认')
+    elif task.get('pending_web_approval'):
         fields.append('等待联网授权')
     elif task.get('pending_initial_authorization'):
         fields.append('等待授权')

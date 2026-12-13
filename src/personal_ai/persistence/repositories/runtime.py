@@ -2653,7 +2653,7 @@ class RuntimeStore:
                 if len(decisions) < 10:
                     decisions.append(item | {'time': row['created_at'], 'tool': row['tool'], 'status': row['status']})
         usage = {tool: self.store.call_usage([call for call in calls if call['stage'] == tool])
-                 for tool in ('web_fetch', 'web_search')}
+                 for tool in ('web_fetch', 'web_search', 'edit', 'bash')}
         return {'history': history, 'usage': usage, 'counts': counts, 'decisions': decisions}
 
     def script_input_snapshot(self, task_id, tool_record_id):
