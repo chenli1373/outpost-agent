@@ -31,6 +31,7 @@ from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
+from ...runtime.web_evidence import WebEvidence
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
 from ...runtime.office import OfficeInputs, freeze_delivery, input_name, material_paths
@@ -142,6 +143,7 @@ class PiModelAdapter:
         self.review_local = None
         self.reserve_scheduled_request = None
         self._missing_pages = set()
+        self._web_evidence = WebEvidence()
         self._gateway = None
         self._turn_registry = self.registry
         self._mcp_tools = {}
@@ -270,6 +272,7 @@ class PiModelAdapter:
     async def _send(self, messages, tools, registry, gateway):
         self._observed_tool_calls.clear()
         self._missing_pages.clear()
+        self._web_evidence = WebEvidence()
         self._tool_stop_reason = None
         self._unsupported_project_command = False
         self._turn_started_output = False
@@ -409,7 +412,7 @@ class PiModelAdapter:
         if self._tool_stop_reason or self._approved_overwrite is not None:
             return ModelTurn(stop_reason=self._tool_stop_reason or 'approved_overwrite_not_executed',
                              **usage_fields(result))
-        return ModelTurn(text=result.text, **usage_fields(result))
+        return ModelTurn(text=self._web_evidence.annotate(result.text), **usage_fields(result))
 
     def _reduce_summarized_context(self, messages):
         excess = self._first_context_excess
@@ -507,11 +510,13 @@ class PiModelAdapter:
         if ('web_fetch' in names or self._can_request_web_fetch() or
                 'web_search' in names or self._can_request_web_search()):
             guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。同一轮不要重复读取同一网址或搜索同一关键词。'
+                         '逐项区分搜索摘要、网页正文和推断。数字、日期、开源状态与评测结论须对应具体来源，不能把摘要或其他页面的信息归为当前页正文。'
+                         '发布日期不能只看网址或更新时间。区分开放权重、代码开源与许可范围。评测注明谁报告、比较对象和条件，持平不等于超过，单项优势不能扩为整体。'
                          '若用户仅要求搜索并总结，按返回摘要直接回答，注明依据是搜索摘要，未要求阅读原文就不要追加网页读取。'
                          '若只要求概括指定页，读取一次后根据实际内容作答，内容不符时说明局限。'
                          '简单概览或推荐只需核实用途及来源，入口页已覆盖时立即作答。'
                          '只有缺少支撑交付的具体事实、或用户明确要求核对原文时，再读取相关页面。'
-                         '网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
+                         '没有工具截断标记时勿猜测字节上限导致截断。未检索到只说明本轮未查到，不可断言不存在。网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
                          '直接用已有资料回答，并明确未核实的细节。')
         if ('bash' in names and self._policy is not None and self._policy.docker_sandbox is not None
                 and not permission.skill_scripts and not permission.project_grant):
@@ -888,12 +893,12 @@ class PiModelAdapter:
                 return None
             result = execution.result()
             if binding.pi_name == 'web_fetch' and call.arguments != request['arguments']:
-                result = replace(result, summary='已跳过本轮返回过 404 的地址，仅请求其余页面。\n' + result.summary)
+                result = replace(result, summary=result.summary + '\n已跳过本轮返回过 404 的地址，仅请求其余页面。')
             content = {'status': result.status, 'summary': result.summary}
             if binding.pi_name == 'web_fetch' and isinstance(result.data, dict):
                 self._missing_pages.update(fetch_identity(url) for url in result.data.get('missing_urls', ()))
             if binding.pi_name == 'web_fetch' and result.status == 'ok' and isinstance(result.data, dict):
-                content['data'] = {'read_urls': result.data.get('read_urls', [])}
+                content['data'] = {key: result.data[key] for key in ('read_urls', 'body_spans') if key in result.data}
             if binding.capability == 'skill.load' and result.status == 'ok':
                 content['skill'] = result.data
             reason = None if result.status == 'ok' else 'mcp_tool_failed'
@@ -916,6 +921,8 @@ class PiModelAdapter:
                 self.search_sources(call.arguments.get('query'), result.data)
             visible = (search_model_view(result.summary) if call.name == 'web_search' and result.status == 'ok'
                        else result.summary)
+            if result.status == 'ok' and call.name in ('web_search', 'web_fetch'):
+                self._web_evidence.observe(call.name, visible, result.data)
             self._observe_tool_result(call.id, call.name, result.status, binding.side_effect,
                                       visible, call.arguments)
             return {'allowed': True, 'status': result.status,

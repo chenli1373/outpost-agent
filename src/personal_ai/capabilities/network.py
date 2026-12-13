@@ -499,19 +499,28 @@ async def _deepseek_fetch(client, arguments):
                                data=result)
 
     pages = await asyncio.gather(*(fetch_one(url) for url in urls))
-    summaries = []
+    summaries, spans = [], []
+    position = 0
     for url, page in pages:
-        summary = page.summary
+        prefix = f'请求地址：{url}\n'
+        summary, note = page.summary, ''
         if page.status == 'ok' and len(summary.encode('utf-8')) > limit // len(urls):
             note = '\n[网页内容已截断]'
             available = limit // len(urls) - len(note.encode())
             summary = summary.encode()[:available].decode(errors='ignore') + note
-        summaries.append(f'请求地址：{url}\n{summary}')
+        if page.status == 'ok':
+            body = page.data.get('content') or page.data.get('text') or page.data['markdown']
+            start = position + len(prefix) + len(page.summary) - len(body)
+            end = position + len(prefix) + len(summary) - len(note)
+            if end > start:
+                spans.append([url, start, end])
+        summaries.append(prefix + summary)
+        position += len(prefix) + len(summary) + 2  # two newlines between pages
     missing = [url for url, page in pages
                if page.status == 'failed' and (page.data or {}).get('http_status') == 404]
     if any(page.status == 'ok' for _, page in pages):
         return ToolResult('ok', '\n\n'.join(summaries), data={'pages': [page.data for _, page in pages],
-                                'missing_urls': missing,
+                                'body_spans': spans, 'missing_urls': missing,
                                 'read_urls': [url for url, page in pages if page.status == 'ok']})
     reasons = {(page.data or {}).get('failure_reason', 'web_response') for _, page in pages}
     reason = reasons.pop() if len(reasons) == 1 else 'web_multiple_errors'
