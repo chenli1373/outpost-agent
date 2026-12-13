@@ -23,7 +23,106 @@ def check_package(source):
         require(archive.testzip() is None, '压缩包校验失败')
 
 
-def document(spec, sources, target):
+def report_blocks(text, markdown):
+    """解析常见报告结构。未识别的标记按普通文字保留，不加载外部资源。"""
+    def plain(value):
+        return re.sub(r'\*\*([^*]+)\*\*|`([^`]+)`', lambda m: m[1] or m[2], value.strip())
+
+    def cells(line):
+        return [plain(part) for part in re.split(r'(?<!\\)\|', line.removeprefix('|').removesuffix('|'))]
+
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line:
+            continue
+        if not markdown:
+            yield 0, line
+            continue
+        if '|' in line and i < len(lines) and '|' in lines[i] and all(
+                re.fullmatch(r':?-{2,}:?', part.strip()) for part in lines[i].strip().strip('|').split('|')):
+            rows = [cells(line)]
+            require(1 <= len(rows[0]) <= 12 and len(rows[0]) == len(cells(lines[i].strip())), '表头列数不匹配或过宽')
+            i += 1
+            while i < len(lines) and '|' in lines[i]:
+                row = cells(lines[i].strip())
+                require(len(row) == len(rows[0]), '表格列数不一致，请先检查原报告')
+                rows.append(row)
+                i += 1
+            yield 'table', rows
+        elif heading := re.fullmatch(r'(#{1,6})\s+(.+)', line):
+            yield len(heading[1]), plain(heading[2])
+        elif line.startswith(('- ', '* ', '+ ')):
+            yield 'bullet', plain(line[2:])
+        else:
+            yield 0, plain(line)
+
+
+def layout_report(doc, blocks):
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Mm, Pt, RGBColor
+
+    section = doc.sections[0]
+    section.page_width, section.page_height = Mm(210), Mm(297)
+    section.left_margin = section.right_margin = Mm(21)
+    section.top_margin = section.bottom_margin = Mm(18)
+    normal = doc.styles['Normal']
+    normal.paragraph_format.space_after = Pt(5)
+    normal.paragraph_format.line_spacing = 1.12
+    normal.paragraph_format.widow_control = True
+    normal.font.size = Pt(10.5)
+    normal.font.color.rgb = RGBColor.from_string('24374A')
+    previous = None
+    for index, (kind, value) in enumerate(blocks):
+        if kind == 'table':
+            table = doc.add_table(rows=0, cols=len(value[0]))
+            table.autofit = False
+            for number, values in enumerate(value):
+                row = table.add_row()
+                row._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
+                total = any(label.rstrip('：:') in ('合计', '总计', '总额') for label in values)
+                for col, (cell, label) in enumerate(zip(row.cells, values)):
+                    shade = OxmlElement('w:shd')
+                    fill = '174568' if not number else 'D5EAEF' if total else ('EEF4F8' if number % 2 else 'F8FAFC')
+                    shade.set(qn('w:fill'), fill)
+                    cell._tc.get_or_add_tcPr().append(shade)
+                    p = cell.paragraphs[0]
+                    p.paragraph_format.space_before = p.paragraph_format.space_after = Pt(4)
+                    p.paragraph_format.keep_with_next = number == 0
+                    if col:
+                        p.alignment = 2
+                    run = p.add_run(label)
+                    run.font.size = Pt(10)
+                    run.bold = not number or total
+                    if not number:
+                        run.font.color.rgb = RGBColor.from_string('FFFFFF')
+            previous = None
+        elif kind == 'bullet' or kind == 0:
+            p = doc.add_paragraph(value, style='List Bullet' if kind else None)
+            if index == len(blocks) - 1 and previous is not None and len(value) < 70:
+                previous.paragraph_format.keep_with_next = True
+            previous = p
+        else:
+            p = doc.add_heading(value, 0 if kind == 1 and not index else max(1, kind - 1))
+            p.paragraph_format.keep_with_next = True
+            p.paragraph_format.space_before = Pt(10 if index else 0)
+            p.paragraph_format.space_after = Pt(6)
+            previous = None
+
+
+def verify_report(blocks, pages):
+    expected = ''.join(''.join(cell for row in value for cell in row) if kind == 'table' else value
+                       for kind, value in blocks)
+    actual = ''.join(page.extract_text() for page in pages)
+    def normalized(text):
+        return re.sub(r'[\s•\uf0b7]', '', text)
+    require(normalized(actual) == normalized(expected), '导出文件与原稿文字或数字不一致，请检查字体和表格')
+
+
+def document(spec, sources, target, *, blocks=None):
     from docx import Document
     from docx.oxml.ns import qn
     from docx.shared import Pt
@@ -39,6 +138,8 @@ def document(spec, sources, target):
         normal.font.name = 'Liberation Serif'
         normal.font.size = Pt(11)
         normal.element.rPr.rFonts.set(qn('w:eastAsia'), 'Noto Sans CJK SC')
+    if blocks:
+        layout_report(doc, blocks)
     paragraphs = list(doc.paragraphs)
     for table in doc.tables:
         paragraphs.extend(p for row in table.rows for cell in row.cells for p in cell.paragraphs)
@@ -80,7 +181,10 @@ def document(spec, sources, target):
         subprocess.run(['soffice', '-env:UserInstallation=' + Path(profile).as_uri(), '--headless',
                         '--convert-to', 'pdf', '--outdir', str(target.parent), str(target)], check=True, timeout=45)
     target.with_suffix('.pdf').rename(preview)
-    pages = len(PdfReader(preview).pages)
+    reader = PdfReader(preview)
+    if blocks:
+        verify_report(blocks, reader.pages)
+    pages = len(reader.pages)
     require(pages, '预览为空')
     return {'verified': '正文与表格已回读一致', 'paragraphs': len(reopened.paragraphs),
             'tables': len(reopened.tables), 'pages': pages, 'preview': preview.name, 'note': '排版尚未完成视觉检查'}
@@ -267,7 +371,10 @@ def main():
             check_package(path)
     name = spec.get('output')
     require(name or sources, '请提供输入或输出文件')
-    if kind in ('docx', 'pdf'):
+    report = (kind in ('docx', 'pdf') and len(sources) == 1 and sources[0].suffix in {'.md', '.txt'})
+    if report:
+        require(name and set(spec) == {'inputs', 'output'}, '报告转换仅接受一份原稿和输出文件名')
+    elif kind in ('docx', 'pdf'):
         require(all(source.suffix == '.' + kind for source in sources), '输入格式与当前 Skill 不匹配')
     if kind == 'pdf':
         require(not (sources and spec.get('paragraphs')), '暂不支持在原 PDF 中插入段落')
@@ -279,7 +386,19 @@ def main():
         require(re.fullmatch(r'[\w .()-]{1,170}\.' + kind, name), '输出文件名与当前 Skill 不匹配')
     with TemporaryDirectory(dir='/work') as temp:
         target = Path(temp) / name if name else None
-        result = {'docx': document, 'xlsx': workbook, 'pdf': pdf}[kind](spec, sources, target)
+        if report:
+            source = sources[0]
+            require(source.stat().st_size <= 512 * 1024, '报告超过 512 KiB，请分篇导出')
+            blocks = list(report_blocks(source.read_text(encoding='utf-8-sig'), source.suffix == '.md'))
+            require(blocks, '原稿没有正文')
+            word = target.with_suffix('.docx')
+            result = document({}, [], word, blocks=blocks)
+            if kind == 'pdf':
+                (target.parent / result.pop('preview')).rename(target)
+                word.unlink()
+            result['verified'] = '原稿正文、表格和数字已与渲染结果核对（忽略空白和项目符号）'
+        else:
+            result = {'docx': document, 'xlsx': workbook, 'pdf': pdf}[kind](spec, sources, target)
         if target:
             import shutil
             for file in Path(temp).iterdir():

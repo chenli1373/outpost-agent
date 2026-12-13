@@ -28,6 +28,8 @@ def prepare(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         for name, (description, usage, example) in GUIDES.items():
+            if name in ('pdf', 'docx'):
+                usage += '转换 Markdown 或 TXT 报告时只传 inputs（单份映射原稿）和 output，保留标题和表格，按回读结果说明。'
             original = source / name
             target = Path(tmp) / name
             if original.is_symlink() or any(p.is_symlink() for p in original.rglob('*')):
