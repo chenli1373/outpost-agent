@@ -1,0 +1,273 @@
+"""Task cards for the local calendar."""
+
+import re
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from ...application.calendar_tasks import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
+
+
+HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
+        '「创建 GitHub 与 AI 技术周报」。也可用 /schedule 查看任务，'
+        '/schedule history|pause|resume|cancel|run <编号> 管理，/schedule budget 查看额度。')
+_ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
+                    r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
+_CONTROL = re.compile(r'^(查看(?:记录)?|暂停|恢复|取消|立即运行)\s*(?:定时任务|计划)\s*[#＃]?\s*(\d{1,12})$')
+_STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 'pending': '排队', 'running': '执行中',
+           'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
+
+
+_REASONS = {'waiting_for_budget': '等待服务每日自动模型额度',
+            'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
+            'window_elapsed': '已过补跑窗口', 'authorization_expired': '授权已过期',
+            'offline_occurrences_coalesced': '服务离线期间跳过旧期次', 'delayed': '已延迟',
+            'model_unavailable': '原模型不可用', 'plan_cancelled': '计划已取消',
+            'interrupted': '服务中断', 'report_save_failed': '保存报告失败',
+            'time_limit_or_plan_revoked': '达到执行时限或计划已暂停、撤回'}
+
+
+_NUMBER = r'(?:[0-9]{1,4}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
+_RELATIVE = re.compile(rf'^(?:请)?({_NUMBER})\s*(秒|分钟|小时)后[，, ]*(提醒我|帮我)\s*(\S.*)$')
+_CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|每天|每周[一二三四五六日天])\s*'
+                    rf'(早上|上午|下午|晚上)?\s*({_NUMBER})(?:点(半|\d{{1,2}}分?)?|[:：](\d{{2}}))'
+                    r'[，, ]*(提醒我|帮我)\s*(\S.*)$')
+
+
+def _number(text):
+    if text.isdecimal():
+        return int(text)
+    digits = '零一二三四五六七八九'
+    text = text.replace('两', '二')
+    if '十' in text:
+        tens, units = text.split('十')
+        return digits.index(tens or '一') * 10 + digits.index(units or '零')
+    return digits.index(text)
+
+
+def _normalize(text):
+    if match := _CLOCK.fullmatch(text):
+        day, period, hour, minute, digital, action, content = match.groups()
+        hour = _number(hour)
+        if period and not 1 <= hour <= 12:
+            raise ValueError('时段与小时不符')
+        if period:
+            hour = hour % 12 + (12 if period in ('下午', '晚上') else 0)
+        minute = 30 if minute == '半' else int((minute or digital or '0').rstrip('分'))
+        return f'{day} {hour:02}:{minute:02} {action}{content}'
+    return text
+
+
+def calendar_intent(text):
+    text = text.strip().rstrip('。')
+    if re.fullmatch(r'(?:请)?(?:帮我)?(?:创建|订阅|开启)\s*(?:github\s*[与和、&+]\s*ai\s*)?(?:技术)?周报', text, re.I):
+        return 'weekly'
+    if text in ('查看定时任务额度', '查看自动任务额度'):
+        return 'budget'
+    if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text):
+        return text
+    if text in ('查看定时任务', '我的定时任务', '列出定时任务'):
+        return ''
+    if match := _CONTROL.fullmatch(text):
+        action = {'查看': 'history', '查看记录': 'history', '暂停': 'pause', '恢复': 'resume', '取消': 'cancel', '立即运行': 'run'}[match[1]]
+        return f'{action} {match[2]}'
+    if _ORDER.fullmatch(text) or text.rstrip('。') in ('创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
+        return text.rstrip('。')
+    if match := re.fullmatch(r'补做(?:技术)?周报\s*[#＃]?([0-9]{1,12})\s+(\d{4}-\d{2}-\d{2})\s+(GitHub 增长榜|AI 动态速览|AI 前沿技术精讲)', text):
+        module = next(key for key, title in REPORT_MODULES.items() if title == match[3])
+        return f'supplement {match[1]} {match[2]} {module}'
+    if match := re.fullmatch(r'补做(?:技术)?周报\s*[#＃]?([0-9]{1,12})\s+(\d{4}-\d{2}-\d{2})', text):
+        return f'run {match[1]} {match[2]}'
+    if match := re.fullmatch(r'修改(?:定时任务|计划)\s*[#＃]?([0-9]{1,12})\s*的?\s*(时间|内容)\s*(?:为|成)\s*(.+)', text):
+        return f'{"time" if match[2] == "时间" else "text"} {match[1]} {match[3]}'
+    return None
+
+
+def _due(match, now):
+    day, hour, minute, second, _, _ = match.groups()
+    due = now.replace(hour=int(hour), minute=int(minute), second=int(second or 0), microsecond=0)
+    if day in ('今天', '明天', '后天'):
+        return due + timedelta(days=('今天', '明天', '后天').index(day)), None
+    if day == '每天':
+        return due + timedelta(days=due <= now), 86400
+    if day.startswith('每周'):
+        target = '一二三四五六日'.index(day[-1].replace('天', '日'))
+        due += timedelta(days=(target - now.weekday()) % 7)
+        return due + timedelta(days=7 if due <= now else 0), 604800
+    return datetime.fromisoformat(day).replace(hour=due.hour, minute=due.minute, second=due.second, tzinfo=SHANGHAI), None
+
+
+def _preview(call_api, due, display):
+    from urllib.parse import urlencode
+    info = call_api('/runtime/schedules/weekly-preview?' + urlencode({'due': due.isoformat()}))
+    display(f"统计 {info['first'][:10]} 00:00 至 {info['end'][:10]} 00:00（北京时间，不含结束时刻）")
+    coverage = '；'.join(info['problems']) or f"两端可核对 {info['coverage']} 个仓库"
+    display(f'GitHub 增长榜 · {coverage}')
+    if not info['coverage']:
+        display('生成时仍无可比数据将跳过排名，AI 动态与技术精讲照常检索。')
+
+
+def _budget(call_api, display):
+    usage = call_api('/model-budget')
+    if usage['limit'] is None:
+        display('每日自动模型额度尚未设置，执行型计划会等待额度。用 /schedule budget N 设置。')
+    else:
+        display(f"今日自动模型调用 {usage['used']} / {usage['limit']} 次 · 所有自动任务共享")
+
+
+def show_calendar(call_api, request, *, display, confirm):
+    path = '/runtime/schedules'
+    if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
+        _budget(call_api, display)
+        if match[1]:
+            display(f'将所有自动任务的每日共享额度调整为 {match[1]} 次，等待额度的任务可能立即开始。')
+            if confirm():
+                call_api('/model-budget', method='PUT', body={'daily_model_limit': int(match[1])})
+                _budget(call_api, display)
+        return
+    if not request:
+        plans = call_api(path)
+        if not plans:
+            display('还没有定时任务。')
+        for plan in plans:
+            due = _time(plan['due']) if plan['due'] is not None else '无下一期'
+            display(f"#{plan['id']} {plan['spec']['title']} · {_STATES[plan['state']]} · {due}")
+            history = call_api(f"{path}/{plan['id']}")
+            if history:
+                last = history[0]
+                display(f"  最近 {_time(last['due'])} · {_STATES.get(last['status'], last['status'])}"
+                        + (' · 已延迟' if last['reason'] == 'delayed' else ''))
+        display(HELP)
+        return
+    if match := re.fullmatch(r'supplement ([0-9]{1,12}) (\d{4}-\d{2}-\d{2}) (github|news|deep_dive)', request):
+        number, date, module = match.groups()
+        due = datetime.fromisoformat(date).replace(hour=9, tzinfo=SHANGHAI)
+        _preview(call_api, due, display)
+        display(f'补做周报 #{number} · {date} · {REPORT_MODULES[module]} · 沿用该期剩余额度')
+        if confirm():
+            result = call_api(f'{path}/{number}/supplement', method='POST', body={
+                'due': due.isoformat(), 'module': module, 'confirmed': True})
+            display(f"{REPORT_MODULES[result['module']]} · {_STATES.get(result['status'], result['status'])}")
+        return
+    if match := re.fullmatch(r'(time|text|run)\s+([0-9]{1,12})(?:\s+(.+))?', request):
+        action, number, value = match.groups()
+        if action == 'run':
+            due = datetime.fromisoformat(value).replace(hour=9, tzinfo=SHANGHAI) if value else None
+            plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
+            if plan and plan['spec']['kind'] == 'weekly':
+                due = due or datetime.fromtimestamp(next_weekly(datetime.now(SHANGHAI).timestamp()) - 604800, SHANGHAI)
+                _preview(call_api, due, display)
+                _budget(call_api, display)
+            display(f'运行计划 #{number} · ' + (f'指定周报 {_time(due.timestamp())}' if due else '沿用原授权与预算'))
+            if confirm():
+                result = call_api(f'{path}/{number}/run', method='POST', body={
+                    'confirmed': True, 'request_key': uuid4().hex, 'weekly_due': due.isoformat() if due else None})
+                display(f"#{number} · {_time(result['due'])} · {_STATES.get(result['status'], result['status'])}")
+            return
+        if not value:
+            display('请提供新的时间或任务内容。')
+            return
+        if action == 'time':
+            now = datetime.now(SHANGHAI)
+            match_time = _ORDER.fullmatch(_normalize(value + ' 提醒我占位'))
+            if match_time is None:
+                display('请用明确的一次时间，例如「明天 08:30」。周期沿用现有设置。')
+                return
+            due, repeat = _due(match_time, now)
+            if repeat is not None:
+                display('请给出下一次的日期和时间。周期沿用现有设置。')
+                return
+            description, values = _time(due.timestamp()), {'due': due.isoformat()}
+        else:
+            description, values = value, {'text': value}
+        display(f'修改未来计划 #{number} · {description}')
+        if confirm():
+            call_api(f'{path}/{number}', method='PATCH', body=values | {'confirmed': True})
+            display(f'计划 #{number} 已更新。')
+        return
+    if match := re.fullmatch(r'(history|pause|resume|cancel)\s+([0-9]{1,12})', request):
+        action, number = match.groups()
+        if action != 'history':
+            fields = {}
+            if action == 'cancel':
+                display(f'取消计划 #{number} 的未来调度，保留历史记录。')
+                if not confirm():
+                    return
+                fields = {'body': {'confirmed': True}}
+            plan = call_api(f'{path}/{number}/{action}', method='POST', **fields)
+            display(f"计划 #{number} · {_STATES[plan['state']]}")
+            return
+        for run in call_api(f'{path}/{number}'):
+            delivery = {'local': '本机已留存', 'pending': '等待交付', 'not_delivered': '未交付'}
+            display(f"{_time(run['due'])} · {_STATES.get(run['status'], run['status'])} · "
+                    f"{delivery.get(run['delivery'], run['delivery'])}")
+            if run['reason']:
+                display(f"  {_REASONS.get(run['reason'], run['reason'])}")
+            notice = {'queued': '正在通知', 'shown': '已通知', 'failed': '通知失败',
+                      'unknown': '通知结果未知', 'unavailable': '桌面通知不可用'}
+            if run['notice'] in notice:
+                display(f"  {notice[run['notice']]}")
+            if run['started'] is not None:
+                display(f"  实际开始 {_time(run['started'])}")
+            if run['task_id'] is not None:
+                display(f"  模型 {run['model_calls']} 次 · 工具 {run['tool_calls']} 次 · /tasks {run['task_id']} 查看记录")
+            if run['module']:
+                display(f"  补充 {REPORT_MODULES[run['module']]} · 原期次 {_time(run['parent_due'])}")
+            if run['modules']:
+                labels = _STATES | {'empty': '未发现合格内容', 'insufficient': '数据不足'}
+                for key, status in run['modules'].items():
+                    display(f'  {REPORT_MODULES[key]} · {labels.get(status, status)}')
+            if run['files']:
+                for filename in run['files'].values():
+                    display(f'  {filename}')
+        return
+    now = datetime.now(SHANGHAI)
+    if request in ('weekly', '创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
+        kind, text, repeat = 'weekly', WEEKLY_TITLE, 604800
+        due = datetime.fromtimestamp(next_weekly(now.timestamp()), SHANGHAI)
+    elif match := _RELATIVE.fullmatch(request):
+        seconds = _number(match[1]) * {'秒': 1, '分钟': 60, '小时': 3600}[match[2]]
+        due, repeat = now + timedelta(seconds=seconds), None
+        kind = 'reminder' if match[3] == '提醒我' else 'task'
+        text = match[4].strip()
+    elif match := _ORDER.fullmatch(_normalize(request)):
+        due, repeat = _due(match, now)
+        kind = 'reminder' if match[5] == '提醒我' else 'task'
+        text = match[6].strip()
+    else:
+        display(HELP)
+        return
+    if due <= now:
+        display('这个时间已经过去，请重新指定。')
+        return
+    alias = None
+    if kind != 'reminder':
+        model = call_api('/runtime/models').get('current') or {}
+        alias = model.get('alias')
+        if not alias:
+            display('请先设置可用模型。')
+            return
+    expires = due + timedelta(days=30 if repeat else 1)
+    window = 86400 if kind == 'weekly' else 3600
+    model_calls = 8 if kind == 'weekly' else 2
+    tool_calls = 8 if kind == 'weekly' else 0
+    display(f'定时任务确认 · {text}')
+    display(f'首次 {due.isoformat(timespec="seconds")} · Asia/Shanghai · '
+            + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
+    display(f'有效至 {expires.isoformat(timespec="seconds")} · 补跑窗口 {window // 3600} 小时 · 本机留存')
+    if alias:
+        display(f'模型 {alias} · 每期最多 {model_calls} 次模型调用、{tool_calls} 次联网调用、300 秒')
+        _budget(call_api, display)
+    if kind == 'weekly':
+        _preview(call_api, due, display)
+    display('材料范围 公开网页 · 只读 DeepSeek 联网' if kind == 'weekly' else '资料与工具范围 无')
+    if not confirm():
+        return
+    plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
+                    'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
+                    'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
+                    'network': kind == 'weekly', 'creation_key': uuid4().hex, 'confirmed': True})
+    display(f"计划 #{plan['id']} 已保存。")
+
+
+def _time(value):
+    return datetime.fromtimestamp(value, SHANGHAI).isoformat(timespec='seconds')

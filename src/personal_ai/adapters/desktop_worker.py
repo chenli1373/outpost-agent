@@ -96,7 +96,9 @@ def main():
 
     title, number, python, state, port, command = sys.argv[1:]
     item = '建议' if command == 'discovery-show' else '会话' if command == 'daily-chat' else '任务'
-    terminal = shutil.which('gnome-terminal')
+    if command == 'schedule-notice':
+        item = '计划'
+    terminal = None if command == 'schedule-notice' else shutil.which('gnome-terminal')
     proactive = command == 'proactive-chat-open'
     detail = '' if proactive else f'{item} #{number}'
 

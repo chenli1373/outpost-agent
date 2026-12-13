@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from ...capabilities import McpError, ToolRegistry
 from ...capabilities.mcp.isolated import open_mcp_tools
-from ...capabilities.network import web_display_url, web_fetch_options
+from ...capabilities.network import fetch_identity, web_display_url, web_fetch_options
 from ...capabilities.skill_shell import ScriptRuntime, SkillShell
 from ...domain.calls import (
     TRANSIENT_PROVIDER_ERRORS, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
@@ -121,6 +121,8 @@ class PiModelAdapter:
         self.request_web_approval = None
         self.search_sources = None
         self.review_local = None
+        self.reserve_scheduled_request = None
+        self._missing_pages = set()
         self._gateway = None
         self._turn_registry = self.registry
         self._mcp_tools = {}
@@ -481,7 +483,7 @@ class PiModelAdapter:
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self._can_request_web_fetch() or self._can_request_web_search():
-            guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。调研时先单独发起搜索，等待返回后再逐条调用 web_fetch，逐字复制前十项中最相关的一条 url，禁止猜测或改写地址。纯联网任务无需探测目录或调用 bash。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
+            guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。调研时先单独发起搜索，已取得可信 content 正文时可直接核对，只有摘要或正文不足才逐条调用 web_fetch，逐字复制前十项中最相关的一条 url，禁止猜测或改写地址。纯联网任务无需探测目录或调用 bash。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
         if ('web_fetch' in names or self._can_request_web_fetch() or
                 'web_search' in names or self._can_request_web_search()):
             guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。同一轮不要重复读取同一网址或搜索同一关键词。'
@@ -804,6 +806,10 @@ class PiModelAdapter:
                         view = sizes | {'model_call_id': self._model_call_id}
                         if components is not None:
                             view['components'] = components
+                        if (result['allowed'] and self._context_approved and self.reserve_scheduled_request
+                                and not self.reserve_scheduled_request()):
+                            self._tool_stop_reason = 'scheduled_budget_exhausted'
+                            result = {'allowed': False, 'reason': self._tool_stop_reason}
                         if result['allowed']:
                             self._context_approved = True
                         else:
@@ -853,6 +859,10 @@ class PiModelAdapter:
                 return None
             result = execution.result()
             content = {'status': result.status, 'summary': result.summary}
+            if binding.pi_name == 'web_fetch' and result.status == 'failed' and isinstance(result.data, dict):
+                self._missing_pages.update(fetch_identity(url) for url in result.data.get('missing_urls', ()))
+            if binding.pi_name == 'web_fetch' and result.status == 'ok' and isinstance(result.data, dict):
+                content['data'] = {'read_urls': result.data.get('read_urls', [])}
             if binding.capability == 'skill.load' and result.status == 'ok':
                 content['skill'] = result.data
             self._runtime.finish_tool_call(
@@ -917,6 +927,8 @@ class PiModelAdapter:
         if name == 'web_fetch':
             try:
                 web_urls, _ = web_fetch_options(arguments)
+                if len(web_urls) == 1 and fetch_identity(web_urls[0]) in self._missing_pages:
+                    return self._deny(call, '本轮该页面已返回 404，请使用其他来源或已取得的 content 正文。')
             except ValueError as error:
                 return self._deny(call, str(error))
         elif name == 'web_search':

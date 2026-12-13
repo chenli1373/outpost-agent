@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 from unicodedata import category
 
+from .calendar_tasks import ScheduledNetworkGateway
 from ..adapters.pi.model import PiModelAdapter
 from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
@@ -139,6 +140,10 @@ class RuntimeService:
     def set_persona(self, prompt):
         self._persona_prompt = prompt or ''
 
+    def has_live_job(self, task_id):
+        job = self._jobs.get(task_id)
+        return job is not None and not job.done()
+
     def has_runnable_work(self):
         return bool(self._focused_compactions) or any(event.is_set() for event in self._resume_events.values())
 
@@ -154,7 +159,7 @@ class RuntimeService:
                      preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
                      discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False, smart_project=False,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
-                     include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False):
+                     include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None):
         if skill_trial is not None and skill_scope != 'installed':
             raise StateConflict('已安装 Skill 需要明确的独立试用授权')
         # Interactive work uses explicit caps; unattended work retains bounded defaults.
@@ -168,7 +173,7 @@ class RuntimeService:
         render_installed_skill = skill_scope == 'installed' and skill_version is not None
         argument_prompt = '' if skill_no_arguments else prompt
         context_bytes = runtime_context_bytes(model_selection)
-        work_rules = self._global_work_rules()
+        work_rules = None if calendar_permission is not None else self._global_work_rules()
         bound_root = project_directory(project_path) if project_path is not None else None
         access = self._directory_access(bound_root, directory_trust)
         project_rules = self._project_rules_for_round(bound_root, '', project_rules_choice, automatic=bool(access))
@@ -199,7 +204,8 @@ class RuntimeService:
         memory_chars_used = len(preference_prompt)
         memory_token_estimate = (len(preference_prompt.encode('utf-8')) + 3) // 4 if preference_prompt else 0
         # Snapshot the global file before create_submission takes the SQLite write lock.
-        global_persona = self._persona_store.current() if self._persona_store is not None else None
+        global_persona = (self._persona_store.current()
+                          if self._persona_store is not None and calendar_permission is None else None)
 
         def prepare_messages(task_id, session_id):
             nonlocal broker
@@ -207,6 +213,11 @@ class RuntimeService:
                 delivery = str(self._project_delivery_directory(task_id))
                 broker = replace(broker, capabilities=broker.capabilities | {'artifact.write', 'artifact.edit'},
                                  read_roots=broker.read_roots | {delivery}, write_roots=frozenset({delivery}))
+            if calendar_permission is not None:
+                limits = ('只使用已获准的公开搜索及网页读取。以正文回答，勿尝试写入项目或发送消息。'
+                          if 'network.read' in calendar_permission.capabilities else
+                          '只使用用户提供的任务描述。以正文回答，明确缺少哪些材料，勿尝试读取文件或发送消息。')
+                return (limits,), prompt, broker, None
             persona_prompt = self._persona_prompt
             if self._persona_store is not None:
                 scopes = [('project', project_key), ('task', str(task_id))]
@@ -258,7 +269,7 @@ class RuntimeService:
             ) + skill_suffix + resource_prompt
             return *messages(instructions, prompt), broker, digest
 
-        broker = self.permission_factory() if self.permission_factory else None
+        broker = calendar_permission or (self.permission_factory() if self.permission_factory else None)
         state = Path(self.runtime.store.path).resolve().parent
         resource_root = None
         project_root = None
@@ -498,12 +509,14 @@ class RuntimeService:
         return pending
 
     def extend_model_budget(self, task_id, *, expected_total, total_limit):
+        self._require_non_calendar(task_id)
         return self.runtime.extend_model_budget(task_id, expected_total=expected_total,
                                                 total_limit=total_limit, service_limit=self.max_turns)
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False):
+        self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
         if existing_material_only:
@@ -709,6 +722,7 @@ class RuntimeService:
         job.add_done_callback(lambda completed: self._remember(task_id, completed))
 
     async def resume_persisted(self, task_id, *, validate_model=None):
+        self._require_non_calendar(task_id)
         if task_id in self._jobs:
             return False
         plan = self.recovery.prepare(task_id)
@@ -746,6 +760,7 @@ class RuntimeService:
 
     async def retry(self, task_id, *, overwrite_record_id=None, expected_attempt_id=None,
                     validate_retry=None, record_retry=None, preserve_initial_pause=False):
+        self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
         self._require_discovery_authorization(task_id)
@@ -770,6 +785,7 @@ class RuntimeService:
         return RuntimeHandle(task_id, session_id, attempt_id)
 
     async def continue_output(self, task_id, expected_call, *, harness_replay=False, instruction=None):
+        self._require_non_calendar(task_id)
         if task_id in self._jobs:
             raise StateConflict('任务仍在运行，请查询原任务')
         self._require_discovery_authorization(task_id)
@@ -782,6 +798,7 @@ class RuntimeService:
 
     async def resolve_confirmation(self, task_id, resolution, *, tool_record_id=None, validate_model=None):
         """Resolve an uncertain tool result; never execute that tool a second time."""
+        self._require_non_calendar(task_id)
         validate_resolution(resolution)
         if task_id in self._jobs:
             return None
@@ -834,6 +851,19 @@ class RuntimeService:
         except BaseException as error:
             self._completed[task_id] = (False, error)
 
+    def _require_non_calendar(self, task_id):
+        if self._calendar_run(task_id) is not None:
+            raise StateConflict('请通过定时任务管理操作此期，不能从通用 Runtime 入口追加执行或扩大授权')
+
+    def _calendar_run(self, task_id):
+        with self.runtime.store.session() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
+                return None
+            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind, min(json_extract(r.spec, '$.expires'),
+                r.started + json_extract(r.spec, '$.time_limit')) AS deadline
+                FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
+                (task_id,)).fetchone()
+
     async def _run(self, task_id, session_id, *, overwrite=None):
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
         resume_event = self._resume_events[task_id]
@@ -842,6 +872,50 @@ class RuntimeService:
         async def before_turn():
             await resume_event.wait()
             self._require_discovery_authorization(task_id)
+
+        scheduled = self._calendar_run(task_id)
+
+        def calendar_network_allowed():
+            current = self._calendar_run(task_id)
+            broker = self._permissions.get(task_id)
+            return (current is not None and current['status'] == 'running' and current['state'] == 'active'
+                    and datetime.now(timezone.utc).timestamp() < current['deadline']
+                    and resume_event.is_set() and broker is not None and broker.effective_state == 'authorized'
+                    and 'network.read' in broker.capabilities)
+
+        async def before_dispatch():
+            while True:
+                current = self._calendar_run(task_id)
+                now = datetime.now(timezone.utc).timestamp()
+                if (current is None or current['status'] != 'running' or current['state'] != 'active'
+                        or now >= current['deadline']):
+                    raise StateConflict('定时任务授权结束或已超过执行时限')
+                with self.runtime.store.session() as db:
+                    run = db.execute('''SELECT extra_calls + (SELECT COUNT(*) FROM runtime_model_calls WHERE task_id=?)
+                        >= json_extract(spec, '$.model_calls') FROM calendar_runs WHERE task_id=?''', (task_id, task_id)).fetchone()
+                if run is None or run[0]:
+                    raise StateConflict('本期模型请求额度已用完')
+                if self.runtime.store.reserve_automatic_call():
+                    return
+                await asyncio.sleep(1)
+
+        def reserve_continuation():
+            # Pi may dispatch several provider requests within one Runtime turn.
+            store = self.runtime.store
+            with store.session() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute("""SELECT r.extra_calls, json_extract(r.spec,'$.model_calls') AS quota,
+                    (SELECT COUNT(*) FROM runtime_model_calls WHERE task_id=r.task_id) AS turns
+                    FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
+                    WHERE r.task_id=? AND r.status='running' AND p.state='active'
+                    AND min(json_extract(r.spec,'$.expires'),r.started+json_extract(r.spec,'$.time_limit'))>?""",
+                    (task_id, datetime.now(timezone.utc).timestamp())).fetchone()
+                if row is None or row['turns'] + row['extra_calls'] >= row['quota']:
+                    return False
+                if not store._reserve_automatic_call(db):
+                    return False
+                db.execute('UPDATE calendar_runs SET extra_calls=extra_calls+1 WHERE task_id=?', (task_id,))
+                return True
 
         def release_slot():
             self._slots.release()
@@ -916,7 +990,7 @@ class RuntimeService:
                     and ('network.read' in permission.capabilities
                          or (task['mode'] == 'interactive' and permission.effective_state == 'declared'
                              and not permission.unattended and not replay and replay_files is None))):
-                management_registry = ToolRegistry()
+                management_registry = ToolRegistry(()) if scheduled is not None else ToolRegistry()
                 management_registry.register(DEEPSEEK_SEARCH_TOOL)
                 management_registry.register(WEB_FETCH_TOOL)
             if self.skill_management is not None and not existing_material_only:
@@ -945,8 +1019,18 @@ class RuntimeService:
                     if management_registry is None:
                         management_registry = ToolRegistry()
                     management_registry.register(gateway.binding())
+            if scheduled is not None:
+                if permission is None:
+                    raise StateConflict('缺少本期已确认的定时授权')
+                if management_registry is None:
+                    management_registry = ToolRegistry(())
+                if gateway is not None and 'network.read' in permission.capabilities:
+                    gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
+                                                       weekly=scheduled['kind'] == 'weekly')
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
+            if scheduled is not None and isinstance(adapter, PiModelAdapter):
+                adapter.reserve_scheduled_request = reserve_continuation
             if replay_files is not None and any(replay_files[1:]) and not isinstance(adapter, PiModelAdapter):
                 raise StateConflict('隔离产物复验需要 Pi 工具桥接')
             if hasattr(adapter, 'bind_tool_hooks'):
@@ -985,6 +1069,7 @@ class RuntimeService:
                 max_turns=self.max_turns,
                 max_context_chars=self.max_context_chars,
                 before_turn=before_turn,
+                before_dispatch=before_dispatch if scheduled is not None else None,
                 start_slot=start_slot,
                 turn_slot=turn_slot,
                 model_budget_factory=self.model_budget_factory,
@@ -1399,6 +1484,7 @@ class RuntimeService:
 
     async def authorize(self, task_id, capabilities, *, expires_at, read_files=None, write_roots=None,
                         initial=False, renew=False, skill_scripts=None, office=False):
+        self._require_non_calendar(task_id)
         if capabilities:
             with self.runtime.store.session() as db:
                 if self.runtime.store.active_multiturn_replay(db, task_id):
@@ -1592,6 +1678,7 @@ class RuntimeService:
         return True
 
     def steer(self, task_id, steer_id, text):
+        self._require_non_calendar(task_id)
         task = self.runtime.task(task_id)
         adapter = self._steering_adapters.get(task_id)
         job = self._jobs.get(task_id)
@@ -2159,6 +2246,7 @@ class RuntimeService:
         return self.runtime.context_checkpoint_metadata(session_id)
 
     def fork(self, task_id, artifact_id=None, *, name=None, background=False, prompt=None, source_session_id=None):
+        self._require_non_calendar(task_id)
         branch, session, source_session = self.runtime.fork_interactive(
             task_id, artifact_id, model_call_limit=self.max_turns, tool_call_limit=self.max_tool_calls,
             tool_proposal_limit=self.max_tool_proposals, context_chars_limit=self.max_context_chars, name=name,
@@ -2209,6 +2297,7 @@ class RuntimeService:
         return task_id in self._focused_compactions
 
     def _compactable_task(self, task_id):
+        self._require_non_calendar(task_id)
         task = self.runtime.task(task_id)
         if (task['mode'] != 'interactive' or task['session_deleted_at'] is not None
                 or task['status'] not in {'completed', 'context_limit'}

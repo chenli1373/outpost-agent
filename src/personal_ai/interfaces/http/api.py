@@ -30,6 +30,7 @@ from ..wechat import WeChatConnector
 from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
+from ...application.calendar_tasks import CalendarTasks, WEEKLY_TITLE, next_weekly
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -515,6 +516,40 @@ class RuntimeProjectReadScope(BaseModel):
     confirmed: Literal[True]
 
 
+class CalendarRequest(BaseModel):
+    kind: Literal['reminder', 'task', 'weekly']
+    text: str = Field(default='', max_length=4000)
+    due: datetime | None = None
+    expires: datetime
+    repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
+    window: int = Field(strict=True, ge=60, le=7 * 86400)
+    time_limit: int = Field(default=300, strict=True, ge=30, le=3600)
+    model_calls: int = Field(default=4, strict=True, ge=1, le=20)
+    tool_calls: int = Field(default=0, strict=True, ge=0, le=40)
+    model_alias: str | None = None
+    network: bool = Field(default=False, strict=True)
+    creation_key: str = Field(min_length=20, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    confirmed: Literal[True]
+
+
+class CalendarChange(BaseModel):
+    due: datetime | None = None
+    text: str | None = Field(default=None, max_length=4000)
+    confirmed: Literal[True]
+
+
+class CalendarRunNow(BaseModel):
+    weekly_due: datetime | None = None
+    request_key: str = Field(min_length=20, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    confirmed: Literal[True]
+
+
+class CalendarSupplement(BaseModel):
+    due: datetime
+    module: Literal['github', 'news', 'deep_dive']
+    confirmed: Literal[True]
+
+
 class RuntimeProjectSchedule(BaseModel):
     watch_files: list[str] | None = Field(default=None, max_length=12)
     interval_seconds: int = Field(strict=True, ge=10, le=31 * 86400)
@@ -659,6 +694,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     isolated_replays: dict[int, asyncio.Task] = {}
     intake_pause_generation = dict.fromkeys(workflows, 0)
     clawbot = None
+    calendar_tasks = None
 
     async def run_exclusive(job, *args):
         async with auxiliary:
@@ -1493,6 +1529,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await runtime_service.dispatch_project_schedules(datetime.now(timezone.utc).timestamp(),
                                                                  validate_model=frozen_runner)
             free = not active and not evaluation_job and not repair_job and not extraction_job and not auxiliary.locked()
+            if calendar_tasks is not None:
+                try:
+                    await calendar_tasks.tick(runtime_service, datetime.now(timezone.utc).timestamp(),
+                                              free=free and not runtime_runnable(), validate_model=frozen_runner,
+                                              notify=desktop_notifications.scheduled if desktop_notifications else None)
+                except (OperationalError, OSError):
+                    logger.warning('定时任务暂时不可用，将在下次轮询重试')
+                free = free and not runtime_runnable()
             pending = evaluations.waiting() if free else None
             failed_scans = set()
             scan_due = loop.time() >= next_scan
@@ -1592,7 +1636,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     chat_job = asyncio.create_task(run_daily_chat())
                     chat_job.add_done_callback(lambda _: wake.set())
             wake_task = asyncio.create_task(wake.wait())
-            scan_task = asyncio.create_task(asyncio.sleep(max(0, next_scan - loop.time())))
+            delay = max(0, next_scan - loop.time())
+            scan_task = asyncio.create_task(asyncio.sleep(min(delay, 1) if calendar_tasks is not None else delay))
             try:
                 await asyncio.wait((wake_task, scan_task), return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -1634,7 +1679,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot
+        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks
         with (state / 'service.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1667,6 +1712,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             persona = PersonaStore(store, persona_file)
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
+                calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs")
 
                 def create_model_adapter(selected_runner, *, supports_tools=True):
                     return PiModelAdapter(selected_runner, reuse_session=True, authorize_dispatch=authorize_runtime_dispatch,
@@ -2518,6 +2564,105 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def forget_project_read_scope(task_id: int):
             runtime_service.forget_project_reads(task_id)
             return {'paths': []}
+
+        def require_calendar():
+            if calendar_tasks is None:
+                raise StateConflict('当前运行服务未启用本地定时调度')
+            return calendar_tasks
+
+        @app.get('/runtime/schedules')
+        def list_calendar():
+            return require_calendar().list()
+
+        @app.get('/runtime/schedules/weekly-preview')
+        def preview_calendar(due: datetime):
+            if due.utcoffset() is None or due.weekday() != 0 or due.year < 1970:
+                raise HTTPException(422, '请指定带时区的周一期次')
+            return require_calendar().weekly_preview(due.timestamp())
+
+        @app.get('/runtime/schedules/{plan_id}')
+        def calendar_history(plan_id: int):
+            return require_calendar().history(plan_id)
+
+        @app.patch('/runtime/schedules/{plan_id}')
+        async def change_calendar(plan_id: int, request: CalendarChange):
+            due = request.due
+            if (due is not None and due.utcoffset() is None) or (due is None and request.text is None):
+                raise HTTPException(422, '请提供带时区的新时间或新的任务内容')
+            result = require_calendar().change(plan_id, datetime.now(timezone.utc).timestamp(),
+                                               due=due.timestamp() if due else None, text=request.text)
+            wake.set()
+            return result
+
+        @app.post('/runtime/schedules/{plan_id}/run')
+        async def run_calendar(plan_id: int, request: CalendarRunNow):
+            due = request.weekly_due
+            if due is not None and due.utcoffset() is None:
+                raise HTTPException(422, '请提供带时区的周报期次')
+            result = require_calendar().run_now(plan_id, datetime.now(timezone.utc).timestamp(), request.request_key,
+                                                weekly_due=due.timestamp() if due else None)
+            wake.set()
+            return result
+
+        @app.post('/runtime/schedules/{plan_id}/supplement')
+        async def supplement_calendar(plan_id: int, request: CalendarSupplement):
+            if request.due.utcoffset() is None:
+                raise HTTPException(422, '请提供带时区的周报期次')
+            result = require_calendar().supplement(plan_id, request.due.timestamp(), request.module,
+                                                   datetime.now(timezone.utc).timestamp())
+            wake.set()
+            return result
+
+        @app.post('/runtime/schedules/{plan_id}/{action}')
+        async def calendar_control(plan_id: int, action: Literal['pause', 'resume', 'cancel'],
+                                   confirmed: bool = Body(default=False, embed=True)):
+            if action == 'cancel' and confirmed is not True:
+                raise HTTPException(422, '取消前请明确确认')
+            result = require_calendar().control(plan_id, action)
+            wake.set()
+            return result
+
+        @app.post('/runtime/schedules')
+        async def create_calendar(request: CalendarRequest):
+            local = require_calendar()
+            digest = sha256(request.model_dump_json(exclude={'creation_key', 'confirmed'}).encode()).hexdigest()
+            existing = local.existing_request(request.creation_key, digest)
+            if existing is not None:
+                return existing
+            now = datetime.now(timezone.utc).timestamp()
+            due, expiry = request.due, request.expires
+            if expiry.utcoffset() is None or due is not None and due.utcoffset() is None:
+                raise HTTPException(422, '计划时间和授权截止时间均须带时区')
+            due_at = due.timestamp() if due is not None else None
+            repeat = request.repeat_seconds
+            if request.kind == 'weekly':
+                planned = next_weekly(now)
+                if due_at is not None and due_at != planned:
+                    raise StateConflict('确认期间已跨过本期起点，请重新核对时间')
+                if request.window != 86400 or not request.network:
+                    raise HTTPException(422, '技术周报需确认公开联网与 24 小时补跑窗口')
+                due_at, repeat = planned, 7 * 86400
+            elif not request.text.strip() or due_at is None:
+                raise HTTPException(422, '请提供任务内容和明确时间')
+            if due_at <= now or expiry.timestamp() <= due_at:
+                raise HTTPException(422, '首次执行必须晚于当前时间，授权须覆盖首次执行')
+            selection = None
+            if request.kind == 'reminder':
+                if request.network or request.tool_calls:
+                    raise HTTPException(422, '提醒计划无需联网或工具额度')
+            else:
+                selection = (model_choice(request.model_alias or model_catalog.default) if model_catalog
+                             else native_selection())
+                if selection is None or request.model_alias and selection.get('alias') != request.model_alias:
+                    raise StateConflict('指定模型不可用')
+                if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
+                    raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
+            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
+            spec.update(title=WEEKLY_TITLE if request.kind == 'weekly' else request.text.strip()[:80],
+                        model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
+            plan = local.create(spec, due_at, request.creation_key, digest=digest)
+            wake.set()
+            return plan
 
         @app.get('/runtime/tasks/{task_id}/project-schedule')
         def get_project_schedule(task_id: int):

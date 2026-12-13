@@ -28,7 +28,7 @@ class RunResult:
 class AgentLoop:
     def __init__(self, adapter: ModelAdapter, runtime: RuntimeStore, *, registry=None, gateway: ToolGateway | None = None,
                  policy=None, permission=None,
-                 max_turns=None, max_context_chars=None, before_turn=None, start_slot=None, turn_slot=None,
+                 max_turns=None, max_context_chars=None, before_turn=None, before_dispatch=None, start_slot=None, turn_slot=None,
                  preserve_on_cancel=None, cancellation_outcome=None, unfinished_text=None,
                  hooks=None, tool_hook_timeout=5.0, model_budget_factory=None, round_model_ceiling=None):
         self.adapter = adapter
@@ -52,7 +52,7 @@ class AgentLoop:
         self.hooks = hooks or RuntimeHooks()
         self.turn_runner = ModelTurnRunner(
             adapter, runtime, registry=self.registry, turn_slot=turn_slot, hooks=self.hooks,
-            unfinished_text=unfinished_text, permission=permission,
+            unfinished_text=unfinished_text, permission=permission, before_dispatch=before_dispatch,
         )
 
     async def summarize_context(self, task_id, session_id, turn_number, through, fallback, detail, request):

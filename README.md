@@ -42,6 +42,22 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 | 查看更多命令 | `/help` |
 | 退出并停止本次服务 | `/exit` 或 `Ctrl+C`。已保存的记录和产物会保留。符合条件的后台项目任务会在下次启动时接续；需要确认的任务可在 `/tasks` 查看 |
 
+## 定时任务与技术周报
+
+在日常聊天里输入「十分钟后提醒我喝水」「每天上午9点半帮我列出学习计划」或「订阅 GitHub 与 AI 技术周报」。确认卡会显示时间、有效期、补跑窗口、材料和调用上限。提醒不调用模型，执行型任务需要每日自动模型额度。输入 `/schedule budget` 查看用量，`/schedule budget 8` 确认后将所有自动任务共享的每日额度设为 8 次。
+
+用 `/schedule` 查看计划，用 `/schedule history 1` 查看第 1 个计划的执行记录和文件路径。把 `history` 换成 `pause`、`resume`、`cancel` 或 `run` 可暂停、恢复、取消或立即运行。服务停止时不执行，恢复后只在窗口内补跑最近一期。普通任务窗口为 1 小时，周报为 24 小时。
+
+周报每周一北京时间 09:00 开始生成，统计上一自然周，最多调用模型 8 次、联网 8 次、执行 300 秒。`/schedule run 1 2026-12-07` 可指定已经到来的周一期次。补做单个缺失模块可用「补做周报 1 2026-12-07 GitHub 增长榜」，沿用原期次的授权、窗口和剩余额度，保留原版。HTML 与 Markdown 留在本机。
+
+GitHub 榜单仅统计两端都有可靠计数的仓库。日常版从 `~/personal-ai-data/outputs/scheduled/github-star-snapshots/YYYY-MM-DD.json` 读取自行核实的周一零点快照，缺数据时显示缺失日期。下方是格式示例，数字仅为演示。
+
+```json
+{"observed_at":"2026-12-07T00:00:00+08:00","source":"核对记录编号","repositories":{"org/repo":{"stars":100,"description_zh":"项目简介"}}}
+```
+
+搜索和网页读取使用 DeepSeek 官方工具。周报搜索、GitHub、OpenAI、Anthropic、Google、Hugging Face、arXiv、OpenReview 等站点的读取优先使用本机 GNOME 手动配置的回环代理。支持用 `HTTPS_PROXY` 指定 HTTP CONNECT 代理，用 `NO_PROXY` 排除接口域名。系统代理不可用时可在发出请求前改为直连 DeepSeek。该设置只控制本机到 DeepSeek 的线路，网页由 DeepSeek 服务端获取。
+
 ## 用微信接着聊
 
 在电脑端输入 `/wechat bind`，用本人微信扫码确认。保持 Outpost 和电脑在线。输入 `/wechat` 后加一个空格可以浏览操作，用 Tab 补全。手机发「微信帮助」查看用法。

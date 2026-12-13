@@ -26,6 +26,7 @@ from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
+from .calendar import calendar_intent, show_calendar
 from .memory import format_memories, memory_query
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
@@ -186,6 +187,7 @@ _COMMANDS = {
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
+    '/schedule': '创建、查看和管理定时提醒、任务及技术周报',
     '/periodic': '/periodic [watch] <间隔秒数> <次数> [项目相对文件名...]，watch 只在有变化时生成简报，cancel 取消',
     '/proactive': '打开主动聊天，可用 enable / disable / pause / resume 设置主动开口',
     '/wechat': '查看微信状态，输入 /wechat 和空格选择操作',
@@ -2258,6 +2260,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     count, unit, repeats = periodic.groups()
                     seconds = int(count) * {'秒': 1, '分钟': 60, '小时': 3600, '天': 86400}[unit]
                     command, args = '/periodic', [f'{seconds} {repeats}']
+                calendar_request = (args[0] if args else '') if command == '/schedule' else (
+                    calendar_intent(prompt) if workspace_chat and not input_images else None)
+                if calendar_request is not None:
+                    try:
+                        show_calendar(call_api, calendar_request,
+                            display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
+                            confirm=lambda: composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() == 'y')
+                    except HTTPError as error:
+                        print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
+                    except (*_LOOKUP_ERRORS, ValueError):
+                        print_error('定时任务操作未确认成功，请核对时间或查看 /schedule。')
+                    draft = previous_draft
+                    continue
                 if workspace_chat and command == '/proactive' and args:
                     settings = {'enable': {'enabled': True}, 'disable': {'enabled': False},
                                 'pause': {'paused': True}, 'resume': {'paused': False}}

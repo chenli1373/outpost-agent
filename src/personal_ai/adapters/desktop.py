@@ -44,6 +44,22 @@ class DesktopNotifications:
         command = 'runtime-chat' if status in {'awaiting_user', 'write_approval', 'initial_authorization'} else 'runtime-show'
         self._queue(self._send(event['task_id'], _TITLES[status], command))
 
+    def scheduled(self, plan_id, title, on_result):
+        if not self.available:
+            return False
+        job = self._queue(self._send(plan_id, title, 'schedule-notice'))
+
+        def completed(task):
+            if task.cancelled():
+                on_result('unknown')
+            elif task.exception() is not None:
+                on_result('failed')
+            else:
+                on_result('shown' if task.result() else 'failed')
+
+        job.add_done_callback(completed)
+        return True
+
     def proactive(self, task_id):
         if self.available:
             job = self._queue(self._send(task_id, '主动聊天有一条未读消息', 'proactive-chat-open'))
@@ -86,8 +102,11 @@ class DesktopNotifications:
                 raise
             if await process.wait():
                 logger.warning('%s #%s 的桌面通知发送失败', command, number)
+                return False
+            return True
         except OSError as error:
             logger.warning('桌面通知进程失败 (%s)', type(error).__name__)
+            return False
         finally:
             if process is not None and process.returncode is None:
                 with suppress(ProcessLookupError):

@@ -27,7 +27,7 @@ class TurnExecution:
 
 class ModelTurnRunner:
     def __init__(self, adapter: ModelAdapter, runtime: RuntimeStore, *, registry,
-                 turn_slot=None, hooks=None, unfinished_text=None, permission=None):
+                 turn_slot=None, hooks=None, unfinished_text=None, permission=None, before_dispatch=None):
         self.adapter = adapter
         self.runtime = runtime
         self.registry = registry
@@ -35,6 +35,7 @@ class ModelTurnRunner:
         self.hooks = hooks or RuntimeHooks()
         self.unfinished_text = unfinished_text
         self.permission = permission
+        self.before_dispatch = before_dispatch
 
     async def _observe(self, name, task_id, session_id, *, turn, model_call_id, stop_reason, tokens):
         await asyncio.gather(*(
@@ -46,6 +47,8 @@ class ModelTurnRunner:
         ))
 
     async def run(self, task_id, session_id, turn_number, messages, *, context_compacted=False, finalize_reply=False, context_summary_through=None):
+        if self.before_dispatch is not None:
+            await self.before_dispatch()
         model_call_id = self.runtime.start_model_call(
             task_id, session_id, turn_number, context_summary_through=context_summary_through,
         )
