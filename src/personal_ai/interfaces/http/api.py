@@ -25,6 +25,7 @@ from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
 from ...skills.package_revision import PackageCandidates
+from ...application import legacy_inbox
 from ...application.inbox_archive import InboxArchive
 from ..wechat import WeChatConnector
 from ...adapters.wechat import ClawBot
@@ -3922,6 +3923,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
         return material_inbox.list(runtime, query=query, source=source, before=before,
                                    start=start.isoformat() if start else None, end=end.isoformat() if end else None)
+
+    @app.get('/runtime/inbox/legacy')
+    def legacy_preview():
+        if material_inbox is None:
+            raise HTTPException(404, '收件箱未启用')
+        return legacy_inbox.preview(material_inbox)
+
+    @app.post('/runtime/inbox/legacy')
+    def legacy_import(token: Annotated[str, Body(embed=True, min_length=64, max_length=64)],
+                      confirmed: Annotated[bool, Body()]):
+        if material_inbox is None or not confirmed:
+            raise HTTPException(409, '需要先确认迁入清单')
+        try:
+            return legacy_inbox.migrate(material_inbox, token)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.post('/runtime/inbox/mentions')
     def runtime_inbox_mentions(text: Annotated[str, Body(embed=True, max_length=32000)],

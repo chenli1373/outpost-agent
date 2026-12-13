@@ -71,6 +71,10 @@ def document(spec, sources, target):
     check_package(target)
     reopened = Document(target)
     require([p.text for p in reopened.paragraphs] == [p.text for p in doc.paragraphs], '正文回读不一致')
+    def table_content(document):
+        return [[[cell.text for cell in row.cells] for row in table.rows] for table in document.tables]
+
+    require(table_content(reopened) == table_content(doc), '表格回读不一致')
     preview = target.with_name(target.stem + '-预览.pdf')
     with TemporaryDirectory() as profile:
         subprocess.run(['soffice', '-env:UserInstallation=' + Path(profile).as_uri(), '--headless',
@@ -78,7 +82,23 @@ def document(spec, sources, target):
     target.with_suffix('.pdf').rename(preview)
     pages = len(PdfReader(preview).pages)
     require(pages, '预览为空')
-    return {'pages': pages, 'preview': preview.name, 'note': '排版尚未完成视觉检查'}
+    return {'verified': '正文与表格已回读一致', 'paragraphs': len(reopened.paragraphs),
+            'tables': len(reopened.tables), 'pages': pages, 'preview': preview.name, 'note': '排版尚未完成视觉检查'}
+
+
+def chart_last_row(sheet):
+    last = sheet.max_row
+    while last > 1:
+        label = str(sheet.cell(last, 1).value or '').strip().casefold().rstrip('：:')
+        if label in {'总计', '合计', '小计', '汇总', '总额', 'total', 'grand total', 'subtotal'}:
+            last -= 1
+        elif not label and all(cell.value is None or (cell.data_type == 'f' and re.match(
+                r'^=(?:sum|subtotal)\(', cell.value, re.I)) for cell in sheet[last][1:]):
+            last -= 1
+        else:
+            break
+    require(last >= 2, '图表缺少明细行')
+    return last
 
 
 def workbook(spec, sources, target):
@@ -131,11 +151,13 @@ def workbook(spec, sources, target):
         sheet.freeze_panes = 'A2'
     if spec.get('chart'):
         require(sheet.max_row >= 2 and sheet.max_column >= 2, '图表需要表头、类别和数值')
+        last = chart_last_row(sheet)
+        previous_charts = len(sheet._charts)
         chart = BarChart()
         chart.title = spec['chart']
         chart.add_data(Reference(sheet, min_col=2, max_col=sheet.max_column, min_row=1,
-                                 max_row=sheet.max_row), titles_from_data=True)
-        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=sheet.max_row))
+                                 max_row=last), titles_from_data=True)
+        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=last))
         sheet.add_chart(chart, f'A{sheet.max_row + 3}')
     formulas = [(ws.title, c.coordinate) for ws in book for row in ws for c in row if c.data_type == 'f']
     book.save(target)
@@ -150,9 +172,27 @@ def workbook(spec, sources, target):
                 f'公式丢失或计算失败 {title}!{address}')
     for address, expected in spec.get('expect', {}).items():
         require(values[sheet.title][address].value == expected, f'关键数值不匹配 {address}')
+    charts = reopened[sheet.title]._charts
+    result = {'verified': '工作簿、公式与指定预期值已回读核对', 'charts': len(charts),
+              'expected_cells': len(spec.get('expect', {}))}
     if spec.get('chart'):
-        require(reopened[sheet.title]._charts, '图表丢失')
-    return {'sheet': sheet.title, 'rows': sheet.max_row, 'formulas': len(formulas),
+        require(len(charts) > previous_charts, '新增图表丢失')
+        from openpyxl.utils import get_column_letter
+        from openpyxl.utils.cell import range_boundaries
+        def matches(ref, col):
+            return range_boundaries(ref.rsplit('!', 1)[-1]) == (col, 2, col, last)
+        def correct_range(chart):
+            if len(chart.series) != sheet.max_column - 1:
+                return False
+            for col, series in enumerate(chart.series, 2):
+                category = series.cat and (series.cat.strRef or series.cat.numRef)
+                value = series.val and series.val.numRef
+                if not (category and value and matches(category.f, 1) and matches(value.f, col)):
+                    return False
+            return True
+        require(any(correct_range(chart) for chart in charts), '图表数据范围回读不一致')
+        result['chart_range'] = f'A2:{get_column_letter(sheet.max_column)}{last}'
+    return result | {'sheet': sheet.title, 'rows': sheet.max_row, 'formulas': len(formulas),
             'values': {f'{t}!{a}': values[t][a].value for t, a in formulas[:50]}}
 
 
@@ -195,7 +235,16 @@ def pdf(spec, sources, target):
         expected = None
     pages = PdfReader(target).pages
     require(pages and (expected is None or len(pages) == expected), '页数不符合预期')
-    return {'pages': len(pages), 'rotation': [page.rotation for page in pages]}
+    result = {'pages': len(pages), 'rotation': [page.rotation for page in pages]}
+    if sources:
+        require(result['rotation'] == [page.rotation for page in writer.pages], '旋转角度回读不一致')
+        result['verified'] = '已回读页数与旋转角度，未校对页面文字'
+    else:
+        actual = ''.join(''.join(page.extract_text().split()) for page in pages)
+        expected_text = ''.join(''.join(text.split()) for text in spec['paragraphs'])
+        require(actual and actual == expected_text, 'PDF 文字回读不一致，请检查字体或字符')
+        result.update(verified='已逐字核对生成文字（忽略空白）', characters=len(actual))
+    return result
 
 
 def main():

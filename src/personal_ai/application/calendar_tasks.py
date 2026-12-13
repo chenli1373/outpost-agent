@@ -567,7 +567,7 @@ class CalendarTasks(ExistingReports):
         return sources
 
     @staticmethod
-    def _ai_module(data, pages, first, end, limit):
+    def _ai_module(data, pages, first, end, limit, *, label_sources=False):
         if not isinstance(data, dict) or data.get('status') == 'failed':
             return 'failed', '本期未得到有效结果，无法判断。'
         if data.get('status') == 'empty':
@@ -593,6 +593,13 @@ class CalendarTasks(ExistingReports):
             if (not first[:10] <= date < end[:10] or url in seen or not 12 <= len(phrase) <= 80
                     or not any(phrase in page for page in pages.get(url, ()))):
                 continue
+            label = ''
+            if label_sources:
+                primary = item.get('source_type') == 'primary'
+                if not primary and (item.get('kind') == 'deep_dive' or '精讲' in text):
+                    continue
+                label = ('一手资料' if primary else '媒体转述' if item.get('source_type') == 'secondary'
+                         else '来源性质未确认') + ' · '
             tokens = MarkdownIt('commonmark', {'html': False}).parse(text)
             if re.search(r'(?:https?|file|javascript|data):|\]\s*\(', text, re.I) or any(child.type in ('link_open', 'image')
                     for token in tokens for child in token.children or ()):
@@ -600,7 +607,7 @@ class CalendarTasks(ExistingReports):
             seen.add(url)
             if any(char in url for char in '<>\\'):
                 continue
-            kept.append(f'{text.strip()}\n\n{date} · [阅读原文](<{url}>)')
+            kept.append(f'{text.strip()}\n\n{date} · {label}[阅读原文](<{url}>)')
             if len(kept) == limit:
                 break
         if len(kept) != len(items):

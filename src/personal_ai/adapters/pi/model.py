@@ -527,7 +527,8 @@ class PiModelAdapter:
             guidance += (' 本轮办公脚本在离线容器中运行。通过 bash 调用 python scripts/outpost.py 加单个 JSON 参数。'
                          + scope + '只读输入映射为 ' + json.dumps(mapping, ensure_ascii=False)
                          + '。中间文件写 /work，交付到 /outputs 的 PDF、DOCX、XLSX 会冻结为 ZIP。'
-                         '只报告实际完成的检查，不能将渲染成功当作人工验版通过。')
+                         'command 必须以 python scripts/outpost.py 开头，无需切换目录。禁止加 cd、&&、管道或目录探测命令。根据返回的 verified 和具体数值复核。'
+                         '不要用 read 或另一次命令访问 /outputs 或猜测主机路径。只报告实际完成的检查，不能将渲染成功当作人工验版通过。')
         if shell is not None and 'bash' in names:
             guidance += (f' 当前已授权本 Skill 的隔离脚本执行，可使用 node、python3 或 python 加包内脚本路径；脚本相对路径以固定 Skill 根目录为基准，亦可使用绝对路径。'
                          f'脚本工作目录是 {shell.workspace}，输入输出参数中的相对路径以此为基准，中间文件和生成文件放在这里；'
@@ -865,8 +866,21 @@ class PiModelAdapter:
                 content['data'] = {'read_urls': result.data.get('read_urls', [])}
             if binding.capability == 'skill.load' and result.status == 'ok':
                 content['skill'] = result.data
+            reason = None if result.status == 'ok' else 'mcp_tool_failed'
+            if result.status == 'failed' and call.name in ('web_search', 'web_fetch'):
+                reason = (result.data or {}).get('failure_reason', 'web_request')
+                if self.progress is not None:
+                    label = {'web_timeout': '连接超时', 'web_dns': '域名解析失败', 'web_tls': '安全连接失败',
+                             'web_connection': '无法连接服务', 'web_empty': '未取得正文',
+                             'web_http_404': '联网服务未取得此页（HTTP 404）', 'web_http_429': '请求过于频繁（HTTP 429）',
+                             'web_http_402': '请核对联网服务余额（HTTP 402）'}.get(reason)
+                    if not label and reason.startswith('web_http_'):
+                        label = '联网服务返回 HTTP ' + reason[9:]
+                    if label:
+                        target = self._web_progress_targets.get(call.id, '')
+                        self._web_progress_targets[call.id] = f'{target} · {label}' if target else label
             self._runtime.finish_tool_call(
-                record_id, status=result.status, reason=None if result.status == 'ok' else 'mcp_tool_failed',
+                record_id, status=result.status, reason=reason,
                 side_effect=binding.side_effect, content=json.dumps(content, ensure_ascii=False))
             if call.name == 'web_search' and result.status == 'ok' and self.search_sources:
                 self.search_sources(call.arguments.get('query'), result.data)
