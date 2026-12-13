@@ -18,10 +18,10 @@ from ..capabilities.network import fetch_bytes
 
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
-WINDOW = 900
+DAY = 86400
 PAGES = 50
 MAX_REQUESTS = 60
-WEEK = 7 * 86400
+WEEK = 7 * DAY
 
 
 def github_page(day, index):
@@ -79,31 +79,57 @@ class GithubStars:
 
     def status(self):
         if not self.path.exists():
-            return {'size': 0, 'pool': 0, 'weeks': 0, 'sweep': None, 'deferred': 0}
+            return {'size': 0, 'pool': 0, 'days': 0, 'weeks': 0, 'sweep': None, 'deferred': 0}
         with self.session() as db:
             latest = db.execute('SELECT * FROM sweep ORDER BY day DESC LIMIT 1').fetchone()
-            return {'size': self.path.stat().st_size, 'deferred': db.execute('SELECT COUNT(*) FROM deferred').fetchone()[0], 'pool': db.execute('SELECT COUNT(*) FROM pool').fetchone()[0],
-                    'weeks': db.execute('SELECT COUNT(DISTINCT day) FROM counts').fetchone()[0],
+            days = [r[0] for r in db.execute('SELECT DISTINCT day FROM counts')]
+            today = latest['day'] if latest else 0
+            return {'size': self.path.stat().st_size,
+                    'deferred': db.execute('SELECT COUNT(*) FROM deferred').fetchone()[0],
+                    'pool': db.execute('SELECT COUNT(*) FROM counts WHERE day=?', (today,)).fetchone()[0],
+                    'days': sum(day > today - 14 * DAY for day in days),
+                    'weeks': sum(datetime.fromtimestamp(day, SHANGHAI).weekday() == 0 for day in days),
                     'sweep': dict(latest) if latest else None}
+
+    @staticmethod
+    def _boundary(db, monday):
+        # Prefer Monday. Only use adjacent dates actually observed, never extrapolate.
+        for day in (monday, monday - DAY, monday + DAY):
+            if db.execute('SELECT 1 FROM counts WHERE day=? LIMIT 1', (day,)).fetchone():
+                return day
+        return None
 
     def has_snapshot(self, boundary):
         if not self.path.exists():
             return False
         with self.session() as db:
-            return db.execute('SELECT 1 FROM counts WHERE day=? LIMIT 1', (boundary,)).fetchone() is not None
+            return self._boundary(db, boundary) is not None
 
-    def ranking(self, end):
+    def collecting(self, day):
+        if self.auth_failed:
+            return False
+        with self.session() as db:
+            run = db.execute('SELECT * FROM sweep WHERE day=?', (day,)).fetchone()
+            if not run:
+                return True
+            return run['requests'] < MAX_REQUESTS and (
+                run['page'] < PAGES or bool(db.execute('SELECT 1 FROM deferred LIMIT 1').fetchone()))
+
+    def ranking(self, end, *, archive=False):
         if not self.path.exists():
             return None
         with self.session() as db:
-            row = db.execute('SELECT report FROM rankings WHERE day=?', (end,)).fetchone()
-            return json.loads(row[0]) if row else None
+            db.execute('BEGIN IMMEDIATE' if archive else 'BEGIN')
+            return self._ranking(db, end, archive=archive)
 
-    @staticmethod
-    def _archive(db, day):
-        if db.execute('SELECT 1 FROM rankings WHERE day=?', (day,)).fetchone():
-            return
-        first = day - WEEK
+    @classmethod
+    def _ranking(cls, db, end, *, archive):
+        row = db.execute('SELECT report FROM rankings WHERE day=?', (end,)).fetchone()
+        if row:
+            return json.loads(row[0])
+        first, day = cls._boundary(db, end - WEEK), cls._boundary(db, end)
+        if first is None or day is None:
+            return None
         coverage = db.execute('''SELECT COUNT(*) FROM counts a JOIN counts b ON a.id=b.id
                                  WHERE a.day=? AND b.day=?''', (first, day)).fetchone()[0]
         if not coverage:
@@ -117,12 +143,21 @@ class GithubStars:
             return db.execute('SELECT COUNT(*) FROM counts WHERE day=?', (boundary,)).fetchone()[0]
         report = {'coverage': coverage, 'missing_start': total(day) - coverage,
                   'missing_end': total(first) - coverage, 'top': [dict(row) for row in top]}
-        db.execute('INSERT OR IGNORE INTO rankings VALUES(?,?)', (day, json.dumps(report, ensure_ascii=False)))
+        if not top:
+            return None
+        if archive:
+            db.execute('INSERT INTO rankings VALUES(?,?)', (end, json.dumps(report, ensure_ascii=False)))
+        return report
 
-    @classmethod
-    def _finish_week(cls, db, day):
-        cls._archive(db, day)
-        db.execute('DELETE FROM counts WHERE day<?', (day - 7 * WEEK,))
+    @staticmethod
+    def _rotate(db, day):
+        # One copy of metadata per ID. Keep adjacent-day names for late reports.
+        db.execute('DELETE FROM pool WHERE id NOT IN (SELECT id FROM counts WHERE day>=?)', (day - 2 * DAY,))
+        for (old,) in db.execute('SELECT DISTINCT day FROM counts WHERE day<=?', (day - 14 * DAY,)).fetchall():
+            if old <= day - 8 * WEEK or datetime.fromtimestamp(old, SHANGHAI).weekday() != 0:
+                db.execute('DELETE FROM counts WHERE day=?', (old,))
+        db.execute('DELETE FROM deferred')
+        db.execute('DELETE FROM sweep WHERE day<=?', (day - 8 * WEEK,))
 
     def step(self, authorized, *, clock=time.time, fetch=github_page):
         now = int(clock())
@@ -134,13 +169,7 @@ class GithubStars:
         with self.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('INSERT OR IGNORE INTO sweep(day) VALUES(?)', (day,)).rowcount:
-                previous = day - (local.weekday() or 7) * 86400
-                self._finish_week(db, previous)
-                db.execute('DELETE FROM pool')
-                db.execute('DELETE FROM deferred')
-            if monday and now >= day + WINDOW:
-                self._finish_week(db, day)
-            db.execute('DELETE FROM sweep WHERE day<?', (day - 56 * 86400,))
+                self._rotate(db, day)
             run = db.execute('SELECT * FROM sweep WHERE day=?', (day,)).fetchone()
             recovering = run['page'] == PAGES
             index = (db.execute('SELECT MIN(page) FROM deferred').fetchone()[0]
@@ -186,9 +215,8 @@ class GithubStars:
             if rows:
                 db.executemany('INSERT OR REPLACE INTO pool VALUES(?,?,?)',
                                ((key, name, desc) for key, name, _, desc in rows))
-                if monday and observed < day + WINDOW:
-                    db.executemany('INSERT OR IGNORE INTO counts VALUES(?,?,?,?)',
-                                   ((day, key, stars, observed) for key, _, stars, _ in rows))
+                db.executemany('INSERT OR IGNORE INTO counts VALUES(?,?,?,?)',
+                               ((day, key, stars, observed) for key, _, stars, _ in rows))
             # After one retry, move on. Spend remaining requests on failed pages only once.
             page, skipped, tries = run['page'], run['skipped'], 0
             if recovering:
@@ -206,8 +234,8 @@ class GithubStars:
                        (page, tries, skipped, error, observed + delay, day))
             done = run['requests'] + 1 >= MAX_REQUESTS or (
                 page == PAGES and not db.execute('SELECT 1 FROM deferred LIMIT 1').fetchone())
-            if monday and (done or now < day + WINDOW <= observed):
-                self._finish_week(db, day)
+            if monday and done:
+                self._ranking(db, day, archive=True)
 
         return min(delay, day + 86400 - observed)
 

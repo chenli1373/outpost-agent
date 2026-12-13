@@ -18,7 +18,8 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
 
-_REASONS = {'waiting_for_budget': '等待服务每日自动模型额度',
+_REASONS = {'waiting_for_github': '等待 GitHub 采集，最晚等到周一 10:50（北京时间）',
+            'waiting_for_budget': '等待服务每日自动模型额度',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
             'window_elapsed': '已过补跑窗口', 'authorization_expired': '授权已过期',
             'offline_occurrences_coalesced': '服务离线期间跳过旧期次', 'delayed': '已延迟',
@@ -104,7 +105,7 @@ def _due(match, now):
 def _preview(call_api, due, display):
     from urllib.parse import urlencode
     info = call_api('/runtime/schedules/weekly-preview?' + urlencode({'due': due.isoformat()}))
-    display(f"统计 {info['first'][:10]} 00:00 至 {info['end'][:10]} 00:00（北京时间，不含结束时刻）")
+    display(f"AI 统计 {info['first'][:10]} 00:00 至 {info['end'][:10]} 00:00（北京时间，不含结束时刻）")
     coverage = '；'.join(info['problems']) or f"两端可核对 {info['coverage']} 个仓库"
     display(f'GitHub 增长榜 · {coverage}')
     if not info['coverage']:
@@ -126,7 +127,7 @@ def show_calendar(call_api, request, *, display, confirm):
         label = '开启' if enabled else '关闭'
         display(f'{label}周报 #{number} 的 GitHub 采集 · 不改动其他周报授权')
         if enabled:
-            display('在计划有效期内每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名），保留 8 周快照和长期上榜依据。')
+            display('在计划有效期内每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名），保留 14 天日快照、8 周周一快照和长期上榜依据。')
         if confirm():
             result = call_api(f'{path}/{number}/github', method='PUT', body={'enabled': enabled, 'confirmed': True})
             display(f"周报 #{number} · {_STATES[result['state']]} · 已{label}采集授权")
@@ -140,7 +141,7 @@ def show_calendar(call_api, request, *, display, confirm):
             display('已配置 GITHUB_TOKEN · 仅查询公开仓库')
         else:
             display('匿名查询 · 可在 .env 配置 GITHUB_TOKEN 后重启')
-        display(f"候选 {info['pool']:,} 个 · 周快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
+        display(f"候选 {info['pool']:,} 个 · 近 14 天有 {info['days']} 天数据 · 周一快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
         run = info['sweep']
         if run:
             display(f"{_time(run['day'])[:10]} · 进度 {run['page']}/{PAGES} 页 · 缺 {run['skipped']} 页 · "
@@ -154,7 +155,7 @@ def show_calendar(call_api, request, *, display, confirm):
             if info['active'] and info['deferred'] and run['requests'] < MAX_REQUESTS:
                 display(f"常规分页结束后，剩余额度内尝试补采 {info['deferred']} 页。")
         display('用「开启周报 1 的 GitHub 采集」或「关闭周报 1 的 GitHub 采集」管理对应计划。')
-        display('请保持服务在北京时间周一 00:00 至 00:15 运行。相邻两周有可比计数后出榜。')
+        display('每天首次启动 Outpost 时采集，中断后当天续采。周一目标在北京时间 11:00 前出报。')
         return
     if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
         _budget(call_api, display)
@@ -302,7 +303,8 @@ def show_calendar(call_api, request, *, display, confirm):
     if kind == 'weekly':
         _preview(call_api, due, display)
         display('同时启用 GitHub 官方公开数据采集 · 每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名） · 目标 5,000 个仓库')
-        display('服务运行期间每周一 00:00–00:15 采集，保留 8 周快照，长期保留上榜依据。/schedule github 查看进度。')
+        display('每天首次启动 Outpost 时采集，保留 14 天日快照、8 周周一快照和长期上榜依据。/schedule github 查看进度。')
+        display('周一最晚等到 10:50，争取 11:00 前出报。GitHub 按实际采集时间比较，周一缺失时可用相邻周日或周二。')
     display('材料范围 公开网页 · DeepSeek 联网和 GitHub 公开仓库元数据' if kind == 'weekly' else '资料与工具范围 无')
     if not confirm():
         return

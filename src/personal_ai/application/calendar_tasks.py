@@ -324,6 +324,17 @@ class CalendarTasks:
         if not notify(row['plan_id'], title, record):
             record('unavailable')
 
+    def _wait_for_github(self, row, spec, now):
+        # Monday 09:00 is the scheduled due time. Reserve the last ten minutes for delivery.
+        if (spec['kind'] != 'weekly' or not spec.get('github_stars') or row['request_key']
+                or row['module'] or now >= row['due'] + 110 * 60 or not self.github_authorized(now)):
+            return False
+        boundary = datetime.fromisoformat(weekly_bounds(row['due'])[1]).timestamp()
+        try:
+            return self.stars.has_snapshot(boundary - 7 * 86400) and self.stars.collecting(boundary)
+        except (sqlite3.Error, OSError, ValueError):
+            return False
+
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
         for row in self._enqueue(now):
             spec = json.loads(row['spec'])
@@ -400,6 +411,12 @@ class CalendarTasks:
                         db.execute("UPDATE calendar_runs SET reason='waiting_for_budget' "
                                    "WHERE plan_id=? AND due=? AND status='pending'", (row['plan_id'], row['due']))
                 continue
+            if self._wait_for_github(row, spec, now):
+                if row['reason'] != 'waiting_for_github':
+                    with self.store.session() as db:
+                        db.execute("UPDATE calendar_runs SET reason='waiting_for_github' "
+                                   "WHERE plan_id=? AND due=? AND status='pending'", (row['plan_id'], row['due']))
+                continue
             if not free:
                 continue
             selection = spec['model']
@@ -416,7 +433,7 @@ class CalendarTasks:
                 report = None
                 if not row['module'] and spec.get('github_stars'):
                     try:
-                        report = self.stars.ranking(datetime.fromisoformat(end).timestamp())
+                        report = self.stars.ranking(datetime.fromisoformat(end).timestamp(), archive=True)
                     except (sqlite3.Error, OSError, ValueError):
                         pass  # A missing or damaged archive must not stop either AI module.
                 if report:
@@ -543,7 +560,7 @@ class CalendarTasks:
             results[key] = self._ai_module(item, read_sources or {}, first, end, 5 if key == 'news' else 2)
         modules = [(title, *results[key]) for key, title in REPORT_MODULES.items()]
         labels = {'completed': '完成', 'empty': '未发现合格内容', 'insufficient': '数据不足', 'failed': '失败'}
-        body = f'# {WEEKLY_TITLE} · {first[:10]} 至 {(datetime.fromisoformat(end) - timedelta(days=1)).date()}\n\n统计区间 `{first}` 至 `{end}`（右端不含）\n\n'
+        body = f'# {WEEKLY_TITLE} · {first[:10]} 至 {(datetime.fromisoformat(end) - timedelta(days=1)).date()}\n\nAI 统计区间 `{first}` 至 `{end}`（右端不含）\n\n'
         body += '北京时间 · ' + ('补充版' if module else '首版') + '\n\n'
         if module:
             body += f'本版补做「{REPORT_MODULES[module]}」，沿用原期次的其他模块。\n\n'
@@ -658,19 +675,19 @@ class CalendarTasks:
 
     def _github_ranking(self, first, end, descriptions=None):
         try:
-            report = self.stars.ranking(datetime.fromisoformat(end).timestamp())
+            report = self.stars.ranking(datetime.fromisoformat(end).timestamp(), archive=True)
         except (sqlite3.Error, OSError, ValueError):
             return 'insufficient', 'GitHub 采集库暂时不可用，本期无法核对排名。'
         if report:
             lines = ['### 已覆盖仓库的周增长前五', '',
                      f"两端都有计数 {report['coverage']:,} 个。缺期初 {report['missing_start']} 个，缺期末 {report['missing_end']} 个。",
-                     '来源为 GitHub 官方仓库搜索，按创建时间分组取样。使用周一零点后 15 分钟内的观测值，时间为北京时间。', '']
+                     '来源为 GitHub 官方仓库搜索，按创建时间分组取样。优先使用周一快照，缺失时使用相邻周日或周二的快照。按下列实际采集时间计算净增长（北京时间）。', '']
             for row in report['top']:
                 repo = row['name']
                 detail = descriptions.get(repo) if isinstance(descriptions, dict) else None
                 if not isinstance(detail, str) or not re.search('[一-龥]', detail) or re.search(r'[<>\[\]\n]|https?:', detail):
                     detail = '暂无经过核对的中文简介。'
-                times = [datetime.fromtimestamp(row[k], SHANGHAI).strftime('%H:%M:%S') for k in ('first_at', 'last_at')]
+                times = [datetime.fromtimestamp(row[k], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S') for k in ('first_at', 'last_at')]
                 lines.append(f"- [{repo}](https://github.com/{repo}) · **{row['finish']-row['start']:+,} Star** "
                              f"（{row['start']:,} → {row['finish']:,}，采集于 {times[0]} → {times[1]}）。{detail[:300]}")
             return 'completed', '\n'.join(lines)
