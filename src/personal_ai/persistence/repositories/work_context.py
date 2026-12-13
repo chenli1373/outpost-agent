@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from ..database import StateConflict
+from . import work_items
 
 
 SCHEMA = '''
@@ -69,22 +70,24 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, query='', exact=None, search=False):
+    def _entries(db, owner, *, before=None, query='', exact=None, search=False, item_number=None):
         if not owner:
             return []
+        if item_number is None and not exact and not search:
+            item_number = work_items.focus(db, owner)
         rows = db.execute('''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
             SELECT m.id,m.session_id,m.role,m.source,m.content,i.kind,c.replacement
             FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+            LEFT JOIN daily_work_members w ON w.message=m.id
             LEFT JOIN daily_work_index i ON i.message=m.id
             LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
-            WHERE m.id<? AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
-            ORDER BY m.id''', (owner, owner, owner, before or 2**63-1))
+            WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<?
+              AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
+            ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1))
         items = []
         terms = _terms(query[:200])
         for row in rows:
-            if exact and row['id'] != exact:
-                continue
             text = row['replacement'] or row['content']
             kind = '用户更正' if row['replacement'] else row['kind'] or classify(row['role'], text)
             if row['source'] == 'work_receipt' and not row['replacement']:
@@ -125,6 +128,14 @@ class WorkContext:
                 item['text'] = _task_info(db, item['text'])
         return result
 
+    def _references(self, db, owner, current):
+        if not current:
+            return []
+        refs = db.execute("""SELECT message FROM daily_work_refs WHERE owner=? AND number=?
+            ORDER BY message LIMIT 4""", (owner, current))
+        return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
+                for ref in refs for item in self._entries(db, owner, exact=ref[0])]
+
     def conversation_context(self, history):
         with self.store.session() as db:
             owner = self._current(db)
@@ -132,12 +143,19 @@ class WorkContext:
             if len(history) == 64 or sum(len(row['content']) for row in history) > 24000:
                 history = history[-16:]
             changes = dict(db.execute('SELECT message,replacement FROM daily_work_changes WHERE owner=?', (owner,)))
+            current = work_items.focus(db, owner)
+            members = dict(db.execute('SELECT message,number FROM daily_work_members WHERE message BETWEEN ? AND ?',
+                                      (history[0]['id'], history[-1]['id'])))
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
-                      for row in history if changes.get(row['id'], True)]
+                      for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
             earlier = self._entries(db, owner, before=history[0]['id'], query=history[-1]['content'])
             for row in recent:
                 if row['source'] == 'work_receipt' and row['id'] not in changes:
                     row['content'] = _task_info(db, row['content'])
+            earlier.extend(self._references(db, owner, current))
+            overview = work_items.listing(db, owner, limit=8)
+            if overview:
+                earlier.append({'未完成工作': overview, '当前事项编号': current or None})
             return recent, earlier
 
     def work_options(self, query=''):
@@ -161,6 +179,30 @@ class WorkContext:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             owner = self._current(db)
+            work_items.archive_accepted(db, source if action == 'continue' else owner)
+            if action in ('reference', 'unreference'):
+                current = work_items.focus(db, owner)
+                if not current or not number or not self._entries(db, owner, exact=number):
+                    raise StateConflict('先选择当前工作，再指定要引用的工作记录编号。')
+                if action == 'reference':
+                    existing = {row[0] for row in db.execute(
+                        'SELECT message FROM daily_work_refs WHERE owner=? AND number=?', (owner, current))}
+                    if number not in existing and len(existing) >= 4:
+                        raise StateConflict('每项工作最多引用四条资料。可先说“取消引用记录 编号”，已引用 ' +
+                                            '、'.join(map(str, sorted(existing))))
+                    db.execute('INSERT OR IGNORE INTO daily_work_refs VALUES (?,?,?)', (owner, current, number))
+                else:
+                    db.execute('DELETE FROM daily_work_refs WHERE owner=? AND number=? AND message=?', (owner, current, number))
+                return {'session': owner}
+            if action in work_items.ACTIONS:
+                if action in ('overview', 'archives'):
+                    return {'works': work_items.listing(db, owner, archived=action == 'archives')}
+                owner = self._active_session(db)
+                item = work_items.update(db, owner, action, text, number)
+                result = {'works': [item]}
+                if action == 'inspect_item':
+                    result['items'] = self._entries(db, owner, item_number=item['number'])
+                return result
             if action == 'continue':
                 self.require_daily_session(source, db=db)
                 row = db.execute('SELECT max(id) FROM daily_chat_messages WHERE session_id=?', (source,)).fetchone()
@@ -168,6 +210,12 @@ class WorkContext:
                     raise StateConflict('原会话已更新，请重新选择。')
                 owner = db.execute('''INSERT INTO daily_chat_sessions(model_selection)
                     SELECT model_selection FROM daily_chat_sessions WHERE id=? RETURNING id''', (source,)).fetchone()[0]
+                db.execute('''INSERT INTO daily_work_items SELECT ?,number,title,state,note,revision,origin
+                    FROM daily_work_items WHERE owner=?''', (owner, source))
+                db.execute('INSERT INTO daily_work_standalone SELECT ?,number FROM daily_work_standalone WHERE owner=?',
+                           (owner, source))
+                db.execute('INSERT INTO daily_work_refs SELECT ?,number,message FROM daily_work_refs WHERE owner=?',
+                           (owner, source))
                 db.execute('INSERT INTO daily_work_sources SELECT ?,origin,through FROM daily_work_sources WHERE owner=?',
                            (owner, source))
                 db.execute('INSERT INTO daily_work_sources VALUES (?,?,?)', (owner, source, last))
@@ -185,7 +233,13 @@ class WorkContext:
                 db.execute('INSERT OR REPLACE INTO daily_work_changes VALUES (?,?,?)',
                            (owner, number, text.strip() if action == 'correct' else ''))
             if action == 'clear':
+                db.execute('''DELETE FROM daily_work_refs WHERE owner=? AND message IN
+                    (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
+                db.execute('DELETE FROM daily_work_items WHERE owner=? AND origin!=?', (owner, owner))
                 db.execute('''DELETE FROM daily_work_changes WHERE owner=? AND message IN
                     (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
                 db.execute('DELETE FROM daily_work_sources WHERE owner=?', (owner,))
-            return {'session': owner, 'items': self._entries(db, owner, query=text, search=bool(text and action == 'show'))}
+            items = self._entries(db, owner, query=text, search=bool(text and action == 'show'))
+            if action == 'export' or action == 'show' and not text:
+                items.extend(self._references(db, owner, work_items.focus(db, owner)))
+            return {'session': owner, 'works': work_items.listing(db, owner, limit=8), 'items': items}

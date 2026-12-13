@@ -452,7 +452,9 @@ class QueuedText(BaseModel):
 
 
 class DailyWorkChange(BaseModel):
-    action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export']
+    action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
+                    'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
+                    'overview', 'archives', 'inspect_item', 'reference', 'unreference']
     source: int | None = Field(default=None, gt=0, le=2**63 - 1)
     last: int | None = Field(default=None, gt=0, le=2**63 - 1)
     number: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -4184,7 +4186,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result = proactive.work_action(**request.model_dump())
             if request.action != 'export':
                 return result
-            if not project_archive_root or not result['items']:
+            if not project_archive_root or not (result['items'] or result['works']):
                 raise StateConflict('暂无可导出的工作记录或未配置交付目录。')
             from ...artifacts.exports import _write_atomic
             root = Path(project_archive_root).resolve()
@@ -4193,6 +4195,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('交接文档目录不得重定向。')
             target = destination / f"交接-{result['session']}-{uuid4().hex[:8]}.md"
             lines = ['# 工作交接', '', '以下为历史摘录，执行前请核对最新要求及任务状态。']
+            if result['works']:
+                lines.extend(['', '## 未完成工作概览', ''])
+                for work in result['works']:
+                    note = ' · ' + work['note'] if work['note'] else ''
+                    lines.append(f"    #{work['number']} · {work['state']} · {work['title']}{note}")
             for item in result['items']:
                 lines.extend(['', f"## {item['kind']} · 会话 {item['session']} · 消息 {item['id']}", '',
                               '    ' + item['text'].replace('\n', '\n    ')])

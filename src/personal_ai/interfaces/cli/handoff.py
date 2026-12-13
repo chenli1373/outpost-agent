@@ -3,8 +3,48 @@ import re
 from urllib.parse import urlencode
 
 
+_ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事项': 'start', '开始一项新工作': 'start',
+                 '重新打开': 'focus', '切回': 'focus', '恢复工作': 'focus', '继续工作事项': 'focus',
+                 '查看归档': 'inspect_item', '查看事项': 'inspect_item', '回顾工作': 'inspect_item',
+                 '搁置工作': 'hold', '归档工作': 'finish', '取消工作事项': 'cancel_item'}
+
+
+def _item_intent(text):
+    if match := re.fullmatch(r'(引用|取消引用)(?:工作)?记录\s*#?(\d{1,18})', text):
+        return ('reference' if match[1] == '引用' else 'unreference'), {'number': int(match[2])}
+    if text in ('查看工作清单', '查看当前工作', '还有哪些工作没做完', '看看未完成的工作', '还有哪些工作没完成', '工作清单'):
+        return 'overview', {}
+    if text in ('查看归档', '查看工作档案', '我最近完成了哪些事情', '最近完成了哪些工作', '查看已完成的工作'):
+        return 'archives', {}
+    if text in ('撤销归档', '刚才那个任务还没做完', '刚才那个还没做完'):
+        return 'undo_finish', {}
+    if re.fullmatch(r'(?:这项工作|这个任务|这件事|这个|当前工作)(?:已经)?(?:做完了|完成了|可以归档了|归档吧)|归档当前工作|验收通过，归档', text):
+        return 'finish', {}
+    if text in ('取消这项工作', '这件事不做了', '这个任务不需要了', '这个工作取消了'):
+        return 'cancel_item', {}
+    if match := re.fullmatch(r'(?:这个任务|这项工作|这个|这件事)?(?:先放一放|先放一下|先搁置|暂时搁置|先放一边|等我验收|等待验收|等待确认|等待条件)(?:[，,：:](.{1,160}))?', text):
+        head = re.split('[，,：:]', text)[0]
+        action = 'review' if '验收' in head else 'wait' if '等待' in head else 'hold'
+        return action, {'text': '\n' + (match[1] or '')}
+    for prefix in sorted(_ITEM_ACTIONS, key=len, reverse=True):
+        if text.startswith(prefix):
+            title = text[len(prefix):].lstrip(' ：:')
+            if re.fullmatch(r'[^，,。！？?：:\n]{1,64}', title):
+                if _ITEM_ACTIONS[prefix] != 'start' and re.fullmatch(r'#\d{1,18}', title):
+                    return _ITEM_ACTIONS[prefix], {'number': int(title[1:])}
+                return _ITEM_ACTIONS[prefix], {'text': title}
+
+
+def _display_works(display, works):
+    for item in works:
+        note = ' · ' + item['note'] if item['note'] else ''
+        display(f"  #{item['number']} · {item['state']} · {item['title']}{note}")
+
+
 def handoff_intent(prompt):
     text = re.sub(r'^(?:请|麻烦|帮我|我们|那就)+', '', prompt.strip().rstrip('。！!'))
+    if item := _item_intent(text.rstrip('？?') if '哪些' in text else text):
+        return item
     if text in ('/handoff', '查看交接记录', '查看工作记录', '看看交接记录', '查看交接详情', '上次讨论到哪了', '上次讨论到哪了？'):
         return 'show', {}
     if text in ('导出交接文档', '导出工作记录', '导出交接记录'):
@@ -53,7 +93,30 @@ def handle_handoff(api, intent, *, display, choose, confirm):
     if action in ('remove', 'clear') and not confirm('仅移除此会话的交接引用，保留原聊天。输入“确认”继续，回车取消 › '):
         return
     result = api('/daily-chat/work', method='POST', body={'action': action, **params})
-    if action == 'original':
+    if action in ('continue', 'show', 'inspect_item'):
+        _display_works(display, result.get('works', []))
+    if action in ('reference', 'unreference'):
+        display('已引用到当前工作。' if action == 'reference' else '已取消引用。')
+    elif action in ('overview', 'archives', 'undo_finish', 'wait', 'review', *_ITEM_ACTIONS.values()) and action != 'inspect_item':
+        _display_works(display, result['works'])
+        if action == 'archives':
+            display('可说“查看归档 #编号”回顾，或“重新打开 #编号”继续。' if result['works'] else '还没有归档工作。')
+        elif action == 'overview':
+            display('可以说“切回工作名”或“新工作：春游安排”。' if result['works'] else '暂无未完成事项。可以说“新工作：春游安排”。')
+        elif action in ('finish', 'cancel_item'):
+            display('已归档。说“撤销归档”可恢复。后台任务不受影响。')
+        elif action in ('hold', 'wait', 'review'):
+            display('已记下。后台任务不受影响。可以说“切回工作名”。')
+        else:
+            display('可以直接继续。说“这个做完了”可归档。')
+    elif action == 'inspect_item' and result['items']:
+        for entry in result['items']:
+            display(f"记录 #{entry['id']} · {entry['kind']}\n  {entry['text']}")
+        example = result['items'][0]['id']
+        display(f'仅供回顾。可说“引用记录 {example}”把该条资料带入当前工作，或“重新打开工作名”继续。')
+    elif action == 'inspect_item':
+        display('这项工作还没有可回顾的记录。')
+    elif action == 'original':
         display(result['original'])
     elif action == 'export':
         display('交接文档已保存到 ' + result['path'])
