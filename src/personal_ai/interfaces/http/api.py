@@ -482,6 +482,7 @@ class WorkSelection(BaseModel):
 
 
 class DailyChatPrompt(RuntimePrompt):
+    batch_selection: WorkSelection | None = None
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     work_selection: WorkSelection | None = None
@@ -4461,7 +4462,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('请在电脑总会话中选择工作。')
             if selection and request.answer_to is not None:
                 raise StateConflict('请分别提交工作选择和问题回答。')
-            if not selection and not is_proactive and request.answer_to is None:
+            batch = request.batch_selection.model_dump() if request.batch_selection else None
+            can_split = (request.workspace_routing and not is_proactive and session_id is None and not request.images
+                         and not selection and not request.draft_base and not request.answer_to and wechat_generation is None)
+            if batch and not can_split:
+                raise StateConflict('请在总会话中重新选择要处理的工作。')
+            if can_split and not batch:
+                with store.session() as db:
+                    group = work_items.batch_plan(db, proactive._current(db), request.prompt)
+                if group:
+                    return {'work_question': group}
+            if not batch and not selection and not is_proactive and request.answer_to is None:
                 with store.session() as db:
                     plan = work_items.recall_plan(db, session_id or proactive._current(db), request.prompt,
                                                   shared=session_id is not None)
@@ -4486,7 +4497,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
-                work_selection=selection, answer_to=request.answer_to)
+                work_selection=selection, answer_to=request.answer_to, batch=batch)
             work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
                                  and (model_catalog is None or choice.get('supports_tools') is not False)) else None
             hints = {}

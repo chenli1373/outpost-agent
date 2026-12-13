@@ -247,3 +247,16 @@ def select_recall(db, owner, text, selection):
     if focus(db, owner) == selection['number']:
         return []
     return [update(db, owner, 'focus', number=selection['number'])]
+
+
+def batch_plan(db, owner, text):
+    from ...domain.work_dialogue import independent_requests
+    parts = independent_requests(text)
+    if not parts:
+        return None
+    last = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+    stamp = sha256(repr(('batch', owner, last, listing(db, owner), text)).encode()).hexdigest()
+    works = [{'number': i, 'title': part, 'state': '先做这件，其余记到工作清单'}
+             for i, part in enumerate(parts, 1)]
+    works.append({'number': len(parts)+1, 'title': '按原话一起处理', 'state': '保留在同一项工作里'})
+    return {'batch': True, 'stamp': stamp, 'works': works, 'suggested': None}

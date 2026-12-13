@@ -4379,7 +4379,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             works = question['works']
                             choices = [(row['title'].translate(_TERMINAL_CONTROLS), row['state'] +
                                         (' · 推荐' if row['number'] == question['suggested'] else '')) for row in works]
-                            title = '你说的是哪件事？'
+                            title = '这几件事想先做哪一件？' if question.get('batch') else '你说的是哪件事？'
                             if styled_chat:
                                 answer = composer.ask_question(title, choices)
                             else:
@@ -4401,7 +4401,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 # A replacement follows the ordinary input path, including any further clarification.
                                 routed_input, routed_images = note, input_images
                                 continue
-                            body['work_selection'] = {'stamp': question['stamp'], 'number': works[index]['number'], 'note': note}
+                            field = 'batch_selection' if question.get('batch') else 'work_selection'
+                            body[field] = {'stamp': question['stamp'], 'number': works[index]['number'], 'note': note}
+                            if question.get('batch') and index < len(works)-1:
+                                prompt = user_input = works[index]['title']
                             if note:
                                 prompt = user_input = prompt + '\n补充要求：' + note
                             result, duration = request_daily_reply(body, queue=daily_queue)

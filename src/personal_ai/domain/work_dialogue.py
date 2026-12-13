@@ -148,3 +148,36 @@ def new_topic(text):
         title = match['title'].strip()
         if not re.match(r'这个|那个|一下|刚才|上次|之前|同一|它|这份|那份|怎么|是否|什么', title):
             return title
+
+
+# 只建议拆分边界明确的新事项。选项来自原话，依赖、共用条件和引用不推断分配。
+_BATCH_HEAD = re.compile(r'^(?:我想|我有|有|麻烦你|麻烦|请你|请|帮我|你帮我|给我|我这边|要|处理|做|安排|说|一下)*(?P<count>两|二|2|三|3|几)(?:个|件|项)(?:独立的?|分开的?|不同的?)?(?:事(?:情)?|任务|工作|要求)[：:，,。\n ]+')
+_BATCH_SEPARATOR = re.compile(r'(?:[；;。\n，,]\s*(?:另外(?:一件事)?|还有(?:一件事)?|再帮我|第二(?:件事?|项|个)?|第三(?:件事?|项|个)?|二是|三是|[23][.、）)])\s*[，,、：:]?\s*|[；;\n]\s*)')
+
+
+def independent_requests(text):
+    text = text.strip()
+    if not 8 <= len(text) <= 600 or re.search(r'[@/`]|如果|假如|比如|举例|能不能|要不要|可不可以|[？?]|这两|这三|这几|上述|以上|都|均需|同样|一样|每(?:件|项|个)|共同|分别用|据此|用它|把它|用刚才|再把|按前|前者|后者|再根据|按这个|按这个结果|统一|基于|根据前|完成后|之后再|然后|接着|前一|上面|其中|不要拆|别拆|一起处理', text):
+        return ()
+    head = _BATCH_HEAD.match(text)
+    if not head and not re.search(r'[，,；;。]\s*(?:另外|还有一件事|再帮我)', text):
+        return ()
+    body = text[head.end():] if head else text
+    body = re.sub(r'^(?:第一(?:件事?|项|个)?|一是|1[.、）)])\s*[，,、：:]?\s*', '', body)
+    parts = tuple(part.strip(' 。；;\n') for part in _BATCH_SEPARATOR.split(body.rstrip('。；;\n')))
+    if head and head['count'] != '几' and len(parts) != (2 if head['count'] in '两二2' else 3):
+        return ()
+    if len(parts) not in (2, 3) or any(not 3 <= len(part) <= 120 for part in parts):
+        return ()
+    if any(not re.match(r'^(?:请|你|帮我|麻烦|给我|我想|再|也|顺便)*(?:写|整理|准备|查|做|规划|安排|制作|起草|分析|拟|列|核对|帮|设计|想|翻译|总结|算)', part) for part in parts):
+        return ()
+    return parts if len(set(parts)) == len(parts) else ()
+
+
+def chat_only(text):
+    """明确限定为聊天且不需要外部资料时，不向模型开放交办入口。"""
+    request = re.sub(r'(?:不要|不必|不用|无需|别)(?:生成|保存|创建|写入|导出)(?:成)?文件', '', text)
+    if re.search(r'@|https?://|文件|目录|附件|文档|读取|读一下|搜索|查一下|搜一下|上网|联网|网页|链接|保存|导出|\.\w{2,5}\b', request):
+        return False
+    return bool(re.search(r'(?<!不)(?<!不要)(?<!不能)(?<!别)(?:只|仅)(?:需要|需|要|给我|给|写|输出|回复|返回)?'
+                          r'(?:正文|文字|文本|讨论|聊聊|在(?:这里|这儿|聊天(?:里|中|窗口)?|对话(?:里|中)?)回复|在聊天(?:里|中)写)', request))

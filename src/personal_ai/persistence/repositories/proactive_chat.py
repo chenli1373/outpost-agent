@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 import json
 import random
+import re
 import time
 
 from ...domain.questions import model_question
@@ -169,7 +170,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
     def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
-                      create_proactive_session=False, session_id=None, work_selection=None, answer_to=None):
+                      create_proactive_session=False, session_id=None, work_selection=None, answer_to=None, batch=None):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -191,6 +192,29 @@ class ProactiveChatRecords(WorkContext):
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
                 changes = []
+                if batch:
+                    plan = work_items.batch_plan(db, self._current(db), content)
+                    if not plan or plan['stamp'] != batch['stamp'] or not 1 <= batch['number'] <= len(plan['works']):
+                        raise StateConflict('会话或工作清单已变化，请再发一次原话。')
+                    if batch['number'] < len(plan['works']):
+                        owner = self._active_session(db)
+                        chosen = plan['works'][batch['number']-1]
+                        requests = [part for part in plan['works'][:-1] if part != chosen] + [chosen]
+                        for part in requests:
+                            title = re.split(r'[，,。\n]', part['title'], 1)[0][:32] or part['title'][:32]
+                            if db.execute('SELECT 1 FROM daily_work_items WHERE owner=? AND title=?', (owner, title)).fetchone():
+                                title += f"（{row['last_message_id'] + len(changes) + 1}）"
+                            item = work_items.update(db, owner, 'start', title)
+                            text = part['title']
+                            if part == chosen and batch['note'].strip():
+                                text += '\n补充要求：' + batch['note'].strip()
+                            self._append_message(db, 'user', 'user', text, now.isoformat(), work_number=item['number'])
+                            if part != chosen:
+                                item = work_items.update(db, owner, 'hold', '\n待处理', number=item['number'])
+                            changes.append(item)
+                        return changes
+                    if batch['note'].strip():
+                        content += '\n补充要求：' + batch['note'].strip()
                 if answer_to is not None:
                     owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
                     self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
@@ -262,7 +286,7 @@ class ProactiveChatRecords(WorkContext):
                 raise KeyError(through)
 
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
-                        session_id=None, work_changes=None, work_selection=None):
+                        session_id=None, work_changes=None, work_selection=None, work_number=None):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
             self.require_daily_session(session_id, db=db)
@@ -276,7 +300,10 @@ class ProactiveChatRecords(WorkContext):
             VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
         if not proactive_session:
             db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message_id, classify(role, content)))
-        if local_chat:
+        if local_chat and work_number is not None:
+            db.execute('INSERT INTO daily_work_members VALUES (?,?)', (message_id, work_number))
+            work_dreams.touch(db, session_id, work_number)
+        elif local_chat:
             changes = work_items.attach(db, session_id, message_id, role, content, work_selection)
             if number := work_items.focus(db, session_id):
                 work_dreams.touch(db, session_id, number)
