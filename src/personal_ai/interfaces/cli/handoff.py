@@ -49,6 +49,15 @@ def _display_works(display, works):
 
 def handoff_intent(prompt):
     text = re.sub(r'^(?:请|麻烦|帮我|我们|那就)+', '', prompt.strip().rstrip('。！!'))
+    for action, expressions in {
+        'dream_on': ('开启空闲整理', '打开自动整理', '空闲时帮我整理工作摘要', '开启自动整理工作摘要', '有空就帮我整理工作进度'),
+        'dream_off': ('关闭空闲整理', '关闭自动整理', '不要自动整理工作摘要', '停止自动整理工作摘要'),
+        'dream_status': ('查看空闲整理', '查看整理状态', '工作摘要整理好了吗', '查看自动整理状态'),
+        'dream_retry': ('现在整理工作摘要', '整理一下工作摘要', '重新整理工作摘要', '现在整理一下工作进度'),
+        'dream_undo': ('撤销上次整理', '撤销上次工作摘要', '回退工作摘要'),
+    }.items():
+        if text.rstrip('？?') in expressions:
+            return action, {}
     if turn := parse_turn(prompt.strip()):
         if turn.has_request and turn.mode != 'known':
             return None
@@ -80,8 +89,45 @@ def handoff_intent(prompt):
         return 'show', {'text': match[1]}
 
 
+def _dream_control(api, action, display, confirm):
+    def request(name, **fields):
+        return api('/daily-chat/dreaming', method='POST', body={'action': name, **fields})
+
+    if action == 'dream_on':
+        state = request('dream_status')
+        display(f"空闲 5 分钟后，{state['model']} 会分项整理本会话及接续会话中的工作对话，包括已有记录和归档工作。")
+        display('只发送工作文字，不附带图片、文件或工具权限。每批占用一次共享自动额度，关闭时清除本会话的模型摘要。')
+        if not confirm('输入“确认”开启，回车取消 › '):
+            return
+        state = request(action, confirmation=state['confirmation'])
+    else:
+        state = request(action)
+    if not state['enabled']:
+        display('空闲整理已关闭，仍可查看本地工作摘要。说“开启空闲整理”可以启用。')
+        return
+    if not state['matches']:
+        display('模型已切换，整理暂停。请重新说“开启空闲整理”确认。')
+        return
+    if action == 'dream_undo':
+        display('已撤销上次整理。原话仍保留，有新消息后再整理。')
+    budget = state['budget']
+    display(f"空闲整理已开启 · 今日自动额度已用 {budget['used']}/{budget['limit'] or 0} 次")
+    if not budget['limit']:
+        display('还没有可用额度。可以说“把每天的自动任务额度设为 5 次”。')
+    elif budget['used'] >= budget['limit']:
+        display('今天的自动额度已用完，等额度恢复后再整理。')
+    labels = {'done': '已处理', 'pending': '等待空闲', 'requested': '已排队，等手头的事忙完就整理',
+              'paused': '已回退', 'failed': '未能整理，可说“重新整理工作摘要”',
+              'model_changed': '模型已变化，请重新开启', 'oversize': '单条内容过长，保留原记录'}
+    for row in state['queue']:
+        display(f"  {row['title']} · {labels[row['status']]}")
+    display('说“查看工作摘要”核对结果，或说“关闭空闲整理”。')
+
+
 def handle_handoff(api, intent, *, display, choose, confirm):
     action, params = intent
+    if action.startswith('dream_'):
+        return _dream_control(api, action, display, confirm)
     if action in ('current', 'previous', 'choose'):
         options = api('/daily-chat/work-options?' + urlencode(params))
         others = options['others']
@@ -114,7 +160,16 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         if not result['summary']:
             display('暂时没有提取到明确的目标或进度。可以说“查看工作记录”回顾原话。')
             return
-        for fact in result['summary']:
+        snapshot = result.get('snapshot')
+        if snapshot:
+            display(f"后台整理第 {snapshot['version']} 版 · 截至记录 #{snapshot['through']} · 可说“撤销上次整理”")
+        else:
+            display('本地摘要 · 可说“开启空闲整理”让模型在空闲时梳理进度。')
+        for index, fact in enumerate(result['summary']):
+            if snapshot and index == len(snapshot['facts']):
+                display('整理后新增 · 以这里的最新要求为准')
+            if proposal := fact.get('proposal'):
+                display(f"  对应方案 · {proposal['text']}  #{proposal['id']}")
             display(f"  {fact['section']} · {fact['text']}  #{fact['id']}")
         number = result['summary'][-1]['id']
         display(f'可说“查看原文 {number}”或“更正工作记录 {number} …”。')
@@ -136,6 +191,10 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         else:
             display('可以直接继续。说“这个做完了”可归档。')
     elif action == 'inspect_item' and result['items']:
+        if snapshot := result.get('snapshot'):
+            display(f"归档摘要 · 截至记录 #{snapshot['through']}")
+            for fact in snapshot['facts']:
+                display(f"  {fact['section']} · {fact['text']}  #{fact['id']}")
         for entry in result['items']:
             display(f"记录 #{entry['id']} · {entry['kind']}\n  {entry['text']}")
         example = result['items'][0]['id']
@@ -152,19 +211,23 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         display(f"已在新会话接续总会话 #{selected['id']}")
         items = result['items']
         if summary := result.get('summary'):
+            if snapshot := result.get('snapshot'):
+                # 尚未整理的更新可能已解决旧版待办，预览优先显示新增内容。
+                summary = summary[len(snapshot['facts']):] or summary
+                display('已沿用空闲整理设置。说“关闭空闲整理”可停用。')
             latest = {fact['section']: fact for fact in summary}
             labels = ('目标', '未解决', '下一步') if latest.keys() & {'目标', '未解决', '下一步'} else tuple(latest)[-2:]
             for label in labels:
                 if label in latest:
                     display(f"  {label} · {latest[label]['text']}")
-            display('可以直接继续，或说“查看工作摘要”核对进度和要求。旧授权不会转移。')
+            display('可以直接继续，或说“查看工作摘要”核对进度和要求。旧工具授权不会转移。')
             return True
         recent = [item for item in items if item['kind'] in ('用户变更', '用户更正', '目标与进度', '任务状态')]
         if items and (not recent or items[-1] != recent[-1]):
             recent.append(items[-1])
         for entry in recent[-3:]:
             display(f"  {entry['kind']} · {' '.join(entry['text'].split())[:120]}")
-        display('可以直接继续，或说“查看交接记录”。旧授权不会转移。')
+        display('可以直接继续，或说“查看交接记录”。旧工具授权不会转移。')
         return True
     elif not result['items'] and params.get('text'):
         display('没找到匹配的工作记录，可以换一个关键词。')

@@ -1,0 +1,183 @@
+"""按总会话和工作事项保存空闲整理进度。版本只是可丢弃的派生数据。"""
+from datetime import datetime
+from hashlib import sha256
+
+import json
+from uuid import uuid4
+
+from ..database import StateConflict
+from . import work_items
+
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS daily_dream_policy (
+    owner INTEGER PRIMARY KEY REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+    identity TEXT NOT NULL, idle INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daily_dream_queue (
+    owner INTEGER, number INTEGER, stamp TEXT NOT NULL, status TEXT NOT NULL,
+    updated REAL NOT NULL, PRIMARY KEY(owner,number),
+    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS daily_dream_versions (
+    owner INTEGER, number INTEGER, version INTEGER, through INTEGER NOT NULL,
+    facts TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(owner,number,version),
+    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS dream_source_removed AFTER DELETE ON daily_work_sources BEGIN
+    DELETE FROM daily_dream_versions WHERE owner=OLD.owner;
+    UPDATE daily_dream_queue SET stamp=hex(randomblob(16)),status='pending' WHERE owner=OLD.owner;
+END;
+'''
+
+
+def latest(db, owner, number):
+    if not number:
+        return None
+    row = db.execute('''SELECT version,through,facts,created FROM daily_dream_versions
+        WHERE owner=? AND number=? ORDER BY version DESC LIMIT 1''', (owner, number)).fetchone()
+    if row:
+        return dict(row) | {'facts': json.loads(row['facts'])}
+
+
+def touch(db, owner, number, *, invalidate=False):
+    if invalidate:
+        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=?', (owner, number))
+    db.execute('''INSERT OR REPLACE INTO daily_dream_queue
+        SELECT owner,?,?,'pending',unixepoch() FROM daily_dream_policy WHERE owner=?''',
+               (number, uuid4().hex, owner))
+
+
+def inherit(db, owner, source):
+    for table, fields in (('daily_dream_policy', 'identity,idle'),
+                          ('daily_dream_versions', 'number,version,through,facts,created'),
+                          ('daily_dream_queue', 'number,hex(randomblob(16)),status,updated')):
+        db.execute(f'INSERT INTO {table} SELECT ?,{fields} FROM {table} WHERE owner=?', (owner, source))
+
+
+def manage(records, action, model, identity, confirmation, idle=300):
+    with records.store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        owner = records._current(db)
+        token = sha256(f'{owner}:{identity}'.encode()).hexdigest()
+        if action == 'dream_on':
+            if confirmation != token:
+                raise StateConflict('会话或模型已切换，请重新确认。')
+            owner = records._active_session(db)
+        result = control(db, owner, work_items.focus(db, owner), action, identity, idle)
+        return dict(result, model=model, confirmation=token, budget=records.store.daily_budget(db))
+
+
+def control(db, owner, number, action, identity, idle):
+    policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
+    if action == 'dream_on':
+        if policy and policy['identity'] != identity:
+            db.execute('DELETE FROM daily_dream_versions WHERE owner=?', (owner,))
+        db.execute('INSERT OR REPLACE INTO daily_dream_policy VALUES (?,?,?)', (owner, identity, idle))
+        for row in db.execute('SELECT number FROM daily_work_items WHERE owner=?', (owner,)):
+            touch(db, owner, row[0])
+    elif action == 'dream_off':
+        db.execute('DELETE FROM daily_dream_versions WHERE owner=?', (owner,))
+        db.execute('DELETE FROM daily_dream_policy WHERE owner=?', (owner,))
+        db.execute('DELETE FROM daily_dream_queue WHERE owner=?', (owner,))
+    elif action == 'dream_retry':
+        if not policy or identity != policy['identity'] or not number:
+            raise StateConflict('请先选择工作并为当前模型开启空闲整理。')
+        touch(db, owner, number)
+        db.execute("UPDATE daily_dream_queue SET status='requested' WHERE owner=? AND number=?", (owner, number))
+    elif action == 'dream_undo':
+        previous = latest(db, owner, number)
+        if not previous:
+            raise StateConflict('当前工作没有可回退的模型摘要。')
+        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version=?',
+                   (owner, number, previous['version']))
+        db.execute("UPDATE daily_dream_queue SET status='paused', stamp=? WHERE owner=? AND number=?",
+                   (uuid4().hex, owner, number))
+    policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
+    rows = db.execute('''SELECT i.title,q.number,q.status FROM daily_dream_queue q
+        JOIN daily_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
+    return {'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
+            'idle': policy['idle'] if policy else idle, 'queue': [dict(r) for r in rows],
+            'snapshot': latest(db, owner, number)}
+
+
+def _messages(db, owner, number, after):
+    return db.execute('''WITH scope(origin,through) AS (
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT m.id,CASE WHEN c.replacement IS NULL THEN m.role ELSE 'user' END role,
+            coalesce(c.replacement,substr(m.content,coalesce(seg.start,0)+1)) AS text
+        FROM daily_work_members w JOIN daily_chat_messages m ON m.id=w.message
+        JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
+        LEFT JOIN daily_work_segments seg ON seg.message=m.id
+        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+        WHERE w.number=? AND m.id>? AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
+        ORDER BY m.id LIMIT 25''', (owner, owner, owner, number, after))
+
+
+def next_batch(records):
+    with records.store.session() as db:
+        owner = records._current(db)
+        policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
+        if not policy:
+            return
+        state = db.execute('SELECT activity_revision,activity_at FROM proactive_chat_state WHERE id=1').fetchone()
+        now = records.clock().timestamp()
+        last = datetime.fromisoformat(state['activity_at']).timestamp() if state['activity_at'] else 0
+        cutoff = now - policy['idle']
+        budget = records.store.daily_budget(db)
+        if budget['used'] >= (budget['limit'] or 0):
+            return
+        row = db.execute('''SELECT q.*,i.state,i.title FROM daily_dream_queue q JOIN daily_work_items i USING(owner,number)
+            WHERE q.owner=? AND (q.status='requested' OR (q.status='pending' AND q.updated<=? AND ?<=?))
+            ORDER BY q.status='requested' DESC,i.state='当前' DESC,q.updated,i.revision DESC LIMIT 1''',
+                         (owner, cutoff, last, cutoff)).fetchone()
+        if not row:
+            return
+        previous = latest(db, owner, row['number'])
+        after = previous['through'] if previous else 0
+        messages, size = [], 0
+        for message in _messages(db, owner, row['number'], after):
+            size += len(message['text'])
+            if size > 10000 or len(messages) >= 24:
+                break
+            messages.append(dict(message))
+        else:
+            message = None
+        if not messages or (not message and not any(m['role']=='user' for m in messages)):
+            db.execute('UPDATE daily_dream_queue SET status=? WHERE stamp=?',
+                       ('oversize' if message else 'done', row['stamp']))
+            return
+        # 用户对上批最后一条建议的简短确认需要保留建议原文。
+        if after and messages[0]['role'] == 'user':
+            prior = _messages(db, owner, row['number'], after-1).fetchone()
+            if prior and prior['id'] == after and prior['role'] == 'assistant' and len(prior['text']) <= 2000:
+                messages.insert(0, dict(prior))
+        return dict(row) | {'identity': policy['identity'], 'activity': state['activity_revision'],
+                            'messages': messages, 'previous': previous, 'more': message is not None}
+
+
+def check(db, job):
+    if not db.execute('''SELECT 1 FROM daily_dream_queue q JOIN daily_dream_policy p USING(owner)
+        JOIN proactive_chat_state s ON s.session_id=q.owner AND s.id=1
+        WHERE q.owner=? AND q.number=? AND q.stamp=? AND q.status IN ('pending','requested') AND p.identity=?
+        AND s.activity_revision=?''', (job['owner'], job['number'], job['stamp'], job['identity'], job['activity'])).fetchone():
+        raise StateConflict('空闲整理依据已变更')
+
+
+def save(store, job, facts):
+    with store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        check(db, job)
+        version = (job['previous'] or {}).get('version', 0) + 1
+        pair = job['owner'], job['number']
+        db.execute('''INSERT INTO daily_dream_versions(owner,number,version,through,facts) VALUES (?,?,?,?,?)''',
+                   (*pair, version, job['messages'][-1]['id'], json.dumps(facts, ensure_ascii=False)))
+        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version<=?', (*pair, version-3))
+        db.execute("UPDATE daily_dream_queue SET status=?,stamp=? WHERE stamp=?",
+                   ('pending' if job['more'] else 'done', uuid4().hex, job['stamp']))
+
+
+def defer(store, job, status):
+    with store.session() as db:
+        db.execute('UPDATE daily_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?', (status, job['stamp']))

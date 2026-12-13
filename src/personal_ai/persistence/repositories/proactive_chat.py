@@ -7,7 +7,7 @@ import random
 import time
 
 from ..database import StateConflict
-from . import work_items
+from . import work_dreams, work_items
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -18,7 +18,7 @@ class ProactiveChatRecords(WorkContext):
         self.interval = interval or random.uniform
         self._last_tick = None
         with store.session() as db:
-            db.executescript(work_items.SCHEMA + SCHEMA + '''
+            db.executescript(work_items.SCHEMA + SCHEMA + work_dreams.SCHEMA + '''
                 CREATE TABLE IF NOT EXISTS proactive_chat_state (
                     id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL DEFAULT 0,
                     paused INTEGER NOT NULL DEFAULT 0, last_user_at TEXT, next_due_at TEXT,
@@ -249,6 +249,8 @@ class ProactiveChatRecords(WorkContext):
             db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message_id, classify(role, content)))
         if local_chat:
             changes = work_items.attach(db, session_id, message_id, role, content)
+            if number := work_items.focus(db, session_id):
+                work_dreams.touch(db, session_id, number)
             if work_changes is not None:
                 work_changes.extend(changes)
         return message_id

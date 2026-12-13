@@ -8,7 +8,7 @@ import re
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
 from ..database import StateConflict
-from . import work_items
+from . import work_dreams, work_items
 
 
 SCHEMA = '''
@@ -72,7 +72,7 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, query='', exact=None, search=False, item_number=None, summary=None):
+    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None):
         if not owner:
             return []
         if item_number is None and not exact and not search:
@@ -85,9 +85,9 @@ class WorkContext:
             LEFT JOIN daily_work_members w ON w.message=m.id
             LEFT JOIN daily_work_index i ON i.message=m.id
             LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
-            WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<?
+            WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
               AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
-            ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1))
+            ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1, after))
         items = []
         terms = _terms(query[:200])
         for row in rows:
@@ -141,7 +141,7 @@ class WorkContext:
         return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
                 for ref in refs for item in self._entries(db, owner, exact=ref[0])]
 
-    def conversation_context(self, history):
+    def conversation_context(self, history, *, identity=None):
         with self.store.session() as db:
             owner = self._current(db)
             # 对长对话保留最近完整轮次，更早部分按原文引用和相关性筛选。
@@ -157,12 +157,28 @@ class WorkContext:
                        for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
                       for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
+            snapshot = None
+            if current and db.execute('SELECT 1 FROM daily_dream_policy WHERE owner=? AND identity=?',
+                                      (owner, identity)).fetchone():
+                snapshot = work_dreams.latest(db, owner, current)
+            through = snapshot['through'] if snapshot else 0
+            if snapshot:
+                recent = [row for row in recent if row['id'] > through or row['source'] == 'work_receipt'
+                          or row in recent[-3:]]
             summary = WorkSummary() if current else None
-            earlier = self._entries(db, owner, before=history[0]['id'], query=history[-1]['content'], summary=summary)
+            earlier = self._entries(db, owner, before=history[0]['id'], after=through,
+                                    query=history[-1]['content'], summary=summary)
+            if snapshot:
+                # 跨批次的简短选择可能指向上一批末尾的方案，整理失败时同样需要这段原话。
+                if through < history[0]['id']:
+                    boundary = self._entries(db, owner, exact=through)
+                    if boundary and boundary[0]['kind'] == '助手回复':
+                        earlier.insert(0, dict(boundary[0], text=boundary[0]['text'][:2000]))
+                earlier.append({'历史工作摘要': snapshot['facts'], '截至消息': through})
             # 短对话已完整提供。交接或长对话时，再补充筛选之前提取的重要约束和进度。
             if summary and (earlier or len(recent) > 16):
                 for row in recent[:-1]:
-                    if row['role'] == 'user':
+                    if row['role'] == 'user' and row['id'] > through:
                         summary.add(row['id'], row['content'])
                 if facts := summary.rows(include_revoked=True):
                     earlier.append({'当前工作摘要': facts})
@@ -174,6 +190,17 @@ class WorkContext:
             if overview:
                 earlier.append({'未完成工作': overview, '当前事项编号': current or None})
             return recent, earlier
+
+    def _summary(self, db, owner, number):
+        snapshot = work_dreams.latest(db, owner, number)
+        summary = WorkSummary()
+        through = snapshot['through'] if snapshot else 0
+        entries = self._entries(db, owner, item_number=number, after=through, summary=summary)
+        if not snapshot:
+            return {'summary': summary.rows()}
+        delta = summary.rows() or [{'section': '新增原话', 'id': row['id'], 'text': row['text']}
+                                   for row in entries if row['kind'].startswith('用户')][-3:]
+        return {'snapshot': snapshot, 'summary': snapshot['facts'] + delta}
 
     def work_options(self, query=''):
         stamp = ''
@@ -220,9 +247,7 @@ class WorkContext:
                 current = work_items.focus(db, owner)
                 if not current:
                     return {'works': [], 'summary': []}
-                summary = WorkSummary()
-                self._entries(db, owner, summary=summary)
-                return {'works': work_items.listing(db, owner, limit=1), 'summary': summary.rows()}
+                return {'works': work_items.listing(db, owner, limit=1), **self._summary(db, owner, current)}
             if action in work_items.ACTIONS:
                 if action in ('overview', 'archives'):
                     return {'works': work_items.listing(db, owner, archived=action == 'archives')}
@@ -230,6 +255,7 @@ class WorkContext:
                 item = work_items.update(db, owner, action, text, number)
                 result = {'works': [item]}
                 if action == 'inspect_item':
+                    result.update(self._summary(db, owner, item['number']))
                     result['items'] = self._entries(db, owner, item_number=item['number'])
                 return result
             if action == 'continue':
@@ -250,6 +276,7 @@ class WorkContext:
                 db.execute('INSERT INTO daily_work_sources VALUES (?,?,?)', (owner, source, last))
                 db.execute('INSERT INTO daily_work_changes SELECT ?,message,replacement FROM daily_work_changes WHERE owner=?',
                            (owner, source))
+                work_dreams.inherit(db, owner, source)
                 db.execute('UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1 WHERE id=1', (owner,))
             if action in ('correct', 'remove', 'original'):
                 if not number or not self._entries(db, owner, exact=number):
@@ -261,6 +288,9 @@ class WorkContext:
                     raise StateConflict('请写明更正后的内容。')
                 db.execute('INSERT OR REPLACE INTO daily_work_changes VALUES (?,?,?)',
                            (owner, number, text.strip() if action == 'correct' else ''))
+                member = db.execute('SELECT number FROM daily_work_members WHERE message=?', (number,)).fetchone()
+                if member and db.execute('SELECT 1 FROM daily_work_items WHERE owner=? AND number=?', (owner, member[0])).fetchone():
+                    work_dreams.touch(db, owner, member[0], invalidate=True)
             if action == 'clear':
                 db.execute('''DELETE FROM daily_work_refs WHERE owner=? AND message IN
                     (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
@@ -268,9 +298,10 @@ class WorkContext:
                 db.execute('''DELETE FROM daily_work_changes WHERE owner=? AND message IN
                     (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
                 db.execute('DELETE FROM daily_work_sources WHERE owner=?', (owner,))
-            summary = WorkSummary() if action in ('continue', 'export') and work_items.focus(db, owner) else None
-            items = self._entries(db, owner, query=text, search=bool(text and action == 'show'), summary=summary)
+            current = work_items.focus(db, owner)
+            details = self._summary(db, owner, current) if action in ('continue', 'export') and current else {'summary': []}
+            items = self._entries(db, owner, query=text, search=bool(text and action == 'show'))
             if action == 'export' or action == 'show' and not text:
                 items.extend(self._references(db, owner, work_items.focus(db, owner)))
             return {'session': owner, 'works': work_items.listing(db, owner, limit=8), 'items': items,
-                    'summary': summary.rows() if summary else []}
+                    **details}

@@ -76,6 +76,8 @@ from ...application.observation_service import (
 )
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
+from ...application.work_dreams import consolidate
+from ...persistence.repositories import work_dreams
 from ...application.proactive_chat import generate_proactive_chat
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords
 from ...personalization.memory import Memory, MemoryValue
@@ -451,6 +453,11 @@ class QueuedText(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
 
 
+class DreamChange(BaseModel):
+    action: Literal['dream_on', 'dream_off', 'dream_retry', 'dream_undo', 'dream_status']
+    confirmation: str = Field(default='', max_length=64)
+
+
 class DailyWorkChange(BaseModel):
     action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
                     'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
@@ -749,6 +756,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     foreground_chat_clients = {}
     proactive = None
     chat_job = None
+    dream_job = None
     replay_monitors: set[asyncio.Task] = set()
     isolated_replays: dict[int, asyncio.Task] = {}
     intake_pause_generation = dict.fromkeys(workflows, 0)
@@ -1537,7 +1545,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             cancel_proactive_chat()
 
     async def schedule():
-        nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job
+        nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job, dream_job
         loop = asyncio.get_running_loop()
         next_scan = 0
         proactive_defer_pending = False
@@ -1694,6 +1702,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 else:
                     chat_job = asyncio.create_task(run_daily_chat())
                     chat_job.add_done_callback(lambda _: wake.set())
+            try:
+                if dream_job and dream_job.done():
+                    if not dream_job.cancelled() and dream_job.exception():
+                        logger.warning('后台工作摘要未更新')
+                    dream_job = None
+                if dream_job and dream_busy():
+                    cancel_dream()
+                if runner and not dream_job and not pending and proactive and not daily_reply_lock.locked():
+                    batch = work_dreams.next_batch(proactive)
+                    if batch and not dream_busy():
+                        dream_job = asyncio.create_task(consolidate(proactive, batch, dream_model, dream_busy, context_budget))
+                        dream_job.add_done_callback(lambda _: wake.set())
+            except OperationalError:
+                logger.warning('工作摘要队列暂不可用')
             wake_task = asyncio.create_task(wake.wait())
             delay = max(0, next_scan - loop.time())
             scan_task = asyncio.create_task(asyncio.sleep(min(delay, 1) if calendar_tasks is not None else delay))
@@ -2007,6 +2029,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if calendar_tasks is not None:
                         await calendar_tasks.close()
                     try:
+                        if dream_job is not None:
+                            cancel_dream()
+                            await asyncio.gather(dream_job, return_exceptions=True)
                         if chat_job is not None:
                             chat_job.cancel()
                             await asyncio.gather(chat_job, return_exceptions=True)
@@ -4043,6 +4068,32 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
+    def cancel_dream():
+        if dream_job and not dream_job.done() and not dream_job.cancelling():
+            dream_job.cancel()
+
+    def dream_busy():
+        return bool(daily_reply_lock.locked() or chat_job or experience_busy() or discovery.pending()
+                    or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_active_tasks()))
+
+    def dream_model():
+        selection = daily_model_choice() if model_catalog else native_selection()
+        return (*frozen_runner(selection), daily_chat_memory_identity(selection))
+
+    @app.post('/daily-chat/dreaming')
+    async def daily_dreaming(request: DreamChange):
+        if request.action == 'dream_off':
+            model = identity = ''
+        else:
+            _, model, identity = dream_model()
+            if not runner and request.action == 'dream_on':
+                raise StateConflict('请先配置聊天模型。')
+        result = work_dreams.manage(proactive, request.action, model, identity, request.confirmation)
+        if request.action != 'dream_status':
+            cancel_dream()
+            wake.set()
+        return result
+
     async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
                              session_id=None, validate_share=None):
         proactive_session = proactive_session or source == 'proactive'
@@ -4126,6 +4177,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if daily_reply_lock.locked():
             raise StateConflict('请等当前聊天回复结束后重试')
         async with daily_reply_lock:
+            cancel_dream()
             selection = None
             changed = False
             if action == 'open' and model_catalog is not None:
@@ -4164,6 +4216,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async with daily_reply_lock:
             selection = daily_model_choice(request.alias)
             proactive.set_session_model(selection)
+            cancel_dream()
             cancel_proactive_chat()
             return selection
 
@@ -4184,6 +4237,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.action == 'continue' and model_catalog is not None:
                 daily_model_choice(session_id=request.source)
             result = proactive.work_action(**request.model_dump())
+            if request.action not in ('show', 'summary', 'overview', 'archives', 'inspect_item', 'original', 'export'):
+                cancel_dream()
             if request.action != 'export':
                 return result
             if not project_archive_root or not (result['items'] or result['works']):
@@ -4202,7 +4257,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     lines.append(f"    #{work['number']} · {work['state']} · {work['title']}{note}")
             if result['summary']:
                 lines.extend(['', '## 当前工作摘要', ''])
-                for fact in result['summary']:
+                snapshot = result.get('snapshot')
+                if snapshot:
+                    lines.append(f"后台整理第 {snapshot['version']} 版，覆盖至记录 #{snapshot['through']}。以新增要求为准。")
+                for index, fact in enumerate(result['summary']):
+                    if snapshot and index == len(snapshot['facts']):
+                        lines.append('### 整理后新增')
+                    if proposal := fact.get('proposal'):
+                        lines.append(f"    对应方案 · {proposal['text']}（记录 #{proposal['id']}）")
                     lines.append(f"    {fact['section']} · {fact['text']}（记录 #{fact['id']}）")
                 lines.extend(['', '## 历史摘录（可能包含已更新的要求）'])
             for item in result['items']:
@@ -4298,6 +4360,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_daily_session(session_id)
 
         async with daily_reply_lock:
+            cancel_dream()
             is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
             if wechat_generation is not None:
                 validate_share()
