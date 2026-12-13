@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import stat
@@ -110,18 +111,9 @@ class InboxArchive:
     def expire_wechat(self, *, now=None):
         cutoff = (now or datetime.now().astimezone()) - timedelta(days=7)
         with self.store.session() as db:
-            rows = db.execute('''SELECT id,path,wechat_identity FROM inbox_materials WHERE wechat_identity IS NOT NULL
-                AND julianday(received_at)<=julianday(?)''', (cutoff.isoformat(),)).fetchall()
-            for row in rows:
-                path = Path(row['path'])
-                try:
-                    info = path.lstat()
-                    if (path.is_relative_to(self.root) and path.resolve() == path and stat.S_ISREG(info.st_mode)
-                            and row['wechat_identity'].split(':')[:2] == [str(info.st_dev), str(info.st_ino)]):
-                        path.unlink()
-                except FileNotFoundError:
-                    pass
-                db.execute('UPDATE inbox_materials SET wechat_identity=NULL WHERE id=?', (row['id'],))
+            # 入箱时 .wechat- 临时文件已清理。这里只撤销快捷回传，归档原件由用户管理。
+            db.execute("""UPDATE inbox_materials SET wechat_identity=NULL WHERE wechat_identity IS NOT NULL
+                AND julianday(received_at)<=julianday(?)""", (cutoff.isoformat(),))
 
     def wechat_copy(self, generation, name, *, max_bytes):
         self.expire_wechat()
@@ -145,6 +137,35 @@ class InboxArchive:
             raise ValueError('附件为空或超过发送上限')
         if sha256(data).hexdigest() != row['wechat_identity'].rsplit(':', 1)[1]:
             raise ValueError('Inbox 附件内容已变化')
+        return data
+
+    def for_chat(self, db, generation, *, ids=None, source=None, start=None, end=None):
+        """只列本机入箱和本次绑定的材料，不向私聊暴露目录或其他会话内容。"""
+        rows = db.execute('''SELECT id,path,name,received_at,source,deferred FROM inbox_materials
+            WHERE (source='电脑' OR instr(wechat_source,?)=1)
+            AND (? IS NULL OR source=?) AND (? IS NULL OR julianday(received_at)>=julianday(?))
+            AND (? IS NULL OR julianday(received_at)<julianday(?))
+            AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY id DESC''',
+            (generation + ':', source, source, start, start, end, end,
+             None if ids is None else 1, json.dumps(ids)))
+        for row in rows:
+            path = Path(row['path'])
+            if path.is_relative_to(self.root) and path.resolve() == path and path.is_file():
+                yield dict(row)
+
+    def document_copy(self, generation, number, name, *, max_bytes):
+        with self.store.session() as db:
+            item = next(self.for_chat(db, generation, ids=[number]), None)
+        if not item or item['name'] != name:
+            raise ValueError('收件箱材料已变化，请重新选择')
+        path = Path(item['path'])
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_bytes:
+                raise ValueError('文件为空或超过上传上限')
+            data = stream.read(max_bytes + 1)
+            if len(data) != info.st_size or not os.path.samestat(info, path.lstat()):
+                raise ValueError('收件箱材料已变化')
         return data
 
     def contains(self, path):
@@ -178,11 +199,11 @@ class InboxArchive:
 
     @staticmethod
     def _with_tasks(db, runtime, item):
-        linked = db.execute('''SELECT DISTINCT e.task_id, t.status, t.session_name, t.goal
+        linked = db.execute('''SELECT e.task_id, t.status, t.session_name, t.goal, max(e.created_at) AS handled_at
             FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
             JOIN json_each(e.detail,'$.inbox_paths') p
-            WHERE e.type='user_message' AND t.session_deleted_at IS NULL AND p.value=?
-            ORDER BY e.task_id DESC''', (item['path'],)).fetchall() if runtime is not None else []
+            WHERE e.type IN ('user_message','wechat_inbox_material') AND t.session_deleted_at IS NULL AND p.value=?
+            GROUP BY e.task_id ORDER BY handled_at DESC, e.task_id DESC''', (item['path'],)).fetchall() if runtime is not None else []
         tasks = [dict(task) | {'files': list(dict.fromkeys(runtime.project_archives(task['task_id']).values()))}
                  for task in linked]
         return {key: value for key, value in dict(item).items()

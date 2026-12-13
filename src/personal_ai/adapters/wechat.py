@@ -501,9 +501,11 @@ class ClawBot:
         _write_atomic(path, data)
         return (ImageAttachment(str(path), mime_type),)
 
-    def document_bytes(self, generation, name):
+    def document_bytes(self, generation, name, *, material_id=None):
         if self.inbox is None:
             raise ValueError('统一 Inbox 未启用')
+        if material_id is not None:
+            return self.inbox.document_copy(generation, material_id, name, max_bytes=MAX_MEDIA_BYTES)
         return self.inbox.wechat_copy(generation, name, max_bytes=MAX_MEDIA_BYTES)
 
     async def delete_document(self, item):
@@ -542,7 +544,7 @@ class ClawBot:
         key = os.getenv('DEEPSEEK_API_KEY')
         if not key:
             raise StateConflict('电脑端未配置 DeepSeek 凭据')
-        data = self.document_bytes(item['generation'], item['name'])
+        data = self.document_bytes(item['generation'], item['name'], material_id=item['material_id'])
         if sha256(data).hexdigest() != item['digest']:
             raise StateConflict('文档版本已变化')
         service = self.connector.service

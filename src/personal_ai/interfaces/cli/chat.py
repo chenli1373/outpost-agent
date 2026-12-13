@@ -2,7 +2,7 @@ from builtins import print as plain_print
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import IncompleteRead
 import json
@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from unicodedata import normalize
 from uuid import uuid4
 
+from ...application import inbox_dialogue
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
@@ -107,6 +108,10 @@ def _wechat_intent(prompt):
     text = _WECHAT_END.sub('', text)
     if text in {'解绑', '解绑一下', '取消绑定', '断开连接'}:
         return 'unbind'
+    if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
+        return 'files'
+    if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):
+        return 'files ' + ('deny' if match[1] == '拒绝' else 'approve') + ' ' + match[2]
     if '微信' not in text:
         return None
     return next((action for action, pattern in _WECHAT_INTENTS.items() if re.fullmatch(pattern, text)), None)
@@ -737,7 +742,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     next_inbox_check = 0
     last_inbox_id = 0
     inbox_question = []
+    inbox_deadline = 0
     inbox_next_page = None
+    inbox_menu = None
 
     def artifact_label(item, failures):
         location = item.get('archive_path') or item.get('file_path')
@@ -840,7 +847,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print(f'{draft} {reason}'.translate(_TERMINAL_CONTROLS))
 
     def refresh_inbox():
-        nonlocal next_inbox_check, last_inbox_id
+        nonlocal next_inbox_check, last_inbox_id, inbox_deadline
         if not unified_inbox or not watch_proactive or monotonic() < next_inbox_check:
             return
         next_inbox_check = monotonic() + 5
@@ -848,13 +855,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             items = call_api('/runtime/inbox', timeout=1)
         except (*_LOOKUP_ERRORS, HTTPError):
             return
+        pending = {item['id']: item for item in items if not item['tasks'] and not item.get('deferred')}
+        inbox_question[:] = [pending[row['id']] for row in inbox_question if row['id'] in pending]
         new = [item for item in items if item['id'] > last_inbox_id and not item['tasks'] and not item.get('deferred')]
         last_inbox_id = max((last_inbox_id, *(item['id'] for item in items)))
         if new:
-            inbox_question[:] = new
+            if monotonic() >= inbox_deadline:
+                inbox_question.clear()
+            inbox_deadline = monotonic() + 300
+            inbox_question[:0] = new
             composer.clear()
-            title = new[0]['name'] if len(new) == 1 else f'{len(new)} 份材料'
-            print(f'Inbox 收到 {title}。想怎么处理？用 /inbox 查看。'.translate(_TERMINAL_CONTROLS), flush=True)
+            title = new[0]['name'] if len(inbox_question) == 1 else f'{len(inbox_question)} 份材料'
+            print(f'收到 {title}。想怎么处理？可以说“总结一下”“先留着”或“看看收件箱”。'.translate(_TERMINAL_CONTROLS), flush=True)
 
     def on_chat_idle():
         refresh_inbox()
@@ -1123,9 +1135,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print('本任务现有工具授权也将使用更新后的截止时间。')
         for name in dict.fromkeys(references):
             print(f'  {name}'.translate(_TERMINAL_CONTROLS))
-        confirmation = ('确认读取原件并在任务产物目录交付？[y/N] '
+        confirmation = ('确认读取原件并在任务产物目录交付？输入“确认”或 y，回车取消 › '
                         if inbox_paths else '确认只读授权？[y/N] ')
-        if input(confirmation).strip().lower() != 'y':
+        if input(confirmation).strip().lower() not in ({'y', '确认', '同意', '可以'} if inbox_paths else {'y'}):
             return None
         return {'references': list(dict.fromkeys(references))} | (
             {'reference_configuration': model['configuration']} if 'configuration' in model else {}
@@ -2287,6 +2299,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     prompt = '请查看我附加的图片。'
                 if not prompt:
                     continue
+                menu, inbox_menu = inbox_menu, None
+                just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
                 if workspace_chat and (periodic := _PERIODIC_ORDER.fullmatch(prompt)):
                     count, unit, repeats = periodic.groups()
@@ -2354,6 +2368,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if command == '/wechat' or wechat_intent:
                     draft = previous_draft
                     action = wechat_intent or (args[0].strip() if args else 'status')
+                    if action.split()[:1] == ['files']:
+                        args = action.split()
+                        action = 'files'
                     endpoint = '/integrations/wechat'
                     try:
                         if action == 'bind':
@@ -2476,6 +2493,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 else:
                                     if approve:
                                         filename = candidate['name'].translate(_TERMINAL_CONTROLS)
+                                        if candidate.get('path'):
+                                            print(f"{candidate['source']} · {candidate['received_at'][:16]} · {candidate['path']}".translate(_TERMINAL_CONTROLS))
+                                        print(('问题 · ' + candidate['question']).translate(_TERMINAL_CONTROLS))
                                         print(f"将上传 {filename}（{candidate['bytes']} 字节）至 DeepSeek。"
                                               f"解析模式为 {candidate['purpose']}，页数和解析费用请以服务结果为准。"
                                               "文档问答结果将交给原会话的模型生成回复。")
@@ -2490,8 +2510,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     name = request['name'].translate(_TERMINAL_CONTROLS)
                                     question = request['question'].translate(_TERMINAL_CONTROLS)
                                     size = f"{request['bytes']} 字节" if request['bytes'] else '文件不可用'
+                                    if request.get('path'):
+                                        print(f"{request['source']} · {request['received_at'][:16]} · {request['path']}".translate(_TERMINAL_CONTROLS))
                                     print(f"#{request['input_id']} · {name} · {size} · {request['purpose']}\n  {question}")
-                                print('用 /wechat files approve 编号 批准，或用 /wechat files deny 编号 拒绝。')
+                                print('可以说“批准微信文件申请 3”或“拒绝微信文件申请 3”，请换成对应的编号。')
                             else:
                                 print('没有待确认的微信文件上传申请。')
                         elif action == 'status':
@@ -4011,18 +4033,39 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     opened_history = False
                     break
                 inbox_paths = ()
+                if inbox_next_page and prompt in {'下一页', '还有吗', '还有吗？', '看看下一页'} and menu and menu[0] == task_id and menu[1] > monotonic():
+                    command, args = '/inbox', ['next']
                 inbox_lookup = command == '/inbox'
-                explicit_inbox = bool(re.search(r'\binbox\b|收件箱|(?:今天|昨天|前天|刚才|上周).*(?:发来|发给你|放进|收到)',
-                                                prompt, re.IGNORECASE))
+                explicit_inbox = inbox_dialogue.lookup(prompt)
+                chosen_rows = None
+                if unified_inbox and menu and not input_images and menu[0] == task_id and menu[1] > monotonic():
+                    rows, original = menu[2:]
+                    picked = inbox_dialogue.choices(prompt)
+                    if picked:
+                        positions, instruction = picked
+                        if any(not 0 <= pos < len(rows) for pos in positions):
+                            inbox_menu = menu
+                            print(f'请在 1 到 {len(rows)} 之间选一份，或说“算了”。')
+                            continue
+                        chosen_rows = [rows[pos] for pos in positions]
+                        prompt = instruction or original or '看看结果'
+                        if len(positions) > 1 and inbox_dialogue.action(prompt) in {'work', 'hold'}:
+                            prompt = '这几份一起' + prompt.removeprefix('一起')
+                    elif inbox_dialogue.followup(prompt):
+                        chosen_rows = rows
+                    elif prompt in {'取消', '算了', '不用了'}:
+                        print('已收起选择，文件仍在收件箱。')
+                        continue
+                if chosen_rows:
+                    explicit_inbox = True
                 local_references = _REFERENCE.findall(prompt)
                 input_text = inbox_input_text(_REFERENCE.sub(' ', prompt))
                 names_mentioned = has_inbox_filename(input_text)
                 receipt_date = next((match for match in _INBOX_RECEIPT_DATE.finditer(input_text) if match[1]), None)
                 explicit_inbox = explicit_inbox or receipt_date is not None
                 comparing = bool(re.search(r'对比|比较|比对', input_text))
-                pending_reply = (task is None and bool(inbox_question) and bool(re.fullmatch(
-                    r'(?:请)?(?:先留着|暂不处理|(?:帮我)?(?:总结|整理|分析|汇总)(?:一下|一遍)?)(?:吧)?[。！!]?',
-                    prompt.strip())))
+                pending_reply = bool(chosen_rows or (task is None and just_received and inbox_question and not input_images
+                                      and inbox_dialogue.followup(prompt)))
                 can_find_inbox = not command.startswith('/') or command == '/work'
                 # A filename on its own belongs to the project when working in a task.
                 filename_lookup = task is None and names_mentioned and not _REFERENCE.search(prompt)
@@ -4032,44 +4075,52 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('当前没有更多 Inbox 材料。')
                         continue
                     filters = {}
+                    date_label = receipt_date[1] if receipt_date else ''
                     if not inbox_lookup and not pending_reply:
-                        source = re.search(r'(微信|电脑)(?:上|里|发|传|投放|端|放进)', prompt)
-                        if source:
-                            filters['source'] = source[1]
-                        today = datetime.now().astimezone().date()
-                        date_label = receipt_date[1] if receipt_date else ''
-                        if not date_label and not names_mentioned:
-                            date_label = next((word for word in ('上周', '今天', '昨天', '前天') if word in prompt), '')
-                        if date_label:
-                            if date_label == '上周':
-                                day, length = today - timedelta(days=today.weekday() + 7), 7
-                            else:
-                                day, length = today - timedelta(days={'今天': 0, '昨天': 1, '前天': 2}[date_label]), 1
-                            filters['start'] = datetime.combine(day, time.min).astimezone().isoformat()
-                            filters['end'] = datetime.combine(day + timedelta(days=length), time.min).astimezone().isoformat()
-                        if receipt_date and names_mentioned:
-                            input_text = input_text[:receipt_date.start()] + ' ' + input_text[receipt_date.end():]
-                    queries = [args[0]] if inbox_lookup and args else ['']
-                    page_requests = [filters | ({'query': query} if query else {}) for query in dict.fromkeys(queries)]
+                        if names_mentioned:
+                            # “上周周报.md”中的“上周”是文件名。只使用明确的收件日期。
+                            filters = inbox_dialogue.filters(date_label)
+                            source = re.search(r'(微信|电脑)(?:上|里|发|传|投放|端|放进)', prompt)
+                            if source:
+                                filters['source'] = source[1]
+                            if receipt_date:
+                                input_text = input_text[:receipt_date.start()] + ' ' + input_text[receipt_date.end():]
+                        else:
+                            filters = inbox_dialogue.filters(prompt)
+                    search = '' if inbox_lookup else prompt
                     if next_page:
-                        page_requests = inbox_next_page
+                        filters, search = inbox_next_page
+                    elif inbox_lookup and args:
+                        filters['query'] = args[0]
                     mentioned = []
                     try:
-                        found = {}
-                        following = []
+                        following = None
                         if pending_reply:
-                            items = list(inbox_question)
+                            items = list(chosen_rows or inbox_question)
+                            if not chosen_rows:
+                                active = {row['id'] for row in call_api('/runtime/inbox')
+                                          if not row['tasks'] and not row.get('deferred')}
+                                if any(row['id'] not in active for row in items):
+                                    print('待处理文件已变化，请说“看看收件箱”重新选择。')
+                                    inbox_question.clear()
+                                    continue
                         elif names_mentioned and not inbox_lookup:
                             mentioned = call_api('/runtime/inbox/mentions', method='POST', body={'text': input_text, **filters})
                             items = [item for entry in mentioned for item in entry['items']]
                         else:
-                            for page in page_requests:
+                            items = []
+                            page = filters
+                            while True:
                                 endpoint = '/runtime/inbox' + ('?' + urlencode(page) if page else '')
                                 batch = call_api(endpoint)
-                                found.update((item['id'], item) for item in batch)
-                                if len(batch) == 100:
-                                    following.append(page | {'before': batch[-1]['id']})
-                            items = sorted(found.values(), key=lambda item: item['id'], reverse=True)
+                                items.extend(inbox_dialogue.narrow(search, batch) if search else batch)
+                                if len(items) > 100:
+                                    items = items[:100]
+                                    following = (filters | {'before': items[-1]['id']}, search)
+                                    break
+                                if len(batch) < 100 or batch[-1]['id'] == page.get('before'):
+                                    break
+                                page = filters | {'before': batch[-1]['id']}
                     except (*_LOOKUP_ERRORS, HTTPError):
                         if inbox_lookup or explicit_inbox or pending_reply:
                             print_error('暂时无法查看 Inbox，原输入已保留。')
@@ -4086,40 +4137,52 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             else:
                                 print(f'还缺 {names}。请告诉我文件在哪，或放进 Inbox 后重试。')
                             continue
-                    if comparing and (explicit_inbox or explicit_files) and len(mentioned) + len(local_references) < 2:
+                    if comparing and (explicit_inbox or explicit_files) and len(mentioned or items) + len(local_references) < 2:
                         print('请指出要对比的两份材料。')
                         continue
                     if not items and (inbox_lookup or explicit_inbox):
                         inbox_next_page = None
-                        print('Inbox 没有匹配的材料。')
+                        print('没找到符合条件的文件。可以说“看看收件箱”，或告诉我文件名、日期和来源。')
                         continue
                     if items:
-                        action = bool(re.search(r'整理|归纳|总结|生成|提取|写|分析|汇总|转换|翻译|对比|比较|比对|核对|执行', prompt))
-                        show_only = inbox_lookup or bool(re.search(
-                            r'处理完了吗|还没处理|处理了吗|结果在哪|有什么文件', prompt)) or (
-                                not action and (bool(re.search(r'^(?:请)?(?:找|查看|列出|打开|看看)', prompt))
-                                                or bool(filters) and prompt.rstrip('。？?').endswith(('文件', '材料'))))
-                        if show_only:
+                        intent = 'show' if inbox_lookup else inbox_dialogue.action(prompt)
+                        multiple = bool(re.search(r'全部|这几份|这几个|一起|都(?:用|处理|整理|总结|分析|留|先)|合并', prompt))
+                        if intent == 'hold' and pending_reply and not chosen_rows:
+                            multiple = True
+                        ambiguous = len(items) > 1 and not multiple and not explicit_files
+                        if intent in {'show', 'history'} or ambiguous:
                             inbox_next_page = following or None
-                            for item in items:
-                                print(f"#{item['id']}  {item['name']} · {item['source']} · {item['received_at'][:16]}\n{item['path']}"
+                            inbox_menu = (task_id, monotonic() + 300, items, prompt if intent in {'work', 'hold'} else '')
+                            if ambiguous and intent in {'work', 'hold'}:
+                                print('找到几份可能的材料，你指哪一份？')
+                            for index, item in enumerate(items, 1):
+                                stamp = item['received_at'][:16].replace('T', ' ')
+                                print(f"{index}. {item['name']} · {item['source']} · {stamp}\n   {item['path']}"
                                       .translate(_TERMINAL_CONTROLS))
                                 if not item['tasks']:
-                                    print('  已收到，还未交办。')
+                                    print('  已留存，随时可以继续处理。' if item.get('deferred') else '  已收到，还未交办。')
                                 for linked in item['tasks']:
                                     files = '\n'.join(linked['files'])
                                     state = _TASK_LABELS.get(linked['status'], linked['status'])
-                                    print(f"  任务 #{linked['task_id']} · {state}（/tasks {linked['task_id']}）\n{files}"
+                                    title = linked.get('session_name') or (linked.get('goal') or '').split('\n', 1)[0][:48]
+                                    handled = (linked.get('handled_at') or '')[:16].replace('T', ' ')
+                                    if handled:
+                                        title = f'{title} · 最近交办 {handled}'
+                                    print(f"  任务 #{linked['task_id']} · {state} · {title}（/tasks {linked['task_id']}）\n{files}"
                                           .translate(_TERMINAL_CONTROLS))
                             if inbox_next_page:
-                                print('用 /inbox next 查看下一页。')
+                                print('还有更多文件，可以说“下一页”。')
+                            if len(items) == 1:
+                                print('想怎么处理？可以说“总结一下”“提取重点”或“先留着”。')
+                            else:
+                                print('可以直接说“第二个”“第一份，帮我总结一下”或“这几份先留着”。')
                             continue
-                        if not action and not re.search(r'按.*(?:要求|步骤|说明).*做|先留着|暂不处理', prompt):
-                            print('请说明要对 Inbox 材料做什么，或用 /inbox 查看文件。')
+                        if multiple and following:
+                            print('匹配文件超过一页，请加上日期或来源，缩小范围后再交办。')
                             continue
-                        if explicit_files or (len(items) > 1 and not re.search(r'全部|都(?:用|处理|整理|总结|分析|留)', prompt)):
+                        if explicit_files:
                             selected_items = {}
-                            groups = [entry['items'] for entry in mentioned] if explicit_files else [items]
+                            groups = [entry['items'] for entry in mentioned]
                             cancelled = False
                             for options in groups:
                                 if len(options) == 1:
@@ -4140,14 +4203,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 print('请选择不同的材料。')
                                 continue
                             items = list(selected_items.values())
-                        if not action and re.search(r'先留着|暂不处理', prompt):
+                        if intent == 'hold':
                             try:
                                 call_api('/runtime/inbox/defer', method='POST', body={'ids': [item['id'] for item in items]})
                             except (*_LOOKUP_ERRORS, HTTPError):
                                 print_error('暂时无法收起 Inbox 提醒。')
                             else:
                                 inbox_question[:] = [item for item in inbox_question if item not in items]
-                                print('已保留原件，之后可以用 /inbox 找到。')
+                                print('已保留原件，之后说“看看收件箱”就能找到。')
                             continue
                         inbox_paths = tuple(item['path'] for item in items)
                         if len(inbox_paths) > 16:

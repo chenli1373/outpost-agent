@@ -12,6 +12,7 @@ from typing import Protocol
 from unicodedata import normalize
 from uuid import uuid4
 
+from . import wechat_inbox
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
@@ -166,6 +167,10 @@ class WeChatConnector:
             ''')
 
             db.execute('BEGIN IMMEDIATE')
+            if 'inbox_menu' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN inbox_menu TEXT')
+            if 'material_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_document_questions)')}:
+                db.execute('ALTER TABLE wechat_document_questions ADD COLUMN material_id INTEGER')
             if 'attachment_hint' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN attachment_hint TEXT')
             if 'session_choices' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
@@ -406,6 +411,9 @@ class WeChatConnector:
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
                                ((event.intake_notice + '\n' + reason).strip(), item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
+                if (kind == 'document' and not document and not event.transcribed and not event.quotes
+                        and wechat_inbox.handle(self, db, item, attachment=name)):
+                    return WeChatReceipt(event.message_id, 'notice')
                 if document:
                     self._request_document(db, item, document[1], name, document[2])
                     return WeChatReceipt(event.message_id, 'notice')
@@ -417,7 +425,9 @@ class WeChatConnector:
                                (json.dumps(hint), item['id']))
                     example = '用 DeepSeek 看这张图：图里有什么？' if kind == 'image' else '读这份文档：总结主要结论'
                     result += f'\n5 分钟内，下一条消息可以直接说「{example}」。'
-                elif event.text.strip():
+                if not event.text.strip() and (not attachment or kind == 'document') and task_chat:
+                    result = wechat_inbox.batch_notice(self, db, item, result)
+                elif not attachment and event.text.strip():
                     result += '\n请核对附件，然后另发一条消息说明如何处理。'
                 db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (result, item['id']))
                 return WeChatReceipt(event.message_id, 'notice')
@@ -428,6 +438,8 @@ class WeChatConnector:
                 return WeChatReceipt(event.message_id, 'notice')
             if resume is not None:
                 item = resume
+            elif not event.transcribed and not event.quotes and wechat_inbox.handle(self, db, item):
+                return WeChatReceipt(event.message_id, 'notice')
             elif not event.transcribed and self._control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
             if event.quotes:
@@ -538,6 +550,20 @@ class WeChatConnector:
         if not changed:
             raise StateConflict('微信消息已处理或绑定已失效')
         if re.fullmatch(r'document:[0-9]+', item['source_id']):
+            material = db.execute('''SELECT m.path FROM wechat_document_questions d JOIN inbox_materials m
+                ON m.id=d.material_id WHERE d.input_id=? AND d.status='completed' ''',
+                (int(item['source_id'].removeprefix('document:')),)).fetchone() if self.service.inbox_archive else None
+            if not material and self.service.inbox_archive:
+                # 旧版按文件名交办只补历史关联，仍由原来的绑定及有效期检查控制读取。
+                matches = [row for row in db.execute('''SELECT m.path,d.name FROM wechat_document_questions d
+                    JOIN inbox_materials m ON instr(m.wechat_source,?)=1 AND m.wechat_identity IS NOT NULL
+                    WHERE d.input_id=? AND d.status='completed' AND d.material_id IS NULL''',
+                    (item['generation'] + ':', int(item['source_id'].removeprefix('document:'))))
+                    if Path(row['path']).name == row['name']]
+                if len(matches) == 1:
+                    material = matches[0]
+            if material:
+                self.runtime._event(db, task_id, session_id, 'wechat_inbox_material', {'inbox_paths': [material[0]]})
             db.execute("""UPDATE model_calls SET budget_owner=?,budget_bucket='runtime_session'
                 WHERE kind='wechat_document' AND owner=? AND budget_owner IS NULL""",
                 (session_id, int(item['source_id'].removeprefix('document:'))))
@@ -720,6 +746,7 @@ class WeChatConnector:
             if item['selection'].startswith('daily:'):
                 message += '\n• 打开微信任务会话（交办任务、问图或处理文档）'
             if self.documents is not None:
+                message += '\n• 看看收件箱 / 昨天电脑上放的文件 / 第二个，总结一下'
                 message += '\n• 读文档「报告.pdf」：请总结结论（上传前在电脑确认）'
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
             return True
@@ -875,16 +902,16 @@ class WeChatConnector:
         return True
 
     @staticmethod
-    def _request_document(db, item, mode, name, question):
+    def _request_document(db, item, mode, name, question, *, material_id=None):
         suffix = Path(name).suffix.lower()
         if suffix not in {'.pdf', '.docx', '.pptx', '.xlsx'} or len(question) > 4000:
             message = '请指定 Inbox 中的 PDF、DOCX、PPTX 或 XLSX，问题最长 4000 字。'
         else:
             purpose = 'user_data' if suffix == '.xlsx' else (
                 'rich_layout_recognition' if mode == '图文' or (mode is None and suffix == '.pptx') else 'text_recognition')
-            db.execute("INSERT INTO wechat_document_questions(input_id,name,purpose,question,status) VALUES (?,?,?,?,'waiting')",
-                       (item['id'], name, purpose, question))
-            message = (f"文档申请 #{item['id']} 已创建。请在电脑输入 /wechat files，核对后批准上传至 DeepSeek。"
+            db.execute("""INSERT INTO wechat_document_questions(input_id,name,purpose,question,status,material_id)
+                       VALUES (?,?,?,?,'waiting',?)""", (item['id'], name, purpose, question, material_id))
+            message = (f"文档申请 #{item['id']} 已创建。文件「{name}」，要求「{question[:100]}」。请在电脑说“查看微信文件申请”，核对后批准上传至 DeepSeek。"
                        f"\n上传后，可说「删除云文件 {item['id']}」撤下云端副本，本机附件会保留。")
         db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
 
@@ -946,10 +973,18 @@ class WeChatConnector:
         result = []
         for row in rows:
             try:
-                data = self.documents.document_bytes(row['generation'], row['name'])
+                options = {'material_id': row['material_id']} if row['material_id'] is not None else {}
+                data = self.documents.document_bytes(row['generation'], row['name'], **options)
             except (OSError, ValueError):
                 data = None
-            result.append({key: row[key] for key in ('input_id', 'name', 'purpose', 'question')} | {
+            details = {}
+            if row['material_id'] is not None:
+                with self.store.session() as db:
+                    material = db.execute('SELECT source,received_at,path FROM inbox_materials WHERE id=?',
+                                          (row['material_id'],)).fetchone()
+                if material:
+                    details = dict(material)
+            result.append({key: row[key] for key in ('input_id', 'name', 'purpose', 'question')} | details | {
                 'bytes': len(data) if data else None, 'digest': sha256(data).hexdigest() if data else None,
             })
         return result

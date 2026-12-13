@@ -690,6 +690,9 @@ class RuntimeService:
             for raw in references:
                 path = Path(raw)
                 resolved = path.resolve(strict=True)
+                if (self.inbox_archive is not None and path.is_relative_to(self.inbox_archive.root)
+                        and (path != resolved or not path.is_file() or not self.inbox_archive.contains(path))):
+                    raise ValueError
                 if (not path.is_absolute() or (not resolved.is_dir() and not resolved.is_file())
                         or bound_root is not None and not resolved.is_relative_to(bound_root)
                         and not (self.inbox_archive is not None and self.inbox_archive.contains(resolved))
