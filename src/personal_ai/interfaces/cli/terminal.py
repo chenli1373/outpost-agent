@@ -513,6 +513,7 @@ class Composer:
         self.keymap_offset = None
         self.skill_picker = False
         self.approval_url = ''
+        self.approval_search = False
         self.approval_choice = False
 
     @property
@@ -990,11 +991,12 @@ class Composer:
         self.clear()
         self.drawn_size = size
         if self.approval_url:
-            urls = self.approval_url.splitlines()
+            targets = self.approval_url.splitlines()
+            title = '允许搜索以下关键词？' if self.approval_search else f'允许读取 {len(targets)} 个公开网页？'
             self.render_choices(
-                size, f'等待授权 · 允许读取 {len(urls)} 个公开网页？',
+                size, f'等待授权 · {title}',
                 ['同意本任务联网 30 分钟', '拒绝'], int(not self.approval_choice),
-                details=[*urls, '仅限此任务读取公开 HTTP(S) 网页。'],
+                details=[*targets, '同意后，本任务可使用 DeepSeek 搜索和读取公开网页。'],
                 hint='↑↓ 选择 · Enter 确认 · Esc 拒绝', numbered=True,
             )
             return

@@ -1292,7 +1292,7 @@ class RuntimeService:
                 policy.protected_roots += (path.parent,)
         return policy
 
-    async def _request_web_approval(self, task_id, urls, tool='web_fetch', query=None):
+    async def _request_web_approval(self, task_id, urls, tool='web_fetch', query=None, *, need_content=False):
         if pending := self._web_approvals.get(task_id):
             previous = await asyncio.shield(pending[1]) if not pending[1].cancelled() else False
             return previous is True
@@ -1302,7 +1302,7 @@ class RuntimeService:
         if self.approval_reviewer and task_id in self.approval_reviewer.pending:
             self._reviewing_web.add(task_id)
             try:
-                verdict = await self.approval_reviewer.decide(task_id, urls, tool)
+                verdict = await self.approval_reviewer.decide(task_id, urls, tool, query, need_content=need_content)
             finally:
                 self._reviewing_web.discard(task_id)
             if verdict is not None:

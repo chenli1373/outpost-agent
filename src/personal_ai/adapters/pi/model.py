@@ -29,7 +29,7 @@ from ...domain.calls import (
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import RuntimeStore
-from ...policy.permissions import WEB_FETCH_ONCE, ToolDecision
+from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
 from ...runtime.office import OfficeInputs, freeze_delivery, input_name, material_paths
@@ -474,7 +474,7 @@ class PiModelAdapter:
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self._can_request_web_fetch() or self._can_request_web_search():
-            guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会先请用户确认联网授权。'
+            guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
         if ('web_fetch' in names or self._can_request_web_fetch() or
                 'web_search' in names or self._can_request_web_search()):
             guidance += (' 读到网页后，先用已取得的证据逐项核对用户要的交付。'
@@ -952,12 +952,16 @@ class PiModelAdapter:
                 except (OSError, SandboxError, TimeoutError) as error:
                     self._event('docker_sandbox_cleanup_failed', {'detail': str(error)})
             connected, approved = await self._observe_while_connected(
-                reader, self.request_web_approval(web_urls, name, arguments.get('query')))
+                reader, self.request_web_approval(web_urls, name, arguments.get('query'),
+                                                  **({'need_content': True} if arguments.get('need_content') else {})))
             if not connected or not approved:
                 self._tool_stop_reason = 'web_approval_not_granted'
                 return self._deny(call, self._tool_stop_reason)
-            if (approved == WEB_FETCH_ONCE and name == 'web_fetch' and len(web_urls) == 1
-                    and self._can_request_web_fetch()):
+            if (approved == WEB_SEARCH_ONCE and name == 'web_search'
+                    and arguments.get('need_content', False) is False and self._can_request_web_search()):
+                permission = ToolDecision(True)
+            elif (approved == WEB_FETCH_ONCE and name == 'web_fetch' and len(web_urls) == 1
+                  and self._can_request_web_fetch()):
                 permission = ToolDecision(True)
             else:
                 permission = self._permission.review(call, binding)

@@ -2537,14 +2537,24 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             project_work().cancel_schedule(task_id)
             return {'cancelled': True}
 
+        @app.get('/runtime/approval-review')
+        async def approval_review_status(task_id: int | None = None):
+            if not managed_runtime:
+                raise HTTPException(409, '此服务不支持独立审批')
+            reviewer = runtime_service.approval_reviewer
+            result = {'enabled': bool(reviewer.revision), 'search': reviewer.search, 'remaining': reviewer.remaining}
+            if task_id is not None:
+                result.update(runtime_service.runtime.approval_report(task_id))
+            return result
+
         @app.put('/runtime/approval-review')
-        async def configure_approval_review(enabled: bool):
+        async def configure_approval_review(enabled: bool, search: bool = False):
             if not managed_runtime:
                 raise HTTPException(409, '此服务不支持独立审批')
             if enabled and not os.environ.get('DEEPSEEK_API_KEY', '').strip():
                 raise HTTPException(409, '请先配置 DeepSeek 网页读取服务。未开启独立审批。')
             reviewer = runtime_service.approval_reviewer
-            return {'revision': reviewer.configure(enabled), 'remaining': reviewer.remaining}
+            return {'revision': reviewer.configure(enabled, search=search), 'remaining': reviewer.remaining}
 
         @app.get('/runtime/project-permissions')
         def get_project_permissions(project_path: str | None = None):

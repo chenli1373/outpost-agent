@@ -194,7 +194,7 @@ _COMMANDS = {
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
-    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任与交互、智能、无人值守模式，/permissions review 开启独立网页审批，review off 关闭', '/mcp': '查看已登记的本地 MCP',
+    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任与交互、智能、无人值守模式，/permissions review [search|status|off] 管理独立审批', '/mcp': '查看已登记的本地 MCP',
     '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
@@ -217,6 +217,33 @@ _COMMANDS = {
     '/fork': '将当前会话复制到后台，可加提示开始执行，用 /fork <产物编号> 打开指定回复的分支',
     '/rename': '用 /rename <名称> 重命名当前会话，无参数时从对话生成名称',
 }
+
+
+def _approval_report(status):
+    scope = '网页读取和搜索' if status['search'] else '仅网页读取'
+    if not status['enabled']:
+        print('独立审批已关闭。')
+    elif not status['remaining']:
+        print('独立审批额度已用完，后续请求转人工确认。')
+    else:
+        print(f"本次授权 · {scope} · 剩余 {status['remaining']} 次")
+    labels = {'web_fetch': '读取', 'web_search': '搜索'}
+    for tool, usage in status.get('usage', {}).items():
+        if not usage['attempted_dispatches']:
+            continue
+        tokens = usage['reported_tokens']
+        amount = '未知' if tokens is None else f"{tokens}（部分）" if usage['tokens'] is None else str(tokens)
+        elapsed = usage['elapsed_call_seconds']
+        timing = f'{elapsed:.2f} 秒' if elapsed is not None else '耗时未知'
+        print(f"当前任务 · {labels[tool]}审批 {usage['attempted_dispatches']} 次 · Token {amount} · {timing}")
+    outcomes = {'allow_once': '批准一次', 'deny': '拒绝', 'ask': '转人工', 'invalidated': '授权失效',
+                'budget': '预算不足', 'scope': '范围不符', 'context_limit': '上下文不足',
+                'unavailable': '审核不可用', 'cancelled': '已取消'}
+    for item in status.get('history', ()):
+        when = datetime.fromisoformat(item['time']).astimezone().strftime('%m-%d %H:%M:%S')
+        print(f"  {when}  {labels.get(item['tool'], '其他')}  {outcomes.get(item['outcome'], '未知')}")
+    if not status.get('history') and 'history' in status:
+        print('当前任务还没有独立审批记录。')
 
 
 def _worktree_projects(directory, *, roots=None):
@@ -1722,6 +1749,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         shown_approval = approval_id
                                         composer.clear()
                                         composer.approval_url = targets
+                                        composer.approval_search = bool(approval and approval.get('tool') == 'web_search')
                                         composer.approval_choice = False
                                         composer.keymap_offset = None
                                 elif approval and approval['id'] != shown_approval:
@@ -2828,15 +2856,23 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             result = call_api(f'/runtime/project-trust?{revoke}', method='PUT')
                             print(f"已撤销目录信任 · {result['directory']}".translate(_TERMINAL_CONTROLS))
                             continue
-                        if args and args[0] in ('review', 'review off'):
-                            enable = args[0] == 'review'
+                        if args and args[0] == 'review status':
+                            params = '?' + urlencode({'task_id': task['id']}) if task else ''
+                            _approval_report(call_api('/runtime/approval-review' + params))
+                            continue
+                        if args and args[0] in ('review', 'review search', 'review off'):
+                            enable = args[0] != 'review off'
+                            search = args[0] == 'review search'
                             if enable:
-                                print('独立审批 · 本次 CLI 的始终信任项目。仅审查你直接提交的单个公开 HTTPS 地址。')
-                                print('当前任务模型将另收本轮短文本及地址，不带历史、文件或工具。每轮最多 1 次，共 3 次，计入模型用量。')
-                                print('通过后由 DeepSeek 读取该地址一次。关闭用 /permissions review off，切换权限模式也会关闭。')
-                                if input('允许上述审批和单次读取？[y/N] ').strip().lower() != 'y':
+                                print('独立审批 · 仅本次 CLI 的始终信任项目 · 单个公开 HTTPS 地址')
+                                if search:
+                                    print('同时允许一次公开搜索，搜索词须与你本轮指定的文字完全一致，不附带正文。')
+                                    print('例如，请搜索「Python asyncio」并总结。')
+                                print('当前任务模型将另收本轮短文本及地址或关键词，不带历史、文件或工具。每轮最多 1 次，共 3 次，计入模型用量。')
+                                print('审批通过后由 DeepSeek 执行一次。用 /permissions review status 查看记录，review off 关闭。')
+                                if input('允许上述独立审批和单次联网？[y/N] ').strip().lower() != 'y':
                                     continue
-                            endpoint = '/runtime/approval-review?' + urlencode({'enabled': enable})
+                            endpoint = '/runtime/approval-review?' + urlencode({'enabled': enable, 'search': search})
                             review_revision = call_api(endpoint, method='PUT')['revision']
                             print('独立网页审批已开启，额度用完自动恢复人工审批。' if review_revision else '独立网页审批已关闭。')
                             continue

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from .project_checks import ProjectCheck, ProjectGrant
 
 WEB_FETCH_ONCE = 'web_fetch_once'
+WEB_SEARCH_ONCE = 'web_search_once'
 
 
 @dataclass(frozen=True)

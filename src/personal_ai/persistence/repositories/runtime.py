@@ -2603,6 +2603,25 @@ class RuntimeStore:
             return [dict(row) | {'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None}
                     for row in rows]
 
+    def approval_report(self, task_id):
+        """只返回审批统计和结果，不将用户请求或模型输出复制进报表。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            if db.execute('SELECT 1 FROM runtime_tasks WHERE id=?', (task_id,)).fetchone() is None:
+                raise KeyError(task_id)
+            calls = [dict(row) for row in db.execute("""
+                SELECT stage,tokens,tokens_partial,elapsed_seconds FROM model_calls
+                WHERE kind='approval_review' AND owner=?""", (task_id,))]
+            history = []
+            for row in db.execute("""
+                    SELECT created_at,detail FROM runtime_events
+                    WHERE task_id=? AND type='approval_review' ORDER BY id DESC LIMIT 10""", (task_id,)):
+                detail = json.loads(row['detail'])
+                history.append({'time': row['created_at'], 'tool': detail['tool'], 'outcome': detail['outcome']})
+        usage = {tool: self.store.call_usage([call for call in calls if call['stage'] == tool])
+                 for tool in ('web_fetch', 'web_search')}
+        return {'history': history, 'usage': usage}
+
     def script_input_snapshot(self, task_id, tool_record_id):
         with self.store.session() as db:
             row = db.execute("""SELECT i.* FROM runtime_script_inputs i
