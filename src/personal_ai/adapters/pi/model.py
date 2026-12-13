@@ -499,8 +499,10 @@ class PiModelAdapter:
         if self._policy and self._policy.office_skill and permission.skill_scripts and 'bash' in names:
             mapping = {path: '/inputs/' + input_name(i, path)
                        for i, path in enumerate(material_paths(self._policy, permission), 1)}
-            guidance += (' 本轮办公脚本在离线容器中运行。通过 bash 调用 python scripts/outpost.py 加单个 JSON 参数，'
-                         '也可运行已安装包的配套脚本。只读输入映射为 ' + json.dumps(mapping, ensure_ascii=False)
+            scope = ('已通过本地智能审批，仅允许此入口。无需再次请求脚本授权。' if permission.smart_check
+                     else '也可运行已安装包的配套脚本。')
+            guidance += (' 本轮办公脚本在离线容器中运行。通过 bash 调用 python scripts/outpost.py 加单个 JSON 参数。'
+                         + scope + '只读输入映射为 ' + json.dumps(mapping, ensure_ascii=False)
                          + '。中间文件写 /work，交付到 /outputs 的 PDF、DOCX、XLSX 会冻结为 ZIP。'
                          '只报告实际完成的检查，不能将渲染成功当作人工验版通过。')
         if shell is not None and 'bash' in names:

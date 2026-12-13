@@ -194,7 +194,7 @@ _COMMANDS = {
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
-    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '查看项目权限，切换交互审批或无人值守，或撤销目录信任', '/mcp': '查看已登记的本地 MCP',
+    '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '查看项目权限，切换交互审批、智能审批或无人值守，或撤销目录信任', '/mcp': '查看已登记的本地 MCP',
     '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
     '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
@@ -1554,7 +1554,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     query = urlencode({'project_path': directory})
                     try:
                         settings = call_api(f'/runtime/project-permissions?{query}')
-                        mode = {'interactive': '交互审批', 'unattended': '无人值守'}.get(settings.get('mode'), '未知')
+                        mode = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}.get(settings.get('mode'), '未知')
                         fields.extend([('审批模式', mode), ('目录信任', '已信任' if settings['trusted'] else '未信任')])
                     except _LOOKUP_ERRORS:
                         fields.append(('项目权限', '暂时无法查询'))
@@ -2824,10 +2824,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             result = call_api(f'/runtime/project-trust?{revoke}', method='PUT')
                             print(f"已撤销目录信任 · {result['directory']}".translate(_TERMINAL_CONTROLS))
                             continue
-                        modes = ('interactive', 'unattended')
+                        modes = ('interactive', 'unattended', 'smart')
                         if args:
                             if args[0] not in modes:
-                                print('用 /permissions interactive、/permissions unattended 或 /permissions revoke <目录>。')
+                                print('用 /permissions interactive、/permissions smart、/permissions unattended 或 /permissions revoke <目录>。')
                                 continue
                             mode = args[0]
                         else:
@@ -2835,12 +2835,27 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             title = '项目权限 · 适用于后续工作回合'
                             if query:
                                 title += ' · 已信任目录' if settings['trusted'] else ' · 目录未信任'
-                            index = permission_menu(title, ['交互审批', '无人值守'], modes.index(settings['mode']))
+                            index = permission_menu(title, ['交互审批', '无人值守', '智能审批 · 本地办公'], modes.index(settings['mode']))
                             if index is None:
                                 continue
                             mode = modes[index]
-                        call_api(f'/runtime/project-permissions?mode={mode}', method='PUT')
-                        print('后续项目工作使用' + ('无人值守。' if mode == 'unattended' else '交互审批。'))
+                        options = {'mode': mode}
+                        if mode == 'smart':
+                            profile = call_api('/runtime/office-trust')
+                            print('智能审批 · 后续显式调用的本地办公任务')
+                            for name, digest in profile['packages'].items():
+                                print(f'  ${name}  {digest[:12]}')
+                            print(f"  镜像  {profile['image'][:19]}")
+                            print('仅运行固定的断网办公入口，另存新文件。不自动联网、外发或覆盖原件。')
+                            print('新建任务最长 6 小时。@ 文件仍须确认，最长 30 分钟。任务结束即失效。')
+                            print('切换到 /permissions interactive 可关闭，已发出的操作无法撤回。')
+                            if input('信任上述版本并开启智能审批？[y/N] ').strip().lower() != 'y':
+                                continue
+                            options['fingerprint'] = profile['fingerprint']
+                        call_api('/runtime/project-permissions?' + urlencode(options), method='PUT')
+                        label = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}[mode]
+                        print('已启用本地办公智能审批。其他项目操作仍需交互审批。'
+                              if mode == 'smart' else f'后续项目工作使用{label}。')
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     except _LOOKUP_ERRORS:
@@ -3714,7 +3729,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     skill_prompt = args[0] if args else command
                     if args and choice.get('scope') in {'installed', *_SKILL_SOURCE_SCOPES}:
                         skill_prompt = raw_prompt.split(maxsplit=1)[1]
-                    references = confirm_references(skill_prompt, task, model_alias)
+                    references = confirm_references(skill_prompt, task, model_alias, project_root=directory_project)
                     if references is None:
                         draft = prompt
                         continue

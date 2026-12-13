@@ -45,10 +45,14 @@ class PermissionBroker:
     project_delivery: Path | None = field(default=None, compare=False)
     unattended: bool = field(default=False, compare=False)
     project_read_only: bool = field(default=False, compare=False)
+    smart_check: Callable[[], bool] | None = field(default=None, compare=False)
+    smart_command: Callable[[dict], bool] | None = field(default=None, compare=False)
     denied_operations: dict[tuple[str, str], None] = field(default_factory=dict, compare=False)
 
     @property
     def effective_state(self):
+        if self.state == 'authorized' and self.smart_check and not self.smart_check():
+            return 'expired'
         if self.state == 'authorized' and (
                 self.expires_at is None or self.expires_at <= datetime.now(timezone.utc)):
             return 'expired'
@@ -164,6 +168,9 @@ class PermissionBroker:
             return ToolDecision(False, 'permission_not_authorized')
         if binding.capability not in self.capabilities:
             return ToolDecision(False, 'capability_not_authorized')
+        if (binding.capability == 'shell.command' and self.smart_command is not None
+                and not self.smart_command(call.arguments)):
+            return ToolDecision(False, 'outside_smart_office_scope')
         if binding.capability == 'document.read' and (self.read_files is not None or self.read_roots):
             path = Path(call.arguments['path'])
             if not path.is_absolute():

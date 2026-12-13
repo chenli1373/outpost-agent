@@ -2538,9 +2538,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'mode': runtime_service.runtime.project_permission_mode()} | (
                 runtime_service.directory_trust(project_work().resolve(project_path)) if project_path else {})
 
+        @app.get('/runtime/office-trust')
+        def preview_office_trust():
+            from ...policy.smart import office_profile
+            try:
+                return office_profile(sandbox)
+            except (ValueError, OSError) as error:
+                raise HTTPException(422, '无法启用智能审批，请核对办公镜像和本地适配包。') from error
+
         @app.put('/runtime/project-permissions')
-        def update_project_permissions(mode: Literal['interactive', 'unattended']):
-            return {'mode': runtime_service.runtime.project_permission_mode(mode)}
+        def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
+                                       fingerprint: str | None = None):
+            profile = None
+            if mode == 'smart':
+                profile = preview_office_trust()
+                if profile['fingerprint'] != fingerprint:
+                    raise HTTPException(409, '办公环境未确认或已经变化，请重新核对。')
+            return {'mode': runtime_service.runtime.project_permission_mode(mode, profile=profile)}
 
         @app.put('/runtime/project-trust')
         def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
@@ -2709,6 +2723,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 document = skill_library.trial_document(version)
                 submit_kwargs['skill_trial'] = {'version': version, 'digest': document['digest'],
                                                'criteria': request.skill_trial_criteria}
+            if managed_runtime and request.skill_scope == 'installed' and not request.skill_trial:
+                submit_kwargs['smart_office'] = True
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'status': runtime_service.status(handle.task_id)['status'],

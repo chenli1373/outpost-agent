@@ -38,6 +38,7 @@ class RuntimeStore:
 
     def __init__(self, store: Store):
         self.store = store
+        self.office_grants = {}  # 仅限当前运行实例，服务重启后不恢复执行权。
         with store.session() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS runtime_output_continuations (
@@ -147,6 +148,11 @@ class RuntimeStore:
                     trust_token TEXT,
                     unattended INTEGER NOT NULL,
                     read_only INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_office_trust (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    profile TEXT NOT NULL,
+                    revision TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS runtime_project_permission_mode (
                     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -975,9 +981,32 @@ class RuntimeStore:
             else:
                 db.execute('DELETE FROM runtime_project_round_access WHERE task_id=?', (task_id,))
 
-    def project_permission_mode(self, mode=None):
+    def office_trust(self, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("""SELECT profile,revision FROM runtime_office_trust t
+                                JOIN runtime_project_permission_mode m ON t.id=m.id WHERE m.mode='smart'""").fetchone()
+            return json.loads(row['profile']) | {'revision': row['revision']} if row else None
+
+    def office_grant_valid(self, task_id, session_id, *, db=None):
+        grant = self.office_grants.get(task_id)
+        if not grant or grant.session_id != session_id:
+            return False
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("""SELECT t.revision FROM runtime_office_trust t
+                                JOIN runtime_project_permission_mode m ON m.id=t.id
+                                JOIN runtime_permissions p ON p.task_id=?
+                                WHERE m.mode='smart' AND p.state='authorized'""", (task_id,)).fetchone()
+            return bool(row and grant.valid(row['revision']))
+
+    def project_permission_mode(self, mode=None, *, profile=None):
         with self.store.session() as db:
             if mode is not None:
+                if mode == 'smart' and not profile:
+                    raise ValueError('启用智能审批需要确认办公环境')
+                db.execute('DELETE FROM runtime_office_trust')
+                if mode == 'smart':
+                    db.execute('INSERT INTO runtime_office_trust VALUES (1,?,hex(randomblob(16)))',
+                               (json.dumps(profile, sort_keys=True),))
                 db.execute('INSERT OR REPLACE INTO runtime_project_permission_mode VALUES (1,?)', (mode,))
                 return mode
             row = db.execute('SELECT mode FROM runtime_project_permission_mode WHERE id=1').fetchone()
@@ -1574,8 +1603,13 @@ class RuntimeStore:
                 from ...artifacts.script_outputs import capture_script_outputs
 
                 permission = self.permission_broker(call['task_id'], db=db)
-                if (permission.effective_state == 'authorized' and permission.skill_scripts
-                        and 'shell.command' in permission.capabilities):
+                if call['task_id'] in self.office_grants:
+                    approved = (permission.state == 'authorized'
+                                and self.office_grant_valid(call['task_id'], call['session_id'], db=db))
+                else:
+                    approved = (permission.effective_state == 'authorized' and permission.skill_scripts
+                                and 'shell.command' in permission.capabilities)
+                if approved:
                     raw, manifest, failure = capture_script_outputs(script_output_root)
                 else:
                     raw, manifest, failure = None, [], 'script_output_permission_inactive'
@@ -3474,6 +3508,8 @@ class RuntimeStore:
         return PermissionBroker.from_record(self.permission(task_id, db=db))
 
     def set_permission(self, task_id, broker, *, session_id=None, event_type=None, db=None):
+        if broker.smart_check is not None or broker.smart_command is not None:
+            raise StateConflict('不能保存临时办公执行权')
         now = _now()
         capabilities = sorted(broker.capabilities)
         expires_at = broker.expires_at.isoformat() if broker.expires_at else None

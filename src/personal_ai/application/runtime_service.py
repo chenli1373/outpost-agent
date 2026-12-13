@@ -148,7 +148,7 @@ class RuntimeService:
                      skill_scope=None, project_key=None, observation_scope=None, tool_call_limit=None,
                      tool_proposal_limit=None, model_call_limit=None, start_paused=False,
                      preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
-                     discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None,
+                     discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False):
         if skill_trial is not None and skill_scope != 'installed':
@@ -343,10 +343,39 @@ class RuntimeService:
                              | ({'rules_digest': skill['acceptance_rules']['digest']} if skill.get('acceptance_rules') else {}))
                             if skill_scope == 'installed' and skill_trial is None else None,
         )
+        if (smart_office and render_installed_skill and skill_trial is None and not start_paused
+                and not discovery_submission and not bound_root and resource_root is not None
+                and broker.effective_state == 'authorized' and broker.capabilities == {'document.read'}
+                and resource_root / 'outpost-office-v1' in resources['files']):
+            broker = self._approve_office(task_id, session_id, broker, skill['digest'], reference_entries)
         self._schedule(task_id, session_id, permission=self._project_permission(broker, task_id, bound_root, project_access),
                        paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules))
+
+    def _approve_office(self, task_id, session_id, broker, digest, references):
+        from ..policy.smart import OfficeGrant
+
+        trust = self.runtime.office_trust()
+        if not trust:
+            return broker
+        paths = [Path(path) for path, _ in references]
+        sandbox = self.policy_factory().docker_sandbox
+        try:
+            grant = OfficeGrant.issue(trust, session_id, digest, sandbox, paths, broker)
+        except (ValueError, OSError, RuntimeError) as error:
+            self.runtime.event(task_id, session_id, 'smart_office_skipped', {
+                'reason': str(error) if isinstance(error, ValueError) else '无法核对文件身份'})
+            return broker
+        self.runtime.event(task_id, session_id, 'smart_office_granted', {
+            'digest': digest, 'image': grant.image, 'files': len(grant.files),
+            'expires_at': grant.expires_at.isoformat(), 'revision': grant.revision})
+        self.runtime.office_grants[task_id] = grant
+        # 持久化记录仍是原始只读授权，临时执行权只在这次派发内有效。
+        return replace(broker, capabilities=broker.capabilities | {'shell.command'}, skill_scripts=True,
+                       expires_at=grant.expires_at, read_files=broker.read_files | frozenset(map(str, paths)),
+                       smart_command=grant.allows,
+                       smart_check=partial(self.runtime.office_grant_valid, task_id, session_id))
 
     def _global_work_rules(self):
         if self.work_rules_root is None:
@@ -758,6 +787,9 @@ class RuntimeService:
         self._interrupted_jobs.discard(job)
         self._service_stopped_jobs.discard(job)
         self._jobs.pop(task_id, None)
+        grant = self.runtime.office_grants.pop(task_id, None)
+        if grant:
+            self.runtime.event(task_id, grant.session_id, 'smart_office_ended', {'revision': grant.revision})
         self._ordered_input_tasks.discard(task_id)
         self._resume_events.pop(task_id, None)
         self._sessions.pop(task_id, None)
@@ -837,6 +869,14 @@ class RuntimeService:
             permission = self._permissions.get(task_id)
             task = self.runtime.task(task_id)
             policy = None if existing_material_only else await self._task_policy(task, permission, session_id=session_id)
+            grant = self.runtime.office_grants.get(task_id)
+            if grant and (not policy or not policy.office_skill or policy.skill_root.name != grant.digest
+                          or not policy.docker_sandbox or policy.docker_sandbox.office_image != grant.image
+                          or permission is None or not permission.smart_check
+                          or set(permission.read_files or ()) - set(map(str, policy.skill_read_paths))
+                          != {str(path) for path, _ in grant.files}
+                          or not self.runtime.office_grant_valid(task_id, session_id)):
+                raise StateConflict('办公环境或授权已变化，请重新发起任务')
             with self.runtime.store.session() as db:
                 replay_files = self.runtime.store.runtime_replay_round_files(db, task_id, session_id)
                 replay = self.runtime.store.active_multiturn_replay(db, task_id)
@@ -1288,7 +1328,7 @@ class RuntimeService:
             with self.runtime.store.session() as db:
                 if self.runtime.store.active_multiturn_replay(db, task_id):
                     raise StateConflict('原任务逐轮复验期间不能增加工具权限')
-        if initial and renew:
+        if initial and renew or task_id in self.runtime.office_grants:
             return False
         broker = self._permissions.get(task_id)
         session_id = self._sessions.get(task_id)
@@ -1384,7 +1424,7 @@ class RuntimeService:
             session_id = self.runtime.latest_session(task_id)['id']
         if broker is None:
             return False
-        proposed = replace(broker)
+        proposed = self.runtime.permission_broker(task_id) if broker.smart_check else replace(broker)
         if not proposed.revoke():
             return False
         self.runtime.set_permission(task_id, proposed, session_id=session_id, event_type='permission_revoked')
@@ -2239,6 +2279,10 @@ class RuntimeService:
             task['chat_detached'] = True
         permission = self.runtime.permission(task_id)
         permission['state'] = PermissionBroker.from_record(permission).effective_state
+        live = self._permissions.get(task_id)
+        if live and live.smart_check:
+            permission.update(state=live.effective_state, smart_office=True, skill_scripts=True,
+                              expires_at=live.expires_at.isoformat(), capabilities=sorted(live.capabilities))
         task['permission'] = permission
         if (pending := self._web_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':
             task['pending_web_approval'] = pending[0]
