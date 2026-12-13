@@ -2535,8 +2535,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.get('/runtime/project-permissions')
         def get_project_permissions(project_path: str | None = None):
-            return {'mode': runtime_service.runtime.project_permission_mode()} | (
-                runtime_service.directory_trust(project_work().resolve(project_path)) if project_path else {})
+            profile = runtime_service.runtime.office_trust()
+            settings = {'mode': runtime_service.runtime.project_permission_mode()}
+            if profile and profile.get('node_image'):
+                settings['project_checks'] = True
+            if project_path:
+                settings.update(runtime_service.directory_trust(project_work().resolve(project_path)))
+            return settings
 
         @app.get('/runtime/office-trust')
         def preview_office_trust():
@@ -2546,12 +2551,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (ValueError, OSError) as error:
                 raise HTTPException(422, '无法启用智能审批，请核对办公镜像和本地适配包。') from error
 
+        @app.get('/runtime/smart-trust')
+        def preview_smart_trust():
+            from ...policy.smart import smart_profile
+            try:
+                return smart_profile(sandbox)
+            except (ValueError, OSError) as error:
+                raise HTTPException(422, '请核对沙箱镜像与办公包。') from error
+
         @app.put('/runtime/project-permissions')
         def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
-                                       fingerprint: str | None = None):
+                                       fingerprint: str | None = None, project_checks: bool = False):
             profile = None
             if mode == 'smart':
-                profile = preview_office_trust()
+                profile = preview_smart_trust() if project_checks else preview_office_trust()
                 if profile['fingerprint'] != fingerprint:
                     raise HTTPException(409, '办公环境未确认或已经变化，请重新核对。')
             return {'mode': runtime_service.runtime.project_permission_mode(mode, profile=profile)}
@@ -2667,6 +2680,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs.update(project_path=request.project_path, project_rules_choice=request.project_rules_choice)
                 if request.directory_trust is not None:
                     submit_kwargs['directory_trust'] = request.directory_trust
+                    if managed_runtime and request.directory_trust == 'saved':
+                        submit_kwargs['smart_project'] = True
             if request.include_git:
                 submit_kwargs['include_git'] = True
             if request.project_progress:
@@ -3208,6 +3223,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 reference_options['start_paused'] = True
             if request.directory_trust is not None:
                 reference_options['directory_trust'] = request.directory_trust
+                if managed_runtime and request.directory_trust == 'saved':
+                    reference_options['smart_project'] = True
             if request.project_rules_choice is not None:
                 reference_options['project_rules_choice'] = request.project_rules_choice
             if request.include_git:

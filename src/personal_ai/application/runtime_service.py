@@ -148,7 +148,7 @@ class RuntimeService:
                      skill_scope=None, project_key=None, observation_scope=None, tool_call_limit=None,
                      tool_proposal_limit=None, model_call_limit=None, start_paused=False,
                      preferences=(), notify_completion=True, previous_task_id=None, model_selection=None, references=(), images=(),
-                     discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False,
+                     discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False, smart_project=False,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False):
         if skill_trial is not None and skill_scope != 'installed':
@@ -348,7 +348,9 @@ class RuntimeService:
                 and broker.effective_state == 'authorized' and broker.capabilities == {'document.read'}
                 and resource_root / 'outpost-office-v1' in resources['files']):
             broker = self._approve_office(task_id, session_id, broker, skill['digest'], reference_entries)
-        self._schedule(task_id, session_id, permission=self._project_permission(broker, task_id, bound_root, project_access),
+        self._schedule(task_id, session_id, permission=self._project_permission(
+            broker, task_id, bound_root, project_access,
+            checks=smart_project and mode == 'interactive' and not skill_scope and not start_paused),
                        paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules))
@@ -444,8 +446,23 @@ class RuntimeService:
             return None
         return (*access, scheduled or self.runtime.project_permission_mode() == 'unattended', scheduled)
 
-    def _project_permission(self, broker, task_id, root, access):
-        return self._bind_project_permission(broker, task_id, root, *access) if access else broker
+    def _project_permission(self, broker, task_id, root, access, *, checks=False):
+        if not access:
+            return broker
+        bound = self._bind_project_permission(broker, task_id, root, *access)
+        if not checks or not bound or bound.project_read_only or bound.unattended or not access[1]:
+            return bound
+        profile = self.runtime.office_trust()
+        if profile and profile.get('node_image'):
+            from ..policy.project_checks import ProjectGrant
+
+            def active():
+                current = self.runtime.office_trust()
+                return bool(current and current['revision'] == profile['revision'])
+
+            bound.project_grant = ProjectGrant(active, datetime.now(timezone.utc) + timedelta(minutes=30),
+                                               profile['node_image'], profile.get('image'))
+        return bound
 
     def _bind_project_permission(self, broker, task_id, root, identity, token, unattended, read_only, *, restoring=False):
         if broker is None:
@@ -481,7 +498,7 @@ class RuntimeService:
                                                 total_limit=total_limit, service_limit=self.max_turns)
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
-                       replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None,
+                       replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False):
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
@@ -555,7 +572,9 @@ class RuntimeService:
         if session_id is None:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
-            permission, task_id, bound_root, project_access), paused=start_paused, ordered_input=ordered_input)
+            permission, task_id, bound_root, project_access,
+            checks=smart_project and not start_paused and scheduled_due is None and not harness_replay
+            and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules is not None))
 
@@ -793,7 +812,9 @@ class RuntimeService:
         self._ordered_input_tasks.discard(task_id)
         self._resume_events.pop(task_id, None)
         self._sessions.pop(task_id, None)
-        self._permissions.pop(task_id, None)
+        permission = self._permissions.pop(task_id, None)
+        if permission is not None:
+            permission.project_grant = None
         progress = self._progress.pop(task_id, None)
         if progress:
             self._finished_progress[task_id] = progress
@@ -1250,6 +1271,7 @@ class RuntimeService:
                                                if Path(path).is_relative_to(root) and not Path(path).is_relative_to(state))
             policy.project_delivery_root = delivery
             policy.project_runtime_state = state
+            policy.project_checks = bool(permission and permission.project_grant)
         if task['skill_scope'] == 'installed' and self.skill_resources is not None:
             resources = await asyncio.to_thread(self.skill_resources, task['skill_version'])
             if policy is None:

@@ -89,3 +89,18 @@ class OfficeGrant:
             return all(isinstance(item, str) and item in available for item in spec.get('inputs', []))
         except (ValueError, KeyError, TypeError, RecursionError):
             return False
+
+
+def smart_profile(sandbox, root=None):
+    """旧版仅办公的指纹不能授权执行项目测试。"""
+    if not sandbox or not re.fullmatch(r'sha256:[0-9a-f]{64}', sandbox.image or ''):
+        raise ValueError('需要固定的项目沙箱镜像')
+    root = root or Path(__file__).resolve().parents[3] / 'office'
+    profile = {'node_image': sandbox.image, 'image': None, 'packages': {}}
+    if sandbox.office_image:
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', sandbox.office_image):
+            raise ValueError('需要固定的 Python 镜像')
+        profile['image'] = sandbox.office_image
+        if any((root / '.skills' / name).exists() for name in ('pdf', 'docx', 'xlsx')):
+            profile['packages'] = office_profile(sandbox, root)['packages']
+    return profile | {'fingerprint': sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()}

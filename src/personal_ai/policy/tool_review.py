@@ -51,6 +51,7 @@ class PolicyReview:
     private_roots: tuple[Path, ...] = ()
     project_delivery_root: Path | None = None
     project_runtime_state: Path | None = None
+    project_checks: bool = False
     replay_read_digests: dict[Path, set[str]] | None = None
     replay_write_digests: dict[Path, str] = field(default_factory=dict)
     replay_output_bytes: dict[Path, bytes] = field(default_factory=dict)
@@ -212,6 +213,13 @@ class PolicyReview:
             tokens = shlex.split(command)
         except ValueError:
             return ToolDecision(False, 'invalid_command_arguments')
+        if self.project_checks:
+            from .project_checks import ProjectCheck
+            check = ProjectCheck.parse(arguments)
+            if check:
+                if self.docker_sandbox is None or not 0 < arguments.get('timeout', 30) <= 120:
+                    return ToolDecision(False, 'project_check_requires_bounded_sandbox')
+                return ToolDecision(True, project_check=check)
         if (self.docker_sandbox and arguments.get('timeout', 30) > 120
                 and (self.office_skill or tokens and tokens[0] in self.allowed_commands)):
             return ToolDecision(False, 'sandbox_timeout_exceeds_120_seconds')

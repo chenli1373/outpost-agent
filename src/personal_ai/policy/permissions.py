@@ -2,9 +2,13 @@ from dataclasses import dataclass, field
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..capabilities.registry import PiToolBinding
 from ..runtime.contracts import ToolCall
+
+if TYPE_CHECKING:
+    from .project_checks import ProjectCheck, ProjectGrant
 
 WEB_FETCH_ONCE = 'web_fetch_once'
 
@@ -18,6 +22,7 @@ class ToolDecision:
     shell_argv: tuple[str, ...] | None = None
     read_snapshot: bytes | None = None
     office_argv: tuple[str, ...] | None = None
+    project_check: 'ProjectCheck | None' = None
 
 
 def protected_project_path(path):
@@ -45,6 +50,7 @@ class PermissionBroker:
     project_delivery: Path | None = field(default=None, compare=False)
     unattended: bool = field(default=False, compare=False)
     project_read_only: bool = field(default=False, compare=False)
+    project_grant: 'ProjectGrant | None' = field(default=None, compare=False)
     smart_check: Callable[[], bool] | None = field(default=None, compare=False)
     smart_command: Callable[[dict], bool] | None = field(default=None, compare=False)
     denied_operations: dict[tuple[str, str], None] = field(default_factory=dict, compare=False)
@@ -137,6 +143,13 @@ class PermissionBroker:
             file_capability = capability in {'document.read', 'artifact.write', 'artifact.edit'}
             if self.unattended and not file_capability and capability != 'skill.load':
                 return ToolDecision(False, 'unattended_tool_not_authorized')
+            if capability == 'shell.command' and binding.pi_name == 'bash' and self.project_grant:
+                from .project_checks import ProjectCheck
+                if ProjectCheck.parse(call.arguments):
+                    if (self.project_read_only or self.effective_state not in {'declared', 'authorized'}
+                            or not self.project_access() or not self.project_grant.active()):
+                        return ToolDecision(False, 'project_check_grant_inactive')
+                    return ToolDecision(True)
             if file_capability:
                 raw = Path(call.arguments['path'])
                 try:

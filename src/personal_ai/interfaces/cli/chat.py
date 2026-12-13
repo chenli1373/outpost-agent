@@ -546,7 +546,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return 'saved'
         choice = permission_menu('是否信任此项目目录？', ['始终信任', '仅本次信任', '取消'], selected=2,
                                  details=[access['directory'].translate(_TERMINAL_CONTROLS),
-                                          '允许在任务范围内读写，并加载目录下的 AGENTS.md。'])
+                                          '允许在任务范围内读写，并加载目录下的 AGENTS.md。'
+                                          + ('智能审批下始终信任还允许断网测试。' if access.get('project_checks') else '')])
         if choice == 0:
             query = urlencode({'project_path': directory, 'action': 'always', 'identity': access['identity']})
             call_api(f'/runtime/project-trust?{query}', method='PUT')
@@ -2824,10 +2825,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             result = call_api(f'/runtime/project-trust?{revoke}', method='PUT')
                             print(f"已撤销目录信任 · {result['directory']}".translate(_TERMINAL_CONTROLS))
                             continue
-                        modes = ('interactive', 'unattended', 'smart')
+                        modes = ('interactive', 'unattended', 'smart', 'office')
                         if args:
                             if args[0] not in modes:
-                                print('用 /permissions interactive、/permissions smart、/permissions unattended 或 /permissions revoke <目录>。')
+                                print('用 /permissions interactive、/permissions smart、/permissions office、/permissions unattended 或 /permissions revoke <目录>。')
                                 continue
                             mode = args[0]
                         else:
@@ -2835,27 +2836,45 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             title = '项目权限 · 适用于后续工作回合'
                             if query:
                                 title += ' · 已信任目录' if settings['trusted'] else ' · 目录未信任'
-                            index = permission_menu(title, ['交互审批', '无人值守', '智能审批 · 本地办公'], modes.index(settings['mode']))
+                            current = settings['mode']
+                            if current == 'smart' and not settings.get('project_checks'):
+                                current = 'office'
+                            labels = ['交互审批', '无人值守', '智能审批 · 项目检查与办公', '智能审批 · 仅办公']
+                            index = permission_menu(title, labels, modes.index(current))
                             if index is None:
                                 continue
                             mode = modes[index]
+                        office_only = mode == 'office'
+                        if office_only:
+                            mode = 'smart'
                         options = {'mode': mode}
                         if mode == 'smart':
-                            profile = call_api('/runtime/office-trust')
-                            print('智能审批 · 后续显式调用的本地办公任务')
-                            for name, digest in profile['packages'].items():
-                                print(f'  ${name}  {digest[:12]}')
-                            print(f"  镜像  {profile['image'][:19]}")
-                            print('仅运行固定的断网办公入口，另存新文件。不自动联网、外发或覆盖原件。')
-                            print('新建任务最长 6 小时。@ 文件仍须确认，最长 30 分钟。任务结束即失效。')
+                            profile = call_api('/runtime/office-trust' if office_only else '/runtime/smart-trust')
+                            if office_only:
+                                print(f"智能审批 · 仅办公  {profile['image'][:19]}")
+                            else:
+                                options['project_checks'] = 'true'
+                                print('智能审批 · 所有始终信任的项目，每轮最多 30 分钟')
+                                print(f"  Node.js 语法检查和单元测试  {profile['node_image'][:19]}")
+                                if profile['image']:
+                                    print(f"  Python 语法检查和单元测试  {profile['image'][:19]}")
+                                print('允许执行项目代码。仅将选定文件副本送入断网沙箱，测试输出会返回模型。')
+                            print('不自动安装依赖、联网、外发或覆盖原件。')
+                            if profile['packages']:
+                                print('显式调用以下办公包时允许执行固定入口，另存新文件。')
+                                for name, digest in profile['packages'].items():
+                                    print(f'  ${name}  {digest[:12]}')
+                                print('新建任务最长 6 小时。@ 文件仍须确认，最长 30 分钟。')
                             print('切换到 /permissions interactive 可关闭，已发出的操作无法撤回。')
                             if input('信任上述版本并开启智能审批？[y/N] ').strip().lower() != 'y':
                                 continue
                             options['fingerprint'] = profile['fingerprint']
                         call_api('/runtime/project-permissions?' + urlencode(options), method='PUT')
                         label = {'interactive': '交互审批', 'unattended': '无人值守', 'smart': '智能审批'}[mode]
-                        print('已启用本地办公智能审批。其他项目操作仍需交互审批。'
-                              if mode == 'smart' else f'后续项目工作使用{label}。')
+                        if mode == 'smart':
+                            print('仅启用办公智能审批。' if office_only else '已启用智能审批。项目检查仅限始终信任的目录。')
+                        else:
+                            print(f'后续项目工作使用{label}。')
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     except _LOOKUP_ERRORS:

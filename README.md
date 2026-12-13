@@ -65,6 +65,23 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 执行需要本机 `/usr/bin/docker`、可访问的 `/var/run/docker.sock`、已注册的 `outpost-gvisor` 运行时和本地镜像。启用套接字激活的系统可在首次使用时唤醒 Docker。默认镜像为已验证的 Linux amd64 版 `node:20-alpine`，固定 ID 为 `sha256:11cedc39e663e7c5d5cb9cc77a461a0d2adc25537b94e6831a6108f09cb2001b`。其他部署可在 `.env` 设置 `OUTPOST_SANDBOX_IMAGE_ID`，填写已验证本地镜像的完整 `sha256:` ID。Outpost 不会自动拉取镜像或请求 sudo。环境不可用时命令会报错，禁止转到宿主机执行，聊天仍可继续。
 
+### 受信项目的智能审批
+
+电脑端输入 `/permissions smart`，核对镜像和范围后确认。已有的仅办公授权不会自动扩权。只想自动处理办公文件可用 `/permissions office`。输入 `/permissions interactive` 恢复交互审批。
+
+例如在包含 `calc.py` 和 `test_calc.py` 的项目中输入 `/work 当前目录 修复 calc.py 中的计算错误，运行 test_calc.py 验证`。对自己了解的项目选择「始终信任」。智能审批适用于**所有始终信任的项目**，在电脑端新交办和追问时生效，每轮最长 30 分钟。仅本次信任、定时跟进、微信和重启恢复均不获得自动测试权。输入 `/permissions revoke <目录>` 可撤销目录信任。
+
+项目文件沿用原来的读取、局部修改和新建权限，整文件覆盖仍需确认。Pi 可以通过现有的 `bash` 执行以下离线检查，审批不调用模型。
+
+| 检查 | 受支持的调用示例 |
+|---|---|
+| Node.js 语法 | `node --check src/main.js` |
+| Node.js 单元测试 | `node --test test.mjs --inputs src/main.mjs` |
+| Python 语法 | `python -m py_compile calc.py` |
+| Python 单元测试 | `python -m unittest test_calc.py --inputs calc.py` |
+
+Node.js 使用默认镜像，Python 复用办公镜像。首个文件是检查目标，`--inputs` 是 Outpost 解析的依赖文件列表，无依赖时省略。只使用项目相对路径，每次最多 32 个源码和 JSON 文件，单文件最多 1 MiB、合计最多 4 MiB。每次检查都在独立断网容器中运行，所列文件以只读副本提供，结束后立即清理。测试输出会返回当前模型。缺少依赖时检查可能失败，系统不会自动安装依赖或转到宿主机执行。
+
 ### PDF、Word 和 Excel
 
 首次部署在安装目录执行以下两步。构建需要联网下载依赖，文档处理时容器断网。将第二行的路径替换为本机已有的 Skill 来源目录，其中应有 `pdf`、`docx` 和 `xlsx` 三个子目录及各自的 `SKILL.md`、`LICENSE.txt` 和 `scripts/`。Excel 包需包含 `scripts/recalc.py` 及配套的 `office/`。
@@ -76,9 +93,9 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 构建脚本将本地镜像 ID 写入 `office/.image-id`。可在 `.env` 中通过 `OUTPOST_OFFICE_IMAGE_ID` 指向已验证的同构镜像。适配器在 `office/.skills/` 生成中文入口，保留上游说明、许可证和脚本，已有目录不会被覆盖。本地包和镜像 ID 不随 Git 分发。重启 Outpost 后用 `/skills` 查看，首次使用须确认导入。若同名 Skill 已安装，先核对来源，原版本不会被静默替换。
 
-想减少重复确认，可以在电脑端输入 `/permissions smart`，核对办公包和镜像后输入 `y`。该选择会保留，首次导入 Skill 和读取指定文件仍需确认。例如输入 `$xlsx 把 @"样例 数据.xlsx" 的 B2 改为 7，另存为核对版.xlsx`，确认后可直接执行，用 `/artifacts` 查看交付包。
+想仅开启办公审批，可以在电脑端输入 `/permissions office`，核对办公包和镜像后输入 `y`。该选择会保留，首次导入 Skill 和读取指定文件仍需确认。例如输入 `$xlsx 把 @"样例 数据.xlsx" 的 B2 改为 7，另存为核对版.xlsx`，确认后可直接执行，用 `/artifacts` 查看交付包。
 
-智能审批仅限显式调用已确认版本的 `$pdf`、`$docx`、`$xlsx`，只在断网沙箱中执行固定入口。执行权在本次任务运行结束时收回，新建文档最长 6 小时，带文件的任务沿用原有的 30 分钟材料授权，不自动续期。文件发生变化后需重新发起任务。用 `/authorize revoke` 撤销当前任务授权，或用 `/permissions interactive` 关闭智能审批。切换模式不会终止已启动的容器，后续调用和归档会重新检查授权。
+办公智能审批仅限显式调用已确认版本的 `$pdf`、`$docx`、`$xlsx`，只在断网沙箱中执行固定入口。执行权在本次任务运行结束时收回，新建文档最长 6 小时，带文件的任务沿用原有的 30 分钟材料授权，不自动续期。文件发生变化后需重新发起任务。用 `/authorize revoke` 撤销当前任务授权，或用 `/permissions interactive` 关闭智能审批。切换模式不会终止已启动的容器，后续调用和归档会重新检查授权。
 
 默认交互审批仍按以下顺序操作。
 

@@ -104,7 +104,7 @@ class DockerSandbox:
         return SandboxResult(code, output.decode('utf-8', errors='replace'), truncated)
 
     @asynccontextmanager
-    async def phase(self, directory: Path, *, authorize, office=False):
+    async def phase(self, directory: Path, *, authorize, office=False, project_check=False):
         """挂载 Runtime 已隔离的 inputs、work、outputs 三个同级目录。"""
         if os.getuid() == 0:
             raise SandboxError('任务沙箱需要以普通系统用户运行 Outpost')
@@ -112,6 +112,9 @@ class DockerSandbox:
         directory = Path(directory)
         for name in ('inputs', 'work', 'outputs'):
             path = directory / name
+            if project_check and name != 'inputs':
+                mounts.extend(('--tmpfs', f'/{name}:rw,noexec,nosuid,nodev,size=32m'))
+                continue
             if (not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir()
                     or any(char in str(path) for char in ',\r\n"')):
                 raise SandboxError(f'沙箱目录 {name} 无法安全挂载')
@@ -138,7 +141,7 @@ class DockerSandbox:
                     '--runtime=outpost-gvisor', '--network=none', '--cpus=2', '--memory=4g', '--memory-swap=4g',
                     '--pids-limit=128', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                     '--log-driver=none', '--no-healthcheck', '--user', f'{os.getuid()}:{os.getgid()}',
-                    '--workdir=/work', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m', *mounts,
+                    '--workdir=/inputs' if project_check else '--workdir=/work', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m', *mounts,
                     '--entrypoint=/bin/sleep', image, 'infinity', timeout=20))
                 try:
                     created = await asyncio.shield(creation)
