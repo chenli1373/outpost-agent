@@ -132,6 +132,15 @@ _TASK_ACTIONS = {'confirm_tool': ('确认工具结果', '/resolve 核对结果')
 
 
 
+def _trust_answer(answer):
+    answer = answer.strip().rstrip('。！')
+    if answer in ('1', '始终信任'):
+        return 0
+    if answer in ('2', '仅本次信任', '只允许这次', '仅这次', '只这次', '就这一次', '仅此一次', '只允许一次', '这次允许'):
+        return 1
+    return None
+
+
 def _delivered_files(artifacts):
     """按产物生成顺序取最近一条回复对应的已归档文件，合并同路径的多次修改。"""
     files = {}
@@ -603,7 +612,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         answer = composer.read('输入 y 确认，回车保留当前状态 > ', '', lambda _: []).lower().strip()
         return {'project_rules_choice': preview['revision'] if answer == 'y' else 'keep'}
 
-    def permission_menu(title, labels, selected=0, *, details=()):
+    def permission_menu(title, labels, selected=0, *, details=(), trust=False):
         if styled_chat:
             return composer.choose(title, labels, selected, details=details, numbered=True)
         print(title)
@@ -611,6 +620,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             print('  ' + detail)
         for index, label in enumerate(labels, 1):
             print(f'{index}. {label}')
+        if trust:
+            return _trust_answer(input('输入编号或“只允许这次”，回车取消 > '))
         answer = input('输入编号，回车取消 > ').strip()
         return next((index for index in range(len(labels)) if answer == str(index + 1)), None)
 
@@ -645,10 +656,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         access = call_api(f'/runtime/project-permissions?{query}')
         if access['trusted']:
             return 'saved'
+        details = [access['directory'].translate(_TERMINAL_CONTROLS),
+                   '允许按任务读写这里的文件。读到的内容和目录规则 AGENTS.md 会提供给模型。',
+                   '仅本次信任只对这一轮生效。始终信任会记住这个文件夹，直到你撤销。']
+        if access.get('project_checks'):
+            details.append('开启智能审批后，始终信任还允许在断网环境中测试代码。')
         choice = permission_menu('是否信任此项目目录？', ['始终信任', '仅本次信任', '取消'], selected=2,
-                                 details=[access['directory'].translate(_TERMINAL_CONTROLS),
-                                          '允许在任务范围内读写，并加载目录下的 AGENTS.md。'
-                                          + ('智能审批下始终信任还允许断网测试。' if access.get('project_checks') else '')])
+                                 details=details, trust=True)
         if choice == 0:
             query = urlencode({'project_path': directory, 'action': 'always', 'identity': access['identity']})
             call_api(f'/runtime/project-trust?{query}', method='PUT')
