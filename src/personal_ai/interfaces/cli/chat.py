@@ -30,7 +30,7 @@ from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
-from ...domain.work_dialogue import uses_current_directory
+from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
 from .memory import format_memories, memory_query
@@ -130,6 +130,18 @@ _TASK_ACTIONS = {'confirm_tool': ('确认工具结果', '/resolve 核对结果')
                  'first_prompt': ('等待首次指令', '输入任务要求'),
                  'recover': ('等待接管', '/recover 接管任务')}
 
+
+
+def _delivered_files(artifacts):
+    """按产物生成顺序取最近一条回复对应的已归档文件，合并同路径的多次修改。"""
+    files = {}
+    completed = None
+    for item in artifacts:
+        if item['kind'] == 'runtime_response':
+            completed, files = files, {}
+        elif path := item.get('archive_path'):
+            files[path] = None
+    return tuple(files if completed is None else completed)
 
 
 def _followup_options(task):
@@ -2164,8 +2176,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if task['status'] == 'completed' and not opened_history:
                     result = task['result']
                     if unified_inbox:
-                        files = dict.fromkeys(item['archive_path'] for item in task.get('artifacts', ())
-                                              if item.get('archive_path') and item['kind'] != 'runtime_response')
+                        files = _delivered_files(task.get('artifacts', ()))
                     if styled_chat:
                         if result.strip():
                             display_message(result)
@@ -2878,10 +2889,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     composer.history.append(prompt)
                     opened_history = False
                     break
+                history_only = (control_context and task['status'] == 'completed' and not input_images
+                                and answer_from_history(prompt))
                 if (control_context and not _REFERENCE.search(prompt)
                         and ((followup_action == 'materials' and continue_order)
                              or ((followup_options is None or followup_action == 'materials')
-                                 and _EXISTING_MATERIAL_ORDER.fullmatch(prompt)))):
+                                 and (history_only or _EXISTING_MATERIAL_ORDER.fullmatch(prompt))))):
                     try:
                         call_api(f'{path}/followup', method='POST', body={'prompt': prompt, 'existing_material_only': True})
                     except HTTPError as error:

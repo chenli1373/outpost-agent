@@ -242,7 +242,9 @@ class RuntimeService:
                                  '需要交付文件时在该目录生成，已有产物需修改时保留原文件名。'
                                  '收到中途补充时，以最新要求为准，先核对已经写入的内容。局部变更用 edit 精确替换，保留其余内容。'
                                  'write 用于新建文件，覆盖已有文件须确认。用户明确要求另写或另存时才创建另一份。工作目录之外的写入仍须按现有范围审批。'
-                                 + DRAFT_GUIDE + '保存后按用户要求回复，若限定回复内容则不附带其他信息。')
+                                 + DRAFT_GUIDE + '写入前核对文件数量、命名、格式、关键数字与原材料是否一致。'
+                                 '只报告真正写入成功的文件名，保存位置由系统展示，不列内部工作路径。未完成项明确说明。'
+                                 '若限定回复内容则不附带其他信息。')
                 contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location) if content)
                 return contents, user
 
