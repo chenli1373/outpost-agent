@@ -32,7 +32,8 @@ def _priority(hits, topic, query):
 
 
 class ReportSearch:
-    def __init__(self, topic):
+    def __init__(self, topic, *, compact=False):
+        self.compact = compact
         self.topic = topic
         self._expanded = set()
         self._hidden = {}
@@ -57,7 +58,8 @@ class ReportSearch:
         if len(original) <= 8192:
             return original
         preferred = _priority(hits, self.topic, query)
-        budget = _BODY_CHARS - sum(min(4200, len(hits[i]['content'])) for i in preferred)
+        total, focus, other = (9000, 2300, 950) if self.compact else (_BODY_CHARS, 4200, 1500)
+        budget = total - sum(min(focus, len(hits[i]['content'])) for i in preferred)
         entries, hidden = [], {}
         for i, hit in enumerate(hits):
             if not isinstance(hit, dict) or not isinstance(hit.get('url'), str):
@@ -66,7 +68,7 @@ class ReportSearch:
             row = {k: hit[k] for k in ('url', 'title', 'date') if isinstance(hit.get(k), str)}
             body = hit.get('content')
             if isinstance(body, str) and body.strip():
-                limit = 4200 if i in preferred else min(budget, 1500)
+                limit = focus if i in preferred else min(budget, other)
                 row['content'] = body[:limit]
                 if i not in preferred:
                     budget -= len(row['content'])

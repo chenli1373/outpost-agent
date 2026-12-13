@@ -45,7 +45,7 @@ def _dates(text):
 _OPEN = re.compile(r'开源|open[ -]sourc(?:e|ed|ing)\b', re.I)
 _NEGATED = re.compile(r'未开源|不开源|并非开源|非开源|闭源|(?:not|never|no) (?:fully )?open[ -]source|closed[ -]source', re.I)
 _LICENSE = re.compile(r'(?<![a-z0-9])(?:MIT|BSD(?:-[23]-Clause)?|(?:A?GPL|LGPL)(?:v?[23](?:\.0)?)?|Apache(?:[ -]2\.0)?)(?![a-z0-9])', re.I)
-_BETTER = re.compile(r'优于|超越|胜过|击败|领先于|超过(?!\s*\d)|exceeds?|outperforms?|surpasses?|beats?|better than', re.I)
+_BETTER = re.compile(r'优于|超越|胜过|击败|领先于|超过(?!\s*\d)|exceeds?|outperforms?|surpasses?|beats?|better(?: (?:[a-z-]+ )?(?:performance|accuracy|results))? than', re.I)
 _EQUAL = re.compile(r'持平|表现相当|水平相当|性能相当|媲美|不相上下|on par|comparable to|matches', re.I)
 
 
@@ -71,7 +71,7 @@ def _claims_supported(text, quotes, event_date, window):
     if _OPEN.search(_NEGATED.sub('', text)) and (not _OPEN.search(excerpts) or _NEGATED.search(excerpts)):
         return False
     if _BETTER.search(text) and not _BETTER.search(re.sub(
-            r'(?:does not|did not|never) (?:outperform|exceed|surpass|beat)|不优于|未超过', '', excerpts, flags=re.I)):
+            r'(?:does not|did not|never) (?:outperform|exceed|surpass|beat)|(?:no|not|never) (?:significantly )?better|不优于|未超过', '', excerpts, flags=re.I)):
         return False
     if _EQUAL.search(text) and not _EQUAL.search(excerpts):
         return False
@@ -93,6 +93,33 @@ def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
     quotes = _quotes(evidence)
     if not quotes:
         return False
+    return _check_quotes(quotes, markdown, pages, event_date, window)
+
+
+def _changelog_entry(quotes, page, event_date):
+    """Verify month headings and day-only entries within a single changelog section."""
+    year, month, day = event_date.split('-')
+    name = _MONTHS[int(month) - 1]
+    for heading in quotes:
+        if not re.fullmatch(rf'#{{1,6}} {name}[a-z]*,? {year}', heading, re.I) or page.count(heading) != 1:
+            continue
+        section = re.split(r' #{1,6} ', page.partition(heading)[2], maxsplit=1)[0]
+        for entry in quotes:
+            if not re.match(rf'{name} 0?{int(day)} [a-z]', entry, re.I) or section.count(entry) != 1:
+                continue
+            block = re.split(r' (?:' + '|'.join(_MONTHS) + r') \d{1,2} ',
+                             section[section.index(entry):], maxsplit=1, flags=re.I)[0]
+            if all(q == heading or q in block for q in quotes):
+                return True
+    return False
+
+
+def _check_quotes(quotes, markdown, pages, event_date, window):
+    if event_date and event_date not in set(_dates('\n'.join(quotes))):
+        pages = [body for body in pages if _changelog_entry(quotes, body, event_date)]
+        if not pages:
+            return False
+        event_date = None
     if not _claims_supported(markdown, quotes, event_date, window):
         return False
     numbers = metrics(markdown)
@@ -119,6 +146,24 @@ def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
     return False
 
 
+def _restore_leading_verb(quotes, page):
+    # Only replace the inflected first word when a long verbatim suffix occurs once.
+    # Keep the entire number, unit and comparison object within the original quote.
+    absent = [q for q in quotes if q not in page]
+    if len(absent) != 1:
+        return None
+    word, _, suffix = absent[0].partition(' ')
+    if not re.fullmatch(r'[a-z]{4,}ing', word) or len(suffix) < 32 or page.count(suffix) != 1:
+        return None
+    pos = page.index(suffix)
+    prefix = page[max(0, pos - 120):pos]
+    match = re.search(r'\b' + word[:-3] + r'e? $', prefix)
+    if not match or re.search(r'\b(?:no|not|never|without|neither|nor|unless)\b', prefix, re.I):
+        return None
+    original = match.group() + suffix
+    return [original if q == absent[0] else q for q in quotes]
+
+
 def complete_excerpts(evidence, markdown, pages, *, event_date, window):
     """Recover a clipped date or quantity adjacent to an unambiguous verbatim excerpt."""
     quotes = _quotes(evidence, max_length=160)
@@ -136,13 +181,35 @@ def complete_excerpts(evidence, markdown, pages, *, event_date, window):
                 middle = len(q) // 2
                 parts.extend((q[:middle].rstrip(), q[middle:].lstrip()))
         for page in pages:
-            if all(q in page for q in quotes) and supported_item(
-                    parts, markdown, [page], event_date=event_date, window=window):
+            if all(q in page for q in quotes) and _check_quotes(parts, markdown, [page], event_date, window):
                 return parts
         return None
     missing = metrics(markdown) - set().union(*(metrics(q) for q in quotes))
     need_date = event_date not in set(_dates('\n'.join(quotes)))
     if not missing and not need_date:
+        for page in pages:
+            repaired = _restore_leading_verb(quotes, page)
+            if repaired and supported_item(repaired, markdown, [page], event_date=event_date, window=window):
+                return repaired
+            if not _BETTER.search(markdown) or len(quotes) >= 12:
+                continue
+            for left, right in zip(quotes, quotes[1:]):
+                if page.count(left) != 1 or page.count(right) != 1:
+                    continue
+                start, end = page.index(left) + len(left), page.index(right)
+                if not 1 <= end - start <= 75:
+                    continue
+                # The second excerpt may start inside the comparison itself.
+                span = page[start:end + len(right)].lstrip()
+                match = re.match(r'and better (?:[a-z-]+ )?(?:performance|accuracy|results) than\b', span)
+                if not match or len(match[0]) > 80 or not span[match.end():].strip():
+                    continue
+                gap = match[0]
+                if match.end() < len(span) - len(right):
+                    continue
+                expanded = [*quotes, gap]
+                if supported_item(expanded, markdown, [page], event_date=event_date, window=window):
+                    return expanded
         return None
     for page in pages:
         if not all(q in page for q in quotes):

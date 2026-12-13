@@ -12,6 +12,7 @@ from typing import Callable
 from unicodedata import category
 
 from .calendar_tasks import ScheduledNetworkGateway
+from .scheduled_reports import standard_tech_weekly
 from ..adapters.pi.model import PiModelAdapter
 from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
@@ -1057,7 +1058,8 @@ class RuntimeService:
                     management_registry = ToolRegistry(())
                 if gateway is not None and 'network.read' in permission.capabilities:
                     if scheduled['report_source'] == 'web':
-                        report_search = ReportSearch(scheduled['report_topic'] or task['goal'])
+                        topic = scheduled['report_topic'] or task['goal']
+                        report_search = ReportSearch(topic, compact=standard_tech_weekly(topic))
                     gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
                                                        report_search=report_search,
                                                        weekly=scheduled['kind'] == 'weekly' or scheduled['report_source'] == 'web')
