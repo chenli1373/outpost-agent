@@ -10,8 +10,8 @@ from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE
 
 
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
-        '「每周一上午九点帮我联网整理科技周报」。也可用 /schedule 查看任务，'
-        '/schedule history|pause|resume|cancel|run <编号> 管理，/schedule budget 查看额度。')
+        '「每周一上午九点帮我联网整理科技周报」。说“有没有漏掉的任务”查进度，'
+        '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
 _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
                     r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
 _CONTROL = re.compile(r'^(查看(?:记录)?|暂停|恢复|取消|立即运行)\s*(?:定时任务|计划)\s*[#＃]?\s*(\d{1,12})$')
@@ -21,12 +21,13 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
 
 _REASONS = {'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
             'skill_unavailable': '原 Skill 不再可用，请重新确认版本', 'waiting_for_source': '等待本期数据采集',
-            'waiting_for_budget': '等待服务每日自动模型额度',
+            'waiting_for_budget': '自动任务额度不足，等待可用额度。可说“查看定时任务额度”',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
-            'window_elapsed': '已过补跑窗口', 'authorization_expired': '授权已过期',
-            'offline_occurrences_coalesced': '服务离线期间跳过旧期次', 'delayed': '已延迟',
+            'window_elapsed': '已过允许补做的时间，本次跳过', 'authorization_expired': '授权已过期',
+            'offline_occurrences_coalesced': '有多期到期，旧的已跳过，只安排最近一期', 'delayed': '已延迟',
             'model_unavailable': '原模型不可用', 'plan_cancelled': '计划已取消',
-            'interrupted': '服务中断', 'report_save_failed': '保存报告失败',
+            'cancelled': '执行已停止，未自动重做。请先核对已有结果，以免重复操作。',
+            'interrupted': '执行中断，未自动重做。请先核对已有结果，以免重复操作。', 'report_save_failed': '保存报告失败',
             'time_limit_or_plan_revoked': '达到执行时限或计划已暂停、撤回'}
 
 
@@ -97,12 +98,25 @@ def calendar_intent(text):
         return f'github {"on" if match[1] == "开启" else "off"} {match[2]}'
     if re.fullmatch(r'(?:查看)?github\s*(?:采集状态|增长榜状态)', text, re.I):
         return 'github'
+    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:把)?(?:每天的?|每日的?)?(?:自动任务|定时任务)(?:的)?额度(?:设为|设置为|改为|改成|调到)\s*([1-9]\d{0,8})\s*次?', text):
+        return f'budget {match[1]}'
     if text in ('查看定时任务额度', '查看自动任务额度'):
         return 'budget'
     if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text) or _DAILY.fullmatch(text):
         return text
-    if text in ('查看定时任务', '我的定时任务', '列出定时任务'):
+    query = re.sub(r'\s+', '', text).rstrip('。？?!！')
+    query = re.sub(r'^(?:麻烦|请)?(?:你)?(?:帮我|给我)?(?:看看|看一下|查查|查一下|查看|列出|显示)?', '', query)
+    if re.fullmatch(r'(?:我的|我有哪些|有哪些)?(?:定时任务|定时计划|定时提醒)(?:列表|有哪些|都有哪些|执行情况|怎么样了|进度)?', query):
         return ''
+    if re.fullmatch(r'(?:刚刚?|今天)?(?:开机|重启|关机|离线)?(?:后|期间)?[，,]?(?:有没有|有|有哪些|哪些|都有哪些)?'
+                    r'(?:什么|哪些)?(?:漏掉|遗漏|错过|没做完|没执行|没完成|补做|补跑|延迟|没跑)了?的?(?:定时)?(?:任务|计划|提醒)(?:吗|了没)?'
+                    r'|(?:定时任务|任务|计划|提醒)(?:有没有|有)?(?:漏掉|错过|补做|补跑|没执行|没完成)的?(?:吗|了没)?'
+                    r'|(?:重启|开机)后[，,]?(?:定时)?任务(?:都)?(?:怎么样了|执行了吗|做完了吗)', query):
+        return 'recovery'
+    if match := re.fullmatch(r'(?:第)?(?:计划|定时任务|定时提醒)[#＃]?(\d{1,12})号?(?:执行了吗|做完了吗|怎么没执行|怎么样了|的?执行记录|的?进度)', query):
+        return f'history {match[1]}'
+    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:现在|马上|立即)?(?:执行|运行|重跑|重新执行|再跑一次)(?:一下)?(?:计划|定时任务)[#＃]?(\d{1,12})', text.replace(' ', '')):
+        return f'run {match[1]}'
     if match := _CONTROL.fullmatch(text):
         action = {'查看': 'history', '查看记录': 'history', '暂停': 'pause', '恢复': 'resume', '取消': 'cancel', '立即运行': 'run'}[match[1]]
         return f'{action} {match[2]}'
@@ -144,9 +158,87 @@ def _preview(call_api, due, display):
 def _budget(call_api, display):
     usage = call_api('/model-budget')
     if usage['limit'] is None:
-        display('每日自动模型额度尚未设置，执行型计划会等待额度。用 /schedule budget N 设置。')
+        display('还没设置每天可自动调用模型的次数。需要模型的计划会等待，普通提醒不受影响。可以说“把每天的自动任务额度设为 5 次”。')
     else:
         display(f"今日自动模型调用 {usage['used']} / {usage['limit']} 次 · 所有自动任务共享")
+
+
+def _local_time(value):
+    return datetime.fromtimestamp(value, SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _show_plans(plans, display, *, recovery):
+    if not plans:
+        display('还没有定时任务。可以说“明天早上九点提醒我交材料”。')
+        return
+    now = datetime.now(SHANGHAI).timestamp()
+    if recovery:
+        missed = sum(p.get('last_missed') is not None for p in plans)
+        display(f'共 {len(plans)} 项定时安排，其中 {missed} 项曾错过执行时间。' if missed else '没有因错过时间而跳过的记录。')
+        attention = sum(p.get('latest', {}).get('status') in ('failed', 'partial', 'pending', 'running') for p in plans)
+        if attention:
+            display(f'有 {attention} 项还没全部完成，请看下方进度。')
+        display('每项显示最近一次结果 · 北京时间')
+    else:
+        display('定时任务 · 北京时间')
+    for plan in plans:
+        spec, number, state, due = plan['spec'], plan['id'], plan['state'], plan['due']
+        last = plan.get('latest')
+        if state == 'cancelled':
+            next_step = '已取消'
+        elif now >= spec['expires']:
+            next_step = '授权已到期，如需继续请重新安排'
+        elif state == 'paused':
+            next_step = f'已暂停，可说“恢复计划 {number}”'
+        elif due is None or due >= spec['expires']:
+            next_step = '没有后续安排'
+        elif due <= now:
+            next_step = '已到时间，等待检查'
+        elif spec.get('daily_available'):
+            next_step = '每天首次在线时执行'
+        else:
+            next_step = '下次 ' + _local_time(due)
+        display(f"#{number} {spec['title']} · {next_step}")
+        if last:
+            status = last['status']
+            timing = '手动安排' if last['queued_at'] is not None else '原定'
+            if last['daily'] and last['queued_at'] is None:
+                timing = '首次在线执行 · 日期'
+                stamp = _local_time(last['due'])[:10]
+            else:
+                stamp = _local_time(last['due'])
+            details = [f'{timing} {stamp}', _STATES.get(status, status)]
+            if last['started'] is not None:
+                verb = '记录' if status == 'reminded' else '开始'
+                details.append(f"实际{verb} {_local_time(last['started'])}")
+            if (last['started'] is not None and not last['daily'] and last['queued_at'] is None
+                    and (delay := int(last['started']) - int(last['due'])) >= 5):
+                details.append(f'晚了 {delay // 60} 分钟' if delay >= 60 else f'晚了 {delay} 秒')
+            if last['delivery'] == 'local':
+                details.append('本机已保存')
+            if last['notice'] in ('failed', 'unavailable', 'unknown'):
+                details.append('通知结果未知' if last['notice'] == 'unknown' else '桌面未能通知')
+            display('  ' + ' · '.join(details))
+            if (reason := last['reason']) and reason != 'delayed':
+                display('  ' + _REASONS.get(reason, '本次没有正常完成，请查看执行记录。'))
+                if (reason in ('cancelled', 'interrupted') and status == 'failed' and state == 'active'
+                        and spec['kind'] != 'weekly' and now < spec['expires']):
+                    display(f'  如需从头再做，可说“重新执行计划 {number}”，确认后才会运行。')
+            if recovery and plan.get('last_missed') is not None and plan['last_missed'] != last['due']:
+                display(f"  另有错过的安排，最近一次记录在 {_local_time(plan['last_missed'])}")
+            if status in ('missed', 'failed', 'partial', 'pending') or recovery:
+                display(f'  说“查看计划 {number}”看详细记录。')
+        if not recovery:
+            if skill := spec.get('skill') or spec.get('transform'):
+                display(f"  Skill · {skill['alias']} · {skill['digest'][:12]} · " + ('断网脚本' if skill['script'] else '模型'))
+            if parent := spec.get('after_plan'):
+                display(f'  等待同日计划 #{parent} 完成')
+            if source := spec.get('report_source'):
+                display('  本地报告 · ' + ('公开网页' if source == 'web' else 'GitHub 公开仓库计数'))
+            if spec['kind'] == 'weekly':
+                display('  GitHub 自动采集 · ' + ('已授权' if spec.get('github_stars') else '未授权'))
+    if not recovery:
+        display(HELP)
 
 
 def show_calendar(call_api, request, *, display, confirm):
@@ -194,29 +286,8 @@ def show_calendar(call_api, request, *, display, confirm):
                 call_api('/model-budget', method='PUT', body={'daily_model_limit': int(match[1])})
                 _budget(call_api, display)
         return
-    if not request:
-        plans = call_api(path)
-        if not plans:
-            display('还没有定时任务。')
-        for plan in plans:
-            due = _time(plan['due']) if plan['due'] is not None else '无下一期'
-            display(f"#{plan['id']} {plan['spec']['title']} · {_STATES[plan['state']]} · {due}")
-            if plan['spec'].get('daily_available'):
-                display('  每天首次在线时执行')
-            if skill := plan['spec'].get('skill') or plan['spec'].get('transform'):
-                display(f"  Skill · {skill['alias']} · {skill['digest'][:12]} · " + ('断网脚本' if skill['script'] else '模型'))
-            if parent := plan['spec'].get('after_plan'):
-                display(f'  等待同日计划 #{parent} 完成')
-            if source := plan['spec'].get('report_source'):
-                display('  本地报告 · ' + ('公开网页' if source == 'web' else 'GitHub 公开仓库计数'))
-            if plan['spec']['kind'] == 'weekly':
-                display('  GitHub 自动采集 · ' + ('已授权' if plan['spec'].get('github_stars') else '未授权'))
-            history = call_api(f"{path}/{plan['id']}")
-            if history:
-                last = history[0]
-                display(f"  最近 {_time(last['due'])} · {_STATES.get(last['status'], last['status'])}"
-                        + (' · 已延迟' if last['reason'] == 'delayed' else ''))
-        display(HELP)
+    if request in ('', 'recovery'):
+        _show_plans(call_api(path), display, recovery=request == 'recovery')
         return
     if match := re.fullmatch(r'supplement ([0-9]{1,12}) (\d{4}-\d{2}-\d{2}) (github|news|deep_dive)', request):
         number, date, module = match.groups()
@@ -237,11 +308,19 @@ def show_calendar(call_api, request, *, display, confirm):
                 due = due or datetime.fromtimestamp(next_weekly(datetime.now(SHANGHAI).timestamp()) - 604800, SHANGHAI)
                 _preview(call_api, due, display)
                 _budget(call_api, display)
-            display(f'运行计划 #{number} · ' + (f'指定周报 {_time(due.timestamp())}' if due else '沿用原授权与预算'))
+            if not plan:
+                display('没有找到这个计划。说“查看定时任务”核对编号。')
+                return
+            display(f"运行计划 #{number} · {plan['spec']['title']}")
+            if plan['spec']['kind'] != 'weekly' and plan.get('latest', {}).get('reason') in ('interrupted', 'cancelled'):
+                display('上次执行中断，请先核对已有结果。确认后会从头执行。')
+            display('  ' + (f'指定周报 {_time(due.timestamp())}' if due else '沿用原授权与预算'))
             if confirm():
                 result = call_api(f'{path}/{number}/run', method='POST', body={
                     'confirmed': True, 'request_key': uuid4().hex, 'weekly_due': due.isoformat() if due else None})
-                display(f"#{number} · {_time(result['due'])} · {_STATES.get(result['status'], result['status'])}")
+                display(f"#{number} · {_local_time(result['due'])} · {_STATES.get(result['status'], result['status'])}")
+            else:
+                display('已取消，没有重新执行。')
             return
         if not value:
             display('请提供新的时间或任务内容。')
@@ -284,18 +363,21 @@ def show_calendar(call_api, request, *, display, confirm):
             plan = call_api(f'{path}/{number}/{action}', method='POST', **fields)
             display(f"计划 #{number} · {_STATES[plan['state']]}")
             return
-        for run in call_api(f'{path}/{number}'):
+        history = call_api(f'{path}/{number}')
+        if not history:
+            display(f'计划 #{number} 暂无执行记录。说“查看定时任务”核对编号和时间。')
+        for run in history:
             delivery = {'local': '本机已留存', 'pending': '等待交付', 'not_delivered': '未交付'}
-            display(f"{_time(run['due'])} · {_STATES.get(run['status'], run['status'])} · "
+            display(f"{_local_time(run['due'])} · {_STATES.get(run['status'], run['status'])} · "
                     f"{delivery.get(run['delivery'], run['delivery'])}")
             if run['reason']:
-                display(f"  {_REASONS.get(run['reason'], run['reason'])}")
+                display(f"  {_REASONS.get(run['reason'], '未能正常完成，请核对任务记录。')}")
             notice = {'queued': '正在通知', 'shown': '已通知', 'failed': '通知失败',
                       'unknown': '通知结果未知', 'unavailable': '桌面通知不可用'}
             if run['notice'] in notice:
                 display(f"  {notice[run['notice']]}")
             if run['started'] is not None:
-                display(f"  实际开始 {_time(run['started'])}")
+                display(f"  实际开始 {_local_time(run['started'])}")
             if run['task_id'] is not None:
                 display(f"  模型 {run['model_calls']} 次 · 工具 {run['tool_calls']} 次 · /tasks {run['task_id']} 查看记录")
             if run['module']:
@@ -381,9 +463,11 @@ def show_calendar(call_api, request, *, display, confirm):
     if daily:
         display('确认后执行今天这期。以后每天北京时间零点起，Outpost 首次在线时执行一次，整天离线则跳过。')
     else:
-        display(f'首次 {due.isoformat(timespec="seconds")} · Asia/Shanghai · '
+        display(f'首次 {_local_time(due.timestamp())} · 北京时间 · '
                 + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
-    display(f'有效至 {expires.isoformat(timespec="seconds")} · 补跑窗口 {window // 3600} 小时 · 本机留存')
+    display(f'授权至 {_local_time(expires.timestamp())} · 结果保存在本机')
+    if not daily:
+        display(f'关机时不会执行。重新打开 Outpost 时，在原定时间后 {window // 3600} 小时内可补做一次，到期就跳过。')
     if parent := extra.get('after_plan'):
         display(f'等待北京时间同日计划 #{parent} 成功，超出补跑窗口则跳过，不读取前置任务内容。')
     if binding := extra.get('skill'):
@@ -411,6 +495,7 @@ def show_calendar(call_api, request, *, display, confirm):
     elif 'skill' not in extra:
         display('资料与工具范围 无')
     if not confirm():
+        display('已取消，没有创建定时任务。')
         return
     plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
                     'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,

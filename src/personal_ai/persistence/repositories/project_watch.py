@@ -210,7 +210,12 @@ def watches(runtime):
             revision, files = current_plan(db, row['task_id'])
             config = settings(db, row['task_id'], revision) if files is not None else None
             if config:
-                plans.append(dict(row) | config | {'watch_files': files, 'reason': blocked.get(row['task_id'])})
+                check = db.execute("""SELECT type, created_at, json_extract(detail, '$.reason') AS reason,
+                        json_extract(detail, '$.count') AS count FROM runtime_events
+                    WHERE task_id=? AND id>? AND type IN ('project_schedule_skipped','project_watch_started')
+                    ORDER BY id DESC LIMIT 1""", (row['task_id'], revision)).fetchone()
+                plans.append(dict(row) | config | {'watch_files': files, 'reason': blocked.get(row['task_id']),
+                                                   'last_check': dict(check) if check else None})
         return plans
 
 

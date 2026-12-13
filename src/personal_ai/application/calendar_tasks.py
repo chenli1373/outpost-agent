@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import sqlite3
 import time
@@ -139,7 +140,22 @@ class CalendarTasks(ExistingReports):
 
     def list(self):
         with self.store.session() as db:
-            return [self._plan(row) for row in db.execute('SELECT * FROM calendar_plans ORDER BY id DESC')]
+            # One snapshot for the whole list, without loading reports or counting model calls.
+            rows = db.execute("""SELECT p.*, r.due AS last_due, r.started, r.status, r.reason, r.delivery,
+                    r.notice, r.queued_at, json_extract(r.spec,'$.daily_available') AS daily,
+                    (SELECT MAX(m.due) FROM calendar_runs m WHERE m.plan_id=p.id AND m.status='missed') AS missed
+                FROM calendar_plans p LEFT JOIN calendar_runs r ON r.plan_id=p.id AND r.due=(
+                    SELECT MAX(h.due) FROM calendar_runs h WHERE h.plan_id=p.id)
+                ORDER BY p.id DESC""")
+            plans = []
+            for row in rows:
+                plan = self._plan(row)
+                if row['last_due'] is not None:
+                    plan['latest'] = {k: row[k] for k in ('started', 'status', 'reason', 'delivery', 'notice',
+                                                          'queued_at', 'daily')} | {'due': row['last_due']}
+                    plan['last_missed'] = row['missed']
+                plans.append(plan)
+            return plans
 
     def history(self, plan_id):
         with self.store.session() as db:
@@ -243,15 +259,23 @@ class CalendarTasks(ExistingReports):
                 plan = self._plan(raw)
                 due, spec = plan['due'], plan['spec']
                 repeat = spec['repeat_seconds']
+                if due >= spec['expires']:
+                    db.execute("UPDATE calendar_plans SET due=NULL, state='paused' WHERE id=?", (plan['id'],))
+                    continue
                 # Coalesce a long offline gap. An expired interval gets one explicit missed record.
                 newest = due + int((now - due) // repeat) * repeat if repeat else due
+                # Do not move a repeating plan past its last authorized occurrence on a late restart.
+                if repeat and newest >= spec['expires'] and due < spec['expires']:
+                    newest = due + ((math.nextafter(spec['expires'], -math.inf) - due) // repeat) * repeat
                 if newest > due:
                     db.execute("INSERT OR IGNORE INTO calendar_runs(plan_id,due,status,reason,spec,delivery) VALUES(?,?,'missed',?,?,'not_delivered')",
                                (plan['id'], due, 'offline_occurrences_coalesced', raw['spec']))
                 db.execute('INSERT OR IGNORE INTO calendar_runs(plan_id,due,spec) VALUES(?,?,?)',
                            (plan['id'], newest, raw['spec']))
-                db.execute('UPDATE calendar_plans SET due=? WHERE id=?',
-                           (newest + repeat if repeat else None, plan['id']))
+                next_due = newest + repeat if repeat else None
+                if now >= spec['expires']:
+                    next_due = None
+                db.execute('UPDATE calendar_plans SET due=? WHERE id=?', (next_due, plan['id']))
             return [dict(row) for row in db.execute('''SELECT r.*, p.state FROM calendar_runs r
                 JOIN calendar_plans p ON p.id=r.plan_id
                 WHERE r.status IN ('pending','running') ORDER BY r.due, r.plan_id''')]
@@ -417,13 +441,13 @@ class CalendarTasks(ExistingReports):
                 continue
             if now >= spec['expires']:
                 with self.store.session() as db:
-                    self._finish(db, row, 'missed', 'authorization_expired')
+                    self._finish(db, row, 'missed', 'authorization_expired', finished=now)
                     db.execute("UPDATE calendar_plans SET state='paused' WHERE id=? AND state='active'", (row['plan_id'],))
                 continue
             if now >= (row['queued_at'] or row['due']) + spec['window']:
                 with self.store.session() as db:
                     reason = 'window_elapsed_waiting_for_budget' if row['reason'] == 'waiting_for_budget' else 'window_elapsed'
-                    self._finish(db, row, 'missed', reason)
+                    self._finish(db, row, 'missed', reason, finished=now)
                 continue
             if row['state'] != 'active':
                 continue
@@ -445,7 +469,7 @@ class CalendarTasks(ExistingReports):
             if spec['kind'] == 'reminder':
                 with self.store.session() as db:
                     saved = self._finish(db, row, 'reminded', 'delayed' if now - row['due'] >= 60 else None,
-                                         delivery='local', started=now)
+                                         delivery='local', started=now, finished=now)
                 if saved:
                     self._notify(row, notify, '定时提醒（已延迟）' if now - row['due'] >= 60 else '定时提醒')
                 continue

@@ -2330,7 +2330,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     try:
                         show_calendar(call_api, calendar_request,
                             display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
-                            confirm=lambda: composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() == 'y')
+                            confirm=lambda: composer.read('输入“确认”继续，直接回车取消 › ', '', lambda _: []).strip().lower() in {'y', 'yes', '确认', '确定'})
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     except (*_LOOKUP_ERRORS, ValueError):

@@ -29,6 +29,8 @@ def intent(text):
         return None
     if re.search(r'提醒我(?:去|要|记得)?跟进|(?:不要|别|不用)(?:暂停|取消|停止|恢复)|跟进(?:这个)?功能|(?:写|生成|翻译|解释).*(?:跟进|盯)', s):
         return None
+    if re.fullmatch(r'(?:请)?(?:帮我)?(?:看看|查一下)?(?:开机后|重启后|关机后)?[，,]?(?:你)?(?:之前|原来)?(?:的)?(?:项目)?跟进(?:还在吗|还在继续吗|还有效吗|正常吗|还在运行吗|停了吗|恢复了吗|有没有中断|有没有漏掉)', s):
+        return 'list'
     if re.search(r'(?:查看|打开|读一下|看看|给我看|最新的?)(?:项目|跟进|第?[#＃]?\d+号?)*简报|跟进(?:到哪了|得怎么样|情况如何)', s):
         return 'report'
     if re.search(r'(?:有哪些|查查|查一下|查看|看看|列出|显示|什么|正在|还在).{0,10}跟进|跟进(?:列表|有哪些|了什么|哪些|什么项目)|在盯(?:着)?(?:什么|哪些)', s):
@@ -124,7 +126,13 @@ def show_watch(api, text, action, *, project, model_alias, display, ask):
         if not reports:
             display('暂时没有可看的跟进简报。说“查看跟进”核对检查安排。')
         for report in reports:
-            display(f"#{report['task_id']}  {report['title']}\n{report['summary']}\n  完整记录 · /resume {report['session_id']}")
+            summary = report['summary'].strip()
+            if len(report['summary']) >= 240:
+                # The API provides a 240-character preview, sometimes ending mid-table.
+                first = summary.split('\n\n', 1)[0].strip()
+                end = max(summary.rfind('。') + 1, summary.rfind('\n'))
+                summary = first if 16 <= len(first) < len(summary) else summary[:end or 239].rstrip() + '…'
+            display(f"#{report['task_id']}  {report['title']}\n{summary}\n  完整记录 · /resume {report['session_id']}")
         return
     if action == 'list':
         if not plans:
@@ -141,6 +149,17 @@ def show_watch(api, text, action, *, project, model_alias, display, ask):
                 display('  核对 ' + '、'.join(plan['watch_files']))
             if plan.get('correction'):
                 display('  已更正 · ' + plan['correction'])
+            if check := plan.get('last_check'):
+                stamp = datetime.fromisoformat(check['created_at']).astimezone().strftime('%m-%d %H:%M')
+                if check['reason'] == 'unchanged':
+                    outcome = '与上次相比没有变化，无需新简报'
+                elif check['type'] == 'project_schedule_skipped':
+                    outcome = '未能核实进度'
+                else:
+                    outcome = {'completed': '已生成简报', 'running': '正在核对',
+                               'paused': '等待继续'}.get(plan['status'], '本次核对尚未完成')
+                merged = f" · 合并了 {check['count']} 个到期时段" if (check['count'] or 0) > 1 else ''
+                display(f'  最近检查 {stamp} · {outcome}{merged}')
             if plan.get('reason'):
                 display('  需要处理 · ' + plan['reason'])
         if plans:
@@ -235,6 +254,7 @@ def show_watch(api, text, action, *, project, model_alias, display, ask):
                 ('、' + '、'.join(names) if names else '（未选择文件）') +
                 f'\n  检查时间    现在开始，每 {duration(seconds)} 一次，{limit}\n  通知方式    {_ALERTS[alert]}' +
                 f'\n  使用模型    {model or "默认模型"} · 首次和有变化时生成简报，每轮最多 3 次模型请求')
+        display('  关机期间不检查。重新打开后，会在授权有效时合并核对最新变化。')
         if names:
             display('  只读选中的文本文件，内容会提交给模型。' + ('沿用已有项目信任。' if access['trusted'] else '临时读取授权 30 分钟，到期需重新授权。'))
         else:
