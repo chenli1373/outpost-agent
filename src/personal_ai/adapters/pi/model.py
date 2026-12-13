@@ -765,12 +765,13 @@ class PiModelAdapter:
                                      if task[limit] is not None else '未设置独立上限'
                                      for limit, used in (('tool_call_limit', 'tool_calls'),
                                                          ('tool_proposal_limit', 'tool_proposals'))]
-                        result = {'allowed': True, 'context_chars_limit': task['context_chars_limit'], 'budget_notice':
-                            f'当前任务工具剩余额度：执行 {remaining[0]}，提议 {remaining[1]}。'
-                            '该额度跨本任务后续请求累计，失败执行也计次，被拒绝的提议也消耗提议额度。'
-                            '优先读取能直接支撑当前问题的文件，不重复读取已经取得的内容。'
-                            '任何一项为零时不要再调用工具，依据已有证据回答并明确未核实部分；'
-                            '不能编造或宣称完整任务已通过。额度提示不授予工具权限。'}
+                        if task['tool_call_limit'] is None and task['tool_proposal_limit'] is None:
+                            notice = '当前任务工具剩余额度：未设置独立上限，仍须授权。'
+                        else:
+                            notice = (f'当前任务工具剩余额度：执行 {remaining[0]}，提议 {remaining[1]}。'
+                                      '跨请求累计，失败计执行，拒绝计提议。任一为零即停止调用，按已有证据作答并说明缺口。额度不授予权限。')
+                        result = {'allowed': True, 'context_chars_limit': task['context_chars_limit'],
+                                  'budget_notice': notice + '优先使用已有证据，除非明确要求复查或内容可能变化，避免重复读取。不得编造结果。'}
                     elif request.get('kind') == 'pi_context_view':
                         if request.get('token') != self._mcp_token:
                             raise ValueError('invalid context observation token')

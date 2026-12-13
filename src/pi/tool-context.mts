@@ -84,6 +84,40 @@ function projectSkillRepetitions(source: ContextEvent['messages'], visible: Cont
   return projected;
 }
 
+// Compare completed reads in this request only. Never memoize execution or change the session log.
+function projectRepeatedReads(source: ContextEvent['messages'], visible: ContextEvent['messages'],
+  batchCalls: ReadonlySet<string>) {
+  const calls = new Map<string, string>();
+  const previous = new Map<string, string>();
+  let projected = visible;
+  for (const [index, message] of source.entries()) {
+    if (message.role === 'assistant') {
+      for (const part of message.content) {
+        if (part.type !== 'toolCall' || part.name !== 'read') continue;
+        const { path, offset, limit } = part.arguments;
+        if (typeof path === 'string' && path) calls.set(part.id, JSON.stringify([path, offset, limit]));
+      }
+    }
+    if (message.role !== 'toolResult' || message.toolName !== 'read') continue;
+    const key = calls.get(message.toolCallId);
+    if (!key) continue;
+    const part = message.content[0];
+    if (message.isError || message.details || message.content.length !== 1 || part?.type !== 'text' ||
+        part.text.startsWith('[Read image file ') || part.text.length < 192) {
+      previous.delete(key);
+      continue;
+    }
+    const result = visible[index];
+    if (result.role === 'toolResult' && previous.get(key) === part.text && !batchCalls.has(message.toolCallId)) {
+      if (projected === visible) projected = visible.slice();
+      projected[index] = { ...result, content: [{ type: 'text',
+        text: '[已重新读取。系统逐字比对了本次和上次同路径、同范围的返回文本，完全一致。两份原文均保留，本次省略重复正文。]' }] };
+    }
+    previous.set(key, part.text);
+  }
+  return projected;
+}
+
 // Coordinates are only a request view of intact default text reads.
 function presentReadCoordinates(source: ContextEvent['messages'], visible: ContextEvent['messages'],
   fixedCalls: ReadonlySet<string>) {
@@ -127,7 +161,9 @@ export function projectToolContext(messages: ContextEvent['messages'], maxChars:
     const numbered = presentReadCoordinates(original, items, fixedCalls);
     return { messages: numbered !== items && fits(numbered) ? numbered : items, compacted };
   };
-  const deduplicated = projectSkillRepetitions(original, messages, batchCalls);
+  // Only reference an earlier read if its entire text still fits. Under pressure use normal paging.
+  const skills = projectSkillRepetitions(original, messages, batchCalls);
+  const deduplicated = projectRepeatedReads(original, skills, batchCalls);
   if (deduplicated !== messages && fits(deduplicated)) return view(deduplicated, false);
   if (fits(messages)) return view(messages, false);
   // Under pressure, keep the copy that would receive the largest allocation.
