@@ -400,9 +400,9 @@ class Memory:
         if (not session_id or not binding or not binding['active'] or binding['daily_session_id'] != session_id
                 or binding['memory_identity'] != model or binding['memory_mode'] not in ('combined', 'channel')):
             return []
-        return [row for row in self.active_for('channel:wechat')
-                if canonical_memory_kind(row['kind']) in {'user', 'feedback'}
-                and (row['scope'] == 'channel:wechat' or binding['memory_mode'] == 'combined')]
+        include_global = binding['memory_mode'] == 'combined'
+        rows = self.active_for('channel:wechat', include_global=include_global)
+        return [row for row in rows if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
 
     def confirm(self, memory_id: int):
         with self.store.session() as db:
