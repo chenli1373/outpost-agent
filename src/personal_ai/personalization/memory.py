@@ -359,11 +359,22 @@ class Memory:
         key = int(parts[2]), int(parts[3])
         if max(key) >= 2**63:
             return False
-        if key not in reports:
-            reports[key] = WorkContext.patterns_for(db, *key)
-        report = reports[key]
-        return (bool(report.get('project')) and row['scope'].endswith(':project:' + report['project'])
-                and any(group['revision'] == parts[4] for group in report['items']))
+        origin, focus = key
+        current = WorkContext._current(db)
+        owners = [origin]
+        if current != origin and db.execute('SELECT 1 FROM daily_work_sources WHERE owner=? AND origin=?',
+                                             (current, origin)).fetchone():
+            owners.append(current)
+        for owner in owners:
+            if (owner, focus) not in reports:
+                reports[owner, focus] = WorkContext.patterns_for(db, owner, focus)
+            report = reports[owner, focus]
+            project = report.get('project')
+            if not project or not row['scope'].endswith(':project:' + project):
+                return False
+            if not any(WorkContext.method_revision(origin, project, group) == parts[4] for group in report['items']):
+                return False
+        return True
 
     def diagnostic_metadata(self, scope):
         with self.store.session() as db:

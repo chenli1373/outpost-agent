@@ -29,11 +29,25 @@ def task_number(text):
 
 def acceptance_events(db, owner, number):
     """Only use explicit receipts and the specific response approved for that input."""
+    for row in _accepted_rows(db, owner, [number], 20):
+        yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
+                   task=row['task'], kind='正式验收', day=None, reason=None, event=row['event'], artifact=row['artifact'],
+                   statement=f"任务 #{row['task']} 的成果 #{row['artifact']}（第 {row['version']} 版）已验收。")
+
+
+def latest_acceptances(db, owner, numbers):
+    latest = {}
+    for row in _accepted_rows(db, owner, numbers, -1):
+        latest.setdefault(row['work'], row)
+    return latest
+
+
+def _accepted_rows(db, owner, numbers, limit):
     if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return
-    rows = db.execute("""WITH scope(origin,through) AS (
+    yield from db.execute("""WITH scope(origin,through) AS (
         SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-        SELECT m.id,m.session_id,e.created_at,e.id AS event,a.id AS artifact,a.version,t.id AS task
+        SELECT coalesce(w.number,0) AS work,m.id,m.session_id,e.created_at,e.id AS event,a.id AS artifact,a.version,t.id AS task
         FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
         JOIN daily_work_tasks link ON link.receipt=m.id
         LEFT JOIN daily_work_members w ON w.message=m.id
@@ -43,15 +57,11 @@ def acceptance_events(db, owner, number):
             AND a.kind='runtime_response' AND a.session_id=e.session_id
         JOIN runtime_messages reply ON reply.session_id=a.session_id
             AND a.content_ref='runtime-message://'||reply.id AND reply.role='assistant'
-        WHERE m.source='work_receipt' AND coalesce(w.number,0)=?
+        WHERE m.source='work_receipt' AND coalesce(w.number,0) IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (SELECT 1 FROM daily_work_changes WHERE message=m.id AND owner=?)
         AND link.input_id=(SELECT max(id) FROM runtime_messages WHERE session_id=a.session_id
                            AND role='user' AND id<reply.id)
-        ORDER BY e.id DESC LIMIT 20""", (owner, owner, number, owner))
-    for row in rows:
-        yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
-                   task=row['task'], kind='正式验收', day=None, reason=None, event=row['event'], artifact=row['artifact'],
-                   statement=f"任务 #{row['task']} 的成果 #{row['artifact']}（第 {row['version']} 版）已验收。")
+        ORDER BY e.id DESC LIMIT ?""", (owner, owner, json.dumps(numbers), owner, limit))
 
 
 def outputs(db, owner):

@@ -260,17 +260,18 @@ class WorkContext:
             return work_outputs.outputs(db, self._current(db))
 
     @staticmethod
-    def _event_sources(db, owner, number):
+    def _event_sources(db, owner, number, *, numbers=None):
         rows = db.execute("""WITH scope(origin,through) AS (
             SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-            SELECT m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
+            SELECT coalesce(w.number,0) AS work,m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
                    substr(m.content,coalesce(seg.start,0)+1) AS content
             FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
             LEFT JOIN daily_work_members w ON w.message=m.id
             LEFT JOIN daily_work_segments seg ON seg.message=m.id
             LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
-            WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0)=?
-            AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""", (owner, owner, owner, number))
+            WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0) IN (SELECT value FROM json_each(?))
+            AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""",
+            (owner, owner, owner, json.dumps([number] if numbers is None else numbers)))
         for row in rows:
             text = row['replacement'] or row['content']
             try:
@@ -313,18 +314,16 @@ class WorkContext:
         projects = {row['number']: row['directory'] for row in items}
         if focus not in projects:
             return {'items': [], 'reason': 'project'}
-        observations = []
-        for number, directory in projects.items():
-            if directory != projects[focus]:
-                continue
-            receipts = list(work_outputs.acceptance_events(db, owner, number))
-            if not receipts:
-                continue
-            receipt = receipts[0]
-            for row, text in WorkContext._event_sources(db, owner, number):
-                for observation in review_observations(text):
-                    source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
-                    observations.append((observation, source))
+        numbers = [n for n, directory in projects.items() if directory == projects[focus]]
+        receipts = work_outputs.latest_acceptances(db, owner, numbers)
+        by_work = {}
+        for row, text in WorkContext._event_sources(db, owner, None, numbers=list(receipts)):
+            number = row['work']
+            receipt = receipts[number]
+            for observation in review_observations(text):
+                source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
+                by_work.setdefault(number, []).append((observation, source))
+        observations = (item for number in numbers for item in by_work.get(number, ()))
         groups = repeated_methods(observations)
         project = sha256(projects[focus].encode()).hexdigest()
         for group in groups:
