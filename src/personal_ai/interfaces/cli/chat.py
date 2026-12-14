@@ -719,6 +719,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             elif (current.get('pending_confirmation') or current.get('pending_write_approval')
                     or current.get('pending_initial_authorization')):
                 outcome = '需要你处理'
+            elif current.get('delivery_issue'):
+                outcome = '需要核对文件'
             else:
                 outcome = '已完成' if status == 'completed' else f'状态为 {status}'
             composer.clear()
@@ -880,6 +882,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         print(artifact['content'].translate(_TERMINAL_CONTROLS))
 
     def show_delivery_failures(task):
+        if issue := task.get('delivery_issue'):
+            print_error(issue['message'])
         failures = task.get('delivery_failures', ())
         if any(failure.get('conflict') for failure in failures):
             print_error('保存时遇到文件冲突。原文件和草稿都已保留。用 /artifacts 查看差异、保留原文件或另存草稿。')

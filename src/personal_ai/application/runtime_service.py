@@ -30,6 +30,7 @@ from ..domain.session import FILE_REFERENCE_HEADER, ImageAttachment, Message, di
 from ..persistence.database import StateConflict
 from ..runtime.context import ContextLimit, compact_messages, runtime_context_bytes
 from ..runtime.engine import AgentLoop, RunResult
+from ..rsi.diagnosis import delivery_issue
 from ..runtime.context.compactor import EXCERPT_PREFIX
 from ..runtime.context.summary import summary_request
 from ..persistence.repositories.runtime import RuntimeStore
@@ -2191,6 +2192,12 @@ class RuntimeService:
                         next_action += (f' 文件产物 {artifact_id} 的独立审查引文行号不符。{reported}，'
                                         f'逐字匹配第 {issue["matched_start_line"]} 至 {issue["matched_end_line"]} 行。'
                                         '请核对本次送审证据范围。')
+        if status == 'completed' and task['tool_proposals']:
+            current = self.runtime.latest_session(task_id)['id']
+            if issue := delivery_issue(self.runtime.current_file_operations(current)):
+                diagnostic_events['delivery_issue'] = issue
+                repair_layer = 'none'
+                next_action = issue['message'] + ' ' + next_action
         return {
             'task_id': task_id,
             'status': status,
@@ -2601,6 +2608,8 @@ class RuntimeService:
                 task['session_id'] = session_id
             if task['status'] == 'completed':
                 task['result'] = self.runtime.last_reply(session_id)
+                if task['tool_proposals'] and (issue := delivery_issue(self.runtime.current_file_operations(session_id))):
+                    task['delivery_issue'] = issue
                 if task['mode'] == 'interactive':
                     task['turn_duration_seconds'] = self.runtime.completed_turn_duration(session_id)
         adapter = self._steering_adapters.get(task_id)

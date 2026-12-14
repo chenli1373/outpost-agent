@@ -2781,6 +2781,18 @@ class RuntimeStore:
             return [dict(row) | {'argument_keys': json.loads(row['argument_keys'])} for row in db.execute(
                 'SELECT * FROM runtime_tool_calls WHERE task_id=? ORDER BY id', (task_id,))]
 
+    def current_file_operations(self, session_id):
+        # 追问可共用执行轮次，只取最近一次用户输入之后的文件操作，不读取路径或正文。
+        with self.store.session() as db:
+            return db.execute("""SELECT c.tool,c.status,c.reason FROM runtime_messages m
+                JOIN runtime_tool_calls c ON c.session_id=m.session_id AND c.call_id=m.tool_call_id
+                    AND c.tool=m.name
+                WHERE m.session_id=? AND m.role='tool' AND m.id>(
+                    SELECT MAX(id) FROM runtime_messages WHERE session_id=? AND role='user'
+                        AND name IS NOT 'output_continuation')
+                    AND c.tool IN ('read','document.read','write','edit','artifact.write','artifact.edit')
+                ORDER BY m.id""", (session_id, session_id)).fetchall()
+
     def call_trace(self, task_id, *, attempt_id=None):
         with self.store.session() as db:
             db.execute('BEGIN')
