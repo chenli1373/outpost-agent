@@ -175,7 +175,8 @@ def _dream_control(api, action, display, confirm):
         display('还没有可用额度。可以说“把每天的自动任务额度设为 5 次”。')
     elif budget['used'] >= budget['limit']:
         display('今天的自动额度已用完，等额度恢复后再整理。')
-    labels = {'done': '已处理', 'pending': '等待空闲', 'requested': '已排队，等手头的事忙完就整理',
+    labels = {'suggestions': '已整理，有重复认可的做法。说“查看记忆建议”核对，确认后才会记住',
+              'done': '已处理', 'pending': '等待空闲', 'requested': '已排队，等手头的事忙完就整理',
               'running': '正在整理', 'uncertain': '上次整理中断，可能已扣费。已暂停，想再试可说“重新整理工作摘要”',
               'paused': '已回退', 'failed': '未能整理，可说“重新整理工作摘要”',
               'sensitive': '已跳过可能含有凭据的内容，原记录仍保留',

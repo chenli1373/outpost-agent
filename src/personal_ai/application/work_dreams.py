@@ -124,7 +124,10 @@ async def consolidate(records, job, resolve, busy, budget):
                                    model=model, stage='Dreaming', automatic=True, authorize=authorize,
                                    authorize_in_transaction=lambda db: dreams.claim(db, job, claimed['stamp']))
         authorize()
-        dreams.save(store, claimed, validate(job, text), dispatched=True)
+        facts = validate(job, text)
+        suggestions = await asyncio.to_thread(dreams.pending_methods, store, claimed)
+        authorize()
+        dreams.save(store, claimed, facts, dispatched=True, suggestions=suggestions)
     except asyncio.CancelledError:
         dreams.defer(store, claimed, 'uncertain')
         raise

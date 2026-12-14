@@ -175,6 +175,8 @@ def control(db, owner, number, action, identity, idle):
         JOIN daily_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
     queue = [dict(r) for r in rows]
     for item in queue:
+        if item['status'] == 'suggestions' and (item['number'] != number or not _unreviewed(db, owner, number)):
+            item['status'] = 'done'
         if not _safe(item['title']):
             item['title'] = '工作 #' + str(item['number'])
     return {'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
@@ -303,7 +305,29 @@ def check(db, job, *, dispatched=False):
         raise StateConflict('空闲整理依据已变更')
 
 
-def save(store, job, facts, *, dispatched=False):
+def _unreviewed(db, owner, number):
+    from .work_context import WorkContext
+
+    report = WorkContext.patterns_for(db, owner, number)
+    if not report['items'] or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='memories'").fetchone():
+        return False
+    project = report['project']
+    keys = [row[0] for row in db.execute("""SELECT key FROM memories
+        WHERE key GLOB 'work_method_*' AND scope LIKE ?""", ('%:project:' + project,))]
+    return any(not WorkContext.method_reviewed(keys, project, group) for group in report['items'])
+
+
+def pending_methods(store, job):
+    # Persist only a hint in the summary queue. Recheck sources on display and confirmation.
+    if job['more']:
+        return False
+    with store.session() as db:
+        db.execute('BEGIN')
+        check(db, job, dispatched=True)
+        return _unreviewed(db, job['owner'], job['number'])
+
+
+def save(store, job, facts, *, dispatched=False, suggestions=False):
     with store.session() as db:
         db.execute('BEGIN IMMEDIATE')
         check(db, job, dispatched=dispatched)
@@ -313,7 +337,7 @@ def save(store, job, facts, *, dispatched=False):
                    (*pair, version, job['messages'][-1]['id'], json.dumps(facts, ensure_ascii=False)))
         db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version<=?', (*pair, version-3))
         db.execute("UPDATE daily_dream_queue SET status=?,stamp=? WHERE stamp=?",
-                   ('pending' if job['more'] else 'done', uuid4().hex, job['stamp']))
+                   ('pending' if job['more'] else 'suggestions' if suggestions else 'done', uuid4().hex, job['stamp']))
 
 
 def defer(store, job, status):
