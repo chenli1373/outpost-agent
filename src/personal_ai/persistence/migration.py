@@ -9,6 +9,18 @@ from .memory_schema import memory_version, verify_memory_schema
 
 # 迁移时保留原编号与秒级时间。JSON 保持文本编码，便于保留原始版本。
 _FIELDS = {
+    'memory_deletion_audit': {'id': 'BIGINT', 'memory_id': 'BIGINT', 'key_digest': 'TEXT', 'scope_digest': 'TEXT'},
+    'daily_chat_messages': {'id': 'BIGINT', 'session_id': 'BIGINT', 'source': 'TEXT'},
+    'daily_work_sources': {'owner': 'BIGINT', 'origin': 'BIGINT', 'through': 'BIGINT'},
+    'daily_dream_queue': {'owner': 'BIGINT', 'number': 'BIGINT', 'stamp': 'TEXT', 'status': 'TEXT',
+                          'updated': 'DOUBLE PRECISION'},
+    'runtime_tasks': {'id': 'BIGINT', 'previous_task_id': 'BIGINT', 'status': 'TEXT'},
+    'runtime_sessions': {'id': 'BIGINT', 'task_id': 'BIGINT', 'attempt_id': 'BIGINT', 'status': 'TEXT'},
+    'runtime_input_queue': {'id': 'BIGINT', 'task_id': 'BIGINT', 'session_id': 'BIGINT',
+                            'source': 'TEXT', 'request_id': 'TEXT', 'status': 'TEXT'},
+    'wechat_private_inputs': {'id': 'BIGINT', 'generation': 'TEXT', 'source_id': 'TEXT', 'task_id': 'BIGINT',
+                              'session_id': 'BIGINT', 'input_id': 'BIGINT', 'status': 'TEXT'},
+    'wechat_web_approvals': {'id': 'BIGINT', 'input_id': 'BIGINT', 'request_id': 'TEXT', 'delivery_status': 'TEXT'},
     'memories': {'id': 'BIGINT', 'recorded_at': 'BIGINT', 'expires_at': 'BIGINT',
                  'source_ticket': 'BIGINT', 'source_batch': 'BIGINT', 'replaced_id': 'BIGINT'},
     'daily_memory_recall': {'message': 'BIGINT', 'available': 'INTEGER', 'selected': 'INTEGER',
@@ -17,9 +29,31 @@ _FIELDS = {
     'daily_dream_versions': {'owner': 'BIGINT', 'number': 'BIGINT', 'version': 'BIGINT',
                              'through': 'BIGINT', 'facts': 'TEXT', 'created': 'TEXT'},
 }
-_KEYS = {'memories': ['id'], 'daily_memory_recall': ['message'], 'daily_learning_exclusions': ['owner'],
+_OPTIONAL = {'runtime_': ('runtime_tasks', 'runtime_sessions', 'runtime_input_queue'),
+             'wechat_': ('wechat_private_inputs', 'wechat_web_approvals')}
+_UNIQUE = {'runtime_input_queue': ['source', 'request_id'], 'wechat_private_inputs': ['generation', 'source_id'],
+           'wechat_web_approvals': ['request_id']}
+_NULLABLE = {'memories': {'recorded_at', 'expires_at', 'source_ticket', 'source_batch', 'replaced_id'},
+             'daily_memory_recall': {'diagnostics'}, 'daily_chat_messages': {'session_id'},
+             'runtime_tasks': {'previous_task_id'}, 'runtime_sessions': {'attempt_id'},
+             'wechat_private_inputs': {'task_id', 'session_id', 'input_id'}}
+_KEYS = {'daily_dream_queue': ['owner', 'number'], 'daily_work_sources': ['owner', 'origin'],
+         'daily_memory_recall': ['message'], 'daily_learning_exclusions': ['owner'],
          'daily_dream_versions': ['owner', 'number', 'version']}
 _REFERENCES = {
+    'memory_deletion_audit': [],
+    'daily_chat_messages': [('session_id', 'daily_chat_sessions', 'id', 'NO ACTION')],
+    'daily_work_sources': [('owner', 'daily_chat_sessions', 'id', 'CASCADE'),
+                           ('origin', 'daily_chat_sessions', 'id', 'CASCADE')],
+    'daily_dream_queue': [('owner', 'daily_work_items', 'owner', 'CASCADE'),
+                          ('number', 'daily_work_items', 'number', 'CASCADE')],
+    'runtime_tasks': [('previous_task_id', 'runtime_tasks', 'id', 'NO ACTION')],
+    'runtime_sessions': [('task_id', 'runtime_tasks', 'id', 'NO ACTION'),
+                         ('attempt_id', 'runtime_attempts', 'id', 'NO ACTION')],
+    'runtime_input_queue': [('task_id', 'runtime_tasks', 'id', 'CASCADE'),
+                            ('session_id', 'runtime_sessions', 'id', 'CASCADE')],
+    'wechat_private_inputs': [('input_id', 'runtime_messages', 'id', 'SET NULL')],
+    'wechat_web_approvals': [('input_id', 'wechat_private_inputs', 'id', 'NO ACTION')],
     'memories': [('source_ticket', 'tickets', 'id', 'NO ACTION'),
                  ('source_batch', 'skill_observation_batches', 'id', 'NO ACTION'),
                  ('replaced_id', 'memories', 'id', 'NO ACTION')],
@@ -54,24 +88,32 @@ def _check_table(db, schema, table, fields):
         return ['缺少表']
     columns = {c['name']: c for c in schema['tables'][table]}
     pk = [c['name'] for c in sorted(columns.values(), key=lambda c: c['pk']) if c['pk']]
-    issues = [] if pk == _KEYS[table] else ['主键不匹配']
+    issues = [] if pk == _KEYS.get(table, ['id']) else ['主键不匹配']
     links = [fk for fk in schema['foreign_keys'] if fk['owner'] == table]
     actual = [(fk['from'], fk['table'], fk['to'], fk['on_delete']) for fk in links]
-    if sorted(actual) != sorted(_REFERENCES[table]):
+    if (sorted(actual, key=str) != sorted(_REFERENCES[table], key=str)
+            or any(fk['table'] not in schema['tables'] or fk['on_update'] != 'NO ACTION' for fk in links)):
         issues.append('外键或级联规则不匹配')
-    elif table == 'daily_dream_versions' and len({fk['id'] for fk in links}) != 1:
+    elif table in ('daily_dream_versions', 'daily_dream_queue') and len({fk['id'] for fk in links}) != 1:
         issues.append('工作编号需要组合外键')
+    if unique := _UNIQUE.get(table):
+        if not any([part['name'] for part in index['parts'] if part['key']] == unique
+                   for index in schema['indexes']
+                   if index['table'] == table and index['unique'] and not index['partial']):
+            issues.append('缺少完整去重约束 ' + ', '.join(unique))
     checks = []
     for field, target in fields.items():
         if field not in columns:
             issues.append(f'缺少字段 {field}')
             continue
-        expected = 'INTEGER' if target == 'BIGINT' else target
+        expected = {'BIGINT': 'INTEGER', 'DOUBLE PRECISION': 'REAL'}.get(target, target)
         if columns[field]['type'].upper() != expected:
             issues.append(f'{field} 声明类型不匹配')
-        nullable = field in {'recorded_at', 'expires_at', 'source_ticket', 'source_batch', 'replaced_id', 'diagnostics'}
+        nullable = field in _NULLABLE.get(table, ())
         if nullable and columns[field]['notnull']:
             issues.append(f'{field} 应允许空值')
+        if not nullable and not columns[field]['notnull'] and not columns[field]['pk']:
+            issues.append(f'{field} 应禁止空值')
         # 标识符全部来自静态映射，按表一次扫描，只返回异常计数。
         problem = f"typeof({field}) != '{expected.lower()}'"
         if target == 'INTEGER':
@@ -90,7 +132,10 @@ def _check_table(db, schema, table, fields):
 def migration_contract(db):
     schema = schema_snapshot(db)
     payload = json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()
-    findings = {table: issues for table, fields in _FIELDS.items()
+    skipped = [table for prefix, group in _OPTIONAL.items()
+               if not any(name.startswith(prefix) for name in schema['tables']) for table in group]
+    checked = {table: fields for table, fields in _FIELDS.items() if table not in skipped}
+    findings = {table: issues for table, fields in checked.items()
                 if (issues := _check_table(db, schema, table, fields))}
     version = None
     try:
@@ -109,5 +154,5 @@ def migration_contract(db):
                 schema_digest=sha256(payload).hexdigest(), table_count=len(schema['tables']),
                 foreign_key_count=len(schema['foreign_keys']), index_count=len(schema['indexes']),
                 trigger_count=sum(kind == 'trigger' for kind, *_ in schema['objects']),
-                checked_fields=_FIELDS, issues=findings,
-                note='只检查列出的源库字段和约束，尚未验证 PostgreSQL 导入与回退。')
+                checked_fields=checked, skipped_tables=skipped, issues=findings,
+                note='只检查列出的源库字段和约束，本次未连接 PostgreSQL 或执行迁移。')
