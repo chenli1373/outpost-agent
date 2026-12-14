@@ -130,10 +130,14 @@ class Memory:
         with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.in_transaction:
                 db.execute('BEGIN IMMEDIATE')
-            if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
-                          (value.scope, value.key)).fetchone():
-                raise StateConflict('A confirmed value exists; correct or disable it explicitly')
-            return self.insert(db, value, 'confirmed', None)
+            existing = db.execute("""SELECT id,expires_at,kind,value FROM memories
+                WHERE status='confirmed' AND scope=? AND key=?""", (value.scope, value.key)).fetchone()
+            if existing:
+                if (existing['expires_at'] is None or existing['expires_at'] > datetime.now(timezone.utc).timestamp()
+                        or existing['value'] != value.text or canonical_memory_kind(existing['kind']) != canonical_memory_kind(value.kind)):
+                    raise StateConflict('A confirmed value exists; correct or disable it explicitly')
+                db.execute("UPDATE memories SET status='disabled' WHERE id=?", (existing['id'],))
+            return self.insert(db, value, 'confirmed', None, replaced_id=existing['id'] if existing else None)
 
     def sharing(self, source, model):
         with self.store.session() as db:

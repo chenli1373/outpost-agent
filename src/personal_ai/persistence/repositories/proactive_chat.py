@@ -49,6 +49,8 @@ class ProactiveChatRecords(WorkContext):
                 );
             ''')
             db.execute('BEGIN IMMEDIATE')
+            if 'changed_at' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_work_changes)')}:
+                db.execute('ALTER TABLE daily_work_changes ADD COLUMN changed_at TEXT')
             if 'model_selection' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_sessions)')}:
                 db.execute('ALTER TABLE daily_chat_sessions ADD COLUMN model_selection TEXT')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}

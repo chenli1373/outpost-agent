@@ -1,7 +1,7 @@
 """总会话工作记录。只保存原文引用，跨会话范围冻结在交接时的最后一条消息。"""
 
-from collections import deque
-from datetime import timedelta
+from datetime import datetime, timedelta
+from heapq import nlargest
 import json
 from pathlib import Path
 import re
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS daily_question_answers (
 CREATE TABLE IF NOT EXISTS daily_work_changes (
     owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
     message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
-    replacement TEXT NOT NULL, PRIMARY KEY(owner,message)
+    replacement TEXT NOT NULL, changed_at TEXT, PRIMARY KEY(owner,message)
 );
 '''
 
@@ -264,7 +264,7 @@ class WorkContext:
             number = work_items.focus(db, owner)
             rows = db.execute("""WITH scope(origin,through) AS (
                 SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-                SELECT m.id,m.session_id,m.created_at,c.replacement,
+                SELECT m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
                        substr(m.content,coalesce(seg.start,0)+1) AS content
                 FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
                 LEFT JOIN daily_work_members w ON w.message=m.id
@@ -272,19 +272,29 @@ class WorkContext:
                 LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
                 WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0)=?
                 AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""", (owner, owner, owner, number))
-            events = deque(maxlen=20)
-            for row in rows:
-                text = row['replacement'] or row['content']
-                try:
-                    ensure_memory_safe('work_event', text)
-                except StateConflict:
-                    continue
-                for event in events_from_statement(text, row['created_at']):
-                    if decisions_only and event['kind'] not in ('用户决定', '用户变更'):
+            def candidates():
+                for row in rows:
+                    text = row['replacement'] or row['content']
+                    try:
+                        ensure_memory_safe('work_event', text)
+                    except StateConflict:
                         continue
-                    events.append(dict(event, message=row['id'], session=row['session_id'],
-                                       recorded_at=row['created_at'], corrected=bool(row['replacement'])))
-            return {'work': number, 'items': list(events)}
+                    stamp = row['changed_at'] if row['replacement'] else row['created_at']
+                    for event in events_from_statement(text, stamp):
+                        if decisions_only and event['kind'] not in ('用户决定', '用户变更'):
+                            continue
+                        yield dict(event, message=row['id'], session=row['session_id'], original_at=row['created_at'],
+                                   recorded_at=stamp, corrected=bool(row['replacement']))
+                if not decisions_only:
+                    yield from work_outputs.acceptance_events(db, owner, number)
+
+            def order(pair):
+                index, event = pair
+                stamp = event['recorded_at'] or event['original_at']
+                return datetime.fromisoformat(stamp).timestamp(), index
+
+            recent = nlargest(20, enumerate(candidates()), key=order)
+            return {'work': number, 'items': [event for _, event in reversed(recent)]}
 
     def work_options(self, query=''):
         stamp = ''
@@ -358,7 +368,7 @@ class WorkContext:
                 db.execute('INSERT INTO daily_work_sources SELECT ?,origin,through FROM daily_work_sources WHERE owner=?',
                            (owner, source))
                 db.execute('INSERT INTO daily_work_sources VALUES (?,?,?)', (owner, source, last))
-                db.execute('INSERT INTO daily_work_changes SELECT ?,message,replacement FROM daily_work_changes WHERE owner=?',
+                db.execute('INSERT INTO daily_work_changes(owner,message,replacement,changed_at) SELECT ?,message,replacement,changed_at FROM daily_work_changes WHERE owner=?',
                            (owner, source))
                 work_dreams.inherit(db, owner, source)
                 db.execute('UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1 WHERE id=1', (owner,))
@@ -370,8 +380,8 @@ class WorkContext:
                     return {'original': row[0]}
                 if action == 'correct' and not text.strip():
                     raise StateConflict('请写明更正后的内容。')
-                db.execute('INSERT OR REPLACE INTO daily_work_changes VALUES (?,?,?)',
-                           (owner, number, text.strip() if action == 'correct' else ''))
+                db.execute('INSERT OR REPLACE INTO daily_work_changes(owner,message,replacement,changed_at) VALUES (?,?,?,?)',
+                           (owner, number, text.strip() if action == 'correct' else '', self.clock().isoformat()))
                 member = db.execute('SELECT number FROM daily_work_members WHERE message=?', (number,)).fetchone()
                 if member and db.execute('SELECT 1 FROM daily_work_items WHERE owner=? AND number=?', (owner, member[0])).fetchone():
                     work_dreams.touch(db, owner, member[0], invalidate=True)

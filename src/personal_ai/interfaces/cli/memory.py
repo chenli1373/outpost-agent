@@ -114,13 +114,17 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         scope = f"工作 #{data['work']}" if data['work'] else '当前对话'
         display(f'{scope} · 最近的记录（最多 20 条）')
         for item in data['items']:
-            when = item['day'] or '记录于 ' + datetime.fromisoformat(item['recorded_at']).strftime('%Y-%m-%d %H:%M')
-            note = ' · 已更正' if item['corrected'] else ''
+            stamp = item['recorded_at']
+            when = ('更正于 ' if item['corrected'] else '记录于 ') + (
+                datetime.fromisoformat(stamp).astimezone().strftime('%Y-%m-%d %H:%M') if stamp else '未知时间')
+            if item['day']:
+                when = f"{item['day']}（{when}）"
+            note = f" · 验收记录 #{item['event']}" if 'event' in item else ''
             display(f"{when} · {item['kind']}{note} · 工作记录 #{item['message']}")
             display(('  ' + item['statement']).translate(TERMINAL_CONTROLS))
             if item['reason'] or item['kind'] in ('用户决定', '用户变更'):
                 display(('  理由：' + (item['reason'] or '原话没有说明')).translate(TERMINAL_CONTROLS))
-        display(f"可以说“查看原文 {data['items'][-1]['message']}”核对当时的说法。")
+        display(f"可以说“查看原文 {data['items'][-1]['message']}”核对原始记录。")
         return True
     action = intent(prompt)
     if not action:
@@ -136,6 +140,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
                 raise ValueError('没有确认项目范围，未保存。')
         result = call('/memories', method='POST', body=payload)
         display(f"已在本机保存{'项目' if project else '个人'}记忆 #{result['id']}。")
+        if payload.get('expires_at'):
+            display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
         if not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
@@ -170,6 +176,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
                  r['expires_at'] is None or r['expires_at'] > now)]
     def label(r):
         suffix = ''
+        if r['expires_at'] is not None and r['expires_at'] > now:
+            suffix = datetime.fromtimestamp(r['expires_at']).strftime('（%Y-%m-%d %H:%M 失效）')
         if browsing:
             if r['status'] == 'disabled':
                 suffix = '（已停用）'
@@ -193,8 +201,11 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         change = remember_request('记住' + replacement)
         if not change or change['scope'] != 'global':
             raise ValueError('更正不能改变记忆的适用范围。')
+        replacement = change['text']
         new_value = replacement if re.search(r'记忆|#', target) else f'{target}为{replacement}'
         title = f'将哪条个人记忆改为“{new_value}”？'
+        if change['expires_at']:
+            title += datetime.fromisoformat(change['expires_at']).astimezone().strftime(' 新期限至 %Y-%m-%d %H:%M')
     elif operation == 'delete':
         title = '想忘掉哪条个人记忆？选中后可先查看影响。'
     else:
@@ -227,6 +238,6 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     else:
         result = call(f"/memories/{row['id']}", method='PUT', body=dict(key=row['key'], scope='global',
                       kind=row['kind'], text=new_value,
-                      expires_at=datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat() if row['expires_at'] else None))
+                      expires_at=change['expires_at'] or (datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat() if row['expires_at'] else None)))
         display(f"已更正个人记忆 #{result['id']}，旧版本已停用。")
     return True

@@ -27,6 +27,33 @@ def task_number(text):
     return int(match[1]) if match else None
 
 
+def acceptance_events(db, owner, number):
+    """Only use explicit receipts and the specific response approved for that input."""
+    if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
+        return
+    rows = db.execute("""WITH scope(origin,through) AS (
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT m.id,m.session_id,e.created_at,e.id AS event,a.id AS artifact,a.version,t.id AS task
+        FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+        JOIN daily_work_tasks link ON link.receipt=m.id
+        LEFT JOIN daily_work_members w ON w.message=m.id
+        JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
+        JOIN runtime_events e ON e.task_id=t.id AND e.type='artifact_accepted'
+        JOIN runtime_artifacts a ON a.task_id=t.id AND a.id=json_extract(e.detail,'$.artifact_id')
+            AND a.kind='runtime_response' AND a.session_id=e.session_id
+        JOIN runtime_messages reply ON reply.session_id=a.session_id
+            AND a.content_ref='runtime-message://'||reply.id AND reply.role='assistant'
+        WHERE m.source='work_receipt' AND coalesce(w.number,0)=?
+        AND NOT EXISTS (SELECT 1 FROM daily_work_changes WHERE message=m.id AND owner=?)
+        AND link.input_id=(SELECT max(id) FROM runtime_messages WHERE session_id=a.session_id
+                           AND role='user' AND id<reply.id)
+        ORDER BY e.id DESC LIMIT 20""", (owner, owner, number, owner))
+    for row in rows:
+        yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
+                   kind='正式验收', day=None, reason=None, event=row['event'], artifact=row['artifact'],
+                   statement=f"任务 #{row['task']} 的成果 #{row['artifact']}（第 {row['version']} 版）已验收。")
+
+
 def outputs(db, owner):
     if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return []

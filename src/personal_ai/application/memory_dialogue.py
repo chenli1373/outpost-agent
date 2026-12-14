@@ -1,13 +1,48 @@
 """识别电脑端用户明确提出的记忆操作，歧义交给本地选择界面。"""
+from datetime import datetime, timedelta, timezone
 import re
 from hashlib import sha256
 
 _EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
 _PROJECT = re.compile(r'(?:只在|仅在|在|只对|仅对)?(?:这个|当前|本|该)项目(?:里面|里|中|下)?')
-_TEMP = re.compile(r'这次|本次|今天|这一轮|临时|这轮|这段对话|本会话|这次会话')
+_TEMP = re.compile(r'这次|本次|这一轮|临时|这轮|这段对话|本会话|这次会话')
+_DAY = r'今天|明天|后天|本周末?|(?:本|这|下)?周[一二三四五六日天]|\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日'
+_END = re.compile(rf'(?:[，,；; ]*(?:有效期?[至到]|使用到|用到|保留到|截至|截止到)|[，,；; ]+到)\s*({_DAY})$')
+_START = re.compile(r'^(?:仅限|只在|仅在)?(今天|本周|这周)[，, ]*')
 
 
-def remember_request(text, *, project_key=None):
+def _duration(value, now):
+    day = None
+    if match := _END.search(value):
+        value, day = value[:match.start()].strip(), match[1]
+    elif match := _START.match(value):
+        value, day = value[match.end():], match[1]
+    if re.search(r'今天|明天|后天|本周|这周|下周|这几天|近期|最近|暂时|有效期|有效[至到]|截止|截至|保留到|用到|到周[一二三四五六日天]|接下来.{0,6}[天周月]|未来.{0,5}[天周月]', value):
+        raise ValueError('没有保存。请只写一个明确的截止日期，例如“请记住，回答简短一点，有效到本周末”。')
+    if not day:
+        return value, None
+    today = now.date()
+    if day[0].isdigit():
+        try:
+            end = datetime.strptime(day, '%Y-%m-%d' if '-' in day else '%Y年%m月%d日').date()
+        except ValueError:
+            raise ValueError('日期无效，没有保存。请核对年月日。') from None
+    elif '周' in day:
+        target = 6 if day[-1] in '周末天' else '一二三四五六日'.index(day[-1])
+        days = target - today.weekday()
+        if day.startswith('下') or (day.startswith('周') and days < 0):
+            days += 7
+        end = today + timedelta(days=days)
+    else:
+        end = today + timedelta(days={'今天': 0, '明天': 1, '后天': 2}[day])
+    if end < today or end == datetime.max.date():
+        raise ValueError('截止日期已过或超出范围，没有保存。请重新指定日期。')
+    # 使用下一天本地零点作为排他上限，覆盖截止日最后一秒。
+    midnight = datetime.combine(end + timedelta(days=1), datetime.min.time()).astimezone()
+    return value, midnight.astimezone(timezone.utc).isoformat()
+
+
+def remember_request(text, *, project_key=None, now=None):
     match = _EXPLICIT.fullmatch(text.strip())
     if not match:
         return None
@@ -16,6 +51,7 @@ def remember_request(text, *, project_key=None):
         raise ValueError('为保护隐私，不保存可能含有凭据的内容。')
     if _TEMP.search(value):
         raise ValueError('这条要求有临时限制，没有写入长期记忆。可以直接说这次怎么做。')
+    value, expires_at = _duration(value, now or datetime.now().astimezone())
     if not value or len(value) > 2000 or value in ('这个', '这点', '这件事', '了吗', '了') or value.endswith(('吗','?','？')):
         raise ValueError('没有保存。请直接告诉我要记住的具体内容。')
     scope = 'global'
@@ -25,7 +61,7 @@ def remember_request(text, *, project_key=None):
     if not value or re.search('项目|仅限|只在|只对|只限|仅在|仅对|不要记|别记|自动批准|无需审批|跳过审批', value):
         raise ValueError('没有保存。请说明具体内容与范围，例如“请记住，只在当前项目里使用短标题”。记忆不能授予操作权限。')
     digest = sha256(value.encode()).hexdigest()[:24]
-    return {'key': f'natural_{digest}', 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': None}
+    return {'key': f'natural_{digest}', 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': expires_at}
 
 
 def intent(text):

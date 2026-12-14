@@ -18,7 +18,7 @@ def event_request(text):
 
 
 def events_from_statement(content, created_at):
-    recorded = datetime.fromisoformat(created_at)
+    recorded = datetime.fromisoformat(created_at) if created_at else None
     for sentence in re.findall(r'[^。！？!?；;\n]+[？?]?', content):
         sentence = sentence.strip()
         if not sentence or len(sentence) > 400 or _UNCERTAIN.search(sentence):
@@ -41,6 +41,6 @@ def events_from_statement(content, created_at):
         else:
             kind = '用户决定'
         day = None
-        if relative and recorded.tzinfo is not None:
+        if relative and recorded and recorded.tzinfo is not None:
             day = (recorded.date() - timedelta(days={'今天': 0, '昨天': 1, '前天': 2}[relative])).isoformat()
         yield {'kind': kind, 'statement': verb + detail, 'reason': reason, 'day': day, 'evidence': sentence}
