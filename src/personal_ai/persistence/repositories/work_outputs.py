@@ -50,7 +50,7 @@ def acceptance_events(db, owner, number):
         ORDER BY e.id DESC LIMIT 20""", (owner, owner, number, owner))
     for row in rows:
         yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
-                   kind='正式验收', day=None, reason=None, event=row['event'], artifact=row['artifact'],
+                   task=row['task'], kind='正式验收', day=None, reason=None, event=row['event'], artifact=row['artifact'],
                    statement=f"任务 #{row['task']} 的成果 #{row['artifact']}（第 {row['version']} 版）已验收。")
 
 

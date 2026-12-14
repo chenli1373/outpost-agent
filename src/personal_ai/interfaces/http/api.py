@@ -4341,6 +4341,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         await switch_daily_chat('delete')
         return {'deleted': True}
 
+    @app.get('/daily-chat/work-patterns')
+    async def daily_work_patterns():
+        return {'items': proactive.work_patterns()}
+
     @app.get('/daily-chat/work-events')
     async def daily_work_events(decisions_only: bool = False, review: bool = False):
         return proactive.work_events(decisions_only=decisions_only, review=review and not decisions_only)

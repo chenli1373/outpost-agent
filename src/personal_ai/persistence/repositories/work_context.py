@@ -10,7 +10,7 @@ import re
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
-from ...domain.work_events import events_from_statement, review_observations
+from ...domain.work_events import events_from_statement, repeated_methods, review_observations
 from ...personalization.privacy import ensure_memory_safe
 from ..database import StateConflict
 from . import work_dreams, work_items, work_outputs
@@ -258,28 +258,73 @@ class WorkContext:
             db.execute('BEGIN')
             return work_outputs.outputs(db, self._current(db))
 
+    @staticmethod
+    def _event_sources(db, owner, number):
+        rows = db.execute("""WITH scope(origin,through) AS (
+            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+            SELECT m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
+                   substr(m.content,coalesce(seg.start,0)+1) AS content
+            FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+            LEFT JOIN daily_work_members w ON w.message=m.id
+            LEFT JOIN daily_work_segments seg ON seg.message=m.id
+            LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+            WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0)=?
+            AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""", (owner, owner, owner, number))
+        for row in rows:
+            text = row['replacement'] or row['content']
+            try:
+                ensure_memory_safe('work_event', text)
+            except StateConflict:
+                continue
+            yield row, text
+
+    def work_patterns(self):
+        """只在当前会话可见、与当前工作同项目的已验收事项中核对原话。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            owner = self._current(db)
+            focus = work_items.focus(db, owner)
+            if not focus:
+                return []
+            if not list(work_outputs.acceptance_events(db, owner, focus)):
+                return []
+            # 包括未验收的关联任务，不能把混合项目的反馈归入某一个项目。
+            items = db.execute("""WITH scope(origin,through) AS (
+                SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+                SELECT i.number, min(p.directory) AS directory FROM scope s
+                JOIN daily_chat_messages m ON m.session_id=s.origin AND m.id<=s.through
+                JOIN daily_work_members w ON w.message=m.id
+                JOIN daily_work_items i ON i.number=w.number AND i.owner=?
+                LEFT JOIN daily_work_tasks link ON link.receipt=m.id
+                LEFT JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
+                LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
+                WHERE m.source='work_receipt' AND i.state!='已取消'
+                GROUP BY i.number,i.revision HAVING count(*)=count(p.directory) AND count(DISTINCT p.directory)=1
+                ORDER BY i.revision DESC""", (owner, owner, owner))
+            projects = {row['number']: row['directory'] for row in items}
+            if focus not in projects:
+                return []
+            observations = []
+            for number, directory in projects.items():
+                if directory != projects[focus]:
+                    continue
+                receipts = list(work_outputs.acceptance_events(db, owner, number))
+                if not receipts:
+                    continue
+                receipt = receipts[0]
+                for row, text in self._event_sources(db, owner, number):
+                    for observation in review_observations(text):
+                        source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
+                        observations.append((observation, source))
+            return repeated_methods(observations)
+
     def work_events(self, *, decisions_only=False, review=False):
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
             number = work_items.focus(db, owner)
-            rows = db.execute("""WITH scope(origin,through) AS (
-                SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-                SELECT m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
-                       substr(m.content,coalesce(seg.start,0)+1) AS content
-                FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-                LEFT JOIN daily_work_members w ON w.message=m.id
-                LEFT JOIN daily_work_segments seg ON seg.message=m.id
-                LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
-                WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0)=?
-                AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""", (owner, owner, owner, number))
             def candidates():
-                for row in rows:
-                    text = row['replacement'] or row['content']
-                    try:
-                        ensure_memory_safe('work_event', text)
-                    except StateConflict:
-                        continue
+                for row, text in self._event_sources(db, owner, number):
                     stamp = row['changed_at'] if row['replacement'] else row['created_at']
                     events = events_from_statement(text, stamp)
                     if review:

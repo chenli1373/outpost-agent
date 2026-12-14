@@ -13,6 +13,8 @@ _UNCERTAIN = re.compile(r'如果|假设|要是|比如|例如|可能|也许|打�
 
 def event_request(text):
     text = text.strip().rstrip('。？?!！')
+    if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我)?(?:看看|查看|总结一下|总结)?(?:这些工作有哪些共同点|哪些做法反复有效|我常用的做法|有哪些做法值得保留|重复出现的做法|跨工作复盘)', text):
+        return 'patterns'
     if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我|我们来)?(?:复盘(?:一下|下)?(?:这项工作|这个任务|这件事|这次工作)|(?:看看|查看)?工作复盘|这项工作怎么做成的)', text):
         return 'review'
     if _QUERY.fullmatch(text):
@@ -48,7 +50,7 @@ def events_from_statement(content, created_at):
         yield {'kind': kind, 'statement': verb + detail, 'reason': reason, 'day': day, 'evidence': sentence}
 
 
-_REVIEW = re.compile(r'^(?:我(?:们)?(?:发现|觉得|认为)?|这次)?(有效的做法[：:]|成功的关键是|最有用的是|靠的是|失败的原因是|失败原因[：:]|问题出在|踩的坑是|需要改进的是|下次要注意)(.+)$')
+_REVIEW = re.compile(r'^(?:我(?:们)?(?:发现|觉得|认为)?|这次)?(有效的做法[：:]|成功的关键是|最有用的是|靠的是|失败的原因是|失败原因[：:]|问题出在|踩的坑是|需要改进的是|下次要注意|不适合的做法是|不适用的是)(.+)$')
 
 
 def review_observations(content):
@@ -60,4 +62,21 @@ def review_observations(content):
             continue
         useful = match[1].startswith(('有效', '成功', '最有用', '靠'))
         yield {'kind': '用户认可的做法' if useful else '用户指出的问题或改进点',
-               'statement': sentence, 'evidence': sentence, 'reason': None, 'day': None}
+               'method': match[2].strip(), 'statement': sentence, 'evidence': sentence, 'reason': None, 'day': None}
+
+
+def repeated_methods(observations):
+    groups = {}
+    for observation, source in observations:
+        method = observation['method']
+        if not 3 <= len(method) <= 100:
+            continue
+        group = groups.setdefault(method, {'method': method, 'support': {}, 'exceptions': {}})
+        field = 'support' if observation['kind'] == '用户认可的做法' else 'exceptions'
+        group[field][source['work']] = source | {'quote': observation['statement']}
+    result = []
+    for group in groups.values():
+        support = list(group['support'].values())
+        if len({item['task'] for item in support}) >= 2:
+            result.append(dict(group, support=support, exceptions=list(group['exceptions'].values())))
+    return sorted(result, key=lambda group: -len(group['support']))

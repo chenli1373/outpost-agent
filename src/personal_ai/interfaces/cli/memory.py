@@ -195,6 +195,21 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...domain.work_events import event_request
 
     if request := event_request(prompt):
+        if request == 'patterns':
+            groups = call('/daily-chat/work-patterns')['items']
+            if not groups:
+                display('暂时没有足够依据。请切到一项已验收的工作，我会在同项目的其他已验收工作中查找重复做法。')
+                return True
+            display('同项目里多次提到的做法 · 仅供核对，还没有写入长期记忆')
+            for group in groups:
+                display(('  ' + group['method']).translate(TERMINAL_CONTROLS))
+                for field, label in (('support', '认可'), ('exceptions', '也提到过问题，请核对')):
+                    for item in group[field]:
+                        display(f"    {label} · 工作 #{item['work']} · 成果 #{item['artifact']} · 原文 #{item['message']}")
+                        if field == 'exceptions':
+                            display(('    ' + item['quote']).translate(TERMINAL_CONTROLS))
+            display(f"说“查看原文 {groups[0]['support'][0]['message']}”核对当时的说法。")
+            return True
         query = {'decisions': '?decisions_only=true', 'review': '?review=true'}.get(request, '')
         data = call('/daily-chat/work-events' + query)
         if request == 'review' and not data['items']:
