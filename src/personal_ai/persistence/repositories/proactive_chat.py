@@ -399,6 +399,26 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
+    def recent_matches(self, cutoff, session_id=None):
+        """只看同会话同渠道最近的直接匹配，不让自动附带的条目自我强化。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            owner = session_id or db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+            if not owner or work_dreams.excluded(db, owner):
+                return set()
+            rows = db.execute("""SELECT r.memory_ids,r.diagnostics FROM (
+                SELECT id,created_at FROM daily_chat_messages WHERE session_id=? ORDER BY id DESC LIMIT 256
+                ) m JOIN daily_memory_recall r ON r.message=m.id
+                WHERE unixepoch(m.created_at) BETWEEN ? AND ?""", (owner, cutoff, self.clock().timestamp()))
+            matches = set()
+            for row in rows:
+                stats = json.loads(row['diagnostics'] or '{}')
+                if stats.get('channel') != ('wechat' if session_id else None):
+                    continue
+                matches.update(number for number, reason in zip(json.loads(row['memory_ids']), stats.get('sent_reasons', []))
+                               if reason in ('exact', 'keyword'))
+            return matches
+
     def recall_dependencies(self, messages):
         if not messages:
             return {}

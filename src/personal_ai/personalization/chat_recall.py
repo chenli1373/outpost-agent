@@ -50,7 +50,7 @@ def _condition(text):
     return condition
 
 
-def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None):
+def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
     query = _normalize(query)
@@ -72,6 +72,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     if '作息' in query:
         topics.append(r'作息|起床|早起|睡觉|入睡|就寝|睡下')
     cutoff = time.time() - 90 * 86400
+    recent = None
     ranked = []
     strongest = 0
     for row in rows:
@@ -103,6 +104,10 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
         older = (not (direct or core or condition or row.get('replaced_id'))
                  and (row.get('source_ticket') is not None or row.get('source_batch') is not None)
                  and row.get('recorded_at') is not None and row['recorded_at'] < cutoff)
+        if older and recent_matches is not None:
+            if recent is None:
+                recent = recent_matches(cutoff)
+            older = row['id'] not in recent
         rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', not older, row['id'])
         reason = ('condition' if condition else 'exact' if exact else 'keyword' if keyword else
                   'topic' if topic else 'core' if core else 'interest' if proactive and re.search(_TOPICS[0], text)

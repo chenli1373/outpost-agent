@@ -97,7 +97,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             try:
                 query = previous['content'] if previous and source == 'reply' else ''
                 available = read_memories()
-                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics, reasons=reasons)
+                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics,
+                                           reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id))
             except OperationalError:
                 diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
