@@ -321,7 +321,13 @@ def _memory_changes(source, db):
                 deleted.append((number,))
             elif status != 'disabled' and status != current[0]:
                 disabled.append((number,))
-    return disabled, deleted
+        exclusions = []
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_learning_exclusions'").fetchone():
+            restricted = {row[0] for row in live.execute('SELECT owner FROM daily_learning_exclusions')}
+            if restricted:
+                exclusions = [(owner,) for owner, in db.execute('''SELECT id FROM daily_chat_sessions
+                    EXCEPT SELECT owner FROM daily_learning_exclusions''') if owner in restricted]
+    return disabled, deleted, exclusions
 
 
 def _reconcile_memories(source, db):
@@ -331,10 +337,12 @@ def _reconcile_memories(source, db):
         changes = None
     if changes is None:
         return {'checked': False}
-    disabled, deleted = changes
+    disabled, deleted, exclusions = changes
     db.executemany("UPDATE memories SET status='disabled' WHERE id=?", disabled)
     db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?", deleted)
-    return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted)}
+    if exclusions:
+        db.executemany('INSERT INTO daily_learning_exclusions(owner) VALUES (?)', exclusions)
+    return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted), 'restricted': len(exclusions)}
 
 
 def restore(source, destination):
@@ -455,8 +463,8 @@ def restore(source, destination):
             'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
             'file_check': '关联文件校验通过' if saved else '旧备份没有文件清单，无法核对原始文件是否齐全',
             'memory_review': review,
-            'memory_notice': ('已按原库核对记忆状态。' if review['checked'] else
-                              '无法核对备份后停用或删除的记忆，请逐条检查。') +
+            'memory_notice': ('已按原库核对记忆状态和禁止学习的会话。' if review['checked'] else
+                              '无法核对备份后的记忆变更和禁止学习的会话，请先检查。') +
                              '原始对话仍保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
                              '恢复副本不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}

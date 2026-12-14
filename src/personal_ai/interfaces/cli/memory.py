@@ -248,8 +248,10 @@ def storage_fields(report):
         review = restore.get('memory_review') or {}
         if review.get('checked') is True and all(type(review.get(k)) is int for k in ('disabled', 'deleted')):
             fields.append(('记忆核对', f"已按原库停用 {review['disabled']} 条，清除 {review['deleted']} 条记忆正文。原始对话仍保留。"))
+            if type(review.get('restricted')) is int and review['restricted'] > 0:
+                fields.append(('学习限制', f"已为 {review['restricted']} 段对话补上禁止学习的设置。"))
         else:
-            fields.append(('记忆核对', '无法核对备份后停用或删除的记忆。开启共享前，请先说“查看个人记忆”。'))
+            fields.append(('记忆核对', '无法核对备份后的记忆变更和学习限制。开启共享或整理前，请检查个人记忆和原对话。'))
     return fields
 
 
