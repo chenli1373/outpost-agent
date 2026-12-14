@@ -180,6 +180,11 @@ class MemorySharing(BaseModel):
     enabled: bool
 
 
+class PersonalRemoval(BaseModel):
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    all_versions: bool = Field(strict=True)
+
+
 class MemoryPurge(BaseModel):
     confirmation: str = Field(min_length=1, max_length=100)
 
@@ -5656,6 +5661,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/memories/{memory_id}/personal-history')
     async def personal_memory_history(memory_id: int):
         return {'items': memory.personal_history(memory_id)}
+
+    @app.get('/memories/{memory_id}/personal-removal')
+    async def preview_personal_removal(memory_id: int):
+        return memory.personal_removal(memory_id)
+
+    @app.post('/memories/{memory_id}/personal-removal')
+    async def remove_personal_memory(memory_id: int, request: PersonalRemoval):
+        return memory.personal_removal(memory_id, confirmation=request.revision, all_versions=request.all_versions)
 
     @app.post('/memories')
     async def remember(value: MemoryValue):

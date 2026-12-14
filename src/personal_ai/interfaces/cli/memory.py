@@ -145,7 +145,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     if operation in ('source', 'history') and target:
         return show_history(int(target))
     now = datetime.now(timezone.utc).timestamp()
-    browsing = operation in ('source', 'history')
+    browsing = operation in ('source', 'history', 'delete')
     query = '/memories?scope=global' + ('' if browsing else '&status=confirmed')
     rows = [r for r in call(query)['items'] if r['category'] in ('user', 'feedback')
             and (r['status'] in ('confirmed', 'disabled') if browsing else
@@ -177,6 +177,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             raise ValueError('更正不能改变记忆的适用范围。')
         new_value = replacement if re.search(r'记忆|#', target) else f'{target}为{replacement}'
         title = f'将哪条个人记忆改为“{new_value}”？'
+    elif operation == 'delete':
+        title = '想忘掉哪条个人记忆？选中后可先查看影响。'
     else:
         title = '停用哪条个人记忆？历史对话和记录会保留。'
     index = choose(title.translate(TERMINAL_CONTROLS), [label(r) for r in rows] + ['取消'], selected=len(rows))
@@ -184,7 +186,24 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         display('个人记忆没有变化。')
         return True
     row = rows[index]
-    if operation == 'forget':
+    if operation == 'delete':
+        path = f"/memories/{row['id']}/personal-removal"
+        preview = call(path)
+        versions = preview['items']
+        options = [f"只删除 #{row['id']} 这版（关联 {preview['selected_skill_count']} 个技能版本）"]
+        if len(versions) > 1:
+            options.append(f"删除下面列出的全部 {len(versions)} 版（关联 {preview['skill_count']} 个技能版本）")
+        options.append('取消，保留原样')
+        details = [label(item) for item in versions] + [
+            '所选版本的正文将从个人记忆中清除，保留编号和审计信息。相关技能需复核。',
+            '不清理聊天、原文、备份或其他副本，已发给模型的内容无法收回。']
+        choice = choose('确认忘掉哪些内容？', options, selected=len(options) - 1, details=details)
+        if choice not in range(len(options) - 1):
+            display('已取消删除。')
+            return True
+        result = call(path, method='POST', body={'revision': preview['revision'], 'all_versions': choice == 1})
+        display(f"已清除 {len(result['deleted_ids'])} 版个人记忆。聊天记录仍保留。")
+    elif operation == 'forget':
         call(f"/memories/{row['id']}/disable", method='POST')
         display('已停用这条记忆。新对话不再从个人记忆中读取它。')
     else:

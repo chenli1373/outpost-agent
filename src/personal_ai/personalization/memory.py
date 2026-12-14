@@ -182,12 +182,13 @@ class Memory:
             rows.sort(key=lambda row: (-len(row['match_terms']), row['id']))
         return rows
 
-    def personal_history(self, memory_id: int):
+    def personal_history(self, memory_id: int, *, db=None):
         """Follow personal revisions in one snapshot, stopping at missing or hidden links."""
         if not 0 < memory_id < 2**63:
             return []
-        with self.store.session() as db:
-            db.execute('BEGIN')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
             query = """SELECT id,key,value,status,recorded_at,expires_at,replaced_id,source_ticket,source_batch
                        FROM memories WHERE scope='global' AND kind IN ('user','preference','feedback')
                        AND status IN ('confirmed','disabled')"""
@@ -222,6 +223,29 @@ class Memory:
                     item['source_ticket'] = item['source_batch'] = None
                 result.append(item)
             return result
+
+    def personal_removal(self, memory_id, *, confirmation=None, all_versions=False):
+        """Preview the exact local revisions and recheck them under the write lock."""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE' if confirmation is not None else 'BEGIN')
+            items = self.personal_history(memory_id, db=db)
+            if not items:
+                raise StateConflict('这条个人记忆已不可用，请重新查看个人记忆。')
+            dependencies = []
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_memory_dependencies'").fetchone():
+                for item in items:
+                    dependencies.extend((item['id'], row[0]) for row in db.execute(
+                        'SELECT version FROM skill_memory_dependencies WHERE memory=? ORDER BY version', (item['id'],)))
+            digest = sha256(repr((memory_id, items, dependencies)).encode()).hexdigest()
+            if confirmation is None:
+                return {'items': items, 'revision': digest, 'skill_count': len({v for _, v in dependencies}),
+                        'selected_skill_count': sum(mid == memory_id for mid, _ in dependencies)}
+            if confirmation != digest:
+                raise StateConflict('记忆或关联的技能已变化，未删除。请重新核对。')
+            ids = [row['id'] for row in items] if all_versions else [memory_id]
+            db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?",
+                           [(number,) for number in ids])
+            return {'deleted_ids': ids}
 
     def status(self, *, scope=None):
         query = 'SELECT status, kind, count(*) AS total FROM memories'

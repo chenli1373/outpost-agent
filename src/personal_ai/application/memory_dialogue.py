@@ -36,8 +36,14 @@ def intent(text):
         return 'enable', '', ''
     if text in ('关闭记忆共享','关闭个人记忆共享','不要再共享我的记忆'):
         return 'disable', '', ''
+    if match := re.fullmatch(r'(?:删除|删掉|清除)(?:我的)?((?:这条|个人|长期)?记忆(?:\s*[#＃]?\s*\d+)?|第\d+条记忆)', text):
+        return 'delete', match[1] if re.search(r'\d', match[1]) else '', ''
+    if match := re.fullmatch(r'把(?:我的)?((?:这条|个人|长期)?记忆(?:\s*[#＃]?\s*\d+)?)\s*(?:删掉|删除|忘掉|清除)', text):
+        return 'delete', match[1] if re.search(r'\d', match[1]) else '', ''
     if match := re.fullmatch(r'(?:忘掉|忘记|停用|别再使用|不要再使用)(?:我的|关于)?(.{1,100})', text):
-        if text.startswith(('忘掉','忘记')) or re.search('记忆|偏好|习惯|称呼', match[1]):
+        if text.startswith(('忘掉', '忘记')):
+            return 'delete', '' if match[1] in ('这条记忆', '这件事', '这个') else match[1].strip(), ''
+        if re.search('记忆|偏好|习惯|称呼', match[1]):
             return 'forget', match[1].strip(), ''
     if match := re.fullmatch(r'(?:把|将)(?:我的)?(.{1,80}?)(?:改为|改成|更新为)(.{1,1600})', text):
         if re.search('记忆|偏好|习惯|称呼|昵称|叫法', match[1]):
@@ -53,7 +59,7 @@ def intent(text):
 
 
 def candidates(rows, target):
-    number = re.fullmatch(r'(?:第|(?:个人|长期)?记忆)?\s*#?(\d+)(?:条记忆)?', target)
+    number = re.fullmatch(r'(?:第|(?:个人|长期)?记忆)?\s*[#＃]?\s*(\d+)(?:条记忆)?', target)
     if number:
         return [r for r in rows if str(r['id']) == number[1]]
     if target in ('称呼', '昵称', '叫法'):
