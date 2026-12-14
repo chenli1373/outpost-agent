@@ -15,6 +15,7 @@ from ..adapters.pi.runner import PI_AUTH_ERROR, PI_SETTINGS_ERROR, PI_THINKING_C
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ..persistence.database import StateConflict
 from ..persistence.database import Store, connection_settings, database_connection, database_problem
+from ..persistence.migration import migration_contract
 from ..persistence.repositories.runtime import RuntimeStore
 
 
@@ -183,13 +184,16 @@ def copy_state(source, destination):
     return pages
 
 
+_INCOMPLETE = '.outpost-incomplete'
+
+
 def backup_files(directory):
     files = {}
     for path in directory.rglob('*'):
         if path.is_symlink():
             raise StateConflict('备份目录中存在链接，请核对文件来源。')
         if path.is_dir() or path.parent == directory and path.name in (
-                DATABASE, DATABASE + '-wal', DATABASE + '-shm', DATABASE + '-journal'):
+                _INCOMPLETE, DATABASE, DATABASE + '-wal', DATABASE + '-shm', DATABASE + '-journal'):
             continue
         regular(path)
         with path.open('rb') as stream:
@@ -207,12 +211,15 @@ def backup(state, destination):
         except BlockingIOError as error:
             raise StateConflict('Stop the service before making an offline backup') from error
         with new_directory(state, destination):
+            marker = destination / _INCOMPLETE
+            marker.touch(exist_ok=False)
             pages = copy_state(state, destination)
             manifest = {'version': 1, 'files': backup_files(destination),
                         'created_at': datetime.now(timezone.utc).isoformat()}
             with database_connection(destination / DATABASE) as db:
                 db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
                 counts = verify_database(db)
+            marker.unlink()
     return {'backup': str(destination), 'records': counts, 'wiki_versions': pages}
 
 
@@ -235,6 +242,8 @@ def clear_runtime_history_index(state, *, observation_scope=None, project_digest
 
 def restore(source, destination):
     private_directory(source)
+    if (source / _INCOMPLETE).exists() or (source / _INCOMPLETE).is_symlink():
+        raise StateConflict('这份备份尚未完成，请等备份结束或选择其他完整备份。')
     lock = source / 'service.lock'
     if lock.exists() or lock.is_symlink():
         raise StateConflict('Restore requires a backup directory, not a service state directory')
@@ -487,7 +496,7 @@ def model_configuration_paths(state):
     return paths
 
 
-def doctor(state: Path, *, ticket=None, evaluation=None):
+def doctor(state: Path, *, ticket=None, evaluation=None, migration=False):
     result = {'confirmed': {}, 'limitations': [
         '持有锁不能证明 HTTP 服务正在响应。',
         'Pi 静态检查不能验证凭据、网络连通性或模型调用是否成功。',
@@ -544,10 +553,14 @@ def doctor(state: Path, *, ticket=None, evaluation=None):
 
     try:
         with readonly_database(state) as db:
+            if migration:
+                db.execute('BEGIN')
             checks['database'] = {'status': 'readable', 'records': verify_database(db),
                                   'diagnostic_connection': connection_settings(db),
                                   'size_bytes': db.execute('PRAGMA page_count').fetchone()[0] *
                                                 db.execute('PRAGMA page_size').fetchone()[0]}
+            if migration:
+                checks['database']['migration'] = migration_contract(db)
             if ticket is not None:
                 row = db.execute('''SELECT status,attempts,error,draft IS NOT NULL AS has_draft,
                                  revision IS NOT NULL AS has_revision,review IS NOT NULL AS has_review

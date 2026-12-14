@@ -69,6 +69,7 @@ def main(argv=None):
     diagnosis = sub.add_parser('doctor')
     diagnosis.add_argument('--ticket', type=int)
     diagnosis.add_argument('--evaluation', type=int)
+    diagnosis.add_argument('--migration', action='store_true', help='输出 SQLite 到 PostgreSQL 的结构契约')
     sub.add_parser('backup').add_argument('destination', type=Path)
     sub.add_parser('restore').add_argument('backup_directory', type=Path, metavar='BACKUP')
     clear_index = sub.add_parser('clear-runtime-index', help='只清理派生 Runtime 历史索引，不删除原始历史')
@@ -538,7 +539,7 @@ def main(argv=None):
 
         try:
             if args.command == 'doctor':
-                result = doctor(state, ticket=args.ticket, evaluation=args.evaluation)
+                result = doctor(state, ticket=args.ticket, evaluation=args.evaluation, migration=args.migration)
             elif args.command == 'backup':
                 result = backup(state, new_path(args.destination))
             elif args.command == 'clear-runtime-index':
