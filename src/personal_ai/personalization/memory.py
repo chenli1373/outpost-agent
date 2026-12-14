@@ -318,6 +318,50 @@ class Memory:
             categories[category if category in categories else 'legacy'] += row['total']
         return {'total': sum(counts.values()), 'by_status': counts, 'by_category': categories}
 
+    def accept_method(self, inbox, project_key, revision, rule):
+        from ..application.memory_dialogue import remember_request
+        from ..persistence.repositories import work_items
+        from ..persistence.repositories.work_context import WorkContext
+
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            owner = WorkContext._current(db)
+            number = work_items.focus(db, owner)
+            report = WorkContext.patterns_for(db, owner, number)
+            digest = sha256(project_key.encode()).hexdigest()
+            group = next((item for item in report['items'] if item['revision'] == revision), None)
+            if not group or report['project'] != digest:
+                raise StateConflict('工作、项目或反馈已变化，请重新查看建议。')
+            if group['exceptions'] and (not rule or group['method'] == rule.strip()):
+                raise StateConflict('这条做法也有反例，请说明适用条件。')
+            text = (rule or group['method']).strip()
+            payload = remember_request('记住，只在当前项目里' + text, project_key=project_key)
+            if not payload or payload['scope'] != project_key or payload['text'] != text or payload['expires_at']:
+                raise StateConflict('请写明适用于当前项目的长期要求。')
+            scope = self.project_scope(inbox, digest)
+            slot = preference_slot(text)
+            for row in db.execute("SELECT value FROM memories WHERE scope=? AND status='confirmed'", (scope,)):
+                if row['value'] == text or slot and preference_slot(row['value']) == slot:
+                    raise StateConflict('已有相关项目偏好，请先核对。')
+            value = MemoryValue(key=f'work_method_{owner}_{number}_{revision}', scope=scope, kind='feedback', text=text)
+            return self.remember(value, db=db)
+
+    @staticmethod
+    def _method_current(db, row, reports):
+        from ..persistence.repositories.work_context import WorkContext
+
+        parts = row['key'].split('_')
+        if len(parts) != 5 or not all(v.isascii() and v.isdigit() and len(v) <= 19 for v in parts[2:4]):
+            return False
+        key = int(parts[2]), int(parts[3])
+        if max(key) >= 2**63:
+            return False
+        if key not in reports:
+            reports[key] = WorkContext.patterns_for(db, *key)
+        report = reports[key]
+        return (bool(report.get('project')) and row['scope'].endswith(':project:' + report['project'])
+                and any(group['revision'] == parts[4] for group in report['items']))
+
     def active_for(self, project_scope: str, now: datetime | None = None, *, include_global=True):
         now = int((now or datetime.now(timezone.utc)).timestamp())
         with self.store.session() as db:
@@ -332,7 +376,10 @@ class Memory:
                    AND (expires_at IS NULL OR expires_at>?) ORDER BY id""", (project_scope, now))
             available = {}
             invalid_batches = set()
+            reports = {}
             for row in rows:
+                if row['key'].startswith('work_method_') and not self._method_current(db, row, reports):
+                    continue
                 if row['source_ticket'] is not None and not self._ticket_valid(db, row['source_ticket']):
                     continue
                 batch = row['source_batch']

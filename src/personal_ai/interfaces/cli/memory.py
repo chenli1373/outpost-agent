@@ -363,8 +363,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         return True
     if operation == 'suggestions':
         query = '?' + urlencode({'project_key': project_key}) if project_key else ''
-        items = call('/daily-chat/memories/suggestions' + query)['items']
-        if not items:
+        report = call('/daily-chat/memories/suggestions' + query)
+        items = report['items']
+        methods = report.get('methods', [])
+        if not items and not methods:
             display('目前没有待确认的记忆建议。想看看过去认可的做法，可以问“哪些做法反复有效？”')
             return True
         display('最近的记忆建议 · 只有你确认后才会生效。确认后，已获授权的模型可在对应范围内使用。')
@@ -373,8 +375,34 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             source = f"任务 #{item['source_ticket']}" if item['source_ticket'] else f"经验批次 #{item['source_batch']}"
             expiry = datetime.fromtimestamp(item['expires_at']).strftime(' · 有效至 %Y-%m-%d %H:%M') if item['expires_at'] else ''
             options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
-        selected = choose('想核对哪一条？', options + ['暂不处理'], selected=len(items))
-        if selected not in range(len(items)):
+        for group in methods:
+            extra = '，也有反例' if group['exceptions'] else ''
+            options.append(f"当前项目 · {len(group['support'])} 项工作认可{extra} · {group['method']}".translate(TERMINAL_CONTROLS))
+        selected = choose('想核对哪一条？', options + ['暂不处理'], selected=len(options))
+        if selected not in range(len(options)):
+            return True
+        if selected >= len(items):
+            group = methods[selected - len(items)]
+            for field, title in [('support', '认可'), ('exceptions', '反例')]:
+                for source in group[field]:
+                    display(f"{title} · 工作 #{source['work']} · 原文 #{source['message']} · {source['quote']}".translate(TERMINAL_CONTROLS))
+            choices = ['补充适用条件', '暂不处理']
+            if not group['exceptions']:
+                choices.insert(0, '只在这个项目记住')
+            else:
+                display('你也提过不适用的情况，请说明什么时候才采用。')
+            answer = choose('以后怎么用这条做法？', choices, selected=len(choices)-1, details=[options[selected]])
+            if answer not in range(len(choices)-1):
+                return True
+            rule = None
+            if choices[answer] == '补充适用条件':
+                rule = (ask('输入带适用条件的完整要求，留空取消 › ') or '').strip() if ask else ''
+                if not rule or choose('仅在当前项目记住这条要求吗？', ['确认记住', '取消'], selected=1,
+                                      details=[rule.translate(TERMINAL_CONTROLS)]) != 0:
+                    return True
+            result = call('/daily-chat/work-patterns/confirm', method='POST',
+                          body=dict(project_key=project_key, revision=group['revision'], rule=rule))
+            display(f"已在当前项目保存记忆 #{result['id']}。共享设置保持不变。")
             return True
         choice = choose('这条建议符合你的习惯吗？', ['确认记住', '不采用这条建议', '以后再说'],
                         selected=2, details=[options[selected]])

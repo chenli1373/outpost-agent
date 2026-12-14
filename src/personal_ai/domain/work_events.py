@@ -50,7 +50,7 @@ def events_from_statement(content, created_at):
         yield {'kind': kind, 'statement': verb + detail, 'reason': reason, 'day': day, 'evidence': sentence}
 
 
-_REVIEW = re.compile(r'^(?:我(?:们)?(?:发现|觉得|认为)?|这次)?(有效的做法[：:]|成功的关键是|最有用的是|靠的是|失败的原因是|失败原因[：:]|问题出在|踩的坑是|需要改进的是|下次要注意|不适合的做法是|不适用的是)(.+)$')
+_REVIEW = re.compile(r'^(?:我(?:们)?(?:发现|觉得|认为)?|这次)?(有效的做法[：:]|成功的关键是|最有用的是|最管用的是|最有效的是|最有帮助的是|靠的是|失败的原因是|失败原因[：:]|问题出在|踩的坑是|需要改进的是|下次要注意|不适合的做法是|不适用的是)(.+)$')
 
 
 def review_observations(content):
@@ -58,11 +58,20 @@ def review_observations(content):
     for sentence in re.split(r'[。；;！!\n]', content):
         sentence = sentence.strip()
         match = _REVIEW.fullmatch(sentence)
-        if not match or len(sentence) > 400 or _UNCERTAIN.search(sentence):
+        if len(sentence) > 400 or _UNCERTAIN.search(sentence):
             continue
-        useful = match[1].startswith(('有效', '成功', '最有用', '靠'))
+        if match:
+            useful = match[1].startswith(('有效', '成功', '最', '靠'))
+            method = match[2].strip()
+        elif suffix := re.fullmatch(r'(?:我觉得|这次)?(.{3,100}?)(?:这个办法|这个做法|这一点|这招|这一步)?(?:确实|真的)?(很管用|很有效|很有用|很有帮助|不适合|不管用|没用|不太合适)', sentence):
+            method = suffix[1].strip(' ，,')
+            if re.search(r'不是|不觉得|并不|没有|但是|不过|未必|不一定|别人说|听说', method):
+                continue
+            useful = suffix[2].startswith('很')
+        else:
+            continue
         yield {'kind': '用户认可的做法' if useful else '用户指出的问题或改进点',
-               'method': match[2].strip(), 'statement': sentence, 'evidence': sentence, 'reason': None, 'day': None}
+               'method': method, 'statement': sentence, 'evidence': sentence, 'reason': None, 'day': None}
 
 
 def repeated_methods(observations):
@@ -73,7 +82,7 @@ def repeated_methods(observations):
             continue
         group = groups.setdefault(method, {'method': method, 'support': {}, 'exceptions': {}})
         field = 'support' if observation['kind'] == '用户认可的做法' else 'exceptions'
-        group[field][source['work']] = source | {'quote': observation['statement']}
+        group[field].setdefault(source['work'], source | {'quote': observation['statement']})
     result = []
     for group in groups.values():
         support = list(group['support'].values())

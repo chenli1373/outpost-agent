@@ -1,6 +1,7 @@
 """总会话工作记录。只保存原文引用，跨会话范围冻结在交接时的最后一条消息。"""
 
 from datetime import datetime, timedelta
+from hashlib import sha256
 from heapq import nlargest
 from itertools import chain
 import json
@@ -286,42 +287,57 @@ class WorkContext:
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
-            focus = work_items.focus(db, owner)
-            if work_dreams.excluded(db, owner):
-                return {'items': [], 'reason': 'private'}
-            if not focus:
-                return {'items': [], 'reason': 'no_work'}
-            if not list(work_outputs.acceptance_events(db, owner, focus)):
-                return {'items': [], 'reason': 'unaccepted'}
-            # 包括未验收的关联任务，不能把混合项目的反馈归入某一个项目。
-            items = db.execute("""WITH scope(origin,through) AS (
-                SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-                SELECT i.number, min(p.directory) AS directory FROM scope s
-                JOIN daily_chat_messages m ON m.session_id=s.origin AND m.id<=s.through
-                JOIN daily_work_members w ON w.message=m.id
-                JOIN daily_work_items i ON i.number=w.number AND i.owner=?
-                LEFT JOIN daily_work_tasks link ON link.receipt=m.id
-                LEFT JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
-                LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
-                WHERE m.source='work_receipt' AND i.state!='已取消'
-                GROUP BY i.number,i.revision HAVING count(*)=count(p.directory) AND count(DISTINCT p.directory)=1
-                ORDER BY i.revision DESC""", (owner, owner, owner))
-            projects = {row['number']: row['directory'] for row in items}
-            if focus not in projects:
-                return {'items': [], 'reason': 'project'}
-            observations = []
-            for number, directory in projects.items():
-                if directory != projects[focus]:
-                    continue
-                receipts = list(work_outputs.acceptance_events(db, owner, number))
-                if not receipts:
-                    continue
-                receipt = receipts[0]
-                for row, text in self._event_sources(db, owner, number):
-                    for observation in review_observations(text):
-                        source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
-                        observations.append((observation, source))
-            return {'items': repeated_methods(observations)}
+            return self.patterns_for(db, owner, work_items.focus(db, owner))
+
+    @staticmethod
+    def patterns_for(db, owner, focus):
+        if work_dreams.excluded(db, owner):
+            return {'items': [], 'reason': 'private'}
+        if not focus:
+            return {'items': [], 'reason': 'no_work'}
+        if not list(work_outputs.acceptance_events(db, owner, focus)):
+            return {'items': [], 'reason': 'unaccepted'}
+        # 包括未验收的关联任务，不能把混合项目的反馈归入某一个项目。
+        items = db.execute("""WITH scope(origin,through) AS (
+            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+            SELECT i.number, min(p.directory) AS directory FROM scope s
+            JOIN daily_chat_messages m ON m.session_id=s.origin AND m.id<=s.through
+            JOIN daily_work_members w ON w.message=m.id
+            JOIN daily_work_items i ON i.number=w.number AND i.owner=?
+            LEFT JOIN daily_work_tasks link ON link.receipt=m.id
+            LEFT JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
+            LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
+            WHERE m.source='work_receipt' AND i.state!='已取消'
+            GROUP BY i.number,i.revision HAVING count(*)=count(p.directory) AND count(DISTINCT p.directory)=1
+            ORDER BY i.revision DESC""", (owner, owner, owner))
+        projects = {row['number']: row['directory'] for row in items}
+        if focus not in projects:
+            return {'items': [], 'reason': 'project'}
+        observations = []
+        for number, directory in projects.items():
+            if directory != projects[focus]:
+                continue
+            receipts = list(work_outputs.acceptance_events(db, owner, number))
+            if not receipts:
+                continue
+            receipt = receipts[0]
+            for row, text in WorkContext._event_sources(db, owner, number):
+                for observation in review_observations(text):
+                    source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
+                    observations.append((observation, source))
+        groups = repeated_methods(observations)
+        project = sha256(projects[focus].encode()).hexdigest()
+        for group in groups:
+            # Keep the first two independent approvals stable when more praise arrives.
+            anchors = {}
+            for source in sorted(group['support'], key=lambda item: item['message']):
+                anchors.setdefault(source['task'], source)
+                if len(anchors) == 2:
+                    break
+            exceptions = sorted(group['exceptions'], key=lambda item: item['message'])
+            evidence = json.dumps([owner, project, group['method'], list(anchors.values()), exceptions], sort_keys=True)
+            group['revision'] = sha256(evidence.encode()).hexdigest()
+        return {'items': groups, 'project': project}
 
     def work_events(self, *, decisions_only=False, review=False):
         with self.store.session() as db:

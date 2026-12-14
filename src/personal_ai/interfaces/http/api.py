@@ -177,6 +177,12 @@ class ReplaceTicket(BaseModel):
     replacement_id: int = Field(gt=0)
 
 
+class MethodConfirmation(BaseModel):
+    project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    rule: str | None = Field(default=None, min_length=1, max_length=500)
+
+
 class BackupSetting(BaseModel):
     enabled: bool = Field(strict=True)
 
@@ -4381,6 +4387,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def daily_work_patterns():
         return proactive.work_pattern_report()
 
+    @app.post('/daily-chat/work-patterns/confirm')
+    def confirm_work_method(inbox: Inbox, request: MethodConfirmation):
+        return {'id': memory.accept_method(inbox, request.project_key, request.revision, request.rule)}
+
     @app.get('/daily-chat/work-events')
     async def daily_work_events(decisions_only: bool = False, review: bool = False):
         return proactive.work_events(decisions_only=decisions_only, review=review and not decisions_only)
@@ -5751,7 +5761,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         else:
             scopes.append(('当前工作区', str(inbox)))
         items = [dict(row, label=label) for label, scope in scopes for row in memory.suggestions(scope)]
-        return {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
+        patterns = proactive.work_pattern_report() if project_key else {}
+        same = project_key and patterns.get('project') == sha256(project_key.encode()).hexdigest()
+        methods = []
+        if same:
+            scope = memory.project_scope(inbox, patterns['project'])
+            saved = {item['key'].split('_')[-1] for item in memory.list(scope=scope)
+                     if item['key'].startswith('work_method_')}
+            methods = [group for group in patterns['items'] if group['revision'] not in saved][:10]
+        result = {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
+        if methods:
+            result['methods'] = methods
+        return result
 
     @app.get('/memories')
     async def memories(inbox: Inbox, q: str = Query(default='', max_length=500),
