@@ -43,6 +43,7 @@ def prompt_for(job):
 根据新增原文判断变更、完成和搁置，保留否定、条件、单位。仅返回 JSON 对象，包含 remove 和 add 两个数组。
 remove 只列出已被明确变更、解决或撤销的上版条目编号。未列出的旧条目自动保留，禁止重复添加。
 add 列出新增的用户事实，每条使用 [分类,用户片段编号]。只引用 user，忽略寒暄、问题、回复格式要求和推测。
+开场说明正在讨论的主题归入目标。只有明确留待之后处理的动作才归入下一步。
 如用户明确选择了此前某个助手方案，用 ["已定事项",用户片段编号,助手方案片段编号]，选能说明方案名称的标题。
 例如用户说“就选第二个”，片段8是该决定，片段5是助手第二个方案的标题，片段9是新预算，替换上版第1条，则输出
 {"remove":[1],"add":[["已定事项",8,5],["约束",9]]}。没有变化时两个数组为空。保留和新增合计最多18条。
@@ -67,6 +68,10 @@ def validate(job, text):
         if role != 'user' or len(quote) > 240:
             raise ValueError('用户来源无效')
         item = {'section': row[0], 'id': number, 'text': quote}
+        if (row[0] in ('下一步', '未解决') and len(row) == 2 and row[1] == 1 and not job.get('previous')
+                and job.get('title') and re.fullmatch(r'(?:我们)?(?:先|现在)?(?:讨论|聊聊|谈谈|说说)(?:一下)?'
+                                                       + re.escape(job['title']), quote)):
+            item['section'] = '目标'
         if number in delivered and row[0] in ('下一步', '未解决') and len(row) == 2:
             # 仅单独的成稿请求可依据版本记录纠正分类，复合要求交给模型区分。
             revision = version_request(quote)

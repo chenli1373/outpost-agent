@@ -178,6 +178,7 @@ def _dream_control(api, action, display, confirm):
     labels = {'done': '已处理', 'pending': '等待空闲', 'requested': '已排队，等手头的事忙完就整理',
               'running': '正在整理', 'uncertain': '上次整理中断，可能已扣费。已暂停，想再试可说“重新整理工作摘要”',
               'paused': '已回退', 'failed': '未能整理，可说“重新整理工作摘要”',
+              'sensitive': '已跳过可能含有凭据的内容，原记录仍保留',
               'model_changed': '模型已变化，请重新开启', 'oversize': '单条内容过长，保留原记录'}
     if budget['used'] >= (budget['limit'] or 0):
         labels['pending'] = labels['requested'] = '已排队，等待自动额度恢复，无需重复提交'

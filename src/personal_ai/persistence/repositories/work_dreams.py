@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from uuid import uuid4
 
+from ...personalization.privacy import ensure_memory_safe
 from ..database import StateConflict
 from . import work_items
 
@@ -35,13 +36,32 @@ END;
 '''
 
 
+def _safe(text):
+    try:
+        ensure_memory_safe('work_summary', text)
+        return True
+    except StateConflict:
+        return False
+
+
+def _version(row):
+    facts = []
+    for fact in json.loads(row['facts']):
+        if not _safe(fact['text']):
+            continue
+        if fact.get('proposal') and not _safe(fact['proposal']['text']):
+            del fact['proposal']
+        facts.append(fact)
+    return dict(row) | {'facts': facts}
+
+
 def latest(db, owner, number):
     if not number:
         return None
     row = db.execute('''SELECT version,through,facts,created FROM daily_dream_versions
         WHERE owner=? AND number=? ORDER BY version DESC LIMIT 1''', (owner, number)).fetchone()
     if row:
-        return dict(row) | {'facts': json.loads(row['facts'])}
+        return _version(row)
 
 
 def history(records):
@@ -51,7 +71,7 @@ def history(records):
         number = work_items.focus(db, owner)
         rows = db.execute("""SELECT version,through,facts,created FROM daily_dream_versions
             WHERE owner=? AND number=? ORDER BY version DESC LIMIT 2""", (owner, number)).fetchall()
-    versions = [dict(row) | {'facts': json.loads(row['facts'])} for row in rows]
+    versions = [_version(row) for row in rows]
     current = versions[0] if versions else None
     previous = versions[1] if len(versions) == 2 else None
     # 每版最多 18 条，按原话顺序比较，包含用户选中的方案来源。
@@ -153,8 +173,12 @@ def control(db, owner, number, action, identity, idle):
     policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
     rows = db.execute('''SELECT i.title,q.number,q.status FROM daily_dream_queue q
         JOIN daily_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
+    queue = [dict(r) for r in rows]
+    for item in queue:
+        if not _safe(item['title']):
+            item['title'] = '工作 #' + str(item['number'])
     return {'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
-            'idle': policy['idle'] if policy else idle, 'queue': [dict(r) for r in rows],
+            'idle': policy['idle'] if policy else idle, 'queue': queue,
             'snapshot': latest(db, owner, number)}
 
 
@@ -194,11 +218,23 @@ def _messages(db, owner, number, after):
         ORDER BY m.id LIMIT 25''', (owner, owner, owner, owner, number, after, legacy_through(db)))
 
 
+def _pages(db, owner, number, after):
+    # The model batch limit applies to eligible messages, not skipped rows.
+    while True:
+        count = 0
+        for row in _messages(db, owner, number, after):
+            yield row
+            count += 1
+            after = row['id']
+        if count < 25:
+            return
+
+
 def next_batch(records):
     with records.store.session() as db:
         owner = records._current(db)
         policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
-        if not policy:
+        if not policy or excluded(db, owner):
             return
         state = db.execute('SELECT activity_revision,activity_at FROM proactive_chat_state WHERE id=1').fetchone()
         now = records.clock().timestamp()
@@ -225,7 +261,11 @@ def next_batch(records):
                         del fact['proposal']
         after = previous['through'] if previous else 0
         messages, size = [], 0
-        for message in _messages(db, owner, row['number'], after):
+        skipped = False
+        for message in _pages(db, owner, row['number'], after):
+            if not _safe(message['text']):
+                skipped = True
+                continue
             size += len(message['text'])
             if size > 10000 or len(messages) >= 24:
                 break
@@ -234,14 +274,16 @@ def next_batch(records):
             message = None
         if not messages or (not message and not any(m['role']=='user' for m in messages)):
             db.execute('UPDATE daily_dream_queue SET status=? WHERE stamp=?',
-                       ('oversize' if message else 'done', row['stamp']))
+                       ('oversize' if message else 'sensitive' if skipped else 'done', row['stamp']))
             return
         # 用户对上批最后一条建议的简短确认需要保留建议原文。
         if after and messages[0]['role'] == 'user':
             prior = _messages(db, owner, row['number'], after-1).fetchone()
-            if prior and prior['id'] == after and prior['role'] == 'assistant' and len(prior['text']) <= 2000:
+            if (prior and prior['id'] == after and prior['role'] == 'assistant'
+                    and len(prior['text']) <= 2000 and _safe(prior['text'])):
                 messages.insert(0, dict(prior))
-        return dict(row) | {'identity': policy['identity'], 'activity': state['activity_revision'],
+        title = row['title'] if _safe(row['title']) else '当前工作'
+        return dict(row) | {'title': title, 'identity': policy['identity'], 'activity': state['activity_revision'],
                             'messages': messages, 'previous': previous, 'more': message is not None}
 
 
@@ -255,6 +297,7 @@ def check(db, job, *, dispatched=False):
     if not db.execute('''SELECT 1 FROM daily_dream_queue q JOIN daily_dream_policy p USING(owner)
         JOIN proactive_chat_state s ON s.session_id=q.owner AND s.id=1
         WHERE q.owner=? AND q.number=? AND q.stamp=? AND (q.status='running' AND ? OR q.status IN ('pending','requested') AND NOT ?) AND p.identity=?
+        AND NOT EXISTS (SELECT 1 FROM daily_learning_exclusions WHERE owner=q.owner)
         AND s.activity_revision=?''', (job['owner'], job['number'], job['stamp'],
                 dispatched, dispatched, job['identity'], job['activity'])).fetchone():
         raise StateConflict('空闲整理依据已变更')
