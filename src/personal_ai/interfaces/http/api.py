@@ -4773,6 +4773,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...rsi.engine import snapshot
         return snapshot(store, pending=pending)
 
+    @app.get('/rsi/quality')
+    def rsi_quality(recent: bool = False):
+        from ...rsi.quality import review_quality
+        return review_quality(store, recent=recent)
+
     @app.get('/attention')
     async def attention(source: Literal['research', 'weekly'] | None = None):
         inboxes = [select_inbox(source)] if source else list(workflows)
