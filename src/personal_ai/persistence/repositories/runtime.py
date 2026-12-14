@@ -261,7 +261,8 @@ class RuntimeStore:
                     artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
                     verdict TEXT NOT NULL,
                     findings TEXT NOT NULL,
-                    evidence TEXT NOT NULL DEFAULT '[]'
+                    evidence TEXT NOT NULL DEFAULT '[]',
+                    suggestions TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS runtime_file_snapshots (
                     artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
@@ -317,6 +318,8 @@ class RuntimeStore:
             ''')
             db.execute('BEGIN IMMEDIATE')
             reply_review_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_reply_reviews)')}
+            if 'suggestions' not in reply_review_columns:
+                db.execute("ALTER TABLE runtime_reply_reviews ADD COLUMN suggestions TEXT NOT NULL DEFAULT '[]'")
             if 'evidence' not in reply_review_columns:
                 db.execute("ALTER TABLE runtime_reply_reviews ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'")
             classification_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_task_classifications)')}
@@ -2557,7 +2560,7 @@ class RuntimeStore:
 
     def saved_observation_review(self, task_id, artifact_id, scope):
         with self.store.session() as db:
-            row = db.execute("""SELECT r.verdict,r.findings,r.evidence FROM runtime_reply_reviews r
+            row = db.execute("""SELECT r.verdict,r.findings,r.evidence,r.suggestions FROM runtime_reply_reviews r
                 JOIN runtime_artifacts a ON a.id=r.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
                 WHERE t.id=? AND a.id=? AND t.observation_scope=?""", (task_id, artifact_id, str(scope))).fetchone()
             if row is None:
@@ -2566,10 +2569,12 @@ class RuntimeStore:
             evidence = json.loads(row['evidence'])
             if evidence:
                 review['evidence'] = evidence
+            if suggestions := json.loads(row['suggestions']):
+                review['suggestions'] = suggestions
             return review
 
     def record_observation_review(self, task_id, artifact_id, scope, verdict, *, model, findings=None, read_results=(),
-                                  evidence=()):
+                                  evidence=(), suggestions=()):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             artifact = self.observation_review_packet(task_id, artifact_id, scope, db=db)
@@ -2590,9 +2595,9 @@ class RuntimeStore:
                         json.dumps(review_evidence),
                         task_id, artifact_id))
             if findings is not None:
-                db.execute('INSERT INTO runtime_reply_reviews(artifact_id,verdict,findings,evidence) VALUES (?,?,?,?)',
+                db.execute('INSERT INTO runtime_reply_reviews(artifact_id,verdict,findings,evidence,suggestions) VALUES (?,?,?,?,?)',
                            (artifact_id, verdict, json.dumps(findings, ensure_ascii=False),
-                            json.dumps(evidence, ensure_ascii=False)))
+                            json.dumps(evidence, ensure_ascii=False), json.dumps(suggestions, ensure_ascii=False)))
             self.store.refresh_observation_batch(db, str(scope), artifact['task_type'], artifact['project_key'])
 
     def read_artifact(self, task_id, artifact_id):

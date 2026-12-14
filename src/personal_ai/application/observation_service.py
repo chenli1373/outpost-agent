@@ -105,7 +105,7 @@ async def review_runtime_artifact(store, runtime, runner, task_id, artifact_id, 
     authorize_review()
     verified_evidence = review.model_dump().get('evidence', ()) if documents is not None else ()
     runtime.record_observation_review(task_id, artifact_id, scope, review.verdict, model=model, findings=review.findings,
-                                      read_results=read_results, evidence=verified_evidence)
+                                      read_results=read_results, evidence=verified_evidence, suggestions=review.suggestions)
     return review
 
 
