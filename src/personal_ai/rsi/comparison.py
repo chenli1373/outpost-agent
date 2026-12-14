@@ -6,7 +6,15 @@ def sample_metrics(payload, usage):
             or payload.get('package_comparison_request', {}).get('include_holdouts')
             or not payload.get('cases') or any(case.get('split') != 'regression' for case in payload['cases'])):
         return None
-    summary = {}
+    summary = {'cases': []}
+    for index, case in enumerate(payload['cases']):
+        if set(case['mapping']) != {'a','b'} or set(case['mapping'].values()) != {'baseline','candidate'}:
+            return None
+        verdicts = {side: case['reviews'][label]['verdict'] for label, side in case['mapping'].items()}
+        comparison = {('revise','pass'): 'improved', ('pass','revise'): 'regressed',
+                      ('pass','pass'): 'both_passed', ('revise','revise'): 'both_failed'}
+        summary['cases'].append({'name': case.get('name') or f'案例 {index + 1}',
+                                 'change': comparison.get((verdicts['baseline'], verdicts['candidate']), 'unknown')})
     for side in ('baseline', 'candidate'):
         calls = []
         verdicts = []

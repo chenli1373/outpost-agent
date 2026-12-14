@@ -83,6 +83,10 @@ def comparison_text(detail):
         lines.append(f"{title}对照 #{number} · " + labels.get(result['status'], '对照依据有待核对。'))
         if 'metrics' not in result:
             continue
+        changes = {'improved': '原方法被退回，新方法通过', 'regressed': '原方法通过，新方法被退回',
+                   'both_passed': '两种方法都通过', 'both_failed': '两种方法都被退回', 'unknown': '依据不足，暂时无法判断'}
+        for case in result['metrics'].get('cases', []):
+            lines.append(f"  {case['name']} · {changes[case['change']]}")
         for key, label in [('baseline', '原方法'), ('candidate', '新方法')]:
             data = result['metrics'][key]
             duration = data['elapsed_call_seconds']
