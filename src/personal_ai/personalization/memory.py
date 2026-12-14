@@ -94,7 +94,7 @@ class Memory:
                 AND status IN ('candidate','confirmed')""", (scope, key, text)).fetchall()
             has_current_match = False
             for row in matching:
-                if (row['status'] == 'candidate' and row['source_batch'] is not None
+                if (row['source_batch'] is not None
                         and self.store.observation_sources_deleted(db, row['source_batch'])):
                     db.execute("UPDATE memories SET status='disabled' WHERE id=?", (row['id'],))
                 else:
@@ -359,11 +359,22 @@ class Memory:
     def active_for(self, project_scope: str, now: datetime | None = None):
         now = int((now or datetime.now(timezone.utc)).timestamp())
         with self.store.session() as db:
+            db.execute('BEGIN')
             # A project-specific value wins over the same global key.
             rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
                AND scope IN ('global',?) AND (expires_at IS NULL OR expires_at>?)
                ORDER BY (scope='global') DESC, id""", (project_scope, now))
-            available = {row['id']: dict(row) for row in rows}
+            available = {}
+            invalid_batches = set()
+            for row in rows:
+                batch = row['source_batch']
+                if batch is not None:
+                    if batch in invalid_batches:
+                        continue
+                    if self.store.observation_sources_deleted(db, batch):
+                        invalid_batches.add(batch)
+                        continue
+                available[row['id']] = dict(row)
             active = overrides(available.values(), now)
             current = {row['key']: row for row in available.values() if row['id'] not in active
                        and (overridden_id(row['key']) is None or overridden_id(row['key']) in available)}

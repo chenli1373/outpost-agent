@@ -1634,7 +1634,7 @@ class Store:
                                (row['batch_id'],))
                     if has_observation_memories:
                         db.execute("""UPDATE memories SET status='disabled'
-                            WHERE source_batch=? AND status='candidate'""", (row['batch_id'],))
+                            WHERE source_batch=? AND status IN ('candidate','confirmed')""", (row['batch_id'],))
             db.execute('DELETE FROM skill_observations WHERE id=?', (observation_id,))
             self.refresh_observation_batch(db, str(scope), observation['task_type'], project_digest)
 
