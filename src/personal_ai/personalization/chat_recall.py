@@ -56,7 +56,7 @@ def _condition(text):
 
 
 _WEEKDAYS = tuple(r'(?:周|星期|礼拜)' + day for day in (*'一二三四五六', '[日天]'))
-_MEALS = ('早饭|早餐', '午饭|午餐', '晚饭|晚餐')
+_MEALS = ('早饭|早餐', '午饭|午餐', '晚饭|晚餐', '夜宵|宵夜')
 _PERIODS = ('清晨|早晨|早上|上午', '中午|正午', '下午', '傍晚|晚上|夜里|夜间')
 
 
@@ -90,11 +90,11 @@ def _general_question(query):
         return False
     if re.search(r'是什么意思|什么意思|的意思|如何定义|的定义|我(?:的)?(?:朋友|同事|家人|同学)', subject):
         return True
-    if re.match(r'如何养成|怎样养成|怎么养成', subject) and '我' not in subject:
+    if re.match(r'(?:如何|怎样|怎么)(?:自己|养成)', subject) and '我' not in subject:
         return True
     if re.search(r'我|自己|记得|记住|上次|之前|以前|平时|通常|习惯|惯用|常用|喜欢|偏好|提醒', subject):
         return False
-    return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|能.{1,12}吗', subject))
+    return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|的规则|的标准|的含义|能.{1,12}吗', subject))
 
 
 def personal_fact_question(text):
