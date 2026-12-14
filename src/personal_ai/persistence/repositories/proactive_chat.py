@@ -9,6 +9,7 @@ import time
 
 from ...domain.questions import model_question
 from ..database import StateConflict
+from .. import chat_schema
 from . import work_dreams, work_items, work_outputs
 from ...domain.work_versions import draft_request
 from .work_context import SCHEMA, WorkContext, classify
@@ -26,7 +27,7 @@ class ProactiveChatRecords(WorkContext):
         self.interval = interval or random.uniform
         self._last_tick = None
         with store.session() as db:
-            db.executescript(work_items.SCHEMA + SCHEMA + work_dreams.SCHEMA + '''
+            upgrade = chat_schema.begin_upgrade(db, work_items.SCHEMA + SCHEMA + work_dreams.SCHEMA + '''
                 CREATE TABLE IF NOT EXISTS proactive_chat_state (
                     id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL DEFAULT 0,
                     paused INTEGER NOT NULL DEFAULT 0, last_user_at TEXT, next_due_at TEXT,
@@ -53,7 +54,6 @@ class ProactiveChatRecords(WorkContext):
                     archived INTEGER NOT NULL DEFAULT 0
                 );
             ''')
-            db.execute('BEGIN IMMEDIATE')
             if 'diagnostics' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_memory_recall)')}:
                 db.execute('ALTER TABLE daily_memory_recall ADD COLUMN diagnostics TEXT')
             if 'changed_at' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_work_changes)')}:
@@ -101,6 +101,8 @@ class ProactiveChatRecords(WorkContext):
             db.execute("""UPDATE proactive_chat_state SET paused=1,
                 pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
+
+            chat_schema.finish_upgrade(db, upgrade)
 
     def get(self):
         with self.store.session() as db:
