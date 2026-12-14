@@ -11,6 +11,7 @@ from ..agents.reviewer import FileReview, review_prompt
 from ..agents.review_evidence import evidence_diagnostics, evidence_documents
 from ..persistence.database import StateConflict
 from ..runtime.context import ContextLimit
+from ..rsi.arbitration import compare_reviews
 from .harness_repair import active_review_format, review_contract
 
 
@@ -195,7 +196,8 @@ async def review_runtime_file(store, runtime, runner, task_id, artifact_id, scop
         'read_results': read_results,
     }
     if compare_saved:
-        result.update(compare_saved=True, baseline_verdict=baseline['verdict'],
+        result.update(compare_saved=True, comparison=compare_reviews(baseline, result),
+                      baseline_verdict=baseline['verdict'],
                       baseline_prompt_sha256=baseline.get('prompt_sha256'))
     if packet['loaded_skills']:
         result['loaded_skills'] = packet['loaded_skills']
