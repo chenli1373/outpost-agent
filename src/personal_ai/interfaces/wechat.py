@@ -481,8 +481,9 @@ class WeChatConnector:
                     db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?',
                                ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
-                if change_request(item['text']):
-                    message = '还没有更改。请在电脑上打开对应项目，说“暂停这次优化”或“撤销上次优化”，核对范围后确认。'
+                if change := change_request(item['text']):
+                    example = {'verify': '验证刚才的建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}[change[0]]
+                    message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
                 if query := progress_query(item['text']):

@@ -2391,28 +2391,33 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
+                if (workspace_chat and not input_images and answer_to is None and not queued_prompt
+                        and (task is None or task['status'] == 'completed') and (change := change_request(prompt))):
+                    try:
+                        print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
+                    except _LOOKUP_ERRORS as error:
+                        if isinstance(error, HTTPError) and error.code in (404, 409):
+                            message = http_error_detail(error)
+                            print_error((message if isinstance(message, str) else '修订状态已变化，请先核对进度。').translate(_TERMINAL_CONTROLS))
+                        else:
+                            print_error('未能确认操作结果。请重新查看自我优化进度，避免重复操作。')
+                    continue
+                if (workspace_chat and not input_images and answer_to is None and not queued_prompt
+                        and (task is None or task['status'] == 'completed')):
+                    if numbers := explanation_query(prompt, previous_revisions):
+                        if len(numbers) > 1:
+                            print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
+                            continue
+                        try:
+                            detail = call_api('/skill-library/revisions/' + numbers[0])
+                            viewed_revisions = numbers
+                            print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
+                        except _LOOKUP_ERRORS as error:
+                            print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
+                                        else '暂时无法查看修改说明，请稍后重试。')
+                        continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
-                        if change := change_request(prompt):
-                            try:
-                                print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
-                            except _LOOKUP_ERRORS as error:
-                                if isinstance(error, HTTPError) and error.code in (404, 409):
-                                    print_error('找不到这次修订，或状态已变化。请先重新查看自我优化进度。')
-                                else:
-                                    print_error('未能确认操作结果。请重新查看自我优化进度，避免重复操作。')
-                            continue
-                        if numbers := explanation_query(prompt, previous_revisions):
-                            if len(numbers) > 1:
-                                print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
-                                continue
-                            try:
-                                detail = call_api('/skill-library/revisions/' + numbers[0])
-                                print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
-                            except _LOOKUP_ERRORS as error:
-                                print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
-                                            else '暂时无法查看修改说明，请稍后重试。')
-                            continue
                         if query := progress_query(prompt):
                             pending = query == 'pending'
                             try:
@@ -3362,7 +3367,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except _LOOKUP_ERRORS:
                         print_error('未能确认是否已记录，请先核对反馈，避免重复提交。')
                     else:
-                        print(f"已记录技能修订 #{revision['id']} 的建议，当前做法未改变。")
+                        viewed_revisions = [str(revision['id'])]
+                        print(f"已记录技能修订 #{revision['id']} 的建议，当前做法未改变。可以说“验证刚才的建议”。")
                     continue
                 if command == '/learn':
                     scope = task.get('skill_scope') if task else None

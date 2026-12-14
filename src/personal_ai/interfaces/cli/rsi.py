@@ -107,7 +107,7 @@ def explanation_text(detail):
         lines = [f"技能修订 #{detail['id']} · 已记录建议，尚未开始修订。"]
         if history := detail.get('feedback_history'):
             lines.append('你的要求  ' + history[-1])
-        lines.append('还没有生成或启用新版本。')
+        lines.append('还没有生成或启用新版本。想先做检查，可以说“验证技能修订' + str(detail['id']) + '”。')
         return '\n'.join(lines)
     verdict = (detail.get('review') or {}).get('verdict')
     status = {'pass': '独立审查通过', 'revise': '审查要求修改', 'clarify': '需要补充说明'}.get(verdict, '尚无独立审查结论')
@@ -208,6 +208,8 @@ def manage_revision(request, project, viewed, call_api, choose):
     if not number:
         choices = call_api('/rsi/targets?' + urlencode({'project_key': project, 'action': action}))
         if not choices:
+            if action == 'verify':
+                return '当前项目没有尚未启动的技能建议。可以先问“你最近优化了什么？”'
             return ('当前项目没有可暂停的技能修订。已生效的版本可以说“撤销上次优化”。' if action == 'stop'
                     else '当前项目没有正在使用的技能改进版本。想停止正在进行的修订，可以说“暂停这次优化”。')
         labels = [f"技能修订 #{entry['id']} · 来源任务 #{entry['task']} · {entry['name']}".translate(TERMINAL_CONTROLS)
@@ -226,6 +228,25 @@ def manage_revision(request, project, viewed, call_api, choose):
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action == 'verify':
+        if info.get('execution') or info.get('published') or info.get('candidate_digest'):
+            return '这项建议已有处理记录。请先查看技能修订' + number + '，本次没有重复启动。'
+        budget = info['dispatch_budget']
+        limit = budget['base_limit'] or 6
+        remaining = (budget['total_limit'] or limit) - budget['used']
+        if remaining <= 0 or not info.get('revision_model'):
+            return '没有可用额度或原任务缺少模型记录。尚未启动修订。'
+        feedback = ' '.join(info['feedback_history'][-1].translate(TERMINAL_CONTROLS).split())
+        model = info['revision_model'].translate(TERMINAL_CONTROLS)
+        if choose(f'验证技能修订 #{number} 的建议？', ['只保留建议', '生成方案并独立审查'], details=(scope,
+                  '要求 · ' + feedback, f'原任务模型 {model}，本轮剩余上限 {remaining} 次。',
+                  '将发送关联任务材料、历史反馈、技能包与验收要求。',
+                  '只生成和审查草稿，不运行实际任务对照，不启用新版本。')) != 1:
+            return '已保留建议，未启动修订。'
+        result = call_api(path + '/run', method='POST', body={'allow_model_revision': True, 'call_limit': limit})
+        if (result.get('execution') or {}).get('state') in ('queued', 'running'):
+            return f'技能修订 #{number} 已安排。可以继续聊天，稍后问“查看技能修订{number}”。'
+        return f'请查看技能修订{number} 核对当前进度。'
     if action == 'stop':
         control = info['execution'] or {}
         if info['published']:

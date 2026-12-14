@@ -4782,7 +4782,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return review_quality(store, recent=recent)
 
     @app.get('/rsi/targets')
-    def rsi_targets(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], action: Literal['stop', 'rollback']):
+    def rsi_targets(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], action: Literal['stop', 'rollback', 'verify']):
         from ...rsi.experience import revision_targets
         return revision_targets(store, project_key, action)
 

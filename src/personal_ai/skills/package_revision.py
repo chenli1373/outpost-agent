@@ -662,6 +662,7 @@ class PackageCandidates:
                         if cycle['superseded_by'] is not None else state), 'execution': execution, 'parent': row['parent'],
                     'task_id': inputs['origin']['task_id'], 'artifact_id': inputs['artifact_id'],
                     'project_digest': inputs['project_digest'], 'editable_paths': inputs['editable_paths'],
+                    'revision_model': (inputs.get('model_selection') or {}).get('model'),
                     'parent_digest': inputs['parent_digest'], 'rules_digest': inputs['rules_digest'],
                     'revision_cycle': cycle,
                     **saved_reflection(db, row, inputs),

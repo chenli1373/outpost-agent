@@ -53,7 +53,8 @@ def revision_targets(store, project_key, action):
             LEFT JOIN skill_package_releases p ON p.candidate=c.id
             LEFT JOIN installed_skill_bindings b ON b.skill_id=i.skill_id AND b.project_digest=:project
             WHERE json_extract(c.inputs,'$.project_digest')=:project AND l.superseded_by IS NULL
-                AND ((:action='stop' AND r.authorized=1 AND p.candidate IS NULL
+                AND ((:action='verify' AND r.candidate IS NULL AND p.candidate IS NULL AND c.candidate_digest IS NULL)
+                    OR (:action='stop' AND r.authorized=1 AND p.candidate IS NULL
                       AND r.state IN ('running','queued','reviewed','planned','waiting'))
                     OR (:action='rollback' AND p.version=b.version))
             ORDER BY p.created_at DESC,c.id DESC''', {'project': project, 'action': action})]
