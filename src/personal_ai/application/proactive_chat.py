@@ -15,6 +15,7 @@ from ..domain.work_dialogue import chat_only
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
+from ..personalization.chat_recall import select_memories
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         memories = []
         if memory is not None:
             try:
-                memories = read_memories()
+                query = previous['content'] if previous and source == 'reply' else ''
+                memories = select_memories(read_memories(), query, proactive=source == 'proactive')
             except OperationalError:
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
         if shared_binding is not None and memories:
