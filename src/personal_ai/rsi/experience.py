@@ -39,3 +39,21 @@ def project_experience(store, project_key, *, limit=10):
                             'version': version_state(db, number), 'previous': previous,
                             **saved_reflection(db, row, inputs)})
         return entries
+
+
+def revision_targets(store, project_key, action):
+    project = sha256(project_key.encode()).hexdigest()
+    with store.session() as db:
+        return [dict(row) for row in db.execute('''SELECT c.id, s.alias name,
+                json_extract(c.inputs,'$.origin.task_id') task
+            FROM skill_package_candidates c JOIN skill_installations i ON i.version=c.parent
+            JOIN skill_library s ON s.id=i.skill_id
+            JOIN skill_package_revision_lineage l ON l.candidate=c.id
+            LEFT JOIN skill_package_revision_controls r ON r.candidate=c.id
+            LEFT JOIN skill_package_releases p ON p.candidate=c.id
+            LEFT JOIN installed_skill_bindings b ON b.skill_id=i.skill_id AND b.project_digest=:project
+            WHERE json_extract(c.inputs,'$.project_digest')=:project AND l.superseded_by IS NULL
+                AND ((:action='stop' AND r.authorized=1 AND p.candidate IS NULL
+                      AND r.state IN ('running','queued','reviewed','planned','waiting'))
+                    OR (:action='rollback' AND p.version=b.version))
+            ORDER BY p.created_at DESC,c.id DESC''', {'project': project, 'action': action})]

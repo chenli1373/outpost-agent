@@ -647,7 +647,7 @@ class PackageCandidates:
             review = db.execute('SELECT review FROM skill_package_candidate_reviews WHERE candidate=?', (number,)).fetchone()
             state = ('reviewed' if review else 'candidate_saved' if row['candidate_digest'] else
                      'planned' if inputs['validation_plan'] is not None else 'prepared')
-            control = db.execute('SELECT state,authorized,call_limit,error,plan_only,context_budget FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
+            control = db.execute('SELECT state,authorized,epoch,call_limit,error,plan_only,context_budget FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
             execution = dict(control) if control else None
             frozen_budget = execution.pop('context_budget') if execution is not None else None
             coverage_history = [{'attempt': item['attempt'], 'review': json.loads(item['review'])}
@@ -1331,8 +1331,16 @@ class PackageCandidates:
             db.execute("""UPDATE skill_package_revision_controls SET state=?,error=?
                 WHERE candidate=? AND epoch=? AND state='running'""", (state, error, job['candidate'], job['epoch']))
 
-    def revoke_execution(self, number):
+    def revoke_execution(self, number, *, expected_epoch=None):
         with self.store.session() as db:
+            if expected_epoch is not None:
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute("""SELECT 1 FROM skill_package_revision_controls r
+                    WHERE candidate=? AND authorized=1 AND epoch=? AND state IN ('running','queued','reviewed','planned','waiting')
+                    AND NOT EXISTS (SELECT 1 FROM skill_package_releases p WHERE p.candidate=r.candidate)""",
+                    (number, expected_epoch)).fetchone()
+                if current is None:
+                    raise StateConflict('这次修订的状态已变化，请重新查看进度。')
             db.execute("""UPDATE skill_package_revision_controls SET authorized=0,epoch=epoch+1,state='revoked'
                 WHERE candidate=?""", (number,))
 

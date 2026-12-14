@@ -136,3 +136,63 @@ def show_rsi_panel(composer, call_api):
 
     show_status_panel(composer, page, tabs=('概览', '近期改进', '待确认', '审核历史'), heading='自我优化', detail=detail)
     return viewed
+
+
+def manage_revision(request, project, viewed, call_api, choose):
+    from hashlib import sha256
+    from urllib.parse import urlencode
+    from .terminal import TERMINAL_CONTROLS
+
+    action, number = request
+    if not project:
+        return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
+    if not number and len(viewed) == 1:
+        number = viewed[0]
+    if not number:
+        choices = call_api('/rsi/targets?' + urlencode({'project_key': project, 'action': action}))
+        if not choices:
+            return ('当前项目没有可暂停的技能修订。已生效的版本可以说“撤销上次优化”。' if action == 'stop'
+                    else '当前项目没有正在使用的技能改进版本。想停止正在进行的修订，可以说“暂停这次优化”。')
+        labels = [f"技能修订 #{entry['id']} · 来源任务 #{entry['task']} · {entry['name']}".translate(TERMINAL_CONTROLS)
+                  for entry in choices]
+        if len(choices) > 1:
+            index = choose('想调整哪一次技能改进？', ['保持现状'] + labels)
+            if not index:
+                return '没有更改。'
+            number = str(choices[index-1]['id'])
+        else:
+            number = str(choices[0]['id'])
+    path = '/skill-library/revisions/' + number
+    info = call_api(path)
+    if info['project_digest'] != sha256(project.encode()).hexdigest():
+        return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
+    if info['status'] == 'superseded':
+        return '这次修订已被新的反馈接替。请查看最新进度。'
+    scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action == 'stop':
+        control = info['execution'] or {}
+        if info['published']:
+            return '这次改进已发布。想恢复之前的版本，可以说“撤销技能修订' + number + '”。'
+        if not control.get('authorized') or control['state'] not in ('running', 'queued', 'reviewed', 'planned', 'waiting'):
+            return '这次修订目前没有可撤回的执行授权。'
+        if choose(f'暂停技能修订 #{number}？', ['保持现状', '暂停这次修订'], details=(scope,
+                  '将撤回这次执行授权，并请求停止关联对照。已发出的请求仍可能计费。',
+                  '保留已保存的进度，不改变正在使用的版本。继续时需重新授权。')) != 1:
+            return '没有更改。'
+        result = call_api(f"{path}/revoke?expected_epoch={control['epoch']}", method='POST')
+        if (result.get('execution') or {}).get('state') == 'revoked':
+            return '已暂停这次修订，保留了已保存的进度。当前使用的版本没有变化。'
+        return '未能确认是否暂停，请重新查看进度。'
+    release = info['publication']
+    if not release:
+        return '这次修订还没发布，无需回退。想暂停它，可以说“暂停技能修订' + number + '”。'
+    if info['version_state']['state'] != 'active':
+        return '项目目前没有使用这个版本，没有更改。'
+    if choose(f'撤销技能修订 #{number}？', ['保留现在的方式', '恢复之前的版本'], details=(scope,
+              '只影响这个项目之后使用该技能的任务。已生成的文件和已经执行的操作不会撤销。')) != 1:
+        return '没有更改。'
+    result = call_api('/installed-skill-bindings/rollback', method='POST', body={
+        'project_key': project, 'version': release['previous_version'], 'expected_version': release['version']})
+    if result.get('changed') and result['version'] == release['previous_version']:
+        return '已恢复之前的技能版本。之后这个项目使用该技能时会采用原来的方法。'
+    return '没有更改，请重新查看项目当前使用的版本。'

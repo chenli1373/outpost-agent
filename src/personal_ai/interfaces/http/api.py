@@ -4781,6 +4781,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...rsi.quality import review_quality
         return review_quality(store, recent=recent)
 
+    @app.get('/rsi/targets')
+    def rsi_targets(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], action: Literal['stop', 'rollback']):
+        from ...rsi.experience import revision_targets
+        return revision_targets(store, project_key, action)
+
     @app.get('/rsi/experience')
     def rsi_experience(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')]):
         from ...rsi.experience import project_experience
@@ -6055,9 +6060,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'published': package_candidates.status(number)['published']}
 
     @app.post('/skill-library/revisions/{number}/revoke')
-    async def revoke_installed_skill_revision(number: int):
+    async def revoke_installed_skill_revision(number: int, expected_epoch: int | None = None):
         package_candidates.status(number)
-        package_candidates.revoke_execution(number)
+        package_candidates.revoke_execution(number, expected_epoch=expected_epoch)
         for evaluation in package_comparisons.linked(number):
             if evaluations.get(evaluation)['status'] in {'queued', 'running'}:
                 await cancel_evaluation(evaluation)

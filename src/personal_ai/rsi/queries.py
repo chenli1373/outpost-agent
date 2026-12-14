@@ -21,3 +21,14 @@ def progress_query(text):
             r'你(?:最近|这几天)(?:自己)?(?:学到了?|优化了|改进了)(?:什么|啥|哪些地方)', text):
         return 'all'
     return None
+
+
+def change_request(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    match = re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:先)?(暂停|停止|停下|取消|撤销|撤回|回退|恢复到之前的)'
+                         r'(?:一下)?(这次|刚才|上次|刚刚|这个|最近一次)?(?:的)?(?:整套)?(?:技能|自我|自动)?'
+                         r'(优化|改进|修订)(?:#?([1-9][0-9]{0,17}))?(?:吧)?', text)
+    if not match or not (match[2] or match[4] or '技能' in text or '自我' in text or '自动' in text):
+        return None
+    action = 'stop' if match[1] in ('暂停', '停止', '停下', '取消') else 'rollback'
+    return action, match[4]

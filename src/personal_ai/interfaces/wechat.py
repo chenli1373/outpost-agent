@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from . import wechat_inbox
 from ..domain.questions import model_question
-from ..rsi.queries import progress_query
+from ..rsi.queries import change_request, progress_query
 from ..rsi.engine import task_progress_text
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
@@ -480,6 +480,10 @@ class WeChatConnector:
                 if answer:
                     db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?',
                                ('daily_reply' if daily else 'notice', answer, item['id']))
+                    return WeChatReceipt(event.message_id, 'notice')
+                if change_request(item['text']):
+                    message = '还没有更改。请在电脑上打开对应项目，说“暂停这次优化”或“撤销上次优化”，核对范围后确认。'
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
                 if query := progress_query(item['text']):
                     task = db.execute("""SELECT w.task_id FROM wechat_private_sessions w

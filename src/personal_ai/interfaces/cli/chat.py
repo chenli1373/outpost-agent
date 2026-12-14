@@ -28,7 +28,8 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from .rsi import experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
+from ...rsi.queries import change_request
+from .rsi import manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2392,6 +2393,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
+                        if change := change_request(prompt):
+                            try:
+                                print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
+                            except _LOOKUP_ERRORS as error:
+                                if isinstance(error, HTTPError) and error.code in (404, 409):
+                                    print_error('找不到这次修订，或状态已变化。请先重新查看自我优化进度。')
+                                else:
+                                    print_error('未能确认操作结果。请重新查看自我优化进度，避免重复操作。')
+                            continue
                         if numbers := explanation_query(prompt, previous_revisions):
                             if len(numbers) > 1:
                                 print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
