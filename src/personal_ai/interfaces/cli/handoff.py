@@ -56,7 +56,10 @@ def handoff_intent(prompt):
     if re.fullmatch(r'(?:查看|看看|找找|列出|列一下|看一下)?(?:当前|这项|这个|刚才|这次|之前)?(?:工作|任务)?(?:的)?(?:工作成果|交付文件|工作材料|原始材料|产物|成果|生成的文件|做的文件|写的文件|保存的文件|刚保存的文件|稿件|所有版本|历史版本|交办记录)(?:在哪(?:里|儿)?|有哪些|放哪了)?', query) or re.fullmatch(
             r'(?:当前|这项|这个|刚才|这次)(?:工作|任务)?(?:都)?(?:(?:用|参考|生成|交付|做)了(?:哪些|什么)(?:文件|材料|资料|图片)|做得怎么样了|做到哪了|做完了吗)', query):
         return 'outputs', {}
+    if re.fullmatch(r'(?:(?:这段|这次|当前|这个)(?:聊天|对话|会话)(?:内容)?(?:请)?(?:不要|别|禁止)(?:再)?(?:被)?(?:拿去|用于|用来|参与|自动)?学习|(?:不要|别)(?:再)?(?:拿|用)(?:这段|这次|当前)(?:聊天|对话|会话)(?:内容)?(?:来|去)?学习)', text):
+        return 'dream_private', {}
     for action, expressions in {
+        'dream_resume': ('恢复这段对话的学习', '允许学习这段对话', '恢复当前会话学习'),
         'dream_on': ('开启空闲整理', '打开自动整理', '空闲时帮我整理工作摘要', '开启自动整理工作摘要', '有空就帮我整理工作进度'),
         'dream_off': ('关闭空闲整理', '关闭自动整理', '不要自动整理工作摘要', '停止自动整理工作摘要'),
         'dream_status': ('查看空闲整理', '查看整理状态', '工作摘要整理好了吗', '查看自动整理状态'),
@@ -129,8 +132,23 @@ def _dream_control(api, action, display, confirm):
     def request(name, **fields):
         return api('/daily-chat/dreaming', method='POST', body={'action': name, **fields})
 
+    if action == 'dream_resume':
+        state = request('dream_status')
+        if not state.get('private'):
+            display('当前对话没有禁止学习。')
+            return
+        if state.get('source_private'):
+            display('接续来源仍禁止学习。请先打开原会话恢复学习，或开始空白对话。')
+            return
+        if confirm('恢复后可从这段对话归纳重复做法，空闲整理仍需另开。输入“确认”恢复，回车取消 › '):
+            request(action, confirmation=state['confirmation'])
+            display('已恢复当前对话的做法归纳。空闲整理仍关闭。')
+        return
     if action == 'dream_on':
         state = request('dream_status')
+        if state.get('private'):
+            display('当前对话已禁止学习。想重新允许，请先说“恢复这段对话的学习”。')
+            return
         display(f"空闲 5 分钟后，{state['model']} 会分项整理本会话及接续会话中的工作对话，包括已有记录和归档工作。")
         display('只发送工作文字，不附带图片、文件或工具权限。每批占用一次共享自动额度，关闭时清除本会话的模型摘要。')
         if not confirm('输入“确认”开启，回车取消 › '):
@@ -138,6 +156,11 @@ def _dream_control(api, action, display, confirm):
         state = request(action, confirmation=state['confirmation'])
     else:
         state = request(action)
+    if state.get('private'):
+        display('已停止从这段对话和接续它的会话归纳做法、生成后台摘要，并清除相关模型摘要。')
+        display('原聊天保留，仍可用于当前回复和手动回顾。单独保存的偏好和已交办任务的学习设置不变。')
+        display('可以说“恢复这段对话的学习”，或开始空白对话。')
+        return
     if not state['enabled']:
         display('空闲整理已关闭，仍可查看本地工作摘要。说“开启空闲整理”可以启用。')
         return

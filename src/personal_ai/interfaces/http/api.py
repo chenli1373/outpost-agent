@@ -468,7 +468,7 @@ class QueuedText(BaseModel):
 
 
 class DreamChange(BaseModel):
-    action: Literal['dream_on', 'dream_off', 'dream_retry', 'dream_undo', 'dream_status']
+    action: Literal['dream_on', 'dream_off', 'dream_retry', 'dream_undo', 'dream_status', 'dream_private', 'dream_resume']
     confirmation: str = Field(default='', max_length=64)
 
 
@@ -4146,7 +4146,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/daily-chat/dreaming')
     async def daily_dreaming(request: DreamChange):
-        if request.action == 'dream_off':
+        if request.action in ('dream_off', 'dream_private'):
             model = identity = ''
         else:
             _, model, identity = resolve_daily_model()

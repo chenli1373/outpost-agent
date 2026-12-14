@@ -10,6 +10,9 @@ from . import work_items
 
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS daily_learning_exclusions (
+    owner INTEGER PRIMARY KEY REFERENCES daily_chat_sessions(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS daily_dream_policy (
     owner INTEGER PRIMARY KEY REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
     identity TEXT NOT NULL, idle INTEGER NOT NULL
@@ -69,7 +72,22 @@ def touch(db, owner, number, *, invalidate=False):
                (number, uuid4().hex, owner))
 
 
+def excluded(db, owner):
+    return bool(db.execute('SELECT 1 FROM daily_learning_exclusions WHERE owner=?', (owner,)).fetchone())
+
+
+def exclude(db, owner):
+    # 已接续会话可以引用本会话的原话，需要同步清除它们的派生摘要。
+    db.execute("""INSERT OR IGNORE INTO daily_learning_exclusions(owner)
+        SELECT ? UNION SELECT owner FROM daily_work_sources WHERE origin=?""", (owner, owner))
+    for table in ('daily_dream_versions', 'daily_dream_queue', 'daily_dream_policy'):
+        db.execute(f'DELETE FROM {table} WHERE owner IN (SELECT owner FROM daily_learning_exclusions)')
+
+
 def inherit(db, owner, source):
+    if excluded(db, source):
+        exclude(db, owner)
+        return
     for table, fields in (('daily_dream_policy', 'identity,idle'),
                           ('daily_dream_versions', 'number,version,through,facts,created'),
                           ('daily_dream_queue', "number,hex(randomblob(16)),CASE WHEN status='running' THEN 'uncertain' ELSE status END,updated")):
@@ -85,8 +103,22 @@ def manage(records, action, model, identity, confirmation, idle=300):
             if confirmation != token:
                 raise StateConflict('会话或模型已切换，请重新确认。')
             owner = records._active_session(db)
+        if action == 'dream_private':
+            owner = records._active_session(db)
+            exclude(db, owner)
+        source_private = bool(db.execute('''SELECT 1 FROM daily_work_sources s
+            JOIN daily_learning_exclusions e ON e.owner=s.origin WHERE s.owner=?''', (owner,)).fetchone())
+        if action == 'dream_resume':
+            if confirmation != token:
+                raise StateConflict('会话或模型已变化，请重新确认。')
+            if source_private:
+                raise StateConflict('接续来源仍禁止学习。请先打开原会话恢复学习，或开始空白对话。')
+            db.execute('DELETE FROM daily_learning_exclusions WHERE owner=?', (owner,))
+        if action == 'dream_on' and excluded(db, owner):
+            raise StateConflict('本段对话已禁止学习。请先说“恢复这段对话的学习”。')
         result = control(db, owner, work_items.focus(db, owner), action, identity, idle)
-        return dict(result, model=model, confirmation=token, budget=records.store.daily_budget(db))
+        return dict(result, private=excluded(db, owner), source_private=source_private,
+                    model=model, confirmation=token, budget=records.store.daily_budget(db))
 
 
 def control(db, owner, number, action, identity, idle):

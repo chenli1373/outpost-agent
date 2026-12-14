@@ -284,7 +284,7 @@ class WorkContext:
             db.execute('BEGIN')
             owner = self._current(db)
             focus = work_items.focus(db, owner)
-            if not focus:
+            if not focus or work_dreams.excluded(db, owner):
                 return []
             if not list(work_outputs.acceptance_events(db, owner, focus)):
                 return []
