@@ -72,9 +72,18 @@ def _snapshot(db, state, today):
         raise StateConflict('自动备份目录已变化')
     root.mkdir(mode=0o700, exist_ok=True)
     private_directory(root)
-    if any(name.startswith(today.isoformat()) and not (root / name).is_symlink()
-           and not (root / name / _INCOMPLETE).exists() and (root / name / DATABASE).is_file() for name in catalog):
-        return 'current'
+    # Only an intact snapshot satisfies today's backup. Leave changed folders untouched.
+    for name in list(catalog):
+        if not name.startswith(today.isoformat()):
+            continue
+        folder = root / name
+        try:
+            if (not folder.is_symlink() and not (folder / _INCOMPLETE).exists()
+                    and (folder / DATABASE).is_file() and _fingerprint(folder) == catalog[name]):
+                return 'current'
+        except (FileNotFoundError, StateConflict):
+            pass
+        del catalog[name]
     if shutil.disk_usage(state).free < (state / DATABASE).stat().st_size * 2 + 64 * 1024**2:
         raise OSError(errno.ENOSPC, 'Insufficient space')
     name = today.isoformat() + '-' + uuid4().hex
