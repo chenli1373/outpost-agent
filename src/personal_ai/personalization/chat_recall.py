@@ -12,9 +12,17 @@ _TOPICS = (
     r'爱好|喜欢|兴趣|热爱|偏爱', r'职业|从事|专业|工作领域|研究方向|擅长',
     r'起床|早起', r'睡觉|入睡|就寝|睡下', r'休息', r'工作日', r'周末|双休日|周六周日|星期六星期日', r'时区',
     r'长期|目标|志向|理想',
-    r'比较|对比|区别|差异|异同|优缺点|优劣|利弊', r'总结|概括|摘要|提炼|归纳|要点',
+    r'比较|对比|区别|差别|差异|异同|优缺点|优劣|利弊', r'总结|概括|摘要|提炼|归纳|要点',
     r'翻译|翻成|译成|译为|译文', r'润色|改写|改稿|修改措辞', r'讲解|解释|说明原理|通俗易懂',
     r'姓名|名字|叫什么', r'单位|度量衡', FILE_FORMAT,
+)
+# 只对询问本人情况的表达扩展个人事实，避免常识问答带入私人资料。
+_PERSONAL_TOPICS = (
+    (r'住在哪|住哪|常住|居住|定居|住在什么城市|在哪个城市生活', r'常住|居住|定居|住在'),
+    (r'通勤|上班坐|怎么去上班|上班怎么去|交通工具', r'通勤|上班坐|坐.{1,8}上班|交通工具'),
+    (r'消遣|如何休闲|休闲活动', r'消遣|休闲活动|业余爱好|兴趣爱好'),
+    (r'口味|饮食偏好|饮食习惯', r'口味|饮食偏好|饮食习惯'),
+    (r'配色|色调|颜色偏好', r'配色|色调|颜色偏好'),
 )
 _GREETING = re.compile(r'(?:你好呀?|您好|早上好|下午好|晚上好|早安|晚安|嗨|在吗|hello|hi|谢谢|多谢|再见)[？?！!。~～ ]*', re.I)
 _NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有'}
@@ -51,6 +59,16 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     identifiers = {token for token in _IDENTIFIER.findall(query) if len(token) >= 2}
     greeting = bool(_GREETING.fullmatch(query))
     topics = [pattern for pattern in _TOPICS if re.search(pattern, query)]
+    general = bool(re.search(r'是什么意思|什么意思|的意思|如何定义|的定义|我(?:的)?(?:朋友|同事|家人|同学)', query)
+                   and not re.search(r'我(?:本人|自己|喜欢|最喜欢|常住|住在|的(?:偏好|习惯|爱好))', query))
+    if not general and re.search(r'(?<!帮)(?<!给)我(?!们)', query):
+        topics.extend(target for trigger, target in _PERSONAL_TOPICS if re.search(trigger, query))
+    # 询问具体偏好时只按对象查找，避免“我喜欢的”本身匹配全部爱好。
+    subject = re.search(r'(?:喜欢|偏爱|热爱)(?:的|什么|哪种)([^,。?! ]{2,24}?)'
+                        r'(?:是什么|是哪个|有哪些|是哪|[,?。]|$)', query)
+    if subject and subject[1] not in ('东西', '事情', '事物', '活动'):
+        topics = [pattern for pattern in topics if pattern != _TOPICS[0]]
+        terms = search_terms(subject[1]) - _NOISE
     if '作息' in query:
         topics.append(r'作息|起床|早起|睡觉|入睡|就寝|睡下')
     cutoff = time.time() - 90 * 86400
@@ -64,7 +82,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             stats['unrelated'] += 1
             continue
         core = bool(_CORE.search(text)) and not condition
-        if greeting and not core:
+        if not core and (greeting or (general and not condition and row['key'].startswith('natural_'))):
             stats['unrelated'] += 1
             continue
         exact = bool((text and text in query) or (len(query) >= 2 and query in text)
