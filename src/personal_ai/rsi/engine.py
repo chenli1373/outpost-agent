@@ -1,5 +1,6 @@
 """从两层修订的原始记录生成只读快照。编号只在各自来源内有序。"""
 
+from .evaluations import evaluations
 _LABELS = {
     'skill_candidate': '技能草稿', 'runtime_harness': '任务执行流程',
     'harness_review_format': '审核格式', 'harness_review_format_verification': '审核对照',
@@ -86,4 +87,8 @@ def snapshot(store, *, pending=False, limit=8):
                     items.append({'id': f"{source}:{row['id']}", 'label': _LABELS.get(row['kind'], '流程检查'),
                                   'state': state, 'message': message})
                     shown += 1
+        if not pending:
+            count, results = evaluations(db, store, limit)
+            total += count
+            items.extend(results)
     return {'total': total, 'items': items}

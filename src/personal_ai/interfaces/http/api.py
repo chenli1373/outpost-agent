@@ -979,7 +979,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if version is None:
             if skills.baseline != BASELINE:
                 raise StateConflict('Manual V2 evaluation applies to technical research only')
-            baseline = skills.get(BASELINE)['markdown']
+            try:
+                baseline = skills.get(BASELINE)['markdown']
+            except KeyError as error:
+                raise StateConflict('这台设备没有旧版研究技能，无法进行这项对照。已安装的技能请从对应的技能修订发起对照。') from error
             if baseline.strip() == trial.candidate.strip():
                 raise StateConflict('Candidate must differ from the baseline Skill')
             return inputs, baseline, trial.candidate, None
