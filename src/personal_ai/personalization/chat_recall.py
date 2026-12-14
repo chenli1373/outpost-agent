@@ -50,7 +50,7 @@ def _condition(text):
     return condition
 
 
-def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None):
+def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
     query = _normalize(query)
@@ -87,7 +87,8 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             continue
         exact = bool((text and text in query) or (len(query) >= 2 and query in text)
                      or (identifiers and identifiers.intersection(_IDENTIFIER.findall(text))))
-        overlap = len(terms & search_terms(text))
+        keyword = len(terms & search_terms(text))
+        overlap = keyword
         topic = any(re.search(pattern, text) for pattern in topics)
         if FILE_FORMAT in topics and re.search(FILE_FORMAT, text):
             overlap += 1
@@ -103,11 +104,14 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                  and (row.get('source_ticket') is not None or row.get('source_batch') is not None)
                  and row.get('recorded_at') is not None and row['recorded_at'] < cutoff)
         rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', not older, row['id'])
-        ranked.append((rank, row, core and not direct, topic and not direct))
+        reason = ('condition' if condition else 'exact' if exact else 'keyword' if keyword else
+                  'topic' if topic else 'core' if core else 'interest' if proactive and re.search(_TOPICS[0], text)
+                  else 'legacy')
+        ranked.append((rank, row, core and not direct, topic and not direct, reason))
     selected, seen = [], set()
     core_remaining = limit // 2
     indirect = 0
-    for rank, row, ambient, weak in sorted(ranked, reverse=True):
+    for rank, row, ambient, weak, reason in sorted(ranked, reverse=True):
         exact, overlap, core = rank[:3]
         if ((not (core or exact) and strongest >= 3 and overlap * 2 < strongest)
                 or (weak and indirect >= 3)):
@@ -133,6 +137,8 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             indirect += 1
         seen.add(key)
         selected.append(row)
+        if reasons is not None:
+            reasons[row['id']] = reason
         limit -= cost
     if diagnostics is not None:
         diagnostics.update(stats)

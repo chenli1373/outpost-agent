@@ -374,11 +374,16 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(f"个人记忆预算上限约 {stats['limit_bytes'] // 3} Token，实际费用以模型账单为准。")
         reasons = [(stats.get('unrelated'), '与问题无关'), (stats.get('weaker'), '相关性较低'),
                    (stats.get('older'), '较早的间接相关记录'), (stats.get('duplicate'), '内容重复'), (stats.get('budget'), '超过记忆预算'),
-                   (record['selected'] - record['sent'], '对话空间不足')]
+                   (stats.get('context_trimmed', record['selected'] - record['sent']), '对话空间不足')]
         if omitted := [f'{count} 条{label}' for count, label in reasons if count]:
             display('没有发送的原因：' + '、'.join(omitted) + '。')
+        labels = {'core': '通用交流偏好', 'condition': '符合这条偏好的适用条件', 'exact': '原文或代号匹配',
+                  'keyword': '与问题有相同关键词', 'topic': '和问题属于同一主题',
+                  'legacy': '沿用已有设置', 'interest': '与兴趣有关'}
         for item in data['items']:
-            display(f"  #{item['id']}  {item['text']}".translate(TERMINAL_CONTROLS))
+            why = labels.get(item.get('reason'))
+            suffix = f' · {why}' if why else ''
+            display(f"  #{item['id']}  {item['text']}{suffix}".translate(TERMINAL_CONTROLS))
         if len(data['items']) < record['sent']:
             display('部分记忆现在已不可用或未共享，内容已隐藏。')
         if record['sent']:

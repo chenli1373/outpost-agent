@@ -4214,8 +4214,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         selection = daily_model_choice() if model_catalog is not None else native_selection()
         visible = memory.daily_context(daily_chat_memory_identity(selection))
         ids = record.pop('memory_ids')
+        reasons = dict(zip(ids, record['diagnostics'].pop('sent_reasons', [])))
         return {'record': dict(record, sent=len(ids)),
-                'items': [{'id': row['id'], 'text': row['value']} for row in visible if row['id'] in ids]}
+                'items': [{'id': row['id'], 'text': row['value'], 'reason': reasons.get(row['id'])}
+                          for row in visible if row['id'] in ids]}
 
     @app.get('/daily-chat/memories/check')
     def check_personal_memories():

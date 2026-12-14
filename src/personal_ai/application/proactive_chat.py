@@ -92,11 +92,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             return memory.daily_context(memory_model)
 
         available, memories, diagnostics = [], [], {}
+        reasons = {}
         if memory is not None:
             try:
                 query = previous['content'] if previous and source == 'reply' else ''
                 available = read_memories()
-                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics)
+                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics, reasons=reasons)
             except OperationalError:
                 diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
@@ -145,6 +146,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         while memories and not budget.fits(prompt):
             memories.pop(0)
             prompt = render()
+        if selected > len(memories):
+            diagnostics['context_trimmed'] = selected - len(memories)
+        if memories:
+            diagnostics['sent_reasons'] = [reasons[row['id']] for row in memories]
         # 先移除可重新检索的普通摘录，保留决定、关键约束、明确引用和最近问答。
         optional = [row for row in work if row.get('kind') in ('助手回复', '用户原话')]
         for row in optional:
