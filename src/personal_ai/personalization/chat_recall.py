@@ -26,7 +26,7 @@ _PERSONAL_TOPICS = (
     (r'配色|色调|颜色偏好', r'配色|色调|颜色偏好'),
 )
 _GREETING = re.compile(r'(?:你好呀?|您好|早上好|下午好|晚上好|早安|晚安|嗨|在吗|hello|hi|谢谢|多谢|再见)[？?！!。~～ ]*', re.I)
-_NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有', '我出', '的出', '我周', '我每', '每天', '时间'}
+_NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有', '我出', '的出', '我周', '我每', '每天', '时间', '我在', '我习', '惯在', '习惯', '我想', '想知', '我听', '我写', '喜欢', '时候', '偏爱', '平常'}
 
 
 def _normalize(text):
@@ -80,6 +80,8 @@ def _outside_time(text, constraints):
 def _general_question(query):
     # “帮我介绍”中的“我”是请求接收者，不是问题所指的人。
     subject = re.sub(r'^(?:请你?|麻烦你?)?(?:帮我|给我|告诉我|我想知道|我想了解|我想问问)?', '', query)
+    if re.match(r'[我他她]的?(?:朋友|同事|家人|同学|同伴|客户|邻居|室友|同桌)', subject):
+        return True
     if re.search(r'我(?:本人|自己|喜欢|最喜欢|常住|住在|的(?:偏好|习惯|爱好))', subject):
         return False
     if re.search(r'是什么意思|什么意思|的意思|如何定义|的定义|我(?:的)?(?:朋友|同事|家人|同学)', subject):
@@ -88,7 +90,7 @@ def _general_question(query):
         return True
     if re.search(r'我|自己|记得|记住|上次|之前|以前|平时|通常|习惯|惯用|常用|喜欢|偏好|提醒', subject):
         return False
-    return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少', subject))
+    return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|能.{1,12}吗', subject))
 
 
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
@@ -113,6 +115,8 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     if subject and subject[1] not in ('东西', '事情', '事物', '活动'):
         topics = [pattern for pattern in topics if pattern != _TOPICS[0]]
         terms = search_terms(subject[1]) - _NOISE
+    if re.search(r'(?:喜欢|偏爱|热爱)(?!什么|哪些|啥|的|哪种)[^,。?! ]{2,}', query):
+        topics = [pattern for pattern in topics if pattern != _TOPICS[0]]
     if '作息' in query:
         topics.append(r'作息|起床|早起|睡觉|入睡|就寝|睡下')
     cutoff = time.time() - 90 * 86400
@@ -127,6 +131,9 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             stats['unrelated'] += 1
             continue
         core = bool(_CORE.search(text)) and not condition
+        if general and condition and text.startswith('我') and not _CORE.search(text):
+            stats['unrelated'] += 1
+            continue
         if not core and (greeting or (general and not condition and row['key'].startswith('natural_'))):
             stats['unrelated'] += 1
             continue

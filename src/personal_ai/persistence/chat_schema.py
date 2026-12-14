@@ -38,6 +38,15 @@ def chat_version(db):
 
 def begin_upgrade(db, script):
     db.execute('BEGIN IMMEDIATE')
+    if (db.execute('SELECT 1 FROM settings WHERE key=?', (_KEY,)).fetchone()
+            and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='daily_memory_recall'").fetchone()):
+        # Only the derived recall ledger can be rebuilt. Check the original digest
+        # before committing the repair and hide old replies with unknown provenance.
+        start = script.index('CREATE TABLE IF NOT EXISTS daily_memory_recall (')
+        db.execute(script[start:script.index(';', start)])
+        db.execute('ALTER TABLE daily_memory_recall ADD COLUMN diagnostics TEXT')
+        db.execute("""INSERT OR REPLACE INTO settings(key,value)
+            SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM daily_chat_messages""")
     if chat_version(db):
         return None
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='daily_chat_messages'").fetchone()
