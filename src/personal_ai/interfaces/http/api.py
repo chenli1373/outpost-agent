@@ -79,7 +79,7 @@ from ...application.discovery import discover, discovery_source, suggestion_deta
 from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...persistence.repositories import work_dreams, work_items
-from ...application.proactive_chat import generate_proactive_chat
+from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
@@ -4589,6 +4589,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if is_proactive or wechat_generation is not None or selection or request.answer_to:
                     raise StateConflict('请在当前总会话中单独选择稿件。')
                 proactive.work_draft(request.draft_base)
+                required = proactive.recall_dependencies([request.draft_base]).get(request.draft_base)
+                if required:
+                    identity = daily_chat_memory_identity(choice if model_catalog is not None else native_selection())
+                    try:
+                        require_draft_access(required, {row['id'] for row in memory.daily_context(identity)})
+                    except DraftMemoryRestricted as error:
+                        raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
@@ -4605,6 +4612,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     images=tuple(item.model_dump() for item in request.images))
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
+            except DraftMemoryRestricted as error:
+                raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             except StateConflict as error:
                 raise HTTPException(409, f'消息已保存。日常聊天回复失败：{error}') from error
             except WorkerError as error:

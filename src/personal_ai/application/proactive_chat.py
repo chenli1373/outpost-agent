@@ -20,6 +20,15 @@ from ..personalization.chat_recall import select_memories
 logger = logging.getLogger(__name__)
 
 
+class DraftMemoryRestricted(StateConflict):
+    """原稿的个人记忆已不可见，重试同一请求无法解决。"""
+
+
+def require_draft_access(required, visible):
+    if not required <= visible:
+        raise DraftMemoryRestricted('这份原稿可能包含当前未授权的个人记忆，已停止改写。可以在本机查看原稿，再把愿意分享的部分发给我。')
+
+
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
                                   budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None):
     proactive_session = proactive_session or source == 'proactive'
@@ -105,16 +114,27 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # 只有发给模型的记忆编号可追溯，无法可靠定位旧回复中改写过的偏好。
         def reply_ids():
             replies = {row['id'] for row in history if row['role'] == 'assistant'}
-            replies.update(item['id'] for item in work if item.get('kind') == '助手回复')
+            if draft_base:
+                replies.add(draft_base)
+            for item in work:
+                if 'id' in item:
+                    replies.add(item['id'])  # 指定参考资料可能来自旧回复
+                replies.update(fact['proposal']['id'] for fact in item.get('历史工作摘要', ()) if 'proposal' in fact)
             return replies
 
         dependencies = {}
-        if memory is not None and not proactive_session:
+        if not proactive_session:
             dependencies = records.recall_dependencies(reply_ids())
             if dependencies:
                 visible = {row['id'] for row in available}
                 hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
+                if draft_base:
+                    require_draft_access(dependencies.get(draft_base, set()), visible)
                 if hidden:
+                    for item in work:
+                        for fact in item.get('历史工作摘要', ()):
+                            if fact.get('proposal', {}).get('id') in hidden:
+                                del fact['proposal']
                     history = [row for row in history if row['id'] not in hidden]
                     work = [item for item in work if item.get('id') not in hidden]
                     diagnostics['hidden_replies'] = len(hidden)

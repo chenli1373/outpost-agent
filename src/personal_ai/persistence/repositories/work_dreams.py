@@ -158,8 +158,13 @@ def control(db, owner, number, action, identity, idle):
             'snapshot': latest(db, owner, number)}
 
 
+# 空闲整理的授权独立于聊天记忆共享，不能复用可能含有个人记忆的助手原文。
+_LINKED = """(json_array_length(r.memory_ids)>0 OR
+    coalesce(json_array_length(r.diagnostics,'$.history_memory_ids'),0)>0)"""
+
+
 def _messages(db, owner, number, after):
-    return db.execute('''WITH scope(origin,through) AS (
+    return db.execute(f'''WITH scope(origin,through) AS (
         SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
         SELECT m.id,CASE WHEN c.replacement IS NULL THEN m.role ELSE 'user' END role,
             coalesce(c.replacement,substr(m.content,coalesce(seg.start,0)+1)) AS text
@@ -167,7 +172,8 @@ def _messages(db, owner, number, after):
         JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
         LEFT JOIN daily_work_segments seg ON seg.message=m.id
         LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
-        WHERE w.number=? AND m.id>? AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
+        WHERE w.number=? AND m.id>?
+        AND NOT EXISTS (SELECT 1 FROM daily_memory_recall r WHERE r.message=m.id AND {_LINKED}) AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
         ORDER BY m.id LIMIT 25''', (owner, owner, owner, number, after))
 
 
@@ -191,6 +197,13 @@ def next_batch(records):
         if not row:
             return
         previous = latest(db, owner, row['number'])
+        if previous:
+            # 老版本摘要中可能保存了带个人记忆的方案标题，保留用户自己的决定。
+            for fact in previous['facts']:
+                if proposal := fact.get('proposal'):
+                    if db.execute(f'SELECT 1 FROM daily_memory_recall r WHERE r.message=? AND {_LINKED}',
+                                  (proposal['id'],)).fetchone():
+                        del fact['proposal']
         after = previous['through'] if previous else 0
         messages, size = [], 0
         for message in _messages(db, owner, row['number'], after):

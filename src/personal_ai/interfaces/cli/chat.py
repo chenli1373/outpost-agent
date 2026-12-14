@@ -4506,7 +4506,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
-                        draft = merge_drafts(submitted_draft, *daily_queue, draft)
+                        restricted = draft_base and (error.headers or {}).get('X-Outpost-Error') == 'draft-memory-restricted'
+                        draft = merge_drafts(None if restricted and not input_images else submitted_draft, *daily_queue, draft)
                         daily_queue.clear()
                     except _LOOKUP_ERRORS:
                         daily_title_loaded = False
