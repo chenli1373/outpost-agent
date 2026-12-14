@@ -356,14 +356,18 @@ class Memory:
             categories[category if category in categories else 'legacy'] += row['total']
         return {'total': sum(counts.values()), 'by_status': counts, 'by_category': categories}
 
-    def active_for(self, project_scope: str, now: datetime | None = None):
+    def active_for(self, project_scope: str, now: datetime | None = None, *, include_global=True):
         now = int((now or datetime.now(timezone.utc)).timestamp())
         with self.store.session() as db:
             db.execute('BEGIN')
             # A project-specific value wins over the same global key.
-            rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
-               AND scope IN ('global',?) AND (expires_at IS NULL OR expires_at>?)
-               ORDER BY (scope='global') DESC, id""", (project_scope, now))
+            if include_global and project_scope != 'global':
+                rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
+                   AND scope IN ('global',?) AND (expires_at IS NULL OR expires_at>?)
+                   ORDER BY (scope='global') DESC, id""", (project_scope, now))
+            else:
+                rows = db.execute("""SELECT * FROM memories WHERE scope=? AND status='confirmed'
+                   AND (expires_at IS NULL OR expires_at>?) ORDER BY id""", (project_scope, now))
             available = {}
             invalid_batches = set()
             for row in rows:
@@ -378,6 +382,8 @@ class Memory:
             active = overrides(available.values(), now)
             current = {row['key']: row for row in available.values() if row['id'] not in active
                        and (overridden_id(row['key']) is None or overridden_id(row['key']) in available)}
+            if not include_global or project_scope == 'global':
+                return list(current.values())
             local_slots = {preference_slot(row['value']) for row in current.values()
                            if row['scope'] != 'global' and row['key'].startswith('natural_')}
             local_slots.discard(None)

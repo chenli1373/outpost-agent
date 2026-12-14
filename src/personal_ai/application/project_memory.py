@@ -20,7 +20,7 @@ class ProjectMemory:
             return []
         scope = self.memory.project_scope(inbox, project_digest)
         try:
-            rows = [row for row in self.memory.active_for(scope) if row['scope'] == scope]
+            rows = self.memory.active_for(scope, include_global=False)
         except OperationalError:
             if preferences_only:
                 raise
