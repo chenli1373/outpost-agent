@@ -107,7 +107,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 query = previous['content'] if previous and source == 'reply' else ''
                 available = read_memories()
                 memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics,
-                                           reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id))
+                                           reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
             except OperationalError:
                 diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
@@ -122,22 +122,20 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 replies.update(fact['proposal']['id'] for fact in item.get('历史工作摘要', ()) if 'proposal' in fact)
             return replies
 
-        dependencies = {}
-        if not proactive_session:
-            dependencies = records.recall_dependencies(reply_ids())
-            if dependencies:
-                visible = {row['id'] for row in available}
-                hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
-                if draft_base:
-                    require_draft_access(dependencies.get(draft_base, set()), visible)
-                if hidden:
-                    for item in work:
-                        for fact in item.get('历史工作摘要', ()):
-                            if fact.get('proposal', {}).get('id') in hidden:
-                                del fact['proposal']
-                    history = [row for row in history if row['id'] not in hidden]
-                    work = [item for item in work if item.get('id') not in hidden]
-                    diagnostics['hidden_replies'] = len(hidden)
+        dependencies = records.recall_dependencies(reply_ids())
+        if dependencies:
+            visible = {row['id'] for row in available}
+            hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
+            if draft_base:
+                require_draft_access(dependencies.get(draft_base, set()), visible)
+            if hidden:
+                for item in work:
+                    for fact in item.get('历史工作摘要', ()):
+                        if fact.get('proposal', {}).get('id') in hidden:
+                            del fact['proposal']
+                history = [row for row in history if row['id'] not in hidden]
+                work = [item for item in work if item.get('id') not in hidden]
+                diagnostics['hidden_replies'] = len(hidden)
         if shared_binding is not None and memories:
             control += '当前是微信聊天。同一偏好优先采用微信专用要求，用户本轮的明确要求始终优先。'
         selected = len(memories)
@@ -229,9 +227,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             records.fail(generation, 'duplicate_proactive_message')
             return None
         recall = None
-        if not proactive_session and (session_id is None or shared_binding is not None):
+        if session_id is None or shared_binding is not None:
             if shared_binding is not None:
                 diagnostics['channel'] = 'wechat'
+            elif proactive_session:
+                diagnostics['channel'] = 'proactive'
             if history_ids:
                 diagnostics['history_memory_ids'] = sorted(history_ids)
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],

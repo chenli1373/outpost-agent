@@ -399,11 +399,12 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
-    def recent_matches(self, cutoff, session_id=None):
+    def recent_matches(self, cutoff, session_id=None, *, proactive=False):
         """只看同会话同渠道最近的直接匹配，不让自动附带的条目自我强化。"""
         with self.store.session() as db:
             db.execute('BEGIN')
-            owner = session_id or db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+            owner = self._proactive_session(db) if proactive else session_id or self._current(db)
+            channel = 'proactive' if proactive else 'wechat' if session_id else None
             if not owner or work_dreams.excluded(db, owner):
                 return set()
             rows = db.execute("""SELECT r.memory_ids,r.diagnostics FROM (
@@ -413,7 +414,7 @@ class ProactiveChatRecords(WorkContext):
             matches = set()
             for row in rows:
                 stats = json.loads(row['diagnostics'] or '{}')
-                if stats.get('channel') != ('wechat' if session_id else None):
+                if stats.get('channel') != channel:
                     continue
                 matches.update(number for number, reason in zip(json.loads(row['memory_ids']), stats.get('sent_reasons', []))
                                if reason in ('exact', 'keyword'))
@@ -460,7 +461,7 @@ class ProactiveChatRecords(WorkContext):
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
-            if recall is not None and not proactive_session:
+            if recall is not None:
                 db.execute('''INSERT INTO daily_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
