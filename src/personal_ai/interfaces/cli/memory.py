@@ -85,7 +85,9 @@ def personal_history_text(rows, number, *, history):
     now = datetime.now(timezone.utc).timestamp()
     lines = ['个人记忆的修改记录' if history else '个人记忆的来源']
     if rows[0].get('scope') == 'channel:wechat':
-        lines.append('适用范围为微信共享总会话。')
+        lines.append('适用范围为微信共享总会话。暂未统计微信发送次数。')
+    elif 'sent' in rows[0]:
+        lines.append('全局偏好 · 次数只统计本机保留的电脑总会话发送记录。')
     for row in rows:
         timestamp = row['recorded_at']
         when = (datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M')
@@ -97,6 +99,9 @@ def personal_history_text(rows, number, *, history):
         if history or row['id'] == number:
             lines.append(f"#{row['id']}  {row['value']}".translate(TERMINAL_CONTROLS))
             lines.append(f'  {when} · {origin} · {state}')
+            if 'sent' in row:
+                last = datetime.fromisoformat(row['last_sent']).astimezone().strftime('%Y-%m-%d %H:%M') if row['last_sent'] else None
+                lines.append(f"  发给模型 {row['sent']} 次" + (f' · 最近一次 {last}' if last else ''))
         elif row is rows[0]:
             lines.append(f'最早可查记录来自{origin}（{when}）。')
     if not history and len(rows) > 1:

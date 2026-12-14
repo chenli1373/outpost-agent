@@ -5752,8 +5752,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'sharing': policy.enabled}
 
     @app.get('/memories/{memory_id}/personal-history')
-    async def personal_memory_history(memory_id: int):
-        return {'items': memory.personal_history(memory_id)}
+    def personal_memory_history(memory_id: int):
+        return {'items': memory.personal_details(memory_id)}
 
     @app.get('/memories/{memory_id}/personal-removal')
     async def preview_personal_removal(memory_id: int):

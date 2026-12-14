@@ -1,3 +1,4 @@
+import json
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -298,6 +299,26 @@ class Memory:
                     item['source_ticket'] = item['source_batch'] = None
                 result.append(item)
             return result
+
+    def personal_details(self, memory_id):
+        """只在详情查询时统计已保留的发送记录，不影响删除确认摘要。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            items = self.personal_history(memory_id, db=db)
+            if not items or items[0]['scope'] != 'global':
+                return items
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_memory_recall'").fetchone():
+                return items
+            stats = {row['id']: row for row in db.execute("""SELECT ids.value AS id,
+                count(*) AS sent, max(m.created_at) AS latest
+                FROM daily_memory_recall r JOIN daily_chat_messages m ON m.id=r.message,
+                     json_each(r.memory_ids) ids
+                WHERE ids.value IN (SELECT value FROM json_each(?)) GROUP BY ids.value""",
+                (json.dumps([item['id'] for item in items]),))}
+            for item in items:
+                row = stats.get(item['id'])
+                item.update(sent=row['sent'] if row else 0, last_sent=row['latest'] if row else None)
+            return items
 
     def personal_removal(self, memory_id, *, confirmation=None, all_versions=False):
         """Preview the exact local revisions and recheck them under the write lock."""

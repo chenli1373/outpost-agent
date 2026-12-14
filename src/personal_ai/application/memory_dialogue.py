@@ -122,7 +122,7 @@ def intent(text):
         return 'history', '', ''
     if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:来源|是怎么来的|哪来的)', text):
         return 'source', match[1], ''
-    if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:历史|修改记录|怎么改过)', text):
+    if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:历史|修改记录|怎么改过|详情|使用次数|用过几次|用了几次)', text):
         return 'history', match[1], ''
 
 
