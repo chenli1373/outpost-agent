@@ -3880,6 +3880,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(409, 'Runtime task cannot be revoked in its current state')
             return runtime_service.status(task_id)
 
+        @app.post('/runtime/tasks/{task_id}/local-approval')
+        async def resolve_local_approval(task_id: int, request: RuntimeWebApproval):
+            if not request.once or not runtime_service.resolve_local_once(task_id, request.request_id, request.approved):
+                raise HTTPException(409, '单次项目审批已失效')
+            return {'resolved': True}
+
         @app.post('/runtime/tasks/{task_id}/recover')
         async def recover_runtime_task(task_id: int):
             return await lifecycle().recover(task_id)
@@ -4278,6 +4284,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def delete_daily_chat():
         await switch_daily_chat('delete')
         return {'deleted': True}
+
+    @app.get('/daily-chat/work-events')
+    async def daily_work_events(decisions_only: bool = False):
+        return proactive.work_events(decisions_only=decisions_only)
 
     @app.get('/daily-chat/work-options')
     async def work_options(query: str = Query(default='', max_length=60)):
