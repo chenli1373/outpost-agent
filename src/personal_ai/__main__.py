@@ -285,7 +285,7 @@ def main(argv=None):
     freeze_package = sub.add_parser('freeze-skill-revision-materials', help='冻结对照材料和相近问题，不调用模型、不发布')
     freeze_package.add_argument('id', type=int)
     freeze_package.add_argument('request', type=Path, help='JSON 文件，包含 sources，可附 adjacent_cases 和 scenario_bindings；'
-                                '动态 Skill 无外部材料时 sources 可为空对象')
+                                '动态 Skill 或含相近问题的纯文字技能无外部材料时 sources 可为空对象')
     freeze_package.add_argument('--allow-material-snapshot', action='store_true', required=True)
     freeze_holdouts = sub.add_parser('freeze-skill-revision-holdouts', help='在提炼前锁定真实整包留出和评分规则')
     freeze_holdouts.add_argument('id', type=int)

@@ -181,10 +181,8 @@ class PackageComparisons:
                 row = db.execute('SELECT request,digest FROM skill_package_replay_materials WHERE candidate=?', (number,)).fetchone()
             notes = []
             # 原授权只含技能自身资源时，冻结的包已经包含全部输入，不补读宿主文件。
-            internal_only = (not output_paths and not include_holdouts and not include_adjacent
-                             and scope.get('read_files') is not None and not scope.get('read_roots')
-                             and not any(message['role'] == 'tool' for message in conditions['context'])
-                             and self.candidates.candidate_readiness(number, inputs=inputs)['state'] == 'not_required')
+            internal_only = (not include_holdouts and not include_adjacent
+                             and self.candidates.package_only_replay(inputs))
             if row is None and (model_skills is not None or internal_only):
                 files, materials_digest = {}, _digest({})
             else:

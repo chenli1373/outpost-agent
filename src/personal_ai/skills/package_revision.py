@@ -1058,6 +1058,17 @@ class PackageCandidates:
         return any(not any(Path(path).is_relative_to(root) for root in roots)
                    for path in [*scope['read_roots'], *(scope['read_files'] or ())])
 
+    def package_only_replay(self, inputs):
+        """原任务只允许访问本包资源的纯文本回放，无外部材料。"""
+        conditions = self._frozen_replay_conditions(inputs)
+        scope = conditions['tool_scope']
+        resources = Path(self.store.path).resolve().parent / 'skill-resources' / inputs['parent_digest']
+        return (set(scope['capabilities']) == {'document.read'} and not scope.get('skill_scripts')
+                and not conditions.get('model_skill_catalog') and not scope.get('read_roots')
+                and scope.get('read_files') is not None and self._original_invocation_path(conditions) is None
+                and all(Path(path).resolve().is_relative_to(resources) for path in scope['read_files'])
+                and not any(message['role'] == 'tool' for message in conditions['context']))
+
     def _original_invocation_path(self, conditions):
         for message in conditions['context']:
             if message.get('navigation') == 'invocation-v1':
@@ -1165,7 +1176,7 @@ class PackageCandidates:
                                  invocation_path is not None and reads is not None and not scope['read_roots']
                                  and all(path == invocation_path or Path(path).is_relative_to(resources / inputs['parent_digest'])
                                          for path in reads))
-                if not empty_allowed:
+                if not empty_allowed and not (cases and self.package_only_replay(inputs)):
                     raise StateConflict('对照材料须明确指定 1 至 8 个文件')
             for name, source in sources.items():
                 path = Path(source['path'])
