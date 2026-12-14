@@ -15,6 +15,8 @@ def _status(row, payload):
         return 'tested', '对照已完成，发布情况需另行核对。'
     if status == 'budget_paused':
         return 'blocked', '额度不足，评测已暂停。继续前请核对剩余额度。'
+    if status == 'cancelled':
+        return 'stopped', '评测已取消。'
     if status == 'interrupted':
         return 'blocked', '评测中断，继续时请沿用原评测。'
     if status == 'preflight_failed':
@@ -38,12 +40,19 @@ def evaluations(db, store, limit):
         total = payload.get('total_cases', len(payload.get('cases', ())))
         done = total if row['status'] == 'succeeded' else row['progress']
         details = [f'已完成 {done}/{total} 例'] if total else []
+        if state in ('blocked', 'stopped') and row['status'] != 'succeeded':
+            checkpoint = payload.get('_checkpoint', {}).get(str(done), {})
+            if any('artifact' in arm for arm in checkpoint.get('arms', {}).values()):
+                details.append('下一例已有结果保存，继续时会先核对能否复用')
         if payload.get('resumed_from'):
             details.append(f"接续评测 #{payload['resumed_from']}")
         details.append(f"累计发起 {usage['attempted_dispatches']} 次模型调用")
         if usage['reported_tokens'] is not None:
             prefix = '已知用量' if usage['tokens'] is None else '共'
             details.append(f"{prefix} {usage['reported_tokens']:,} Token")
+        unknown = usage['unreported_dispatches'] + usage['partially_reported_dispatches']
+        if unknown:
+            details.append(f'{unknown} 次用量不完整')
         items.append({'id': f"evaluation:{row['id']}", 'label': '效果对照', 'state': state,
                       'message': message + '、'.join(details) + '。'})
     return count, items
