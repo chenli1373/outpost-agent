@@ -189,7 +189,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             records.fail(generation, 'duplicate_proactive_message')
             return None
         recall = None
-        if not proactive_session and session_id is None and shared_binding is None:
+        if not proactive_session and (session_id is None or shared_binding is not None):
+            if shared_binding is not None:
+                diagnostics['channel'] = 'wechat'
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         message_id = (records.complete(generation, text, work_route=True, recall=recall) if work_routes

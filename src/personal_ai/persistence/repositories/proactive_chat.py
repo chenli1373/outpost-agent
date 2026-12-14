@@ -415,8 +415,10 @@ class ProactiveChatRecords(WorkContext):
                 WHERE m.session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)
                 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1""").fetchone()
             if row and row['message'] is not None:
-                return dict(row) | {'memory_ids': json.loads(row['memory_ids']),
-                                    'diagnostics': json.loads(row['diagnostics'] or '{}')}
+                diagnostics = json.loads(row['diagnostics'] or '{}')
+                if diagnostics.get('channel') == 'wechat':
+                    return None
+                return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
     def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None):
         completed_at = self.clock()
@@ -431,7 +433,7 @@ class ProactiveChatRecords(WorkContext):
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
-            if recall is not None and not proactive_session and session_id is None:
+            if recall is not None and not proactive_session:
                 db.execute('''INSERT INTO daily_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],

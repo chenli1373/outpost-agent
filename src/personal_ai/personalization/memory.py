@@ -313,7 +313,8 @@ class Memory:
                 count(*) AS sent, max(m.created_at) AS latest
                 FROM daily_memory_recall r JOIN daily_chat_messages m ON m.id=r.message,
                      json_each(r.memory_ids) ids
-                WHERE ids.value IN (SELECT value FROM json_each(?)) GROUP BY ids.value""",
+                WHERE json_extract(r.diagnostics, '$.channel') IS NOT 'wechat'
+                  AND ids.value IN (SELECT value FROM json_each(?)) GROUP BY ids.value""",
                 (json.dumps([item['id'] for item in items]),))}
             for item in items:
                 row = stats.get(item['id'])
