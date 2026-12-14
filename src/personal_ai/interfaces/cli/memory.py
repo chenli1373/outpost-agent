@@ -293,6 +293,13 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not action:
             return True
     operation, target, replacement = action
+    if operation == 'repeat_reply':
+        messages = call('/daily-chat?limit=1')['messages']
+        if messages and messages[-1]['role'] == 'assistant':
+            display(messages[-1]['content'].translate(TERMINAL_CONTROLS))
+        else:
+            display('当前对话里没有可复述的上一条回复。')
+        return True
     if operation == 'storage':
         report = call('/runtime/doctor')['confirmed'].get('database', {})
         status = report.get('status')
