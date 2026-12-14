@@ -328,16 +328,34 @@ class WorkContext:
         groups = repeated_methods(observations)
         project = sha256(projects[focus].encode()).hexdigest()
         for group in groups:
-            # Keep the first two independent approvals stable when more praise arrives.
-            anchors = {}
-            for source in sorted(group['support'], key=lambda item: item['message']):
-                anchors.setdefault(source['task'], source)
-                if len(anchors) == 2:
-                    break
-            exceptions = sorted(group['exceptions'], key=lambda item: item['message'])
-            evidence = json.dumps([owner, project, group['method'], list(anchors.values()), exceptions], sort_keys=True)
-            group['revision'] = sha256(evidence.encode()).hexdigest()
+            group['revision'] = WorkContext.method_revision(owner, project, group)
         return {'items': groups, 'project': project}
+
+    @staticmethod
+    def method_revision(owner, project, group):
+        # Keep the first two independent approvals stable when more praise arrives.
+        anchors = {}
+        for source in sorted(group['support'], key=lambda item: item['message']):
+            anchors.setdefault(source['task'], source)
+            if len(anchors) == 2:
+                break
+        exceptions = sorted(group['exceptions'], key=lambda item: item['message'])
+        evidence = json.dumps([owner, project, group['method'], list(anchors.values()), exceptions], sort_keys=True)
+        return sha256(evidence.encode()).hexdigest()
+
+    @staticmethod
+    def method_reviewed(keys, project, group):
+        # Compare inherited evidence using the original session id. A new review
+        # still has to present the current session's revision before it can save.
+        for key in keys:
+            if not key.startswith('work_method_'):
+                continue
+            parts = key.split('_')
+            if len(parts) != 5 or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2]) > 19:
+                continue
+            if parts[4] == WorkContext.method_revision(int(parts[2]), project, group):
+                return True
+        return False
 
     def work_events(self, *, decisions_only=False, review=False):
         with self.store.session() as db:

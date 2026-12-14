@@ -339,6 +339,9 @@ class Memory:
             if not payload or payload['scope'] != project_key or payload['text'] != text or payload['expires_at']:
                 raise StateConflict('请写明适用于当前项目的长期要求。')
             scope = self.project_scope(inbox, digest)
+            keys = (row[0] for row in db.execute("SELECT key FROM memories WHERE scope=? AND key GLOB 'work_method_*'", (scope,)))
+            if WorkContext.method_reviewed(keys, digest, group):
+                raise StateConflict('这条建议已经处理过，请查看项目记忆。')
             slot = preference_slot(text)
             for row in db.execute("SELECT value FROM memories WHERE scope=? AND status='confirmed'", (scope,)):
                 if row['value'] == text or slot and preference_slot(row['value']) == slot:

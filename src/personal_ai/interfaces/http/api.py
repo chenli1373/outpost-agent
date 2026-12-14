@@ -5780,9 +5780,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         methods = []
         if same:
             scope = memory.project_scope(inbox, patterns['project'])
-            saved = {item['key'].split('_')[-1] for item in memory.list(scope=scope)
-                     if item['key'].startswith('work_method_')}
-            methods = [group for group in patterns['items'] if group['revision'] not in saved][:10]
+            keys = {item['key'] for item in memory.list(scope=scope) if item['key'].startswith('work_method_')}
+            methods = [group for group in patterns['items']
+                       if not proactive.method_reviewed(keys, patterns['project'], group)][:10]
         result = {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
         if methods:
             result['methods'] = methods
