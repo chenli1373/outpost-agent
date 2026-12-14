@@ -2392,7 +2392,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
-                        and (task is None or task['status'] == 'completed') and (change := change_request(prompt))):
+                        and (task is None or task['status'] == 'completed') and (change := change_request(
+                            prompt, revision_context=bool(previous_revisions)))):
                     try:
                         print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
                     except _LOOKUP_ERRORS as error:

@@ -482,7 +482,7 @@ class WeChatConnector:
                                ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
                 if change := change_request(item['text']):
-                    example = {'verify': '验证刚才的建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}[change[0]]
+                    example = {'verify': '验证技能建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}[change[0]]
                     message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
