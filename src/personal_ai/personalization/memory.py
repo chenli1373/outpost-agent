@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
+from ..domain.preference import overridden_id, overrides, preference_slot
 from ..persistence.database import StateConflict, Store
 from .privacy import ensure_memory_safe
 from .retrieval import search_terms
@@ -46,6 +47,12 @@ class Memory:
                 WHERE source_ticket IS NOT NULL AND replaced_id IS NULL AND status!='deleted';
                 CREATE INDEX IF NOT EXISTS memory_by_scope ON memories(scope,status,id);
                 CREATE INDEX IF NOT EXISTS memory_by_parent ON memories(replaced_id);
+                CREATE TRIGGER IF NOT EXISTS end_memory_override AFTER UPDATE OF status ON memories
+                WHEN OLD.status='confirmed' AND NEW.status!='confirmed'
+                BEGIN
+                    UPDATE memories SET status='disabled' WHERE scope=OLD.scope AND status='confirmed'
+                        AND key='natural_override_'||OLD.id;
+                END;
                 DROP INDEX IF EXISTS ticket_memory_candidate;
                 CREATE TABLE IF NOT EXISTS memory_deletion_audit (
                     id INTEGER PRIMARY KEY,
@@ -103,6 +110,13 @@ class Memory:
         if value.kind == 'temporary_constraint' and value.expires_at is None:
             raise StateConflict('Temporary memory requires an expiry')
         expiry = int(value.expires_at.timestamp()) if value.expires_at else None
+        if (parent := overridden_id(value.key)) is not None:
+            base = db.execute("""SELECT key,value FROM memories WHERE id=? AND scope=? AND kind='user'
+                AND status='confirmed' AND expires_at IS NULL""", (parent if parent < 2**63 else 0, value.scope)).fetchone()
+            if (not base or not base['key'].startswith('natural_') or not expiry
+                    or expiry <= datetime.now(timezone.utc).timestamp() or value.kind != 'user'
+                    or not preference_slot(value.text) or preference_slot(base['value']) != preference_slot(value.text)):
+                raise StateConflict('原偏好或有效期已变化，请重新核对。')
         # 已删除编号仍可能存在于任务快照和审计中，不能分配给新记忆。
         next_id = db.execute("""SELECT COALESCE(MAX(id),0)+1 FROM (
             SELECT id FROM memories UNION ALL SELECT memory_id AS id FROM memory_deletion_audit
@@ -134,7 +148,8 @@ class Memory:
                 WHERE status='confirmed' AND scope=? AND key=?""", (value.scope, value.key)).fetchone()
             if existing:
                 if (existing['expires_at'] is None or existing['expires_at'] > datetime.now(timezone.utc).timestamp()
-                        or existing['value'] != value.text or canonical_memory_kind(existing['kind']) != canonical_memory_kind(value.kind)):
+                        or (existing['value'] != value.text and not value.key.startswith('natural_'))
+                        or canonical_memory_kind(existing['kind']) != canonical_memory_kind(value.kind)):
                     raise StateConflict('A confirmed value exists; correct or disable it explicitly')
                 db.execute("UPDATE memories SET status='disabled' WHERE id=?", (existing['id'],))
             return self.insert(db, value, 'confirmed', None, replaced_id=existing['id'] if existing else None)
@@ -271,7 +286,15 @@ class Memory:
             rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
                AND scope IN ('global',?) AND (expires_at IS NULL OR expires_at>?)
                ORDER BY (scope='global') DESC, id""", (project_scope, now))
-            return list({row['key']: dict(row) for row in rows}.values())
+            available = {row['id']: dict(row) for row in rows}
+            active = overrides(available.values(), now)
+            current = {row['key']: row for row in available.values() if row['id'] not in active
+                       and (overridden_id(row['key']) is None or overridden_id(row['key']) in available)}
+            local_slots = {preference_slot(row['value']) for row in current.values()
+                           if row['scope'] != 'global' and row['key'].startswith('natural_')}
+            local_slots.discard(None)
+            return [row for row in current.values() if not (local_slots and row['scope'] == 'global'
+                    and row['key'].startswith('natural_') and preference_slot(row['value']) in local_slots)]
 
     def daily_context(self, model):
         if not self.sharing('daily-chat', model):

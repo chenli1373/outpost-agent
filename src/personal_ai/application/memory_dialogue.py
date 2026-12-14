@@ -1,7 +1,8 @@
 """识别电脑端用户明确提出的记忆操作，歧义交给本地选择界面。"""
 from datetime import datetime, timedelta, timezone
 import re
-from hashlib import sha256
+
+from ..domain.preference import natural_key
 
 _EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
 _CHANNEL = re.compile(r'^(以后|今后|从现在开始)?(?:只在|仅在|仅限|只对|在)?微信(?:聊天里|聊天中|里面|里|中|端|上|回复时|聊天时|(?=都|只|用|叫我))')
@@ -74,8 +75,7 @@ def remember_request(text, *, project_key=None, now=None):
         value = _PROJECT.sub('', value, count=1).strip(' ，,：:')
     if not value or re.search('项目|电脑端|桌面端|手机端|仅限|只在|只对|只限|仅在|仅对|不要记|别记|自动批准|无需审批|跳过审批', value):
         raise ValueError('没有保存。请说明具体内容与范围，例如“请记住，只在当前项目里使用短标题”。记忆不能授予操作权限。')
-    digest = sha256(value.encode()).hexdigest()[:24]
-    return {'key': f'natural_{digest}', 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': expires_at}
+    return {'key': natural_key(value), 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': expires_at}
 
 
 def intent(text):

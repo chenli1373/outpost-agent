@@ -5,6 +5,8 @@ import re
 import shlex
 from urllib.parse import urlencode
 
+from ...domain.preference import override_key, overridden_id, overrides, preference_slot
+
 
 class MemoryParser(argparse.ArgumentParser):
     def error(self, message):
@@ -102,6 +104,55 @@ def personal_history_text(rows, number, *, history):
     return '\n'.join(lines)
 
 
+def _store_preference(payload, call, choose, display):
+    from .terminal import TERMINAL_CONTROLS
+
+    scope = payload['scope']
+    path = '/memories?' + urlencode(dict(scope=scope, status='confirmed', kind='user'))
+    slot = preference_slot(payload['text'])
+    now = datetime.now(timezone.utc).timestamp()
+    matches = [row for row in call(path)['items']
+               if row['scope'] == scope and row['key'].startswith('natural_')
+               and (row['expires_at'] is None or row['expires_at'] > now)
+               and (row['key'] == payload['key'] or row['value'] == payload['text']
+                    or (slot and preference_slot(row['value']) == slot))]
+    covered = overrides(matches, now)
+    matches = [r for r in matches if r['id'] not in covered]
+    if not matches:
+        return call('/memories', method='POST', body=payload)
+    if len(matches) > 1:
+        display('有多条相关记忆，请先核对，再说“停用记忆 #编号”或“把记忆 #编号 改成新内容”。')
+        for row in matches:
+            display(f"#{row['id']}  {row['value']}".translate(TERMINAL_CONTROLS))
+        return None
+    row = matches[0]
+    expiry = payload['expires_at']
+    if row['value'] == payload['text'] and (not expiry or datetime.fromisoformat(expiry).timestamp() == row['expires_at']):
+        display(f"已记住这条要求（#{row['id']}），没有重复保存。")
+        return None
+    if not expiry and row['expires_at'] is not None:
+        expiry = datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat()
+    timing = datetime.fromisoformat(expiry).astimezone().strftime('%Y-%m-%d %H:%M 失效') if expiry else '长期有效'
+    scope_name = {'global': '全局', 'channel:wechat': '微信专用'}.get(scope, '当前项目')
+    details = [f"原来（#{row['id']}）  {row['value']}", f"现在  {payload['text']}", timing]
+    temporary = bool(expiry and slot and row['expires_at'] is None and preference_slot(row['value']) == slot)
+    options = ['更新这条偏好，旧版保留在历史中', '保留原来的偏好']
+    if temporary:
+        options = ['限时使用，到期恢复原偏好', '替换原偏好，到期后两条都不用', '保留原来的偏好']
+    choice = choose(f'{scope_name}已有一条相关偏好，要更新吗？', options, selected=len(options)-1,
+                    details=[line.translate(TERMINAL_CONTROLS) for line in details])
+    if choice is None or choice == len(options)-1:
+        display('已保留原来的偏好。')
+        return None
+    if temporary and choice == 0:
+        result = call('/memories', method='POST', body=dict(payload, key=override_key(row['id'])))
+        display(f"已启用限时偏好 #{result['id']}，{timing}。届时恢复仍有效的原偏好 #{row['id']}。")
+        return None
+    result = call(f"/memories/{row['id']}", method='PUT', body=dict(payload, key=row['key'], expires_at=expiry))
+    display(f"已更新{scope_name}偏好 #{result['id']}，旧版已停用。")
+    return None
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -141,7 +192,9 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             payload['scope'] = call(memory_query('', project_key=project_key))['scope']
             if ':project:' not in payload['scope']:
                 raise ValueError('没有确认项目范围，未保存。')
-        result = call('/memories', method='POST', body=payload)
+        result = _store_preference(payload, call, choose, display)
+        if result is None:
+            return True
         display(f"已在本机保存{'项目' if project else '微信专用' if channel else '个人'}记忆 #{result['id']}。")
         if payload.get('expires_at'):
             display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
@@ -204,6 +257,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         rows.extend(r for r in call(query)['items'] if r['category'] in ('user', 'feedback')
                     and (r['status'] in ('confirmed', 'disabled') if browsing else
                          r['expires_at'] is None or r['expires_at'] > now))
+    covered = overrides(rows, now)
     def label(r):
         suffix = ''
         if r['expires_at'] is not None and r['expires_at'] > now:
@@ -213,6 +267,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
                 suffix = '（已停用）'
             elif r['expires_at'] is not None and r['expires_at'] <= now:
                 suffix = '（已过期）'
+        if r['id'] in covered:
+            suffix += f"（暂由 #{covered[r['id']]['id']} 代替）"
+        elif overridden_id(r.get('key', '')) and r.get('status') == 'confirmed' and (r['expires_at'] or 0) > now:
+            suffix += f"（限时生效，结束后恢复仍有效的 #{overridden_id(r['key'])}）"
         if r.get('scope') == 'channel:wechat':
             suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
