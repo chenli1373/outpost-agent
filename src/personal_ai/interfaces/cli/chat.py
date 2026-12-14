@@ -28,7 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from .rsi import experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text
+from .rsi import experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2384,6 +2384,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
+                if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
+                    try:
+                        viewed_revisions = show_rsi_panel(composer, call_api)
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
+                    continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
                         if numbers := explanation_query(prompt, previous_revisions):

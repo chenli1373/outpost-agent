@@ -18,16 +18,16 @@ def _clean(value):
     return ' '.join(str(value).translate(TERMINAL_CONTROLS).split())
 
 
-def _tab_bar(width, active):
+def _tab_bar(width, active, tabs=STATUS_TABS):
     first, last = active, active + 1
 
     def occupied(start, stop):
-        return (sum(len(name) + 2 for name in STATUS_TABS[start:stop]) + stop - start - 1
-                + (2 if start > 0 else 0) + (2 if stop < len(STATUS_TABS) else 0))
+        return (sum(cell_len(name) + 2 for name in tabs[start:stop]) + stop - start - 1
+                + (2 if start > 0 else 0) + (2 if stop < len(tabs) else 0))
 
     while first and occupied(first - 1, last) <= width:
         first -= 1
-    while last < len(STATUS_TABS) and occupied(first, last + 1) <= width:
+    while last < len(tabs) and occupied(first, last + 1) <= width:
         last += 1
     line = Text()
     if first and occupied(first, last) <= width:
@@ -35,8 +35,8 @@ def _tab_bar(width, active):
     for index in range(first, last):
         if index > first:
             line.append(' ')
-        line.append(f' {STATUS_TABS[index]} ', 'cli.report.tab' if index == active else 'dim')
-    if last < len(STATUS_TABS) and occupied(first, last) <= width:
+        line.append(f' {tabs[index]} ', 'cli.report.tab' if index == active else 'dim')
+    if last < len(tabs) and occupied(first, last) <= width:
         line.append(' ›', 'dim')
     return line
 
@@ -71,13 +71,13 @@ def _report_lines(console, width, rows, *, tasks=False):
     return lines
 
 
-def _footer(width, has_selection, scrollable):
-    hints = [('←/→', '切页')]
+def _footer(width, has_selection, scrollable, *, detail=False):
+    hints = [] if detail else [('←/→', '切页')]
     if has_selection:
         hints.extend([('↑/↓', '选择'), ('Enter', '打开')])
     elif scrollable:
         hints.append(('↑/↓', '滚动'))
-    hints.append(('Esc', '关闭'))
+    hints.append(('Esc', '返回' if detail else '关闭'))
     for compact in (False, True):
         line = Text()
         for key, label in hints:
@@ -91,12 +91,12 @@ def _footer(width, has_selection, scrollable):
     return line
 
 
-def _draw(composer, size, tab, pages, offset, selected, version):
+def _draw(composer, size, tab, pages, offset, selected, version, *, tabs=STATUS_TABS, heading='Session status'):
     width = max(1, size.columns - 1)
     gutter = 2 if width >= 12 else 0
     content_width = width - 2 * gutter
     console, _, (surface, _) = composer.transcript_console(width)
-    report = _report_lines(console, content_width, pages[tab], tasks=tab == TASKS_TAB)
+    report = _report_lines(console, content_width, pages[tab], tasks=tabs == STATUS_TABS and tab == TASKS_TAB)
     # Hold the footer in place across the loaded reports, constrained by the terminal viewport.
     available = max(0, size.lines - 2)
     spacious = available >= 10
@@ -126,17 +126,17 @@ def _draw(composer, size, tab, pages, offset, selected, version):
         line.truncate(width, pad=True)
         return line
 
-    title = Text.assemble(('>_ ', 'cli.report.mark'), ('Session status', 'bold'))
+    title = Text.assemble(('>_ ', 'cli.report.mark'), (heading, 'bold'))
     if version and title.cell_len + len(version) + 3 <= content_width:
         title.append(' ' * (content_width - title.cell_len - len(version) - 1))
         title.append(f'v{version}', 'dim')
-    tabs = _tab_bar(content_width, tab)
+    tab_bar = _tab_bar(content_width, tab, tabs)
     frame = [surface_line()] if spacious else []
     if header_rows > 1:
         frame.append(surface_line(title))
     if spacious:
         frame.append(surface_line())
-    frame.append(surface_line(tabs))
+    frame.append(surface_line(tab_bar))
     if spacious:
         frame.append(surface_line())
     for row in range(height):
@@ -152,17 +152,18 @@ def _draw(composer, size, tab, pages, offset, selected, version):
     if spacious:
         frame.append(surface_line())
     if available >= 2:
-        frame.append(surface_line(_footer(content_width, selected is not None, height < len(report))))
+        frame.append(surface_line(_footer(content_width, selected is not None, height < len(report), detail=len(tabs) == 1)))
     if spacious:
         frame.append(surface_line())
     composer.draw_bottom(size, frame)
     return offset, height, len(report)
 
 
-def show_status_panel(composer, load_page, *, start=0):
+def show_status_panel(composer, load_page, *, start=0, tabs=STATUS_TABS, heading='Session status', detail=None):
     """Return a selected task ID, or None when the panel is dismissed."""
     pages, choices, positions, offsets = {}, {}, {}, {}
     tab = start
+    opened = None
     version = outpost_version()
     with composer.active():
         try:
@@ -174,8 +175,14 @@ def show_status_panel(composer, load_page, *, start=0):
                 rows, selectable = pages[tab], choices[tab]
                 selected = selectable[positions[tab]] if selectable else None
                 size = composer.size()
-                offset, height, report_height = _draw(composer, size, tab, pages, offsets[tab], selected, version)
-                offsets[tab] = offset
+                if opened is None:
+                    offset, height, report_height = _draw(composer, size, tab, pages, offsets[tab], selected,
+                                                          version, tabs=tabs, heading=heading)
+                    offsets[tab] = offset
+                else:
+                    offset, height, report_height = _draw(composer, size, 0, {0: opened}, detail_offset, None,
+                                                          version, tabs=('详情',), heading=heading)
+                    detail_offset = offset
                 while True:
                     key = composer.key(0.25)
                     if key == 'paste_start':
@@ -189,12 +196,22 @@ def show_status_panel(composer, load_page, *, start=0):
                     if size != composer.size():
                         key = None
                         break
+                if opened is not None and key != 'eof':
+                    if key == 'escape':
+                        opened = None
+                    elif key in ('up', 'down'):
+                        detail_offset = min(max(0, offset + (1 if key == 'down' else -1)), max(0, report_height - height))
+                    continue
                 if key in ('escape', 'eof'):
                     return None
                 if key == 'enter':
-                    return rows[selected][0]
+                    if detail is None:
+                        return rows[selected][0]
+                    opened = detail(rows[selected][0])
+                    detail_offset = 0
+                    continue
                 if key in ('left', 'right'):
-                    tab = (tab + (-1 if key == 'left' else 1)) % len(STATUS_TABS)
+                    tab = (tab + (-1 if key == 'left' else 1)) % len(tabs)
                 elif key in ('up', 'down'):
                     direction = -1 if key == 'up' else 1
                     if selectable:

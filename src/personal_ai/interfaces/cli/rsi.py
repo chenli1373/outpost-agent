@@ -99,3 +99,40 @@ def experience_text(entries):
             lines.append('  尚无对照结果。')
     lines.append(f"想看具体依据，可以说“查看技能修订{entries[0]['revision']}”。")
     return '\n'.join(lines)
+
+
+def show_rsi_panel(composer, call_api):
+    from .status_panel import show_status_panel
+
+    recent = call_api('/rsi')
+    pending = call_api('/rsi?pending=true')
+    records = {item['id']: item for item in recent['items'] + pending['items']}
+    viewed = []
+
+    def page(tab):
+        if tab == 0:
+            return [(None, '本机记录', f"{recent['total']} 条"),
+                    (None, '等你确认', f"{pending['total']} 条"),
+                    (None, '查看方法', '左右切页，选中一项按回车查看原因和进度。'),
+                    (None, '统计范围', '各类记录分别按新到旧排列。审查通过后仍需核对是否已启用。')]
+        if tab == 3:
+            return [(None, line, None) for line in quality_text(call_api('/rsi/quality')).splitlines()]
+        data = pending if tab == 2 else recent
+        if not data['total']:
+            return [(None, progress_text(data, tab == 2), None)]
+        rows = [(item['id'], f"{item['label']} #{item['id'].split(':')[1]}", item['message']) for item in data['items']]
+        if len(rows) < data['total']:
+            rows.append((None, f"显示各类最近记录，共展示 {len(rows)} / {data['total']} 条。", None))
+        return rows
+
+    def detail(key):
+        item = records[key]
+        kind, number = key.split(':')
+        if kind == 'package':
+            lines = explanation_text(call_api('/skill-library/revisions/' + number)).splitlines()
+            viewed[:] = [number]
+            return [(None, '进度', item['message'])] + [(None, line, None) for line in lines]
+        return [(None, item['label'], '#' + number), (None, '进度', item['message'])]
+
+    show_status_panel(composer, page, tabs=('概览', '近期改进', '待确认', '审核历史'), heading='自我优化', detail=detail)
+    return viewed
