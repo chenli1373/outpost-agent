@@ -462,7 +462,7 @@ class Memory:
             if row is None:
                 raise KeyError(memory_id)
             if row['status'] != 'candidate':
-                raise StateConflict('Only candidate memories can be confirmed')
+                raise StateConflict('这条建议已经处理过了。可以说“查看个人记忆”核对最新状态。')
             self._check_suggestion(db, row)
             if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
                           (row['scope'], row['key'])).fetchone():
@@ -516,6 +516,12 @@ class Memory:
                         'backups': '不清理既有备份副本',
                         'external_model_data': '无法收回已经发送给外部模型的数据',
                     }}
+
+    def dismiss_suggestion(self, memory_id: int):
+        with self.store.session() as db:
+            if not db.execute("UPDATE memories SET status='disabled' WHERE id=? AND status='candidate'",
+                              (memory_id,)).rowcount:
+                raise StateConflict('这条建议已经处理过了。没有修改记忆，可以说“查看个人记忆”核对最新状态。')
 
     def disable(self, memory_id: int):
         with self.store.session() as db:

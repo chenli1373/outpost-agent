@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import shlex
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from ...domain.preference import override_key, overridden_id, overrides, preference_slot
@@ -453,7 +454,14 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if choice not in (0, 1):
             return True
         item = items[selected]
-        call(f"/memories/{item['id']}/{'confirm' if choice == 0 else 'disable'}", method='POST')
+        try:
+            call(f"/memories/{item['id']}/{'confirm' if choice == 0 else 'dismiss'}", method='POST')
+        except HTTPError as error:
+            if error.code != 409:
+                raise
+            error.close()
+            display('建议或已有记忆发生了变化。这次没有修改记忆。可以说“查看个人记忆”或“查看记忆建议”重新核对。')
+            return True
         display(f"已确认记忆 #{item['id']}，适用范围为{item['label']}。" if choice == 0 else '已忽略这条建议。')
         return True
     if operation == 'project_rule':

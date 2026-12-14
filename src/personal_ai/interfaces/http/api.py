@@ -5851,6 +5851,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def correct(memory_id: int, value: MemoryValue):
         return {'id': memory.correct(memory_id, value)}
 
+    @app.post('/memories/{memory_id}/dismiss')
+    async def dismiss_suggestion(memory_id: int):
+        memory.dismiss_suggestion(memory_id)
+        return {'id': memory_id, 'status': 'disabled'}
+
     @app.post('/memories/{memory_id}/disable')
     async def disable(memory_id: int):
         memory.disable(memory_id)
