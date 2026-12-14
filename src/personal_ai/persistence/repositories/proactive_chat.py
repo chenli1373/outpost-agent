@@ -399,6 +399,15 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
+    def recall_dependencies(self, messages):
+        if not messages:
+            return {}
+        with self.store.session() as db:
+            rows = db.execute("""SELECT message,memory_ids FROM daily_memory_recall
+                WHERE message IN (SELECT value FROM json_each(?)) AND memory_ids!='[]'""",
+                              (json.dumps(sorted(messages)),))
+            return {row['message']: set(json.loads(row['memory_ids'])) for row in rows}
+
     def last_recall(self):
         with self.store.session() as db:
             row = db.execute("""SELECT r.* FROM daily_chat_messages m

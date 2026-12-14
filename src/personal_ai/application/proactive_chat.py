@@ -98,6 +98,22 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             except OperationalError:
                 diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
+        # 只有发给模型的记忆编号可追溯，无法可靠定位旧回复中改写过的偏好。
+        history_ids = set()
+        if memory is not None and not proactive_session:
+            replies = {row['id'] for row in history if row['role'] == 'assistant'}
+            replies.update(item['id'] for item in work if item.get('kind') == '助手回复')
+            dependencies = records.recall_dependencies(replies)
+            if dependencies:
+                visible = {row['id'] for row in available}
+                hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
+                for mid, ids in dependencies.items():
+                    if mid not in hidden:
+                        history_ids.update(ids)
+                if hidden:
+                    history = [row for row in history if row['id'] not in hidden]
+                    work = [item for item in work if item.get('id') not in hidden]
+                    diagnostics['hidden_replies'] = len(hidden)
         if shared_binding is not None and memories:
             control += '当前是微信聊天。同一偏好优先采用微信专用要求，用户本轮的明确要求始终优先。'
         selected = len(memories)
@@ -148,10 +164,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if validate_model is not None:
                 validate_model()
             records.validate(generation, has_runnable_work=bool(busy()))
-            if memories:
+            if memories or history_ids:
                 if shared_binding is None and not memory.sharing('daily-chat', memory_model):
                     raise StateConflict('日常聊天个人记忆共享已撤回或模型已变化')
                 current = {row['id']: row for row in read_memories()}
+                if not history_ids.issubset(current):
+                    raise StateConflict('历史回复关联的个人记忆已变化，请重新发送。')
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
                     raise StateConflict('日常聊天使用的个人记忆已失效或变更')
         image_parts = []

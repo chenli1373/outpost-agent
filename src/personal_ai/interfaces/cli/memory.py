@@ -346,7 +346,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display('没有修改记忆。可以直接告诉我以后希望怎么做。')
             return True
         call(f"/memories/{items[index]['id']}/disable", method='POST')
-        display('已停用这条偏好。当前聊天仍有之前的内容，开始空白对话后就不会再从个人记忆读取它。')
+        display('已停用这条偏好。从下一条消息起不再作为个人记忆使用。原来的聊天记录仍保留。')
         return True
     if operation == 'recall':
         data = call('/daily-chat/memories/last-recall')
@@ -357,6 +357,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         display(f"上次回复可用 {record['available']} 条个人记忆，筛选后 {record['selected']} 条，"
                 f"实际发给模型 {record['sent']} 条，约 {record['estimated_tokens']} Token。")
         stats = record.get('diagnostics') or {}
+        if stats.get('hidden_replies'):
+            display(f"有 {stats['hidden_replies']} 条旧回复关联的记忆已不可用，这次没有发给模型。原文仍在聊天记录里。")
         if stats.get('read_failed'):
             display('当时没能读取个人记忆，这次回复没有使用这部分资料。')
         if stats.get('limit_bytes'):
