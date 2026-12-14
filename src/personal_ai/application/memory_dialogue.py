@@ -118,6 +118,12 @@ def intent(text):
             return 'correct', match[1].strip(), match[2].strip()
     if text in ('这条记忆是怎么来的', '这条记忆哪来的', '查看记忆来源'):
         return 'source', '', ''
+    if re.fullmatch(r'(?:你)?(?:以前|之前|原来)(?:都)?(?:怎么称呼我|叫我什么|喊我什么)(?:的|来着)?', text):
+        return 'archive', '称呼', ''
+    if match := re.fullmatch(r'(?:查看|看看|找找|查一下|我想看看)(?:我的)?(?:已经|已)?(停用|过期|失效|归档|以前|之前)(?:了)?的(?:个人)?(?:记忆|偏好|习惯)(?:里)?(?:关于(.{1,60})的记录)?', text):
+        return 'archive', match[2] or '', match[1]
+    if match := re.fullmatch(r'(?:我有|我的)?哪些(?:记忆|偏好|习惯)(?:已经|已)?(停用|失效)了', text):
+        return 'archive', '', match[1]
     if text in ('查看记忆历史', '查看记忆修改历史', '看看记忆怎么改过'):
         return 'history', '', ''
     if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:来源|是怎么来的|哪来的)', text):

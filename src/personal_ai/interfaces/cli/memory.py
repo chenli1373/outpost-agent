@@ -196,7 +196,8 @@ def _show_profile(data, view, display):
 def _memory_menu(choose):
     groups = [
         ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('查看来源', 'source', ''),
-                     ('查看修改记录', 'history', ''), ('检查重复、冲突和过期', 'check', '')]),
+                     ('查看修改记录', 'history', ''), ('检查重复、冲突和过期', 'check', ''),
+                     ('查看已停用和过期的偏好', 'archive', '')]),
         ('上次回答参考了什么', [('查看上次发送的记忆', 'recall', '')]),
         ('谁能看到我的记忆', [('当前聊天模型', 'profile', 'model'), ('微信', 'profile', 'wechat')]),
         ('修改、停用或删除', [('修改一条记忆', 'edit', ''), ('停用，保留历史', 'forget', ''),
@@ -391,7 +392,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
     if operation in ('source', 'history') and target:
         return show_history(int(target))
     now = datetime.now(timezone.utc).timestamp()
-    browsing = operation in ('source', 'history', 'delete')
+    browsing = operation in ('source', 'history', 'delete', 'archive')
     scopes = ['global']
     if operation == 'wechat_list':
         scopes = ['channel:wechat']
@@ -420,6 +421,26 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if r.get('scope') == 'channel:wechat':
             suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
+    if operation == 'archive':
+        archived = []
+        for row in candidates(rows, target):
+            disabled = row['status'] == 'disabled'
+            expired = row['expires_at'] is not None and row['expires_at'] <= now
+            if replacement == '停用' and not disabled:
+                continue
+            if replacement == '过期' and not expired:
+                continue
+            if disabled or expired:
+                archived.append(row)
+        if not archived:
+            display('没有找到符合条件的旧偏好。可以说“查看个人记忆”了解现在的设置。')
+            return True
+        display('以下旧偏好只在本机查看，不会重新启用。')
+        for row in sorted(archived, key=lambda item: item['id'], reverse=True)[:20]:
+            display(label(row))
+        if len(archived) > 20:
+            display(f'共 {len(archived)} 条，显示最近记录的 20 条。可以说“查看以前的偏好里关于称呼的记录”。')
+        return True
     if operation == 'edit':
         if not rows:
             display('还没有可修改的个人记忆。可以说“请记住，以后回答先给结论”。')
