@@ -18,6 +18,10 @@ _TOPICS = (
 )
 # 只对询问本人情况的表达扩展个人事实，避免常识问答带入私人资料。
 _PERSONAL_TOPICS = (
+    (r'老家|家乡|故乡', r'老家|家乡|故乡'),
+    (r'早饭|早餐', r'早饭|早餐'),
+    (r'晚饭|晚餐', r'晚饭|晚餐'),
+    (r'午饭|午餐', r'午饭|午餐'),
     (r'住在哪|住哪|常住|居住|定居|住在什么城市|在哪个城市生活', r'常住|居住|定居|住在'),
     (r'通勤|上班坐|怎么去上班|上班怎么去|交通工具', r'通勤|上班坐|坐.{1,8}上班|交通工具'),
     (r'消遣|如何休闲|休闲活动', r'消遣|休闲活动|业余爱好|兴趣爱好'),
@@ -25,7 +29,7 @@ _PERSONAL_TOPICS = (
     (r'配色|色调|颜色偏好', r'配色|色调|颜色偏好'),
 )
 _GREETING = re.compile(r'(?:你好呀?|您好|早上好|下午好|晚上好|早安|晚安|嗨|在吗|hello|hi|谢谢|多谢|再见)[？?！!。~～ ]*', re.I)
-_NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有'}
+_NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有', '我出', '的出', '我周', '我每', '每天', '时间'}
 
 
 def _normalize(text):
@@ -50,6 +54,18 @@ def _condition(text):
     return condition
 
 
+def _general_question(query):
+    # “帮我介绍”中的“我”是请求接收者，不是问题所指的人。
+    subject = re.sub(r'^(?:请你?|麻烦你?)?(?:帮我|给我|告诉我|我想知道|我想了解|我想问问)?', '', query)
+    if re.search(r'我(?:本人|自己|喜欢|最喜欢|常住|住在|的(?:偏好|习惯|爱好))', subject):
+        return False
+    if re.search(r'是什么意思|什么意思|的意思|如何定义|的定义|我(?:的)?(?:朋友|同事|家人|同学)', subject):
+        return True
+    if re.search(r'我|自己|记得|记住|上次|之前|以前|平时|通常|习惯|惯用|常用|喜欢|偏好|提醒', subject):
+        return False
+    return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少', subject))
+
+
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
@@ -59,9 +75,13 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     identifiers = {token for token in _IDENTIFIER.findall(query) if len(token) >= 2}
     greeting = bool(_GREETING.fullmatch(query))
     topics = [pattern for pattern in _TOPICS if re.search(pattern, query)]
-    general = bool(re.search(r'是什么意思|什么意思|的意思|如何定义|的定义|我(?:的)?(?:朋友|同事|家人|同学)', query)
-                   and not re.search(r'我(?:本人|自己|喜欢|最喜欢|常住|住在|的(?:偏好|习惯|爱好))', query))
+    general = _general_question(query)
     if not general and re.search(r'(?<!帮)(?<!给)我(?!们)', query):
+        for day in '一二三四五六日':
+            suffix = '[日天]' if day == '日' else day
+            weekday = r'(?:周|星期|礼拜)' + suffix
+            if re.search(weekday, query):
+                topics.append(weekday)
         topics.extend(target for trigger, target in _PERSONAL_TOPICS if re.search(trigger, query))
     # 询问具体偏好时只按对象查找，避免“我喜欢的”本身匹配全部爱好。
     subject = re.search(r'(?:喜欢|偏爱|热爱)(?:的|什么|哪种)([^,。?! ]{2,24}?)'
