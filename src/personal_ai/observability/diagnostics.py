@@ -1,6 +1,6 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import errno
 import fcntl
 import json
@@ -289,6 +289,54 @@ def clear_runtime_history_index(state, *, observation_scope=None, project_digest
                                            before=before, dry_run=dry_run)
 
 
+def _memory_changes(source, db):
+    """Only trust the original state's own catalog, never paths supplied by a backup."""
+    from .automatic_backup import _fingerprint
+
+    if (source.parent.name != 'automatic-backups' or source.parent.is_symlink()
+            or not re.fullmatch(r'\d{4}-\d\d-\d\d-[a-f0-9]{32}', source.name)):
+        return None
+    state = source.parent.parent
+    private_directory(state)
+    private_directory(source.parent)
+    fingerprint = _fingerprint(source)
+    disabled, deleted = [], []
+    with readonly_database(state) as live:
+        live.execute('BEGIN')
+        entry = live.execute("SELECT value FROM settings WHERE key='automatic_snapshots'").fetchone()
+        catalog = json.loads(entry[0]) if entry else {}
+        if not isinstance(catalog, dict) or catalog.get(source.name) != fingerprint:
+            return None
+        for number, key, scope, status in db.execute(
+                "SELECT id,key,scope,status FROM memories WHERE status!='deleted'"):
+            current = live.execute('SELECT status FROM memories WHERE id=? AND key=? AND scope=?',
+                                   (number, key, scope)).fetchone()
+            if not current:
+                audit = live.execute('''SELECT 1 FROM memory_deletion_audit
+                    WHERE memory_id=? AND key_digest=? AND scope_digest=?''',
+                    (number, sha256(key.encode()).hexdigest(), sha256(scope.encode()).hexdigest())).fetchone()
+                if not audit:
+                    raise StateConflict('原库记忆编号与备份不符，请检查备份来源。')
+            if not current or current[0] == 'deleted':
+                deleted.append((number,))
+            elif status != 'disabled' and status != current[0]:
+                disabled.append((number,))
+    return disabled, deleted
+
+
+def _reconcile_memories(source, db):
+    try:
+        changes = _memory_changes(source, db)
+    except (OSError, sqlite3.Error, StateConflict, TypeError, ValueError):
+        changes = None
+    if changes is None:
+        return {'checked': False}
+    disabled, deleted = changes
+    db.executemany("UPDATE memories SET status='disabled' WHERE id=?", disabled)
+    db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?", deleted)
+    return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted)}
+
+
 def restore(source, destination):
     private_directory(source)
     if (source / _INCOMPLETE).exists() or (source / _INCOMPLETE).is_symlink():
@@ -307,8 +355,9 @@ def restore(source, destination):
                     raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
                 db.execute("DELETE FROM settings WHERE key='backup_manifest'")
             db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure','automatic_backup','automatic_snapshots')")
+            review = _reconcile_memories(source, db)
             db.execute("INSERT OR REPLACE INTO settings VALUES ('last_restore',?)",
-                       (json.dumps({'created_at': manifest.get('created_at') if saved else None,
+                       (json.dumps({'memory_review': review, 'created_at': manifest.get('created_at') if saved else None,
                                     'checked_at': datetime.now(timezone.utc).isoformat()}),))
             db.execute('UPDATE inbox_policies SET model=NULL,paused=1,epoch=epoch+1')
             db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing') "
@@ -405,7 +454,10 @@ def restore(source, destination):
     return {'restored': str(destination), 'records': counts, 'wiki_versions': pages,
             'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
             'file_check': '关联文件校验通过' if saved else '旧备份没有文件清单，无法核对原始文件是否齐全',
-            'memory_notice': '个人记忆和原始对话已保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
+            'memory_review': review,
+            'memory_notice': ('已按原库核对记忆状态。' if review['checked'] else
+                              '无法核对备份后停用或删除的记忆，请逐条检查。') +
+                             '原始对话仍保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
                              '恢复副本不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}
 
@@ -687,6 +739,8 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storag
                 if isinstance(value, dict):
                     names = ('created_at', 'reason') if key == 'last_backup_failure' else ('created_at', 'checked_at', 'size_bytes')
                     checks['database'][key] = {name: value.get(name) for name in names}
+                    if key == 'last_restore' and isinstance(value.get('memory_review'), dict):
+                        checks['database'][key]['memory_review'] = value['memory_review']
             if storage:
                 checks['database']['storage'] = _storage_breakdown(state, db)
             if migration:

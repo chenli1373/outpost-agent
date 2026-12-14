@@ -244,6 +244,11 @@ def storage_fields(report):
     if restore:
         fields.append(('本库恢复自', local_time(restore.get('created_at')) + ' 的备份'))
         fields.append(('恢复检查通过', local_time(restore.get('checked_at'))))
+        review = restore.get('memory_review') or {}
+        if review.get('checked') is True and all(type(review.get(k)) is int for k in ('disabled', 'deleted')):
+            fields.append(('记忆核对', f"已按原库停用 {review['disabled']} 条，清除 {review['deleted']} 条记忆正文。原始对话仍保留。"))
+        else:
+            fields.append(('记忆核对', '无法核对备份后停用或删除的记忆。开启共享前，请先说“查看个人记忆”。'))
     return fields
 
 
