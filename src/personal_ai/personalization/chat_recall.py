@@ -24,6 +24,21 @@ def _normalize(text):
 _IDENTIFIER = re.compile(r'(?<![a-z0-9])[a-z0-9_-]*[a-z][a-z0-9_-]*(?![a-z0-9])')
 
 
+_CONDITION = re.compile(
+    r'^(?:以后|今后|平时|从现在开始)?(?:请)?(?:当|在|每当)?'
+    r'(?:如果(?:我)?(?:问到|提到|讨论)?([^,。;]{2,60})[,;]|([^,。;]{2,60}?)(?:的时候|(?<![平随及临准按有定同小暂当实耗限超])时(?:候)?(?!间|区|长|效|代|刻|差|段|钟|尚|事|薪|序)))')
+
+
+def _condition(text):
+    match = _CONDITION.match(text)
+    if not match:
+        return ''
+    condition = (match[1] or match[2]).strip()
+    if re.fullmatch(r'(?:你|你给我|和我|我们)?(?:回答|回复|聊天|沟通|交流|说话|答复)(?:我|问题)?', condition):
+        return ''
+    return condition
+
+
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
@@ -36,7 +51,12 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     strongest = 0
     for row in rows:
         text = _normalize(row['value'])
-        core = bool(_CORE.search(text))
+        condition = _condition(text)
+        if condition and not (condition in query or terms & (search_terms(condition) - _NOISE)
+                              or any(re.search(pattern, condition) for pattern in topics)):
+            stats['unrelated'] += 1
+            continue
+        core = bool(_CORE.search(text)) and not condition
         if greeting and not core:
             stats['unrelated'] += 1
             continue

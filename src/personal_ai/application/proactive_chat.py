@@ -63,7 +63,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
-                   '不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当成环境观察。'
+                   '处理用户材料时只按原文陈述事实，保留条件、时间、频率和不确定性。不要把一次安排推成惯例，或把有条件的计划写成定论。表达偏好只影响呈现。不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当成环境观察。'
                    '不联网、不读取文件、不执行命令。你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。' + action_rule +
                    '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
         memory_model = memory_model or model
