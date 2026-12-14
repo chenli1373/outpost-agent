@@ -28,6 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
+from .rsi import progress_query, progress_text
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -227,6 +228,7 @@ _COMMANDS = {
     '/wechat': '查看微信状态，输入 /wechat 和空格选择操作',
     '/briefings': '查看各项目最近的简报和归档文件',
     '/model': '打开模型选择列表，或用 /model <别名> 切换',
+    '/rsi': '查看自我优化进度和需要确认的改进',
     '/status': '查看任务状态并查询当前模型余额', '/skills': '查看可用 Skill，使用 /名称 或 $名称 加任务说明调用',
     '/reload-skills': '立即刷新当前会话的 Skill 列表与补全',
     '/compact': '生成摘要，可指定重点，使用 /compact --local 仅做本地压缩', '/context': '查看上下文占用', '/checkpoints': '查看当前任务的上下文压缩检查点', '/exit': '退出客户端',
@@ -2382,6 +2384,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 draft_base = None
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
+                        if query := progress_query(prompt):
+                            pending = query == 'pending'
+                            try:
+                                result = call_api('/rsi?pending=true' if pending else '/rsi')
+                                print(progress_text(result, pending).translate(_TERMINAL_CONTROLS))
+                            except _LOOKUP_ERRORS:
+                                print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
+                            continue
                         try:
                             if manage_personal_memory(prompt, call_api, permission_menu, print, session_project,
                                     ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True)):
