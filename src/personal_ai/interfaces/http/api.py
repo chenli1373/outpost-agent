@@ -186,6 +186,7 @@ class MemoryPurge(BaseModel):
 
 class DailyChatMemorySharing(BaseModel):
     enabled: bool = Field(strict=True)
+    expected_identity: str | None = None
 
 
 class AutoRevisionFeedback(BaseModel):
@@ -4197,6 +4198,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                          else model_catalog.selection(model_catalog.default))
         identity = selected_model_id(selection)
         memory_identity = daily_chat_memory_identity(selection)
+        if policy.enabled and policy.expected_identity is not None:
+            if model_catalog is not None:
+                selection = daily_model_choice()
+            identity = selected_model_id(selection)
+            memory_identity = daily_chat_memory_identity(selection)
+            if policy.expected_identity != memory_identity:
+                raise StateConflict('聊天模型已变化，请重新确认共享范围。')
         if policy.enabled and runner is None:
             raise StateConflict('尚未配置聊天模型')
         memory.set_sharing('daily-chat', memory_identity, policy.enabled)

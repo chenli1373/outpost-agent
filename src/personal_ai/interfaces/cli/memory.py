@@ -1,6 +1,7 @@
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import shlex
 from urllib.parse import urlencode
 
@@ -72,3 +73,81 @@ def format_memories(data):
     if not data['items']:
         lines.append('没有匹配记忆。')
     return '\n'.join(lines)
+
+
+def manage_personal_memory(prompt, call, choose, display, project_key=None):
+    from ...application.memory_dialogue import candidates, intent, remember_request
+    from .terminal import TERMINAL_CONTROLS
+
+    action = intent(prompt)
+    if not action:
+        payload = remember_request(prompt, project_key=project_key)
+        if not payload:
+            return False
+        if payload['scope'] is None:
+            raise ValueError('没有保存。请先打开对应的项目，再告诉我要记住什么。')
+        project = payload['scope'] != 'global'
+        if project:
+            payload['scope'] = call(memory_query('', project_key=project_key))['scope']
+            if ':project:' not in payload['scope']:
+                raise ValueError('没有确认项目范围，未保存。')
+        result = call('/memories', method='POST', body=payload)
+        display(f"已在本机保存{'项目' if project else '个人'}记忆 #{result['id']}。")
+        if not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
+            display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
+        return True
+    operation, target, replacement = action
+    if operation in ('enable', 'disable'):
+        body = {'enabled': operation == 'enable'}
+        if body['enabled']:
+            policy = call('/daily-chat?limit=1')['memory_sharing']
+            if policy['enabled']:
+                display('当前聊天模型已可使用个人记忆。')
+                return True
+            if choose(f"允许 {policy['model']} 在日常和主动聊天时读取个人记忆吗？".translate(TERMINAL_CONTROLS),
+                      ['允许共享已确认和今后新增的全局偏好与反馈', '暂不共享'], selected=1) != 0:
+                display('未开启共享。')
+                return True
+            body['expected_identity'] = policy['memory_identity']
+        result = call('/daily-chat/memories/sharing', method='PUT', body=body)
+        display('已开启个人记忆共享。可以随时说“关闭记忆共享”。' if result['sharing'] else '已关闭记忆共享。本机记忆仍保留。')
+        return True
+    now = datetime.now(timezone.utc).timestamp()
+    rows = [r for r in call('/memories?scope=global&status=confirmed')['items']
+            if r['category'] in ('user','feedback') and (r['expires_at'] is None or r['expires_at'] > now)]
+    def label(r):
+        return f"#{r['id']}  {r['value']}".translate(TERMINAL_CONTROLS)
+    if operation == 'list':
+        display('本机已确认的个人记忆\n' + '\n'.join(map(label, rows)) if rows else '还没有生效的个人记忆。')
+        return True
+    rows = candidates(rows, target)
+    if not rows:
+        display('没有找到对应的个人记忆。可以说“查看个人记忆”，再按编号操作，例如“停用记忆 #2”。')
+        return True
+    if operation == 'source':
+        row = rows[0]
+        display(label(row) + ' · ' + (f"观察批次 #{row['source_batch']}" if row['source_batch'] else
+                f"工单 #{row['source_ticket']}" if row['source_ticket'] else '用户直接记录'))
+        return True
+    if operation == 'correct':
+        change = remember_request('记住' + replacement)
+        if not change or change['scope'] != 'global':
+            raise ValueError('更正不能改变记忆的适用范围。')
+        new_value = replacement if re.search(r'记忆|#', target) else f'{target}为{replacement}'
+        title = f'将哪条个人记忆改为“{new_value}”？'
+    else:
+        title = '停用哪条个人记忆？历史对话和记录会保留。'
+    index = choose(title.translate(TERMINAL_CONTROLS), [label(r) for r in rows] + ['取消'], selected=len(rows))
+    if index is None or index == len(rows):
+        display('个人记忆没有变化。')
+        return True
+    row = rows[index]
+    if operation == 'forget':
+        call(f"/memories/{row['id']}/disable", method='POST')
+        display('已停用这条记忆。新对话不再从个人记忆中读取它。')
+    else:
+        result = call(f"/memories/{row['id']}", method='PUT', body=dict(key=row['key'], scope='global',
+                      kind=row['kind'], text=new_value,
+                      expires_at=datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat() if row['expires_at'] else None))
+        display(f"已更正个人记忆 #{result['id']}，旧版本已停用。")
+    return True

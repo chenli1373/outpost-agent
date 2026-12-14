@@ -189,6 +189,12 @@ class Memory:
                ORDER BY (scope='global') DESC, id""", (project_scope, now))
             return list({row['key']: dict(row) for row in rows}.values())
 
+    def daily_context(self, model):
+        if not self.sharing('daily-chat', model):
+            return []
+        return [row for row in self.active_for('global')
+                if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
+
     def confirm(self, memory_id: int):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')

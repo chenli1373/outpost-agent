@@ -33,7 +33,7 @@ from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
-from .memory import format_memories, memory_query
+from .memory import format_memories, manage_personal_memory, memory_query
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
@@ -2372,6 +2372,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
                 if workspace_chat and task is None and not input_images:
+                    if answer_to is None:
+                        try:
+                            if manage_personal_memory(prompt, call_api, permission_menu, print, session_project):
+                                continue
+                        except ValueError as error:
+                            print_error(str(error).translate(_TERMINAL_CONTROLS))
+                            continue
+                        except HTTPError as error:
+                            print_error('未确认更改。请检查内容、已有记忆或模型配置，再说“查看个人记忆”。')
+                            continue
+                        except _LOOKUP_ERRORS:
+                            print_error('连接中断。请先说“查看个人记忆”核对结果。')
+                            continue
                     if version := version_request(prompt):
                         try:
                             draft_base = select_version(call_api, version, viewed=viewed_versions,
