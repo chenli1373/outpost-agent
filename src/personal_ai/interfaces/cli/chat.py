@@ -29,7 +29,7 @@ from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from ...rsi.queries import change_request, long_term_feedback
-from .rsi import manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
+from .rsi import repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2404,6 +2404,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
+                    if repair_number := repair_query(prompt):
+                        try:
+                            print(repair_text(call_api('/repairs/' + repair_number)))
+                        except _LOOKUP_ERRORS as error:
+                            print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
+                                        else '暂时无法查看流程修复，请稍后重试。')
+                        continue
                     if numbers := explanation_query(prompt, previous_revisions):
                         if len(numbers) > 1:
                             print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')

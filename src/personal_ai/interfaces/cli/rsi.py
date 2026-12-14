@@ -18,6 +18,10 @@ def progress_text(data, pending):
     packages = [item['id'].split(':')[1] for item in data['items'] if item['id'].startswith('package:')]
     if packages:
         lines.append(f'想了解原因，可以说“查看技能修订{packages[0]}”。')
+    for item in data['items']:
+        if item['label'] == '任务执行流程':
+            lines.append(f"想看验证结果，可以说“查看流程修复{item['id'].split(':')[1]}”。")
+            break
     if not pending:
         lines.append('只看需要你处理的事项，可以问“哪些改进还在等我确认？”')
     return '\n'.join(lines)
@@ -185,6 +189,8 @@ def show_rsi_panel(composer, call_api):
     def detail(key):
         item = records[key]
         kind, number = key.split(':')
+        if kind == 'repair' and item['label'] == '任务执行流程':
+            return [(None, line, None) for line in repair_text(call_api('/repairs/' + number)).splitlines()]
         if kind == 'package':
             lines = explanation_text(call_api('/skill-library/revisions/' + number)).splitlines()
             viewed[:] = [number]
@@ -274,3 +280,49 @@ def manage_revision(request, project, viewed, call_api, choose):
     if result.get('changed') and result['version'] == release['previous_version']:
         return '已恢复之前的技能版本。之后这个项目使用该技能时会采用原来的方法。'
     return '没有更改，请重新查看项目当前使用的版本。'
+
+
+def repair_query(text):
+    match = re.fullmatch(r'(?:请|帮我)?(?:查看|看看|查询|看一下)?(?:任务执行流程|流程修复)\s*#?\s*([1-9][0-9]{0,18})\s*(?:的进度|怎么样了|修好了吗|的验证结果)?[。？?！!]*', text.strip())
+    return match[1] if match and int(match[1]) < 2**63 else None
+
+
+def repair_text(detail):
+    from ...rsi.experiments import harness_progress, probe
+    from .terminal import TERMINAL_CONTROLS
+
+    if detail['kind'] != 'runtime_harness':
+        return '这个编号对应的是其他改进，请在自我优化记录中查看。'
+    trigger = detail['trigger']
+    evidence = trigger.get('evidence') or {}
+    attempts = evidence.get('attempt_ids') or []
+    count = sum(len(evidence.get(key) or []) for key in ('model_call_ids', 'tool_call_ids', 'event_ids'))
+    history = detail['history']
+    progress = harness_progress(detail['status'], history, False)
+    lines = [f"流程修复 #{detail['id']} · 来源任务 #{trigger['task_id']}",
+             progress[1] if progress else '暂无最终结论。',
+             f"原任务执行记录 #{attempts[-1]}" if attempts else '未记录原任务执行编号。',
+             f'另有 {count} 条模型、工具和事件记录可供核对。']
+    start = max((i for i, row in enumerate(history) if row.get('stage') == 'proposal'), default=len(history))
+    latest = {row['stage']: row for row in history[start:] if 'stage' in row}
+    proposals = latest.get('proposal', {}).get('history') or []
+    plan = next((row['candidate'] for row in reversed(proposals) if row.get('candidate')), {})
+    check = latest.get('verification', {}).get('verdict')
+    lines.append('结构检查 · ' + {'pass': '通过，仅确认方案符合检查要求。', 'fail': '未通过。'}.get(check, '暂无结果。'))
+    if replay := latest.get('isolated_replay'):
+        if detail['status'] != 'needs_review':
+            lines.append('隔离测试 · ' + probe(replay)[1].removesuffix('实际任务仍需复验。'))
+    elif plan:
+        lines.append('没有隔离测试结果，无法确认原问题已解决。')
+    if finished := latest.get('cli_replay_finished'):
+        lines.append('实际任务 · ' + ('执行完成，交付质量需另行核对。' if finished.get('task_status') == 'completed' else '未正常完成。'))
+    if plan:
+        lines.append('以下是模型的分析和建议，仍需证据验证。')
+        lines.append('请先核对已有记录。若任务可能已发送消息或改动文件，请勿直接重跑。')
+        for field, label in [('hypothesis', '可能原因'), ('summary', '建议'), ('expected_effect', '预期变化'),
+                             ('falsifier', '什么情况说明猜错了'), ('risk', '风险')]:
+            if value := plan.get(field):
+                lines.append(label + ' · ' + ' '.join(value.split()))
+        for step in plan.get('verification', []):
+            lines.append('建议检查 · ' + ' '.join(step.split()))
+    return '\n'.join(lines).translate(TERMINAL_CONTROLS)

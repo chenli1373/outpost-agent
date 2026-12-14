@@ -37,6 +37,9 @@ class RuntimeHarnessProposal(BaseModel):
     summary: str = Field(min_length=1, max_length=1000, pattern=r'\S')
     verification: list[Annotated[str, Field(min_length=1, max_length=1000, pattern=r'\S')]] = Field(min_length=1, max_length=5)
     risk: str = Field(min_length=1, max_length=500, pattern=r'\S')
+    hypothesis: str | None = Field(default=None, max_length=400, pattern=r'\S')
+    expected_effect: str | None = Field(default=None, max_length=400, pattern=r'\S')
+    falsifier: str | None = Field(default=None, max_length=400, pattern=r'\S')
     target: str | None = Field(default=None, max_length=200, pattern=r'^[^/][^\n]*$')
     old_text: str | None = Field(default=None, max_length=20_000)
     new_text: str | None = Field(default=None, max_length=20_000)
@@ -104,6 +107,11 @@ def runtime_harness_prompt(trigger, history=(), *, sources=(), patch_targets=())
             '不要执行代码或修改文件，不要声称已经修改、验证或发布；不要修改需求、权限、预算、评分器、强制审查或 Pi 执行循环。'
             '如果故障属于供应商、网络、上下文、额度耗尽、取消或 worker 问题，change_kind 必须为 not_repairable。'
             '只返回 JSON 对象，字段为 change_kind（prompt、test、flow、not_repairable）、summary、verification（1到5条命令或检查）、risk。'
+            '另用简明中文提供 hypothesis（待验证的原因）、expected_effect（预期可观察的变化）、falsifier（什么结果会推翻假设）。'
+            '面向非技术用户，每项尽量一句话、60字以内，不复述编号、字段名、目录或专业术语。编号不代表证据内容。'
+            '空列表仅说明没有对应记录，不能推断故障时间、执行阶段、先后顺序或根因。仅有编号和通用异常时，'
+            '明确说明暂时无法判断原因，建议先在本机核对具体报错和出错位置，不要求上传原始日志。'
+            '禁止建议直接重跑原任务，外部操作可能已完成。优先只读检查现有记录，需要复现时仅建议无外部副作用的隔离测试。'
             'summary 只陈述诊断结论及实际建议。对受保护边界的承诺和证据不足的限制写在 risk。'
             '有已提供的源码依据时，可额外通过 target、old_text、new_text 返回具体补丁候选；三者必须同时出现。'
             'old_text 必须从对应源码逐字复制，并且恰好出现一次。'
@@ -160,7 +168,9 @@ async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, so
                         diagnosis = 'old_text:not_unique' if occurrences else 'old_text:not_found'
                 if diagnosis is None:
                     store.finish_runtime_repair_round(repair_id, attempt, {
-                        'status': 'proposed', 'candidate': candidate.model_dump(), 'artifact_kind': 'repair_plan',
+                        'status': 'proposed', 'candidate': candidate.model_dump(exclude={
+                            key for key in ('hypothesis', 'expected_effect', 'falsifier') if getattr(candidate, key) is None
+                        }), 'artifact_kind': 'repair_plan',
                     })
             except ValidationError as failure:
                 problems = {}
