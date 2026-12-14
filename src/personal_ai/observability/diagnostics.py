@@ -252,6 +252,14 @@ def restore(source, destination):
                                   AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id
                                                   AND e.type IN ('task_started','discovery_recovery_required'))""",
                                (json.dumps({'reason': 'state_restored'}), now))
+            # 恢复副本不能继承空闲整理授权，原话和禁止学习的设置保留。
+            if 'daily_dream_policy' in tables:
+                db.execute('DELETE FROM daily_dream_policy')
+            if 'daily_dream_versions' in tables:
+                db.execute('DELETE FROM daily_dream_versions')
+            if 'daily_dream_queue' in tables:
+                db.execute("UPDATE daily_dream_queue SET status='uncertain' WHERE status='running'")
+                db.execute("DELETE FROM daily_dream_queue WHERE status!='uncertain'")
             if 'proactive_chat_state' in tables:
                 db.execute('UPDATE proactive_chat_state SET enabled=0,next_due_at=NULL WHERE id=1')
             if 'skill_observation_trials' in tables and 'status' in {row[1] for row in db.execute(
@@ -297,7 +305,9 @@ def restore(source, destination):
             counts = verify_database(db)
         (destination / 'service.lock').touch(mode=0o600, exist_ok=False)
     return {'restored': str(destination), 'records': counts, 'wiki_versions': pages,
-            'automatic_intake': 'off', 'model_sharing': 'off'}
+            'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
+            'memory_notice': '个人记忆和原始对话已保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
+                             '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}
 
 
 def reason_code(error):
