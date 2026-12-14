@@ -48,9 +48,28 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
+
+
+def revision_usage_text(usage):
+    groups = {}
+    labels = {'plan': '制定方案', 'candidate': '生成草稿', 'consistency': '独立审查', 'coverage': '核对原有做法'}
+    for call in usage.get('calls', []):
+        stage = call['stage'].removeprefix('Skill package ').partition(':')[0]
+        groups.setdefault(labels.get(stage, '其他步骤'), []).append(call)
+    if not groups:
+        return []
+    lines = ['本次修订的模型用量（不含排队、试用和对照）']
+    for label, calls in groups.items():
+        durations = [call.get('elapsed_seconds') for call in calls]
+        tokens = [call['tokens'] for call in calls if call.get('tokens') is not None]
+        partial = len(tokens) != len(calls) or any(call.get('tokens_partial') for call in calls)
+        duration = '耗时未记全' if None in durations else f'{sum(durations):.1f} 秒'
+        amount = ('已知 ' if partial else '') + f'{sum(tokens):,} Token' if tokens else '用量未报告'
+        lines.append(f'  {label}  {len(calls)} 次 · {duration} · {amount}')
+    return lines
 
 
 def explanation_text(detail):
@@ -65,9 +84,10 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
     if not note:
-        return lines[0] + '\n这次没有保存修改说明，无法从记录确认修改原因。'
+        return '\n'.join(lines) + '\n这次没有保存修改说明，无法从记录确认修改原因。'
     for key, label in [('problem', '发现的问题'), ('change', '计划怎么改'), ('scope', '适用范围'),
                        ('evidence', '依据'), ('hypothesis', '推测原因'), ('benefit', '预期效果'),
                        ('risk', '可能影响'), ('check', '验证方法')]:

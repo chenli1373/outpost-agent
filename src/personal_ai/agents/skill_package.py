@@ -254,6 +254,9 @@ async def review_package(runner, baseline, candidate, *, feedback, rules, valida
                    '若缺少明确要求且现有字段可表达的断言，或 condition 漏掉明确要求，返回 clarify 并指出遗漏。'
                    '若整个要求没有适用的机械断言，但 condition 已完整保留要求，按原名称填写 '
                    'semantic_only_cases，说明具体字段为何不适用。\n')
+    if prompt_version >= 5:
+        prompt += ('按文件变化、场景条件、检查覆盖三项依次核对。相同内容与同一约束只需核对一次，'
+                   '已核实的事实沿用结论，只有发现冲突时再追查相关原文。每项理由简述关键依据即可。\n')
     payload = {'baseline': view(baseline), 'candidate': view(candidate), 'feedback': feedback,
                'rules': rules, 'validation_plan': validation_plan}
     if prompt_version >= 4:

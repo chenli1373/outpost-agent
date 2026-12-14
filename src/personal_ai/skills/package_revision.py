@@ -397,7 +397,7 @@ class PackageCandidates:
                       'presentation_only': presentation_only, 'coverage_review_enabled': True, 'coverage_review_version': 1,
                       'plan_execution_limit': execution_limit,
                       'revision_guidance_version': 6,
-                      'plan_prompt_version': 9, 'review_prompt_version': 4,
+                      'plan_prompt_version': 9, 'review_prompt_version': 5,
                       'replay_conditions': replay_conditions, 'replay_conditions_digest': replay_digest,
                       'validation_plan': plan, 'model_selection': json.loads(task['model_selection']) if task['model_selection'] else None,
                       'origin': {key: artifact[key] for key in ('task_id', 'session_id', 'attempt_id', 'kind', 'content')},
