@@ -124,6 +124,8 @@ def intent(text):
         return 'archive', match[2] or '', match[1]
     if match := re.fullmatch(r'(?:我有|我的)?哪些(?:记忆|偏好|习惯)(?:已经|已)?(停用|失效)了', text):
         return 'archive', '', match[1]
+    if re.fullmatch(r'(?:检查一下|检查|看看|查看|查一下)?(?:本机|本地)?(?:记忆存储|数据库|记忆库)(?:是否正常|正常吗|有没有问题|健康状况|状态|占用多少空间|占了多少空间)', text):
+        return 'storage', '', ''
     if text in ('查看记忆历史', '查看记忆修改历史', '看看记忆怎么改过'):
         return 'history', '', ''
     if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:来源|是怎么来的|哪来的)', text):

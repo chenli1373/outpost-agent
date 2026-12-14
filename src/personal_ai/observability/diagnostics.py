@@ -13,7 +13,7 @@ import stat
 from ..adapters.pi.runner import PI_AUTH_ERROR, PI_SETTINGS_ERROR, PI_THINKING_CHANGED, ROOT
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ..persistence.database import StateConflict
-from ..persistence.database import Store
+from ..persistence.database import Store, connection_settings, database_connection, database_problem
 from ..persistence.repositories.runtime import RuntimeStore
 
 
@@ -87,9 +87,7 @@ def regular(path):
 def readonly_database(directory):
     path = directory / DATABASE
     regular(path)
-    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA query_only=ON')
+    with database_connection(path, readonly=True) as db:
         yield db
 
 
@@ -510,7 +508,10 @@ def doctor(state: Path, *, ticket=None, evaluation=None):
 
     try:
         with readonly_database(state) as db:
-            checks['database'] = {'status': 'readable', 'records': verify_database(db)}
+            checks['database'] = {'status': 'readable', 'records': verify_database(db),
+                                  'diagnostic_connection': connection_settings(db),
+                                  'size_bytes': db.execute('PRAGMA page_count').fetchone()[0] *
+                                                db.execute('PRAGMA page_size').fetchone()[0]}
             if ticket is not None:
                 row = db.execute('''SELECT status,attempts,error,draft IS NOT NULL AS has_draft,
                                  revision IS NOT NULL AS has_revision,review IS NOT NULL AS has_review
@@ -535,6 +536,6 @@ def doctor(state: Path, *, ticket=None, evaluation=None):
                                             **evaluation_diagnostic(db, evaluation, row['status'], row['error'])}
                 else:
                     checks['evaluation'] = {'id': evaluation, 'status': 'not_found'}
-    except (OSError, sqlite3.Error, StateConflict):
-        checks['database'] = {'status': 'missing_invalid_or_unreadable'}
+    except (OSError, sqlite3.Error, StateConflict) as error:
+        checks['database'] = {'status': database_problem(error)}
     return result

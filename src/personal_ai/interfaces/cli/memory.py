@@ -197,7 +197,7 @@ def _memory_menu(choose):
     groups = [
         ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('查看来源', 'source', ''),
                      ('查看修改记录', 'history', ''), ('检查重复、冲突和过期', 'check', ''),
-                     ('查看已停用和过期的偏好', 'archive', '')]),
+                     ('查看已停用和过期的偏好', 'archive', ''), ('检查本机存储', 'storage', '')]),
         ('上次回答参考了什么', [('查看上次发送的记忆', 'recall', '')]),
         ('谁能看到我的记忆', [('当前聊天模型', 'profile', 'model'), ('微信', 'profile', 'wechat')]),
         ('修改、停用或删除', [('修改一条记忆', 'edit', ''), ('停用，保留历史', 'forget', ''),
@@ -293,6 +293,19 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not action:
             return True
     operation, target, replacement = action
+    if operation == 'storage':
+        report = call('/runtime/doctor')['confirmed'].get('database', {})
+        status = report.get('status')
+        if status == 'readable':
+            size = report['size_bytes'] / (1024 * 1024)
+            display(f'本机数据库可以读取，快速检查通过。主库约 {size:.1f} MB，包含聊天和任务，不含附件和备份。')
+        elif status == 'busy':
+            display('本机数据库正忙，暂时无法检查。请稍后再试，先不要恢复备份。')
+        elif status == 'full':
+            display('本机存储空间不足。请先腾出空间，保留 Outpost 数据文件，然后再检查。')
+        else:
+            display('未能确认本机数据是否正常。请保留原始文件，检查访问权限和可用备份，先不要覆盖数据。')
+        return True
     if operation == 'learning':
         if not project_key:
             display('当前没有打开项目。进入项目后再问“这个项目学到了什么”。')

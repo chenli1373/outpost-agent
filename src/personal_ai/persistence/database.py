@@ -68,6 +68,33 @@ CREATE TABLE IF NOT EXISTS skill_observations (
 """
 
 
+@contextmanager
+def database_connection(path, *, readonly=False):
+    target = path.as_uri() + '?mode=ro' if readonly else path
+    with closing(sqlite3.connect(target, uri=readonly, timeout=2 if readonly else 5)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        if readonly:
+            db.execute('PRAGMA query_only=ON')
+        yield db
+
+
+def connection_settings(db):
+    return {name: db.execute(f'PRAGMA {name}').fetchone()[0]
+            for name in ('foreign_keys', 'busy_timeout', 'journal_mode', 'synchronous', 'query_only')}
+
+
+def database_problem(error):
+    code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return 'busy'
+    if code == sqlite3.SQLITE_FULL:
+        return 'full'
+    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        return 'invalid'
+    return 'missing_invalid_or_unreadable'
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = path
@@ -261,12 +288,8 @@ class Store:
                 db.execute('ALTER TABLE tickets ADD COLUMN review_resume TEXT')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS ticket_replacement ON tickets(superseded_by)')
 
-    @contextmanager
     def session(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys = ON")
-            yield db
+        return database_connection(self.path)
 
     def start_repair(self, kind, scope, *, max_rounds=3):
         with self.session() as db:
