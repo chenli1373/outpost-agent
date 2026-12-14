@@ -24,6 +24,10 @@ _PERSONAL_TOPICS = (
     (r'消遣|如何休闲|休闲活动', r'消遣|休闲活动|业余爱好|兴趣爱好'),
     (r'口味|饮食偏好|饮食习惯', r'口味|饮食偏好|饮食习惯'),
     (r'配色|色调|颜色偏好', r'配色|色调|颜色偏好'),
+    *((words, words) for words in (
+        r'相片|照片', r'初稿|草稿', r'长文章?|长篇文章',
+        r'视频|录像', r'包裹|快递', r'出行方式|交通方式',
+    )),
 )
 _GREETING = re.compile(r'(?:你好呀?|您好|早上好|下午好|晚上好|早安|晚安|嗨|在吗|hello|hi|谢谢|多谢|再见)[？?！!。~～ ]*', re.I)
 _NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有', '我出', '的出', '我周', '我每', '每天', '时间', '我在', '我习', '惯在', '习惯', '我想', '想知', '我听', '我写', '喜欢', '时候', '偏爱', '平常'}
@@ -93,6 +97,17 @@ def _general_question(query):
     return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|能.{1,12}吗', subject))
 
 
+def personal_fact_question(text):
+    """Only a single question about an existing personal fact, without task instructions."""
+    query = _normalize(text).rstrip('? ')
+    if not re.fullmatch(r'(?:你还记得|还记得)?我[\u4e00-\u9fff]{2,36}', query):
+        return False
+    if re.search(r'帮|请|查|搜|联网|文件|目录|文档|附件|资料|任务|网页|项目|保存|生成|提醒|安排|推荐|建议|应该|如何才能|能否|可以|需要', query):
+        return False
+    return not _general_question(query) and bool(re.search(
+        r'(?:平常|通常|一般|经常|习惯|喜欢|常用|惯用|偏爱).*(?:什么|哪|怎么|几|多快)|什么时候喜欢|叫(?:什么|啥)(?:名字)?$', query))
+
+
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
@@ -109,6 +124,13 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             if group != _PERIODS:
                 topics.extend(group[i] for i in sorted(wanted))
         topics.extend(target for trigger, target in _PERSONAL_TOPICS if re.search(trigger, query))
+        # “我家的…叫什么”需要匹配所问的对象，不能把所有人的名字都带进来。
+        named = re.search(r'我(?:家的?|养的?|的)([\u4e00-\u9fff]{1,8}?)(?:的名字|叫什|叫啥)', query)
+        if named:
+            noun = re.sub(r'^(.)\1$', r'\1', named[1].replace('猫咪', '猫'))
+            topics = [pattern for pattern in topics if pattern != r'姓名|名字|叫什么']
+            terms = search_terms(noun)
+            topics.append(re.escape(noun) + r'.{0,6}(?:名|叫)')
     # 询问具体偏好时只按对象查找，避免“我喜欢的”本身匹配全部爱好。
     subject = re.search(r'(?:喜欢|偏爱|热爱)(?:的|什么|哪种)([^,。?! ]{2,24}?)'
                         r'(?:是什么|是哪个|有哪些|是哪|[,?。]|$)', query)

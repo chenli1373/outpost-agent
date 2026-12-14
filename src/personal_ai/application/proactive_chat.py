@@ -15,7 +15,7 @@ from ..domain.work_dialogue import chat_only
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
-from ..personalization.chat_recall import select_memories
+from ..personalization.chat_recall import personal_fact_question, select_memories
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +71,16 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
             work_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
-        if source == 'reply':
+        if (source == 'reply' and previous and not images and not draft_base and not proactive_session
+                and personal_fact_question(previous['content'])):
+            work_routes = None
+            action_rule = '这是一个个人事实问题。直接回答，不延伸提问或邀约。依据不足就说不确定。'
+        elif source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
                    '处理用户材料时只按原文陈述事实，保留条件、时间、频率和不确定性。不要把一次安排推成惯例，或把有条件的计划写成定论。表达偏好只影响呈现。不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当成环境观察。'
                    '历史回复不能证明偏好仍生效，当前偏好以本轮有效记忆为准。仅要求重复时直接输出可见原文，不加解释。缺少原文就说明无法核对。'
-                   '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。问习惯时直接回答已知的做法或时段，不自行展开其他含义。未列出不代表从未保存，也不能据此断言旧回复是猜测或错误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
+                   '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。询问单项个人事实或习惯时，用一句话直接回答已知内容，不补充未问的细节、未记录的事项或存储情况。未列出不代表从未保存，也不能据此断言旧回复是猜测或错误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
                    '不联网、不读取文件、不执行命令。你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。' + action_rule +
                    '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
         memory_model = memory_model or model
