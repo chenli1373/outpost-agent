@@ -128,6 +128,10 @@ def intent(text):
         return 'storage', '', ''
     if re.fullmatch(r'(?:以后|今后|下次)(?:都)?(?:不要再?|别再?|不用再?)(?:这样|这么)(?:做|回答|说话|说|回复|叫我|称呼我|排版)?了?', text):
         return 'recent_stop', '', ''
+    if match := re.fullmatch(r'(?:我的|我)?(.{1,32}?)(?:以前|之前|原来)(?:用的|设置的)?(?:是|用)?(?:什么|哪个|哪种)[，,？? ]*(?:那)?现在(?:又是|用的|是|用)?(?:什么|哪个|哪种|呢)?', text):
+        return 'compare_versions', match[1], ''
+    if match := re.fullmatch(r'(?:看看|查看|查一下|我想看看)(?:我的)?(?:关于)?(.{1,32}?)(?:的)?(?:偏好变化|偏好修改记录|记忆变化)', text):
+        return 'compare_versions', match[1], ''
     if text in ('查看记忆历史', '查看记忆修改历史', '看看记忆怎么改过'):
         return 'history', '', ''
     if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:来源|是怎么来的|哪来的)', text):

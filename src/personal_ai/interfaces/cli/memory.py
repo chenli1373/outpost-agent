@@ -419,7 +419,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
     if operation in ('source', 'history') and target:
         return show_history(int(target))
     now = datetime.now(timezone.utc).timestamp()
-    browsing = operation in ('source', 'history', 'delete', 'archive')
+    browsing = operation in ('source', 'history', 'delete', 'archive', 'compare_versions')
     scopes = ['global']
     if operation == 'wechat_list':
         scopes = ['channel:wechat']
@@ -448,6 +448,30 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if r.get('scope') == 'channel:wechat':
             suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
+    if operation == 'compare_versions':
+        matches = candidates(rows, target)
+        if not matches:
+            display('没有找到相关的个人偏好，无法确定以前和现在的区别。可以说“查看记忆历史”选一条核对。')
+            return True
+        current, previous, suspended = [], [], []
+        for row in reversed(matches):
+            if row['status'] == 'disabled' or (row['expires_at'] is not None and row['expires_at'] <= now):
+                previous.append(row)
+            elif row['id'] in covered:
+                suspended.append(row)
+            else:
+                current.append(row)
+        for title, group in [('现在生效', current), ('暂时被替代', suspended), ('以前的记录', previous)]:
+            if not group and group is suspended:
+                continue
+            display(title + (' · 没有可查记录' if not group else ''))
+            for row in group[:10]:
+                stamp = row.get('recorded_at')
+                when = datetime.fromtimestamp(stamp).strftime('%Y-%m-%d %H:%M') if stamp is not None else '记录时间未知'
+                display(f'  {when}  {label(row)}')
+            if len(group) > 10:
+                display(f'  共 {len(group)} 条，只显示最近记录的 10 条。')
+        return True
     if operation == 'archive':
         archived = []
         for row in candidates(rows, target):
