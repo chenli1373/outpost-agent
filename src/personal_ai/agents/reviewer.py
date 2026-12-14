@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationIn
 from pydantic_core import PydanticCustomError
 
 from ..runtime.context import ContextLimit
+from ..rsi.review import REVIEW_GUIDANCE, Suggestions
 from .executor import RULES, execution_prompt
 from .review_evidence import FindingEvidence, ReviewCitation, evidence_diagnostics, evidence_documents, evidence_prompt, validate_evidence
 
@@ -17,6 +18,7 @@ REVISION_CHECK = ('交付前按验收要求逐节核对完整修订稿，包括�
 class Review(BaseModel):
     model_config = ConfigDict(extra='forbid')
     verdict: Literal['pass', 'revise', 'missing_evidence']
+    suggestions: Suggestions
     findings: list[str] = Field(
         max_length=20, description='pass 时为空数组；revise 或 missing_evidence 时必须包含具体问题，不能有空白条目。')
 
@@ -51,6 +53,7 @@ class FileReviewFinding(BaseModel):
 class FileReview(BaseModel):
     model_config = ConfigDict(extra='forbid')
     verdict: Literal['pass', 'revise', 'missing_evidence']
+    suggestions: Suggestions
     findings: list[FileReviewFinding] = Field(max_length=20)
 
     @classmethod
@@ -65,7 +68,7 @@ class FileReview(BaseModel):
                     citation['sha256'] = documents[citation['source']]['sha256']
             evidence.append(item | {'finding_index': index})
         return Review.model_validate({
-            'verdict': result.verdict,
+            'verdict': result.verdict, 'suggestions': result.suggestions,
             'findings': [item.finding for item in result.findings],
             'evidence': evidence,
         }, context={'evidence_documents': documents})
@@ -186,6 +189,7 @@ def review_prompt(data, draft, checks, *, format_hint='', output_contract=None, 
         '虚构关键事实、把未验收写成通过、把待定行动写成承诺、漏掉理解或使用产物所必需的内容，都属于实质问题。'
         '同义措辞、顺序调整、归属清楚的合写和不影响使用的格式细节直接接受，不列入意见。'
         '关键结论无法核实时用 missing_evidence。只有已证实的实质缺陷才用 revise。其余情形返回 pass。')
+    guidance += REVIEW_GUIDANCE
     return ('你是独立审查 Agent。请依据原始材料（packet）检查草稿。'
             f'{format_hint}{requirements}{output_contract}{guidance}\n{data}\n{draft_data}')
 
@@ -244,7 +248,7 @@ async def assess_artifact(send, skill, *, save=None, checks=None, persona='', re
             '逐条将审查意见与原始记录核对，修正受影响的表述和相关段落，保留已有依据且符合要求的内容。'
             f'{revision_check}\n'
             f'遵循以下固定 Skill，并仅修订草稿一次：\n{skill}\n{data}\n' +
-            json.dumps({'draft': draft, 'review': assessment.model_dump(),
+            json.dumps({'draft': draft, 'review': assessment.model_dump(exclude={'suggestions'}),
                         **({'程序格式检查': format_findings} if format_findings else {})}, ensure_ascii=False)))
         if save:
             save('Revision saved', revision=draft)

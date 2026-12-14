@@ -14,6 +14,7 @@ from ..personalization.memory import MemoryValue
 from ..persistence.database import StateConflict
 from ..knowledge.wiki import Topic, WikiReview
 from ..runtime.context import ContextLimit
+from ..rsi.review import REVIEW_GUIDANCE, Suggestions
 
 
 class Candidate(MemoryValue):
@@ -232,6 +233,7 @@ class SkillValidationPlan(BaseModel):
 class SkillConsistencyReview(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     verdict: Literal['pass', 'revise', 'clarify']
+    suggestions: Suggestions
     findings: list[str] = Field(max_length=8)
     validation_cases: list[SkillValidationCase] = Field(default_factory=list, max_length=8)
 
@@ -590,7 +592,7 @@ async def review_skill_revision(runner, baseline, candidate, evidence, *, budget
               '不得把允许某种表达解释为必须使用，或把无需说明解释为必须另加免责说明。'
               '只返回 JSON，包含 verdict（pass、revise 或 clarify）和 findings（字符串数组）。'
               '通过时 findings 为空。可修复时用 revise，逐项写清冲突双方、同时生效的条件及支持修复的反馈。'
-              '反馈无法判定是替换还是例外时用 clarify，引用两条原话并写出待确认的问题。\n')
+              '反馈无法判定是替换还是例外时用 clarify，引用两条原话并写出待确认的问题。' + REVIEW_GUIDANCE + '\n')
     if presentation_only:
         prompt += ('先判定候选能否通过。发现明确可修复的冲突或越界改动时，返回 revise 和直接定位问题的 findings，'
                    '不生成 validation_cases。仅反馈本身有歧义或涉及专业判断、关键步骤、权限或强制审查时，返回 clarify。'

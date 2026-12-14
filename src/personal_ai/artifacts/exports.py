@@ -577,6 +577,7 @@ def export_skill_revision(revision: dict, destination: Path) -> Path:
                 _write_atomic(output / filename, json.dumps(review, ensure_ascii=False, indent=2) + '\n', overwrite=False)
                 lines.append(f"- 独立审查记录：`{review['verdict']}`，见 [{filename}]({filename})")
                 lines.extend(f'- 审查意见：{finding}' for finding in review.get('findings', ()))
+                lines.extend(f'- 可选建议（无需返工）：{note}' for note in review.get('suggestions', ()))
             else:
                 lines.append('- 独立审查：未记录有效结论。')
             for digest in review_requests.get(name, ()):

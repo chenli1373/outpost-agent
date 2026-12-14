@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pydantic_core import PydanticCustomError
 
 from .repair_service import SKILL_REPAIR_MAX_ROUNDS
+from ..rsi.review import review_decision
 from ..adapters.pi.runner import WorkerError, measured_call
 from ..domain.calls import NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
 from ..agents.reviewer import Review, ReviewFormat, can_unwrap_json_fence, review_prompt, review_response_schema
@@ -804,6 +805,8 @@ async def repair_review_format(store, scope, replay, checks, run, authorize, mod
                                        findings_count=len(assessment.findings), evidence_count=len(assessment.evidence))
                 matches = baseline_record['verdict_matches_expected']
                 baseline_record.update(
+                    review_decision=review_decision(assessment.verdict, suggestions=assessment.suggestions),
+                    suggestion_count=len(assessment.suggestions),
                     outcome='no_change_needed' if matches else 'verdict_mismatch',
                     explanation=('审核判断符合样例预期，返回格式正常，无需修复。' if matches else
                                  '返回格式正常。' + _verdict_mismatch(replay.expected_verdict, assessment.verdict) + '。'))

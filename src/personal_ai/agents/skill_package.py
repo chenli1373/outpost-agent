@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .experience import SkillProposal, SkillPatchError, SkillEvidenceInsufficient, SkillConsistencyReview, apply_skill_patch
 from .reviewer import fenced_json
 from ..runtime.context import ContextLimit
+from ..rsi.review import REVIEW_GUIDANCE
 from ..skills.loader import parse
 from ..skills.package import PackageFile, SkillPackage
 
@@ -216,7 +217,7 @@ async def review_package(runner, baseline, candidate, *, feedback, rules, valida
               '二进制资源只提供摘要，不声称已审阅其内容。'
               '只返回 JSON，含 verdict（pass、revise、clarify）、findings（问题列表）、validation_cases（必须为空数组）。'
               'pass 时 findings 必须为空；revise 须指出具体文件、冲突及反馈依据；'
-              '明确反馈无法决定的问题返回 clarify，说明需要澄清的原因。审查通过不等于任务效果通过。\n')
+              '明确反馈无法决定的问题返回 clarify，说明需要澄清的原因。审查通过不等于任务效果通过。' + REVIEW_GUIDANCE + '\n')
     if presentation_only:
         prompt += ('本次冻结范围仅限呈现形式：标题、列表、表格、措辞及布局。必须独立核对实际差异，'
                    '不能因为提交者声明低风险就判定通过。改变专业判断、事实取舍、关键交付步骤、'
