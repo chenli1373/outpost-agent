@@ -262,6 +262,25 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
     operation, target, replacement = action
+    if operation == 'learning':
+        if not project_key:
+            display('当前没有打开项目。进入项目后再问“这个项目学到了什么”。')
+            return True
+        data = call('/skills/learning-status?' + urlencode({'project_key': project_key}))
+        display('当前项目的学习进度 · ' + str(project_key).translate(TERMINAL_CONTROLS))
+        stages = {'awaiting_evaluation': '等待补充评测材料', 'trial_frozen': '已确定评测范围',
+                  'queued': '排队中', 'running': '正在整理', 'candidate_ready': '候选已生成，等待评测',
+                  'evaluating': '已送交评测，请核对评测结果', 'published': '已发布', 'no_change': '未修改技能',
+                  'failed': '整理失败，请核对诊断', 'interrupted': '整理中断', 'rejected': '已关闭'}
+        for group in data['sources']:
+            display(f"{group['name']} · 观察 {group['total']} 条，其中已验收 {group['accepted']} 条")
+            for batch in group['batches']:
+                stage = stages.get(batch['status'], '进度待核对')
+                display(f"  批次 #{batch['id']} · {stage} · {batch['count']} 条依据")
+        if not any(group['batches'] for group in data['sources']):
+            display('目前没有可显示的经验批次。验收一份成果后，还需要积累同类工作和独立评审依据。')
+        display('本次只查看进度。想回顾自己认可过的做法，可以问“哪些做法反复有效？”')
+        return True
     if operation == 'recall':
         data = call('/daily-chat/memories/last-recall')
         record = data['record']

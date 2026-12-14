@@ -1321,6 +1321,13 @@ class Store:
                           VALUES (?,?,?,'awaiting_evaluation',?,?)""",
                        (*batch_key, evidence_ids, reason))
 
+    def observation_counts(self, scope, project_digest):
+        with self.session() as db:
+            return dict(db.execute("""SELECT count(*) AS total,
+                count(*) FILTER (WHERE accepted=1 AND status='completed') AS accepted
+                FROM skill_observations WHERE scope=? AND project_key=? AND expires_at>datetime('now')""",
+                (str(scope), project_digest)).fetchone())
+
     def skill_observations(self, scope, *, task_type=None, project_digest=None, ticket_id=None):
         with self.session() as db:
             query = '''SELECT * FROM skill_observations WHERE scope=? AND project_key=? AND expires_at>datetime('now')'''

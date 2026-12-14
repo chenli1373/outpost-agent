@@ -5405,6 +5405,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         wake.set()
         return policy
 
+    @app.get('/skills/learning-status')
+    def project_learning_status(project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        project = observation_project(project_key)
+        result = []
+        for source, inbox in sources.items():
+            counts = store.observation_counts(inbox, project)
+            batches = store.skill_observation_batches(inbox, project_digest=project)
+            result.append(dict(counts, name={'research': '常规任务', 'weekly': '周报任务'}.get(source, source),
+                               batches=[dict(id=b['id'], status=b.get('trial', b)['status'],
+                                             count=len(b['observation_ids'])) for b in batches[:5]]))
+        return {'sources': result}
+
     @app.get('/skills/observations')
     async def skill_observations(inbox: Inbox, project: ObservationProject,
                                  task_type: str | None = Query(default=None, max_length=128)):
