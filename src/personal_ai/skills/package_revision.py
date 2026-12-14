@@ -17,6 +17,7 @@ from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPAR
 from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
+from ..rsi.reflection import saved_reflection
 from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, SKILL_REPAIR_MAX_ROUNDS
 from ..agents.skill_package import apply_package_patch, editable_documents
 from ..persistence.database import StateConflict, comparable_packet
@@ -394,8 +395,8 @@ class PackageCandidates:
                       'feedback': feedback, 'editable_paths': sorted(documents),
                       'presentation_only': presentation_only, 'coverage_review_enabled': True, 'coverage_review_version': 1,
                       'plan_execution_limit': execution_limit,
-                      'revision_guidance_version': 4,
-                      'plan_prompt_version': 8, 'review_prompt_version': 3,
+                      'revision_guidance_version': 5,
+                      'plan_prompt_version': 8, 'review_prompt_version': 4,
                       'replay_conditions': replay_conditions, 'replay_conditions_digest': replay_digest,
                       'validation_plan': plan, 'model_selection': json.loads(task['model_selection']) if task['model_selection'] else None,
                       'origin': {key: artifact[key] for key in ('task_id', 'session_id', 'attempt_id', 'kind', 'content')},
@@ -662,6 +663,7 @@ class PackageCandidates:
                     'project_digest': inputs['project_digest'], 'editable_paths': inputs['editable_paths'],
                     'parent_digest': inputs['parent_digest'], 'rules_digest': inputs['rules_digest'],
                     'revision_cycle': cycle,
+                    **saved_reflection(db, row, inputs),
                     'historical_recovery': [dict(item) for item in db.execute('''SELECT r.original,r.recovered,r.created_at
                         FROM skill_package_recoveries r JOIN skill_package_revision_lineage l ON l.candidate=r.recovered
                         WHERE l.root=?''', (cycle['root'],))],

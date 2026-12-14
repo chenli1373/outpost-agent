@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .experience import SkillProposal, SkillPatchError, SkillEvidenceInsufficient, SkillConsistencyReview, apply_skill_patch
 from .reviewer import fenced_json
 from ..runtime.context import ContextLimit
+from ..rsi.reflection import GUIDANCE, patch_body
 from ..rsi.review import REVIEW_GUIDANCE
 from ..skills.loader import parse
 from ..skills.package import PackageFile, SkillPackage
@@ -138,7 +139,7 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
                    '也不能以笼统原则掩盖缺失的具体步骤、条件或例外。'
                    '只提炼原反馈与执行证据支持的可迁移做法，解释必要条件，保留完整 SOP。'
                    '一次候选通过不能证明每项改动有效；多处修改的效果无法区分时，不作单项因果结论。'
-                   '输出仍遵守原补丁或无需修改协议，不增加诊断字段或新的评测要求。\n')
+                   + ('输出仍遵守原补丁或无需修改协议，不增加诊断字段或新的评测要求。\n' if guidance_version < 5 else GUIDANCE))
     if guidance_version >= 2:
         prompt += ('逐一对照冻结验收场景的触发条件、交付要求及基线正文。'
                    '即使两种场景复用同一段内容，只覆盖其中一种格式仍属于规则缺口。\n')
@@ -189,7 +190,7 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
         except ValidationError as error:
             raise SkillPatchError('无需修改判定只能包含合法的 no_change 字段。') from error
         raise SkillEvidenceInsufficient('经验 Agent 未提议修改 Skill 包。', reason=decision.no_change)
-    return apply_package_patch(package, raw, editable_paths=editable_paths)
+    return apply_package_patch(package, patch_body(raw, guidance_version), editable_paths=editable_paths)
 
 
 async def review_package(runner, baseline, candidate, *, feedback, rules, validation_plan,
@@ -251,6 +252,12 @@ async def review_package(runner, baseline, candidate, *, feedback, rules, valida
                    'semantic_only_cases，说明具体字段为何不适用。\n')
     payload = {'baseline': view(baseline), 'candidate': view(candidate), 'feedback': feedback,
                'rules': rules, 'validation_plan': validation_plan}
+    if prompt_version >= 4:
+        prompt += ('semantic_only_cases 只列出整个场景都没有自动检查的项目。'
+                   '已有任意一项自动检查的场景仍要核对全部要求，但不填入该数组。'
+                   'pass 时数组内的 name 必须与 semantic_only_names 逐一对应，每项恰好一次。'
+                   '名单为空或结论为 revise、clarify 时返回空数组。\n')
+        payload['semantic_only_names'] = sorted(semantic_names)
     if presentation_only:
         payload['presentation_only'] = True
     if previous_error is not None:
@@ -272,6 +279,11 @@ async def review_package(runner, baseline, candidate, *, feedback, rules, valida
             raise ValueError('冻结计划不能由审查重写')
         names = [item.name for item in result.semantic_only_cases]
         if len(set(names)) != len(names) or not set(names) <= semantic_names:
+            if prompt_version >= 4:
+                positions = [str(i + 1) for i, name in enumerate(names)
+                             if name not in semantic_names or name in names[:i]]
+                raise SkillReviewFormatError('semantic_only_cases 第' + '、'.join(positions) +
+                    '项重复或不在允许名单。请按 semantic_only_names 核对，已有自动检查的场景不要填入。')
             raise ValueError('不适用机械检查的确认须引用唯一且无机械断言的原要求')
         if names and result.verdict != 'pass':
             raise ValueError('未通过的审查不能确认机械检查不适用')

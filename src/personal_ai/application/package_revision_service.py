@@ -8,6 +8,7 @@ from ..adapters.pi.runner import WorkerError, measured_call
 from ..agents.experience import SkillPatchError, SkillEvidenceInsufficient
 from ..agents.reviewer import fenced_json
 from ..agents.skill_package import draft_package
+from ..rsi.reflection import patch_body
 from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
 from ..persistence.database import DispatchBudgetReached, StateConflict
 
@@ -52,7 +53,8 @@ async def generate_package_candidate(candidates, number, *, runner, model_id, ca
                                 budget=budget, repair_history=history, report_no_change=inputs.get('coverage_review_enabled', False),
                                 guidance_version=inputs.get('revision_guidance_version', 0))
             raw = fenced_json(response)
-            candidates.save(number, raw[1] if raw else response, authorize=authorize, attempt=attempt)
+            patch = patch_body(raw[1] if raw else response, inputs.get('revision_guidance_version', 0))
+            candidates.save(number, patch, authorize=authorize, attempt=attempt)
         except SkillPatchError as error:
             history.append({'attempt': attempt, 'error': str(error)})
             if attempt == SKILL_REPAIR_MAX_ROUNDS:
