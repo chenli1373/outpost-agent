@@ -287,6 +287,17 @@ def restore(source, destination):
                                                   AND e.type IN ('task_started','discovery_recovery_required'))""",
                                (json.dumps({'reason': 'state_restored'}), now))
             # 恢复副本不能继承空闲整理授权，原话和禁止学习的设置保留。
+            if 'wechat_private_binding' in tables:
+                # 旧绑定可能在备份后被撤回。新绑定会分配新的 generation，旧投递不再生效。
+                columns = {row[1] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}
+                reset = ['active=0']
+                reset.extend(f'{name}=NULL' for name in ('daily_session_id', 'memory_mode', 'memory_identity',
+                                                         'memory_epoch') if name in columns)
+                db.execute('UPDATE wechat_private_binding SET ' + ','.join(reset))
+                if 'runtime_input_queue' in tables:
+                    db.execute("DELETE FROM runtime_input_queue WHERE source='external' AND request_id GLOB 'wechat:[0-9]*'")
+                if any(row[1] == 'work_question' for row in db.execute('PRAGMA table_info(wechat_private_inputs)')):
+                    db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE work_question IS NOT NULL')
             if 'daily_dream_policy' in tables:
                 db.execute('DELETE FROM daily_dream_policy')
             if 'daily_dream_versions' in tables:
@@ -342,6 +353,7 @@ def restore(source, destination):
             'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
             'file_check': '关联文件校验通过' if saved else '旧备份没有文件清单，无法核对原始文件是否齐全',
             'memory_notice': '个人记忆和原始对话已保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
+                             '恢复副本不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}
 
 
