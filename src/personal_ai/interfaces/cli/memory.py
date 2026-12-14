@@ -75,6 +75,31 @@ def format_memories(data):
     return '\n'.join(lines)
 
 
+def personal_history_text(rows, number, *, history):
+    from .terminal import TERMINAL_CONTROLS
+
+    if not rows:
+        return '找不到这条个人记忆。可以说“查看个人记忆”核对编号。'
+    now = datetime.now(timezone.utc).timestamp()
+    lines = ['个人记忆的修改记录' if history else '个人记忆的来源']
+    for row in rows:
+        timestamp = row['recorded_at']
+        when = (datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M')
+                if timestamp is not None else '记录时间未知')
+        origin = {'correction': '用户更正', 'unknown': '早期来源不可查', 'user': '用户直接记录',
+                  'ticket': f"工单 #{row['source_ticket']}", 'observation': f"观察批次 #{row['source_batch']}"}[row['origin']]
+        state = ('已停用' if row['status'] == 'disabled' else
+                 '已过期' if row['expires_at'] is not None and row['expires_at'] <= now else '当前生效')
+        if history or row['id'] == number:
+            lines.append(f"#{row['id']}  {row['value']}".translate(TERMINAL_CONTROLS))
+            lines.append(f'  {when} · {origin} · {state}')
+        elif row is rows[0]:
+            lines.append(f'最早可查记录来自{origin}（{when}）。')
+    if not history and len(rows) > 1:
+        lines.append(f'可以说“查看记忆 #{number} 的历史”了解每次修改。')
+    return '\n'.join(lines)
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -112,11 +137,27 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         result = call('/daily-chat/memories/sharing', method='PUT', body=body)
         display('已开启个人记忆共享。可以随时说“关闭记忆共享”。' if result['sharing'] else '已关闭记忆共享。本机记忆仍保留。')
         return True
+    def show_history(number):
+        versions = call(f'/memories/{number}/personal-history')['items']
+        display(personal_history_text(versions, number, history=operation == 'history'))
+        return True
+
+    if operation in ('source', 'history') and target:
+        return show_history(int(target))
     now = datetime.now(timezone.utc).timestamp()
-    rows = [r for r in call('/memories?scope=global&status=confirmed')['items']
-            if r['category'] in ('user','feedback') and (r['expires_at'] is None or r['expires_at'] > now)]
+    browsing = operation in ('source', 'history')
+    query = '/memories?scope=global' + ('' if browsing else '&status=confirmed')
+    rows = [r for r in call(query)['items'] if r['category'] in ('user', 'feedback')
+            and (r['status'] in ('confirmed', 'disabled') if browsing else
+                 r['expires_at'] is None or r['expires_at'] > now)]
     def label(r):
-        return f"#{r['id']}  {r['value']}".translate(TERMINAL_CONTROLS)
+        suffix = ''
+        if browsing:
+            if r['status'] == 'disabled':
+                suffix = '（已停用）'
+            elif r['expires_at'] is not None and r['expires_at'] <= now:
+                suffix = '（已过期）'
+        return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
     if operation == 'list':
         display('本机已确认的个人记忆\n' + '\n'.join(map(label, rows)) if rows else '还没有生效的个人记忆。')
         return True
@@ -124,11 +165,12 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     if not rows:
         display('没有找到对应的个人记忆。可以说“查看个人记忆”，再按编号操作，例如“停用记忆 #2”。')
         return True
-    if operation == 'source':
-        row = rows[0]
-        display(label(row) + ' · ' + (f"观察批次 #{row['source_batch']}" if row['source_batch'] else
-                f"工单 #{row['source_ticket']}" if row['source_ticket'] else '用户直接记录'))
-        return True
+    if operation in ('source', 'history'):
+        index = choose('想了解哪条个人记忆？', [label(r) for r in rows] + ['取消'], selected=0)
+        if index is None or index == len(rows):
+            display('已取消查看。')
+            return True
+        return show_history(rows[index]['id'])
     if operation == 'correct':
         change = remember_request('记住' + replacement)
         if not change or change['scope'] != 'global':

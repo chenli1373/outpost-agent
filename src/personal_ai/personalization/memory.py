@@ -44,6 +44,8 @@ class Memory:
                 CREATE UNIQUE INDEX IF NOT EXISTS ticket_memory_candidate_undeleted
                 ON memories(source_ticket, scope, key, value)
                 WHERE source_ticket IS NOT NULL AND replaced_id IS NULL AND status!='deleted';
+                CREATE INDEX IF NOT EXISTS memory_by_scope ON memories(scope,status,id);
+                CREATE INDEX IF NOT EXISTS memory_by_parent ON memories(replaced_id);
                 DROP INDEX IF EXISTS ticket_memory_candidate;
                 CREATE TABLE IF NOT EXISTS memory_deletion_audit (
                     id INTEGER PRIMARY KEY,
@@ -54,8 +56,15 @@ class Memory:
                     deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
-            if 'source_batch' not in {column['name'] for column in db.execute('PRAGMA table_info(memories)')}:
+            if {'source_batch', 'recorded_at'} <= {c['name'] for c in db.execute('PRAGMA table_info(memories)')}:
+                return
+            db.execute('BEGIN IMMEDIATE')
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(memories)')}
+            if 'source_batch' not in columns:
                 db.execute('ALTER TABLE memories ADD COLUMN source_batch INTEGER REFERENCES skill_observation_batches(id)')
+            if 'recorded_at' not in columns:
+                # 旧版没有记录时间，保留未知，不能用升级时间代替。
+                db.execute('ALTER TABLE memories ADD COLUMN recorded_at INTEGER')
 
     @staticmethod
     def project_scope(inbox, project_digest):
@@ -98,9 +107,10 @@ class Memory:
         next_id = db.execute("""SELECT COALESCE(MAX(id),0)+1 FROM (
             SELECT id FROM memories UNION ALL SELECT memory_id AS id FROM memory_deletion_audit
         )""").fetchone()[0]
-        return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch)
-            VALUES (?,?,?,?,?,?,?,?,?,?)""", (next_id, value.key, value.text, value.scope, canonical_memory_kind(value.kind), expiry,
-                                             status, source_ticket, replaced_id, source_batch)).lastrowid
+        recorded_at = int(datetime.now(timezone.utc).timestamp())
+        return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch,recorded_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (next_id, value.key, value.text, value.scope, canonical_memory_kind(value.kind), expiry,
+                                             status, source_ticket, replaced_id, source_batch, recorded_at)).lastrowid
 
     def propose(self, value: MemoryValue, source_ticket: int):
         with self.store.session() as db:
@@ -138,12 +148,18 @@ class Memory:
             else:
                 db.execute('DELETE FROM settings WHERE key=?', (key,))
 
-    def list(self):
+    def list(self, *, scope=None, status=None):
+        conditions, params = [], []
+        for column, value in (('scope', scope), ('status', status)):
+            if value is not None:
+                conditions.append(column + '=?')
+                params.append(value)
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
         with self.store.session() as db:
             return [dict(row) | {'category': canonical_memory_kind(row['kind']),
                                 'source': ('observation' if row['source_batch'] is not None else
                                              'user' if row['source_ticket'] is None else 'ticket')}
-                    for row in db.execute('SELECT * FROM memories ORDER BY id')]
+                    for row in db.execute('SELECT * FROM memories' + where + ' ORDER BY id', params)]
 
     def search(self, query='', *, scope=None, kind=None, status=None):
         """Search management history, including expired and disabled entries."""
@@ -152,16 +168,12 @@ class Memory:
             return []
         category = canonical_memory_kind(kind) if kind is not None else None
         rows = []
-        for item in self.list():
-            if scope is not None and item['scope'] != scope:
-                continue
+        for item in self.list(scope=scope, status=status):
             if category is not None and item['category'] != category:
                 continue
             if status is None and item['status'] == 'deleted':
                 continue
-            if status is not None and item['status'] != status:
-                continue
-            overlap = terms & search_terms(f"{item['key']} {item['value']}")
+            overlap = terms & search_terms(f"{item['key']} {item['value']}") if terms else set()
             if terms and not overlap:
                 continue
             item['match_terms'] = sorted(overlap)
@@ -170,15 +182,59 @@ class Memory:
             rows.sort(key=lambda row: (-len(row['match_terms']), row['id']))
         return rows
 
+    def personal_history(self, memory_id: int):
+        """Follow personal revisions in one snapshot, stopping at missing or hidden links."""
+        if not 0 < memory_id < 2**63:
+            return []
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            query = """SELECT id,key,value,status,recorded_at,expires_at,replaced_id,source_ticket,source_batch
+                       FROM memories WHERE scope='global' AND kind IN ('user','preference','feedback')
+                       AND status IN ('confirmed','disabled')"""
+            anchor = db.execute(query + ' AND id=?', (memory_id,)).fetchone()
+            if anchor is None:
+                return []
+            earlier, later = [], []
+            current = anchor
+            while current['replaced_id'] is not None and current['replaced_id'] < current['id']:
+                parent = db.execute(query + ' AND key=? AND id=?', (anchor['key'], current['replaced_id'])).fetchone()
+                if parent is None or parent['status'] != 'disabled':
+                    break
+                earlier.append(parent)
+                current = parent
+            current = anchor
+            while current['status'] == 'disabled':
+                children = db.execute(query + ' AND key=? AND replaced_id=? AND id>? LIMIT 2',
+                                      (anchor['key'], current['id'], current['id'])).fetchall()
+                if len(children) != 1:
+                    break
+                current = children[0]
+                later.append(current)
+            result = []
+            for row in [*reversed(earlier), anchor, *later]:
+                item = dict(row)
+                del item['key']
+                parent_id = item.pop('replaced_id')
+                item['origin'] = ('correction' if result else 'unknown' if parent_id is not None else
+                                  'observation' if item['source_batch'] is not None else
+                                  'ticket' if item['source_ticket'] is not None else 'user')
+                if item['origin'] in ('unknown', 'correction'):
+                    item['source_ticket'] = item['source_batch'] = None
+                result.append(item)
+            return result
+
     def status(self, *, scope=None):
-        rows = [row for row in self.list() if scope is None or row['scope'] == scope]
+        query = 'SELECT status, kind, count(*) AS total FROM memories'
+        with self.store.session() as db:
+            rows = db.execute(query + (' WHERE scope=?' if scope is not None else '') + ' GROUP BY status,kind',
+                              (scope,) if scope is not None else ()).fetchall()
         counts = {state: 0 for state in ('candidate', 'confirmed', 'disabled', 'deleted')}
         categories = {kind: 0 for kind in ('user', 'feedback', 'project', 'reference', 'legacy')}
         for row in rows:
-            counts[row['status']] = counts.get(row['status'], 0) + 1
-            category = row['category'] if row['category'] in categories else 'legacy'
-            categories[category] += 1
-        return {'total': len(rows), 'by_status': counts, 'by_category': categories}
+            counts[row['status']] = counts.get(row['status'], 0) + row['total']
+            category = canonical_memory_kind(row['kind'])
+            categories[category if category in categories else 'legacy'] += row['total']
+        return {'total': sum(counts.values()), 'by_status': counts, 'by_category': categories}
 
     def active_for(self, project_scope: str, now: datetime | None = None):
         now = int((now or datetime.now(timezone.utc)).timestamp())

@@ -5653,6 +5653,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         memory.set_sharing(inbox, model_id, policy.enabled)
         return {'sharing': policy.enabled}
 
+    @app.get('/memories/{memory_id}/personal-history')
+    async def personal_memory_history(memory_id: int):
+        return {'items': memory.personal_history(memory_id)}
+
     @app.post('/memories')
     async def remember(value: MemoryValue):
         return {'id': memory.remember(value)}

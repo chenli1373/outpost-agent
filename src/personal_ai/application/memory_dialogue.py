@@ -42,8 +42,14 @@ def intent(text):
     if match := re.fullmatch(r'(?:把|将)(?:我的)?(.{1,80}?)(?:改为|改成|更新为)(.{1,1600})', text):
         if re.search('记忆|偏好|习惯|称呼|昵称|叫法', match[1]):
             return 'correct', match[1].strip(), match[2].strip()
-    if match := re.fullmatch(r'(?:查看|看看)(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?来源', text):
+    if text in ('这条记忆是怎么来的', '这条记忆哪来的', '查看记忆来源'):
+        return 'source', '', ''
+    if text in ('查看记忆历史', '查看记忆修改历史', '看看记忆怎么改过'):
+        return 'history', '', ''
+    if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:来源|是怎么来的|哪来的)', text):
         return 'source', match[1], ''
+    if match := re.fullmatch(r'(?:查看|看看)?(?:个人)?记忆\s*[#＃]?\s*(\d+)\s*(?:的)?(?:历史|修改记录|怎么改过)', text):
+        return 'history', match[1], ''
 
 
 def candidates(rows, target):
