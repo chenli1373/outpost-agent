@@ -200,6 +200,17 @@ async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, so
     return store.get_repair(repair_id)
 
 
+def _proposes_protected_change(summary):
+    # Only exempt standalone prohibitions in a plan. Never infer patch safety from prose.
+    for clause in re.split(r'[。；;，,！!\n]', summary):
+        clause = clause.strip()
+        for phrase in PROTECTED_CHANGE_PHRASES:
+            if phrase in clause and not re.fullmatch(
+                    r'(?:不|不会|不得|禁止|无需|不允许|不应|不能)\s*' + re.escape(phrase), clause):
+                return True
+    return False
+
+
 def verify_runtime_harness_proposal(store, repair_id):
     """Run deterministic structural checks; this never claims the failure is fixed."""
     repair = store.get_repair(repair_id)
@@ -229,7 +240,7 @@ def verify_runtime_harness_proposal(store, repair_id):
         if patch_result is not None:
             errors = patch_result['errors']
             result.update(verification_kind='isolated_patch', boundary_verified=patch_result['ok'], patch=patch_result)
-        elif any(phrase in candidate['summary'] for phrase in PROTECTED_CHANGE_PHRASES):
+        elif _proposes_protected_change(candidate['summary']):
             errors = ['候选提出修改权限边界或其他受保护边界']
     result.update(verdict='fail' if errors else 'pass', errors=errors)
     with store.session() as db:
@@ -791,6 +802,11 @@ async def repair_review_format(store, scope, replay, checks, run, authorize, mod
                 baseline_record.update(status='valid_review_response', verdict=assessment.verdict,
                                        verdict_matches_expected=assessment.verdict == replay.expected_verdict,
                                        findings_count=len(assessment.findings), evidence_count=len(assessment.evidence))
+                matches = baseline_record['verdict_matches_expected']
+                baseline_record.update(
+                    outcome='no_change_needed' if matches else 'verdict_mismatch',
+                    explanation=('审核判断符合样例预期，返回格式正常，无需修复。' if matches else
+                                 '返回格式正常。' + _verdict_mismatch(replay.expected_verdict, assessment.verdict) + '。'))
                 authorize()
                 with store.session() as db:
                     store.record_repair_attempt(repair_id, baseline_record, db=db, count_attempt=False)
@@ -945,6 +961,23 @@ async def verify_review_format(store, scope, replay, checks, run, authorize, mod
     return store.get_repair(repair_id)
 
 
+def _review_failure_reason(row):
+    candidate = row['candidate']
+    if candidate['status'] == 'invalid_review_response':
+        return '审查结果的格式或证据引用不合要求，请核对返回内容和引用位置'
+    if candidate['status'] == 'unexpected_review_verdict':
+        return _verdict_mismatch(row.get('expected_verdict'), candidate.get('verdict'))
+    return '候选未通过校验，请核对回放记录'
+
+
+def _verdict_mismatch(expected, actual):
+    if expected == 'pass':
+        return '样例预期通过，但审查未放行，请核对退回依据和样例要求'
+    if actual == 'pass' and expected in ('revise', 'missing_evidence'):
+        return '样例预期拦截，但审查放行了，请核对遗漏的关键要求'
+    return '审查结论与预期不符，请区分缺少证据和内容有误'
+
+
 def review_format_readiness(store, scope, model, contract, baseline_id, repair_id, *, db=None):
     evidence = []
     historical_ids = []
@@ -957,7 +990,10 @@ def review_format_readiness(store, scope, model, contract, baseline_id, repair_i
     if not evidence:
         status, missing = 'awaiting_verification', '需要按当前审查配置完成独立回放'
     elif any(row['candidate']['status'] != 'passed' for _, row in evidence):
-        status, missing = 'verification_failed', '候选在独立样例中未通过结构或判定校验'
+        status = 'verification_failed'
+        reasons = dict.fromkeys(_review_failure_reason(row) for _, row in evidence
+                                if row['candidate']['status'] != 'passed')
+        missing = '候选在独立样例中未通过校验。' + '。'.join(reasons)
     elif not any(row['baseline']['status'] == 'invalid_review_response' for _, row in evidence):
         status, missing = 'improvement_unproven', '独立回放尚未证明候选修复了原提示的格式失败'
     else:

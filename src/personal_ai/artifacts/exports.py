@@ -142,7 +142,13 @@ def _score_template() -> dict:
 
 
 
-def _evaluation_comparison(evaluation):
+def _blocked_review_cases(cases):
+    return [case.get('case', number) for number, case in enumerate(cases, 1)
+            if all(case.get('reviews', {}).get(arm, {}).get('verdict') in {'revise', 'missing_evidence'}
+                   for arm in ('a', 'b'))]
+
+
+def _evaluation_comparison(evaluation, blocked_cases):
     cases, scores = evaluation.get('cases', ()), evaluation.get('scored', {})
     status = evaluation['status']
     if status == 'preflight_failed':
@@ -154,6 +160,11 @@ def _evaluation_comparison(evaluation):
         if evaluation.get('release_blocker') == 'holdout_material_conflict':
             return {'status': 'incomplete', 'release_blocker': 'holdout_material_conflict',
                     'reason': '留出材料与历史记录重复，评测已停止接收评分。'}
+        if blocked_cases:
+            return {'status': 'incomplete', 'release_blocker': 'independent_review_failed',
+                    'blocked_cases': blocked_cases,
+                    'reason': '这轮无法通过发布审核，无需为发布补评分。请先核对两份稿件被退回的原因，'
+                              '缺少材料就补充依据，内容有误就修正后重新评测。尚未完成全部人工评分，不判断哪份更好。'}
         return {'status': 'incomplete', 'reason': '尚未完成全部人工评分，不生成优劣或发布结论。'}
     metrics = ('professional_errors', 'substantive_rework', 'preference_edits')
     totals = {version: dict.fromkeys(metrics, 0) for version in ('baseline', 'candidate')}
@@ -195,6 +206,7 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
          **{arm: case.get('reviews', {}).get(arm, {}).get('verdict') for arm in ('a', 'b')}}
         for number, case in enumerate(cases, 1)
     ]
+    blocked_cases = _blocked_review_cases(cases)
     report = {'evaluation_id': evaluation_id, 'status': evaluation['status'],
               'preflight': {'started': bool(preflight or phases.get('preflight', {}).get('attempted_dispatches'))
                             if phases or preflight else None,
@@ -209,7 +221,7 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
               'scoring': {'submitted_cases': len(evaluation.get('scored', {})),
                           'total_cases': evaluation.get('total_cases', len(evaluation.get('cases', ()))),
                           'scores': evaluation.get('scored', {})},
-              'comparison': _evaluation_comparison(evaluation)}
+              'comparison': _evaluation_comparison(evaluation, blocked_cases)}
     # Report files are refreshed separately; artifacts and manually edited scores stay untouched.
     _write_atomic(output / 'evaluation-report.json', json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     def display(value):
@@ -246,10 +258,8 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
         for row in independent_reviews:
             a, b = (verdicts.get(row[arm], '未记录') for arm in ('a', 'b'))
             lines.append(f"| {row['case']} | {a} | {b} |")
-        both_failed = [str(row['case']) for row in independent_reviews
-                       if all(row[arm] in {'revise', 'missing_evidence'} for arm in ('a', 'b'))]
-        if both_failed:
-            case_numbers = '、'.join(both_failed)
+        if blocked_cases:
+            case_numbers = '、'.join(map(str, blocked_cases))
             lines += ['', f'- 案例 {case_numbers} 的 A、B 两侧均未通过独立审查。']
     comparison = report['comparison']
     lines += ['', '## 人工评分与发布门禁', '']
@@ -398,8 +408,12 @@ def _write_evaluation_packet(evaluation, output, score_prefix, cleanup, include_
     if (evaluation.get('manifest') or {}).get('real_holdouts') is False:
         lines.extend(['本轮供回归和诊断使用，尚缺正式验收所需的真实留出案例。', ''])
     scoring_blocked = (not identities_revealed and evaluation.get('release_blocker') == 'holdout_material_conflict')
+    optional_scoring = not identities_revealed and bool(_blocked_review_cases(cases))
     if scoring_blocked:
         lines.extend(['留出材料与历史记录重复，评测已停止接收评分。', ''])
+    elif optional_scoring:
+        lines.extend(['有案例的两份稿件都未通过独立审查，无需为发布补评分。'
+                      '请先查看[评测报告](evaluation-report.md)。评分文件保留供自愿对照。', ''])
     elif any(str(case['case']) not in scored for case in cases):
         checks = evaluation.get('required_checks')
         if (not package_comparison or not case_checks) and isinstance(checks, str) and checks.strip():
