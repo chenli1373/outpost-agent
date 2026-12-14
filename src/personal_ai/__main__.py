@@ -295,6 +295,7 @@ def main(argv=None):
     compare_package.add_argument('id', type=int)
     compare_package.add_argument('--allow-model-evaluation', action='store_true', required=True)
     compare_package.add_argument('--call-limit', type=int, required=True)
+    compare_package.add_argument('--stop-on-review-failure', action='store_true', help='对照相近任务时，同一题两份结果都未通过独审就停止后续案例')
     compare_package.add_argument('--include-adjacent', action='store_true', help='同时执行候选生成前冻结的相近问题，共享总额度')
     compare_package.add_argument('--include-holdouts', action='store_true', help='派发此前冻结的真实留出盲评材料')
     package_budget = sub.add_parser('installed-skill-revision-budget', help='为额度耗尽的修订登记新总额，执行须另行授权')
@@ -843,6 +844,8 @@ def main(argv=None):
                 parser.error('--call-limit 必须为正整数')
             method, path = 'POST', f'/skill-library/revisions/{args.id}/original-comparison'
             body = {'allow_model_evaluation': args.allow_model_evaluation, 'call_limit': args.call_limit}
+            if args.stop_on_review_failure:
+                body['stop_on_review_failure'] = True
             if args.include_adjacent:
                 body['include_adjacent'] = True
             if args.include_holdouts:

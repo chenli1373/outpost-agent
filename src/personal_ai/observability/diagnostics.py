@@ -479,6 +479,8 @@ def reason_code(error):
         return 'dispatch_budget_exhausted'
     if error and error.startswith('daily_dispatch_budget_exhausted（'):
         return 'daily_dispatch_budget_exhausted'
+    if error == '双侧独立审查均未通过，已停止后续对照':
+        return 'independent_review_failed'
     if error == '候选历史案例预检未通过':
         return 'candidate_preflight_failed'
     if error and error.startswith('Daily automatic model call limit reached;'):

@@ -381,7 +381,7 @@ class Evaluations:
                                  LEFT JOIN skill_observation_batches b
                                    ON b.id=json_extract(e.request,'$.observation_batch')
                                  WHERE json_extract(e.payload,'$.continued_by') IS NULL
-                                   AND (e.status IN ('failed','interrupted','not_run','budget_paused','preflight_failed')
+                                   AND (e.status IN ('failed','interrupted','not_run','budget_paused','preflight_failed','review_blocked')
                                      OR (e.status='cancelled' AND json_extract(e.request,'$.observation_batch') IS NOT NULL))
                                  AND NOT EXISTS (
                                      SELECT 1 FROM skill_observation_trials t
@@ -553,7 +553,7 @@ class Evaluations:
                       *, contexts, check_context, checks, budget, manifest=None, authorize_call=None,
                       resume_cases=False, runtime_preferences='', mcp_registry=None, review_model=None,
                       preflight=None, automatic=False, skill_packages=None, runtime_dialogues=None, replay_limits=None, total_call_limit=None, allow_artifact_revision=True, case_checks=None, authorize_in_transaction=None, script_replays=None, invocation_files=None, model_skills=None,
-                      model_skill_review_dialogue=0, model_skill_review_resources=0):
+                      model_skill_review_dialogue=0, model_skill_review_resources=0, stop_on_review_failure=False):
         shared_resources = set()
         if model_skill_review_resources:
             baseline_files = {item.path: item.content for item in skill_packages['baseline'].files}
@@ -1124,6 +1124,15 @@ class Evaluations:
             with self.store.session() as db:
                 db.execute("""UPDATE evaluations SET progress=?,payload=json_set(payload,'$.cases',json(?))
                               WHERE id=? AND progress<?""", (len(cases), json.dumps(cases), evaluation_id, len(cases)))
+                # 发布盲评或主动选择渐进对照时，仅在两侧最终审查都未通过时停止，不能凭单侧结果泄露身份。
+                if (versions and (stop_on_review_failure or (manifest or {}).get('real_holdouts') is True)
+                        and len(cases) < len(inputs) and blind_review_blocked_cases(cases[-1:])):
+                    changed = db.execute("""UPDATE evaluations SET status='review_blocked',
+                        error='双侧独立审查均未通过，已停止后续对照'
+                        WHERE id=? AND status='running'""", (evaluation_id,)).rowcount
+                    if not changed:
+                        raise StateConflict('评测状态已经变化')
+                    return
         payload = {'model': model_id, 'budget': {'calls_per_arm': calls_per_arm(inputs) if versions else 1, 'seconds_per_call': 180},
                    'tools': manifest['tools'] if manifest and 'tools' in manifest else [], 'rubric': manifest['rubric'] if manifest else RUBRIC, 'cases': cases,
                    'skill_digests': digests}
@@ -1164,13 +1173,17 @@ class Evaluations:
             usage = self.store.usage(db, 'evaluation', evaluation_id, reveal=complete,
                                      resumed_from=payload.get('resumed_from'))
             summary = self.summary(row, payload) | {'usage': usage}
+            if row['status'] == 'review_blocked':
+                request = json.loads(row['request'] or '{}')
+                if request.get('package_revision') and not request.get('include_holdouts'):
+                    summary['sample_only'] = True
             if row['status'] == 'running':
                 summary['active_stages'] = [dict(call) for call in db.execute('''
                     SELECT DISTINCT attempt AS "case",stage FROM model_calls
                     WHERE kind='evaluation' AND owner=? AND stop_reason='pending'
                     ORDER BY attempt,stage''', (evaluation_id,))]
             observation_cancelled = row['status'] == 'cancelled' and 'observation_batch' in json.loads(row['request'] or '{}')
-            if observation_cancelled or row['status'] in {'failed', 'interrupted', 'not_run', 'budget_paused', 'preflight_failed'}:
+            if observation_cancelled or row['status'] in {'failed', 'interrupted', 'not_run', 'budget_paused', 'preflight_failed', 'review_blocked'}:
                 summary['diagnostic'] = evaluation_diagnostic(db, evaluation_id, row['status'], row['error'])
             versions = payload.get('versions')
             manifest = payload.get('manifest')

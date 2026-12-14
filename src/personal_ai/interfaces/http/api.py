@@ -235,6 +235,7 @@ class InstalledSkillRevisionBudget(BaseModel):
 
 class InstalledSkillComparisonRun(BaseModel):
     model_config = {'extra': 'forbid'}
+    stop_on_review_failure: bool = Field(default=False, strict=True)
     include_adjacent: bool = Field(default=False, strict=True)
     include_holdouts: bool = Field(default=False, strict=True)
     allow_model_evaluation: Literal[True]
@@ -5223,7 +5224,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 action = f'用 evaluation {number} 查看诊断'
                 batch_id = evaluation['observation_batch']
                 project_option = ' --project-key 项目键' if evaluation['observation_project_key'] else ''
-                if evaluation['status'] == 'preflight_failed':
+                if evaluation['status'] == 'review_blocked':
+                    action += '。同一案例两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由，无需补评分'
+                    if batch_id is not None:
+                        action += f'。确认后可用 --source {name} reject-skill-batch {batch_id}{project_option} 关闭当前批次'
+                elif evaluation['status'] == 'preflight_failed':
                     if batch_id is not None:
                         action += (f'。查看预检意见，用 --source {name} reject-skill-batch {batch_id}{project_option}'
                                    ' 关闭当前批次，再提交包含该修正的明确反馈')
@@ -5945,7 +5950,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(502, str(error)) from error
             new_id = await asyncio.to_thread(package_comparisons.submit, number, inbox, selected_id,
                 budget, request['call_limit'], retry_of=evaluation_id, extra_calls=extra_calls,
-                include_adjacent=request.get('include_adjacent', False), include_holdouts=request.get('include_holdouts', False))
+                include_adjacent=request.get('include_adjacent', False), include_holdouts=request.get('include_holdouts', False),
+                stop_on_review_failure=request.get('stop_on_review_failure', False))
             wake.set()
             return {'evaluation_id': new_id, 'status': evaluations.get(new_id)['status'], 'published': False}
         if metadata['scope'] != str(inbox) or metadata['model'] != model_id:
@@ -6041,7 +6047,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/skill-library/revisions/{number}/original-comparison', status_code=202)
     async def compare_installed_skill_original(number: int, request: InstalledSkillComparisonRun, inbox: Inbox):
         receipt = await asyncio.to_thread(package_comparisons.published_comparison, number, inbox,
-                                         request.call_limit, include_adjacent=request.include_adjacent, include_holdouts=request.include_holdouts)
+                                         request.call_limit, include_adjacent=request.include_adjacent, include_holdouts=request.include_holdouts,
+            stop_on_review_failure=request.stop_on_review_failure)
         if receipt is not None:
             return receipt
         selection = package_candidates.baseline(number)['inputs']['model_selection']
@@ -6055,7 +6062,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         except WorkerError as error:
             raise HTTPException(502, str(error)) from error
         evaluation = await asyncio.to_thread(package_comparisons.submit, number, inbox, selected_id,
-            budget, request.call_limit, include_adjacent=request.include_adjacent, include_holdouts=request.include_holdouts)
+            budget, request.call_limit, include_adjacent=request.include_adjacent, include_holdouts=request.include_holdouts,
+            stop_on_review_failure=request.stop_on_review_failure)
         wake.set()
         return {'evaluation_id': evaluation, 'status': evaluations.get(evaluation)['status'],
                 'purpose': 'package_comparison' if request.include_adjacent else 'original_package_comparison',

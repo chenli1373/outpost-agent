@@ -13,6 +13,8 @@ def _status(row, payload):
         if len(cases) > row['scored']:
             return 'tested', '对照已完成，评分尚未结束。'
         return 'tested', '对照已完成，发布情况需另行核对。'
+    if status == 'review_blocked':
+        return 'blocked', '同一例的两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由，无需补评分。'
     if status == 'budget_paused':
         return 'blocked', '额度不足，评测已暂停。继续前请核对剩余额度。'
     if status == 'cancelled':
@@ -40,6 +42,8 @@ def evaluations(db, store, limit):
         total = payload.get('total_cases', len(payload.get('cases', ())))
         done = total if row['status'] == 'succeeded' else row['progress']
         details = [f'已完成 {done}/{total} 例'] if total else []
+        if row['status'] == 'review_blocked' and total > done:
+            details.append(f'剩余 {total-done} 例未执行')
         if state in ('blocked', 'stopped') and row['status'] != 'succeeded':
             checkpoint = payload.get('_checkpoint', {}).get(str(done), {})
             if any('artifact' in arm for arm in checkpoint.get('arms', {}).values()):

@@ -151,6 +151,10 @@ def _blocked_review_cases(cases):
 def _evaluation_comparison(evaluation, blocked_cases):
     cases, scores = evaluation.get('cases', ()), evaluation.get('scored', {})
     status = evaluation['status']
+    if status == 'review_blocked':
+        return {'status': 'incomplete', 'release_blocker': 'independent_review_failed',
+                'blocked_cases': blocked_cases,
+                'reason': '同一案例两份结果都未通过独立审查，已停止后续对照。无需补评分，请先核对材料和退回理由。'}
     if status == 'preflight_failed':
         return {'status': 'incomplete', 'reason': '预检未通过，正式盲评未启动。'}
     if status != 'succeeded':
@@ -222,18 +226,27 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
                           'total_cases': evaluation.get('total_cases', len(evaluation.get('cases', ()))),
                           'scores': evaluation.get('scored', {})},
               'comparison': _evaluation_comparison(evaluation, blocked_cases)}
+    if evaluation['status'] == 'review_blocked':
+        completed = evaluation.get('completed_cases', len(cases))
+        total = evaluation.get('total_cases')
+        if isinstance(total, int) and total >= completed:
+            report['formal_evaluation'].update(completed_cases=completed, skipped_cases=total-completed)
     # Report files are refreshed separately; artifacts and manually edited scores stay untouched.
     _write_atomic(output / 'evaluation-report.json', json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     def display(value):
         return '未记录' if value is None else str(value)
     def started(value):
         return '未记录' if value is None else '已启动' if value else '未启动'
+    phase_label = '样稿对照' if evaluation.get('sample_only') else '正式盲评'
+    scoring_line = f"- 人工评分：{report['scoring']['submitted_cases']}/{report['scoring']['total_cases']} 案例"
+    if 'skipped_cases' in report['formal_evaluation']:
+        scoring_line = f'- 已完成 {completed}/{total} 例对照，剩余 {total-completed} 例未执行。本轮已停止，无需补评分。'
     lines = [f'# 评测 {evaluation_id} 对照报告', '',
              f"- 评测状态：`{report['status']}`",
-             f"- 人工评分：{report['scoring']['submitted_cases']}/{report['scoring']['total_cases']} 案例",
+             scoring_line,
              f"- 预检：{started(report['preflight']['started'])}",
              f"- 预检结论：{preflight['verdict'] if preflight else '未记录'}",
-             f"- 正式盲评：{started(report['formal_evaluation']['started'])}",
+             f"- {phase_label}：{started(report['formal_evaluation']['started'])}",
              f"- 正式派发的运行记录数（含续跑）：{display(usage.get('formal_started_runs'))}",
              '- 已报告 Token 为已知用量小计；有未报告或部分报告时，不能当作完整消耗。', '',
              '## 模型用量', '',
@@ -241,7 +254,7 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
              '| --- | ---: | ---: | ---: | ---: | ---: |']
     keys = ('attempted_dispatches', 'reported_tokens', 'unreported_dispatches',
             'partially_reported_dispatches', 'elapsed_call_seconds')
-    for label, item in (('预检', phases.get('preflight', {})), ('正式盲评', phases.get('formal', {})),
+    for label, item in (('预检', phases.get('preflight', {})), (phase_label, phases.get('formal', {})),
                         ('累计', usage)):
         lines.append('| ' + label + ' | ' + ' | '.join(display(item.get(key)) for key in keys) + ' |')
     if preflight and preflight.get('findings'):

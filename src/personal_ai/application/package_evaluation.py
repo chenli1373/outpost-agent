@@ -346,7 +346,7 @@ class PackageComparisons:
                            **({'context_chars_limit': limits['context_chars_limit']}
                               if model_skills is None and limits['context_chars_limit'] is not None else {})}}
 
-    def submit(self, number, scope, model_id, budget, call_limit, *, retry_of=None, extra_calls=0, include_adjacent=False, include_holdouts=False, authorize=None):
+    def submit(self, number, scope, model_id, budget, call_limit, *, retry_of=None, extra_calls=0, include_adjacent=False, include_holdouts=False, stop_on_review_failure=False, authorize=None):
         snapshot = self.snapshot(number, include_adjacent=include_adjacent, include_holdouts=include_holdouts)
         request = {'package_revision': number, 'scope': str(scope), 'model': model_id, 'versions': snapshot['versions'], 'signature': snapshot['signature'],
                    'budget': vars(budget), 'call_limit': call_limit}
@@ -354,6 +354,10 @@ class PackageComparisons:
             request['include_adjacent'] = True
         if include_holdouts:
             request['include_holdouts'] = True
+        if stop_on_review_failure:
+            if not include_adjacent:
+                raise StateConflict('提前停止需要同时选择相近任务对照')
+            request['stop_on_review_failure'] = True
         request_digest = _digest(request)
         candidate_digest = snapshot['packages']['candidate'].digest
         with self.store.session() as db:
@@ -448,6 +452,16 @@ class PackageComparisons:
                               'current_candidate': link['digest'] == current['candidate_digest'],
                               'candidate_compliance': 'unknown', 'rework_reduction_proven': False,
                               'publication_authorized': False}
+                if row['status'] == 'review_blocked' and payload.get('cases'):
+                    frozen = json.loads(row['request'] or '{}')
+                    if (_digest(frozen) == link['request_digest'] and frozen.get('stop_on_review_failure')
+                            and not frozen.get('include_holdouts')):
+                        reviews = payload['cases'][-1].get('reviews', {})
+                        if all(reviews.get(side, {}).get('verdict') == 'missing_evidence' for side in ('a', 'b')):
+                            assessment['missing_evidence'] = True
+                            assessment['review_notes'] = list(dict.fromkeys(
+                                ' '.join(note.split())[:180] for side in ('a', 'b')
+                                for note in reviews[side].get('findings', [])[:1] if isinstance(note, str)))
                 if row['status'] == 'succeeded':
                     if request is None:
                         assessment['status'] = 'evidence_unavailable'
@@ -522,7 +536,7 @@ class PackageComparisons:
                     'active_version': binding['version'] if binding else None,
                     'diff': evidence['diff'], 'assessment': evidence['assessment'], 'samples': samples}
 
-    def published_comparison(self, number, scope, call_limit, *, include_adjacent=False, include_holdouts=False):
+    def published_comparison(self, number, scope, call_limit, *, include_adjacent=False, include_holdouts=False, stop_on_review_failure=False):
         """已发布请求的只读回执；不重放评测或回滚后的版本切换。"""
         with self.store.session() as db:
             release = db.execute('SELECT evaluation FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()
@@ -531,6 +545,7 @@ class PackageComparisons:
             evaluation = self.evaluations.read(db, release['evaluation'])
             request = json.loads(evaluation['payload'])['package_comparison_request']
             if (request['scope'] != str(scope) or request['call_limit'] != call_limit
+                    or request.get('stop_on_review_failure', False) != stop_on_review_failure
                     or request.get('include_adjacent', False) != include_adjacent
                     or request.get('include_holdouts', False) != include_holdouts):
                 raise StateConflict('已发布修订的原对照条件已冻结，请查询原评测，不另建对照')
@@ -817,7 +832,8 @@ class PackageComparisons:
                 raise DispatchBudgetReached('dispatch_budget_exhausted', 'Skill package comparison cycle')
 
         evaluation = self.submit(number, request['scope'], request['model'], ContextBudget(**request['budget']),
-            request['call_limit'], include_adjacent=request.get('include_adjacent', False), authorize=authorize)
+            request['call_limit'], include_adjacent=request.get('include_adjacent', False),
+            stop_on_review_failure=request.get('stop_on_review_failure', False), authorize=authorize)
         with self.store.session() as db:
             db.execute('UPDATE skill_package_sample_repairs SET next_evaluation=? WHERE candidate=? AND attempt=?',
                        (evaluation, number, row['attempt']))
@@ -920,6 +936,7 @@ class PackageComparisons:
                                             for split in snapshot['splits'][1:])],
                 'tools': tools},
             runtime_dialogues=snapshot['case_dialogues'], skill_packages=packages, replay_limits=snapshot['limits'],
+            stop_on_review_failure=request.get('stop_on_review_failure', False),
             total_call_limit=request['call_limit'], automatic=True, resume_cases=True, allow_artifact_revision=False,
             script_replays=snapshot['script_replays'], invocation_files=snapshot['invocation_files'] or None,
             model_skills=snapshot['model_skills'],

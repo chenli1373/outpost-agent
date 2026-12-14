@@ -84,7 +84,14 @@ def comparison_text(detail):
               'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
     for number, result in detail.get('comparison_assessments', {}).items():
         title = '当前方案' if result['current_candidate'] else '旧方案'
-        lines.append(f"{title}对照 #{number} · " + labels.get(result['status'], '对照依据有待核对。'))
+        reason = labels.get(result['status'], '对照依据有待核对。')
+        if result.get('evaluation_status') == 'review_blocked':
+            reason = '同一题两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由。'
+        lines.append(f"{title}对照 #{number} · " + reason)
+        if result.get('missing_evidence'):
+            from .terminal import TERMINAL_CONTROLS
+            lines.append('  两份结果都缺少可核实的资料。请先补齐依据，无需评分。')
+            lines.extend('  审查意见 · ' + note.translate(TERMINAL_CONTROLS) for note in result.get('review_notes', ()))
         if 'metrics' not in result:
             continue
         changes = {'improved': '原方法被退回，新方法通过', 'regressed': '原方法通过，新方法被退回',
