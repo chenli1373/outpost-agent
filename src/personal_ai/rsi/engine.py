@@ -111,3 +111,29 @@ def snapshot(store, *, pending=False, limit=8):
             total += count
             items.extend(results)
     return {'total': total, 'items': items}
+
+
+def task_progress_text(db, task_id, query):
+    """只返回指定任务的固定状态文案，避免暴露跨任务的反思、编号和统计。"""
+    if query not in ('all', 'pending'):
+        return '微信只显示当前任务的技能改进进度。项目经验和审核统计请在电脑上查看。'
+    if task_id is None:
+        return '请先切换到要查看的任务会话，再问“你最近优化了什么？”。说“有哪些会话”可以查看列表。'
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_revision_controls'").fetchone():
+        return '当前会话还没有可查看的技能改进记录。'
+    rows = db.execute(_SOURCES['package'] + ''' AND r.candidate IN (
+        SELECT id FROM skill_package_candidates WHERE json_extract(inputs,'$.origin.task_id')=?)
+        ORDER BY r.candidate DESC''', (task_id,))
+    messages = []
+    for row in rows:
+        state, message = progress(row)
+        if query == 'pending' and state != 'attention':
+            continue
+        if row['status'] == 'reviewed' and not row['released'] and row['outcome'] == 'pass':
+            message = '审查通过，尚未发布。请在电脑上核对效果。'
+        messages.append(message)
+        if len(messages) == 5:
+            break
+    if not messages:
+        return '当前会话没有等你确认的技能改进。' if query == 'pending' else '当前会话还没有可查看的技能改进记录。'
+    return '当前会话的技能改进（最近在前）\n' + '\n'.join('• ' + message for message in messages)

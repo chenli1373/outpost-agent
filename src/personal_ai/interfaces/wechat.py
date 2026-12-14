@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from . import wechat_inbox
 from ..domain.questions import model_question
+from ..rsi.queries import progress_query
+from ..rsi.engine import task_progress_text
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
@@ -479,6 +481,14 @@ class WeChatConnector:
                     db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?',
                                ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
+                if query := progress_query(item['text']):
+                    task = db.execute("""SELECT w.task_id FROM wechat_private_sessions w
+                        JOIN runtime_tasks t ON t.id=w.task_id
+                        WHERE w.generation=? AND w.selection=? AND t.session_archived=0
+                        AND t.session_deleted_at IS NULL""", (item['generation'], item['selection'])).fetchone()
+                    message = task_progress_text(db, task[0] if task else None, query)
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                    return WeChatReceipt(event.message_id, 'notice')
             if not event.transcribed and self._approval_control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
             resume = None if event.transcribed else self._web_resume(db, item)
@@ -847,7 +857,7 @@ class WeChatConnector:
         if command in {'/help', '微信帮助', '怎么用微信版', '微信里能做什么', '微信上能做什么', '微信能做什么'}:
             message = ('在这个私聊里可以直接提问。也可以说：\n'
                        '• 微信状态 / 有哪些会话 / 新建一个会话 / 回到总会话\n'
-                       '• 查看待审批 / 打开主动聊天\n'
+                       '• 你最近优化了什么 / 哪些改进还在等我确认\n• 查看待审批 / 打开主动聊天\n'
                        '• 发来图片或文件后，说「把 文件名 发给我」取回附件\n'
                        '• 开启微信语音识别 / 朗读上一条回复\n'
                        '• 试用原生工具进度 / 恢复文字工具进度\n'

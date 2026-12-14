@@ -1,0 +1,23 @@
+"""本机与微信共用的完整查询句识别，不授予任何读取权限。"""
+import re
+
+
+def progress_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    if re.fullmatch(r'(?:你)?(?:最近|这几天|现在)?(?:又|都)?(?:学会了?|学到了?|改进了?|优化了?)(?:哪些新东西|哪些地方|什么|啥)(?:了|啊|吗|呢)?', text) and text.startswith(('你', '最近', '这几天')):
+        return 'all'
+    if text in ('/rsi', '/rsi待确认'):
+        return 'pending' if text.endswith('待确认') else 'all'
+    text = re.sub(r'^(?:请问|请|麻烦你)?(?:帮我)?(?:看看|查一下|看一下|查看|查询|说说)?', '', text)
+    if text == '/rsi经验' or re.fullmatch(
+            r'(?:你|你在)?(?:这个项目|本项目|当前项目|这里)(?:里|中)?(?:最近)?(?:学到了?什么|积累了什么经验|有哪些经验|的优化经验)', text):
+        return 'experience'
+    if text == '/rsi审核' or re.fullmatch(
+            r'(?:你的|你|最近|近七天|近7天|这几天|目前|本机)?(?:自我优化的?)?(?:审核|审查)(?:结果统计|统计|质量|情况|通过了多少|有多少分歧)(?:怎么样|如何|呢)?', text):
+        return 'recent_quality' if text.startswith(('最近', '近七天', '近7天', '这几天')) else 'quality'
+    if re.fullmatch(r'(?:最近)?(?:哪些|有没有|有什么)(?:自我)?(?:改进|优化)(?:还)?(?:在等我|需要我|要我|等我|待)(?:确认|处理|决定)(?:的|吗|呢)?', text):
+        return 'pending'
+    if re.fullmatch(r'(?:你|你自己|系统)?(?:最近|这几天|现在|目前)?(?:自我优化|自我改进|自动优化)(?:的)?(?:进度|记录|状态|怎么样了?|进行到哪(?:了|一步了?|里了?)|到哪了)?(?:呢|呀|啊)?', text) or re.fullmatch(
+            r'你(?:最近|这几天)(?:自己)?(?:学到了?|优化了|改进了)(?:什么|啥|哪些地方)', text):
+        return 'all'
+    return None
