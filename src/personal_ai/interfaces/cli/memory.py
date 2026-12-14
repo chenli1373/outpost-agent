@@ -256,7 +256,8 @@ def _memory_menu(choose):
         ('谁能看到我的记忆', [('当前聊天模型', 'profile', 'model'), ('微信', 'profile', 'wechat')]),
         ('修改、停用或删除', [('修改一条记忆', 'edit', ''), ('停用，保留历史', 'forget', ''),
                        ('删除，先查看影响', 'delete', '')]),
-        ('项目学到了什么', [('查看项目经验', 'learning', '')]),
+        ('项目学到了什么', [('查看项目经验', 'learning', ''), ('查看项目偏好', 'project_list', ''),
+                      ('停用项目偏好', 'project_stop', '')]),
     ]
     while True:
         group = choose('管理记忆', [title for title, _ in groups] + ['返回对话'], selected=0)
@@ -361,6 +362,44 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         else:
             display('当前对话里没有可复述的上一条回复。')
         return True
+    if operation in ('project_list', 'project_stop'):
+        if not project_key:
+            display('请先打开对应的项目，再说“查看项目记忆”。')
+            return True
+        items = call('/daily-chat/memories/project?' + urlencode({'project_key': project_key}))['items']
+        now = datetime.now(timezone.utc).timestamp()
+        labels = []
+        numbers = []
+        for item in reversed(items):
+            if target and target != str(item['id']):
+                continue
+            if item['status'] == 'disabled':
+                status = '已停用'
+            elif item['expires_at'] is not None and item['expires_at'] <= now:
+                status = '已过期'
+            elif not item['available']:
+                status = '暂不使用，依据或适用条件有变化'
+            else:
+                status = '可用'
+            if operation == 'project_stop' and status in ('已过期', '已停用'):
+                continue
+            labels.append(f"#{item['id']} · {status} · {item['origin']} · {item['value']}".translate(TERMINAL_CONTROLS))
+            numbers.append(item['id'])
+        if not labels:
+            display('当前项目没有符合条件的偏好。可以说“查看记忆建议”核对待确认的做法。')
+        elif operation == 'project_list':
+            display('当前项目的偏好 · 实际使用还需要相应的共享授权。')
+            for label in labels:
+                display(label)
+            display('想停止使用某条偏好，可以说“停用项目偏好”。')
+        else:
+            index = choose('只停用当前项目里的哪一条？', labels + ['取消，保留原样'], selected=len(labels))
+            if index in range(len(labels)):
+                call(f'/memories/{numbers[index]}/disable', method='POST')
+                display('已停用这条项目偏好。其他项目和全局偏好保持不变。')
+            else:
+                display('项目偏好没有变化。')
+        return True
     if operation == 'suggestions':
         query = '?' + urlencode({'project_key': project_key}) if project_key else ''
         report = call('/daily-chat/memories/suggestions' + query)
@@ -402,7 +441,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                     return True
             result = call('/daily-chat/work-patterns/confirm', method='POST',
                           body=dict(project_key=project_key, revision=group['revision'], rule=rule))
-            display(f"已在当前项目保存记忆 #{result['id']}。共享设置保持不变。")
+            display(f"已在当前项目保存记忆 #{result['id']}。共享设置保持不变。可以说“查看项目记忆”。")
             return True
         choice = choose('这条建议符合你的习惯吗？', ['确认记住', '不采用这条建议', '以后再说'],
                         selected=2, details=[options[selected]])

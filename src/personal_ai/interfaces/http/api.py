@@ -5753,6 +5753,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         finally:
             wake.set()
 
+    @app.get('/daily-chat/memories/project')
+    def project_preferences(inbox: Inbox, project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        scope = memory.project_scope(inbox, sha256(project_key.encode()).hexdigest())
+        available = {row['id'] for row in memory.active_for(scope, include_global=False)}
+        items = []
+        for row in memory.list(scope=scope):
+            if row['category'] not in ('user', 'feedback') or row['status'] not in ('confirmed', 'disabled'):
+                continue
+            origin = '已验收工作' if row['key'].startswith('work_method_') else {
+                'observation': '项目经验', 'ticket': '任务反馈', 'user': '你直接提出的要求'}[row['source']]
+            item = {key: row[key] for key in ('id', 'status', 'value', 'expires_at')}
+            items.append(dict(item, available=row['id'] in available, origin=origin))
+        return {'items': items}
+
     @app.get('/daily-chat/memories/suggestions')
     def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S')):
         scopes = [('全局', 'global'), ('微信专用', 'channel:wechat')]
