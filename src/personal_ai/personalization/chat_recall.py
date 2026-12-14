@@ -10,7 +10,8 @@ from .retrieval import search_terms
 _CORE = re.compile(r'叫我|称呼|昵称|喊我|叫法|回复|回答|语气|简短|简洁|分点|先给结论|措辞|(?:交流|沟通|默认|对话)语言|(?:用|使用)(?:中文|英文|汉语|英语)|不得|禁止|不要|必须|不能|只允许|不接受')
 _TOPICS = (
     r'爱好|喜欢|兴趣|热爱|偏爱', r'职业|从事|专业|工作领域|研究方向|擅长',
-    r'作息|起床|睡觉|休息|工作日|周末|时区', r'长期|目标|志向|理想',
+    r'起床|早起', r'睡觉|入睡|就寝|睡下', r'休息', r'工作日', r'周末|双休日|周六周日|星期六星期日', r'时区',
+    r'长期|目标|志向|理想',
     r'比较|对比|区别|差异|异同|优缺点|优劣|利弊', r'总结|概括|摘要|提炼|归纳|要点',
     r'翻译|翻成|译成|译为|译文', r'润色|改写|改稿|修改措辞', r'讲解|解释|说明原理|通俗易懂',
     r'姓名|名字|叫什么', r'单位|度量衡', FILE_FORMAT,
@@ -45,10 +46,13 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
     query = _normalize(query)
-    terms = search_terms(query) - _NOISE
+    # 避免将‘几点开会’和‘八点开门’中跨词的‘点开’视作相关证据。
+    terms = search_terms(query.replace('几点', ' ')) - _NOISE
     identifiers = {token for token in _IDENTIFIER.findall(query) if len(token) >= 2}
     greeting = bool(_GREETING.fullmatch(query))
     topics = [pattern for pattern in _TOPICS if re.search(pattern, query)]
+    if '作息' in query:
+        topics.append(r'作息|起床|早起|睡觉|入睡|就寝|睡下')
     cutoff = time.time() - 90 * 86400
     ranked = []
     strongest = 0
