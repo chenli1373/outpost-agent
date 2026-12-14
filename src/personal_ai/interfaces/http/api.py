@@ -2248,10 +2248,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/runtime/doctor')
     async def runtime_doctor(
+        storage: bool = False,
         project_key: Annotated[str | None, Query(max_length=512)] = None,
         task_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     ):
-        result = await asyncio.to_thread(doctor, state)
+        result = await asyncio.to_thread(doctor, state, storage=storage)
         result.update(await runtime_skill_diagnostics(project_key, task_id))
         confirmed = result['confirmed']
         confirmed['runtime_enabled'] = runtime_service is not None

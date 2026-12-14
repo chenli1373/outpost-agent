@@ -1753,7 +1753,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     fields.extend((message, None) for message in runtime_status_guidance(snapshot))
             elif tab == STORAGE_TAB:
                 try:
-                    fields = storage_fields(call_api('/runtime/doctor')['confirmed'].get('database', {}))
+                    fields = storage_fields(call_api('/runtime/doctor?storage=true')['confirmed'].get('database', {}))
                 except _LOOKUP_ERRORS:
                     fields = [('本机存储', '暂时无法检查，请稍后再试。')]
             elif tab == PERMISSIONS_TAB:

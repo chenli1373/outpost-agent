@@ -203,6 +203,19 @@ def storage_fields(report):
     if report.get('status') != 'readable':
         return [('本机存储', '暂时无法检查，请保留原始文件。')]
     fields = [('主库', f"{report['size_bytes'] / 1024**2:.1f} MB，含聊天和任务，不含附件和备份")]
+    if details := report.get('storage'):
+        def size_text(size):
+            if size is None:
+                return '未能完整统计'
+            if size < 1024:
+                return f'{size} B'
+            if size < 1024**2:
+                return f'{size / 1024:.1f} KB'
+            return f'{size / 1024**2:.1f} MB'
+
+        for key, label in [('index_bytes', '其中索引'), ('wechat_image_bytes', '微信图片附件'),
+                           ('script_cache_bytes', '脚本环境缓存'), ('wiki_bytes', '知识库文件')]:
+            fields.append((label, size_text(details.get(key))))
     if 'free_bytes' in report:
         fields.append(('磁盘可用', f"{report['free_bytes'] / 1024**3:.1f} GB"))
     failure = report.get('last_backup_failure')
@@ -345,7 +358,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display('当前对话里没有可复述的上一条回复。')
         return True
     if operation == 'storage':
-        report = call('/runtime/doctor')['confirmed'].get('database', {})
+        report = call('/runtime/doctor?storage=true')['confirmed'].get('database', {})
         status = report.get('status')
         if status == 'readable':
             display('本机数据库可以读取，快速检查通过。')

@@ -551,7 +551,55 @@ def model_configuration_paths(state):
     return paths
 
 
-def doctor(state: Path, *, ticket=None, evaluation=None, migration=False):
+def _directory_size(state, *parts, limit=20000):
+    """Count local regular files only. Unknown is preferable to a partial total."""
+    seen = set()
+    total = 0
+
+    def scan(directory, remaining):
+        nonlocal total, limit
+        if not remaining:
+            raise OSError('directory nesting limit')
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                limit -= 1
+                if limit < 0:
+                    raise OSError('directory entry limit')
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    scan(entry.path, remaining - 1)
+                elif stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) not in seen:
+                    seen.add((info.st_dev, info.st_ino))
+                    total += info.st_size
+
+    try:
+        directory = state
+        for part in parts:
+            directory = directory / part
+            try:
+                if not stat.S_ISDIR(directory.lstat().st_mode):
+                    return None
+            except FileNotFoundError:
+                return 0
+        scan(directory, 48)
+    except OSError:
+        return None
+    return total
+
+
+def _storage_breakdown(state, db):
+    try:
+        index_bytes = db.execute("""SELECT coalesce(sum(pgsize), 0) FROM dbstat
+            WHERE aggregate = 1 AND (name = 'runtime_history_index' OR name IN
+                (SELECT name FROM sqlite_schema WHERE type = 'index'))""").fetchone()[0]
+    except sqlite3.Error:
+        index_bytes = None
+    return {'index_bytes': index_bytes, 'wechat_image_bytes': _directory_size(state, 'wechat', 'images'),
+            'script_cache_bytes': _directory_size(state, 'script-environments'),
+            'wiki_bytes': _directory_size(state, 'wiki')}
+
+
+def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storage=False):
     result = {'confirmed': {}, 'limitations': [
         '持有锁不能证明 HTTP 服务正在响应。',
         'Pi 静态检查不能验证凭据、网络连通性或模型调用是否成功。',
@@ -627,6 +675,8 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False):
                 if isinstance(value, dict):
                     names = ('created_at', 'reason') if key == 'last_backup_failure' else ('created_at', 'checked_at', 'size_bytes')
                     checks['database'][key] = {name: value.get(name) for name in names}
+            if storage:
+                checks['database']['storage'] = _storage_breakdown(state, db)
             if migration:
                 checks['database']['migration'] = migration_contract(db)
             if ticket is not None:
