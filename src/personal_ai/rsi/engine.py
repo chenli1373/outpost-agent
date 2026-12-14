@@ -1,6 +1,8 @@
 """从两层修订的原始记录生成只读快照。编号只在各自来源内有序。"""
 
+from ..domain.skill_repair import REPEATED_CANDIDATE
 from .evaluations import evaluations
+
 _LABELS = {
     'skill_candidate': '技能草稿', 'runtime_harness': '任务执行流程',
     'harness_review_format': '审核格式', 'harness_review_format_verification': '审核对照',
@@ -35,6 +37,8 @@ def progress(row):
     if status in ('revoked', 'superseded'):
         return 'stopped', '授权已撤回。' if status == 'revoked' else '已由新反馈接替。'
     if status in ('waiting', 'failed', 'interrupted'):
+        if reason == REPEATED_CANDIDATE:
+            return 'attention', REPEATED_CANDIDATE
         if reason in ('dispatch_budget_exhausted', 'daily_dispatch_budget_exhausted'):
             return 'blocked', '调用额度不足，已停止。请先核对可用额度。'
         if reason in ('service_interrupted', 'service_stopped') or status == 'interrupted':

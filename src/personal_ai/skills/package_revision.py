@@ -18,7 +18,7 @@ from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
 from ..rsi.reflection import saved_reflection
-from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, SKILL_REPAIR_MAX_ROUNDS
+from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, SKILL_REPAIR_MAX_ROUNDS
 from ..agents.skill_package import apply_package_patch, editable_documents
 from ..persistence.database import StateConflict, comparable_packet
 from ..runtime.skill_invocation import REPLAY_INVOCATION_FILE
@@ -395,8 +395,8 @@ class PackageCandidates:
                       'feedback': feedback, 'editable_paths': sorted(documents),
                       'presentation_only': presentation_only, 'coverage_review_enabled': True, 'coverage_review_version': 1,
                       'plan_execution_limit': execution_limit,
-                      'revision_guidance_version': 5,
-                      'plan_prompt_version': 8, 'review_prompt_version': 4,
+                      'revision_guidance_version': 6,
+                      'plan_prompt_version': 9, 'review_prompt_version': 4,
                       'replay_conditions': replay_conditions, 'replay_conditions_digest': replay_digest,
                       'validation_plan': plan, 'model_selection': json.loads(task['model_selection']) if task['model_selection'] else None,
                       'origin': {key: artifact[key] for key in ('task_id', 'session_id', 'attempt_id', 'kind', 'content')},
@@ -940,6 +940,8 @@ class PackageCandidates:
                         and self._plan_clarification(db, number)):
                     action = (f'用 {inspect} 查看规划需澄清的问题。明确范围后，用 revise-skill --installed '
                               f'--expected-revision {number} 对原任务和产物提交补充反馈。')
+                elif row['error'] == REPEATED_CANDIDATE:
+                    action = REPEATED_CANDIDATE
                 elif row['state'] == 'waiting' and row['error'] == 'output_limit':
                     diagnostic = package_output_diagnostic(db, number)
                     if diagnostic is not None:
@@ -1271,6 +1273,8 @@ class PackageCandidates:
             if row is not None:
                 if (row['model_selection'], row['call_limit']) != (serialized, call_limit):
                     raise StateConflict('原修订的模型与额度已冻结，不能重建或重置')
+                if row['error'] == REPEATED_CANDIDATE:
+                    raise StateConflict(REPEATED_CANDIDATE)
                 if row['state'] in ('queued', 'running') and bool(row['plan_only']) != plan_only:
                     raise StateConflict('当前修订已排队或执行，不能中途切换仅规划模式')
                 if row['state'] == 'planned' and plan_only:
@@ -1376,7 +1380,7 @@ class PackageCandidates:
                 return candidate.digest
             if db.execute('SELECT 1 FROM skill_package_candidate_history WHERE candidate=? AND digest=?',
                           (number, candidate.digest)).fetchone():
-                raise SkillPatchError('再次生成了已被退回的完整候选，请按审查问题修订')
+                raise StateConflict(REPEATED_CANDIDATE)
             db.executemany('INSERT INTO skill_package_candidate_files VALUES (?,?,?,?)',
                            [(number, item.path, item.content, item.digest) for item in candidate.files])
             db.execute('UPDATE skill_package_candidates SET candidate_digest=?,candidate_attempt=? WHERE id=?', (candidate.digest, attempt, number))
@@ -1431,7 +1435,15 @@ class PackageCandidates:
                        for row in db.execute('SELECT * FROM skill_package_candidate_history WHERE candidate=? ORDER BY attempt', (number,))]
             failures = {row['attempt']: json.loads(row['evidence']) for row in db.execute(
                 'SELECT attempt,evidence FROM skill_package_sample_repairs WHERE candidate=?', (number,))}
+            inputs = json.loads(db.execute('SELECT inputs FROM skill_package_candidates WHERE id=?',
+                                           (number,)).fetchone()[0]) if history else {}
             for item in history:
+                if inputs.get('revision_guidance_version', 0) >= 6:
+                    archived = {'id': number, 'candidate_attempt': item['attempt'],
+                                'candidate_digest': item['candidate_digest']}
+                    note = saved_reflection(db, archived, inputs).get('reflection')
+                    if note:
+                        item['prior_hypothesis'] = {key: note[key] for key in ('hypothesis', 'change', 'risk')}
                 if item['attempt'] in failures:
                     item['sample_failure'] = failures[item['attempt']]
             history.extend({'attempt': row['attempt'], 'no_change': 'covered_by_baseline',

@@ -470,6 +470,11 @@ async def plan_skill_validation(runner, baseline, feedback, rules, *, budget=Non
         payload['require_quoted_line_prefix_checks'] = True
         suffix += ('返回前核对每个场景。条件和引文均明确指定的固定行首文字，必须逐项填写 contains 检查。\n')
 
+    if package_prompt_version >= 9:
+        suffix += ('逐条检查 text_checks 的 text 能否在该场景引用的来源中原样找到。'
+                   '用户只描述样式、位置或符号名称时，把原要求完整写入 condition，'
+                   '不要自行转换成来源中没有的字符、示例或近义词作为匹配项。\n')
+
     def fit_catalog(references, hint):
         response_schema['$defs']['SkillRuleReference'] = {'type': 'string'}
         if not package_prompt_version:

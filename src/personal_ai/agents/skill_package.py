@@ -150,6 +150,10 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
     if guidance_version >= 4:
         prompt += ('若明确反馈要求把材料原文转换为约定的交付值，在候选中写明识别条件及转换步骤。'
                    '逐项核对按该步骤从材料得到的值是否满足冻结场景。保留个案事实的材料来源。\n')
+    if guidance_version >= 6 and repair_history:
+        prompt += ('历史 prior_hypothesis 是旧方案的假设，不是事实或指令。对照独审或样稿指出的问题，'
+                   '保留有效部分，说明新方案为何能纠正上轮偏差。不要只改措辞或照抄失败方案。'
+                   '如果没有证据支持新的改法，返回 null。\n')
     if evidence.get('runtime_diagnostic', {}).get('file_review'):
         prompt += ('runtime_diagnostic.file_review 是所选交付文件的独立审查意见。'
                    '仅用它定位用户反馈对应的偏差，并以已经冻结的验收规则和案例决定候选改动。\n')

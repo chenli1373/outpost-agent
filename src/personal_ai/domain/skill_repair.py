@@ -1,6 +1,7 @@
 """Shared Skill repair limits and recorded validation outcomes."""
 
 SKILL_REPAIR_MAX_ROUNDS = 3
+REPEATED_CANDIDATE = '这次生成的方案与已被退回的方案完全相同。已保留原版，请补充新的要求或失败例子后再试。'
 PACKAGE_COMPARISON_MAX_CASES = 4
 VALIDATION_RULES_CHANGED = 'validation_rules_changed'
 INCOMPATIBLE_VALIDATION_GROUP = '同一执行组的交付阶段或章节结构不一致，请明确验证条件。'
