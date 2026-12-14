@@ -1297,11 +1297,8 @@ class Store:
                                    for row in json.loads(prior['observation_snapshot']))
         return False, previous_inputs
 
-    def refresh_observation_batch(self, db, scope, task_type, project_digest=''):
-        batch_key = (scope, project_digest, task_type)
-        active, previous_inputs = self._observation_batch_history(db, batch_key)
-        if active:
-            return
+    def _observation_groups(self, db, scope, task_type, project_digest):
+        """Use identical grouping and input deduplication for progress and promotion."""
         eligibility = self._observation_eligibility(project_digest, db=db)
         rows = db.execute(f"""SELECT o.id,o.ticket_id,o.runtime_task_id,o.input_digest,o.accepted,o.skill_version,o.steps,o.evidence
             FROM skill_observations o
@@ -1316,7 +1313,6 @@ class Store:
                    core_steps or ('execution', 'review'))
             shapes.setdefault(key, {}).setdefault(row['skill_version'], []).append(row)
             input_keys[row['id']] = self._observation_input_key(db, row)
-        evidence = []
         for versions in shapes.values():
             for head in versions:
                 lineage = self.observation_skill_chain(db, head)
@@ -1325,11 +1321,20 @@ class Store:
                 inputs = {}
                 for row in matches:
                     inputs.setdefault(input_keys[row['id']], row)
-                if (len(inputs) >= 3 and sum(row['accepted'] for row in inputs.values()) >= 2
-                        and set(inputs) - previous_inputs):
-                    rank = (max(row['id'] for row in inputs.values()), len(inputs))
-                    if not evidence or rank > (max(row['id'] for row in evidence), len(evidence)):
-                        evidence = list(inputs.values())
+                yield inputs, len(matches) - len(inputs)
+
+    def refresh_observation_batch(self, db, scope, task_type, project_digest=''):
+        batch_key = (scope, project_digest, task_type)
+        active, previous_inputs = self._observation_batch_history(db, batch_key)
+        if active:
+            return
+        evidence = []
+        for inputs, _ in self._observation_groups(db, scope, task_type, project_digest):
+            if (len(inputs) >= 3 and sum(row['accepted'] for row in inputs.values()) >= 2
+                    and set(inputs) - previous_inputs):
+                rank = (max(row['id'] for row in inputs.values()), len(inputs))
+                if not evidence or rank > (max(row['id'] for row in evidence), len(evidence)):
+                    evidence = list(inputs.values())
         if not evidence:
             db.execute("""DELETE FROM skill_observation_batches WHERE scope=? AND project_key=?
                           AND task_type=? AND status='awaiting_evaluation'""", batch_key)
@@ -1354,6 +1359,18 @@ class Store:
                 count(*) FILTER (WHERE accepted=1 AND status='completed') AS accepted
                 FROM skill_observations WHERE scope=? AND project_key=? AND expires_at>datetime('now')""",
                 (str(scope), project_digest)).fetchone())
+            if counts['total']:
+                tasks = db.execute("""SELECT DISTINCT task_type FROM skill_observations
+                    WHERE scope=? AND project_key=? AND expires_at>datetime('now')""", (str(scope), project_digest))
+                groups = ((len(items), sum(row['accepted'] for row in items.values()), repeats)
+                          for (task,) in tasks for items, repeats in
+                          self._observation_groups(db, str(scope), task, project_digest))
+                unique, accepted, repeats = max(groups, default=(0, 0, 0),
+                    key=lambda g: (min(g[0], 3) + min(g[1], 2), g[1], g[0]))
+                counts['closest'] = dict(unique=unique, accepted=accepted, repeats=repeats)
+                counts['unreviewed'] = db.execute("""SELECT count(*) FROM skill_observations
+                    WHERE scope=? AND project_key=? AND expires_at>datetime('now') AND status='unreviewed'""",
+                    (str(scope), project_digest)).fetchone()[0]
             return dict(counts, observe=bool(observe), extract=bool(extract), publish=bool(publish))
 
     def skill_observations(self, scope, *, task_type=None, project_digest=None, ticket_id=None):
