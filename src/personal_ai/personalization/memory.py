@@ -201,6 +201,62 @@ class Memory:
             rows.sort(key=lambda row: (-len(row['match_terms']), row['id']))
         return rows
 
+    def personal_check(self):
+        """只核对本机个人偏好。诊断不输出原文，也不改动记忆。"""
+        now = int(datetime.now(timezone.utc).timestamp())
+        findings, values, slots = [], {}, {}
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            rows = {r['id']: dict(r) for r in db.execute("""SELECT * FROM memories
+                WHERE scope IN ('global','channel:wechat') AND kind IN ('user','feedback','preference')
+                AND status='confirmed' ORDER BY id""")}
+            covered = overrides(rows.values(), now)
+            for number, row in rows.items():
+                scope = row['scope']
+
+                def note(kind, *others):
+                    findings.append(dict(kind=kind, scope=scope, ids=[number, *others]))
+
+                if row['expires_at'] is not None and row['expires_at'] <= now:
+                    note('已过期')
+                    continue
+                if row['source_batch'] is not None:
+                    try:
+                        self.store.require_observation_sources(row['source_batch'], db=db)
+                    except StateConflict:
+                        note('观察依据已失效')
+                if row['source_ticket'] is not None and not db.execute("""SELECT 1 FROM tickets WHERE id=?
+                        AND (status='accepted' OR (status='returned' AND length(feedback)>0))""",
+                        (row['source_ticket'],)).fetchone():
+                    note('原工单需要核对')
+                if row['replaced_id'] is not None and not db.execute("""SELECT 1 FROM memories
+                        WHERE id=? AND scope=? AND key=? AND status='disabled'""",
+                        (row['replaced_id'], scope, row['key'])).fetchone():
+                    note('上一版已无法核对')
+                if parent := overridden_id(row['key']):
+                    base = rows.get(parent)
+                    if (not base or base['scope'] != scope or not row['expires_at']
+                            or base['expires_at'] is not None and base['expires_at'] <= now):
+                        note('限时偏好的原记录已失效')
+                    else:
+                        note('限时生效，暂时代替原偏好', parent)
+                    continue
+                if number in covered:
+                    continue
+                text = row['value'].strip().rstrip('。')
+                key = (scope, text)
+                if key in values:
+                    note('内容重复', values[key])
+                    continue
+                values[key] = number
+                if slot := preference_slot(text):
+                    key = (scope, slot)
+                    if key in slots:
+                        note('同一偏好有不同说法', slots[key])
+                    else:
+                        slots[key] = number
+        return {'checked': len(rows), 'items': findings}
+
     def personal_history(self, memory_id: int, *, db=None):
         """Follow personal revisions in one snapshot, stopping at missing or hidden links."""
         if not 0 < memory_id < 2**63:

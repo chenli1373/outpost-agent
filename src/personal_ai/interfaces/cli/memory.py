@@ -262,6 +262,17 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
     operation, target, replacement = action
+    if operation == 'check':
+        report = call('/daily-chat/memories/check')
+        display(f"已检查本机个人记忆 {report['checked']} 条，包含微信专用偏好。没有修改任何记录。")
+        if not report['items']:
+            display('没有发现明显的重复、冲突、过期或来源问题。' if report['checked'] else '目前还没有已确认的个人记忆。')
+        for item in report['items']:
+            scope = '微信专用' if item['scope'] == 'channel:wechat' else '全局'
+            display(f"  {scope} · {item['kind']} · " + '、'.join(f'#{i}' for i in item['ids']))
+        if report['items']:
+            display(f"可以说“查看记忆 {report['items'][0]['ids'][0]} 的来源”核对原话。")
+        return True
     if operation == 'profile':
         _show_profile(call('/daily-chat/memories/profile?view=' + target), target, display)
         return True

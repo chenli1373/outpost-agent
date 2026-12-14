@@ -4206,6 +4206,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding)
             return message_id, profile.name, selection
 
+    @app.get('/daily-chat/memories/check')
+    def check_personal_memories():
+        return memory.personal_check()
+
     @app.get('/daily-chat/memories/profile')
     async def current_memory_profile(view: Literal['local', 'model', 'wechat'] = 'local'):
         from ...personalization.profile import profile_items
