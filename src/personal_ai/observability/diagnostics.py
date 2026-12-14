@@ -219,7 +219,16 @@ def backup(state, destination):
             with database_connection(destination / DATABASE) as db:
                 db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
                 counts = verify_database(db)
+            size = sum(path.stat().st_size for path in destination.rglob('*') if path.is_file())
             marker.unlink()
+        # 记录失败不能让已完成的备份丢失。无需保存外部目录名称或扫描其他磁盘。
+        try:
+            with database_connection(state / DATABASE) as db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('last_backup',?)",
+                           (json.dumps({'created_at': manifest['created_at'], 'size_bytes': size}),))
+        except (sqlite3.Error, OSError):
+            return {'backup': str(destination), 'records': counts, 'wiki_versions': pages,
+                    'warning': '备份已完成，但未能在原库记录备份时间。'}
     return {'backup': str(destination), 'records': counts, 'wiki_versions': pages}
 
 
@@ -257,6 +266,10 @@ def restore(source, destination):
                         or manifest.get('files') != backup_files(destination)):
                     raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
                 db.execute("DELETE FROM settings WHERE key='backup_manifest'")
+            db.execute("DELETE FROM settings WHERE key='last_backup'")
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('last_restore',?)",
+                       (json.dumps({'created_at': manifest.get('created_at') if saved else None,
+                                    'checked_at': datetime.now(timezone.utc).isoformat()}),))
             db.execute('UPDATE inbox_policies SET model=NULL,paused=1,epoch=epoch+1')
             db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing') "
                        "OR key GLOB 'memory_sharing:*'")
@@ -571,6 +584,17 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False):
                                   'diagnostic_connection': connection_settings(db),
                                   'size_bytes': db.execute('PRAGMA page_count').fetchone()[0] *
                                                 db.execute('PRAGMA page_size').fetchone()[0]}
+            try:
+                checks['database']['free_bytes'] = shutil.disk_usage(state).free
+            except OSError:
+                pass
+            for key, raw in db.execute("SELECT key,value FROM settings WHERE key IN ('last_backup','last_restore')"):
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(value, dict):
+                    checks['database'][key] = {name: value.get(name) for name in ('created_at', 'checked_at', 'size_bytes')}
             if migration:
                 checks['database']['migration'] = migration_contract(db)
             if ticket is not None:

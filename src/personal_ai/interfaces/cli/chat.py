@@ -33,12 +33,12 @@ from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
-from .memory import format_memories, manage_personal_memory, memory_query
+from .memory import format_memories, manage_personal_memory, memory_query, storage_fields
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
 from .legacy_inbox import handle_legacy_inbox
-from .status_panel import PERMISSIONS_TAB, TASKS_TAB, show_status_panel
+from .status_panel import PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
@@ -1751,6 +1751,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('恢复提示', reason))
                     fields.extend((message, None) for message in runtime_status_guidance(snapshot))
+            elif tab == STORAGE_TAB:
+                try:
+                    fields = storage_fields(call_api('/runtime/doctor')['confirmed'].get('database', {}))
+                except _LOOKUP_ERRORS:
+                    fields = [('本机存储', '暂时无法检查，请稍后再试。')]
             elif tab == PERMISSIONS_TAB:
                 params = '?' + urlencode({'task_id': task['id']}) if task else ''
                 try:

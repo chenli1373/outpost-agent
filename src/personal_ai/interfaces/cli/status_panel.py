@@ -6,7 +6,8 @@ from rich.text import Text
 from .terminal import TERMINAL_CONTROLS, outpost_version
 
 
-STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks', 'Permissions')
+STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks', 'Permissions', 'Storage')
+STORAGE_TAB = STATUS_TABS.index('Storage')
 TASKS_TAB = STATUS_TABS.index('Tasks')
 PERMISSIONS_TAB = STATUS_TABS.index('Permissions')
 # The same column is used on every page, even when the pages are loaded lazily.

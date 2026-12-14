@@ -193,6 +193,33 @@ def _show_profile(data, view, display):
     display(f'可以说“查看记忆 #{first} 的来源”或“把记忆 #{first} 改成新内容”。')
 
 
+def storage_fields(report):
+    def local_time(stamp):
+        try:
+            return datetime.fromisoformat(stamp).astimezone().strftime('%Y-%m-%d %H:%M')
+        except (TypeError, ValueError, OverflowError, OSError):
+            return '时间未知'
+
+    if report.get('status') != 'readable':
+        return [('本机存储', '暂时无法检查，请保留原始文件。')]
+    fields = [('主库', f"{report['size_bytes'] / 1024**2:.1f} MB，含聊天和任务，不含附件和备份")]
+    if 'free_bytes' in report:
+        fields.append(('磁盘可用', f"{report['free_bytes'] / 1024**3:.1f} GB"))
+    backup = report.get('last_backup') or {}
+    restore = report.get('last_restore') or {}
+    if backup:
+        size = backup.get('size_bytes')
+        suffix = f' · {size / 1024**2:.1f} MB' if type(size) is int and 0 <= size < 2**63 else ''
+        fields.append(('最近成功备份', local_time(backup.get('created_at')) + suffix))
+        fields.append(('恢复提示', '仅记录备份完成时间。请先核对副本是否仍在，并在新目录试恢复。'))
+    elif not restore:
+        fields.append(('最近成功备份', '本机暂无成功记录，无法确认可恢复到哪个时间点。'))
+    if restore:
+        fields.append(('本库恢复自', local_time(restore.get('created_at')) + ' 的备份'))
+        fields.append(('恢复检查通过', local_time(restore.get('checked_at'))))
+    return fields
+
+
 def _memory_menu(choose):
     groups = [
         ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('查看来源', 'source', ''),
@@ -311,8 +338,9 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         report = call('/runtime/doctor')['confirmed'].get('database', {})
         status = report.get('status')
         if status == 'readable':
-            size = report['size_bytes'] / (1024 * 1024)
-            display(f'本机数据库可以读取，快速检查通过。主库约 {size:.1f} MB，包含聊天和任务，不含附件和备份。')
+            display('本机数据库可以读取，快速检查通过。')
+            for label, value in storage_fields(report):
+                display(f'{label} · {value}')
         elif status == 'busy':
             display('本机数据库正忙，暂时无法检查。请稍后再试，先不要恢复备份。')
         elif status == 'full':
