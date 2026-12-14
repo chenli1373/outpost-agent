@@ -22,8 +22,9 @@ def _normalize(text):
 _IDENTIFIER = re.compile(r'(?<![a-z0-9])[a-z0-9_-]*[a-z][a-z0-9_-]*(?![a-z0-9])')
 
 
-def select_memories(rows, query, *, proactive=False, limit=2400):
+def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
+    stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
     query = _normalize(query)
     terms = search_terms(query) - _NOISE
     identifiers = {token for token in _IDENTIFIER.findall(query) if len(token) >= 2}
@@ -35,6 +36,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400):
         text = _normalize(row['value'])
         core = bool(_CORE.search(text))
         if greeting and not core:
+            stats['unrelated'] += 1
             continue
         exact = bool((text and text in query) or (len(query) >= 2 and query in text)
                      or (identifiers and identifiers.intersection(_IDENTIFIER.findall(text))))
@@ -43,6 +45,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400):
         if not (core or exact or overlap or topic or proactive and re.search(_TOPICS[0], text)):
             # 保留旧版显式配置的简短偏好，避免丢失自定义键的用途。
             if row['key'].startswith('natural_') or len(text) > 80:
+                stats['unrelated'] += 1
                 continue
         strongest = max(strongest, overlap)
         direct = exact or overlap > 0
@@ -53,15 +56,20 @@ def select_memories(rows, query, *, proactive=False, limit=2400):
     indirect = 0
     for rank, row, ambient, weak in sorted(ranked, reverse=True):
         exact, overlap, core = rank[:3]
-        if not (core or exact) and strongest >= 3 and overlap * 2 < strongest:
+        if ((not (core or exact) and strongest >= 3 and overlap * 2 < strongest)
+                or (weak and indirect >= 3)):
+            stats['weaker'] += 1
             continue
         if limit < 30:
-            break
-        if weak and indirect >= 3:
+            stats['budget'] += 1
             continue
         key = _normalize(row['value'])
         cost = len(json.dumps({'key': row['key'], 'content': row['value'], '范围': '微信专用'}, ensure_ascii=False).encode()) + 2
-        if key in seen or cost > limit or (ambient and cost > core_remaining):
+        if key in seen:
+            stats['duplicate'] += 1
+            continue
+        if cost > limit or (ambient and cost > core_remaining):
+            stats['budget'] += 1
             continue
         if ambient:
             core_remaining -= cost
@@ -70,4 +78,6 @@ def select_memories(rows, query, *, proactive=False, limit=2400):
         seen.add(key)
         selected.append(row)
         limit -= cost
+    if diagnostics is not None:
+        diagnostics.update(stats)
     return selected[::-1]

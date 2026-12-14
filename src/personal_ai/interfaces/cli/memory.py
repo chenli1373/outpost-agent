@@ -270,6 +270,16 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             return True
         display(f"上次回复可用 {record['available']} 条个人记忆，筛选后 {record['selected']} 条，"
                 f"实际发给模型 {record['sent']} 条，约 {record['estimated_tokens']} Token。")
+        stats = record.get('diagnostics') or {}
+        if stats.get('read_failed'):
+            display('当时没能读取个人记忆，这次回复没有使用这部分资料。')
+        if stats.get('limit_bytes'):
+            display(f"个人记忆预算上限约 {stats['limit_bytes'] // 3} Token，实际费用以模型账单为准。")
+        reasons = [(stats.get('unrelated'), '与问题无关'), (stats.get('weaker'), '相关性较低'),
+                   (stats.get('duplicate'), '内容重复'), (stats.get('budget'), '超过记忆预算'),
+                   (record['selected'] - record['sent'], '对话空间不足')]
+        if omitted := [f'{count} 条{label}' for count, label in reasons if count]:
+            display('没有发送的原因：' + '、'.join(omitted) + '。')
         for item in data['items']:
             display(f"  #{item['id']}  {item['text']}".translate(TERMINAL_CONTROLS))
         if len(data['items']) < record['sent']:

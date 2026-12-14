@@ -89,13 +89,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 return memory.shared_context(memory_model, shared_binding(), session_id)
             return memory.daily_context(memory_model)
 
-        available, memories = [], []
+        available, memories, diagnostics = [], [], {}
         if memory is not None:
             try:
                 query = previous['content'] if previous and source == 'reply' else ''
                 available = read_memories()
-                memories = select_memories(available, query, proactive=source == 'proactive')
+                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics)
             except OperationalError:
+                diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
         if shared_binding is not None and memories:
             control += '当前是微信聊天。同一偏好优先采用微信专用要求，用户本轮的明确要求始终优先。'
@@ -171,7 +172,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             return None
         recall = None
         if not proactive_session and session_id is None and shared_binding is None:
-            recall = dict(available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
+            recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         message_id = (records.complete(generation, text, work_route=True, recall=recall) if work_routes
                       else records.complete(generation, text, recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base))

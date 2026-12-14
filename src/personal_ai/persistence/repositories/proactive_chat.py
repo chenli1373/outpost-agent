@@ -54,6 +54,8 @@ class ProactiveChatRecords(WorkContext):
                 );
             ''')
             db.execute('BEGIN IMMEDIATE')
+            if 'diagnostics' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_memory_recall)')}:
+                db.execute('ALTER TABLE daily_memory_recall ADD COLUMN diagnostics TEXT')
             if 'changed_at' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_work_changes)')}:
                 db.execute('ALTER TABLE daily_work_changes ADD COLUMN changed_at TEXT')
             if 'model_selection' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_sessions)')}:
@@ -401,7 +403,8 @@ class ProactiveChatRecords(WorkContext):
                 WHERE m.session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)
                 AND m.role='assistant' ORDER BY m.id DESC LIMIT 1""").fetchone()
             if row and row['message'] is not None:
-                return dict(row) | {'memory_ids': json.loads(row['memory_ids'])}
+                return dict(row) | {'memory_ids': json.loads(row['memory_ids']),
+                                    'diagnostics': json.loads(row['diagnostics'] or '{}')}
 
     def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None):
         completed_at = self.clock()
@@ -417,9 +420,10 @@ class ProactiveChatRecords(WorkContext):
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
             if recall is not None and not proactive_session and session_id is None:
-                db.execute('''INSERT INTO daily_memory_recall(message,available,selected,memory_ids,estimated_tokens)
-                    VALUES (?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
-                                           json.dumps(recall['memory_ids']), recall['estimated_tokens']))
+                db.execute('''INSERT INTO daily_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
+                    VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
+                                           json.dumps(recall['memory_ids']), recall['estimated_tokens'],
+                                           json.dumps(recall.get('diagnostics', {}))))
             if source == 'reply' and not proactive_session and session_id is None and not model_question(text):
                 owner = self._current(db)
                 request = db.execute("SELECT content FROM daily_chat_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (owner,)).fetchone()
