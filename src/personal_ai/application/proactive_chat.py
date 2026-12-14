@@ -143,13 +143,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 [{'role': row['role'], 'source': row['source'], 'content': row['content']} for row in history],
                 ensure_ascii=False))
         prompt = render()
+        deferred = []
         while memories and not budget.fits(prompt):
-            memories.pop(0)
+            deferred.append(memories.pop(0))
             prompt = render()
-        if selected > len(memories):
-            diagnostics['context_trimmed'] = selected - len(memories)
-        if memories:
-            diagnostics['sent_reasons'] = [reasons[row['id']] for row in memories]
         # 先移除可重新检索的普通摘录，保留决定、关键约束、明确引用和最近问答。
         optional = [row for row in work if row.get('kind') in ('助手回复', '用户原话')]
         for row in optional:
@@ -165,6 +162,18 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             prompt = render()
         if not budget.fits(prompt) or source == 'reply' and not history:
             raise ContextLimit('日常聊天')
+        # 移除较长的历史或摘录后，按优先级尝试放回能容纳的记忆。
+        for row in reversed(deferred):
+            memories.insert(0, row)
+            candidate = render()
+            if budget.fits(candidate):
+                prompt = candidate
+            else:
+                memories.pop(0)
+        if selected > len(memories):
+            diagnostics['context_trimmed'] = selected - len(memories)
+        if memories:
+            diagnostics['sent_reasons'] = [reasons[row['id']] for row in memories]
         # 只追踪裁剪后仍会发送的历史。旧回复可能已经转述过更早的内容。
         history_ids = {number for mid in reply_ids() for number in dependencies.get(mid, ())}
 
