@@ -166,6 +166,9 @@ def _show_profile(data, view, display):
     display(title)
     if view == 'local':
         display('这里列出已确认且当前有效的偏好。微信专用偏好需单独授权。')
+        check = data.get('last_check')
+        if check and check['issues']:
+            display(f"{check['day']} 本机检查时发现 {check['issues']} 项需要核对。说“检查一下我的记忆”查看最新结果。")
     elif not data['sharing']:
         display('尚未授权读取记忆。已有聊天记录仍可能用于回复。')
         return

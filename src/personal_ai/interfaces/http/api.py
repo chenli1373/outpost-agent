@@ -109,6 +109,7 @@ from ...capabilities import ToolRegistry
 from ...capabilities.network import NetworkGateway
 from ...policy.approvals import ConfirmationResolution
 from ...observability import automatic_backup
+from ...personalization import maintenance as memory_maintenance
 from ...observability.diagnostics import doctor
 
 logger = logging.getLogger(__name__)
@@ -2060,13 +2061,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             backup_stop = asyncio.Event()
             backups = asyncio.create_task(automatic_backup.monitor(
                 state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop))
+            checks = asyncio.create_task(memory_maintenance.monitor(
+                memory, lambda: dream_job is not None or dream_busy(), backup_stop))
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
             finally:
                 backup_stop.set()
                 backup_wake.set()
-                await backups
+                await asyncio.gather(backups, checks)
                 scheduler.cancel()
                 for job in wechat_jobs:
                     job.cancel()
@@ -4246,7 +4249,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/daily-chat/memories/check')
     def check_personal_memories():
-        return memory.personal_check()
+        return memory_maintenance.inspect(memory)
 
     @app.get('/daily-chat/memories/profile')
     async def current_memory_profile(view: Literal['local', 'model', 'wechat'] = 'local'):
@@ -4266,7 +4269,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         else:
             rows = memory.active_for('global')
             rows.extend(row for row in memory.active_for('channel:wechat') if row['scope'] == 'channel:wechat')
-        return {'items': profile_items(rows), 'sharing': memory.sharing('daily-chat', identity),
+        return {**({'last_check': memory_maintenance.receipt(memory)} if view == 'local' else {}),
+                'items': profile_items(rows), 'sharing': memory.sharing('daily-chat', identity),
                 'model': selected_model_id(selection)}
 
     @app.get('/daily-chat/memories/wechat')

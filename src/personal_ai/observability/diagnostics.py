@@ -362,7 +362,7 @@ def restore(source, destination):
                         or manifest.get('files') != backup_files(destination)):
                     raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
                 db.execute("DELETE FROM settings WHERE key='backup_manifest'")
-            db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure','automatic_backup','automatic_snapshots')")
+            db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure','automatic_backup','automatic_snapshots','personal_memory_check')")
             review = _reconcile_memories(source, db)
             db.execute("INSERT OR REPLACE INTO settings VALUES ('last_restore',?)",
                        (json.dumps({'memory_review': review, 'created_at': manifest.get('created_at') if saved else None,
