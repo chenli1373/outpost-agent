@@ -87,6 +87,7 @@ class ProactiveChatRecords(WorkContext):
             if 'image_count' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_messages)')}:
                 db.execute('ALTER TABLE daily_chat_messages ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0')
             db.execute('CREATE INDEX IF NOT EXISTS daily_chat_message_session ON daily_chat_messages(session_id,id)')
+            db.execute('CREATE INDEX IF NOT EXISTS daily_chat_updated ON daily_chat_messages(session_id,created_at)')
             if 'enabled' in columns and db.execute('SELECT enabled FROM proactive_chat_state WHERE id=1').fetchone()[0]:
                 self._proactive_session(db, create=True)
             # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
@@ -540,18 +541,25 @@ class ProactiveChatRecords(WorkContext):
 
     def sessions(self, *, archived=False):
         with self.store.session() as db:
-            return [dict(row) for row in db.execute('''SELECT s.id, max(m.created_at) AS updated_at,
-                (SELECT substr(content,1,80) FROM daily_chat_messages WHERE session_id=s.id
-                 ORDER BY role!='user',id LIMIT 1) AS title
-                FROM daily_chat_sessions s JOIN daily_chat_messages m ON m.session_id=s.id
+            return [dict(row) for row in db.execute("""SELECT s.id,
+                (SELECT max(created_at) FROM daily_chat_messages WHERE session_id=s.id) AS updated_at,
+                coalesce((SELECT substr(content,1,80) FROM daily_chat_messages
+                          WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1),
+                         (SELECT substr(content,1,80) FROM daily_chat_messages
+                          WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title
+                FROM daily_chat_sessions s
                 WHERE s.archived=? AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
-                GROUP BY s.id ORDER BY updated_at DESC,s.id DESC''', (archived,))]
+                  AND EXISTS (SELECT 1 FROM daily_chat_messages WHERE session_id=s.id)
+                ORDER BY updated_at DESC,s.id DESC""", (archived,))]
 
     def current_session_title(self):
         with self.store.session() as db:
-            row = db.execute('''SELECT substr(content,1,80) FROM daily_chat_messages
-                WHERE session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)
-                ORDER BY role!='user',id LIMIT 1''').fetchone()
+            row = db.execute("""SELECT coalesce(
+                (SELECT substr(content,1,80) FROM daily_chat_messages
+                 WHERE daily_chat_messages.session_id=s.session_id AND role='user' ORDER BY id LIMIT 1),
+                (SELECT substr(content,1,80) FROM daily_chat_messages
+                 WHERE daily_chat_messages.session_id=s.session_id ORDER BY id LIMIT 1))
+                FROM proactive_chat_state s WHERE s.id=1""").fetchone()
             return row[0] if row else None
 
     def work_link(self, reply=None):

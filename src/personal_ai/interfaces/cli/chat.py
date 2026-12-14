@@ -1535,12 +1535,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             worktree_digests = worktree_query.get('worktree_digest', ())
             can_expand_worktrees = len(worktree_digests) > 1
             branch_digest = git_branch_digest(directory) if worktree_digests else None
-            if sessions is None and not full_screen:
+            if sessions is None and not full_screen and scope is None:
                 query = project_query
         notice = ''
 
         def fetch(query):
-            if full_screen:
+            if full_screen or (workspace_chat and composer.available):
                 query = query | {'picker': 'true'}
                 if workspace_chat:
                     query['include_daily_chat'] = 'true'
@@ -3813,7 +3813,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             query = {'project_key': [session_project]} if choice is None and session_project else {}
                             if choice is None and not open_latest and not composer.available:
                                 query = default_picker_query()
-                            if choice == '--all' or (full_screen and choice is None):
+                            if choice == '--all' or (choice is None and (full_screen or (workspace_chat and use_default_picker and not startup_resume))):
                                 picker_scope, query = 'all_projects', {}
                             if choice == '--archived':
                                 picker_scope, query = 'all_projects', {'archived': 'true'}
