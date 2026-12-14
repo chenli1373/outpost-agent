@@ -325,6 +325,20 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display('目前没有可显示的经验批次。验收一份成果后，还需要积累同类工作和独立评审依据。')
         display('本次只查看进度。想回顾自己认可过的做法，可以问“哪些做法反复有效？”')
         return True
+    if operation == 'recent_stop':
+        items = call('/daily-chat/memories/last-recall').get('items', [])
+        if not items:
+            display('上次回复没有可核对的个人偏好。没有修改记忆。可以告诉我具体想改什么。')
+            return True
+        options = [item['text'].translate(TERMINAL_CONTROLS) for item in items]
+        display('这些偏好曾发给模型，无法确定哪条影响了回答。停用后，所有使用该偏好的新对话都会受影响，历史仍保留。')
+        index = choose('想停用哪条偏好？', options + ['都不是，保留原样'], selected=len(items))
+        if index not in range(len(items)):
+            display('没有修改记忆。可以直接告诉我以后希望怎么做。')
+            return True
+        call(f"/memories/{items[index]['id']}/disable", method='POST')
+        display('已停用这条偏好。当前聊天仍有之前的内容，开始空白对话后就不会再从个人记忆读取它。')
+        return True
     if operation == 'recall':
         data = call('/daily-chat/memories/last-recall')
         record = data['record']
