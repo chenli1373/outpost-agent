@@ -1346,10 +1346,15 @@ class Store:
 
     def observation_counts(self, scope, project_digest):
         with self.session() as db:
-            return dict(db.execute("""SELECT count(*) AS total,
+            db.execute('BEGIN')
+            policy = db.execute('SELECT observe_enabled,extract_enabled,publish_enabled FROM skill_observation_policies WHERE scope=?',
+                                (self._observation_policy_key(scope, project_digest),)).fetchone()
+            observe, extract, publish = policy or (1, 0, 0)
+            counts = dict(db.execute("""SELECT count(*) AS total,
                 count(*) FILTER (WHERE accepted=1 AND status='completed') AS accepted
                 FROM skill_observations WHERE scope=? AND project_key=? AND expires_at>datetime('now')""",
                 (str(scope), project_digest)).fetchone())
+            return dict(counts, observe=bool(observe), extract=bool(extract), publish=bool(publish))
 
     def skill_observations(self, scope, *, task_type=None, project_digest=None, ticket_id=None):
         with self.session() as db:

@@ -318,11 +318,20 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                   'failed': '整理失败，请核对诊断', 'interrupted': '整理中断', 'rejected': '已关闭'}
         for group in data['sources']:
             display(f"{group['name']} · 观察 {group['total']} 条，其中已验收 {group['accepted']} 条")
+            if 'observe' in group:
+                settings = [('记录工作经验', 'observe'), ('提炼候选', 'extract'), ('自动发布', 'publish')]
+                display('  ' + ' · '.join(name + ('已开启' if group[key] else '已关闭') for name, key in settings))
+                if not group['observe']:
+                    display('  已暂停记录新经验，之前的记录仍可查看。')
+                elif not group['batches']:
+                    display('  同类工作需要至少 3 份不同的输入，其中至少 2 份成果经你验收。还要通过独立审查，重复提交不累计。')
+                elif not group['extract']:
+                    display('  暂停生成新候选，已收集的经验仍保留。')
             for batch in group['batches']:
                 stage = stages.get(batch['status'], '进度待核对')
                 display(f"  批次 #{batch['id']} · {stage} · {batch['count']} 条依据")
         if not any(group['batches'] for group in data['sources']):
-            display('目前没有可显示的经验批次。验收一份成果后，还需要积累同类工作和独立评审依据。')
+            display('目前没有可显示的经验批次。普通聊天或单次验收不会自动生成技能。')
         display('本次只查看进度。想回顾自己认可过的做法，可以问“哪些做法反复有效？”')
         return True
     if operation == 'recent_stop':
