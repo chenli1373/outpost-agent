@@ -188,7 +188,28 @@ def _show_profile(data, view, display):
     display(f'可以说“查看记忆 #{first} 的来源”或“把记忆 #{first} 改成新内容”。')
 
 
-def manage_personal_memory(prompt, call, choose, display, project_key=None):
+def _memory_menu(choose):
+    groups = [
+        ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('查看来源', 'source', ''),
+                     ('查看修改记录', 'history', ''), ('检查重复、冲突和过期', 'check', '')]),
+        ('上次回答参考了什么', [('查看上次发送的记忆', 'recall', '')]),
+        ('谁能看到我的记忆', [('当前聊天模型', 'profile', 'model'), ('微信', 'profile', 'wechat')]),
+        ('修改、停用或删除', [('修改一条记忆', 'edit', ''), ('停用，保留历史', 'forget', ''),
+                       ('删除，先查看影响', 'delete', '')]),
+        ('项目学到了什么', [('查看项目经验', 'learning', '')]),
+    ]
+    while True:
+        group = choose('管理记忆', [title for title, _ in groups] + ['返回对话'], selected=0)
+        if group not in range(len(groups)):
+            return None
+        title, actions = groups[group]
+        index = 0 if len(actions) == 1 else choose(title, [a[0] for a in actions] + ['返回上一级'], selected=0)
+        if index in range(len(actions)):
+            _, operation, target = actions[index]
+            return operation, target, ''
+
+
+def manage_personal_memory(prompt, call, choose, display, project_key=None, *, ask=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
 
@@ -261,6 +282,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         elif not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
+    if action[0] == 'manage':
+        action = _memory_menu(choose)
+        if not action:
+            return True
     operation, target, replacement = action
     if operation == 'learning':
         if not project_key:
@@ -390,6 +415,23 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         if r.get('scope') == 'channel:wechat':
             suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
+    if operation == 'edit':
+        if not rows:
+            display('还没有可修改的个人记忆。可以说“请记住，以后回答先给结论”。')
+            return True
+        index = choose('想修改哪条记忆？', [label(r) for r in rows] + ['取消'], selected=0)
+        if index not in range(len(rows)):
+            return True
+        row = rows[index]
+        if ask is None:
+            display(f"可以说“把记忆 #{row['id']} 改成……”并补上完整的新要求。")
+            return True
+        display('原来的内容 · ' + label(row))
+        replacement = (ask('输入完整的新要求，留空取消 › ') or '').strip()
+        if not replacement:
+            display('个人记忆没有变化。')
+            return True
+        operation, target = 'correct', f"记忆 #{row['id']}"
     if operation in ('list', 'wechat_list'):
         title = '个人记忆' if operation == 'list' else '微信专用记忆'
         display('本机已确认的' + title + '\n' + '\n'.join(map(label, rows)) if rows else f'还没有生效的{title}。')

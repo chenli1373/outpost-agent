@@ -233,7 +233,7 @@ _COMMANDS = {
     '/tasks': '列出后台任务，或用 /tasks <任务编号> 打开详情', '/permissions': '管理目录信任、交互审批、替我审批（auto）和无人值守，/permissions review [search|status|off] 管理独立审批', '/mcp': '查看已登记的本地 MCP',
     '/sandbox': '查看任务沙箱状态和空闲倒计时',
     '/doctor': '查看本地诊断',
-    '/memory': '只读查询当前范围记忆：/memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
+    '/memory': '总会话说“管理记忆”打开菜单；只读查询 /memory [关键词] [--kind 类别] [--status 状态] [--scope global或路径]',
     '/trace': '展开当前任务的工具调用状态和原因',
     '/inbox': '查看材料与结果，/inbox <文件名> 查找，/inbox next 查看下一页',
     '/recover': '接管当前等待恢复的任务',
@@ -2374,7 +2374,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
                         try:
-                            if manage_personal_memory(prompt, call_api, permission_menu, print, session_project):
+                            if manage_personal_memory(prompt, call_api, permission_menu, print, session_project,
+                                    ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True)):
                                 continue
                         except ValueError as error:
                             print_error(str(error).translate(_TERMINAL_CONTROLS))
