@@ -108,6 +108,7 @@ from ...policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
 from ...capabilities import ToolRegistry
 from ...capabilities.network import NetworkGateway
 from ...policy.approvals import ConfirmationResolution
+from ...observability import automatic_backup
 from ...observability.diagnostics import doctor
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,10 @@ class LearningConsent(BaseModel):
 
 class ReplaceTicket(BaseModel):
     replacement_id: int = Field(gt=0)
+
+
+class BackupSetting(BaseModel):
+    enabled: bool = Field(strict=True)
 
 
 class MemorySharing(BaseModel):
@@ -789,6 +794,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     proactive = None
     chat_job = None
     dream_job = None
+    backup_wake = asyncio.Event()
     replay_monitors: set[asyncio.Task] = set()
     isolated_replays: dict[int, asyncio.Task] = {}
     intake_pause_generation = dict.fromkeys(workflows, 0)
@@ -2045,10 +2051,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
                                asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
                                asyncio.create_task(dispatch_wechat_documents())]
+            backup_stop = asyncio.Event()
+            backups = asyncio.create_task(automatic_backup.monitor(
+                state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop))
             scheduler = asyncio.create_task(schedule())
             try:
                 yield
             finally:
+                backup_stop.set()
+                backup_wake.set()
+                await backups
                 scheduler.cancel()
                 for job in wechat_jobs:
                     job.cancel()
@@ -2245,6 +2257,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                          seen_directories=directories)
         return {key: [path.encode('utf-8', 'backslashreplace').decode('utf-8') for path in paths]
                 for key, paths in issues.items()}
+
+    @app.put('/runtime/automatic-backup')
+    async def set_automatic_backup(request: BackupSetting):
+        result = await asyncio.to_thread(automatic_backup.configure, state, request.enabled)
+        backup_wake.set()
+        return result
 
     @app.get('/runtime/doctor')
     async def runtime_doctor(

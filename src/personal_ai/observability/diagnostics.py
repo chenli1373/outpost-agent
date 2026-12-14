@@ -140,6 +140,8 @@ def new_directory(source, destination):
 def copy_state(source, destination):
     with readonly_database(source) as original, closing(sqlite3.connect(destination / DATABASE)) as copy:
         verify_database(original)
+        # Inspect previews and take the SQLite snapshot from the same read transaction.
+        original.execute('BEGIN')
         has_previews = original.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_edit_previews' "
                                          "AND type='table'").fetchone()
         if has_previews and original.execute('SELECT 1 FROM runtime_edit_previews LIMIT 1').fetchone():
@@ -147,6 +149,7 @@ def copy_state(source, destination):
             with closing(sqlite3.connect(':memory:')) as sanitized:
                 sanitized.execute('PRAGMA temp_store=MEMORY')
                 original.backup(sanitized)
+                original.rollback()
                 with sanitized:
                     sanitized.execute('DELETE FROM runtime_edit_snapshots')
                     sanitized.execute("UPDATE runtime_edit_previews SET preview=json_remove("
@@ -155,7 +158,8 @@ def copy_state(source, destination):
                 sanitized.backup(copy)
         else:
             original.backup(copy)
-    with readonly_database(source) as original:
+    # Follow the copied database's references, even when the live database is changing.
+    with readonly_database(destination) as original:
         tables = {row[0] for row in original.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'skill_installations' in tables:
             from ..skills.library import read_installed_package
@@ -230,6 +234,21 @@ def _backup_attempt(state, destination):
         raise
 
 
+def write_snapshot(state, destination, *, publish=True):
+    marker = destination / _INCOMPLETE
+    marker.touch(exist_ok=False)
+    pages = copy_state(state, destination)
+    manifest = {'version': 1, 'files': backup_files(destination),
+                'created_at': datetime.now(timezone.utc).isoformat()}
+    with database_connection(destination / DATABASE) as db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
+        counts = verify_database(db)
+    size = sum(path.stat().st_size for path in destination.rglob('*') if path.is_file())
+    if publish:
+        marker.unlink()
+    return pages, counts, {'created_at': manifest['created_at'], 'size_bytes': size}
+
+
 def backup(state, destination):
     private_directory(state)
     lock = state / 'service.lock'
@@ -240,22 +259,13 @@ def backup(state, destination):
         except BlockingIOError as error:
             raise StateConflict('Stop the service before making an offline backup') from error
         with _backup_attempt(state, destination):
-            marker = destination / _INCOMPLETE
-            marker.touch(exist_ok=False)
-            pages = copy_state(state, destination)
-            manifest = {'version': 1, 'files': backup_files(destination),
-                        'created_at': datetime.now(timezone.utc).isoformat()}
-            with database_connection(destination / DATABASE) as db:
-                db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
-                counts = verify_database(db)
-            size = sum(path.stat().st_size for path in destination.rglob('*') if path.is_file())
-            marker.unlink()
+            pages, counts, receipt = write_snapshot(state, destination)
         # 记录失败不能让已完成的备份丢失。无需保存外部目录名称或扫描其他磁盘。
         try:
             with database_connection(state / DATABASE) as db:
                 db.execute("DELETE FROM settings WHERE key='last_backup_failure'")
                 db.execute("INSERT OR REPLACE INTO settings VALUES ('last_backup',?)",
-                           (json.dumps({'created_at': manifest['created_at'], 'size_bytes': size}),))
+                           (json.dumps(receipt),))
         except (sqlite3.Error, OSError):
             return {'backup': str(destination), 'records': counts, 'wiki_versions': pages,
                     'warning': '备份已完成，但未能在原库记录备份时间。'}
@@ -296,7 +306,7 @@ def restore(source, destination):
                         or manifest.get('files') != backup_files(destination)):
                     raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
                 db.execute("DELETE FROM settings WHERE key='backup_manifest'")
-            db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure')")
+            db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure','automatic_backup','automatic_snapshots')")
             db.execute("INSERT OR REPLACE INTO settings VALUES ('last_restore',?)",
                        (json.dumps({'created_at': manifest.get('created_at') if saved else None,
                                     'checked_at': datetime.now(timezone.utc).isoformat()}),))
@@ -594,7 +604,9 @@ def _storage_breakdown(state, db):
                 (SELECT name FROM sqlite_schema WHERE type = 'index'))""").fetchone()[0]
     except sqlite3.Error:
         index_bytes = None
-    return {'index_bytes': index_bytes, 'wechat_image_bytes': _directory_size(state, 'wechat', 'images'),
+    enabled = db.execute("SELECT 1 FROM settings WHERE key='automatic_backup' AND value='on'").fetchone()
+    return {'automatic': bool(enabled), 'automatic_bytes': _directory_size(state, 'automatic-backups'),
+            'index_bytes': index_bytes, 'wechat_image_bytes': _directory_size(state, 'wechat', 'images'),
             'script_cache_bytes': _directory_size(state, 'script-environments'),
             'wiki_bytes': _directory_size(state, 'wiki')}
 

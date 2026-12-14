@@ -216,6 +216,10 @@ def storage_fields(report):
         for key, label in [('index_bytes', '其中索引'), ('wechat_image_bytes', '微信图片附件'),
                            ('script_cache_bytes', '脚本环境缓存'), ('wiki_bytes', '知识库文件')]:
             fields.append((label, size_text(details.get(key))))
+        if 'automatic' in details:
+            enabled = '已开启，运行时每天空闲后保存一次' if details['automatic'] else '已关闭，可说“开启自动备份”'
+            fields.append(('自动备份', enabled))
+            fields.append(('本机副本', '数据目录下的 automatic-backups · ' + size_text(details['automatic_bytes'])))
     if 'free_bytes' in report:
         fields.append(('磁盘可用', f"{report['free_bytes'] / 1024**3:.1f} GB"))
     failure = report.get('last_backup_failure')
@@ -356,6 +360,17 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(messages[-1]['content'].translate(TERMINAL_CONTROLS))
         else:
             display('当前对话里没有可复述的上一条回复。')
+        return True
+    if operation in ('backup_on', 'backup_off'):
+        enable = operation == 'backup_on'
+        if enable:
+            display('每天运行时空闲后备份聊天、记忆、任务和知识库到本机。已删除内容可能仍在旧副本里。')
+            display('保留最近 7 天、4 周、6 个月各期的副本，自动清理更早的自动副本。手动备份不受影响。')
+            if choose('开启本机自动备份吗？', ['开启自动备份', '先不开启'], selected=1) != 0:
+                display('自动备份设置未改变。')
+                return True
+        call('/runtime/automatic-backup', method='PUT', body={'enabled': enable})
+        display('已开启自动备份。稍后说“查看备份状态”可检查结果。' if enable else '已关闭自动备份。已有副本仍保留在本机。')
         return True
     if operation == 'storage':
         report = call('/runtime/doctor?storage=true')['confirmed'].get('database', {})
