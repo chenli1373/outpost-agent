@@ -28,6 +28,9 @@ def progress_text(data, pending):
         lines.append(f"  {item['label']} #{number}  {item['message']}")
     if data['total'] > len(data['items']):
         lines.append(f"共 {data['total']} 条，已显示 {len(data['items'])} 条。")
+    packages = [item['id'].split(':')[1] for item in data['items'] if item['id'].startswith('package:')]
+    if packages:
+        lines.append(f'想了解原因，可以说“查看技能修订{packages[0]}”。')
     if not pending:
         lines.append('只看需要你处理的事项，可以问“哪些改进还在等我确认？”')
     return '\n'.join(lines)
@@ -51,4 +54,37 @@ def quality_text(data):
     if pairs and pairs['total']:
         lines.append(f"同稿复核 {pairs['total']} 份 · 结论不同 {pairs['disagreements']} · 无法比较 {pairs['unknown']}")
     lines.append('可选建议无需返工。仅凭审核记录还无法判断误判率。')
+    return '\n'.join(lines)
+
+
+def explanation_query(text, previous):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
+        return [match[1]]
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证)(?:呢|的)?', text):
+        return previous
+    return []
+
+
+def explanation_text(detail):
+    verdict = (detail.get('review') or {}).get('verdict')
+    status = {'pass': '独立审查通过', 'revise': '审查要求修改', 'clarify': '需要补充说明'}.get(verdict, '尚无独立审查结论')
+    if detail.get('published'):
+        status += ' · 曾发布，当前版本以项目设置为准'
+    elif detail.get('status') == 'superseded':
+        status += ' · 已有更新的要求'
+    else:
+        status += ' · 尚未发布'
+    lines = [f"技能修订 #{detail['id']} · {status}"]
+    note = detail.get('reflection')
+    if not note:
+        return lines[0] + '\n这次没有保存修改说明，无法从记录确认修改原因。'
+    for key, label in [('problem', '发现的问题'), ('change', '计划怎么改'), ('scope', '适用范围'),
+                       ('evidence', '依据'), ('hypothesis', '推测原因'), ('benefit', '预期效果'),
+                       ('risk', '可能影响'), ('check', '验证方法')]:
+        lines.append(f'  {label}  {note[key]}')
+    if not detail.get('comparisons'):
+        lines.append('还没有实际任务的对照记录。')
+    else:
+        lines.append(f"已有 {len(detail['comparisons'])} 次对照记录，具体效果需核对对照结果。")
     return '\n'.join(lines)

@@ -28,7 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from .rsi import progress_query, progress_text, quality_text
+from .rsi import explanation_query, explanation_text, progress_query, progress_text, quality_text
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -398,6 +398,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     skill_task_id = None
     installation_receipts = {}
     viewed_versions = {}
+    viewed_revisions = []
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
@@ -2382,8 +2383,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
+                previous_revisions, viewed_revisions = viewed_revisions, []
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
+                        if numbers := explanation_query(prompt, previous_revisions):
+                            if len(numbers) > 1:
+                                print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
+                                continue
+                            try:
+                                detail = call_api('/skill-library/revisions/' + numbers[0])
+                                print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
+                            except _LOOKUP_ERRORS as error:
+                                print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
+                                            else '暂时无法查看修改说明，请稍后重试。')
+                            continue
                         if query := progress_query(prompt):
                             pending = query == 'pending'
                             try:
@@ -2392,6 +2405,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     print(quality_text(call_api(route)))
                                     continue
                                 result = call_api('/rsi?pending=true' if pending else '/rsi')
+                                viewed_revisions = [item['id'].split(':')[1] for item in result['items']
+                                                    if item['id'].startswith('package:')]
                                 print(progress_text(result, pending).translate(_TERMINAL_CONTROLS))
                             except _LOOKUP_ERRORS:
                                 print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
