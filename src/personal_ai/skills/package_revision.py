@@ -18,6 +18,7 @@ from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
 from ..rsi.reflection import saved_reflection
+from ..rsi.versions import version_state
 from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, SKILL_REPAIR_MAX_ROUNDS
 from ..agents.skill_package import apply_package_patch, editable_documents
 from ..persistence.database import StateConflict, comparable_packet
@@ -664,6 +665,7 @@ class PackageCandidates:
                     'parent_digest': inputs['parent_digest'], 'rules_digest': inputs['rules_digest'],
                     'revision_cycle': cycle,
                     **saved_reflection(db, row, inputs),
+                    'version_state': version_state(db, number),
                     'historical_recovery': [dict(item) for item in db.execute('''SELECT r.original,r.recovered,r.created_at
                         FROM skill_package_recoveries r JOIN skill_package_revision_lineage l ON l.candidate=r.recovered
                         WHERE l.root=?''', (cycle['root'],))],

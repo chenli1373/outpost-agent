@@ -1,6 +1,8 @@
 """本机自我优化查询。只响应完整的查询句，不消费任务内容。"""
 import re
 
+from ...rsi.versions import version_notice
+
 
 def progress_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
@@ -69,7 +71,9 @@ def explanation_query(text, previous):
 def explanation_text(detail):
     verdict = (detail.get('review') or {}).get('verdict')
     status = {'pass': '独立审查通过', 'revise': '审查要求修改', 'clarify': '需要补充说明'}.get(verdict, '尚无独立审查结论')
-    if detail.get('published'):
+    if detail.get('version_state') and detail['status'] != 'superseded':
+        status += ' · ' + version_notice(detail['version_state'])
+    elif detail.get('published'):
         status += ' · 曾发布，当前版本以项目设置为准'
     elif detail.get('status') == 'superseded':
         status += ' · 已有更新的要求'

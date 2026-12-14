@@ -2,6 +2,7 @@
 
 from ..domain.skill_repair import REPEATED_CANDIDATE
 from .evaluations import evaluations
+from .versions import version_state, version_notice
 
 _LABELS = {
     'skill_candidate': '技能草稿', 'runtime_harness': '任务执行流程',
@@ -88,6 +89,10 @@ def snapshot(store, *, pending=False, limit=8):
                     continue
                 total += 1
                 if shown < limit:
+                    if source == 'package':
+                        info = version_state(db, row['id'])
+                        if row['released'] or (row['status'] == 'reviewed' and info['state'] == 'trial'):
+                            message = version_notice(info) + '。'
                     items.append({'id': f"{source}:{row['id']}", 'label': _LABELS.get(row['kind'], '流程检查'),
                                   'state': state, 'message': message})
                     shown += 1
