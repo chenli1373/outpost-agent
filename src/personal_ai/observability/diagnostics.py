@@ -1,5 +1,6 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from hashlib import file_digest
 import fcntl
 import json
 import os
@@ -182,6 +183,20 @@ def copy_state(source, destination):
     return pages
 
 
+def backup_files(directory):
+    files = {}
+    for path in directory.rglob('*'):
+        if path.is_symlink():
+            raise StateConflict('备份目录中存在链接，请核对文件来源。')
+        if path.is_dir() or path.parent == directory and path.name in (
+                DATABASE, DATABASE + '-wal', DATABASE + '-shm', DATABASE + '-journal'):
+            continue
+        regular(path)
+        with path.open('rb') as stream:
+            files[path.relative_to(directory).as_posix()] = file_digest(stream, 'sha256').hexdigest()
+    return files
+
+
 def backup(state, destination):
     private_directory(state)
     lock = state / 'service.lock'
@@ -193,7 +208,10 @@ def backup(state, destination):
             raise StateConflict('Stop the service before making an offline backup') from error
         with new_directory(state, destination):
             pages = copy_state(state, destination)
-            with readonly_database(destination) as db:
+            manifest = {'version': 1, 'files': backup_files(destination),
+                        'created_at': datetime.now(timezone.utc).isoformat()}
+            with database_connection(destination / DATABASE) as db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
                 counts = verify_database(db)
     return {'backup': str(destination), 'records': counts, 'wiki_versions': pages}
 
@@ -223,6 +241,13 @@ def restore(source, destination):
     with new_directory(source, destination):
         pages = copy_state(source, destination)
         with closing(sqlite3.connect(destination / DATABASE)) as db, db:
+            saved = db.execute("SELECT value FROM settings WHERE key='backup_manifest'").fetchone()
+            if saved:
+                manifest = json.loads(saved[0])
+                if (not isinstance(manifest, dict) or manifest.get('version') != 1
+                        or manifest.get('files') != backup_files(destination)):
+                    raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
+                db.execute("DELETE FROM settings WHERE key='backup_manifest'")
             db.execute('UPDATE inbox_policies SET model=NULL,paused=1,epoch=epoch+1')
             db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing') "
                        "OR key GLOB 'memory_sharing:*'")
@@ -306,6 +331,7 @@ def restore(source, destination):
         (destination / 'service.lock').touch(mode=0o600, exist_ok=False)
     return {'restored': str(destination), 'records': counts, 'wiki_versions': pages,
             'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
+            'file_check': '关联文件校验通过' if saved else '旧备份没有文件清单，无法核对原始文件是否齐全',
             'memory_notice': '个人记忆和原始对话已保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}
 
