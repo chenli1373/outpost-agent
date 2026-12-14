@@ -167,14 +167,25 @@ def _messages(db, owner, number, after):
     return db.execute(f'''WITH scope(origin,through) AS (
         SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
         SELECT m.id,CASE WHEN c.replacement IS NULL THEN m.role ELSE 'user' END role,
+            (m.role='user' AND c.replacement IS NULL AND EXISTS (
+                SELECT 1 FROM daily_work_drafts draft
+                JOIN daily_chat_messages reply ON reply.id=draft.message
+                JOIN daily_work_members member ON member.message=reply.id
+                WHERE draft.message=(SELECT min(next.id) FROM daily_chat_messages next
+                    WHERE next.session_id=m.session_id AND next.id>m.id)
+                AND member.number=w.number
+                AND reply.id<=s.through AND NOT EXISTS (SELECT 1 FROM daily_work_changes changed
+                    WHERE changed.owner=? AND changed.message=reply.id)
+            )) AS drafted,
             coalesce(c.replacement,substr(m.content,coalesce(seg.start,0)+1)) AS text
         FROM daily_work_members w JOIN daily_chat_messages m ON m.id=w.message
         JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
         LEFT JOIN daily_work_segments seg ON seg.message=m.id
         LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
         WHERE w.number=? AND m.id>?
-        AND NOT EXISTS (SELECT 1 FROM daily_memory_recall r WHERE r.message=m.id AND {_LINKED}) AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
-        ORDER BY m.id LIMIT 25''', (owner, owner, owner, number, after))
+        AND NOT EXISTS (SELECT 1 FROM daily_memory_recall r WHERE r.message=m.id AND {_LINKED})
+        AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
+        ORDER BY m.id LIMIT 25''', (owner, owner, owner, owner, number, after))
 
 
 def next_batch(records):
