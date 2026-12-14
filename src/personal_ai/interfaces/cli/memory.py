@@ -262,6 +262,21 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
     operation, target, replacement = action
+    if operation == 'recall':
+        data = call('/daily-chat/memories/last-recall')
+        record = data['record']
+        if not record:
+            display('当前对话的上一条消息没有可核对的个人记忆使用记录。')
+            return True
+        display(f"上次回复可用 {record['available']} 条个人记忆，筛选后 {record['selected']} 条，"
+                f"实际发给模型 {record['sent']} 条，约 {record['estimated_tokens']} Token。")
+        for item in data['items']:
+            display(f"  #{item['id']}  {item['text']}".translate(TERMINAL_CONTROLS))
+        if len(data['items']) < record['sent']:
+            display('部分记忆现在已不可用或未共享，内容已隐藏。')
+        if record['sent']:
+            display('这里只能确认发送了哪些记忆，无法判断模型实际采纳了哪一条。')
+        return True
     if operation == 'check':
         report = call('/daily-chat/memories/check')
         display(f"已检查本机个人记忆 {report['checked']} 条，包含微信专用偏好。没有修改任何记录。")

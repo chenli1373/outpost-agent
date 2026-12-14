@@ -4206,6 +4206,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding)
             return message_id, profile.name, selection
 
+    @app.get('/daily-chat/memories/last-recall')
+    async def last_memory_recall():
+        record = proactive.last_recall()
+        if not record:
+            return {'record': None}
+        selection = daily_model_choice() if model_catalog is not None else native_selection()
+        visible = memory.daily_context(daily_chat_memory_identity(selection))
+        ids = record.pop('memory_ids')
+        return {'record': dict(record, sent=len(ids)),
+                'items': [{'id': row['id'], 'text': row['value']} for row in visible if row['id'] in ids]}
+
     @app.get('/daily-chat/memories/check')
     def check_personal_memories():
         return memory.personal_check()
