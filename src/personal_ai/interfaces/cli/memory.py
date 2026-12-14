@@ -104,6 +104,24 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
 
+    from ...domain.work_events import event_request
+
+    if request := event_request(prompt):
+        data = call('/daily-chat/work-events' + ('?decisions_only=true' if request == 'decisions' else ''))
+        if not data['items']:
+            display('当前工作里没找到明确记录。可以说“查看交接记录”核对原话。')
+            return True
+        scope = f"工作 #{data['work']}" if data['work'] else '当前对话'
+        display(f'{scope} · 最近的记录（最多 20 条）')
+        for item in data['items']:
+            when = item['day'] or '记录于 ' + datetime.fromisoformat(item['recorded_at']).strftime('%Y-%m-%d %H:%M')
+            note = ' · 已更正' if item['corrected'] else ''
+            display(f"{when} · {item['kind']}{note} · 工作记录 #{item['message']}")
+            display(('  ' + item['statement']).translate(TERMINAL_CONTROLS))
+            if item['reason'] or item['kind'] in ('用户决定', '用户变更'):
+                display(('  理由：' + (item['reason'] or '原话没有说明')).translate(TERMINAL_CONTROLS))
+        display(f"可以说“查看原文 {data['items'][-1]['message']}”核对当时的说法。")
+        return True
     action = intent(prompt)
     if not action:
         payload = remember_request(prompt, project_key=project_key)

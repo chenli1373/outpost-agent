@@ -1,5 +1,6 @@
 """总会话工作记录。只保存原文引用，跨会话范围冻结在交接时的最后一条消息。"""
 
+from collections import deque
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import re
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
+from ...domain.work_events import events_from_statement
+from ...personalization.privacy import ensure_memory_safe
 from ..database import StateConflict
 from . import work_dreams, work_items, work_outputs
 
@@ -253,6 +256,35 @@ class WorkContext:
         with self.store.session() as db:
             db.execute('BEGIN')
             return work_outputs.outputs(db, self._current(db))
+
+    def work_events(self, *, decisions_only=False):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            owner = self._current(db)
+            number = work_items.focus(db, owner)
+            rows = db.execute("""WITH scope(origin,through) AS (
+                SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+                SELECT m.id,m.session_id,m.created_at,c.replacement,
+                       substr(m.content,coalesce(seg.start,0)+1) AS content
+                FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
+                LEFT JOIN daily_work_members w ON w.message=m.id
+                LEFT JOIN daily_work_segments seg ON seg.message=m.id
+                LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+                WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0)=?
+                AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""", (owner, owner, owner, number))
+            events = deque(maxlen=20)
+            for row in rows:
+                text = row['replacement'] or row['content']
+                try:
+                    ensure_memory_safe('work_event', text)
+                except StateConflict:
+                    continue
+                for event in events_from_statement(text, row['created_at']):
+                    if decisions_only and event['kind'] not in ('用户决定', '用户变更'):
+                        continue
+                    events.append(dict(event, message=row['id'], session=row['session_id'],
+                                       recorded_at=row['created_at'], corrected=bool(row['replacement'])))
+            return {'work': number, 'items': list(events)}
 
     def work_options(self, query=''):
         stamp = ''
