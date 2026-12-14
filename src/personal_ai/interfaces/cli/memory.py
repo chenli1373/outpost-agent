@@ -223,9 +223,16 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
 
     if request := event_request(prompt):
         if request == 'patterns':
-            groups = call('/daily-chat/work-patterns')['items']
+            report = call('/daily-chat/work-patterns')
+            groups = report['items']
             if not groups:
-                display('暂时没有足够依据。请切到一项已验收的工作，我会在同项目的其他已验收工作中查找重复做法。')
+                reasons = {
+                    'private': '当前对话已禁止学习，没有汇总工作经验。你可以说“查看工作时间线”回顾原记录。',
+                    'no_work': '请先切到一项已验收的工作，才能回顾同一项目里的做法。',
+                    'unaccepted': '这项工作还没有验收记录。可以先说“查看工作时间线”。',
+                    'project': '无法确认这项工作只属于一个项目。请切到同一项目下的工作再试。',
+                }
+                display(reasons.get(report.get('reason'), '暂时没有足够依据。至少要在同一项目的两项已验收工作中，都明确提过同一个有效做法。'))
                 return True
             display('同项目里多次提到的做法 · 仅供核对，还没有写入长期记忆')
             for group in groups:

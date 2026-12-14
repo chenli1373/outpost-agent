@@ -4360,7 +4360,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/daily-chat/work-patterns')
     async def daily_work_patterns():
-        return {'items': proactive.work_patterns()}
+        return proactive.work_pattern_report()
 
     @app.get('/daily-chat/work-events')
     async def daily_work_events(decisions_only: bool = False, review: bool = False):

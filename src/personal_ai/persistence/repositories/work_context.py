@@ -279,15 +279,20 @@ class WorkContext:
             yield row, text
 
     def work_patterns(self):
+        return self.work_pattern_report()['items']
+
+    def work_pattern_report(self):
         """只在当前会话可见、与当前工作同项目的已验收事项中核对原话。"""
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
             focus = work_items.focus(db, owner)
-            if not focus or work_dreams.excluded(db, owner):
-                return []
+            if work_dreams.excluded(db, owner):
+                return {'items': [], 'reason': 'private'}
+            if not focus:
+                return {'items': [], 'reason': 'no_work'}
             if not list(work_outputs.acceptance_events(db, owner, focus)):
-                return []
+                return {'items': [], 'reason': 'unaccepted'}
             # 包括未验收的关联任务，不能把混合项目的反馈归入某一个项目。
             items = db.execute("""WITH scope(origin,through) AS (
                 SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
@@ -303,7 +308,7 @@ class WorkContext:
                 ORDER BY i.revision DESC""", (owner, owner, owner))
             projects = {row['number']: row['directory'] for row in items}
             if focus not in projects:
-                return []
+                return {'items': [], 'reason': 'project'}
             observations = []
             for number, directory in projects.items():
                 if directory != projects[focus]:
@@ -316,7 +321,7 @@ class WorkContext:
                     for observation in review_observations(text):
                         source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])
                         observations.append((observation, source))
-            return repeated_methods(observations)
+            return {'items': repeated_methods(observations)}
 
     def work_events(self, *, decisions_only=False, review=False):
         with self.store.session() as db:
