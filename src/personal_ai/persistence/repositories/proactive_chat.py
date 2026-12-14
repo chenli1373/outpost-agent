@@ -403,10 +403,15 @@ class ProactiveChatRecords(WorkContext):
         if not messages:
             return {}
         with self.store.session() as db:
-            rows = db.execute("""SELECT message,memory_ids FROM daily_memory_recall
-                WHERE message IN (SELECT value FROM json_each(?)) AND memory_ids!='[]'""",
-                              (json.dumps(sorted(messages)),))
-            return {row['message']: set(json.loads(row['memory_ids'])) for row in rows}
+            rows = db.execute("""SELECT message,memory_ids,diagnostics FROM daily_memory_recall
+                WHERE message IN (SELECT value FROM json_each(?))""", (json.dumps(sorted(messages)),))
+            dependencies = {}
+            for row in rows:
+                ids = set(json.loads(row['memory_ids']))
+                ids.update(json.loads(row['diagnostics'] or '{}').get('history_memory_ids', []))
+                if ids:
+                    dependencies[row['message']] = ids
+            return dependencies
 
     def last_recall(self):
         with self.store.session() as db:
@@ -418,6 +423,8 @@ class ProactiveChatRecords(WorkContext):
                 diagnostics = json.loads(row['diagnostics'] or '{}')
                 if diagnostics.get('channel') == 'wechat':
                     return None
+                if inherited := diagnostics.pop('history_memory_ids', []):
+                    diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
     def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None):

@@ -99,17 +99,17 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 diagnostics['read_failed'] = True
                 logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
         # 只有发给模型的记忆编号可追溯，无法可靠定位旧回复中改写过的偏好。
-        history_ids = set()
-        if memory is not None and not proactive_session:
+        def reply_ids():
             replies = {row['id'] for row in history if row['role'] == 'assistant'}
             replies.update(item['id'] for item in work if item.get('kind') == '助手回复')
-            dependencies = records.recall_dependencies(replies)
+            return replies
+
+        dependencies = {}
+        if memory is not None and not proactive_session:
+            dependencies = records.recall_dependencies(reply_ids())
             if dependencies:
                 visible = {row['id'] for row in available}
                 hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
-                for mid, ids in dependencies.items():
-                    if mid not in hidden:
-                        history_ids.update(ids)
                 if hidden:
                     history = [row for row in history if row['id'] not in hidden]
                     work = [item for item in work if item.get('id') not in hidden]
@@ -158,6 +158,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             prompt = render()
         if not budget.fits(prompt) or source == 'reply' and not history:
             raise ContextLimit('日常聊天')
+        # 只追踪裁剪后仍会发送的历史。旧回复可能已经转述过更早的内容。
+        history_ids = {number for mid in reply_ids() for number in dependencies.get(mid, ())}
+
         def authorize():
             if source == 'proactive':
                 observe_tick()
@@ -192,6 +195,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if not proactive_session and (session_id is None or shared_binding is not None):
             if shared_binding is not None:
                 diagnostics['channel'] = 'wechat'
+            if history_ids:
+                diagnostics['history_memory_ids'] = sorted(history_ids)
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         message_id = (records.complete(generation, text, work_route=True, recall=recall) if work_routes
