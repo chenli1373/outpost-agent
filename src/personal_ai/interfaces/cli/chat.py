@@ -28,7 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from .rsi import explanation_query, explanation_text, progress_query, progress_text, quality_text
+from .rsi import experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2400,6 +2400,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if query := progress_query(prompt):
                             pending = query == 'pending'
                             try:
+                                if query == 'experience':
+                                    if not active_project:
+                                        print('请先打开想查看的项目，再问“这个项目积累了什么经验？”')
+                                        continue
+                                    entries = call_api('/rsi/experience?' + urlencode({'project_key': active_project}))
+                                    viewed_revisions = [str(entry['revision']) for entry in entries]
+                                    print(experience_text(entries).translate(_TERMINAL_CONTROLS))
+                                    continue
                                 if query in ('quality', 'recent_quality'):
                                     route = '/rsi/quality?recent=true' if query == 'recent_quality' else '/rsi/quality'
                                     print(quality_text(call_api(route)))

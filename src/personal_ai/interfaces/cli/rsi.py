@@ -9,6 +9,9 @@ def progress_query(text):
     if text in ('/rsi', '/rsi待确认'):
         return 'pending' if text.endswith('待确认') else 'all'
     text = re.sub(r'^(?:请问|请|麻烦你)?(?:帮我)?(?:看看|查一下|看一下|查看|查询|说说)?', '', text)
+    if text == '/rsi经验' or re.fullmatch(
+            r'(?:你|你在)?(?:这个项目|本项目|当前项目|这里)(?:里|中)?(?:最近)?(?:学到了?什么|积累了什么经验|有哪些经验|的优化经验)', text):
+        return 'experience'
     if text == '/rsi审核' or re.fullmatch(
             r'(?:你的|你|最近|近七天|近7天|这几天|目前|本机)?(?:自我优化的?)?(?:审核|审查)(?:结果统计|统计|质量|情况|通过了多少|有多少分歧)(?:怎么样|如何|呢)?', text):
         return 'recent_quality' if text.startswith(('最近', '近七天', '近7天', '这几天')) else 'quality'
@@ -91,4 +94,26 @@ def explanation_text(detail):
         lines.append('还没有实际任务的对照记录。')
     else:
         lines.append(f"已有 {len(detail['comparisons'])} 次对照记录，具体效果需核对对照结果。")
+    return '\n'.join(lines)
+
+
+def experience_text(entries):
+    if not entries:
+        return '这个项目还没有可查看的技能修订经验。'
+    lines = ['本项目最近的技能修订经验']
+    for entry in entries:
+        status = '已有更新的要求' if entry['superseded'] else version_notice(entry['version'])
+        lines.append(f"技能修订 #{entry['revision']} · {status}")
+        note = entry.get('reflection')
+        if note:
+            lines.extend([f"  做法  {note['change']}", f"  适用范围  {note['scope']}", f"  留意  {note['risk']}"])
+        for old in entry['previous']:
+            reason = '独审退回' if old['verdict'] == 'revise' else '试验后退回'
+            lines.append(f"  第 {old['attempt']} 轮{reason}  " + old.get('reflection', {}).get('change', '未记录改法'))
+        if entry['evaluation']:
+            result = '已完成' if entry['evaluation_status'] == 'succeeded' else '未完成'
+            lines.append(f"  对照 #{entry['evaluation']} {result}，效果请查看评测记录。")
+        elif not entry['published_at']:
+            lines.append('  尚无对照结果。')
+    lines.append(f"想看具体依据，可以说“查看技能修订{entries[0]['revision']}”。")
     return '\n'.join(lines)

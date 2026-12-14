@@ -4778,6 +4778,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...rsi.quality import review_quality
         return review_quality(store, recent=recent)
 
+    @app.get('/rsi/experience')
+    def rsi_experience(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')]):
+        from ...rsi.experience import project_experience
+        return project_experience(store, project_key)
+
     @app.get('/attention')
     async def attention(source: Literal['research', 'weekly'] | None = None):
         inboxes = [select_inbox(source)] if source else list(workflows)
