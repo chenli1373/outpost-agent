@@ -1301,7 +1301,7 @@ class PackageCandidates:
             row = db.execute("SELECT * FROM skill_package_revision_controls WHERE state='queued' AND authorized ORDER BY candidate LIMIT 1").fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE skill_package_revision_controls SET state='running' WHERE candidate=?", (row['candidate'],))
+            db.execute("UPDATE skill_package_revision_controls SET state='running',error=NULL WHERE candidate=?", (row['candidate'],))
             return dict(row) | {'state': 'running', 'model_selection': json.loads(row['model_selection'])}
 
     @staticmethod

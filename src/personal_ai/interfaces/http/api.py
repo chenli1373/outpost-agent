@@ -1578,8 +1578,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                  resolve_runner=frozen_runner, context_budget=context_budget)
 
     async def execute_installed_revision(job):
-        await execute_package_revision(package_candidates, job, resolve_runner=frozen_runner, context_budget=context_budget)
-        package_comparisons.advance_sample_repair(job['candidate'])
+        result = await execute_package_revision(package_candidates, job, resolve_runner=frozen_runner,
+            context_budget=context_budget, should_yield=lambda: runtime_runnable() or daily_reply_lock.locked()
+            or store.has_runnable_ticket(workflows, model_id))
+        if result != 'yielded':
+            package_comparisons.advance_sample_repair(job['candidate'])
 
     def cancel_proactive_chat():
         if (chat_job is not None and chat_job is not asyncio.current_task()
@@ -1714,7 +1717,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         elif not evaluation_scheduled and sources.get('weekly') in eligible_scopes and (
                                 revision := auto_revisions.claim(str(sources['weekly']), model_id)):
                             extraction_job = asyncio.create_task(run_exclusive(execute_weekly_revision, revision, sources['weekly']))
-                        elif not evaluation_scheduled and (package_job := package_candidates.claim_execution()):
+                        elif not evaluation_scheduled and not daily_reply_lock.locked() and (package_job := package_candidates.claim_execution()):
                             extraction_job = asyncio.create_task(run_exclusive(execute_installed_revision, package_job))
                         elif not evaluation_scheduled and isinstance(runtime_service, RuntimeService):
                             scopes = [path for path in sources.values() if path not in failed_scans

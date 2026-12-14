@@ -22,6 +22,8 @@ def progress(row):
             return result
     if row['released'] or status == 'published':
         return 'published', '曾发布新版本。当前使用的版本请以实际设置为准。'
+    if status == 'queued' and reason == 'foreground_pending':
+        return 'active', '已保存进度，先处理你的任务，空闲后继续。'
     if status in ('queued', 'running'):
         return 'active', '正在排队，无需重复提交。' if status == 'queued' else '正在处理。'
     if status in ('no_change', 'no_change_required'):

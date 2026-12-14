@@ -287,13 +287,19 @@ async def plan_package_candidate(candidates, number, *, runner, model_id, call_l
                                   authorize=authorize)
 
 
-async def execute_package_revision(candidates, job, *, resolve_runner, context_budget=None):
+async def execute_package_revision(candidates, job, *, resolve_runner, context_budget=None, should_yield=None):
     from ..adapters.pi.runner import PiRunner, WorkerError
     from ..runtime.context import ContextLimit
 
     def authorize(db):
         candidates.require_execution(db, job)
         resolve_runner(job['model_selection'])
+
+    def yield_after_save():
+        if should_yield is None or not should_yield():
+            return False
+        candidates.finish_execution(job, 'queued', 'foreground_pending')
+        return True
 
     try:
         readiness = candidates.candidate_readiness(job['candidate'])
@@ -323,6 +329,8 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
                                         readiness['reason'])
             return
         while True:
+            if yield_after_save():
+                return 'yielded'
             try:
                 await generate_package_candidate(candidates, job['candidate'], **options)
             except SkillEvidenceInsufficient as decision:
@@ -337,6 +345,8 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
                     break
                 continue
 
+            if yield_after_save():
+                return 'yielded'
             review = await review_package_candidate(candidates, job['candidate'], runner=runner, model_id=model_id,
                                                    authorize=authorize, budget=budget)
             if review['verdict'] != 'revise':
