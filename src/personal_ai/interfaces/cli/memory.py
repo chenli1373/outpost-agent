@@ -195,12 +195,20 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...domain.work_events import event_request
 
     if request := event_request(prompt):
-        data = call('/daily-chat/work-events' + ('?decisions_only=true' if request == 'decisions' else ''))
+        query = {'decisions': '?decisions_only=true', 'review': '?review=true'}.get(request, '')
+        data = call('/daily-chat/work-events' + query)
+        if request == 'review' and not data['items']:
+            display('当前工作还没有可核对的正式验收记录。说“查看工作时间线”可以先回顾讨论和进度。')
+            return True
         if not data['items']:
             display('当前工作里没找到明确记录。可以说“查看交接记录”核对原话。')
             return True
         scope = f"工作 #{data['work']}" if data['work'] else '当前对话'
-        display(f'{scope} · 最近的记录（最多 20 条）')
+        if request == 'review':
+            display(f'{scope} · 工作复盘（最近 5 次验收和最多 15 条相关记录）')
+            display('下面的做法和问题来自你在这项工作里的原话，仅供回顾，不会自动变成长期偏好。')
+        else:
+            display(f'{scope} · 最近的记录（最多 20 条）')
         for item in data['items']:
             stamp = item['recorded_at']
             when = ('更正于 ' if item['corrected'] else '记录于 ') + (

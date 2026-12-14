@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from heapq import nlargest
+from itertools import chain
 import json
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import re
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
-from ...domain.work_events import events_from_statement
+from ...domain.work_events import events_from_statement, review_observations
 from ...personalization.privacy import ensure_memory_safe
 from ..database import StateConflict
 from . import work_dreams, work_items, work_outputs
@@ -257,7 +258,7 @@ class WorkContext:
             db.execute('BEGIN')
             return work_outputs.outputs(db, self._current(db))
 
-    def work_events(self, *, decisions_only=False):
+    def work_events(self, *, decisions_only=False, review=False):
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
@@ -280,12 +281,15 @@ class WorkContext:
                     except StateConflict:
                         continue
                     stamp = row['changed_at'] if row['replacement'] else row['created_at']
-                    for event in events_from_statement(text, stamp):
+                    events = events_from_statement(text, stamp)
+                    if review:
+                        events = chain(events, review_observations(text))
+                    for event in events:
                         if decisions_only and event['kind'] not in ('用户决定', '用户变更'):
                             continue
                         yield dict(event, message=row['id'], session=row['session_id'], original_at=row['created_at'],
                                    recorded_at=stamp, corrected=bool(row['replacement']))
-                if not decisions_only:
+                if not decisions_only and not review:
                     yield from work_outputs.acceptance_events(db, owner, number)
 
             def order(pair):
@@ -293,6 +297,18 @@ class WorkContext:
                 stamp = event['recorded_at'] or event['original_at']
                 return datetime.fromisoformat(stamp).timestamp(), index
 
+            if review:
+                # 独立保留验收依据，避免被后续对话挤出时间线。
+                receipts = list(work_outputs.acceptance_events(db, owner, number))[:5]
+                if not receipts:
+                    return {'work': number, 'items': []}
+                groups = {}
+                for pair in enumerate(candidates()):
+                    group = groups.setdefault(pair[1]['kind'], [])
+                    group.append(pair)
+                    group[:] = nlargest(3, group, key=order)
+                notes = nlargest(15, chain.from_iterable(groups.values()), key=order)
+                return {'work': number, 'items': receipts + [event for _, event in notes]}
             recent = nlargest(20, enumerate(candidates()), key=order)
             return {'work': number, 'items': [event for _, event in reversed(recent)]}
 

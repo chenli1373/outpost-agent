@@ -4342,8 +4342,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'deleted': True}
 
     @app.get('/daily-chat/work-events')
-    async def daily_work_events(decisions_only: bool = False):
-        return proactive.work_events(decisions_only=decisions_only)
+    async def daily_work_events(decisions_only: bool = False, review: bool = False):
+        return proactive.work_events(decisions_only=decisions_only, review=review and not decisions_only)
 
     @app.get('/daily-chat/work-options')
     async def work_options(query: str = Query(default='', max_length=60)):

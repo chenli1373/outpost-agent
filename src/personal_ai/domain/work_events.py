@@ -13,6 +13,8 @@ _UNCERTAIN = re.compile(r'如果|假设|要是|比如|例如|可能|也许|打�
 
 def event_request(text):
     text = text.strip().rstrip('。？?!！')
+    if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我|我们来)?(?:复盘(?:一下|下)?(?:这项工作|这个任务|这件事|这次工作)|(?:看看|查看)?工作复盘|这项工作怎么做成的)', text):
+        return 'review'
     if _QUERY.fullmatch(text):
         return 'timeline' if re.search('时间线|大事记|工作事件', text) else 'decisions'
 
@@ -44,3 +46,18 @@ def events_from_statement(content, created_at):
         if relative and recorded and recorded.tzinfo is not None:
             day = (recorded.date() - timedelta(days={'今天': 0, '昨天': 1, '前天': 2}[relative])).isoformat()
         yield {'kind': kind, 'statement': verb + detail, 'reason': reason, 'day': day, 'evidence': sentence}
+
+
+_REVIEW = re.compile(r'^(?:我(?:们)?(?:发现|觉得|认为)?|这次)?(有效的做法[：:]|成功的关键是|最有用的是|靠的是|失败的原因是|失败原因[：:]|问题出在|踩的坑是|需要改进的是|下次要注意)(.+)$')
+
+
+def review_observations(content):
+    """保留用户自己的归因，不从验收结果反推成功原因。"""
+    for sentence in re.split(r'[。；;！!\n]', content):
+        sentence = sentence.strip()
+        match = _REVIEW.fullmatch(sentence)
+        if not match or len(sentence) > 400 or _UNCERTAIN.search(sentence):
+            continue
+        useful = match[1].startswith(('有效', '成功', '最有用', '靠'))
+        yield {'kind': '用户认可的做法' if useful else '用户指出的问题或改进点',
+               'statement': sentence, 'evidence': sentence, 'reason': None, 'day': None}
