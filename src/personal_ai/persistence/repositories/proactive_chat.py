@@ -163,6 +163,8 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            if not after_suspend:
+                db.execute("UPDATE daily_dream_queue SET status='uncertain' WHERE status='running'")
             interrupted = db.execute("""UPDATE daily_chat_generations SET status='interrupted',error=?
                 WHERE status='generating' AND (NOT ? OR source='proactive') RETURNING id,source,started_at""",
                                      ('system_resumed' if after_suspend else 'service_stopped', after_suspend)).fetchall()

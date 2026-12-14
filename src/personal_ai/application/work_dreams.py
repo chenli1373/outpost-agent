@@ -1,6 +1,7 @@
 """只在已有自动额度内整理指定工作的文本，不提供工具或执行入口。"""
 import asyncio
 from copy import copy
+from uuid import uuid4
 import json
 import logging
 import re
@@ -79,6 +80,8 @@ def validate(job, text):
 async def consolidate(records, job, resolve, busy, budget):
     store = records.store
 
+    claimed = dict(job, stamp=uuid4().hex)
+
     def authorize():
         if busy() or resolve()[2] != job['identity']:
             raise StateConflict('工作环境已变化')
@@ -100,14 +103,18 @@ async def consolidate(records, job, resolve, busy, budget):
         text = await measured_call(store, runner, prompt, kind='work_dream', owner=job['owner'],
                                    attempt=(job['previous'] or {}).get('version', 0)+1, arm=str(job['number']),
                                    model=model, stage='Dreaming', automatic=True, authorize=authorize,
-                                   authorize_in_transaction=lambda db: dreams.check(db, job))
+                                   authorize_in_transaction=lambda db: dreams.claim(db, job, claimed['stamp']))
         authorize()
-        dreams.save(store, job, validate(job, text))
+        dreams.save(store, claimed, validate(job, text), dispatched=True)
     except asyncio.CancelledError:
-        dreams.defer(store, job, 'pending')
+        dreams.defer(store, claimed, 'uncertain')
         raise
-    except (DispatchBudgetReached, StateConflict):
+    except StateConflict:
+        dreams.defer(store, claimed, 'uncertain')
+        dreams.defer(store, job, 'pending')
+    except DispatchBudgetReached:
         dreams.defer(store, job, 'pending')
     except Exception as error:
         logger.warning('工作摘要未更新（%s）', type(error).__name__)
+        dreams.defer(store, claimed, 'failed')
         dreams.defer(store, job, 'failed')

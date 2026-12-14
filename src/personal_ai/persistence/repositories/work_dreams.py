@@ -61,6 +61,9 @@ def history(records):
 def touch(db, owner, number, *, invalidate=False):
     if invalidate:
         db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=?', (owner, number))
+    if db.execute("SELECT 1 FROM daily_dream_queue WHERE owner=? AND number=? AND status='uncertain'",
+                  (owner, number)).fetchone():
+        return
     db.execute('''INSERT OR REPLACE INTO daily_dream_queue
         SELECT owner,?,?,'pending',unixepoch() FROM daily_dream_policy WHERE owner=?''',
                (number, uuid4().hex, owner))
@@ -69,7 +72,7 @@ def touch(db, owner, number, *, invalidate=False):
 def inherit(db, owner, source):
     for table, fields in (('daily_dream_policy', 'identity,idle'),
                           ('daily_dream_versions', 'number,version,through,facts,created'),
-                          ('daily_dream_queue', 'number,hex(randomblob(16)),status,updated')):
+                          ('daily_dream_queue', "number,hex(randomblob(16)),CASE WHEN status='running' THEN 'uncertain' ELSE status END,updated")):
         db.execute(f'INSERT INTO {table} SELECT ?,{fields} FROM {table} WHERE owner=?', (owner, source))
 
 
@@ -101,8 +104,12 @@ def control(db, owner, number, action, identity, idle):
     elif action == 'dream_retry':
         if not policy or identity != policy['identity'] or not number:
             raise StateConflict('请先选择工作并为当前模型开启空闲整理。')
+        if db.execute("SELECT 1 FROM daily_dream_queue WHERE owner=? AND number=? AND status='running'",
+                      (owner, number)).fetchone():
+            raise StateConflict('这项工作正在整理，请稍后说“查看整理状态”。')
         touch(db, owner, number)
-        db.execute("UPDATE daily_dream_queue SET status='requested' WHERE owner=? AND number=?", (owner, number))
+        db.execute("UPDATE daily_dream_queue SET status='requested',stamp=? WHERE owner=? AND number=?",
+                   (uuid4().hex, owner, number))
     elif action == 'dream_undo':
         previous = latest(db, owner, number)
         if not previous:
@@ -174,18 +181,25 @@ def next_batch(records):
                             'messages': messages, 'previous': previous, 'more': message is not None}
 
 
-def check(db, job):
+def claim(db, job, stamp):
+    # 与额度预留同事务。另一派发者即使已读取相同批次，也无法再次领取。
+    check(db, job)
+    db.execute("UPDATE daily_dream_queue SET status='running',stamp=? WHERE stamp=?", (stamp, job['stamp']))
+
+
+def check(db, job, *, dispatched=False):
     if not db.execute('''SELECT 1 FROM daily_dream_queue q JOIN daily_dream_policy p USING(owner)
         JOIN proactive_chat_state s ON s.session_id=q.owner AND s.id=1
-        WHERE q.owner=? AND q.number=? AND q.stamp=? AND q.status IN ('pending','requested') AND p.identity=?
-        AND s.activity_revision=?''', (job['owner'], job['number'], job['stamp'], job['identity'], job['activity'])).fetchone():
+        WHERE q.owner=? AND q.number=? AND q.stamp=? AND (q.status='running' AND ? OR q.status IN ('pending','requested') AND NOT ?) AND p.identity=?
+        AND s.activity_revision=?''', (job['owner'], job['number'], job['stamp'],
+                dispatched, dispatched, job['identity'], job['activity'])).fetchone():
         raise StateConflict('空闲整理依据已变更')
 
 
-def save(store, job, facts):
+def save(store, job, facts, *, dispatched=False):
     with store.session() as db:
         db.execute('BEGIN IMMEDIATE')
-        check(db, job)
+        check(db, job, dispatched=dispatched)
         version = (job['previous'] or {}).get('version', 0) + 1
         pair = job['owner'], job['number']
         db.execute('''INSERT INTO daily_dream_versions(owner,number,version,through,facts) VALUES (?,?,?,?,?)''',
@@ -197,4 +211,5 @@ def save(store, job, facts):
 
 def defer(store, job, status):
     with store.session() as db:
-        db.execute('UPDATE daily_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?', (status, job['stamp']))
+        db.execute("""UPDATE daily_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?
+                      AND status IN ('pending','requested','running')""", (status, job['stamp']))
