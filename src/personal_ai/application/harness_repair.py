@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pydantic_core import PydanticCustomError
 
 from .repair_service import SKILL_REPAIR_MAX_ROUNDS
+from ..rsi.experiments import probe
 from ..rsi.review import review_decision
 from ..adapters.pi.runner import WorkerError, measured_call
 from ..domain.calls import NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
@@ -490,7 +491,7 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
                       'production_applied': False, 'repair_id': repair_id, 'tests': list(tests),
                       'candidate_digest': candidate_digest, 'patch': patch, 'isolation_mode': isolation_mode,
                       'test_digests': test_digests, 'fixed_test_passed': test_result['verdict'] == 'pass'}
-            if baseline['verdict'] in {'pass', 'fail'} and test_result['verdict'] == 'pass':
+            if baseline['verdict'] in {'pass', 'fail'} and test_result['verdict'] in {'pass', 'fail'}:
                 record['same_executed_cases'] = baseline['executed_cases_digest'] == test_result['executed_cases_digest']
     except subprocess.TimeoutExpired:
         record = {'stage': 'isolated_replay', 'verification_kind': 'isolated_test',
@@ -518,6 +519,7 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
             store.check_runtime_repair_origin(repair['trigger'], db=db)
         except StateConflict:
             record.update(verdict='interrupted', error='repair_origin_changed')
+        _, record['comparison_note'] = probe(record)
         store.record_repair_attempt(repair_id, record, db=db)
     return record | {'status': store.get_repair(repair_id)['status']}
 

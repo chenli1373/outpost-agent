@@ -1,7 +1,10 @@
 """从两层修订的原始记录生成只读快照。编号只在各自来源内有序。"""
 
+import json
+
 from ..domain.skill_repair import REPEATED_CANDIDATE
 from .evaluations import evaluations
+from .experiments import harness_progress
 from .versions import version_state, version_notice
 
 _LABELS = {
@@ -13,6 +16,10 @@ _LABELS = {
 
 def progress(row):
     status, reason = row['status'], row['error']
+    if row['kind'] == 'runtime_harness':
+        result = harness_progress(status, json.loads(row['history']), row['acknowledged'])
+        if result:
+            return result
     if row['released'] or status == 'published':
         return 'published', '曾发布新版本。当前使用的版本请以实际设置为准。'
     if status in ('queued', 'running'):
@@ -68,7 +75,8 @@ _SOURCES = {
         LEFT JOIN skill_package_candidate_reviews v ON v.candidate=r.candidate
         LEFT JOIN skill_package_releases p ON p.candidate=r.candidate
         WHERE l.superseded_by IS NULL''',
-    'repair': '''SELECT id,kind,status,error,acknowledged_at IS NOT NULL acknowledged,
+    'repair': '''SELECT id,kind,status,error,CASE WHEN kind='runtime_harness' AND json_valid(history) THEN history ELSE '[]' END history,
+        acknowledged_at IS NOT NULL acknowledged,
         CASE WHEN error='review_format_failure_not_reproduced' AND json_valid(history)
         THEN json_extract(history,'$[0].outcome') END outcome,
         EXISTS(SELECT 1 FROM review_format_releases f WHERE f.repair_id=r.id) released
