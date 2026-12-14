@@ -6110,7 +6110,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         frozen = ({'holdouts': {'digest': holdouts['digest'], 'case_count': len(holdouts['manifest']['cases'])}}
                   if holdouts else {})
         return package_candidates.status(number) | frozen | ({'comparisons': ids, 'comparison_usage': package_comparisons.usage(number),
-                                                    'comparison_assessments': package_comparisons.assessments(number)}
+                                                    'comparison_assessments': package_comparisons.assessments(number, include_metrics=True)}
                                                    if (ids := package_comparisons.linked(number)) else {})
 
     @app.get('/skills/auto-revisions')

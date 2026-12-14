@@ -180,7 +180,12 @@ class PackageComparisons:
             with self.store.session() as db:
                 row = db.execute('SELECT request,digest FROM skill_package_replay_materials WHERE candidate=?', (number,)).fetchone()
             notes = []
-            if row is None and model_skills is not None:
+            # 原授权只含技能自身资源时，冻结的包已经包含全部输入，不补读宿主文件。
+            internal_only = (not output_paths and not include_holdouts and not include_adjacent
+                             and scope.get('read_files') is not None and not scope.get('read_roots')
+                             and not any(message['role'] == 'tool' for message in conditions['context'])
+                             and self.candidates.candidate_readiness(number, inputs=inputs)['state'] == 'not_required')
+            if row is None and (model_skills is not None or internal_only):
                 files, materials_digest = {}, _digest({})
             else:
                 files = self.candidates.replay_materials(number)
@@ -421,7 +426,7 @@ class PackageComparisons:
                                                          resumed_from=payload.get('resumed_from'))
             return result
 
-    def assessments(self, number, *, db=None):
+    def assessments(self, number, *, db=None, include_metrics=False):
         """汇总独立审查的合规变化，不代替返工评分或发布审批。"""
         with (self.store.session() if db is None else nullcontext(db)) as db:
             current = db.execute('SELECT candidate_digest,inputs FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
@@ -478,6 +483,12 @@ class PackageComparisons:
                         else:
                             assessment['status'] = 'no_demonstrated_improvement'
                         assessment['case_count'] = len(reviews)
+                        if include_metrics:
+                            from ..rsi.comparison import sample_metrics
+                            usage = self.store.usage(db, 'evaluation', link['evaluation'], reveal=False,
+                                                     resumed_from=payload.get('resumed_from'))
+                            if metrics := sample_metrics(payload, usage):
+                                assessment['metrics'] = metrics
                         assessment['program_checks'] = package_format_checks(payload, inputs['validation_plan'], bindings=bindings,
                                                                              semantic_reviews=semantic_reviews)
                         assessment['review_status'] = assessment['status']

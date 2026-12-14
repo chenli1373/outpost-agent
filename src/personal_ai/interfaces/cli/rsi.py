@@ -48,7 +48,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -72,6 +72,32 @@ def revision_usage_text(usage):
     return lines
 
 
+def comparison_text(detail):
+    lines = []
+    labels = {'candidate_failed': '新方法未通过，先核对退回原因。', 'inconclusive': '依据不足，暂时无法判断。',
+              'review_compliance_improved': '新方法通过了原来未通过的审查。实际返工是否减少还需要验证。',
+              'no_demonstrated_improvement': '两种方法都通过了审查，暂未证明质量有提升。',
+              'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
+    for number, result in detail.get('comparison_assessments', {}).items():
+        title = '当前方案' if result['current_candidate'] else '旧方案'
+        lines.append(f"{title}对照 #{number} · " + labels.get(result['status'], '对照依据有待核对。'))
+        if 'metrics' not in result:
+            continue
+        for key, label in [('baseline', '原方法'), ('candidate', '新方法')]:
+            data = result['metrics'][key]
+            duration = data['elapsed_call_seconds']
+            text = [f"  {label}  审查通过 {data['passed']}/{result['case_count']} 例"]
+            if data['unknown']:
+                text.append(f"{data['unknown']} 例依据不足")
+            text.append(f"{data['attempted_dispatches']} 次模型调用" if data['attempted_dispatches'] is not None else '调用次数未知')
+            text.append(f'{duration:.1f} 秒' if duration is not None else '耗时未记全')
+            text.append(f"{data['tokens']:,} Token" if data['tokens'] is not None else '用量未记全')
+            lines.append(' · '.join(text))
+        if result.get('program_checks', {}).get('status') == 'not_checked':
+            lines.append('  尚未完成自动格式检查。')
+    return lines
+
+
 def explanation_text(detail):
     verdict = (detail.get('review') or {}).get('verdict')
     status = {'pass': '独立审查通过', 'revise': '审查要求修改', 'clarify': '需要补充说明'}.get(verdict, '尚无独立审查结论')
@@ -84,6 +110,7 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    lines.extend(comparison_text(detail))
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
     if not note:
@@ -94,7 +121,7 @@ def explanation_text(detail):
         lines.append(f'  {label}  {note[key]}')
     if not detail.get('comparisons'):
         lines.append('还没有实际任务的对照记录。')
-    else:
+    elif not detail.get('comparison_assessments'):
         lines.append(f"已有 {len(detail['comparisons'])} 次对照记录，具体效果需核对对照结果。")
     return '\n'.join(lines)
 
