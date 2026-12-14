@@ -80,6 +80,10 @@ def remember_request(text, *, project_key=None, now=None):
 
 def intent(text):
     text = re.sub(r'^(?:请你?|麻烦你?)?(?:帮我)?', '', text.strip().rstrip('。！？?!'))
+    if re.fullmatch(r'(?:查看|看看|显示|说说)?(?:我的|个人|我的个人|用户)?画像|你(?:现在|目前)?对我(?:有哪?些了解|了解多少|知道些什么)|你都了解我什么', text):
+        return 'profile', 'local', ''
+    if re.fullmatch(r'(微信|微信端|当前模型|聊天模型|模型|现在的模型)(?:现在|目前)?(?:能|可以)(?:看到|读取|使用)(?:我的|我)?(?:哪些|什么|哪些个人)(?:记忆|偏好|信息)?', text):
+        return 'profile', 'wechat' if text.startswith('微信') else 'model', ''
     if text in ('你记得我哪些事情','你记得我什么','你对我了解多少','查看个人记忆','看看我的记忆','查看我的偏好','你记住了什么'):
         return 'list', '', ''
     if text in ('开启微信记忆共享','允许微信使用记忆','允许微信读取记忆'):

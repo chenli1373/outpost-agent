@@ -4201,6 +4201,27 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding)
             return message_id, profile.name, selection
 
+    @app.get('/daily-chat/memories/profile')
+    async def current_memory_profile(view: Literal['local', 'model', 'wechat'] = 'local'):
+        from ...personalization.profile import profile_items
+
+        if view == 'wechat':
+            policy = await wechat_memory_policy()
+            binding = require_clawbot().connector.binding()
+            if not binding or (binding['memory_epoch'] or binding['generation']) != policy['epoch']:
+                raise StateConflict('微信共享已变化，请重新查看。')
+            rows = memory.shared_context(policy['memory_identity'], binding, policy['session'])
+            return {'items': profile_items(rows), 'sharing': policy['mode'] != 'off', 'model': policy['model']}
+        selection = daily_model_choice() if model_catalog is not None else native_selection()
+        identity = daily_chat_memory_identity(selection)
+        if view == 'model':
+            rows = memory.daily_context(identity)
+        else:
+            rows = memory.active_for('global')
+            rows.extend(row for row in memory.active_for('channel:wechat') if row['scope'] == 'channel:wechat')
+        return {'items': profile_items(rows), 'sharing': memory.sharing('daily-chat', identity),
+                'model': selected_model_id(selection)}
+
     @app.get('/daily-chat/memories/wechat')
     async def wechat_memory_policy():
         binding = require_clawbot().connector.binding()

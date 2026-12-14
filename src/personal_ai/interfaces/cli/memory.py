@@ -153,6 +153,41 @@ def _store_preference(payload, call, choose, display):
     return None
 
 
+def _show_profile(data, view, display):
+    from .terminal import TERMINAL_CONTROLS
+
+    title = {'local': '本机画像', 'model': '电脑聊天模型可读取的记忆', 'wechat': '微信共享会话可读取的记忆'}[view]
+    display(title)
+    if view == 'local':
+        display('这里列出已确认且当前有效的偏好。微信专用偏好需单独授权。')
+    elif not data['sharing']:
+        display('尚未授权读取记忆。已有聊天记录仍可能用于回复。')
+        return
+    else:
+        display(f"{data['model']} 可按需使用以下记忆，每次回复用到的内容可能不同。".translate(TERMINAL_CONTROLS))
+    groups = {}
+    for item in data['items']:
+        groups.setdefault(item['group'], []).append(item)
+    if not groups:
+        display('目前没有可显示的偏好。可以说“请记住，以后回答先给结论”。')
+        return
+    for group, items in groups.items():
+        display(group)
+        for item in items:
+            tags = [item['source']]
+            if item['scope'] == 'channel:wechat':
+                tags.append('微信专用')
+            elif view == 'local':
+                tags.append('全局' if data['sharing'] else '全局，未向当前电脑模型共享')
+            if item['expires_at'] is not None:
+                tags.append(datetime.fromtimestamp(item['expires_at']).strftime('%Y-%m-%d %H:%M 失效'))
+            if item['default_id']:
+                tags.append(f"暂时代替 #{item['default_id']}")
+            display(f"  #{item['id']}  {item['text']}  ·  {' · '.join(tags)}".translate(TERMINAL_CONTROLS))
+    first = data['items'][0]['id']
+    display(f'可以说“查看记忆 #{first} 的来源”或“把记忆 #{first} 改成新内容”。')
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -204,6 +239,9 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
     operation, target, replacement = action
+    if operation == 'profile':
+        _show_profile(call('/daily-chat/memories/profile?view=' + target), target, display)
+        return True
     if operation in ('wechat_enable', 'wechat_disable'):
         path = '/daily-chat/memories/wechat'
         if operation == 'wechat_disable':
