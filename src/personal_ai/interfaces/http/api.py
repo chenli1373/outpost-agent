@@ -222,6 +222,7 @@ class AutoRevisionFeedback(BaseModel):
 class InstalledSkillRevisionRun(BaseModel):
     model_config = {'extra': 'forbid'}
     plan_only: bool = Field(default=False, strict=True)
+    first_run_only: bool = Field(default=False, strict=True)
     allow_model_revision: Literal[True]
     call_limit: int = Field(gt=0, le=2**63 - 1, strict=True)
 
@@ -6032,7 +6033,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         frozen_runner(selection)
         if store.automatic_usage()['limit'] is None:
             raise StateConflict('请先用 model-budget --daily-model-limit N 配置每日自动模型调用额度')
-        package_candidates.authorize_execution(number, selection, request.call_limit, plan_only=request.plan_only)
+        package_candidates.authorize_execution(number, selection, request.call_limit, plan_only=request.plan_only,
+                                               first_run_only=request.first_run_only)
         wake.set()
         return package_candidates.status(number)
 

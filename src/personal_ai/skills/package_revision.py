@@ -1273,7 +1273,7 @@ class PackageCandidates:
                 WHERE json_extract(inputs,'$.origin.task_id')=? ORDER BY id DESC''', (task_id,))]
         return [self.status(number) for number in numbers]
 
-    def authorize_execution(self, number, selection, call_limit, *, plan_only=False):
+    def authorize_execution(self, number, selection, call_limit, *, plan_only=False, first_run_only=False):
         serialized = json.dumps(selection, ensure_ascii=False, sort_keys=True)
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1285,6 +1285,8 @@ class PackageCandidates:
                 raise StateConflict('同一修订周期的模型与总额度已冻结，追加反馈不能重置')
             row = db.execute('SELECT * FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
             if row is not None:
+                if first_run_only:
+                    raise StateConflict('这项建议已处理或已暂停，本次没有重新启动。请重新查看进度。')
                 if (row['model_selection'], row['call_limit']) != (serialized, call_limit):
                     raise StateConflict('原修订的模型与额度已冻结，不能重建或重置')
                 if row['error'] == REPEATED_CANDIDATE:

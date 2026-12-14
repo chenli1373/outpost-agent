@@ -243,7 +243,7 @@ def manage_revision(request, project, viewed, call_api, choose):
                   '将发送关联任务材料、历史反馈、技能包与验收要求。',
                   '只生成和审查草稿，不运行实际任务对照，不启用新版本。')) != 1:
             return '已保留建议，未启动修订。'
-        result = call_api(path + '/run', method='POST', body={'allow_model_revision': True, 'call_limit': limit})
+        result = call_api(path + '/run', method='POST', body={'allow_model_revision': True, 'call_limit': limit, 'first_run_only': True})
         if (result.get('execution') or {}).get('state') in ('queued', 'running'):
             return f'技能修订 #{number} 已安排。可以继续聊天，稍后问“查看技能修订{number}”。'
         return f'请查看技能修订{number} 核对当前进度。'
