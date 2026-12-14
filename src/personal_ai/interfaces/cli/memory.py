@@ -205,6 +205,16 @@ def storage_fields(report):
     fields = [('主库', f"{report['size_bytes'] / 1024**2:.1f} MB，含聊天和任务，不含附件和备份")]
     if 'free_bytes' in report:
         fields.append(('磁盘可用', f"{report['free_bytes'] / 1024**3:.1f} GB"))
+    failure = report.get('last_backup_failure')
+    if failure:
+        advice = {
+            'exists': '目标已存在，请换个新文件夹名，原备份不会被覆盖。',
+            'permission': '没有读写权限，请检查文件权限和保存位置。',
+            'full': '空间不足，请腾出空间或换一块磁盘。',
+            'inside_source': '请把备份放在原数据目录之外。',
+        }.get(str(failure.get('reason')), '请保留原件，检查源文件和保存位置后重试。')
+        fields.append(('最近备份失败', local_time(failure.get('created_at'))))
+        fields.append(('怎么处理', advice))
     backup = report.get('last_backup') or {}
     restore = report.get('last_restore') or {}
     if backup:

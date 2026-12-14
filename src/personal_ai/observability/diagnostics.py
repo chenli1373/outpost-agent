@@ -1,6 +1,7 @@
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import file_digest
+import errno
 import fcntl
 import json
 import os
@@ -201,6 +202,34 @@ def backup_files(directory):
     return files
 
 
+@contextmanager
+def _backup_attempt(state, destination):
+    try:
+        with new_directory(state, destination):
+            yield
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if isinstance(error, FileExistsError):
+            reason = 'exists'
+        elif isinstance(error, PermissionError):
+            reason = 'permission'
+        elif getattr(error, 'errno', None) in (errno.ENOSPC, errno.EDQUOT) or database_problem(error) == 'full':
+            reason = 'full'
+        elif destination.is_relative_to(state):
+            reason = 'inside_source'
+        else:
+            reason = 'unverified'
+        # Only record a short code under the offline lock. Never create or repair a missing source.
+        try:
+            with readonly_database(state) as source:
+                verify_database(source)
+            with closing(sqlite3.connect((state / DATABASE).resolve().as_uri() + '?mode=rw', uri=True)) as db, db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('last_backup_failure',?)",
+                           (json.dumps({'created_at': datetime.now(timezone.utc).isoformat(), 'reason': reason}),))
+        except (sqlite3.Error, OSError, ValueError):
+            pass
+        raise
+
+
 def backup(state, destination):
     private_directory(state)
     lock = state / 'service.lock'
@@ -210,7 +239,7 @@ def backup(state, destination):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise StateConflict('Stop the service before making an offline backup') from error
-        with new_directory(state, destination):
+        with _backup_attempt(state, destination):
             marker = destination / _INCOMPLETE
             marker.touch(exist_ok=False)
             pages = copy_state(state, destination)
@@ -224,6 +253,7 @@ def backup(state, destination):
         # 记录失败不能让已完成的备份丢失。无需保存外部目录名称或扫描其他磁盘。
         try:
             with database_connection(state / DATABASE) as db:
+                db.execute("DELETE FROM settings WHERE key='last_backup_failure'")
                 db.execute("INSERT OR REPLACE INTO settings VALUES ('last_backup',?)",
                            (json.dumps({'created_at': manifest['created_at'], 'size_bytes': size}),))
         except (sqlite3.Error, OSError):
@@ -266,7 +296,7 @@ def restore(source, destination):
                         or manifest.get('files') != backup_files(destination)):
                     raise StateConflict('备份文件缺失或内容已变化，已停止恢复。请保留原件，换一份完整备份。')
                 db.execute("DELETE FROM settings WHERE key='backup_manifest'")
-            db.execute("DELETE FROM settings WHERE key='last_backup'")
+            db.execute("DELETE FROM settings WHERE key IN ('last_backup','last_backup_failure')")
             db.execute("INSERT OR REPLACE INTO settings VALUES ('last_restore',?)",
                        (json.dumps({'created_at': manifest.get('created_at') if saved else None,
                                     'checked_at': datetime.now(timezone.utc).isoformat()}),))
@@ -588,13 +618,15 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False):
                 checks['database']['free_bytes'] = shutil.disk_usage(state).free
             except OSError:
                 pass
-            for key, raw in db.execute("SELECT key,value FROM settings WHERE key IN ('last_backup','last_restore')"):
+            for key, raw in db.execute("SELECT key,value FROM settings WHERE key IN "
+                                       "('last_backup','last_restore','last_backup_failure')"):
                 try:
                     value = json.loads(raw)
                 except (TypeError, ValueError):
                     continue
                 if isinstance(value, dict):
-                    checks['database'][key] = {name: value.get(name) for name in ('created_at', 'checked_at', 'size_bytes')}
+                    names = ('created_at', 'reason') if key == 'last_backup_failure' else ('created_at', 'checked_at', 'size_bytes')
+                    checks['database'][key] = {name: value.get(name) for name in names}
             if migration:
                 checks['database']['migration'] = migration_contract(db)
             if ticket is not None:
