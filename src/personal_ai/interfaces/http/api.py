@@ -4178,7 +4178,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not runner and request.action == 'dream_on':
                 raise StateConflict('请先配置聊天模型。')
         result = work_dreams.manage(proactive, request.action, model, identity, request.confirmation)
-        if request.action != 'dream_status':
+        if request.action != 'dream_status' and not result.get('unchanged'):
             cancel_dream()
             wake.set()
         return result

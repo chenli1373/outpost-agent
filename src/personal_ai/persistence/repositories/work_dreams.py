@@ -143,7 +143,8 @@ def manage(records, action, model, identity, confirmation, idle=300):
 
 def control(db, owner, number, action, identity, idle):
     policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
-    if action == 'dream_on':
+    unchanged = action == 'dream_on' and bool(policy) and policy['identity'] == identity and policy['idle'] == idle
+    if action == 'dream_on' and not unchanged:
         if policy and policy['identity'] != identity:
             db.execute('DELETE FROM daily_dream_versions WHERE owner=?', (owner,))
         db.execute('INSERT OR REPLACE INTO daily_dream_policy VALUES (?,?,?)', (owner, identity, idle))
@@ -179,7 +180,7 @@ def control(db, owner, number, action, identity, idle):
             item['status'] = 'done'
         if not _safe(item['title']):
             item['title'] = '工作 #' + str(item['number'])
-    return {'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
+    return {'unchanged': unchanged, 'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
             'idle': policy['idle'] if policy else idle, 'queue': queue,
             'snapshot': latest(db, owner, number)}
 

@@ -149,6 +149,9 @@ def _dream_control(api, action, display, confirm):
         if state.get('private'):
             display('当前对话已禁止学习。想重新允许，请先说“恢复这段对话的学习”。')
             return
+        if state.get('enabled') and state.get('matches'):
+            display('空闲整理已经开启，当前进度和暂停的工作都保持不变。说“查看整理状态”可以核对。')
+            return
         display(f"空闲 5 分钟后，{state['model']} 会分项整理本会话及接续会话中的工作对话，包括已有记录和归档工作。")
         display('只发送工作文字，不附带图片、文件或工具权限。每批占用一次共享自动额度，关闭时清除本会话的模型摘要。')
         if not confirm('输入“确认”开启，回车取消 › '):
