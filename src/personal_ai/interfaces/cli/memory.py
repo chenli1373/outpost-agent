@@ -458,7 +458,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
     if operation == 'compare_versions':
-        matches = candidates(rows, target)
+        matches = candidates(rows, target, browsing=True)
         if not matches:
             display('没有找到相关的个人偏好，无法确定以前和现在的区别。可以说“查看记忆历史”选一条核对。')
             return True
@@ -483,7 +483,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         return True
     if operation == 'archive':
         archived = []
-        for row in candidates(rows, target):
+        for row in candidates(rows, target, browsing=True):
             disabled = row['status'] == 'disabled'
             expired = row['expires_at'] is not None and row['expires_at'] <= now
             if replacement == '停用' and not disabled:

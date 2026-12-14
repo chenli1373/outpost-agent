@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import re
 
-from ..domain.preference import natural_key
+from ..domain.preference import history_matches, natural_key
 
 _EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
 _CHANNEL = re.compile(r'^(以后|今后|从现在开始)?(?:只在|仅在|仅限|只对|在)?微信(?:聊天里|聊天中|里面|里|中|端|上|回复时|聊天时|(?=都|只|用|叫我))')
@@ -140,7 +140,9 @@ def intent(text):
         return 'history', match[1], ''
 
 
-def candidates(rows, target):
+def candidates(rows, target, *, browsing=False):
+    if browsing and (matches := history_matches(rows, target)) is not None:
+        return matches
     number = re.fullmatch(r'(?:第|(?:个人|长期)?记忆)?\s*[#＃]?\s*(\d+)(?:条记忆)?', target)
     if number:
         return [r for r in rows if str(r['id']) == number[1]]

@@ -4,18 +4,19 @@ import re
 import time
 import unicodedata
 
+from ..domain.preference import FILE_FORMAT
 from .retrieval import search_terms
 
-_CORE = re.compile(r'叫我|称呼|昵称|喊我|回复|回答|语气|简短|分点|先给结论|措辞|(?:交流|沟通|默认|对话)语言|(?:用|使用)(?:中文|英文|汉语|英语)|不得|禁止|不要|必须|不能|只允许|不接受')
+_CORE = re.compile(r'叫我|称呼|昵称|喊我|叫法|回复|回答|语气|简短|简洁|分点|先给结论|措辞|(?:交流|沟通|默认|对话)语言|(?:用|使用)(?:中文|英文|汉语|英语)|不得|禁止|不要|必须|不能|只允许|不接受')
 _TOPICS = (
     r'爱好|喜欢|兴趣|热爱|偏爱', r'职业|从事|专业|工作领域|研究方向|擅长',
     r'作息|起床|睡觉|休息|工作日|周末|时区', r'长期|目标|志向|理想',
     r'比较|对比|区别|差异|异同|优缺点|优劣|利弊', r'总结|概括|摘要|提炼|归纳|要点',
-    r'翻译|译成|译为|译文', r'润色|改写|改稿|修改措辞', r'讲解|解释|说明原理|通俗易懂',
-    r'姓名|名字|叫什么', r'单位|度量衡', r'文件格式|文档格式|保存格式',
+    r'翻译|翻成|译成|译为|译文', r'润色|改写|改稿|修改措辞', r'讲解|解释|说明原理|通俗易懂',
+    r'姓名|名字|叫什么', r'单位|度量衡', FILE_FORMAT,
 )
 _GREETING = re.compile(r'(?:你好呀?|您好|早上好|下午好|晚上好|早安|晚安|嗨|在吗|hello|hi|谢谢|多谢|再见)[？?！!。~～ ]*', re.I)
-_NOISE = {'我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有'}
+_NOISE = {'类型', '格式', '我的', '什么', '的是', '我最', '一个', '你能', '知道', '记得', '请问', '帮我', '告诉', '诉我', '平时', '通常', '常用', '经常', '一般', '惯用', '不知', '道就', '只说', '我有'}
 
 
 def _normalize(text):
@@ -66,6 +67,8 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                      or (identifiers and identifiers.intersection(_IDENTIFIER.findall(text))))
         overlap = len(terms & search_terms(text))
         topic = any(re.search(pattern, text) for pattern in topics)
+        if FILE_FORMAT in topics and re.search(FILE_FORMAT, text):
+            overlap += 1
         if not (core or exact or overlap or topic or proactive and re.search(_TOPICS[0], text)):
             # 保留旧版显式配置的简短偏好，避免丢失自定义键的用途。
             if row['key'].startswith('natural_') or len(text) > 80:

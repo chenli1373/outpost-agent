@@ -36,3 +36,13 @@ def overridden_id(key):
 def overrides(rows, now):
     return {number: row for row in rows if (number := overridden_id(row.get('key', '')))
             and row['status'] == 'confirmed' and (row['expires_at'] or 0) > now}
+
+
+# 仅用于只读查找，写入、删除和更正仍精确核对目标。
+FILE_FORMAT = r'文件格式|文档格式|保存格式|文档类型|文件类型'
+
+
+def history_matches(rows, target):
+    if re.fullmatch(FILE_FORMAT, target):
+        return [row for row in rows if re.search(FILE_FORMAT, row['value'])]
+    return None
