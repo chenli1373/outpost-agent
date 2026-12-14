@@ -84,6 +84,13 @@ class ProactiveChatRecords(WorkContext):
                     session_id = self._active_session(db)
                     db.execute('''UPDATE daily_chat_messages SET session_id=? WHERE id>(
                         SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (session_id,))
+            # 只在升级时划定历史边界，避免以后新增的偏好让无关旧对话突然不可用。
+            if not db.execute("SELECT 1 FROM settings WHERE key='legacy_recall_through'").fetchone():
+                through = 0
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone()
+                        and db.execute("SELECT 1 FROM memories WHERE scope IN ('global','channel:wechat') LIMIT 1").fetchone()):
+                    through = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
+                db.execute("INSERT INTO settings VALUES ('legacy_recall_through',?)", (str(through),))
             if 'image_count' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_chat_messages)')}:
                 db.execute('ALTER TABLE daily_chat_messages ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0')
             db.execute('CREATE INDEX IF NOT EXISTS daily_chat_message_session ON daily_chat_messages(session_id,id)')
@@ -424,10 +431,16 @@ class ProactiveChatRecords(WorkContext):
         if not messages:
             return {}
         with self.store.session() as db:
-            rows = db.execute("""SELECT message,memory_ids,diagnostics FROM daily_memory_recall
-                WHERE message IN (SELECT value FROM json_each(?))""", (json.dumps(sorted(messages)),))
+            rows = db.execute("""SELECT m.id AS message,r.memory_ids,r.diagnostics FROM daily_chat_messages m
+                LEFT JOIN daily_memory_recall r ON r.message=m.id
+                WHERE m.id IN (SELECT value FROM json_each(?)) AND (r.message IS NOT NULL OR
+                    (m.role='assistant' AND m.source IN ('reply','proactive') AND m.id<=?))""",
+                (json.dumps(sorted(messages)), work_dreams.legacy_through(db)))
             dependencies = {}
             for row in rows:
+                if row['memory_ids'] is None:
+                    dependencies[row['message']] = None
+                    continue
                 ids = set(json.loads(row['memory_ids']))
                 ids.update(json.loads(row['diagnostics'] or '{}').get('history_memory_ids', []))
                 if ids:

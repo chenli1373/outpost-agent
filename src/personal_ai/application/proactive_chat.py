@@ -25,6 +25,8 @@ class DraftMemoryRestricted(StateConflict):
 
 
 def require_draft_access(required, visible):
+    if required is None:
+        raise DraftMemoryRestricted('无法核对这份旧稿当时用了哪些个人记忆。请先在本机查看原稿，再发来愿意分享的部分。')
     if not required <= visible:
         raise DraftMemoryRestricted('这份原稿可能包含当前未授权的个人记忆，已停止改写。可以在本机查看原稿，再把愿意分享的部分发给我。')
 
@@ -125,7 +127,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         dependencies = records.recall_dependencies(reply_ids())
         if dependencies:
             visible = {row['id'] for row in available}
-            hidden = {mid for mid, ids in dependencies.items() if not ids <= visible}
+            hidden = {mid for mid, ids in dependencies.items() if ids is None or not ids <= visible}
             if draft_base:
                 require_draft_access(dependencies.get(draft_base, set()), visible)
             if hidden:
@@ -135,7 +137,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                             del fact['proposal']
                 history = [row for row in history if row['id'] not in hidden]
                 work = [item for item in work if item.get('id') not in hidden]
-                diagnostics['hidden_replies'] = len(hidden)
+                unknown = sum(dependencies[mid] is None for mid in hidden)
+                if unknown:
+                    diagnostics['unverified_replies'] = unknown
+                if len(hidden) > unknown:
+                    diagnostics['hidden_replies'] = len(hidden) - unknown
         if shared_binding is not None and memories:
             control += '当前是微信聊天。同一偏好优先采用微信专用要求，用户本轮的明确要求始终优先。'
         selected = len(memories)

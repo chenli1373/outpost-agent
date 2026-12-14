@@ -4589,8 +4589,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if is_proactive or wechat_generation is not None or selection or request.answer_to:
                     raise StateConflict('请在当前总会话中单独选择稿件。')
                 proactive.work_draft(request.draft_base)
-                required = proactive.recall_dependencies([request.draft_base]).get(request.draft_base)
-                if required:
+                required = proactive.recall_dependencies([request.draft_base]).get(request.draft_base, set())
+                if required is None or required:
                     identity = daily_chat_memory_identity(choice if model_catalog is not None else native_selection())
                     try:
                         require_draft_access(required, {row['id'] for row in memory.daily_context(identity)})

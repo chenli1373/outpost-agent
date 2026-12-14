@@ -389,6 +389,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         stats = record.get('diagnostics') or {}
         if stats.get('history_count'):
             display(f"这次还发了旧回复，可能包含 {stats['history_count']} 条记忆的内容。上面的次数只统计直接读取。")
+        if stats.get('unverified_replies'):
+            display(f"有 {stats['unverified_replies']} 条旧回复缺少记忆使用记录，已跳过。仍可在本机查看原文。")
         if stats.get('hidden_replies'):
             display(f"有 {stats['hidden_replies']} 条旧回复关联的记忆已不可用，这次没有发给模型。原文仍在聊天记录里。")
         if stats.get('read_failed'):

@@ -163,6 +163,11 @@ _LINKED = """(json_array_length(r.memory_ids)>0 OR
     coalesce(json_array_length(r.diagnostics,'$.history_memory_ids'),0)>0)"""
 
 
+def legacy_through(db):
+    row = db.execute("SELECT value FROM settings WHERE key='legacy_recall_through'").fetchone()
+    return int(row[0]) if row else 0
+
+
 def _messages(db, owner, number, after):
     return db.execute(f'''WITH scope(origin,through) AS (
         SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
@@ -183,9 +188,10 @@ def _messages(db, owner, number, after):
         LEFT JOIN daily_work_segments seg ON seg.message=m.id
         LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
         WHERE w.number=? AND m.id>?
+        AND (m.role='user' OR m.id>? OR EXISTS (SELECT 1 FROM daily_memory_recall WHERE message=m.id))
         AND NOT EXISTS (SELECT 1 FROM daily_memory_recall r WHERE r.message=m.id AND {_LINKED})
         AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
-        ORDER BY m.id LIMIT 25''', (owner, owner, owner, owner, number, after))
+        ORDER BY m.id LIMIT 25''', (owner, owner, owner, owner, number, after, legacy_through(db)))
 
 
 def next_batch(records):
@@ -212,8 +218,10 @@ def next_batch(records):
             # 老版本摘要中可能保存了带个人记忆的方案标题，保留用户自己的决定。
             for fact in previous['facts']:
                 if proposal := fact.get('proposal'):
-                    if db.execute(f'SELECT 1 FROM daily_memory_recall r WHERE r.message=? AND {_LINKED}',
-                                  (proposal['id'],)).fetchone():
+                    receipt = db.execute(f'SELECT {_LINKED} FROM daily_memory_recall r WHERE r.message=?',
+                                         (proposal['id'],)).fetchone()
+                    restricted = bool(receipt[0]) if receipt else proposal['id'] <= legacy_through(db)
+                    if restricted:
                         del fact['proposal']
         after = previous['through'] if previous else 0
         messages, size = [], 0
