@@ -353,7 +353,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if stats.get('limit_bytes'):
             display(f"个人记忆预算上限约 {stats['limit_bytes'] // 3} Token，实际费用以模型账单为准。")
         reasons = [(stats.get('unrelated'), '与问题无关'), (stats.get('weaker'), '相关性较低'),
-                   (stats.get('duplicate'), '内容重复'), (stats.get('budget'), '超过记忆预算'),
+                   (stats.get('older'), '较早的间接相关记录'), (stats.get('duplicate'), '内容重复'), (stats.get('budget'), '超过记忆预算'),
                    (record['selected'] - record['sent'], '对话空间不足')]
         if omitted := [f'{count} 条{label}' for count, label in reasons if count]:
             display('没有发送的原因：' + '、'.join(omitted) + '。')

@@ -1,6 +1,7 @@
 """在已授权的个人记忆中为本轮选取资料。"""
 import json
 import re
+import time
 import unicodedata
 
 from .retrieval import search_terms
@@ -47,6 +48,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     identifiers = {token for token in _IDENTIFIER.findall(query) if len(token) >= 2}
     greeting = bool(_GREETING.fullmatch(query))
     topics = [pattern for pattern in _TOPICS if re.search(pattern, query)]
+    cutoff = time.time() - 90 * 86400
     ranked = []
     strongest = 0
     for row in rows:
@@ -71,7 +73,11 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                 continue
         strongest = max(strongest, overlap)
         direct = exact or overlap > 0
-        rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', row['id'])
+        # 只在弱关联时降低旧来源的优先级。明确更正和未知时间保持原排序。
+        older = (not (direct or core or condition or row.get('replaced_id'))
+                 and (row.get('source_ticket') is not None or row.get('source_batch') is not None)
+                 and row.get('recorded_at') is not None and row['recorded_at'] < cutoff)
+        rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', not older, row['id'])
         ranked.append((rank, row, core and not direct, topic and not direct))
     selected, seen = [], set()
     core_remaining = limit // 2
@@ -80,7 +86,10 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
         exact, overlap, core = rank[:3]
         if ((not (core or exact) and strongest >= 3 and overlap * 2 < strongest)
                 or (weak and indirect >= 3)):
-            stats['weaker'] += 1
+            if weak and indirect >= 3 and not rank[-2]:
+                stats['older'] = stats.get('older', 0) + 1
+            else:
+                stats['weaker'] += 1
             continue
         if limit < 30:
             stats['budget'] += 1
