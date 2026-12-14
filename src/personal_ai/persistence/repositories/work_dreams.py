@@ -41,6 +41,23 @@ def latest(db, owner, number):
         return dict(row) | {'facts': json.loads(row['facts'])}
 
 
+def history(records):
+    with records.store.session() as db:
+        db.execute('BEGIN')
+        owner = records._current(db)
+        number = work_items.focus(db, owner)
+        rows = db.execute("""SELECT version,through,facts,created FROM daily_dream_versions
+            WHERE owner=? AND number=? ORDER BY version DESC LIMIT 2""", (owner, number)).fetchall()
+    versions = [dict(row) | {'facts': json.loads(row['facts'])} for row in rows]
+    current = versions[0] if versions else None
+    previous = versions[1] if len(versions) == 2 else None
+    # 每版最多 18 条，按原话顺序比较，包含用户选中的方案来源。
+    old, new = (previous['facts'], current['facts']) if previous else ([], [])
+    return {'current': current, 'previous': previous,
+            'added': [fact for fact in new if fact not in old],
+            'removed': [fact for fact in old if fact not in new]}
+
+
 def touch(db, owner, number, *, invalidate=False):
     if invalidate:
         db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=?', (owner, number))

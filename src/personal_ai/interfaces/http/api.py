@@ -4139,6 +4139,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         selection = daily_model_choice() if model_catalog else native_selection()
         return (*frozen_runner(selection), daily_chat_memory_identity(selection))
 
+    @app.get('/daily-chat/dreaming/history')
+    async def daily_dreaming_history():
+        from ...persistence.repositories import work_dreams
+        return work_dreams.history(proactive)
+
     @app.post('/daily-chat/dreaming')
     async def daily_dreaming(request: DreamChange):
         if request.action == 'dream_off':

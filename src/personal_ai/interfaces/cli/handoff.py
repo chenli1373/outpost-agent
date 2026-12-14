@@ -62,6 +62,7 @@ def handoff_intent(prompt):
         'dream_status': ('查看空闲整理', '查看整理状态', '工作摘要整理好了吗', '查看自动整理状态'),
         'dream_retry': ('现在整理工作摘要', '整理一下工作摘要', '重新整理工作摘要', '现在整理一下工作进度'),
         'dream_undo': ('撤销上次整理', '撤销上次工作摘要', '回退工作摘要'),
+        'dream_history': ('查看整理差异', '上次整理改了什么', '看看工作摘要变化', '摘要哪里变了', '上次整理了什么', '工作摘要有什么变化'),
     }.items():
         if text.rstrip('？?') in expressions:
             return action, {}
@@ -98,6 +99,32 @@ def handoff_intent(prompt):
         return 'show', {'text': match[1]}
 
 
+def _show_dream_changes(data, display):
+    current, previous = data['current'], data['previous']
+    if not current:
+        display('当前工作还没有整理好的摘要。说“查看整理状态”了解进度。')
+        return
+    if previous:
+        display(f"工作摘要 · 第 {previous['version']} 版 → 第 {current['version']} 版")
+        groups = [('新增', data['added']), ('从摘要中移除', data['removed'])]
+        if not any(rows for _, rows in groups):
+            display('这次整理没有改动摘要内容。')
+    else:
+        display(f"工作摘要 · 第 {current['version']} 版，暂无上一版可比较。")
+        groups = [('当前内容', current['facts'])]
+    example = None
+    for label, rows in groups:
+        if rows:
+            display(label)
+        for row in rows:
+            example = example or row['id']
+            display(f"  {row['section']} · #{row['id']} · {row['text']}")
+            if proposal := row.get('proposal'):
+                display(f"    选中的方案 · #{proposal['id']} · {proposal['text']}")
+    if example:
+        display(f'原始记录仍保留。说“查看原文 {example}”核对，或说“撤销上次整理”。')
+
+
 def _dream_control(api, action, display, confirm):
     def request(name, **fields):
         return api('/daily-chat/dreaming', method='POST', body={'action': name, **fields})
@@ -130,7 +157,7 @@ def _dream_control(api, action, display, confirm):
               'model_changed': '模型已变化，请重新开启', 'oversize': '单条内容过长，保留原记录'}
     for row in state['queue']:
         display(f"  {row['title']} · {labels[row['status']]}")
-    display('说“查看工作摘要”核对结果，或说“关闭空闲整理”。')
+    display('说“查看工作摘要”核对结果，问“上次整理改了什么”，或说“关闭空闲整理”。')
 
 
 def handle_handoff(api, intent, *, display, choose, confirm):
@@ -169,6 +196,8 @@ def handle_handoff(api, intent, *, display, choose, confirm):
                 names = item['names'] + ([f"{item['images']} 张图片"] if item['images'] else [])
                 display('  提交的材料  ' + '、'.join(names))
         return
+    if action == 'dream_history':
+        return _show_dream_changes(api('/daily-chat/dreaming/history'), display)
     if action.startswith('dream_'):
         return _dream_control(api, action, display, confirm)
     if action in ('current', 'previous', 'choose'):
