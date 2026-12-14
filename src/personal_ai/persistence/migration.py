@@ -2,6 +2,9 @@
 from hashlib import sha256
 import json
 
+from .database import StateConflict
+from .memory_schema import memory_version, verify_memory_schema
+
 
 # 迁移时保留原编号与秒级时间。JSON 保持文本编码，便于保留原始版本。
 _FIELDS = {
@@ -88,7 +91,14 @@ def migration_contract(db):
     payload = json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()
     findings = {table: issues for table, fields in _FIELDS.items()
                 if (issues := _check_table(db, schema, table, fields))}
-    return dict(status='needs_review' if findings else 'source_checks_passed',
+    version = None
+    try:
+        version = memory_version(db)
+        if version:
+            verify_memory_schema(db, version)
+    except StateConflict as error:
+        findings['memory_schema_versions'] = [str(error)]
+    return dict(memory_version=version, status='needs_review' if findings else 'source_checks_passed',
                 source_engine='sqlite', target_engine='postgresql', postgresql_instance_tested=False,
                 schema_digest=sha256(payload).hexdigest(), table_count=len(schema['tables']),
                 foreign_key_count=len(schema['foreign_keys']), index_count=len(schema['indexes']),

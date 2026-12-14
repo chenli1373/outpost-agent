@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from ..domain.preference import overridden_id, overrides, preference_slot
 from ..persistence.database import StateConflict, Store
+from ..persistence.memory_schema import initialize_memory_schema
 from .privacy import ensure_memory_safe
 from .retrieval import search_terms
 
@@ -32,47 +33,7 @@ class Memory:
     def __init__(self, store: Store):
         self.store = store
         with store.session() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS memories (
-                    id INTEGER PRIMARY KEY,
-                    key TEXT NOT NULL, value TEXT NOT NULL,
-                    scope TEXT NOT NULL, kind TEXT NOT NULL,
-                    expires_at INTEGER, status TEXT NOT NULL,
-                    source_ticket INTEGER REFERENCES tickets(id),
-                    replaced_id INTEGER REFERENCES memories(id)
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS active_memory_key
-                ON memories(scope, key) WHERE status='confirmed';
-                CREATE UNIQUE INDEX IF NOT EXISTS ticket_memory_candidate_undeleted
-                ON memories(source_ticket, scope, key, value)
-                WHERE source_ticket IS NOT NULL AND replaced_id IS NULL AND status!='deleted';
-                CREATE INDEX IF NOT EXISTS memory_by_scope ON memories(scope,status,id);
-                CREATE INDEX IF NOT EXISTS memory_by_parent ON memories(replaced_id);
-                CREATE TRIGGER IF NOT EXISTS end_memory_override AFTER UPDATE OF status ON memories
-                WHEN OLD.status='confirmed' AND NEW.status!='confirmed'
-                BEGIN
-                    UPDATE memories SET status='disabled' WHERE scope=OLD.scope AND status='confirmed'
-                        AND key='natural_override_'||OLD.id;
-                END;
-                DROP INDEX IF EXISTS ticket_memory_candidate;
-                CREATE TABLE IF NOT EXISTS memory_deletion_audit (
-                    id INTEGER PRIMARY KEY,
-                    memory_id INTEGER NOT NULL,
-                    key_digest TEXT NOT NULL,
-                    scope_digest TEXT NOT NULL,
-                    dependency_count INTEGER NOT NULL,
-                    deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            if {'source_batch', 'recorded_at'} <= {c['name'] for c in db.execute('PRAGMA table_info(memories)')}:
-                return
-            db.execute('BEGIN IMMEDIATE')
-            columns = {column['name'] for column in db.execute('PRAGMA table_info(memories)')}
-            if 'source_batch' not in columns:
-                db.execute('ALTER TABLE memories ADD COLUMN source_batch INTEGER REFERENCES skill_observation_batches(id)')
-            if 'recorded_at' not in columns:
-                # 旧版没有记录时间，保留未知，不能用升级时间代替。
-                db.execute('ALTER TABLE memories ADD COLUMN recorded_at INTEGER')
+            initialize_memory_schema(db)
 
     @staticmethod
     def project_scope(inbox, project_digest):
