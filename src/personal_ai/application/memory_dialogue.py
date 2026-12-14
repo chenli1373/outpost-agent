@@ -110,15 +110,24 @@ def intent(text):
         return 'enable', '', ''
     if text in ('关闭记忆共享','关闭个人记忆共享','不要再共享我的记忆'):
         return 'disable', '', ''
+    if re.fullmatch(r'(?:看看|查看|列出|给我看看|检查一下|看一下)?(?:你)?(?:最近|刚才|新)?(?:整理出|整理|提取出|发现)?(?:了|的)?(?:哪些|有没有|有什么|有哪些)?(?:新的|待确认的|还没确认的)?(?:记忆候选|候选记忆|记忆建议|偏好建议|待确认记忆)', text):
+        return 'suggestions', '', ''
+    if re.fullmatch(r'(?:我(?:之前|刚才)?(?:说错|记错|弄错)了[，, ]*)?(?:我想|我要)?(?:把|将)?(?:我|我的)?(?:那个|这个|刚才的|之前的|那条|这条)?(?:偏好|记忆|习惯|称呼)(?:记错了|改掉|改一下|改一改|需要修改|不对了?)|(?:修改|更正|调整|改一下)(?:一下)?(?:我的|之前的|刚才的|那条|这条)?(?:记忆|偏好|习惯|称呼)', text):
+        return 'edit', '称呼' if '称呼' in text else '', ''
+    if re.fullmatch(r'(?:以后|今后)?(?:只在|仅在)(?:当前|这个|本)项目(?:里|中|下)?(?:才)?(?:这样|这么)(?:做|写|处理|回答|回复)', text):
+        return 'project_rule', '', ''
     if match := re.fullmatch(r'(?:删除|删掉|清除)(?:我的)?((?:这条|个人|长期)?记忆(?:\s*[#＃]?\s*\d+)?|第\d+条记忆)', text):
         return 'delete', match[1] if re.search(r'\d', match[1]) else '', ''
     if match := re.fullmatch(r'把(?:我的)?((?:这条|个人|长期)?记忆(?:\s*[#＃]?\s*\d+)?)\s*(?:删掉|删除|忘掉|清除)', text):
         return 'delete', match[1] if re.search(r'\d', match[1]) else '', ''
     if match := re.fullmatch(r'(?:忘掉|忘记|停用|别再使用|不要再使用)(?:我的|关于)?(.{1,100})', text):
-        if text.startswith(('忘掉', '忘记')):
-            return 'delete', '' if match[1] in ('这条记忆', '这件事', '这个') else match[1].strip(), ''
-        if re.search('记忆|偏好|习惯|称呼', match[1]):
-            return 'forget', match[1].strip(), ''
+        target = match[1].strip()
+        deleting = text.startswith(('忘掉', '忘记'))
+        if deleting or re.search('记忆|偏好|习惯|称呼', target):
+            target = re.sub(r'的(?:记忆|偏好|习惯)$', '', target).strip()
+            if target in ('这条记忆', '这件事', '那个', '这个', '这条偏好', '那条记忆', '刚才那条', '那件事'):
+                target = ''
+            return 'delete' if deleting else 'forget', target, ''
     if match := re.fullmatch(r'(?:把|将)(?:我的)?(.{1,80}?)(?:改为|改成|更新为)(.{1,1600})', text):
         if re.search('记忆|偏好|习惯|称呼|昵称|叫法', match[1]):
             return 'correct', match[1].strip(), match[2].strip()

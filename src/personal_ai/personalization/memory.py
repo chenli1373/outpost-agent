@@ -333,6 +333,8 @@ class Memory:
             available = {}
             invalid_batches = set()
             for row in rows:
+                if row['source_ticket'] is not None and not self._ticket_valid(db, row['source_ticket']):
+                    continue
                 batch = row['source_batch']
                 if batch is not None:
                     if batch in invalid_batches:
@@ -366,6 +368,37 @@ class Memory:
         rows = self.active_for('channel:wechat', include_global=include_global)
         return [row for row in rows if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
 
+    def _check_suggestion(self, db, row):
+        ensure_memory_safe(row['key'], row['value'])
+        if row['expires_at'] is not None and row['expires_at'] <= datetime.now(timezone.utc).timestamp():
+            raise StateConflict('这条建议已经过期。')
+        if row['source_batch'] is not None:
+            self.store.require_observation_sources(row['source_batch'], db=db)
+        if row['source_ticket'] is not None:
+            if not self._ticket_valid(db, row['source_ticket']):
+                raise StateConflict('原任务的验收或反馈已变化，请重新核对。')
+        elif row['source_batch'] is None:
+            raise StateConflict('无法确认这条建议的来源。')
+
+    @staticmethod
+    def _ticket_valid(db, number):
+        return db.execute("""SELECT 1 FROM tickets WHERE id=? AND
+            (status='accepted' OR (status='returned' AND length(feedback)>0))""", (number,)).fetchone() is not None
+
+    def suggestions(self, scope):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            items = []
+            for row in db.execute("SELECT * FROM memories WHERE status='candidate' AND scope=? ORDER BY id DESC", (scope,)):
+                try:
+                    self._check_suggestion(db, row)
+                except StateConflict:
+                    continue
+                items.append({key: row[key] for key in ('id', 'value', 'source_ticket', 'source_batch', 'expires_at')})
+                if len(items) == 20:
+                    break
+            return items
+
     def confirm(self, memory_id: int):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -374,9 +407,7 @@ class Memory:
                 raise KeyError(memory_id)
             if row['status'] != 'candidate':
                 raise StateConflict('Only candidate memories can be confirmed')
-            ensure_memory_safe(row['key'], row['value'])
-            if row['source_batch'] is not None:
-                self.store.require_observation_sources(row['source_batch'], db=db)
+            self._check_suggestion(db, row)
             if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
                           (row['scope'], row['key'])).fetchone():
                 raise StateConflict('A confirmed value exists; correct or disable it explicitly')

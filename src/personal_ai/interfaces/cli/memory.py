@@ -249,7 +249,7 @@ def storage_fields(report):
 
 def _memory_menu(choose):
     groups = [
-        ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('查看来源', 'source', ''),
+        ('你记住了什么', [('我的偏好与习惯', 'profile', 'local'), ('待确认的记忆建议', 'suggestions', ''), ('查看来源', 'source', ''),
                      ('查看修改记录', 'history', ''), ('检查重复、冲突和过期', 'check', ''),
                      ('查看已停用和过期的偏好', 'archive', ''), ('检查本机存储', 'storage', '')]),
         ('上次回答参考了什么', [('查看上次发送的记忆', 'recall', '')]),
@@ -360,6 +360,49 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(messages[-1]['content'].translate(TERMINAL_CONTROLS))
         else:
             display('当前对话里没有可复述的上一条回复。')
+        return True
+    if operation == 'suggestions':
+        query = '?' + urlencode({'project_key': project_key}) if project_key else ''
+        items = call('/daily-chat/memories/suggestions' + query)['items']
+        if not items:
+            display('目前没有待确认的记忆建议。想看看过去认可的做法，可以问“哪些做法反复有效？”')
+            return True
+        display('最近的记忆建议 · 只有你确认后才会生效。确认后，已获授权的模型可在对应范围内使用。')
+        options = []
+        for item in items:
+            source = f"任务 #{item['source_ticket']}" if item['source_ticket'] else f"经验批次 #{item['source_batch']}"
+            expiry = datetime.fromtimestamp(item['expires_at']).strftime(' · 有效至 %Y-%m-%d %H:%M') if item['expires_at'] else ''
+            options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
+        selected = choose('想核对哪一条？', options + ['暂不处理'], selected=len(items))
+        if selected not in range(len(items)):
+            return True
+        choice = choose('这条建议符合你的习惯吗？', ['确认记住', '不采用这条建议', '以后再说'],
+                        selected=2, details=[options[selected]])
+        if choice not in (0, 1):
+            return True
+        item = items[selected]
+        call(f"/memories/{item['id']}/{'confirm' if choice == 0 else 'disable'}", method='POST')
+        display(f"已确认记忆 #{item['id']}，适用范围为{item['label']}。" if choice == 0 else '已忽略这条建议。')
+        return True
+    if operation == 'project_rule':
+        if not project_key:
+            display('当前没有打开项目。请先打开对应的项目，再告诉我希望保留的做法。其他对话的偏好没有改变。')
+            return True
+        display('只会在当前项目保存新要求，已有的全局偏好仍然保留。')
+        rule = (ask('希望在这个项目里怎么做？留空取消 › ') or '').strip() if ask else ''
+        if not rule or choose('仅在当前项目记住这条要求吗？', ['仅用于当前项目', '取消'], selected=1,
+                              details=[rule.translate(TERMINAL_CONTROLS)]) != 0:
+            display('没有修改记忆。')
+            return True
+        payload = remember_request('请记住，只在当前项目里' + rule, project_key=project_key)
+        if not payload or payload['scope'] != str(project_key):
+            raise ValueError('没有确认项目范围，未保存。')
+        payload['scope'] = call(memory_query('', project_key=project_key))['scope']
+        if ':project:' not in payload['scope']:
+            raise ValueError('没有确认项目范围，未保存。')
+        result = _store_preference(payload, call, choose, display)
+        if result is not None:
+            display(f"已在当前项目保存记忆 #{result['id']}。")
         return True
     if operation in ('backup_on', 'backup_off'):
         enable = operation == 'backup_on'
@@ -609,6 +652,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(f'共 {len(archived)} 条，显示最近记录的 20 条。可以说“查看以前的偏好里关于称呼的记录”。')
         return True
     if operation == 'edit':
+        if target:
+            rows = candidates(rows, target)
         if not rows:
             display('还没有可修改的个人记忆。可以说“请记住，以后回答先给结论”。')
             return True

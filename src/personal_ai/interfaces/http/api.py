@@ -5743,6 +5743,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         finally:
             wake.set()
 
+    @app.get('/daily-chat/memories/suggestions')
+    def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S')):
+        scopes = [('全局', 'global'), ('微信专用', 'channel:wechat')]
+        if project_key:
+            scopes.append(('当前项目', memory.project_scope(inbox, sha256(project_key.encode()).hexdigest())))
+        else:
+            scopes.append(('当前工作区', str(inbox)))
+        items = [dict(row, label=label) for label, scope in scopes for row in memory.suggestions(scope)]
+        return {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
+
     @app.get('/memories')
     async def memories(inbox: Inbox, q: str = Query(default='', max_length=500),
                        kind: Literal['user', 'feedback', 'project', 'reference', 'preference',

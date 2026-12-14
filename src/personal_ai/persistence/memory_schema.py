@@ -87,6 +87,9 @@ def initialize_memory_schema(db):
     version = memory_version(db)
     if version == len(_CHECKSUMS):
         verify_memory_schema(db, version)
+        # Earlier clients may have recreated the obsolete uniqueness constraint.
+        if any(row['name'] == 'ticket_memory_candidate' for row in db.execute('PRAGMA index_list(memories)')):
+            db.execute('DROP INDEX IF EXISTS ticket_memory_candidate')
         return
     db.execute('BEGIN IMMEDIATE')
     db.execute('''CREATE TABLE IF NOT EXISTS memory_schema_versions (
