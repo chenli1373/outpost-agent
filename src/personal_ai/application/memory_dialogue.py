@@ -4,6 +4,7 @@ import re
 from hashlib import sha256
 
 _EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
+_CHANNEL = re.compile(r'^(以后|今后|从现在开始)?(?:只在|仅在|仅限|只对|在)?微信(?:聊天里|聊天中|里面|里|中|端|上|回复时|聊天时|(?=都|只|用|叫我))')
 _PROJECT = re.compile(r'(?:只在|仅在|在|只对|仅对)?(?:这个|当前|本|该)项目(?:里面|里|中|下)?')
 _TEMP = re.compile(r'这次|本次|这一轮|临时|这轮|这段对话|本会话|这次会话')
 _DAY = r'今天|明天|后天|本周末?|(?:本|这|下)?周[一二三四五六日天]|\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日'
@@ -43,7 +44,12 @@ def _duration(value, now):
 
 
 def remember_request(text, *, project_key=None, now=None):
-    match = _EXPLICIT.fullmatch(text.strip())
+    text = text.strip().rstrip('。！!')
+    if re.fullmatch(r'(?:以后|今后)(?:只在|仅在|在)?微信(?:里|上|端|中)(?:都|请|只).+', text):
+        text = '记住' + text
+    if suffix := re.fullmatch(r'(.+?)[，,。](?:请你?|麻烦你?)?帮我记住', text):
+        text = '记住' + suffix[1]
+    match = _EXPLICIT.fullmatch(text)
     if not match:
         return None
     value = match[1].strip(' \t，,。；;！!')
@@ -55,10 +61,18 @@ def remember_request(text, *, project_key=None, now=None):
     if not value or len(value) > 2000 or value in ('这个', '这点', '这件事', '了吗', '了') or value.endswith(('吗','?','？')):
         raise ValueError('没有保存。请直接告诉我要记住的具体内容。')
     scope = 'global'
+    channel = _CHANNEL.search(value)
+    if channel:
+        scope = 'channel:wechat'
+        value = ((channel[1] or '') + value[channel.end():].lstrip(' ，,：:')).strip()
+        if _PROJECT.search(value) or '微信' in value or value in ('以后', '今后', '从现在开始'):
+            raise ValueError('没有保存。请把微信和项目的要求分开说。')
+    elif re.search('微信里|微信端|微信上|微信中|在微信|微信聊天时', value):
+        raise ValueError('没有保存。请把适用范围放在前面，例如“记住，只在微信里用短句”。')
     if _PROJECT.search(value):
         scope = str(project_key) if project_key else None
         value = _PROJECT.sub('', value, count=1).strip(' ，,：:')
-    if not value or re.search('项目|仅限|只在|只对|只限|仅在|仅对|不要记|别记|自动批准|无需审批|跳过审批', value):
+    if not value or re.search('项目|电脑端|桌面端|手机端|仅限|只在|只对|只限|仅在|仅对|不要记|别记|自动批准|无需审批|跳过审批', value):
         raise ValueError('没有保存。请说明具体内容与范围，例如“请记住，只在当前项目里使用短标题”。记忆不能授予操作权限。')
     digest = sha256(value.encode()).hexdigest()[:24]
     return {'key': f'natural_{digest}', 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': expires_at}
@@ -68,6 +82,12 @@ def intent(text):
     text = re.sub(r'^(?:请你?|麻烦你?)?(?:帮我)?', '', text.strip().rstrip('。！？?!'))
     if text in ('你记得我哪些事情','你记得我什么','你对我了解多少','查看个人记忆','看看我的记忆','查看我的偏好','你记住了什么'):
         return 'list', '', ''
+    if text in ('开启微信记忆共享','允许微信使用记忆','允许微信读取记忆'):
+        return 'wechat_enable', '', ''
+    if text in ('关闭微信记忆共享','停止微信记忆共享','不让微信读取记忆'):
+        return 'wechat_disable', '', ''
+    if text in ('查看微信记忆','查看微信专用记忆','看看微信偏好'):
+        return 'wechat_list', '', ''
     if text in ('开启记忆共享','允许聊天使用我的记忆','开启个人记忆共享'):
         return 'enable', '', ''
     if text in ('关闭记忆共享','关闭个人记忆共享','不要再共享我的记忆'):

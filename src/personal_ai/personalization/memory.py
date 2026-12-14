@@ -193,8 +193,8 @@ class Memory:
         with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.in_transaction:
                 db.execute('BEGIN')
-            query = """SELECT id,key,value,status,recorded_at,expires_at,replaced_id,source_ticket,source_batch
-                       FROM memories WHERE scope='global' AND kind IN ('user','preference','feedback')
+            query = """SELECT id,key,value,scope,status,recorded_at,expires_at,replaced_id,source_ticket,source_batch
+                       FROM memories WHERE scope IN ('global','channel:wechat') AND kind IN ('user','preference','feedback')
                        AND status IN ('confirmed','disabled')"""
             anchor = db.execute(query + ' AND id=?', (memory_id,)).fetchone()
             if anchor is None:
@@ -202,15 +202,15 @@ class Memory:
             earlier, later = [], []
             current = anchor
             while current['replaced_id'] is not None and current['replaced_id'] < current['id']:
-                parent = db.execute(query + ' AND key=? AND id=?', (anchor['key'], current['replaced_id'])).fetchone()
+                parent = db.execute(query + ' AND scope=? AND key=? AND id=?', (anchor['scope'], anchor['key'], current['replaced_id'])).fetchone()
                 if parent is None or parent['status'] != 'disabled':
                     break
                 earlier.append(parent)
                 current = parent
             current = anchor
             while current['status'] == 'disabled':
-                children = db.execute(query + ' AND key=? AND replaced_id=? AND id>? LIMIT 2',
-                                      (anchor['key'], current['id'], current['id'])).fetchall()
+                children = db.execute(query + ' AND scope=? AND key=? AND replaced_id=? AND id>? LIMIT 2',
+                                      (anchor['scope'], anchor['key'], current['id'], current['id'])).fetchall()
                 if len(children) != 1:
                     break
                 current = children[0]
@@ -278,6 +278,14 @@ class Memory:
             return []
         return [row for row in self.active_for('global')
                 if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
+
+    def shared_context(self, model, binding, session_id):
+        if (not session_id or not binding or not binding['active'] or binding['daily_session_id'] != session_id
+                or binding['memory_identity'] != model or binding['memory_mode'] not in ('combined', 'channel')):
+            return []
+        return [row for row in self.active_for('channel:wechat')
+                if canonical_memory_kind(row['kind']) in {'user', 'feedback'}
+                and (row['scope'] == 'channel:wechat' or binding['memory_mode'] == 'combined')]
 
     def confirm(self, memory_id: int):
         with self.store.session() as db:

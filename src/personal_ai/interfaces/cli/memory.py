@@ -82,6 +82,8 @@ def personal_history_text(rows, number, *, history):
         return '找不到这条个人记忆。可以说“查看个人记忆”核对编号。'
     now = datetime.now(timezone.utc).timestamp()
     lines = ['个人记忆的修改记录' if history else '个人记忆的来源']
+    if rows[0].get('scope') == 'channel:wechat':
+        lines.append('适用范围为微信共享总会话。')
     for row in rows:
         timestamp = row['recorded_at']
         when = (datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d %H:%M')
@@ -133,19 +135,40 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
             return False
         if payload['scope'] is None:
             raise ValueError('没有保存。请先打开对应的项目，再告诉我要记住什么。')
-        project = payload['scope'] != 'global'
+        channel = payload['scope'] == 'channel:wechat'
+        project = not channel and payload['scope'] != 'global'
         if project:
             payload['scope'] = call(memory_query('', project_key=project_key))['scope']
             if ':project:' not in payload['scope']:
                 raise ValueError('没有确认项目范围，未保存。')
         result = call('/memories', method='POST', body=payload)
-        display(f"已在本机保存{'项目' if project else '个人'}记忆 #{result['id']}。")
+        display(f"已在本机保存{'项目' if project else '微信专用' if channel else '个人'}记忆 #{result['id']}。")
         if payload.get('expires_at'):
             display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
-        if not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
+        if channel:
+            display('电脑聊天不使用这条偏好。可说“查看微信记忆”或“开启微信记忆共享”。')
+        elif not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
             display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
         return True
     operation, target, replacement = action
+    if operation in ('wechat_enable', 'wechat_disable'):
+        path = '/daily-chat/memories/wechat'
+        if operation == 'wechat_disable':
+            call(path, method='PUT', body={'mode': 'off'})
+            display('已关闭微信记忆共享。已有聊天记录仍保留。')
+            return True
+        policy = call(path)
+        choice = choose(f"允许微信共享会话 #{policy['session']} 的 {policy['model']} 读取哪些记忆？".translate(TERMINAL_CONTROLS),
+                        ['只用微信专用偏好', '同时使用全局和微信专用偏好', '取消，保持原设置'], selected=2,
+                        details=['包括今后新增的已确认偏好与反馈。回复会保留在共享聊天中。',
+                                 '重新共享或换绑后需再次授权。可说“关闭微信记忆共享”。'])
+        if choice not in (0, 1):
+            display('微信记忆共享设置没有变化。')
+            return True
+        call(path, method='PUT', body={'mode': ('channel', 'combined')[choice], 'epoch': policy['epoch'],
+                                      'expected_identity': policy['memory_identity']})
+        display('已允许微信使用专用偏好。' if choice == 0 else '已允许微信使用全局和微信专用偏好。')
+        return True
     if operation in ('enable', 'disable'):
         body = {'enabled': operation == 'enable'}
         if body['enabled']:
@@ -170,10 +193,17 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         return show_history(int(target))
     now = datetime.now(timezone.utc).timestamp()
     browsing = operation in ('source', 'history', 'delete')
-    query = '/memories?scope=global' + ('' if browsing else '&status=confirmed')
-    rows = [r for r in call(query)['items'] if r['category'] in ('user', 'feedback')
-            and (r['status'] in ('confirmed', 'disabled') if browsing else
-                 r['expires_at'] is None or r['expires_at'] > now)]
+    scopes = ['global']
+    if operation == 'wechat_list':
+        scopes = ['channel:wechat']
+    elif operation != 'list':
+        scopes.append('channel:wechat')
+    rows = []
+    for scope in scopes:
+        query = '/memories?scope=' + scope + ('' if browsing else '&status=confirmed')
+        rows.extend(r for r in call(query)['items'] if r['category'] in ('user', 'feedback')
+                    and (r['status'] in ('confirmed', 'disabled') if browsing else
+                         r['expires_at'] is None or r['expires_at'] > now))
     def label(r):
         suffix = ''
         if r['expires_at'] is not None and r['expires_at'] > now:
@@ -183,9 +213,12 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
                 suffix = '（已停用）'
             elif r['expires_at'] is not None and r['expires_at'] <= now:
                 suffix = '（已过期）'
+        if r.get('scope') == 'channel:wechat':
+            suffix += '（微信专用）'
         return f"#{r['id']}  {r['value']}{suffix}".translate(TERMINAL_CONTROLS)
-    if operation == 'list':
-        display('本机已确认的个人记忆\n' + '\n'.join(map(label, rows)) if rows else '还没有生效的个人记忆。')
+    if operation in ('list', 'wechat_list'):
+        title = '个人记忆' if operation == 'list' else '微信专用记忆'
+        display('本机已确认的' + title + '\n' + '\n'.join(map(label, rows)) if rows else f'还没有生效的{title}。')
         return True
     rows = candidates(rows, target)
     if not rows:
@@ -236,7 +269,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None):
         call(f"/memories/{row['id']}/disable", method='POST')
         display('已停用这条记忆。新对话不再从个人记忆中读取它。')
     else:
-        result = call(f"/memories/{row['id']}", method='PUT', body=dict(key=row['key'], scope='global',
+        result = call(f"/memories/{row['id']}", method='PUT', body=dict(key=row['key'], scope=row['scope'],
                       kind=row['kind'], text=new_value,
                       expires_at=change['expires_at'] or (datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat() if row['expires_at'] else None)))
         display(f"已更正个人记忆 #{result['id']}，旧版本已停用。")

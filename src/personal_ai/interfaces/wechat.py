@@ -207,6 +207,9 @@ class WeChatConnector:
                 db.execute('ALTER TABLE wechat_private_binding ADD COLUMN voice_asr INTEGER NOT NULL DEFAULT 0')
             if 'daily_session_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}:
                 db.execute('ALTER TABLE wechat_private_binding ADD COLUMN daily_session_id INTEGER')
+            for field in ('memory_epoch', 'memory_identity', 'memory_mode'):
+                if field not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}:
+                    db.execute(f'ALTER TABLE wechat_private_binding ADD COLUMN {field} TEXT')
             if 'native_tool_progress' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}:
                 db.execute('ALTER TABLE wechat_private_binding ADD COLUMN native_tool_progress INTEGER NOT NULL DEFAULT 0')
             db.execute("UPDATE wechat_private_inputs SET queue_notice='unknown' WHERE queue_notice='sending'")
@@ -233,6 +236,18 @@ class WeChatConnector:
         with self.store.session() as db:
             row = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
             return dict(row) if row else None
+
+    def set_memory_access(self, mode, *, epoch=None, identity=None):
+        with self.store.session() as db:
+            if mode == 'off':
+                db.execute('UPDATE wechat_private_binding SET memory_identity=NULL,memory_mode=NULL,'
+                              'memory_epoch=? WHERE active=1', (uuid4().hex,))
+                return
+            if mode not in ('channel', 'combined') or not identity or not epoch or not db.execute(
+                """UPDATE wechat_private_binding SET memory_identity=?,memory_mode=?,memory_epoch=?
+                   WHERE active=1 AND daily_session_id IS NOT NULL AND coalesce(memory_epoch,generation)=?""",
+                (identity, mode, uuid4().hex, epoch)).rowcount:
+                raise StateConflict('微信共享已变化，请重新确认。')
 
     def bind(self, chat_id, account_id):
         if not chat_id or not account_id:
@@ -347,8 +362,9 @@ class WeChatConnector:
                            (binding['generation'], selection))
                 sessions = self._sessions(db, binding['generation'])
                 task_id = next(row['task_id'] for row in sessions if row['selection'] == 'main') if session_id is None else None
-                db.execute('UPDATE wechat_private_binding SET daily_session_id=?,selection=?,task_id=? WHERE active=1',
-                           (session_id, selection, task_id))
+                db.execute('''UPDATE wechat_private_binding SET daily_session_id=?,selection=?,task_id=?,
+                    memory_epoch=?,memory_identity=NULL,memory_mode=NULL WHERE active=1''',
+                           (session_id, selection, task_id, uuid4().hex))
 
     def share_session(self, task_id):
         binding = self.binding()

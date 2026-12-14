@@ -189,6 +189,12 @@ class MemoryPurge(BaseModel):
     confirmation: str = Field(min_length=1, max_length=100)
 
 
+class WeChatMemorySharing(BaseModel):
+    mode: Literal['channel', 'combined', 'off']
+    expected_identity: str | None = None
+    epoch: str | None = None
+
+
 class DailyChatMemorySharing(BaseModel):
     enabled: bool = Field(strict=True)
     expected_identity: str | None = None
@@ -4148,7 +4154,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
-                             session_id=None, validate_share=None, draft_base=None, hints=None):
+                             session_id=None, validate_share=None, draft_base=None, hints=None, shared_binding=None):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
@@ -4189,11 +4195,35 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
-                budget=context_budget, source=source, memory=memory if session_id is None else None,
+                budget=context_budget, source=source, memory=memory if validate_share is None or shared_binding else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints)
+                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding)
             return message_id, profile.name, selection
+
+    @app.get('/daily-chat/memories/wechat')
+    async def wechat_memory_policy():
+        binding = require_clawbot().connector.binding()
+        if not binding or not binding['daily_session_id']:
+            raise StateConflict('请先连接微信，再说“把当前总会话共享给微信”。')
+        session = binding['daily_session_id']
+        proactive.require_daily_session(session)
+        selection = daily_model_choice(session_id=session) if model_catalog is not None else native_selection()
+        identity = daily_chat_memory_identity(selection)
+        return {'session': session, 'model': selected_model_id(selection), 'memory_identity': identity,
+                'epoch': binding['memory_epoch'] or binding['generation'],
+                'mode': binding['memory_mode'] if binding['memory_identity'] == identity else 'off'}
+
+    @app.put('/daily-chat/memories/wechat')
+    async def set_wechat_memory_policy(policy: WeChatMemorySharing):
+        connector = require_clawbot().connector
+        if policy.mode != 'off':
+            current = await wechat_memory_policy()
+            if runner is None or current['memory_identity'] != policy.expected_identity or current['epoch'] != policy.epoch:
+                raise StateConflict('微信共享或聊天模型已变化，请重新确认。')
+        connector.set_memory_access(policy.mode, epoch=policy.epoch, identity=policy.expected_identity)
+        proactive.invalidate_generation()
+        return {'mode': policy.mode}
 
     @app.put('/daily-chat/memories/sharing')
     async def share_daily_chat_memory(policy: DailyChatMemorySharing):
@@ -4458,6 +4488,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if binding['daily_session_id'] != session_id:
                     raise StateConflict('微信总会话共享已变更')
                 proactive.require_daily_session(session_id)
+            return binding
 
         async with daily_reply_lock:
             cancel_dream()
@@ -4522,6 +4553,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 message_id, persona_name, selection = await run_daily_chat(hints=hints,
                     source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
                     proactive_session=is_proactive, session_id=session_id,
+                    shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
                     validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images))
             except ContextLimit as error:
