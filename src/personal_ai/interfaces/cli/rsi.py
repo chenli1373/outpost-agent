@@ -103,6 +103,12 @@ def comparison_text(detail):
 
 
 def explanation_text(detail):
+    if detail['status'] == 'prepared' and not detail.get('execution'):
+        lines = [f"技能修订 #{detail['id']} · 已记录建议，尚未开始修订。"]
+        if history := detail.get('feedback_history'):
+            lines.append('你的要求  ' + history[-1])
+        lines.append('还没有生成或启用新版本。')
+        return '\n'.join(lines)
     verdict = (detail.get('review') or {}).get('verdict')
     status = {'pass': '独立审查通过', 'revise': '审查要求修改', 'clarify': '需要补充说明'}.get(verdict, '尚无独立审查结论')
     if detail.get('version_state') and detail['status'] != 'superseded':

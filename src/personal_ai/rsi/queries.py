@@ -32,3 +32,16 @@ def change_request(text):
         return None
     action = 'stop' if match[1] in ('暂停', '停止', '停下', '取消') else 'rollback'
     return action, match[4]
+
+
+def long_term_feedback(text):
+    """只识别对同类工作的持续要求，保留原始反馈交给经验 Agent。"""
+    text = text.strip().rstrip('。！!')
+    if len(text) > 2000 or re.search(r'[?？\n]|仅这次|只限这次|这次先|不要记住|不用记住|能不能|可不可以', text):
+        return None
+    if re.fullmatch(r'(?:刚才|这次|这个|刚刚)?(?:的)?(?:方法|方式|做法|格式|处理)?(?:很不错|很好|不错|挺好|很好用|可以)?[，, ]*'
+                    r'(?:以后|今后|下次|往后)(?:也|都|就|还|照样)*(?:这样|这么|照这样|按这个|照这个|按刚才的)(?:做|来|处理|写|格式|方法|方式)?(?:吧|了)?', text):
+        return True
+    if re.fullmatch(r'(?:请|麻烦你)?(?:以后|今后|往后)(?:遇到|处理)?(?:同类|这类|类似|这种|这样的|所有此类).{2,}(?:都|统一|请|记得|不要|必须|改成|按|用|先).+', text):
+        return False
+    return None

@@ -28,7 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from ...rsi.queries import change_request
+from ...rsi.queries import change_request, long_term_feedback
 from .rsi import manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
@@ -246,7 +246,7 @@ _COMMANDS = {
     '/revise': '用 /revise <修改意见> 修订当前产物',
     '/feedback': '用 /feedback <成果编号> [意见] 查看或记录本稿意见，仅保存在本机',
     '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认周报或研究项目的长期偏好',
-    '/learn': '用 /learn <长期要求> 提交项目周报 Skill 修订',
+    '/learn': '给当前技能提长期要求，也可以说“以后也这样做”',
     '/resolve': '查看待确认的工具结果并记录处理决定',
     '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash、web_search 或 web_fetch；办公脚本：/authorize office [文件…]；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
     '/skill-manage': '核对并授权安装操作：local / list / detail；approve 确认提案，status 查询，run 执行已授权任务',
@@ -3308,6 +3308,61 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     except _LOOKUP_ERRORS:
                         print_error('查询或保存结果未确认，请用 /feedback <成果编号> 或 /memory 核对。')
+                    continue
+                if (task and task['status'] == 'completed' and task.get('mode') == 'interactive'
+                        and not input_images and not queued_prompt and answer_to is None
+                        and (task.get('skill_scope') == 'installed' or (task.get('skill_scope') is None
+                             and any(item.get('loaded_skills') for item in task.get('artifacts', ()))))
+                        and (general := long_term_feedback(prompt)) is not None):
+                    if not active_project:
+                        print('暂时无法确认这项工作的项目。请从原项目打开这段对话，再提交长期要求。')
+                        continue
+                    options = []
+                    for item in reversed(task.get('artifacts', ())):
+                        if item['kind'] not in ('runtime_response', 'runtime_file'):
+                            continue
+                        versions = [None] if task.get('skill_scope') == 'installed' else list(dict.fromkeys(
+                            record['version'] for record in item.get('loaded_skills', ())))
+                        for version in versions:
+                            label = artifact_label(item, {}) + f" · #{item['id']}"
+                            if version and len(versions) > 1:
+                                label += ' · ' + version.translate(_TERMINAL_CONTROLS)
+                            options.append((label, item['id'], version))
+                    if not options:
+                        print('这次没有找到可关联的回复或文件。没有保存长期要求。')
+                        continue
+                    if len(options) > 1:
+                        selected = permission_menu('想沿用哪份成果的做法？', [item[0] for item in options])
+                        if selected is None:
+                            continue
+                    else:
+                        selected = 0
+                    label, artifact_id, version = options[selected]
+                    feedback = prompt
+                    if general:
+                        feedback = composer.read('具体想保留什么做法？ ', '', lambda _: [], cancel_on_escape=True) if styled_chat else input('具体想保留什么做法？回车取消 > ')
+                        if not feedback or not feedback.strip():
+                            print('没有保存长期要求。')
+                            continue
+                        feedback = feedback.strip()
+                    if permission_menu('把这条要求留给本项目的同类任务？', ['暂不保存', '保存为改进建议'], details=(
+                            active_project.translate(_TERMINAL_CONTROLS), label, feedback.translate(_TERMINAL_CONTROLS),
+                            '只记录建议和关联成果，暂不调用模型或更改技能。')) != 1:
+                        print('没有保存长期要求。')
+                        continue
+                    body = {'artifact_id': artifact_id, 'feedback': feedback, 'project_key': active_project,
+                            'editable_paths': ['SKILL.md']}
+                    if version:
+                        body['skill_version'] = version
+                    try:
+                        revision = call_api(f'/runtime/tasks/{task_id}/skill-revisions', method='POST', body=body)
+                    except HTTPError as error:
+                        detail = http_error_detail(error)
+                        print_error((detail if isinstance(detail, str) else '暂时无法保存，请核对这次成果和项目。').translate(_TERMINAL_CONTROLS))
+                    except _LOOKUP_ERRORS:
+                        print_error('未能确认是否已记录，请先核对反馈，避免重复提交。')
+                    else:
+                        print(f"已记录技能修订 #{revision['id']} 的建议，当前做法未改变。")
                     continue
                 if command == '/learn':
                     scope = task.get('skill_scope') if task else None

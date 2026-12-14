@@ -38,6 +38,8 @@ def progress(row):
         if row['acknowledged']:
             return 'seen', '复核提醒已读。'
         return 'attention', '请查看验证结果，再决定是否继续。'
+    if status == 'prepared':
+        return 'recorded', '已记录改进建议，还没有开始修订。当前做法未改变。'
     if status == 'planned':
         return 'attention', '方案已准备好，请核对验证材料和范围。'
     if status == 'reviewed':
@@ -70,10 +72,10 @@ def progress(row):
 _SOURCES = {
     'revision': '''SELECT id,'revision' kind,status,diagnostic error,acknowledged,
         NULL outcome,0 released FROM skill_auto_revisions''',
-    'package': '''SELECT r.candidate id,'package' kind,r.state status,r.error,0 acknowledged,
+    'package': '''SELECT l.candidate id,'package' kind,coalesce(r.state,'prepared') status,r.error,0 acknowledged,
         json_extract(v.review,'$.verdict') outcome,p.candidate IS NOT NULL released
-        FROM skill_package_revision_controls r
-        JOIN skill_package_revision_lineage l ON l.candidate=r.candidate
+        FROM skill_package_revision_lineage l
+        LEFT JOIN skill_package_revision_controls r ON r.candidate=l.candidate
         LEFT JOIN skill_package_candidate_reviews v ON v.candidate=r.candidate
         LEFT JOIN skill_package_releases p ON p.candidate=r.candidate
         WHERE l.superseded_by IS NULL''',
@@ -121,9 +123,9 @@ def task_progress_text(db, task_id, query):
         return '请先切换到要查看的任务会话，再问“你最近优化了什么？”。说“有哪些会话”可以查看列表。'
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_revision_controls'").fetchone():
         return '当前会话还没有可查看的技能改进记录。'
-    rows = db.execute(_SOURCES['package'] + ''' AND r.candidate IN (
+    rows = db.execute(_SOURCES['package'] + ''' AND l.candidate IN (
         SELECT id FROM skill_package_candidates WHERE json_extract(inputs,'$.origin.task_id')=?)
-        ORDER BY r.candidate DESC''', (task_id,))
+        ORDER BY l.candidate DESC''', (task_id,))
     messages = []
     for row in rows:
         state, message = progress(row)

@@ -737,6 +737,8 @@ class PackageComparisons:
             if script_replay:
                 options = self.candidates._script_replay_options(db, inputs, baseline)
                 materials_digest = _script_material_digest(options)
+            elif self.candidates.package_only_replay(inputs):
+                materials_digest = self._material_digest(db, number, inputs) or _digest({})
             else:
                 materials_digest = self._material_digest(db, number, inputs)
             if (request['signature']['conditions'] != inputs['replay_conditions_digest']
