@@ -55,7 +55,11 @@ class ProjectMemory:
         authorized = self.memory.store.auto_enabled(source, identity)
         now = int(datetime.now(timezone.utc).timestamp())
         eligible, filtered = [], []
-        rows = [row for row in self.memory.list() if row['scope'] in {'global', scope}]
+        rows = self.memory.diagnostic_metadata(scope)
+        frozen = set(frozen_ids)
+        current = set()
+        if frozen and shared and authorized and task.get('project_digest') and task.get('observation_scope'):
+            current = {row['id'] for row in self.memory.active_for(scope, include_global=False)}
         for row in rows:
             if row['scope'] != scope:
                 reason = '不属于当前任务项目偏好范围'
@@ -69,12 +73,14 @@ class ProjectMemory:
                 reason = '已过期'
             elif row['category'] not in {'user', 'feedback', 'project', 'reference'}:
                 reason = '类别不属于任务上下文'
-            elif row['id'] not in frozen_ids:
+            elif row['id'] not in frozen:
                 reason = '不在任务启动快照中'
             elif not shared:
                 reason = '当前模型未获共享授权'
             elif not authorized:
                 reason = '当前来源模型未获执行授权'
+            elif row['id'] not in current:
+                reason = '来源或适用条件已变化，暂不使用'
             else:
                 eligible.append(row['id'])
                 continue

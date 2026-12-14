@@ -365,6 +365,12 @@ class Memory:
         return (bool(report.get('project')) and row['scope'].endswith(':project:' + report['project'])
                 and any(group['revision'] == parts[4] for group in report['items']))
 
+    def diagnostic_metadata(self, scope):
+        with self.store.session() as db:
+            return [dict(row) | {'category': canonical_memory_kind(row['kind'])}
+                    for row in db.execute("""SELECT id,scope,status,kind,expires_at FROM memories
+                        WHERE scope IN ('global',?) ORDER BY id""", (scope,))]
+
     def active_for(self, project_scope: str, now: datetime | None = None, *, include_global=True):
         now = int((now or datetime.now(timezone.utc)).timestamp())
         with self.store.session() as db:
