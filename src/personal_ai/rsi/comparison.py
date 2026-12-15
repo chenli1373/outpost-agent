@@ -79,7 +79,8 @@ def sample_choice(assessment):
     """仅给出样稿观察，不能参与评分、发布或替换版本。"""
     metrics = assessment['metrics']
     checks = assessment['program_checks']['status']
-    if checks == 'failed' or metrics['candidate']['rejected']:
+    if (checks == 'failed' or metrics['candidate']['rejected']
+            or any(case['change'] in ('regressed', 'both_failed') for case in metrics['cases'])):
         return 'failed'
     if assessment.get('verified_review') is False:
         return 'unverified_review'
@@ -112,7 +113,7 @@ def compare_samples(results, conditions):
     """Compare only eligible methods under identical conditions, including all earlier peers."""
     eligible = {}
     for number, result in results.items():
-        for field in ('peer_costs', 'cost_frontier', 'sample_choice', 'round_comparison'):
+        for field in ('peer_costs', 'cost_frontier', 'sample_choice', 'round_comparison', 'dominated_by', 'objective_result'):
             result.pop(field, None)
         if 'metrics' not in result:
             continue
@@ -137,7 +138,10 @@ def compare_samples(results, conditions):
                  if other != number and conditions[number] == conditions[other]}
         if peers:
             results[number]['peer_costs'] = peers
-            results[number]['cost_frontier'] = 'higher' not in peers.values()
+            better = [other for other, relation in peers.items() if relation == 'higher']
+            results[number]['cost_frontier'] = not better
+            if better:
+                results[number]['dominated_by'] = better
 
 
 def repair_outcome(previous, current):

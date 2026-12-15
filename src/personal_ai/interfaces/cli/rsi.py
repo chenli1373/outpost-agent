@@ -149,6 +149,16 @@ def comparison_text(detail):
         elif choice in costs:
             lines.append('  两种方法都通过了样稿审查。比较调用次数、用量和耗时，新方法' + costs[choice] + '。')
         for peer, relation in result.get('peer_costs', {}).items():
+            if peer in result.get('dominated_by', ()):
+                here = result['metrics']['candidate']
+                there = results[peer]['metrics']['candidate']
+                diff = []
+                for field, unit in [('attempted_dispatches', ' 次调用'), ('tokens', ' Token'),
+                                    ('elapsed_call_seconds', ' 秒')]:
+                    if here[field] > there[field]:
+                        diff.append(f'{round(here[field] - there[field], 3):,}{unit}')
+                lines.append(f'  同样通过检查，对照 #{peer} 比 #{number} 少用了' + '、'.join(diff) + '。')
+                continue
             lines.append(f'  与同等条件下的方案 #{peer} 相比，本方案' + costs[relation] + '。')
         if result.get('missing_evidence'):
             lines.append('  两份结果都缺少可核实的资料。请先补齐依据，无需评分。')
