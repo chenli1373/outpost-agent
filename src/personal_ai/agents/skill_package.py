@@ -150,6 +150,9 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
     if guidance_version >= 4:
         prompt += ('若明确反馈要求把材料原文转换为约定的交付值，在候选中写明识别条件及转换步骤。'
                    '逐项核对按该步骤从材料得到的值是否满足冻结场景。保留个案事实的材料来源。\n')
+    if guidance_version >= 9:
+        prompt += ('示范须区分强制要求和可变部分。只规定先后顺序时，不额外限制间距、相邻关系或其余内容。'
+                   '只给出样式名称时可示范一种写法，不把示例升级为唯一允许的模板。逐项核对限制词的原文依据。\n')
     if guidance_version >= 8:
         prompt += ('明确要求固定格式时，直接示范固定部分的准确写法，变量用字段名表示。只保留原要求或基线已有的例外。'
                    '没有明确依据时，不添加省略条件、追问、拒绝或新流程。未指定格式时不要增加模板。\n')
@@ -249,8 +252,14 @@ async def review_package(runner, baseline, candidate, *, feedback, rules, valida
     semantic_names = {case['name'] for case in validation_plan['validation_cases']
                       if not any(case.get(key) for key in ('sections', 'section_checks', 'text_checks'))}
     if semantic_names:
-        prompt += ('逐项核对没有机械断言的验收要求。只有确实属于语义质量、没有遗漏明确布局或逐字要求时，'
-                   '才在 semantic_only_cases 中返回 name（原验收要求名称）和 reason（不适用机械检查的具体理由）。'
+        if prompt_version >= 6:
+            prompt += ('逐项核对没有机械断言的验收要求。text_checks 只能匹配来源逐字给出的必含或禁用片段。'
+                       '仅描述样式或符号名称时，不自行转换为来源中没有的字符。位置、顺序和动态取值须核对 condition 和样稿。'
+                       '若候选自行新增限制，按候选差异处理，不能反过来要求计划采纳。'
+                       '只有 condition 完整保留要求且没有适用的机械断言时，')
+        else:
+            prompt += '逐项核对没有机械断言的验收要求。只有确实属于语义质量、没有遗漏明确布局或逐字要求时，'
+        prompt += ('才在 semantic_only_cases 中返回 name（原验收要求名称）和 reason（不适用机械检查的具体理由）。'
                    '字段为数组。pass 必须覆盖所有无机械断言的原要求，不能遗漏。'
                    '不得因计划未写检查项就认定不适用；缺少本可执行的结构或原文检查时返回 clarify，'
                    '此时 semantic_only_cases 留空，不为得到 pass 编造不适用理由。'
