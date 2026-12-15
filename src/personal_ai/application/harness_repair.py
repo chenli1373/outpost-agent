@@ -323,11 +323,13 @@ class FixedTests:
 
     def __init__(self):
         self.executed = set()
+        self.failed_cases = []
         self.failures = dict(setup=0, call=0, teardown=0)
 
     def pytest_runtest_logreport(self, report):
         if report.failed:
             self.failures[report.when] += 1
+            self.failed_cases.append((report.nodeid, report.when))
         if report.failed or (report.when == 'call' and report.passed):
             self.executed.add(report.nodeid)
         if report.when == 'call' and report.passed:
@@ -339,7 +341,8 @@ if status == pytest.ExitCode.OK and not fixed_tests.passed:
     status = pytest.ExitCode.NO_TESTS_COLLECTED
 cases_digest = sha256(json.dumps(sorted(fixed_tests.executed)).encode()).hexdigest()
 print("\\n{_FIXED_TEST_COMPLETION}" + str(int(status)) + ":" + cases_digest
-      + ":" + ":".join(map(str, fixed_tests.failures.values())), flush=True)
+      + ":" + ":".join(map(str, fixed_tests.failures.values()))
+      + ":" + sha256(json.dumps(sorted(fixed_tests.failed_cases)).encode()).hexdigest(), flush=True)
 sys.exit(status)
 """
 
@@ -347,7 +350,7 @@ sys.exit(status)
 def _fixed_test_result(process):
     output, _, footer = process.stdout.rstrip('\n').rpartition('\n')
     marker = f'{_FIXED_TEST_COMPLETION}{process.returncode}:'
-    completion = re.fullmatch(r'([0-9a-f]{64}):([0-9]+):([0-9]+):([0-9]+)', footer.removeprefix(marker))
+    completion = re.fullmatch(r'([0-9a-f]{64}):([0-9]+):([0-9]+):([0-9]+)(?::([0-9a-f]{64}))?', footer.removeprefix(marker))
     completed = footer.startswith(marker) and completion is not None
     details = {'return_code': process.returncode, 'pytest_completed': completed,
                'stdout_tail': (output.rstrip('\n') if completed else process.stdout)[-4000:],
@@ -363,7 +366,9 @@ def _fixed_test_result(process):
     }.get(process.returncode)
     if pytest_error:
         return details | {'verdict': 'unavailable', 'error': pytest_error}
-    digest, setup, call, teardown = completion.groups()
+    digest, setup, call, teardown, failures = completion.groups()
+    if failures:
+        details['failed_cases_digest'] = failures
     return details | {'verdict': 'pass' if process.returncode == 0 else 'fail',
                       'executed_cases_digest': digest,
                       'failed_reports': {'setup': int(setup), 'call': int(call), 'teardown': int(teardown)}}

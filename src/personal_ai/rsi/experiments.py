@@ -66,3 +66,48 @@ def harness_progress(status, history, acknowledged):
             if proposal:
                 return ('seen' if acknowledged else 'attention'), '已有修订方案，尚无隔离测试结论。'
     return None
+
+
+def replay_history(history, *, explain=False):
+    """只核对最近一份提案的重复回放，不从多次通过推断实际任务已恢复。"""
+    runs = []
+    for entry in reversed(history):
+        if entry.get('stage') == 'proposal':
+            break
+        if entry.get('stage') == 'isolated_replay':
+            if entry.get('verdict') == 'running':
+                if not runs:
+                    return '本次测试还没结束，暂时无法判断结果是否稳定。' if explain else None
+                continue
+            runs.append(entry)
+    if len(runs) < 2:
+        if not explain:
+            return None
+        if not runs:
+            return '还没有隔离测试结果，暂时无法判断是否稳定。'
+        return '目前只有一次隔离测试记录，无法判断是否稳定。'
+    first_key = None
+    outcomes, failures = set(), set()
+    for entry in runs:
+        baseline = entry.get('baseline') or {}
+        patch = entry.get('patch') or {}
+        if entry.get('verdict') not in ('pass', 'fail') or baseline.get('verdict') not in ('pass', 'fail'):
+            return '有隔离测试没能完成，暂时无法判断结果是否稳定。'
+        key = (entry.get('candidate_digest'), patch.get('original_digest'), patch.get('patched_digest'),
+               entry.get('test_digests'), entry.get('tests'), entry.get('isolation_mode'), entry.get('executed_cases_digest'))
+        if (not all(key) or entry.get('same_executed_cases') is not True
+                or baseline.get('executed_cases_digest') != key[-1]):
+            return '多次测试的版本或实际检查范围无法核实，不能直接比较。'
+        if first_key is not None and first_key != key:
+            return '多次测试的版本、隔离方式或检查范围有变化，结果需要分开看。'
+        first_key = key
+        failures.add(tuple(item.get('failed_cases_digest') if item['verdict'] == 'fail' else 'pass'
+                           for item in (baseline, entry)))
+        outcomes.add((baseline['verdict'], entry['verdict']))
+    if len(outcomes) > 1:
+        return '相同版本和测试下，前后结果不一致。请先核对运行环境和失败记录。'
+    if any(None in pair for pair in failures):
+        return '多次测试都有失败，旧记录不足以核对失败的是不是同一项。'
+    if len(failures) > 1:
+        return '虽然通过和失败的结论相同，但失败的检查项或阶段有变化。请先核对差异。'
+    return f'同一方案和测试下，{len(runs)} 次检查结果一致。实际任务是否恢复还要单独验证。'

@@ -422,7 +422,7 @@ def manage_revision(request, project, viewed, call_api, choose):
 def repair_followup(text, previous, choose):
     if not previous or not re.fullmatch(
             r'(?:那|所以)?(?:刚才|刚刚|上次)?(?:这个问题|那个问题|的问题|这次故障|这个故障|这个流程|流程修复)?'
-            r'(?:已经|到底|现在)?(?:修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的)',
+            r'(?:已经|到底|现在)?(?:修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的|结果稳定吗|每次结果都一样吗)',
             re.sub(r'[\s，,]', '', text).rstrip('？?。！!')):
         return None
     if len(previous) == 1:
@@ -436,8 +436,8 @@ def repair_query(text):
     return match[1] if match and int(match[1]) < 2**63 else None
 
 
-def repair_text(detail):
-    from ...rsi.experiments import harness_progress, probe
+def repair_text(detail, *, question=""):
+    from ...rsi.experiments import harness_progress, probe, replay_history
     from .terminal import TERMINAL_CONTROLS
 
     if detail['kind'] != 'runtime_harness':
@@ -452,6 +452,9 @@ def repair_text(detail):
              progress[1] if progress else '暂无最终结论。',
              f"原任务执行记录 #{attempts[-1]}" if attempts else '未记录原任务执行编号。',
              f'另有 {count} 条模型、工具和事件记录可供核对。']
+    stability = re.search(r'(结果稳定吗|每次结果都一样吗)[？?。！!\s]*$', question)
+    if stability:
+        lines.insert(1, replay_history(history, explain=True))
     start = max((i for i, row in enumerate(history) if row.get('stage') == 'proposal'), default=len(history))
     latest = {row['stage']: row for row in history[start:] if 'stage' in row}
     proposals = latest.get('proposal', {}).get('history') or []
@@ -459,6 +462,8 @@ def repair_text(detail):
     check = latest.get('verification', {}).get('verdict')
     lines.append('结构检查 · ' + {'pass': '通过，仅确认方案符合检查要求。', 'fail': '未通过。'}.get(check, '暂无结果。'))
     if replay := latest.get('isolated_replay'):
+        if not stability and (note := replay_history(history)):
+            lines.append('重复验证 · ' + note)
         if detail['status'] != 'needs_review':
             lines.append('隔离测试 · ' + probe(replay)[1].removesuffix('实际任务仍需复验。'))
     elif plan:

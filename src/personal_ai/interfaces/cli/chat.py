@@ -2462,7 +2462,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             repair = call_api('/repairs/' + repair_number)
                             if repair['kind'] == 'runtime_harness':
                                 viewed_repairs = [repair_number]
-                            print(repair_text(repair))
+                            print(repair_text(repair, question=prompt))
                         except _LOOKUP_ERRORS as error:
                             print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看流程修复，请稍后重试。')
