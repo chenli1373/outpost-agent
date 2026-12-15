@@ -73,7 +73,8 @@ def check_package_holdout_overlap(inputs, holdouts, regressions, original_files)
 
 
 class PackageCandidates:
-    def __init__(self, library: SkillLibrary):
+    def __init__(self, library: SkillLibrary, *, preferences_authorized=None):
+        self.preferences_authorized = preferences_authorized
         self.library = library
         self.store = library.store
         with self.store.session() as db:
@@ -455,6 +456,7 @@ class PackageCandidates:
                       'origin': {key: artifact[key] for key in ('task_id', 'session_id', 'attempt_id', 'kind', 'content')},
                       'artifact_id': artifact_id, 'goal_sha256': sha256(task['goal'].encode()).hexdigest(),
                       'content_sha256': sha256(artifact['content'].encode()).hexdigest()}
+            self._check_preferences(task, inputs)
             if include_file_review:
                 if artifact['kind'] != 'runtime_file' or not task['observation_scope']:
                     raise StateConflict('请选择有独立审查记录的冻结文件')
@@ -1523,6 +1525,17 @@ class PackageCandidates:
                 epoch=epoch+1,error='service_interrupted'
                 WHERE state='running' OR (state='waiting' AND authorized=1 AND error='service_interrupted')""")
 
+    def _check_preferences(self, task, inputs):
+        if task is None:
+            raise StateConflict('找不到原任务，无法核对项目偏好。请用新任务提出改进。')
+        ids = json.loads(task['preference_ids'])
+        if not ids and not task['memory_chars_used']:
+            return
+        if (not ids or task['project_digest'] != inputs['project_digest']
+                or not self.preferences_authorized or not self.preferences_authorized(
+                    dict(task), inputs['model_selection'], replay_context=inputs['replay_conditions']['context'])):
+            raise StateConflict('原任务用过的项目偏好已变化或无法共享。请用当前设置完成一次新任务，再提出改进。')
+
     def _baseline(self, db, number):
         row = db.execute('SELECT * FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
         if row is None:
@@ -1530,6 +1543,10 @@ class PackageCandidates:
         if db.execute('SELECT superseded_by FROM skill_package_revision_lineage WHERE candidate=?', (number,)).fetchone()['superseded_by'] is not None:
             raise StateConflict('同一项目 Skill 已有更新反馈，旧候选已归档，不能继续生成或发布')
         inputs = json.loads(row['inputs'])
+        task = db.execute('''SELECT preference_ids,memory_chars_used,project_digest,observation_scope,
+                             project_preference_source,skill_scope FROM runtime_tasks WHERE id=?''',
+                          (inputs['origin']['task_id'],)).fetchone()
+        self._check_preferences(task, inputs)
         require_personal(db, row['parent'])
         item = self.library._detail(db, row['parent'])
         if item['removed_at'] is not None or item['status'] == 'rejected':

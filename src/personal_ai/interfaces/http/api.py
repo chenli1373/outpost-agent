@@ -1000,7 +1000,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def authorized_project_context(inbox, project_digest, packet, selected_model=None):
         return ProjectMemory(memory).context(inbox, project_digest, selected_model_id(selected_model), packet)
 
-    def frozen_preferences_authorized(task, selection):
+    def frozen_preferences_authorized(task, selection, *, replay_context=None):
         ids = set(json.loads(task['preference_ids']))
         if not ids:
             return True
@@ -1012,7 +1012,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             Path(source), task['project_digest'], selected_model_id(selection),
             presentation_only=original is not None or task['skill_scope'] in (None, 'installed'),
             configuration=(selection or {}).get('configuration'))
-        return ids <= {row['id'] for row in current}
+        rows = [row for row in current if row['id'] in ids]
+        if ids != {row['id'] for row in rows}:
+            return False
+        if replay_context is None:
+            return True
+        prompt = runtime_preference_prompt(rows)
+        return bool(prompt) and any(message['role'] == 'system' and message.get('content') == prompt
+                                    for message in replay_context)
 
     def task_context(inbox, packet, *, allow_memory_fallback=False):
         rows = []
@@ -1957,7 +1964,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 store.configure_inbox(inbox, workflow.name)
                 skill_sets[inbox] = SkillVersions(store, workflow.skill_baseline)
             skill_library = SkillLibrary(store, skill_install_root)
-            package_candidates = PackageCandidates(skill_library)
+            package_candidates = PackageCandidates(skill_library, preferences_authorized=frozen_preferences_authorized)
             package_candidates.recover_executions()
             skill_library.seed_product_builtins()
             skill_library.sync_named_paths()
