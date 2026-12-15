@@ -251,12 +251,36 @@ def explanation_text(detail):
     return '\n'.join(lines)
 
 
+def experience_group(entry):
+    state = entry['version']['state']
+    if state == 'active':
+        return '正在使用'
+    if state in ('rolled_back', 'replaced', 'unbound'):
+        return '已停止使用'
+    if entry['superseded'] or entry.get('review') == 'revise':
+        return '已被新要求替代或退回'
+    if state == 'trial' and entry['version'].get('completed_tasks'):
+        return '只试用过'
+    return '尚未启用'
+
+
 def experience_text(entries):
     if not entries:
         return '这个项目还没有可查看的技能修订经验。'
+    groups = ('正在使用', '只试用过', '尚未启用', '已停止使用', '已被新要求替代或退回')
+    entries = sorted(entries, key=lambda entry: groups.index(experience_group(entry)))
     lines = ['本项目最近的技能修订经验']
+    last = None
     for entry in entries:
-        status = '已有更新的要求' if entry['superseded'] else version_notice(entry['version'])
+        group = experience_group(entry)
+        if group != last:
+            lines.append(group)
+            last = group
+        status = version_notice(entry['version'])
+        if entry['superseded']:
+            status += ' · 已有更新的要求'
+        if entry.get('review') == 'revise':
+            status += ' · 独立审查要求修改'
         lines.append(f"技能修订 #{entry['revision']} · {status}")
         if reasons := entry.get('recheck'):
             lines.append('  仅供参考 · ' + '、'.join(reasons) + '。再次使用前请重新验证。')
