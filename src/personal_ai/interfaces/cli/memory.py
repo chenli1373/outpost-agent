@@ -664,7 +664,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                               details=[rule.translate(TERMINAL_CONTROLS)]) != 0:
             display('没有修改记忆。')
             return True
-        payload = remember_request('请记住，只在当前项目里' + rule, project_key=project_key)
+        payload = remember_request('请记住，只在当前项目里，' + rule, project_key=project_key)
         if not payload or payload['scope'] != str(project_key):
             raise ValueError('没有确认项目范围，未保存。')
         payload['scope'] = call(memory_query('', project_key=project_key))['scope']

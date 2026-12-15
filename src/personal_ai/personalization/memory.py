@@ -341,7 +341,7 @@ class Memory:
             if needs_condition(group, rule):
                 raise StateConflict('这条做法也有反例，请说明适用条件。')
             text = (rule or group['method']).strip()
-            payload = remember_request('记住，只在当前项目里' + text, project_key=project_key)
+            payload = remember_request('记住，只在当前项目里，' + text, project_key=project_key)
             if not payload or payload['scope'] != project_key or payload['text'] != text or payload['expires_at']:
                 raise StateConflict('请写明适用于当前项目的长期要求。')
             scope = self.project_scope(inbox, digest)
