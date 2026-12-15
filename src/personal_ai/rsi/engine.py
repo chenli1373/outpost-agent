@@ -91,7 +91,7 @@ _SOURCES = {
 
 def recorded_progress(db, row):
     if row['kind'] == 'package' and not row['released']:
-        if notice := interruption_notice(db, row['id'], row['status']):
+        if notice := interruption_notice(db, row['id'], row['status'], row['error']):
             return 'blocked', notice
     return progress(row)
 

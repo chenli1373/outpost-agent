@@ -684,7 +684,7 @@ class PackageCandidates:
                      'planned' if inputs['validation_plan'] is not None else 'prepared')
             control = db.execute('SELECT state,authorized,epoch,call_limit,error,plan_only,context_budget FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
             execution = dict(control) if control else None
-            if execution and (notice := interruption_notice(db, number, execution['state'])):
+            if execution and (notice := interruption_notice(db, number, execution['state'], execution['error'])):
                 execution['interruption_notice'] = notice
             frozen_budget = execution.pop('context_budget') if execution is not None else None
             coverage_history = [{'attempt': item['attempt'], 'review': json.loads(item['review'])}
