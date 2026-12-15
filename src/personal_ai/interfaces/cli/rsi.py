@@ -95,9 +95,15 @@ def weekly_selection(text, items, choose):
     return [str(items[selected - 1]['latest'])] if selected else []
 
 
+def holdout_cost_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    return bool(re.fullmatch(r'(?:那|这次)?(?:做一次|做|跑一次)?(?:正式)?(?:盲评|独立验证)(?:大概|预计|至少)?(?:要|需要|会)?'
+                             r'(?:调用(?:模型)?(?:几|多少)次(?:模型)?|用(?:几|多少)次(?:模型|额度)?|(?:几|多少)次(?:模型)?调用)(?:呢)?', text))
+
+
 def holdout_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
-    return bool(re.fullmatch(r'(?:那|这次|我)?(?:现在)?(?:还来得及做(?:独立验证|盲评)吗|还能做(?:独立验证|盲评)吗|'
+    return holdout_cost_query(text) or bool(re.fullmatch(r'(?:那|这次|我)?(?:现在)?(?:(?:盲评|独立验证)(?:还差什么|还缺什么|下一步怎么做)|还来得及做(?:独立验证|盲评)吗|还能做(?:独立验证|盲评)吗|'
                              r'(?:需要|要)?准备(?:几份|多少|什么|哪些)(?:没用过的|新|独立|测试)?材料|'
                              r'(?:盲评|独立验证)(?:要|需要)准备什么|材料锁定了吗)(?:呢)?', text))
 
@@ -113,6 +119,8 @@ def holdout_blocker(detail):
         return '这条要求已有更新，请先查看最新的技能修订。'
     if detail.get('presentation_only'):
         return '这次只调整呈现方式，用原来的样稿就能检查，无需另找材料。'
+    if detail.get('replay_materials_digest') and detail.get('replay_adjacent_cases') == 0:
+        return '这轮已锁定的对照材料缺少相近任务，无法再补交。下轮请在锁定对照材料时加入相近任务。'
     if frozen := detail.get('holdouts'):
         return f"已锁定 {frozen['case_count']} 份独立材料，无需再准备，本轮不能替换。"
     if detail.get('status') in ('published', 'no_change_required'):
@@ -122,12 +130,37 @@ def holdout_blocker(detail):
     return None
 
 
-def holdout_answer(detail):
-    if notice := holdout_blocker(detail):
+def holdout_answer(detail, prompt=''):
+    frozen = detail.get('holdouts')
+    adjacent = detail.get('replay_adjacent_cases', 0)
+    notice = holdout_blocker(detail)
+    if notice and (not frozen or detail.get('presentation_only') or
+                   detail.get('status') in ('superseded', 'published', 'no_change_required') or
+                   (not adjacent and detail.get('replay_materials_digest'))):
         return notice
+    if frozen and detail.get('comparisons'):
+        return (f"已锁定 {frozen['case_count']} 份独立材料，已有关联评测。"
+                '请先查看原评测进度和累计用量，避免重复提交。')
+    if frozen and not adjacent and (detail.get('candidate_digest') or detail.get('candidate_rounds_used')):
+        return '已锁定独立材料，但新方法已经开始生成，无法再补交相近任务。请下轮提前准备。'
+    if holdout_cost_query(prompt):
+        independent = frozen['case_count'] if frozen else 2
+        similar = max(1, adjacent)
+        count = 1 + similar + independent
+        return (f'按原任务 1 份、相近任务 {similar} 份、独立任务 {independent} 份估算，'
+                f'新旧方法各回答一次、各审核一次，完整跑一遍约 {count * 4} 次模型调用。'
+                '不含设计和修改。追问或重试可能增加用量，提前停止可能减少用量。未申请额度或启动评测。')
+    if frozen:
+        if adjacent:
+            return (f"已锁定 {frozen['case_count']} 份独立材料和 {adjacent} 份相近任务。"
+                    '新方法通过独立审核后，核对模型、材料分享范围和调用额度，再确认是否开始盲评。')
+        step = '先确定验证计划，再' if not detail.get('validation_plan') else '请'
+        return (f"已锁定 {frozen['case_count']} 份独立材料。{step}准备至少一份相近任务，"
+                '用来检查原有做法是否仍然有效。在生成新方法前，随对照材料一起锁定。')
     hint = ' 可以说“检查独立验证材料”。' if detail.get('holdout_text_only') else ''
     return ('还没有锁定材料。请在开始改进前准备 2 份没用过的真实任务，分别写清要做什么、怎样算做好。'
-            '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。' + hint)
+            '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。' + hint +
+            (' 锁定后还要在生成新方法前准备至少一份相近任务。' if not adjacent else ' 已有相近任务。'))
 
 
 def collect_holdouts(number, project, call_api, read, choose):
@@ -180,7 +213,7 @@ def collect_holdouts(number, project, call_api, read, choose):
                        '本次不调用模型，不授权后续外发或发布。')) != 1:
         return '已检查，没有锁定材料。'
     result = call_api(path + '/holdouts', method='POST', body={'cases': batch, 'real_holdouts': True})
-    return f"已锁定 {result['case_count']} 份独立材料。尚未开始评测。"
+    return f"已锁定 {result['case_count']} 份独立材料。尚未开始评测。可以问“盲评还差什么？”"
 
 
 def explanation_query(text, previous):

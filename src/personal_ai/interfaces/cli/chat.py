@@ -2587,7 +2587,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             detail = call_api('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
                             if holdout_query(prompt):
-                                answer = holdout_answer(detail)
+                                answer = holdout_answer(detail, prompt)
                             elif trial_usage_query(prompt):
                                 from ...rsi.versions import trial_usage_answer
                                 answer = trial_usage_answer(detail)

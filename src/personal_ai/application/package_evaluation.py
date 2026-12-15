@@ -70,11 +70,14 @@ class PackageComparisons:
         cycle = self.candidates.revision_cycle(number, db=db)
         if self.candidates.holdout_window_closed(db, row, cycle):
             raise StateConflict('须在本轮任何提炼派发前冻结真实留出和评分规则。本轮已开始，不能补录。')
+        adjacent = self.candidates._replay_cases(db, number)
+        if not adjacent and db.execute('SELECT 1 FROM skill_package_replay_materials WHERE candidate=?', (number,)).fetchone():
+            raise StateConflict('这轮的对照材料已经锁定，但没有相近任务，无法进行正式盲评。下轮请在锁定对照材料时加入相近任务。')
         conditions = self.candidates._frozen_replay_conditions(inputs)
         invocation = frozen_skill_invocation(conditions['context'])
         prior = self.evaluations.holdout_conflicts(cases, include_prior_evaluations=True, db=db)
         local = package_holdout_conflicts(inputs, cases,
-            [PackageReplayCase.model_validate(case) for case in self.candidates._replay_cases(db, number)],
+            [PackageReplayCase.model_validate(case) for case in adjacent],
             self.candidates._replay_materials(db, number) or {},
             prior_materials=self.candidates.earlier_revision_materials(db, cycle, number))
         issues = []

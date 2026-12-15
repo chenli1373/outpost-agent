@@ -1077,6 +1077,15 @@ class PackageCandidates:
                     for path in scope['read_files'] or ())
             plan = inputs['validation_plan']
             needs_bindings = plan is not None and len(compile_validation_plan(plan['validation_cases'])) > 1
+            if self.frozen_holdouts(db, number) and not self._replay_cases(db, number):
+                locked = db.execute('SELECT 1 FROM skill_package_replay_materials WHERE candidate=?', (number,)).fetchone()
+                started = db.execute("SELECT 1 FROM skill_package_candidate_calls WHERE candidate=? AND stage='candidate'",
+                                     (number,)).fetchone()
+                if locked or started:
+                    return {'state': 'blocked', 'reason': 'replay_adjacent_missing',
+                            'notice': '这轮已无法补交相近任务，不能继续正式盲评。请保留当前记录，下轮在生成新方法前准备相近任务。'}
+                return {'state': 'awaiting_materials', 'reason': 'replay_materials_required',
+                        'notice': '独立材料已锁定。请在验证计划确定后、生成新方法前，随对照材料一起提交至少一份相近任务。'}
             optional = not external and invocation_path is None
             if optional and not dynamic:
                 return {'state': 'not_required', 'reason': None}
@@ -1245,6 +1254,8 @@ class PackageCandidates:
             except ValidationError as error:
                 raise StateConflict('对照材料超过现有 Runtime 回放限制，不截断原文') from error
             if frozen := self.frozen_holdouts(db, number):
+                if not cases:
+                    raise StateConflict('正式盲评还需要至少一份相近任务。请随对照材料一起提交，本次没有锁定对照材料。')
                 check_package_holdout_overlap(inputs,
                     [PackageReplayCase.model_validate(case) for case in frozen['manifest']['cases']],
                     [PackageReplayCase.model_validate(case) for case in cases], files)
