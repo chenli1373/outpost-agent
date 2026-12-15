@@ -52,7 +52,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -77,6 +77,8 @@ def revision_usage_text(usage):
 
 
 def comparison_text(detail):
+    from .terminal import TERMINAL_CONTROLS
+
     lines = []
     labels = {'candidate_failed': '新方法未通过，先核对退回原因。', 'inconclusive': '依据不足，暂时无法判断。',
               'review_compliance_improved': '新方法通过了原来未通过的审查。实际返工是否减少还需要验证。',
@@ -120,7 +122,6 @@ def comparison_text(detail):
         for peer, relation in result.get('peer_costs', {}).items():
             lines.append(f'  与同等条件下的方案 #{peer} 相比，本方案' + costs[relation] + '。')
         if result.get('missing_evidence'):
-            from .terminal import TERMINAL_CONTROLS
             lines.append('  两份结果都缺少可核实的资料。请先补齐依据，无需评分。')
             lines.extend('  审查意见 · ' + note.translate(TERMINAL_CONTROLS) for note in result.get('review_notes', ()))
         if 'metrics' not in result:
@@ -128,7 +129,11 @@ def comparison_text(detail):
         changes = {'improved': '原方法被退回，新方法通过', 'regressed': '原方法通过，新方法被退回',
                    'both_passed': '两种方法都通过', 'both_failed': '两种方法都被退回', 'unknown': '依据不足，暂时无法判断'}
         for case in result['metrics'].get('cases', []):
-            lines.append(f"  {case['name']} · {changes[case['change']]}")
+            lines.append(f"  {case['name'].translate(TERMINAL_CONTROLS)} · {changes[case['change']]}")
+            for side, label in [('baseline', '原方法'), ('candidate', '新方法')]:
+                if reason := case.get('reasons', {}).get(side):
+                    status = '缺少依据' if reason['verdict'] == 'missing_evidence' else '退回原因'
+                    lines.append(f"    {label}{status} · {reason['note'].translate(TERMINAL_CONTROLS)}")
         for key, label in [('baseline', '原方法'), ('candidate', '新方法')]:
             data = result['metrics'][key]
             duration = data['elapsed_call_seconds']

@@ -15,6 +15,17 @@ def sample_metrics(payload, usage):
                       ('pass','pass'): 'both_passed', ('revise','revise'): 'both_failed'}
         summary['cases'].append({'name': case.get('name') or f'案例 {index + 1}',
                                  'change': comparison.get((verdicts['baseline'], verdicts['candidate']), 'unknown')})
+        reasons = {}
+        for label, side in case['mapping'].items():
+            if verdicts[side] not in ('revise', 'missing_evidence'):
+                continue
+            findings = case['reviews'][label].get('findings')
+            if isinstance(findings, list):
+                notes = [' '.join(text.split())[:180] for text in findings if isinstance(text, str) and text.strip()]
+                if notes:
+                    reasons[side] = {'verdict': verdicts[side], 'note': notes[0]}
+        if reasons:
+            summary['cases'][-1]['reasons'] = reasons
     for side in ('baseline', 'candidate'):
         calls = []
         verdicts = []
