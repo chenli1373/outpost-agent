@@ -37,7 +37,7 @@ from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
-from .memory import choose_practice, format_memories, manage_personal_memory, memory_query, storage_fields
+from .memory import show_project_learning, choose_practice, format_memories, manage_personal_memory, memory_query, storage_fields
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
@@ -2457,6 +2457,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 if not entries:
                                     print('这个项目目前没有正在使用的技能改进。想看试用和历史记录，可以问“这个项目积累了什么经验？”')
                                     continue
+                            else:
+                                show_project_learning(active_project, call_api, print)
                             viewed_revisions = [str(entry['revision']) for entry in entries]
                             print(experience_text(entries).translate(_TERMINAL_CONTROLS))
                             continue

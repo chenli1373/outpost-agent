@@ -703,45 +703,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not project_key:
             display('当前没有打开项目。进入项目后再问“这个项目学到了什么”。')
             return True
-        data = call('/skills/learning-status?' + urlencode({'project_key': project_key}))
-        display('当前项目的学习进度 · ' + str(project_key).translate(TERMINAL_CONTROLS))
-        stages = {'awaiting_evaluation': '等待补充评测材料', 'trial_frozen': '已确定评测范围',
-                  'queued': '排队中', 'running': '正在整理', 'candidate_ready': '候选已生成，等待评测',
-                  'evaluating': '已送交评测，请核对评测结果', 'published': '已发布', 'no_change': '未修改技能',
-                  'failed': '整理失败，请核对诊断', 'interrupted': '整理中断', 'rejected': '已关闭'}
-        for group in data['sources']:
-            display(f"{group['name']} · 观察 {group['total']} 条，其中通过审查且已验收 {group['accepted']} 条")
-            if 'observe' in group:
-                settings = [('记录工作经验', 'observe'), ('提炼候选', 'extract'), ('自动发布', 'publish')]
-                display('  ' + ' · '.join(name + ('已开启' if group[key] else '已关闭') for name, key in settings))
-                if not group['observe']:
-                    display('  已暂停记录新经验，之前的记录仍可查看。')
-                elif not group['batches']:
-                    display('  同类工作需要至少 3 份不同的输入，其中至少 2 份成果经你验收。还要通过独立审查，重复提交不累计。')
-                elif not group['extract']:
-                    display('  暂停生成新候选，已收集的经验仍保留。')
-            if group.get('unreviewed'):
-                display(f"  有 {group['unreviewed']} 条还没经过独立审查，即使你已验收，也暂时不计入。")
-            if not group['batches'] and (closest := group.get('closest')) and closest['unique']:
-                missing = max(0, 3 - closest['unique'])
-                approvals = max(0, 2 - closest['accepted'])
-                display(f"  最接近要求的一组有 {closest['unique']} 份不同材料，其中 {closest['accepted']} 份你已验收。")
-                if closest['repeats']:
-                    display(f"  这组有 {closest['repeats']} 份重复材料，只按不同的内容计算。")
-                if missing:
-                    display(f'  还差 {missing} 份同类新材料，成果需通过独立审查。')
-                if approvals:
-                    display(f'  还需你认可 {approvals} 份成果，可以是新材料的成果。只验收你满意的内容。')
-            for batch in group['batches']:
-                stage = stages.get(batch['status'], '进度待核对')
-                display(f"  批次 #{batch['id']} · {stage} · {batch['count']} 条依据")
-                if batch['status'] == 'awaiting_evaluation':
-                    display('  已收集到足够的同类经验。接下来需要用没参与提炼的新例子检验效果，技能还未生效。')
-        if not any(group['total'] for group in data['sources']):
-            display('当前没有可用的学习记录。验收只表示你认可了成果，未接入技能学习的普通任务不会计入。')
-        if not any(group['batches'] for group in data['sources']):
-            display('目前没有可显示的经验批次。普通聊天或单次验收不会自动生成技能。')
-        display('本次只查看进度。想回顾自己认可过的做法，可以问“哪些做法反复有效？”')
+        show_project_learning(project_key, call, display)
         return True
     if operation == 'recent_stop':
         items = call('/daily-chat/memories/last-recall').get('items', [])
@@ -998,3 +960,57 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                       expires_at=change['expires_at'] or (datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat() if row['expires_at'] else None)))
         display(f"已更正个人记忆 #{result['id']}，旧版本已停用。")
     return True
+
+
+def show_project_learning(project_key, call, display):
+    from .terminal import TERMINAL_CONTROLS
+
+    data = call('/skills/learning-status?' + urlencode({'project_key': project_key}))
+    display('当前项目的学习进度 · ' + str(project_key).translate(TERMINAL_CONTROLS))
+    if reason := data.get('classification_stop'):
+        explanation = {
+            'authorization_changed': '分类时授权发生了变化',
+            'dispatch_budget_exhausted': '当时没有可用的模型调用额度',
+            'invalid_model_output': '模型返回的分类结果无法识别',
+            'model_call_failed': '当时未能完成模型调用',
+            'context_limit': '输入太长，超出了模型可处理的范围',
+            'state_changed': '任务状态或可用分类发生了变化',
+        }.get(reason, '授权或任务状态发生了变化')
+        display(f'有一项已完成的工作未能自动分类。{explanation}。成果仍保留，系统不会自动重试这次分类。')
+    stages = {'awaiting_evaluation': '等待补充评测材料', 'trial_frozen': '已确定评测范围',
+              'queued': '排队中', 'running': '正在整理', 'candidate_ready': '候选已生成，等待评测',
+              'evaluating': '已送交评测，请核对评测结果', 'published': '已发布', 'no_change': '未修改技能',
+              'failed': '整理失败，请核对诊断', 'interrupted': '整理中断', 'rejected': '已关闭'}
+    for group in data['sources']:
+        display(f"{group['name']} · 观察 {group['total']} 条，其中通过审查且已验收 {group['accepted']} 条")
+        if 'observe' in group:
+            settings = [('记录工作经验', 'observe'), ('提炼候选', 'extract'), ('自动发布', 'publish')]
+            display('  ' + ' · '.join(name + ('已开启' if group[key] else '已关闭') for name, key in settings))
+            if not group['observe']:
+                display('  已暂停记录新经验，之前的记录仍可查看。')
+            elif not group['batches']:
+                display('  同类工作需要至少 3 份不同的输入，其中至少 2 份成果经你验收。还要通过独立审查，重复提交不累计。')
+            elif not group['extract']:
+                display('  暂停生成新候选，已收集的经验仍保留。')
+        if group.get('unreviewed'):
+            display(f"  有 {group['unreviewed']} 条还没经过独立审查，即使你已验收，也暂时不计入。")
+        if not group['batches'] and (closest := group.get('closest')) and closest['unique']:
+            missing = max(0, 3 - closest['unique'])
+            approvals = max(0, 2 - closest['accepted'])
+            display(f"  最接近要求的一组有 {closest['unique']} 份不同材料，其中 {closest['accepted']} 份你已验收。")
+            if closest['repeats']:
+                display(f"  这组有 {closest['repeats']} 份重复材料，只按不同的内容计算。")
+            if missing:
+                display(f'  还差 {missing} 份同类新材料，成果需通过独立审查。')
+            if approvals:
+                display(f'  还需你认可 {approvals} 份成果，可以是新材料的成果。只验收你满意的内容。')
+        for batch in group['batches']:
+            stage = stages.get(batch['status'], '进度待核对')
+            display(f"  批次 #{batch['id']} · {stage} · {batch['count']} 条依据")
+            if batch['status'] == 'awaiting_evaluation':
+                display('  已收集到足够的同类经验。接下来需要用没参与提炼的新例子检验效果，技能还未生效。')
+    if not any(group['total'] for group in data['sources']):
+        display('当前没有可用的学习记录。验收只表示你认可了成果，未接入技能学习的普通任务不会计入。')
+    if not any(group['batches'] for group in data['sources']):
+        display('目前没有可显示的经验批次。普通聊天或单次验收不会自动生成技能。')
+    display('本次只查看进度。想回顾自己认可过的做法，可以问“哪些做法反复有效？”')

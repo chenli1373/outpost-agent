@@ -2137,9 +2137,22 @@ class RuntimeStore:
                               WHERE s.task_id=? AND m.role='user' ORDER BY m.id LIMIT 1""", (task_id,)).fetchone()[0]
         return digest, prompt
 
-    def propose_workflow(self, task_id, scope, candidate, *, automatic=False):
+    def latest_classification_stop(self, project_digest):
+        with self.store.session() as db:
+            row = db.execute("""SELECT json_extract(e.detail,'$.error_code') FROM runtime_events e
+                JOIN runtime_tasks t ON t.id=e.task_id
+                WHERE t.project_digest=? AND t.session_deleted_at IS NULL AND t.session_archived=0
+                  AND t.status='completed' AND t.skill_scope IS NULL AND e.type='runtime_classification_stopped'
+                  AND NOT EXISTS (SELECT 1 FROM runtime_task_classifications WHERE task_id=t.id)
+                  AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
+                ORDER BY e.id DESC LIMIT 1""", (project_digest,)).fetchone()
+            return row[0] if row else None
+
+    def propose_workflow(self, task_id, scope, candidate, *, automatic=False, authorize=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            if authorize:
+                authorize(db)
             self.classification_input(task_id, scope, db=db)
             db.execute('''INSERT INTO runtime_task_classifications(task_id,authorized_scope,candidate,automatic)
                           VALUES (?,?,?,?)''', (task_id, str(scope), candidate, automatic))

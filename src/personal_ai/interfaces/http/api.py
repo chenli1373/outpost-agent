@@ -72,7 +72,7 @@ from ...application.repair_service import (
 )
 from ...application.task_service import run_ticket
 from ...application.observation_service import (
-    RuntimeClassification, propose_runtime_classification, review_runtime_artifact, review_runtime_file,
+    ClassificationAuthorizationChanged, RuntimeClassification, propose_runtime_classification, review_runtime_artifact, review_runtime_file,
 )
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
@@ -1632,15 +1632,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         try:
             await propose_runtime_workflow(task_id, inbox, automatic=True)
         except (DispatchBudgetReached, WorkerError, ValidationError, StateConflict, ContextLimit) as error:
-            error_type = type(error).__name__
-            error_code = {
-                'DispatchBudgetReached': 'dispatch_budget_exhausted',
-                'WorkerError': 'model_call_failed',
-                'ValidationError': 'invalid_model_output',
-                'StateConflict': 'authorization_or_state_changed',
-                'ContextLimit': 'context_limit',
-            }[error_type]
-            logger.info('Runtime task %s classification stopped: %s', task_id, error_type)
+            if isinstance(error, DispatchBudgetReached) or (isinstance(error, WorkerError) and error.reason == 'dev_model_budget'):
+                error_code = 'dispatch_budget_exhausted'
+            elif isinstance(error, ClassificationAuthorizationChanged):
+                error_code = 'authorization_changed'
+            elif isinstance(error, WorkerError):
+                error_code = 'model_call_failed'
+            elif isinstance(error, ValidationError):
+                error_code = 'invalid_model_output'
+            elif isinstance(error, ContextLimit):
+                error_code = 'context_limit'
+            else:
+                error_code = 'state_changed'
+            logger.info('Runtime task %s classification stopped: %s', task_id, error_code)
             try:
                 runtime_service.runtime.event(task_id, None, 'runtime_classification_stopped',
                                               {'error_code': error_code, 'automatic': True})
@@ -5647,7 +5651,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result.append(dict(counts, name={'research': '常规任务', 'weekly': '周报任务'}.get(source, source),
                                batches=[dict(id=b['id'], status=b.get('trial', b)['status'],
                                              count=len(b['observation_ids'])) for b in batches[:5]]))
-        return {'sources': result}
+        response = {'sources': result}
+        if isinstance(runtime_service, RuntimeService):
+            reason = runtime_service.runtime.latest_classification_stop(project)
+            if reason in ('dispatch_budget_exhausted', 'authorization_changed', 'model_call_failed',
+                          'invalid_model_output', 'context_limit', 'state_changed', 'authorization_or_state_changed'):
+                response['classification_stop'] = reason
+        return response
 
     @app.get('/skills/observations')
     async def skill_observations(inbox: Inbox, project: ObservationProject,
