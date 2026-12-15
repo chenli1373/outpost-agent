@@ -9,6 +9,13 @@ def task_version_query(text):
                              r'(?:生效了吗|启用了吗|在用吗|发布了吗|用上了吗|还是试用吗)(?:呢)?', text))
 
 
+def status_followup(text):
+    return bool(re.fullmatch(
+        r'(?:(?:怎么|为什么|为啥)(?:还)?没(?:改完|弄好|改好|完成|动静|进展)|'
+        r'卡在(?:哪一步|哪儿|哪里)了?|还在等我吗|还(?:需要|要)我(?:确认吗|(?:做什么|做点什么|补充什么)吗?))'
+        r'(?:呢|呀|啊)?', text))
+
+
 def progress_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if re.fullmatch(r'(?:你)?(?:最近|这几天|现在)?(?:又|都)?(?:学会了?|学到了?|改进了?|优化了?)(?:哪些新东西|哪些地方|什么|啥)(?:了|啊|吗|呢)?', text) and text.startswith(('你', '最近', '这几天')):
@@ -32,6 +39,9 @@ def progress_query(text):
         return 'recent_quality' if text.startswith(('最近', '近七天', '近7天', '这几天')) else 'quality'
     if re.fullmatch(r'(?:最近)?(?:哪些|有没有|有什么)(?:自我)?(?:改进|优化)(?:还)?(?:在等我|需要我|要我|等我|待)(?:确认|处理|决定)(?:的|吗|呢)?', text):
         return 'pending'
+    subject = re.match(r'(?:这次|当前|这个|刚才)(?:任务|会话)?的?(?:技能)?(?:改进|优化)的?', text)
+    if subject and status_followup(text[subject.end():]):
+        return 'task'
     if re.fullmatch(r'(?:这次|当前|这个)(?:任务|会话)?的?(?:技能)?(?:改进|优化)的?'
                     r'(?:进度|状态|情况|怎么样了?|进行到哪(?:了|一步了?|里了?)|到哪了?)(?:呢|呀|啊)?', text):
         return 'task'

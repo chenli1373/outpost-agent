@@ -2,7 +2,7 @@
 import re
 
 from ...rsi.interruption import budget_notice
-from ...rsi.queries import progress_query as progress_query, task_version_query
+from ...rsi.queries import progress_query as progress_query, status_followup, task_version_query
 from ...rsi.versions import version_notice, version_answer
 
 
@@ -178,6 +178,8 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
+    if previous and status_followup(text):
+        return previous
     if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|跟上次有什么不同|这次改对了吗|上次的问题解决了吗|每轮改了什么|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|省了多少|快了多少|真的更省了吗|达到目标了吗|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
@@ -354,7 +356,11 @@ def explanation_text(detail):
                 lines.append('  审查意见 · ' + ' '.join(finding.translate(TERMINAL_CONTROLS).split()))
     execution = detail.get('execution') or {}
     from ...domain.skill_repair import REPEATED_REGRESSION
-    if execution.get('error') == REPEATED_REGRESSION:
+    if execution.get('state') == 'queued' and execution.get('error') == 'foreground_pending':
+        lines.append('先处理你正在做的任务，空闲后会自动继续这次改进。你不用重新提交。')
+    elif execution.get('state') in ('queued', 'running'):
+        lines.append('正在排队，无需重复提交。' if execution['state'] == 'queued' else '正在处理，暂时不用你确认。')
+    elif execution.get('error') == REPEATED_REGRESSION:
         lines.append(REPEATED_REGRESSION)
     elif notice := execution.get('interruption_notice'):
         lines.append(notice)
@@ -366,6 +372,8 @@ def explanation_text(detail):
     lines.extend(comparison_text(detail))
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
+    if not note and execution.get('state') in ('queued', 'running'):
+        return '\n'.join(lines)
     if not note:
         return '\n'.join(lines) + '\n这次没有保存修改说明，无法从记录确认修改原因。'
     for key, label in [('problem', '发现的问题'), ('change', '计划怎么改'), ('scope', '适用范围'),
