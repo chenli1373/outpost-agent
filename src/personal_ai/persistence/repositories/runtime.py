@@ -2181,7 +2181,7 @@ class RuntimeStore:
         return {'task_id': task_id, 'candidate': candidate,
                 'status': 'awaiting_confirmation' if ready else 'observing'}
 
-    def confirm_workflow(self, task_id, scope, workflow):
+    def confirm_workflow(self, task_id, scope, workflow, *, expected_project=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             task = db.execute("""SELECT t.project_digest,t.status FROM runtime_tasks t
@@ -2190,6 +2190,8 @@ class RuntimeStore:
             if task is None or not any(row['task_id'] == task_id for row in self.pending_classifications(db=db)):
                 raise StateConflict('没有可确认的任务分类')
             digest = task['project_digest']
+            if expected_project is not None and digest != expected_project:
+                raise StateConflict('分类建议属于另一个项目')
             if not self.store.observation_enabled(db, scope, digest):
                 raise StateConflict('项目已关闭观察')
             db.execute('UPDATE runtime_task_classifications SET confirmed=? WHERE task_id=?', (workflow, task_id))

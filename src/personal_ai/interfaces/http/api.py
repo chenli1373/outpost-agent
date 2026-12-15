@@ -3754,10 +3754,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wake.set()
 
         @app.put('/runtime/tasks/{task_id}/classification')
-        async def confirm_runtime_classification(task_id: int, request: RuntimeClassification):
+        async def confirm_runtime_classification(
+            task_id: int, request: RuntimeClassification,
+            project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S'),
+        ):
             if request.workflow not in sources:
                 raise StateConflict('待确认的工作流未配置')
-            return runtime_service.runtime.confirm_workflow(task_id, sources[request.workflow], request.workflow)
+            return runtime_service.runtime.confirm_workflow(
+                task_id, sources[request.workflow], request.workflow,
+                expected_project=sha256(project_key.encode()).hexdigest() if project_key else None)
 
         def require_task_model(task_id, *, check_reference=False):
             if not (managed_runtime or check_reference):
@@ -5662,6 +5667,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if pending_memories:
             response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
+            runtime = runtime_service.runtime
+            workflow = runtime.proposed_workflow(project)
+            if workflow in sources:
+                response['project_workflow'] = workflow
+            elif workflow is None:
+                paths = {str(path) for path in sources.values()}
+                for proposal in runtime.pending_classifications():
+                    if proposal['project_digest'] != project or proposal['authorized_scope'] not in paths:
+                        continue
+                    response['classification'] = {
+                        'task_id': proposal['task_id'], 'candidate': proposal['candidate'],
+                        'options': [name for name, group in zip(sources, result) if group['observe']],
+                    }
+                    break
             reason = runtime_service.runtime.latest_classification_stop(project)
             if reason in ('dispatch_budget_exhausted', 'authorization_changed', 'model_call_failed',
                           'invalid_model_output', 'context_limit', 'state_changed', 'authorization_or_state_changed'):

@@ -269,7 +269,7 @@ def _memory_menu(choose):
         ('修改、停用或删除', [('修改一条记忆', 'edit', ''), ('停用，保留历史', 'forget', ''),
                        ('删除，先查看影响', 'delete', '')]),
         ('项目学到了什么', [('查看项目经验', 'learning', ''), ('查看项目偏好', 'project_list', ''),
-                      ('停用项目偏好', 'project_stop', '')]),
+                      ('停用项目偏好', 'project_stop', ''), ('查看项目分类', 'classification', '')]),
     ]
     while True:
         group = choose('管理记忆', [title for title, _ in groups] + ['返回对话'], selected=0)
@@ -725,6 +725,38 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         else:
             display('未能确认本机数据是否正常。请保留原始文件，检查访问权限和可用备份，先不要覆盖数据。')
         return True
+    if operation == 'classification':
+        if not project_key:
+            display('请先打开对应的项目，再说“查看项目分类”。')
+            return True
+        query = urlencode({'project_key': project_key})
+        data = call('/skills/learning-status?' + query)
+        proposal = _show_classification(data, display)
+        if not proposal:
+            if not data.get('project_workflow'):
+                display('当前项目还没有待确认的分类建议。可以说“这个项目学到了什么”查看进度。')
+            return True
+        options = [key for key in proposal['options'] if key in _WORKFLOW_NAMES]
+        if not options:
+            display('项目已暂停记录经验，暂时无法确认分类。')
+            return True
+        labels = [_WORKFLOW_NAMES[key] + ('（建议）' if key == proposal['candidate'] else '') for key in options]
+        choice = choose('以后这个项目默认按哪类任务处理？', labels + ['暂不决定'], selected=len(labels),
+                        details=[str(project_key).translate(TERMINAL_CONTROLS),
+                                 '确认后，这次成果会按所选类型记录，后续任务可使用这个分类。不会开启额外权限。'])
+        if choice not in range(len(options)):
+            display('已保留建议，项目分类没有变化。')
+            return True
+        selected = options[choice]
+        try:
+            call(f"/runtime/tasks/{proposal['task_id']}/classification?{query}", method='PUT', body={'workflow': selected})
+        except HTTPError as error:
+            if error.code not in (404, 409):
+                raise
+            display('建议或项目设置有变化，本次没有保存。请重新查看项目分类。')
+            return True
+        display(f'已确认当前项目的默认分类为“{_WORKFLOW_NAMES[selected]}”。')
+        return True
     if operation == 'learning':
         if not project_key:
             display('当前没有打开项目。进入项目后再问“这个项目学到了什么”。')
@@ -988,11 +1020,25 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
     return True
 
 
+_WORKFLOW_NAMES = {'research': '常规任务', 'weekly': '周报任务'}
+
+
+def _show_classification(data, display):
+    if workflow := data.get('project_workflow'):
+        display(f'当前项目的默认分类为“{_WORKFLOW_NAMES[workflow]}”。')
+    elif proposal := data.get('classification'):
+        name = _WORKFLOW_NAMES[proposal['candidate']]
+        display(f"根据任务 #{proposal['task_id']}，建议把这个项目归为“{name}”。尚未生效。")
+        return proposal
+
+
 def show_project_learning(project_key, call, display):
     from .terminal import TERMINAL_CONTROLS
 
     data = call('/skills/learning-status?' + urlencode({'project_key': project_key}))
     display('当前项目的学习进度 · ' + str(project_key).translate(TERMINAL_CONTROLS))
+    if _show_classification(data, display):
+        display('可以说“查看项目分类”，选择合适的类型或暂不决定。')
     if reason := data.get('classification_stop'):
         explanation = {
             'authorization_changed': '分类时授权发生了变化',
