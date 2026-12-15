@@ -5995,15 +5995,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'items': items}
 
     @app.get('/daily-chat/memories/suggestions')
-    def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S')):
+    def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S'),
+                           source: Literal['research', 'weekly'] | None = None):
         scopes = [('全局', 'global'), ('微信专用', 'channel:wechat')]
+        if source is not None and source not in sources:
+            raise HTTPException(404, 'Inbox is not configured')
+        selected_sources = {source: sources[source]} if source is not None else sources
         if project_key:
             project_digest = sha256(project_key.encode()).hexdigest()
-            for name, source_inbox in sources.items():
-                label = '当前项目' if len(sources) == 1 else f"当前项目·{'常规任务' if name == 'research' else '周报任务'}"
+            for name, source_inbox in selected_sources.items():
+                label = '当前项目' if len(selected_sources) == 1 else f"当前项目·{'常规任务' if name == 'research' else '周报任务'}"
                 scopes.append((label, memory.project_scope(source_inbox, project_digest)))
         else:
-            scopes.append(('当前工作区', str(inbox)))
+            scopes.append(('当前工作区', str(selected_sources.get(source, inbox))))
         items = [dict(row, label=label) for label, scope in scopes for row in memory.suggestions(scope)]
         patterns = proactive.work_pattern_report() if project_key else {}
         same = project_key and patterns.get('project') == sha256(project_key.encode()).hexdigest()
