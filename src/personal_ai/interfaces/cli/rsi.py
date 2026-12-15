@@ -655,11 +655,16 @@ def manage_revision(request, project, viewed, call_api, choose):
     return '没有更改，请重新查看项目当前使用的版本。'
 
 
+_REPAIR_QUESTION = (
+    r'(?:已经|到底|现在)?(?:恢复了吗|回退了吗|撤销了吗|修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|'
+    r'还有问题吗|有没有修好|改好了吗|怎么验证的|结果稳定吗|每次结果都一样吗|怎么样了)'
+)
+
+
 def repair_followup(text, previous, choose):
     if not previous or not re.fullmatch(
             r'(?:那|所以)?(?:刚才|刚刚|上次)?(?:这个问题|那个问题|的问题|这次故障|这个故障|这个流程|流程修复)?'
-            r'(?:已经|到底|现在)?(?:恢复了吗|回退了吗|撤销了吗|修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的|结果稳定吗|每次结果都一样吗)',
-            re.sub(r'[\s，,]', '', text).rstrip('？?。！!')):
+            + _REPAIR_QUESTION, re.sub(r'[\s，,]', '', text).rstrip('？?。！!')):
         return None
     if len(previous) == 1:
         return previous[0]
@@ -694,7 +699,9 @@ def composition_query(text, viewed):
 
 
 def repair_query(text):
-    match = re.fullmatch(r'(?:请|帮我)?(?:查看|看看|查询|看一下)?(?:任务执行流程|流程修复)\s*#?\s*([1-9][0-9]{0,18})\s*(?:的进度|怎么样了|修好了吗|的验证结果)?[。？?！!]*', text.strip())
+    match = re.fullmatch(
+        r'请?(?:帮我)?(?:查看|看看|查询|看一下)?(?:任务执行流程|流程修复)\s*#?\s*([1-9][0-9]{0,18})'
+        rf'\s*(?:的进度|的验证结果|[，,]?\s*{_REPAIR_QUESTION})?[。？?！!]*', text.strip())
     return match[1] if match and int(match[1]) < 2**63 else None
 
 
