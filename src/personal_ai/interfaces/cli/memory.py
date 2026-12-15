@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from ...domain.work_events import needs_condition
-from ...domain.preference import override_key, overridden_id, overrides, preference_slot
+from ...domain.preference import one_off_feedback, override_key, overridden_id, overrides, preference_slot
 
 
 class MemoryParser(argparse.ArgumentParser):
@@ -310,6 +310,9 @@ def choose_practice(feedback, project, artifact, call, choose, display, read):
     from ...rsi.queries import long_term_feedback
     from .terminal import TERMINAL_CONTROLS
 
+    if feedback and one_off_feedback(feedback):
+        display('没有保存长期偏好或技能建议。想长期保留的做法可以单独告诉我。')
+        return False
     choices = ['只用这一次，不保存']
     details = []
     if project:
@@ -375,6 +378,9 @@ def _suggest_skill(group, project, call, choose, display, ask):
         if not rule or rule.startswith('/') or needs_condition(group, rule):
             display('没有提交。请写清适用条件，避免把反例也算进去。')
             return
+    if one_off_feedback(rule):
+        display('这条要求有临时限制，没有提交技能建议。')
+        return
     if choose('把这条要求单独提交给本项目的技能？', ['取消', '提交改进建议'], details=[
             labels[selected], rule.translate(TERMINAL_CONTROLS), '只关联所选成果，不附其他工作原文。',
             '不写入偏好，不调用模型。后续更改仍需验证和审批。']) != 1:

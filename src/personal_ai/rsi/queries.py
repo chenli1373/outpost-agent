@@ -1,6 +1,8 @@
 """本机与微信共用的完整查询句识别，不授予任何读取权限。"""
 import re
 
+from ..domain.preference import one_off_feedback
+
 
 def task_version_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
@@ -102,7 +104,7 @@ def change_request(text, *, revision_context=False):
 def long_term_feedback(text):
     """只识别对同类工作的持续要求，保留原始反馈交给经验 Agent。"""
     text = text.strip().rstrip('。！!')
-    if len(text) > 2000 or re.search(r'[?？\n]|仅这次|只限这次|这次先|不要记住|不用记住|能不能|可不可以', text):
+    if len(text) > 2000 or re.search(r'[?？\n]|能不能|可不可以', text) or one_off_feedback(text):
         return None
     if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我)?(?:记住|记一下|记下来)[，,：: ]*'
                     r'(?:刚才的?|这个|这种|上面的?|这样的?)(?:方法|方式|做法|格式|习惯|流程)吧?', text):

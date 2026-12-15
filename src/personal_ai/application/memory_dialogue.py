@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import re
 
-from ..domain.preference import history_matches, natural_key
+from ..domain.preference import history_matches, natural_key, one_off_feedback
 
 _EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
 _CHANNEL = re.compile(r'^(以后|今后|从现在开始)?(?:只在|仅在|仅限|只对|在)?微信(?:聊天里|聊天中|里面|里|中|端|上|回复时|聊天时|(?=都|只|用|叫我))')
@@ -56,7 +56,7 @@ def remember_request(text, *, project_key=None, now=None):
     value = match[1].strip(' \t，,。；;！!')
     if re.search(r'密码|密钥|口令|私钥|cookie|api[ _-]?key|token|password|secret', value, re.I):
         raise ValueError('为保护隐私，不保存可能含有凭据的内容。')
-    if _TEMP.search(value):
+    if _TEMP.search(value) or one_off_feedback(value):
         raise ValueError('这条要求有临时限制，没有写入长期记忆。可以直接说这次怎么做。')
     value, expires_at = _duration(value, now or datetime.now().astimezone())
     if not value or len(value) > 2000 or value in ('这个', '这点', '这件事', '了吗', '了') or value.endswith(('吗','?','？')):

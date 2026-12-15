@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
+from ...domain.preference import limits_previous_feedback, one_off_feedback
 from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
 from ...domain.work_events import events_from_statement, repeated_methods, review_observations
@@ -336,6 +337,14 @@ class WorkContext:
         by_work = {}
         for row, text in WorkContext._event_sources(db, owner, None, numbers=list(receipts)):
             number = row['work']
+            if one_off_feedback(text):
+                entries = by_work.get(number)
+                if entries and limits_previous_feedback(text):
+                    previous = db.execute("""SELECT id FROM daily_chat_messages WHERE session_id=? AND id<?
+                        AND role='user' AND source='user' ORDER BY id DESC LIMIT 1""", (row['session_id'],row['id'])).fetchone()
+                    while previous and entries and entries[-1][1]['message'] == previous['id']:
+                        entries.pop()
+                continue
             receipt = receipts[number]
             for observation in review_observations(text):
                 source = dict(work=number, task=receipt['task'], message=row['id'], artifact=receipt['artifact'])

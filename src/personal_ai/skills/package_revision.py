@@ -14,6 +14,7 @@ from ..evaluation.read_replay import read_replay_manifest
 from ..evaluation.runner import PackageReplayCase, RuntimeCase
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR, render_runtime_skill,
                                runtime_skill_prompt, runtime_skill_resources_prompt, runtime_skill_reference_prompt)
+from ..domain.preference import one_off_feedback
 from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
@@ -228,6 +229,8 @@ class PackageCandidates:
     def prepare(self, runtime, *, task_id, artifact_id, project_key, feedback, editable_paths, validation_plan=None, presentation_only=False, expected_revision=None, skill_version=None, include_file_review=False, method_revision=None):
         if not feedback.strip():
             raise StateConflict('个人 Skill 修订需要明确反馈')
+        if one_off_feedback(feedback):
+            raise StateConflict('这条反馈含有临时限制，未提交技能建议。想长期保留的做法可以单独告诉我。')
         artifact = runtime.read_artifact(task_id, artifact_id)
         project = sha256(project_key.encode()).hexdigest()
         with self.store.session() as db:
