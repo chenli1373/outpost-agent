@@ -504,7 +504,7 @@ class PackageComparisons:
                                 assessment['metrics'] = metrics
                                 conditions[str(link['evaluation'])] = sample_conditions(payload)
                         assessment['program_checks'] = package_format_checks(payload, inputs['validation_plan'], bindings=bindings,
-                                                                             semantic_reviews=semantic_reviews)
+                                                                             semantic_reviews=semantic_reviews if assessment['current_candidate'] else ())
                         assessment['review_status'] = assessment['status']
                         if assessment['program_checks']['status'] == 'failed':
                             assessment['status'] = 'candidate_failed'

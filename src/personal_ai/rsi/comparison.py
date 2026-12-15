@@ -40,6 +40,12 @@ def sample_conditions(payload):
     if (request.get('include_holdouts') or (payload.get('manifest') or {}).get('real_holdouts') is not False
             or not payload.get('runtime_environment') or not payload.get('dispatch_conditions')):
         return None
+    if (not all(request.get(key) for key in ('model', 'budget', 'call_limit'))
+            or not payload['runtime_environment'].get('digest')
+            or not payload['dispatch_conditions'].get('contexts')
+            or 'tools' not in payload['dispatch_conditions']
+            or not payload.get('cases') or any(not case.get('name') for case in payload['cases'])):
+        return None
     signature = dict(request.get('signature') or {})
     if not all(signature.get(k) for k in ('materials', 'rules', 'plan', 'conditions', 'packages', 'dialogues')):
         return None
@@ -66,11 +72,14 @@ def sample_choice(assessment):
         return 'failed'
     if checks not in ('passed', 'not_applicable') or any(case['change'] == 'unknown' for case in metrics['cases']):
         return 'unknown'
+    relation = cost_relation(metrics['baseline'], metrics['candidate'])
+    if relation == 'incomplete_cost':
+        return relation
     if assessment['status'] == 'review_compliance_improved':
         return 'improved'
     if assessment['status'] != 'no_demonstrated_improvement':
         return 'unknown'
-    return cost_relation(metrics['baseline'], metrics['candidate'])
+    return relation
 
 
 def cost_relation(original, candidate):
@@ -90,13 +99,18 @@ def compare_samples(results, conditions):
     """Compare only eligible methods under identical conditions, including all earlier peers."""
     eligible = {}
     for number, result in results.items():
+        for field in ('peer_costs', 'cost_frontier', 'sample_choice'):
+            result.pop(field, None)
         if 'metrics' not in result:
             continue
         choice = result['sample_choice'] = sample_choice(result)
-        if choice not in ('failed', 'unknown') and conditions.get(number) is not None:
+        if not conditions.get(number) and choice not in ('failed', 'unknown'):
+            result['sample_choice'] = 'unverified_conditions'
+        elif choice not in ('failed', 'unknown', 'incomplete_cost'):
             eligible[number] = result['metrics']['candidate']
     for number, costs in eligible.items():
         peers = {other: cost_relation(values, costs) for other, values in eligible.items()
                  if other != number and conditions[number] == conditions[other]}
         if peers:
             results[number]['peer_costs'] = peers
+            results[number]['cost_frontier'] = 'higher' not in peers.values()

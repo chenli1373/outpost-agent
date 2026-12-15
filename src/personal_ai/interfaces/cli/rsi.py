@@ -82,7 +82,21 @@ def comparison_text(detail):
               'review_compliance_improved': '新方法通过了原来未通过的审查。实际返工是否减少还需要验证。',
               'no_demonstrated_improvement': '两种方法都通过了审查，暂未证明质量有提升。',
               'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
-    for number, result in detail.get('comparison_assessments', {}).items():
+    results = detail.get('comparison_assessments', {})
+    shown = set()
+    for number, result in results.items():
+        if number in shown or not result.get('peer_costs'):
+            continue
+        group = [number, *result['peer_costs']]
+        shown.update(group)
+        best = [f'#{key}' for key in group if results[key]['cost_frontier']]
+        lines.append('同条件下通过检查的对照 ' + '、'.join('#' + key for key in group))
+        if len(best) == 1:
+            lines.append(f'  {best[0]} 本次更省。调用次数、用量和耗时都没有增加。')
+        else:
+            lines.append('  ' + '、'.join(best) + ' 各有优势或消耗相同，暂时无法选出唯一最省的方案。')
+        lines.append('  只比较这组样稿，尚不能说明长期效果。')
+    for number, result in results.items():
         title = '当前方案' if result['current_candidate'] else '旧方案'
         reason = labels.get(result['status'], '对照依据有待核对。')
         if result.get('evaluation_status') == 'review_blocked':
@@ -95,6 +109,10 @@ def comparison_text(detail):
             lines.append('  新方法有未通过的检查，先处理退回问题。速度优势不能抵消缺陷。')
         elif choice == 'unknown':
             lines.append('  检查依据不足，暂时无法推荐方法。')
+        elif choice == 'unverified_conditions':
+            lines.append('  验证条件记录不全，暂时无法推荐方法。')
+        elif choice == 'incomplete_cost':
+            lines.append('  调用次数、用量或耗时未记全，暂时无法比较消耗。')
         elif choice == 'improved':
             lines.append('  新方法在这组样稿中通过了更多检查，建议继续用独立任务验证。')
         elif choice in costs:
