@@ -31,7 +31,7 @@ from . import http_error_detail
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
-from .rsi import policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
+from .rsi import plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2472,9 +2472,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error('暂时无法查看这次改进，请核对当前会话。')
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
-                        and (task is None or task['status'] == 'completed') and (change := policy_request(prompt, previous_revisions) or change_request(
+                        and (task is None or task['status'] == 'completed') and (change := plan_request(prompt, previous_revisions) or policy_request(prompt, previous_revisions) or change_request(
                             prompt, revision_context=bool(previous_revisions)))):
-                    if change[0] in ('policy', 'ask', 'auto', 'record'):
+                    if change[0] in ('policy', 'ask', 'auto', 'record', 'plan'):
                         viewed_revisions = previous_revisions
                     try:
                         print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
