@@ -731,6 +731,9 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             return True
         query = urlencode({'project_key': project_key})
         data = call('/skills/learning-status?' + query)
+        if target == 'retry':
+            _retry_classification(data, project_key, call, choose, display)
+            return True
         if target == 'reset':
             workflow = data.get('project_workflow')
             if not workflow:
@@ -1046,6 +1049,43 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
 _WORKFLOW_NAMES = {'research': '常规任务', 'weekly': '周报任务'}
 
 
+def _retry_classification(data, project_key, call, choose, display):
+    from .terminal import TERMINAL_CONTROLS
+
+    if data.get('classification') or data.get('project_workflow'):
+        _show_classification(data, display)
+        display('无需重新调用模型。可以说“查看项目分类”。')
+        return
+    retry = data.get('classification_retry')
+    if not retry:
+        if data.get('classification_stop') == 'context_limit':
+            display('原任务输入太长。请用更短的说明新建任务。')
+        elif data.get('classification_stop'):
+            display('暂时无法确认任务来源或模型授权。请检查当前项目的学习设置。没有发送材料。')
+        else:
+            display('当前项目没有需要重试的分类。')
+        return
+    choice = choose(f"重新判断任务 #{retry['task_id']} 的分类？", ['调用一次模型', '暂不重试'], selected=1,
+                    details=[str(project_key).translate(TERMINAL_CONTROLS),
+                             f"{_WORKFLOW_NAMES[retry['source']]} · {retry['model']}".translate(TERMINAL_CONTROLS),
+                             '只发送这项任务的第一条用户输入用于分类。建议需要你另行确认，原任务不会重做。'])
+    if choice != 0:
+        display('已取消重试，没有发送材料。')
+        return
+    try:
+        result = call('/runtime/project-workflow/retry?' + urlencode({'project_key': project_key}), method='POST',
+                      body={'revision': retry['revision'], 'allow_model_review': True})
+    except HTTPError as error:
+        if error.code == 502:
+            display('这次没有得到可用的分类建议。原成果已保留，没有继续重试。')
+        elif error.code in (404, 409):
+            display('当前任务忙碌或授权、状态已变化。请稍后重新查看项目学习进度。')
+        else:
+            raise
+        return
+    display(f"建议归为“{_WORKFLOW_NAMES[result['candidate']]}”。还没有生效，可以说“查看项目分类”核对。")
+
+
 def _show_classification(data, display):
     if workflow := data.get('project_workflow'):
         display(f'当前项目的默认分类为“{_WORKFLOW_NAMES[workflow]}”。选错了可以说“撤销项目分类”。')
@@ -1072,6 +1112,8 @@ def show_project_learning(project_key, call, display):
             'state_changed': '任务状态或可用分类发生了变化',
         }.get(reason, '授权或任务状态发生了变化')
         display(f'有一项已完成的工作未能自动分类。{explanation}。成果仍保留，系统不会自动重试这次分类。')
+        if data.get('classification_retry'):
+            display('需要时可以说“重试项目分类”，确认后才会调用一次模型。')
     stages = {'awaiting_evaluation': '等待补充评测材料', 'trial_frozen': '已确定评测范围',
               'queued': '排队中', 'running': '正在整理', 'candidate_ready': '候选已生成，等待评测',
               'evaluating': '已送交评测，请核对评测结果', 'published': '已发布', 'no_change': '未修改技能',

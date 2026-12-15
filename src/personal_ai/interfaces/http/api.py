@@ -583,6 +583,11 @@ class RuntimeClassificationRequest(BaseModel):
     allow_model_review: Literal[True]
 
 
+class RetryProjectClassification(BaseModel):
+    allow_model_review: Literal[True]
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
 class ResetProjectWorkflow(BaseModel):
     expected: Literal['research', 'weekly']
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
@@ -1627,10 +1632,27 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             logger.error('Skill extraction %s failed: %s', batch_id, type(error).__name__)
             store.finish_observation_trial(batch_id, 'failed', diagnostic=type(error).__name__)
 
-    async def propose_runtime_workflow(task_id, inbox, *, automatic=False):
+    def classification_retry(db, project, stop):
+        source = stop['source'] or ('research' if len(sources) == 1 else None)
+        inbox = sources.get(source)
+        if not inbox or stop['observation_scope'] not in (None, str(inbox)):
+            return None
+        grant = db.execute('SELECT epoch FROM inbox_policies WHERE source=? AND model=? AND paused=0',
+                           (str(inbox), model_id)).fetchone()
+        policy = db.execute('SELECT extraction_epoch FROM skill_observation_policies '
+                            'WHERE scope=? AND observe_enabled AND extract_enabled',
+                            (store._observation_policy_key(inbox, project),)).fetchone()
+        if not grant or not policy or runner is None:
+            return None
+        identity = [project, stop['task_id'], stop['event_id'], stop['calls'], source, str(inbox),
+                    model_id, grant[0], policy[0]]
+        return dict(task_id=stop['task_id'], source=source, model=model_id,
+                    revision=sha256(json.dumps(identity).encode()).hexdigest())
+
+    async def propose_runtime_workflow(task_id, inbox, retry_guard=None, *, automatic=False):
         return await propose_runtime_classification(
             store, runtime_service.runtime, runner, task_id, inbox,
-            model=model_id, workflows=sources, automatic=automatic, context_budget=context_budget,
+            model=model_id, workflows=sources, automatic=automatic, context_budget=context_budget, retry_guard=retry_guard,
         )
 
     async def classify_in_background(task_id, inbox):
@@ -1656,8 +1678,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 error_code = 'state_changed'
             logger.info('Runtime task %s classification stopped: %s', task_id, error_code)
             try:
-                runtime_service.runtime.event(task_id, None, 'runtime_classification_stopped',
-                                              {'error_code': error_code, 'automatic': True})
+                detail = {'error_code': error_code, 'automatic': True}
+                if len(sources) > 1:
+                    detail['source'] = next(name for name, path in sources.items() if path == inbox)
+                runtime_service.runtime.event(task_id, None, 'runtime_classification_stopped', detail)
             except Exception:
                 logger.debug('Could not record runtime classification diagnostic')
 
@@ -3758,6 +3782,29 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             finally:
                 wake.set()
 
+        @app.post('/runtime/project-workflow/retry')
+        async def retry_project_classification(request: RetryProjectClassification,
+                                               project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+            project = sha256(project_key.encode()).hexdigest()
+
+            def check(db):
+                stop = runtime_service.runtime.latest_classification_stop(project, db=db)
+                retry = classification_retry(db, project, stop) if stop else None
+                if not retry or retry['revision'] != request.revision:
+                    raise StateConflict('分类目标或授权发生变化，请重新核对')
+                return retry
+
+            if experience_busy():
+                raise StateConflict('其他任务正在运行，请稍后再试')
+            with store.session() as db:
+                retry = check(db)
+            try:
+                return await run_exclusive(propose_runtime_workflow, retry['task_id'], sources[retry['source']], check)
+            except (WorkerError, ValidationError) as error:
+                raise HTTPException(502, '本次没有得到可用的分类结果') from error
+            finally:
+                wake.set()
+
         @app.put('/runtime/tasks/{task_id}/classification')
         async def confirm_runtime_classification(
             task_id: int, request: RuntimeClassification,
@@ -5694,10 +5741,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'options': [name for name, group in zip(sources, result) if group['observe']],
                     }
                     break
-            reason = runtime_service.runtime.latest_classification_stop(project)
+            stop = runtime.latest_classification_stop(project)
+            reason = stop['reason'] if stop else None
             if reason in ('dispatch_budget_exhausted', 'authorization_changed', 'model_call_failed',
                           'invalid_model_output', 'context_limit', 'state_changed', 'authorization_or_state_changed'):
                 response['classification_stop'] = reason
+                if 'classification' not in response and reason != 'context_limit':
+                    with store.session() as db:
+                        retry = classification_retry(db, project, stop)
+                    if retry:
+                        response['classification_retry'] = retry
         return response
 
     @app.get('/skills/observations')

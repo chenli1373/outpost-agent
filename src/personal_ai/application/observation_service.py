@@ -216,7 +216,7 @@ class RuntimeClassification(BaseModel):
 
 
 async def propose_runtime_classification(store, runtime, runner, task_id, scope, *,
-                                         model, workflows, automatic=False, context_budget=None):
+                                         model, workflows, automatic=False, context_budget=None, retry_guard=None):
     epoch = store.authorization_epoch(scope, model)
     if epoch is None or store.is_paused(scope):
         raise ClassificationAuthorizationChanged('任务分类需要有效的来源模型授权')
@@ -247,9 +247,14 @@ async def propose_runtime_classification(store, runtime, runner, task_id, scope,
         if current_generation != generation:
             raise ClassificationAuthorizationChanged('项目分类已经撤销')
 
+    def authorize_dispatch(db):
+        authorize(db)
+        if retry_guard:
+            retry_guard(db)
+
     raw = await measured_call(store, runner, prompt, kind='runtime_classification', owner=task_id,
                               attempt=1, model=model, stage='Classification', authorize=lambda: None,
-                              authorize_in_transaction=authorize, automatic=automatic)
+                              authorize_in_transaction=authorize_dispatch, automatic=automatic)
     # 先核对授权，已撤回的结果不再解析。写入时还会在事务内复核。
     with store.session() as db:
         db.execute('BEGIN')

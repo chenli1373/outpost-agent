@@ -2203,9 +2203,14 @@ class RuntimeStore:
                               WHERE s.task_id=? AND m.role='user' ORDER BY m.id LIMIT 1""", (task_id,)).fetchone()[0]
         return digest, prompt, epoch
 
-    def latest_classification_stop(self, project_digest):
-        with self.store.session() as db:
-            row = db.execute("""SELECT json_extract(e.detail,'$.error_code') FROM runtime_events e
+    def latest_classification_stop(self, project_digest, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.latest_classification_stop(project_digest, db=connection)
+        row = db.execute("""SELECT json_extract(e.detail,'$.error_code') AS reason, t.id AS task_id,
+                json_extract(e.detail,'$.source') AS source,t.observation_scope,e.id AS event_id,
+                (SELECT count(*) FROM model_calls WHERE kind='runtime_classification' AND owner=t.id) AS calls
+                FROM runtime_events e
                 JOIN runtime_tasks t ON t.id=e.task_id
                 WHERE t.project_digest=? AND t.session_deleted_at IS NULL AND t.session_archived=0
                   AND t.id>coalesce((SELECT CAST(value AS INTEGER) FROM settings
@@ -2214,7 +2219,7 @@ class RuntimeStore:
                   AND NOT EXISTS (SELECT 1 FROM runtime_task_classifications WHERE task_id=t.id)
                   AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
                 ORDER BY e.id DESC LIMIT 1""", (project_digest,)).fetchone()
-            return row[0] if row else None
+        return dict(row) if row else None
 
     def propose_workflow(self, task_id, scope, candidate, *, automatic=False, authorize=None):
         with self.store.session() as db:
