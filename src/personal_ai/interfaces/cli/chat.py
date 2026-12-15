@@ -2503,7 +2503,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看流程修复，请稍后重试。')
                         continue
-                    from .rsi import weekly_selection
+                    from .rsi import holdout_answer, holdout_query, weekly_selection
                     selected_feedback = weekly_selection(prompt, previous_feedback, permission_menu)
                     if selected_feedback == []:
                         viewed_feedback, viewed_revisions = previous_feedback, previous_revisions
@@ -2521,7 +2521,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 continue
                             detail = call_api('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
-                            if trial_usage_query(prompt):
+                            if holdout_query(prompt):
+                                answer = holdout_answer(detail)
+                            elif trial_usage_query(prompt):
                                 from ...rsi.versions import trial_usage_answer
                                 answer = trial_usage_answer(detail)
                             else:

@@ -45,10 +45,7 @@ class PackageComparisons:
 
     def _holdout_issues(self, db, number, row, inputs, cases):
         cycle = self.candidates.revision_cycle(number, db=db)
-        if row['candidate_digest'] is not None or db.execute("""
-            SELECT 1 FROM skill_package_revision_lineage l
-            JOIN skill_package_candidate_calls c ON c.candidate=l.candidate
-            WHERE l.root=? LIMIT 1""", (cycle['root'],)).fetchone():
+        if self.candidates.holdout_window_closed(db, row, cycle):
             raise StateConflict('须在本轮任何提炼派发前冻结真实留出和评分规则。本轮已开始，不能补录。')
         invocation = frozen_skill_invocation((inputs.get('replay_conditions') or {}).get('context', ()))
         prior = self.evaluations.holdout_conflicts(cases, include_prior_evaluations=True, db=db)

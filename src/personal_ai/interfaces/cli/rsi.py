@@ -95,8 +95,30 @@ def weekly_selection(text, items, choose):
     return [str(items[selected - 1]['latest'])] if selected else []
 
 
+def holdout_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    return bool(re.fullmatch(r'(?:那|这次|我)?(?:现在)?(?:还来得及做(?:独立验证|盲评)吗|还能做(?:独立验证|盲评)吗|'
+                             r'(?:需要|要)?准备(?:几份|多少|什么|哪些)(?:没用过的|新|独立|测试)?材料|'
+                             r'(?:盲评|独立验证)(?:要|需要)准备什么|材料锁定了吗)(?:呢)?', text))
+
+
+def holdout_answer(detail):
+    if detail.get('status') == 'superseded':
+        return '这条要求已有更新，请先查看最新的技能修订。'
+    if detail.get('presentation_only'):
+        return '这次只调整呈现方式，用原来的样稿就能检查，无需另找材料。'
+    if frozen := detail.get('holdouts'):
+        return f"已锁定 {frozen['case_count']} 份独立材料，无需再准备，本轮不能替换。"
+    if detail.get('status') in ('published', 'no_change_required'):
+        return '这轮已经结束，无需再准备材料。'
+    if detail.get('holdout_window_closed'):
+        return '这轮已经开始设计改法，不能再补交独立材料。下轮请在开始改进前先锁定材料。'
+    return ('请在开始改进前准备 2 份没用过的真实任务，分别写清要做什么、怎样算做好。'
+            '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。')
+
+
 def explanation_query(text, previous):
-    if previous and (version_query(text) or release_query(text) or trial_usage_query(text)):
+    if previous and (holdout_query(text) or version_query(text) or release_query(text) or trial_usage_query(text)):
         return previous
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):

@@ -699,6 +699,7 @@ class PackageCandidates:
                     'revision_model': (inputs.get('model_selection') or {}).get('model'),
                     'parent_digest': inputs['parent_digest'], 'rules_digest': inputs['rules_digest'],
                     'revision_cycle': cycle,
+                    'holdout_window_closed': self.holdout_window_closed(db, row, cycle),
                     **saved_reflection(db, row, inputs),
                     'version_state': version_state(db, number),
                     'historical_recovery': [dict(item) for item in db.execute('''SELECT r.original,r.recovered,r.created_at
@@ -1270,6 +1271,13 @@ class PackageCandidates:
         with self.store.session() as db:
             self._baseline(db, number)
             return self._replay_cases(db, number)
+
+    @staticmethod
+    def holdout_window_closed(db, row, cycle):
+        return row['candidate_digest'] is not None or db.execute("""
+            SELECT 1 FROM skill_package_revision_lineage l
+            JOIN skill_package_candidate_calls c ON c.candidate=l.candidate
+            WHERE l.root=? LIMIT 1""", (cycle['root'],)).fetchone() is not None
 
     @staticmethod
     def frozen_holdouts(db, number):
