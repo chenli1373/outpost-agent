@@ -81,7 +81,8 @@ def comparison_text(detail):
     from .terminal import TERMINAL_CONTROLS
 
     lines = []
-    labels = {'candidate_failed': '新方法未通过，先核对退回原因。', 'inconclusive': '依据不足，暂时无法判断。',
+    labels = {'evidence_mismatch': '对照记录和原来的验证要求或版本对不上，暂时无法判断效果。',
+              'candidate_failed': '新方法未通过，先核对退回原因。', 'inconclusive': '依据不足，暂时无法判断。',
               'review_compliance_improved': '新方法通过了原来未通过的审查。实际返工是否减少还需要验证。',
               'no_demonstrated_improvement': '两种方法都通过了审查，暂未证明质量有提升。',
               'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
@@ -124,6 +125,8 @@ def comparison_text(detail):
             lines.append('  新方法有未通过的检查，先处理退回问题。速度优势不能抵消缺陷。')
         elif choice == 'unknown':
             lines.append('  检查依据不足，暂时无法推荐方法。')
+        elif choice == 'unverified_review':
+            lines.append('  无法核实这个版本的独立审查记录，暂时无法推荐方法。')
         elif choice == 'unverified_conditions':
             lines.append('  验证条件记录不全，暂时无法推荐方法。')
         elif choice == 'incomplete_cost':

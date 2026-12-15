@@ -81,6 +81,8 @@ def sample_choice(assessment):
     checks = assessment['program_checks']['status']
     if checks == 'failed' or metrics['candidate']['rejected']:
         return 'failed'
+    if assessment.get('verified_review') is False:
+        return 'unverified_review'
     if checks not in ('passed', 'not_applicable') or any(case['change'] == 'unknown' for case in metrics['cases']):
         return 'unknown'
     relation = cost_relation(metrics['baseline'], metrics['candidate'])
@@ -115,6 +117,8 @@ def compare_samples(results, conditions):
         if 'metrics' not in result:
             continue
         choice = result['sample_choice'] = sample_choice(result)
+        if choice == 'unverified_review':
+            continue
         if not conditions.get(number) and choice not in ('failed', 'unknown'):
             result['sample_choice'] = 'unverified_conditions'
         elif choice not in ('failed', 'unknown', 'incomplete_cost'):

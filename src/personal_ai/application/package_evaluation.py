@@ -435,12 +435,14 @@ class PackageComparisons:
             if current is None:
                 raise KeyError(number)
             inputs = json.loads(current['inputs'])
+            review_passed = False
             semantic_reviews = []
             consistency = db.execute('SELECT * FROM skill_package_candidate_reviews WHERE candidate=?', (number,)).fetchone()
             if consistency is not None and (consistency['digest'], consistency['rules_digest'], consistency['plan_digest']) == (
                     current['candidate_digest'], inputs['rules_digest'], _digest(inputs['validation_plan'])):
                 review = json.loads(consistency['review'])
                 if review['verdict'] == 'pass':
+                    review_passed = True
                     semantic_reviews = review.get('semantic_only_cases', [])
             result = {}
             conditions = {}
@@ -474,6 +476,9 @@ class PackageComparisons:
                         assessment['status'] = 'evidence_unavailable'
                     elif request.get('include_holdouts'):
                         assessment['status'] = 'formal_blind_evaluation'
+                    elif (include_metrics and (request.get('package_revision') != number
+                            or (payload.get('package_digests') or {}).get('candidate') != link['digest'])):
+                        assessment['status'] = 'evidence_mismatch'
                     elif (_digest(request) != link['request_digest']
                             or payload.get('package_digests') != request['signature']['packages']
                             or request['signature']['plan'] != _digest(inputs['validation_plan'])
@@ -508,9 +513,9 @@ class PackageComparisons:
                                                      resumed_from=payload.get('resumed_from'))
                             if metrics := sample_metrics(payload, usage):
                                 assessment['metrics'] = metrics
-                                conditions[str(link['evaluation'])] = sample_conditions(payload)
+                                assessment['verified_review'] = assessment['current_candidate'] and review_passed
                         evidence = semantic_reviews if assessment['current_candidate'] else ()
-                        if 'metrics' in assessment and payload['package_digests'].get('candidate') == link['digest']:
+                        if 'metrics' in assessment:
                             from ..rsi.reflection import saved_reflection
                             version = current if assessment['current_candidate'] else archived.get(link['digest'])
                             if version is not None:
@@ -521,7 +526,10 @@ class PackageComparisons:
                                 if not assessment['current_candidate']:
                                     previous = json.loads(version['review'])
                                     if previous['verdict'] == 'pass':
+                                        assessment['verified_review'] = True
                                         evidence = previous.get('semantic_only_cases', [])
+                                if assessment['verified_review']:
+                                    conditions[str(link['evaluation'])] = sample_conditions(payload)
                         assessment['program_checks'] = package_format_checks(
                             payload, inputs['validation_plan'], bindings=bindings, semantic_reviews=evidence)
                         assessment['review_status'] = assessment['status']
