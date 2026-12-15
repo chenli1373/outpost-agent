@@ -2429,7 +2429,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
                 query = progress_query(prompt) if workspace_chat and not input_images and answer_to is None and not queued_prompt else None
-                if query in ('task', 'week', 'recent_week', 'experience'):
+                if query in ('task', 'week', 'recent_week', 'experience', 'active_experience'):
                     try:
                         if (query != 'task' and task and task.get('project_digest') and active_project
                                 and sha256(active_project.encode()).hexdigest() != task['project_digest']):
@@ -2446,11 +2446,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             viewed_revisions = [str(item['latest']) for item in viewed_feedback]
                             print(weekly_text(report).translate(_TERMINAL_CONTROLS))
                             continue
-                        if query == 'experience':
+                        if query in ('experience', 'active_experience'):
                             if not active_project:
                                 print('请先打开想查看的项目，再问“这个项目积累了什么经验？”')
                                 continue
                             entries = call_api('/rsi/experience?' + urlencode({'project_key': active_project}))
+                            if query == 'active_experience':
+                                entries = [entry for entry in entries if entry['version']['state'] == 'active']
+                                if not entries:
+                                    print('这个项目目前没有正在使用的技能改进。想看试用和历史记录，可以问“这个项目积累了什么经验？”')
+                                    continue
                             viewed_revisions = [str(entry['revision']) for entry in entries]
                             print(experience_text(entries).translate(_TERMINAL_CONTROLS))
                             continue

@@ -32,7 +32,18 @@ def project_experience(store, project_key, *, limit=10, model_matches=None):
     project = sha256(project_key.encode()).hexdigest()
     with store.session() as db:
         db.execute('BEGIN')
-        rows = db.execute('''SELECT c.id,c.candidate_digest,c.candidate_attempt,
+        rows = db.execute('''WITH recent AS (
+                SELECT c.id FROM skill_package_candidates c
+                JOIN skill_package_revision_lineage l ON l.candidate=c.id
+                WHERE json_extract(c.inputs,'$.project_digest')=:project AND (c.candidate_digest IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM skill_package_candidate_history h WHERE h.candidate=c.id))
+                ORDER BY c.id DESC LIMIT :limit
+            ), selected AS (
+                SELECT id FROM recent UNION
+                SELECT p.candidate FROM skill_package_releases p
+                JOIN installed_skill_bindings b ON b.project_digest=p.project_digest AND b.version=p.version
+                WHERE p.project_digest=:project
+            ) SELECT c.id,c.candidate_digest,c.candidate_attempt,
                 json_extract(c.inputs,'$.revision_guidance_version') guidance,
                 json_extract(c.inputs,'$.origin.task_id') task,
                 json_extract(r.review,'$.verdict') verdict, p.created_at published_at,
@@ -52,9 +63,8 @@ def project_experience(store, project_key, *, limit=10, model_matches=None):
             LEFT JOIN skill_package_candidate_reviews r ON r.candidate=c.id AND r.digest=c.candidate_digest
             LEFT JOIN skill_package_comparisons e ON e.candidate=c.id AND e.digest=c.candidate_digest
             LEFT JOIN evaluations v ON v.id=e.evaluation
-            WHERE json_extract(c.inputs,'$.project_digest')=? AND (c.candidate_digest IS NOT NULL
-                OR EXISTS(SELECT 1 FROM skill_package_candidate_history h WHERE h.candidate=c.id))
-            ORDER BY c.id DESC LIMIT ?''', (project, limit))
+            WHERE c.id IN (SELECT id FROM selected) AND json_extract(c.inputs,'$.project_digest')=:project
+            ORDER BY c.id DESC''', {'project': project, 'limit': limit})
         entries = []
         for row in rows:
             number = row['id']

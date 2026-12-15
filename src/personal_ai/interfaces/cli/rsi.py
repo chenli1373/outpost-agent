@@ -397,7 +397,7 @@ def experience_text(entries):
         return '这个项目还没有可查看的技能修订经验。'
     groups = ('正在使用', '只试用过', '尚未启用', '已停止使用', '已被新要求替代或退回')
     entries = sorted(entries, key=lambda entry: groups.index(experience_group(entry)))
-    lines = ['本项目最近的技能修订经验']
+    lines = ['本项目的技能修订经验']
     last = None
     for entry in entries:
         group = experience_group(entry)
