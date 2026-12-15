@@ -1,19 +1,8 @@
 """本机对话里的个人技能发布核对。所有发布条件仍由服务端判断。"""
 from hashlib import sha256
-import re
 
+from ...rsi.queries import approval_request as approval_request
 from .terminal import TERMINAL_CONTROLS
-
-
-def approval_request(text, viewed):
-    text = text.strip().rstrip('。！!')
-    match = re.fullmatch(r'请?(?:帮我)?(?:审核|确认|启用|采用|发布)技能(?:修订|改进|优化)\s*#?\s*([1-9][0-9]{0,17})', text)
-    if match:
-        return [match[1]]
-    if viewed and re.fullmatch(r'请?(?:帮我)?(?:审核|确认|启用|采用|使用|换成|改用|用上)(?:这次|刚才|这个|这项|上次)?的?'
-                               r'(?:技能修订|技能改进|改进|新方法|新方案|新版|新版本|新做法)吧?', text):
-        return viewed
-    return None
 
 
 def _line(text):

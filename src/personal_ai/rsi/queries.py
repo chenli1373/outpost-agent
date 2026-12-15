@@ -51,6 +51,17 @@ def progress_query(text):
     return None
 
 
+def approval_request(text, viewed):
+    text = text.strip().rstrip('。！!')
+    match = re.fullmatch(r'请?(?:帮我)?(?:审核|确认|启用|采用|发布)技能(?:修订|改进|优化)\s*#?\s*([1-9][0-9]{0,17})', text)
+    if match:
+        return [match[1]]
+    if viewed and re.fullmatch(r'请?(?:帮我)?(?:审核|确认|启用|采用|使用|换成|改用|用上)(?:这次|刚才|这个|这项|上次)?的?'
+                               r'(?:技能修订|技能改进|改进|新方法|新方案|新版|新版本|新做法)吧?', text):
+        return viewed
+    return None
+
+
 def change_request(text, *, revision_context=False):
     resume = re.fullmatch(r'请?(?:帮我)?(?:继续|接着|恢复)(?:刚才|上次|之前|这次|中断)?的?(技能修订|技能优化|优化|改进)\s*#?([1-9][0-9]{0,17})?吧?[。！!]*', text.strip())
     if resume and (revision_context or (resume[1].startswith('技能') and resume[2])):
