@@ -22,7 +22,7 @@ from ..rsi.reflection import saved_reflection
 from ..rsi.versions import version_state
 from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, REPEATED_REGRESSION, SKILL_REPAIR_MAX_ROUNDS
 from ..agents.skill_package import apply_package_patch, editable_documents
-from ..persistence.database import StateConflict, comparable_packet
+from ..persistence.database import StateConflict, comparable_packet, holdout_material_key
 from ..runtime.skill_invocation import REPLAY_INVOCATION_FILE
 from .identity import require_personal, inherit_personal
 from .library import SkillLibrary, _first_skill_line
@@ -51,14 +51,14 @@ def package_holdout_conflicts(inputs, holdouts, regressions, original_files, *, 
     for case in regressions:
         names.add(case.name.strip())
         historical.extend([case.packet, *case.material_turns(), *case.read_files.values()])
-    frozen = {comparable_packet(text) for text in historical}
-    frozen.update(comparable_packet(text) for text in prior_materials if text.strip())
+    frozen = {holdout_material_key(text) for text in historical}
+    frozen.update(holdout_material_key(text) for text in prior_materials if text.strip())
     conflicts = []
     for case in holdouts:
         texts = [case.packet, *case.material_turns(), *case.read_files.values()]
         if case.name.strip() in names:
             conflicts.append('真实留出与原任务、反馈或回归案例重复。案例名称重复，请换一个名称')
-        elif any(comparable_packet(text) in frozen for text in texts):
+        elif any(holdout_material_key(text) in frozen for text in texts):
             conflicts.append('真实留出与原任务、反馈或回归案例重复，请换一份未参与改进的材料')
         else:
             conflicts.append(None)

@@ -16,7 +16,7 @@ from ..adapters.pi.model import runtime_prompt
 from ..adapters.pi.runner import WorkerError, measured_call
 from ..domain.session import Message
 from ..observability.diagnostics import evaluation_diagnostic
-from ..persistence.database import StateConflict, comparable_packet
+from ..persistence.database import StateConflict, comparable_packet, holdout_material_key
 from ..policy.tool_review import RUNTIME_SHELL_COMMANDS
 from .environment import replay_environment
 from .release_gate import (SCORE_EDITS_PLACEHOLDER, PairScores, Score, blind_quality_blocker,
@@ -455,12 +455,12 @@ class Evaluations:
             return pending, list(ready.values()), list(blocked.values())
 
     def holdout_conflicts(self, cases, *, include_prior_evaluations=False, db=None):
-        packets = [comparable_packet(case.packet) for case in cases]
+        packets = [holdout_material_key(case.packet) for case in cases]
         file_texts = [
-            tuple(comparable_packet(text) for text in case.read_files.values()) if isinstance(case, RuntimeCase) else ()
+            tuple(holdout_material_key(text) for text in case.read_files.values()) if isinstance(case, RuntimeCase) else ()
             for case in cases
         ]
-        followups = [tuple(map(comparable_packet, case.material_turns())) if isinstance(case, RuntimeCase) else ()
+        followups = [tuple(map(holdout_material_key, case.material_turns())) if isinstance(case, RuntimeCase) else ()
                      for case in cases]
         material_texts = set(packets)
         material_texts.update(text for turns in followups for text in turns)
@@ -497,7 +497,7 @@ class Evaluations:
                     json_each(snapshot.value) file""")}
 
             for reason, query in sources:
-                matches = material_texts.intersection(comparable_packet(row[0]) for row in db.execute(query))
+                matches = material_texts.intersection(holdout_material_key(row[0]) for row in db.execute(query))
                 for text in matches:
                     conflicts.setdefault(text, reason)
         results = []
@@ -507,7 +507,7 @@ class Evaluations:
         seen_arguments = set()
         for index, (case, packet) in enumerate(zip(cases, packets)):
             arguments = case.skill_arguments if isinstance(case, PackageReplayCase) else None
-            argument = comparable_packet(arguments) if arguments and arguments.strip() else None
+            argument = holdout_material_key(arguments) if arguments and arguments.strip() else None
             current_files = {text for text in file_texts[index] if text.strip()}
             current_inputs = {packet, *followups[index]}
             conflict = None

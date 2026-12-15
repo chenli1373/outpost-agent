@@ -29,6 +29,12 @@ def comparable_packet(text):
     return text.replace('\r\n', '\n').strip('\n')
 
 
+def holdout_material_key(text):
+    """仅用于独立材料查重，保留原始快照及其摘要。"""
+    value = comparable_packet(text).strip()
+    return value.removesuffix('。').rstrip() or value
+
+
 SKILL_OBSERVATION_BATCHES = """
 CREATE TABLE IF NOT EXISTS skill_observation_batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
