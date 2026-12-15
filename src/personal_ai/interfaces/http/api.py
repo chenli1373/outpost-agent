@@ -5998,7 +5998,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S')):
         scopes = [('全局', 'global'), ('微信专用', 'channel:wechat')]
         if project_key:
-            scopes.append(('当前项目', memory.project_scope(inbox, sha256(project_key.encode()).hexdigest())))
+            project_digest = sha256(project_key.encode()).hexdigest()
+            for name, source_inbox in sources.items():
+                label = '当前项目' if len(sources) == 1 else f"当前项目·{'常规任务' if name == 'research' else '周报任务'}"
+                scopes.append((label, memory.project_scope(source_inbox, project_digest)))
         else:
             scopes.append(('当前工作区', str(inbox)))
         items = [dict(row, label=label) for label, scope in scopes for row in memory.suggestions(scope)]
