@@ -13,6 +13,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from . import wechat_inbox
+from ..application.memory_dialogue import intent as memory_intent
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
 from ..rsi.queries import approval_request, change_request, progress_query, task_version_query
@@ -518,6 +519,13 @@ class WeChatConnector:
                     else:
                         example = {'verify': '验证技能建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}.get(action, '查看自我优化进度')
                         message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                    return WeChatReceipt(event.message_id, 'notice')
+                memory = memory_intent(item['text'])
+                if memory and memory[0] in ('project_sharing', 'project_list', 'project_stop', 'project_rule', 'suggestions'):
+                    command = {'project_sharing': '查看项目记忆共享', 'suggestions': '查看记忆建议'}.get(
+                        memory[0], '查看项目记忆')
+                    message = f'微信里没有更改任何设置。请在电脑上打开对应项目，在总会话里说“{command}”。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
                 practice = practice_status_request(item['text'])
