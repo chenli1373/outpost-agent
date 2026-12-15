@@ -288,23 +288,27 @@ class WorkContext:
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
-            report = self.patterns_for(db, owner, work_items.focus(db, owner))
+            receipts = []
+            report = self.patterns_for(db, owner, work_items.focus(db, owner), receipts=receipts)
             if inbox is not None and report['items']:
                 from ...rsi.versions import version_state
                 project = report['project']
                 rows = db.execute("""SELECT id,key,status FROM memories WHERE scope=?
                     AND key GLOB 'work_method_*' ORDER BY id DESC""", (f'{inbox}:project:{project}',)).fetchall()
+                usage = work_outputs.preference_usage(db, receipts, inbox, project) if rows else {}
                 for group in report['items']:
                     for row in rows:
                         if self.method_reviewed([row['key']], project, group):
                             group['preference'] = {'id': row['id'], 'status': row['status']}
+                            if row['status'] == 'confirmed' and row['id'] in usage:
+                                group['preference']['latest'] = usage[row['id']]
                             break
                     if number := self.suggested_skill(db, project, group):
                         group['suggestion'] = {'id': number, 'state': version_state(db, number)['state']}
             return report
 
     @staticmethod
-    def patterns_for(db, owner, focus):
+    def patterns_for(db, owner, focus, *, receipts=None):
         if work_dreams.excluded(db, owner):
             return {'items': [], 'reason': 'private'}
         if not focus:
@@ -328,7 +332,7 @@ class WorkContext:
         if focus not in projects:
             return {'items': [], 'reason': 'project'}
         numbers = [n for n, directory in projects.items() if directory == projects[focus]]
-        receipts = work_outputs.latest_acceptances(db, owner, numbers)
+        receipts = work_outputs.latest_acceptances(db, owner, numbers, history=receipts)
         by_work = {}
         for row, text in WorkContext._event_sources(db, owner, None, numbers=list(receipts)):
             number = row['work']

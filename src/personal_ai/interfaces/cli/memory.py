@@ -416,6 +416,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                     status = {'confirmed': '已确认', 'disabled': '已停用', 'deleted': '已删除'}.get(
                         preference['status'], '待核对')
                     display(f"    项目偏好 #{preference['id']} · {status}")
+                    if latest := preference.get('latest'):
+                        display(f"    任务 #{latest['task']} 启动时带上了这条偏好，成果 #{latest['artifact']} 已验收。具体是否照做，请核对成果。")
+                    elif preference['status'] == 'confirmed':
+                        display('    这段对话里，还没查到带上这条偏好的已验收任务。')
                 if suggestion := group.get('suggestion'):
                     status = {'active': '当前项目已启用', 'unpublished': '尚未发布', 'unbound': '当前项目未启用',
                               'rolled_back': '已回退', 'replaced': '已换用其他版本'}.get(suggestion['state'], '待核对')

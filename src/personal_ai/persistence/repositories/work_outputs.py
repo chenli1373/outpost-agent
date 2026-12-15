@@ -35,10 +35,34 @@ def acceptance_events(db, owner, number):
                    statement=f"任务 #{row['task']} 的成果 #{row['artifact']}（第 {row['version']} 版）已验收。")
 
 
-def latest_acceptances(db, owner, numbers):
+def latest_acceptances(db, owner, numbers, *, history=None):
     latest = {}
     for row in _accepted_rows(db, owner, numbers, -1):
+        if history is not None:
+            history.append(row)
         latest.setdefault(row['work'], row)
+    return latest
+
+
+def preference_usage(db, receipts, inbox, project):
+    """仅回查当前会话可见的已验收成果。快照不能证明模型采纳了要求。"""
+    tasks = {row['task'] for row in receipts}
+    items = db.execute("""SELECT t.id, p.value AS memory, a.id AS artifact
+        FROM runtime_tasks t JOIN runtime_artifacts a ON a.task_id=t.id
+        JOIN json_each(t.preference_ids) p
+        WHERE t.id IN (SELECT value FROM json_each(?)) AND t.observation_scope=? AND t.project_digest=?
+        AND t.mode='interactive' AND t.status='completed' AND t.session_deleted_at IS NULL
+        AND t.memory_chars_used>0 AND a.kind='runtime_response'
+        AND EXISTS (SELECT 1 FROM runtime_model_calls c WHERE c.task_id=t.id
+                    AND c.session_id=a.session_id AND c.status='completed')""",
+        (json.dumps(list(tasks)), str(inbox), project))
+    snapshots = {}
+    for row in items:
+        snapshots.setdefault((row['id'], row['artifact']), []).append(row['memory'])
+    latest = {}
+    for row in receipts:
+        for memory in snapshots.get((row['task'], row['artifact']), ()):
+            latest.setdefault(memory, dict(task=row['task'], artifact=row['artifact']))
     return latest
 
 
