@@ -2438,7 +2438,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
-                    from .rsi import trial_request, try_round, release_query, repair_followup
+                    from .rsi import trial_request, try_round, release_query, repair_followup, trial_usage_query
                     if previous_revisions and (trial := trial_request(prompt)):
                         viewed_revisions = previous_revisions
                         try:
@@ -2479,7 +2479,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 continue
                             detail = call_api('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
-                            answer = version_answer(detail) if version_query(prompt) else explanation_text(detail)
+                            if trial_usage_query(prompt):
+                                from ...rsi.versions import trial_usage_answer
+                                answer = trial_usage_answer(detail)
+                            else:
+                                answer = version_answer(detail) if version_query(prompt) else explanation_text(detail)
                             print(answer.translate(_TERMINAL_CONTROLS))
                         except _LOOKUP_ERRORS as error:
                             print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404

@@ -28,7 +28,12 @@ def version_state(db, number):
     info = {'state': 'unpublished', 'binding': binding}
     trials = db.execute("""SELECT coalesce(h.attempt,c.candidate_attempt) attempt,t.version,
             count(r.id) total, count(CASE WHEN r.status='completed' THEN 1 END) completed,
-            count(CASE WHEN r.status='failed' THEN 1 END) failed
+            count(CASE WHEN r.status='failed' THEN 1 END) failed,
+            sum((SELECT sum(m.tokens) FROM runtime_model_calls m WHERE m.task_id=r.id)) tokens,
+            count(CASE WHEN r.id IS NOT NULL AND (NOT EXISTS (
+                SELECT 1 FROM runtime_model_calls m WHERE m.task_id=r.id) OR EXISTS (
+                SELECT 1 FROM runtime_model_calls m WHERE m.task_id=r.id AND (m.tokens IS NULL OR m.tokens_partial)))
+                THEN 1 END) incomplete
         FROM skill_package_candidates c JOIN skill_package_trial_versions t ON t.candidate=c.id
         LEFT JOIN skill_package_candidate_history h ON h.candidate=c.id AND t.digest=h.digest
         LEFT JOIN runtime_tasks r ON r.project_digest=? AND r.skill_version=t.version AND r.skill_scope='installed'
@@ -37,6 +42,8 @@ def version_state(db, number):
         WHERE c.id=? AND (h.attempt IS NOT NULL OR t.digest=c.candidate_digest)
         GROUP BY t.version ORDER BY attempt""", (row['project'], number))
     for trial in trials:
+        if trial['total']:
+            info.setdefault('trial_usage', []).append({key: trial[key] for key in ('attempt','total','tokens','incomplete')})
         if trial['version'] == row['trial']:
             info.update(state='trial', completed_tasks=trial['completed'], failed_tasks=trial['failed'],
                         attempt=trial['attempt'])
@@ -74,3 +81,17 @@ def version_notice(info):
     return {'active': '当前项目正在使用这个版本', 'unbound': '曾发布，项目目前未启用这项技能',
             'rolled_back': '已回退到之前的版本', 'replaced': '曾发布，项目已改用其他版本',
             'unpublished': '尚未发布', 'unknown': '当前使用情况待核对'}[state]
+
+
+def trial_usage_answer(detail):
+    groups = (detail.get('version_state') or {}).get('trial_usage')
+    if not groups:
+        return '没有可核对的试用用量记录。'
+    lines = ['各轮试用任务的模型用量，不含修订和正式对照。']
+    for group in groups:
+        amount = f"已知 {group['tokens']:,} Token" if group['tokens'] is not None else '用量未知'
+        if group['incomplete']:
+            amount += f"，其中 {group['incomplete']} 次试用记录不全"
+        lines.append(f"第 {group['attempt']} 轮 · {group['total']} 次试用 · {amount}。")
+    lines.append('各轮试用的任务可能不同，不能根据累计用量判断哪个方案更省。')
+    return '\n'.join(lines)
