@@ -315,7 +315,8 @@ def _unreviewed(db, owner, number):
     project = report['project']
     keys = [row[0] for row in db.execute("""SELECT key FROM memories
         WHERE key GLOB 'work_method_*' AND scope LIKE ?""", ('%:project:' + project,))]
-    return any(not WorkContext.method_reviewed(keys, project, group) for group in report['items'])
+    return any(not WorkContext.method_reviewed(keys, project, group)
+               and not WorkContext.suggested_skill(db, project, group) for group in report['items'])
 
 
 def pending_methods(store, job):

@@ -5934,15 +5934,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             scope = memory.project_scope(inbox, patterns['project'])
             keys = {item['key'] for item in memory.list(scope=scope) if item['key'].startswith('work_method_')}
             methods = [group for group in patterns['items']
-                       if not proactive.method_reviewed(keys, patterns['project'], group)][:10]
+                       if not proactive.method_reviewed(keys, patterns['project'], group)]
         result = {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
         if methods:
             from ...rsi.practices import targets
             with store.session() as db:
+                methods = [group for group in methods
+                           if not proactive.suggested_skill(db, patterns['project'], group)][:10]
                 for group in methods:
                     if choices := list(targets(db, patterns['project'], group)):
                         group['skills'] = choices
-            result['methods'] = methods
+            if methods:
+                result['methods'] = methods
         return result
 
     @app.get('/memories')

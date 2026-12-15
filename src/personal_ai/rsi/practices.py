@@ -44,5 +44,5 @@ def require_practice(db, project, revision, task, artifact, version, feedback):
                 raise StateConflict('这条做法也有反例，请说明适用条件。')
             if any((item['task'], item['artifact'], item['version']) == (task, artifact, version)
                    for item in targets(db, project, group)):
-                return
+                return WorkContext.method_revision(0, project, group)
     raise StateConflict('工作、反馈或学习范围已变化，请重新查看记忆建议。')

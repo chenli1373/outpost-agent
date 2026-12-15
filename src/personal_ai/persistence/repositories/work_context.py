@@ -343,6 +343,15 @@ class WorkContext:
         return sha256(evidence.encode()).hexdigest()
 
     @staticmethod
+    def suggested_skill(db, project, group):
+        # 只比较已在当前会话重新核实的证据，交接不改变同一组来源的身份。
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='skill_practice_receipts'").fetchone():
+            return None
+        evidence = WorkContext.method_revision(0, project, group)
+        row = db.execute('SELECT candidate FROM skill_practice_receipts WHERE evidence=?', (evidence,)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
     def method_reviewed(keys, project, group):
         # Compare inherited evidence using the original session id. A new review
         # still has to present the current session's revision before it can save.

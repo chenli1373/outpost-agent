@@ -85,6 +85,10 @@ class PackageCandidates:
                     inputs TEXT NOT NULL,
                     candidate_digest TEXT, candidate_attempt INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS skill_practice_receipts (
+                    evidence TEXT PRIMARY KEY,
+                    candidate INTEGER NOT NULL REFERENCES skill_package_candidates(id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS rsi_weekly_cache (
                     project TEXT PRIMARY KEY, since TEXT NOT NULL, latest INTEGER NOT NULL,
                     total INTEGER NOT NULL, summary TEXT NOT NULL
@@ -231,9 +235,6 @@ class PackageCandidates:
             if (task is None or task['status'] != 'completed'
                     or task['project_digest'] != project or task['mode'] != 'interactive'):
                 raise StateConflict('请选择同一项目下已完成的个人安装 Skill 任务')
-            if method_revision is not None:
-                from ..rsi.practices import require_practice
-                require_practice(db, project, method_revision, task_id, artifact_id, skill_version, feedback)
             automatic = task['skill_scope'] is None and bool(artifact['loaded_skills'])
             if task['skill_scope'] != 'installed' and not automatic:
                 raise StateConflict('请选择同一项目下已完成的个人安装 Skill 任务')
@@ -259,6 +260,21 @@ class PackageCandidates:
                 model_catalog = list(catalog.items())
             elif skill_version is not None and skill_version != parent:
                 raise StateConflict('修订目标必须是该任务固定的 Skill 版本')
+            evidence = None
+            if method_revision is not None:
+                from ..rsi.practices import require_practice
+                evidence = require_practice(db, project, method_revision, task_id, artifact_id, parent, feedback)
+
+            def record_submission(number):
+                if evidence:
+                    db.execute('INSERT INTO skill_practice_receipts(evidence,candidate) VALUES (?,?) '
+                               'ON CONFLICT(evidence) DO NOTHING', (evidence, number))
+                    saved = db.execute('SELECT candidate FROM skill_practice_receipts WHERE evidence=?',
+                                       (evidence,)).fetchone()[0]
+                    if saved != number:
+                        raise StateConflict(f'这条做法已提交为技能建议 #{saved}，请先查看该建议。')
+                return number
+
             require_personal(db, parent)
             if artifact['kind'] not in ('runtime_response', 'runtime_file') or (not automatic and artifact['skill_version'] != parent):
                 raise StateConflict('反馈须关联同版本的助手回复或已核验文件')
@@ -467,7 +483,7 @@ class PackageCandidates:
                     raise StateConflict('同一反馈的修订范围已冻结，不能切换范围另建请求绕过累计轮次')
                 if plan is not None and saved_inputs['validation_plan'] != plan:
                     raise StateConflict('同一反馈的验收计划已冻结或等待正式规划，不能另建请求绕过')
-                return existing['id']
+                return record_submission(existing['id'])
             if plan is not None:
                 inputs['validation_plan'] = self._plan(plan, package, sorted(documents), feedback, rule_text,
                                                        execution_limit=PACKAGE_COMPARISON_MAX_CASES, require_delivery_heading_evidence=True,
@@ -492,7 +508,7 @@ class PackageCandidates:
                         and latest.get('requested_presentation_only', latest.get('presentation_only', False)) == presentation_only):
                     if bool(latest['origin'].get('file_review')) != include_file_review:
                         raise StateConflict('同一反馈的文件审查证据已冻结，请使用原修订编号')
-                    return pending[-1]['id']
+                    return record_submission(pending[-1]['id'])
             roots = {row['root'] for row in pending}
             history = []
             if pending:
@@ -561,7 +577,7 @@ class PackageCandidates:
                 for previous in pending:
                     db.execute('UPDATE skill_package_revision_lineage SET superseded_by=? WHERE candidate=?', (number, previous['id']))
                     db.execute("UPDATE skill_package_revision_controls SET state='superseded',authorized=0,epoch=epoch+1,error='feedback_updated' WHERE candidate=?", (previous['id'],))
-            return number
+            return record_submission(number)
 
     def revision_cycle(self, number, *, db=None):
         from contextlib import nullcontext
