@@ -4869,6 +4869,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...rsi.engine import snapshot
         return snapshot(store, pending=pending)
 
+    @app.get('/rsi/tasks/{task_id}')
+    def rsi_task_progress(task_id: int):
+        from ...rsi.engine import task_progress_text
+        with store.session() as db:
+            db.execute('BEGIN')
+            if not db.execute('SELECT 1 FROM runtime_tasks WHERE id=? AND session_deleted_at IS NULL '
+                              'AND session_archived=0', (task_id,)).fetchone():
+                raise HTTPException(404, '任务不可用')
+            return {'notice': task_progress_text(db, task_id, 'task')}
+
     @app.get('/rsi/week')
     def rsi_week(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], period: Literal['week','recent'] = 'week'):
         from ...rsi.weekly import project_week

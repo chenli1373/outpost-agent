@@ -2429,6 +2429,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
+                        and progress_query(prompt) == 'task'):
+                    try:
+                        if task:
+                            print(call_api(f"/rsi/tasks/{task['id']}")['notice'].translate(_TERMINAL_CONTROLS))
+                        elif len(previous_revisions) == 1 and '任务' not in prompt and '会话' not in prompt:
+                            detail = call_api('/skill-library/revisions/' + previous_revisions[0])
+                            viewed_revisions = previous_revisions
+                            print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
+                        else:
+                            print('请先打开要查看的任务会话，再问“这次改进怎么样了？”')
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法查看这次改进，请核对当前会话。')
+                    continue
+                if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed') and (change := policy_request(prompt, previous_revisions) or change_request(
                             prompt, revision_context=bool(previous_revisions)))):
                     if change[0] in ('policy', 'ask', 'auto'):
