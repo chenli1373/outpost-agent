@@ -547,22 +547,29 @@ def repair_followup(text, previous, choose):
     return previous[selected - 1] if selected else ''
 
 
+_REPAIR_PAIR = r'流程修复#?([1-9]\d{0,17})(?:和|跟|与|、)(?:流程修复)?#?([1-9]\d{0,17})'
+_RECENT_PAIR = r'(?:这|那)?两(?:项|个|种)(?:流程修复|修复|方案|改动)?'
+_PAIR_TEST = (r'(?:合起来|放在?一起|一起|组合起来|合并后?|合并起来)'
+              r'(?:试一下|试试|试一试|验证(?:一下)?|测试(?:一下)?|测一下|跑一遍|跑一次|看看效果)')
+
+
 def composition_trial(text, viewed):
-    if len(viewed) != 2:
-        return None
     request = re.sub(r'[\s，,]', '', text).rstrip('。！!')
-    if re.fullmatch(r'(?:请|帮我|那就|那)?(?:把|让)?(?:这|那)两(?:项|个|种)(?:修复|方案|改动)?'
-                    r'(?:合起来|放在一起|一起|组合起来|合并后)(?:试一下|试试|试一试|验证一下|测一下)吧?', request):
+    prefix = r'(?:那就|那)?(?:请)?(?:帮我)?'
+    explicit = re.fullmatch(prefix + r'(?:把|让)?' + _REPAIR_PAIR + _PAIR_TEST + '吧?', request)
+    if explicit:
+        return explicit.groups()
+    if len(viewed) == 2 and re.fullmatch(prefix + r'(?:(?:把|让)?' + _RECENT_PAIR + ')?' + _PAIR_TEST + '吧?', request):
         return tuple(viewed)
 
 
 def composition_query(text, viewed):
     question = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
-    match = re.fullmatch(r'流程修复#?([1-9]\d{0,17})(?:和|跟|、)(?:流程修复)?#?([1-9]\d{0,17})'
-                         r'(?:可以|能|能不能)(?:一起用|合并|一起试|组合)(?:吗)?', question)
+    ask = r'(?:可以|能不能|能|可不可以)(?:一起用|合并|一起试|组合|' + _PAIR_TEST + r')吗?'
+    match = re.fullmatch(_REPAIR_PAIR + ask, question)
     if match:
         return match.groups()
-    if len(viewed) == 2 and re.fullmatch(r'(?:这|那)两(?:项|个|种)(?:修复|方案|改动)?(?:能不能|能|可以)(?:合并|一起用|一起试|组合)吗?', question):
+    if len(viewed) == 2 and re.fullmatch(_RECENT_PAIR + ask, question):
         return tuple(viewed)
 
 
