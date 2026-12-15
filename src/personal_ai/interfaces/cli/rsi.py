@@ -476,6 +476,8 @@ def explanation_text(detail):
         lines.append('验证计划已保存，尚未生成草稿。')
         for case in (detail.get('validation_plan') or {}).get('validation_cases', []):
             lines.append('  • ' + ' '.join(case['condition'].split()))
+        if detail['execution'].get('generation_digest'):
+            lines.append('确认计划后，可以说“按这个计划生成方案”。')
         if not detail.get('replay_materials_digest') and detail.get('holdout_text_only'):
             lines.append('要检查其他情况，可以说“补一份类似的任务”。')
     if history := detail.get('feedback_history'):
@@ -632,6 +634,8 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
 def plan_request(text, viewed):
     if not viewed:
         return None
+    if re.fullmatch(r'先看看怎么(?:验收|验证)[，,]?先别生成方案[。！!]*', text.strip()):
+        return 'plan', None
     if re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:先|只|先只)?(?:做|出|给我|制定|生成|准备|列)(?:一份|一个|个|份|一下)?'
                     r'(?:验证|检查|验收)(?:计划|方案)(?:暂时|现在|先)?(?:(?:别|不要|不用)(?:改|修改|生成草稿|生成改法))?吧?',
                     re.sub(r'[\s，,]', '', text).rstrip('。！!')):
@@ -737,6 +741,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         number = viewed[0]
     if action in ('policy', 'ask', 'auto', 'record') and not number:
         return '有多项修订，请先查看其中一项，再确认这个技能的设置。'
+    if not number and action == 'generate':
+        return '请先查看一项已有验证计划的技能修订，再说“按这个计划生成方案”。'
     if not number and action == 'plan':
         return '请先查看一项技能修订，再说“只做验证计划”。'
     if not number and action == 'resume':
@@ -811,13 +817,21 @@ def manage_revision(request, project, viewed, call_api, choose):
         if result.get('state') == 'queued':
             return f'已安排试验。稍后可以说“查看技能修订{number}”。'
         return '请先核对修订进度，避免重复提交。'
-    if action in ('verify', 'plan'):
+    if action in ('verify', 'plan', 'generate'):
         planning = action == 'plan'
+        generating = action == 'generate'
         if planning and info.get('validation_plan'):
             return '这项修订已有验证计划，没有重复调用模型。请查看技能修订' + number + '。'
         if notice := (info.get('execution') or {}).get('interruption_notice'):
             return notice + f'可以说“查看技能修订{number}”。'
-        if info.get('execution') or info.get('published') or info.get('candidate_digest'):
+        execution = info.get('execution') or {}
+        if generating and not info.get('validation_plan'):
+            return '还没有验证计划。请先说“只做验证计划”。'
+        if generating and not execution.get('generation_digest'):
+            if execution.get('state') == 'planned' and (info.get('candidate_readiness') or {}).get('reason'):
+                return info['candidate_readiness']['notice'].translate(TERMINAL_CONTROLS)
+            return '这项建议已有处理记录或额度不足。请重新查看技能修订' + number + '，本次没有重复启动。'
+        if (execution and not generating) or info.get('published') or info.get('candidate_digest'):
             return '这项建议已有处理记录。请先查看技能修订' + number + '，本次没有重复启动。'
         budget = info['dispatch_budget']
         limit = budget['base_limit'] or 6
@@ -826,19 +840,26 @@ def manage_revision(request, project, viewed, call_api, choose):
             return '没有可用额度或原任务缺少模型记录。尚未启动修订。'
         feedback = ' '.join(info['feedback_history'][-1].translate(TERMINAL_CONTROLS).split())
         model = info['revision_model'].translate(TERMINAL_CONTROLS)
-        title = f'只为技能修订 #{number} 制定验证计划？' if planning else f'验证技能修订 #{number} 的建议？'
-        operation = '只制定验证计划' if planning else '生成方案并独立审查'
+        title = (f'只为技能修订 #{number} 制定验证计划？' if planning else
+                 f'按已保存计划生成技能修订 #{number} 的方案？' if generating else
+                 f'验证技能修订 #{number} 的建议？')
+        operation = '只制定验证计划' if planning else '按计划生成方案并独立审查' if generating else '生成方案并独立审查'
         details = [scope, '要求 · ' + feedback, f'原任务模型 {model}，本轮剩余上限 {remaining} 次。',
                    '将发送关联任务材料、历史反馈、技能包与验收要求。']
-        if not info.get('presentation_only') and not info.get('holdouts') and not info.get('holdout_window_closed'):
+        if not generating and not info.get('presentation_only') and not info.get('holdouts') and not info.get('holdout_window_closed'):
             details.append('如需正式盲评，请先退出并说“检查独立验证材料”。开始规划后本轮不能补交。')
         details.append('只制定检查标准，不生成草稿、不评测、不发布。' if planning else
+                       '按已保存计划生成并独立审查草稿，不启用新版本。' if generating else
                        '只生成和审查草稿，不运行实际任务对照，不启用新版本。')
         if choose(title, ['只保留建议', operation], details=tuple(details)) != 1:
             return '已保留建议，未启动修订。'
-        body = {'allow_model_revision': True, 'call_limit': limit, 'first_run_only': True}
+        body = {'allow_model_revision': True, 'call_limit': limit}
         if planning:
-            body['plan_only'] = True
+            body.update(plan_only=True, first_run_only=True)
+        elif not generating:
+            body['first_run_only'] = True
+        else:
+            body.update(plan_only=False, resume_digest=execution['generation_digest'])
         result = call_api(path + '/run', method='POST', body=body)
         if (result.get('execution') or {}).get('state') in ('queued', 'running'):
             return f'技能修订 #{number} 已安排。可以继续聊天，稍后问“查看技能修订{number}”。'

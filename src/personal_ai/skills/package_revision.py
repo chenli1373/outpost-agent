@@ -686,6 +686,8 @@ class PackageCandidates:
             execution = dict(control) if control else None
             if execution and (notice := interruption_notice(db, number, execution['state'], execution['error'])):
                 execution['interruption_notice'] = notice
+            if digest := self._generation_digest(db, number, control):
+                execution['generation_digest'] = digest
             if digest := self._resume_digest(db, number, control):
                 execution['resume_digest'] = digest
             frozen_budget = execution.pop('context_budget') if execution is not None else None
@@ -1360,6 +1362,24 @@ class PackageCandidates:
                 WHERE json_extract(inputs,'$.origin.task_id')=? ORDER BY id DESC''', (task_id,))]
         return [self.status(number) for number in numbers]
 
+    def _generation_digest(self, db, number, control):
+        if (not control or control['state'] != 'planned' or not control['authorized']
+                or not control['plan_only'] or control['error']):
+            return None
+        row = db.execute('SELECT inputs,candidate_digest FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
+        inputs = json.loads(row['inputs'])
+        budget = self.revision_budget(number, db=db)
+        if (not inputs.get('validation_plan') or row['candidate_digest'] or budget['used'] >= budget['total_limit']
+                or db.execute("SELECT 1 FROM skill_package_candidate_calls WHERE candidate=? AND stage='candidate'", (number,)).fetchone()
+                or self.candidate_readiness(number, db=db, inputs=inputs)['reason']):
+            return None
+        material = db.execute('SELECT digest FROM skill_package_replay_materials WHERE candidate=?', (number,)).fetchone()
+        frozen = self.frozen_holdouts(db, number)
+        snapshot = ['generate', number, control['epoch'], control['context_budget'], budget, inputs,
+                    material[0] if material else None, self._replay_cases(db, number),
+                    self.scenario_bindings(number, db=db), frozen['digest'] if frozen else None]
+        return sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
     def _resume_digest(self, db, number, control):
         if (not control or control['state'] != 'waiting' or control['authorized']
                 or control['error'] != 'service_interrupted'):
@@ -1391,9 +1411,15 @@ class PackageCandidates:
             if any((row['model_selection'], row['call_limit']) != (serialized, call_limit) for row in previous_controls):
                 raise StateConflict('同一修订周期的模型与总额度已冻结，追加反馈不能重置')
             row = db.execute('SELECT * FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
-            if resume_digest is not None and (first_run_only or not row or bool(row['plan_only']) != plan_only
-                    or self._resume_digest(db, number, row) != resume_digest):
-                raise StateConflict('这次修订的进度、授权或额度已变化，请重新查看后再决定。')
+            if resume_digest is not None:
+                expected = None
+                if row and not first_run_only:
+                    if row['state'] == 'planned' and not plan_only:
+                        expected = self._generation_digest(db, number, row)
+                    elif bool(row['plan_only']) == plan_only:
+                        expected = self._resume_digest(db, number, row)
+                if expected != resume_digest:
+                    raise StateConflict('这次修订的进度、授权或额度已变化，请重新查看后再决定。')
             if row is not None:
                 if first_run_only:
                     raise StateConflict('这项建议已处理或已暂停，本次没有重新启动。请重新查看进度。')
