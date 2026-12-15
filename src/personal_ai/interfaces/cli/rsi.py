@@ -154,6 +154,10 @@ def experience_text(entries):
     for entry in entries:
         status = '已有更新的要求' if entry['superseded'] else version_notice(entry['version'])
         lines.append(f"技能修订 #{entry['revision']} · {status}")
+        if reasons := entry.get('recheck'):
+            lines.append('  仅供参考 · ' + '、'.join(reasons) + '。再次使用前请重新验证。')
+        elif 'recheck' in entry:
+            lines.append('  原模型配置、技能版本记录和验收规则仍匹配。')
         note = entry.get('reflection')
         if note:
             lines.extend([f"  做法  {note['change']}", f"  适用范围  {note['scope']}", f"  留意  {note['risk']}"])

@@ -1,11 +1,34 @@
 """按项目从修订与审查记录读取经验，不复制材料，不自动启用旧方案。"""
 from hashlib import sha256
+import json
 
 from .reflection import saved_reflection
 from .versions import version_state
 
 
-def project_experience(store, project_key, *, limit=10):
+def applicability(row, model_matches):
+    reasons = []
+    if row['superseded_by']:
+        reasons.append('已有更新要求')
+    if row['removed_at'] or row['installation'] in (None, 'rejected'):
+        reasons.append('原技能不可用')
+    if (row['released'] or row['bound']) != row['active']:
+        reasons.append('项目使用的技能版本已变化')
+    if not row['rules'] or row['rules'] != row['current_rules']:
+        reasons.append('原验收规则无法匹配')
+    if not row['parent_digest'] or row['parent_digest'] != row['installed_digest']:
+        reasons.append('原技能内容记录无法匹配')
+    selection = json.loads(row['selection'] or 'null')
+    if not isinstance(selection, dict) or not selection.get('alias') or not model_matches:
+        reasons.append('缺少可核对的模型配置')
+    elif not model_matches(selection):
+        reasons.append('原模型配置已变化或不可用')
+    if row['script']:
+        reasons.append('运行脚本的依赖需另行核对')
+    return reasons
+
+
+def project_experience(store, project_key, *, limit=10, model_matches=None):
     project = sha256(project_key.encode()).hexdigest()
     with store.session() as db:
         db.execute('BEGIN')
@@ -13,9 +36,18 @@ def project_experience(store, project_key, *, limit=10):
                 json_extract(c.inputs,'$.revision_guidance_version') guidance,
                 json_extract(c.inputs,'$.origin.task_id') task,
                 json_extract(r.review,'$.verdict') verdict, p.created_at published_at,
-                l.superseded_by, e.evaluation, v.status test_status
+                json_extract(c.inputs,'$.model_selection') selection,
+                json_extract(c.inputs,'$.replay_conditions.tool_scope.skill_scripts') script,
+                json_extract(c.inputs,'$.rules_digest') rules, a.digest current_rules,
+                json_extract(c.inputs,'$.parent_digest') parent_digest, i.digest installed_digest,
+                json_extract(c.inputs,'$.bound_version') bound, p.version released, b.version active,
+                i.status installation, k.removed_at, l.superseded_by, e.evaluation, v.status test_status
             FROM skill_package_candidates c
             JOIN skill_package_revision_lineage l ON l.candidate=c.id
+            LEFT JOIN skill_installations i ON i.version=c.parent
+            LEFT JOIN skill_library k ON k.id=i.skill_id
+            LEFT JOIN skill_acceptance_rules a ON a.version=c.parent
+            LEFT JOIN installed_skill_bindings b ON b.skill_id=i.skill_id AND b.project_digest=json_extract(c.inputs,'$.project_digest')
             LEFT JOIN skill_package_releases p ON p.candidate=c.id
             LEFT JOIN skill_package_candidate_reviews r ON r.candidate=c.id AND r.digest=c.candidate_digest
             LEFT JOIN skill_package_comparisons e ON e.candidate=c.id AND e.digest=c.candidate_digest
@@ -37,6 +69,7 @@ def project_experience(store, project_key, *, limit=10):
                             'published_at': row['published_at'], 'superseded': bool(row['superseded_by']),
                             'evaluation': row['evaluation'], 'evaluation_status': row['test_status'],
                             'version': version_state(db, number), 'previous': previous,
+                            'recheck': applicability(row, model_matches),
                             **saved_reflection(db, row, inputs)})
         return entries
 

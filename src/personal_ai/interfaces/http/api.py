@@ -4791,7 +4791,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/rsi/experience')
     def rsi_experience(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')]):
         from ...rsi.experience import project_experience
-        return project_experience(store, project_key)
+
+        def model_matches(selection):
+            try:
+                frozen_catalog_alias(selection)
+            except StateConflict:
+                return False
+            return True
+
+        return project_experience(store, project_key, model_matches=model_matches)
 
     @app.get('/attention')
     async def attention(source: Literal['research', 'weekly'] | None = None):
