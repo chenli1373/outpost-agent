@@ -220,7 +220,7 @@ async def propose_runtime_classification(store, runtime, runner, task_id, scope,
     epoch = store.authorization_epoch(scope, model)
     if epoch is None or store.is_paused(scope):
         raise ClassificationAuthorizationChanged('任务分类需要有效的来源模型授权')
-    digest, prompt_input = runtime.classification_input(task_id, scope)
+    digest, prompt_input, generation = runtime.classification_input(task_id, scope, automatic=automatic)
     policy = store.skill_observation_policy(scope, project_digest=digest)
     if not policy['extract_enabled']:
         raise ClassificationAuthorizationChanged('请先开启该项目的模型提炼授权')
@@ -243,7 +243,9 @@ async def propose_runtime_classification(store, runtime, runner, task_id, scope,
                             (str(scope), model)).fetchone()
         if not source or source[0] != epoch or not current or tuple(current) != (1, 1, policy['extraction_epoch']):
             raise ClassificationAuthorizationChanged('任务分类授权已变化')
-        runtime.classification_input(task_id, scope, db=db)
+        _, _, current_generation = runtime.classification_input(task_id, scope, automatic=automatic, db=db)
+        if current_generation != generation:
+            raise ClassificationAuthorizationChanged('项目分类已经撤销')
 
     raw = await measured_call(store, runner, prompt, kind='runtime_classification', owner=task_id,
                               attempt=1, model=model, stage='Classification', authorize=lambda: None,

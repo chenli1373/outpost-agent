@@ -5680,10 +5680,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
             runtime = runtime_service.runtime
-            workflow, cutoff = runtime.workflow_state(project)
+            workflow, cutoff, epoch = runtime.workflow_state(project)
             if workflow in ('research', 'weekly'):
                 response['project_workflow'] = workflow
-                response['workflow_revision'] = runtime.workflow_revision(project, workflow, cutoff)
+                response['workflow_revision'] = runtime.workflow_revision(project, workflow, cutoff, epoch)
             elif workflow is None:
                 paths = {str(path) for path in sources.values()}
                 for proposal in runtime.pending_classifications():

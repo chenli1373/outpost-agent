@@ -323,6 +323,14 @@ class RuntimeStore:
             if 'evidence' not in reply_review_columns:
                 db.execute("ALTER TABLE runtime_reply_reviews ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'")
             classification_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_task_classifications)')}
+            if 'epoch' not in classification_columns:
+                db.execute('ALTER TABLE runtime_task_classifications ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0')
+                # 旧库已撤销的项目仅有编号边界，边界之前的建议保留为历史。
+                if any(row['name'] == 'project_digest' for row in db.execute('PRAGMA table_info(runtime_tasks)')):
+                    db.execute("""UPDATE runtime_task_classifications SET epoch=-1 WHERE task_id IN (
+                        SELECT t.id FROM runtime_tasks t JOIN settings s
+                          ON s.key='runtime_classification_cutoff:' || t.project_digest
+                        WHERE t.id<=CAST(s.value AS INTEGER))""")
             if 'automatic' not in classification_columns:
                 db.execute('ALTER TABLE runtime_task_classifications ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0')
             message_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_messages)')}
@@ -2085,10 +2093,12 @@ class RuntimeStore:
     @staticmethod
     def _workflow_state(db, project_digest):
         row = db.execute("""SELECT (SELECT value FROM settings WHERE key=?),
+                           coalesce((SELECT value FROM settings WHERE key=?),0),
                            coalesce((SELECT value FROM settings WHERE key=?),0)""",
                          ('runtime_project_workflow:' + project_digest,
-                          'runtime_classification_cutoff:' + project_digest)).fetchone()
-        return row[0], int(row[1])
+                          'runtime_classification_cutoff:' + project_digest,
+                          'runtime_classification_epoch:' + project_digest)).fetchone()
+        return row[0], int(row[1]), int(row[2])
 
     def workflow_state(self, project_digest):
         with self.store.session() as db:
@@ -2098,21 +2108,23 @@ class RuntimeStore:
         return self.workflow_state(project_digest)[0]
 
     @staticmethod
-    def workflow_revision(project_digest, workflow, cutoff):
-        return sha256(f'{project_digest}:{workflow}:{cutoff}'.encode()).hexdigest()
+    def workflow_revision(project_digest, workflow, cutoff, epoch):
+        return sha256(f'{project_digest}:{workflow}:{cutoff}:{epoch}'.encode()).hexdigest()
 
     def reset_workflow(self, project_digest, expected, revision):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            active, cutoff = self._workflow_state(db, project_digest)
-            if active != expected or revision != self.workflow_revision(project_digest, active, cutoff):
+            active, cutoff, epoch = self._workflow_state(db, project_digest)
+            if active != expected or revision != self.workflow_revision(project_digest, active, cutoff, epoch):
                 raise StateConflict('项目分类已变化，请重新查看')
-            # 旧任务和建议留作历史，只有撤销后新建的任务参与下一轮分类。
+            # 旧任务和建议留作历史，只有撤销后新建的任务参与下一轮自动分类。
             latest = db.execute("""SELECT max(coalesce((SELECT max(id) FROM runtime_tasks),0),
                                 coalesce((SELECT id FROM runtime_retired_ids WHERE kind='task'),0))""").fetchone()[0]
             db.execute('DELETE FROM settings WHERE key=?', ('runtime_project_workflow:' + project_digest,))
             db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
                        ('runtime_classification_cutoff:' + project_digest, str(latest)))
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
+                       ('runtime_classification_epoch:' + project_digest, str(epoch + 1)))
 
     def claim_classification(self, scopes):
         with self.store.session() as db:
@@ -2150,21 +2162,21 @@ class RuntimeStore:
                 return self.pending_classifications(db=connection)
         return [dict(row) for row in db.execute("""WITH latest AS (
             SELECT c.task_id,c.authorized_scope,c.candidate,c.automatic,t.project_digest,
-                   row_number() OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS rank,
-                   lead(c.candidate) OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS previous
+                   row_number() OVER (PARTITION BY t.project_digest ORDER BY c.automatic,c.task_id DESC) AS rank,
+                   lead(c.candidate) OVER (PARTITION BY t.project_digest ORDER BY c.automatic,c.task_id DESC) AS previous
             FROM runtime_task_classifications c JOIN runtime_tasks t ON t.id=c.task_id
-            WHERE t.id>coalesce((SELECT CAST(value AS INTEGER) FROM settings
-                    WHERE key='runtime_classification_cutoff:' || t.project_digest),0)
+            WHERE c.epoch=coalesce((SELECT CAST(value AS INTEGER) FROM settings
+                    WHERE key='runtime_classification_epoch:' || t.project_digest),0)
             AND c.confirmed IS NULL AND t.status='completed' AND t.session_deleted_at IS NULL
             AND t.session_archived=0 AND (t.observation_scope IS NULL OR t.observation_scope=c.authorized_scope)
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
         ) SELECT task_id,authorized_scope,candidate,project_digest FROM latest
           WHERE rank=1 AND (NOT automatic OR candidate=previous) ORDER BY task_id""")]
 
-    def classification_input(self, task_id, scope, *, db=None):
+    def classification_input(self, task_id, scope, *, automatic=True, db=None):
         if db is None:
             with self.store.session() as connection:
-                return self.classification_input(task_id, scope, db=connection)
+                return self.classification_input(task_id, scope, automatic=automatic, db=connection)
         task = db.execute("""SELECT project_digest,status,skill_scope,session_deleted_at,session_archived,
                              observation_scope FROM runtime_tasks WHERE id=?""", (task_id,)).fetchone()
         if task is None:
@@ -2178,8 +2190,8 @@ class RuntimeStore:
             raise StateConflict('仅对已完成且尚无任务类型的项目任务提议分类')
         if not self.store.observation_enabled(db, scope, digest):
             raise StateConflict('项目已关闭观察')
-        workflow, cutoff = self._workflow_state(db, digest)
-        if task_id <= cutoff:
+        workflow, cutoff, epoch = self._workflow_state(db, digest)
+        if automatic and task_id <= cutoff:
             raise StateConflict('已撤销项目分类，请使用新任务')
         if workflow is not None:
             raise StateConflict('项目已有确认的任务类型')
@@ -2189,7 +2201,7 @@ class RuntimeStore:
             raise StateConflict('项目已有待确认的任务分类')
         prompt = db.execute("""SELECT m.content FROM runtime_messages m JOIN runtime_sessions s ON s.id=m.session_id
                               WHERE s.task_id=? AND m.role='user' ORDER BY m.id LIMIT 1""", (task_id,)).fetchone()[0]
-        return digest, prompt
+        return digest, prompt, epoch
 
     def latest_classification_stop(self, project_digest):
         with self.store.session() as db:
@@ -2209,9 +2221,9 @@ class RuntimeStore:
             db.execute('BEGIN IMMEDIATE')
             if authorize:
                 authorize(db)
-            self.classification_input(task_id, scope, db=db)
-            db.execute('''INSERT INTO runtime_task_classifications(task_id,authorized_scope,candidate,automatic)
-                          VALUES (?,?,?,?)''', (task_id, str(scope), candidate, automatic))
+            _, _, epoch = self.classification_input(task_id, scope, automatic=automatic, db=db)
+            db.execute('''INSERT INTO runtime_task_classifications(task_id,authorized_scope,candidate,automatic,epoch)
+                          VALUES (?,?,?,?,?)''', (task_id, str(scope), candidate, automatic, epoch))
             ready = any(row['task_id'] == task_id for row in self.pending_classifications(db=db))
         return {'task_id': task_id, 'candidate': candidate,
                 'status': 'awaiting_confirmation' if ready else 'observing'}
