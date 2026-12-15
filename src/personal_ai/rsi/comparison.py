@@ -42,7 +42,40 @@ def sample_metrics(payload, usage):
             values = [call.get(metric) for call in calls]
             totals[metric] = None if None in values else round(sum(values), 3)
         summary[side] = totals
+    if usage.get('calls'):
+        stages = stage_costs(payload['cases'], usage['calls'])
+        if stages:
+            summary['stages'] = stages
     return summary
+
+
+def stage_costs(cases, calls):
+    groups = {}
+    for row in calls:
+        index = row['attempt']
+        if not index:
+            continue
+        if (row['stage'] not in ('Execution', 'Review') or row['tokens_partial'] or row['tokens'] is None
+                or row['elapsed_seconds'] is None or index < 1 or index > len(cases)):
+            return None
+        side = cases[index - 1]['mapping'].get(row['arm'])
+        if not side:
+            return None
+        group = groups.setdefault((side, row['stage'], index), [])
+        group.append(row)
+    results = {}
+    for side in ('baseline', 'candidate'):
+        results[side] = {}
+        for stage in ('Execution', 'Review'):
+            costs = []
+            for index in range(1, len(cases)+1):
+                rows = groups.get((side, stage, index))
+                if not rows:
+                    return None
+                costs.append(dict(attempted_dispatches=len(rows), tokens=sum(r['tokens'] for r in rows),
+                                  elapsed_call_seconds=round(sum(r['elapsed_seconds'] for r in rows), 3)))
+            results[side][stage] = costs
+    return results
 
 
 def sample_conditions(payload):
@@ -203,8 +236,15 @@ def assess_objectives(results, trials):
 def complementary_rounds(first, second, first_id):
     """两轮各有可测优势时，才值得用最后一轮试验组合。"""
     if (not first or first.get('round') != 1 or second.get('round') != 2
-            or second.get('peer_costs', {}).get(first_id) != 'tradeoff'
-            or not all(item.get('verified_review') and item.get('cost_frontier') for item in (first, second))):
+            or first_id not in second.get('peer_costs', {})
+            or not all(item.get('verified_review') for item in (first, second))):
+        return False
+    if all('stages' in item['metrics'] for item in (first, second)):
+        left, right = (item['metrics']['stages']['candidate']['Execution'] for item in (first, second))
+        outcomes = {cost_relation(a,b) for a,b in zip(left,right,strict=True)}
+        if {'higher', 'lower'} <= outcomes:
+            return True
+    if second['peer_costs'][first_id] != 'tradeoff' or not first.get('cost_frontier') or not second.get('cost_frontier'):
         return False
     a, b = (item['metrics']['candidate'] for item in (first, second))
     return (a['tokens'] - b['tokens']) * (a['elapsed_call_seconds'] - b['elapsed_call_seconds']) < 0

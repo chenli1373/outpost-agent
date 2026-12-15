@@ -110,6 +110,8 @@ def comparison_text(detail):
               'no_demonstrated_improvement': '两种方法都通过了审查，暂未证明质量有提升。',
               'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
     results = detail.get('comparison_assessments', {})
+    if any('stages' in item.get('metrics', {}) for item in results.values()):
+        lines.append('总消耗包括生成和审核。生成耗时单列，日常速度还需实际观察。')
     outcomes = {'improved': '之前没通过的样稿这次通过了，其余样稿也都通过了。',
                 'partial': '部分样稿有改善，仍有样稿未通过。',
                 'regressed': '有原本通过的样稿被退回，先核对退化原因。',
@@ -195,8 +197,12 @@ def comparison_text(detail):
             continue
         changes = {'improved': '原方法被退回，新方法通过', 'regressed': '原方法通过，新方法被退回',
                    'both_passed': '两种方法都通过', 'both_failed': '两种方法都被退回', 'unknown': '依据不足，暂时无法判断'}
-        for case in result['metrics'].get('cases', []):
+        for index, case in enumerate(result['metrics'].get('cases', [])):
             lines.append(f"  {case['name'].translate(TERMINAL_CONTROLS)} · {changes[case['change']]}")
+            if stages := result['metrics'].get('stages'):
+                for stage, name in [('Execution', '生成'), ('Review', '审核')]:
+                    cost = stages['candidate'][stage][index]
+                    lines.append(f"    新方法{name} · {cost['tokens']:,} Token · {cost['elapsed_call_seconds']:.3f} 秒")
             for side, label in [('baseline', '原方法'), ('candidate', '新方法')]:
                 if reason := case.get('reasons', {}).get(side):
                     status = '缺少依据' if reason['verdict'] == 'missing_evidence' else '退回原因'
@@ -234,6 +240,14 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    if verdict in ('revise', 'clarify'):
+        from ...domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
+        from .terminal import TERMINAL_CONTROLS
+        if verdict == 'revise' and detail.get('candidate_rounds_used', 0) >= SKILL_REPAIR_MAX_ROUNDS:
+            lines.append('本次改进已达到轮次上限，最后的方案没有采用。增加调用额度也不会重开一轮。')
+        for finding in detail['review'].get('findings', ()):
+            if isinstance(finding, str):
+                lines.append('  审查意见 · ' + ' '.join(finding.translate(TERMINAL_CONTROLS).split()))
     execution = detail.get('execution') or {}
     if notice := execution.get('interruption_notice'):
         lines.append(notice)

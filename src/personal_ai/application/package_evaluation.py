@@ -513,7 +513,9 @@ class PackageComparisons:
                         assessment['case_count'] = len(reviews)
                         if include_metrics:
                             from ..rsi.comparison import sample_metrics, sample_conditions
-                            usage = self.store.usage(db, 'evaluation', link['evaluation'], reveal=False,
+                            usage = self.store.usage(db, 'evaluation', link['evaluation'],
+                                                     reveal=(payload.get('manifest', {}).get('real_holdouts') is False
+                                                             and not request.get('include_holdouts')),
                                                      resumed_from=payload.get('resumed_from'))
                             if metrics := sample_metrics(payload, usage):
                                 assessment['metrics'] = metrics
@@ -888,7 +890,7 @@ class PackageComparisons:
                     raise StateConflict('需要先在同一组样稿上比较两种通过审核的做法。')
                 first = results.get(str(prior['evaluation']))
                 if not complementary_rounds(first, result, str(prior['evaluation'])):
-                    raise StateConflict('还没有证据表明一种更快、另一种更省用量。先保留现有方案，不再花费额度。')
+                    raise StateConflict('还没有证据表明两种做法各有优势。先保留现有方案，不再花费额度。')
                 original = json.loads(self.evaluations.read(db, prior['evaluation'])['payload'])
                 if (_digest(original) != prior['payload_digest'] or
                         first['metrics']['candidate'] != json.loads(prior['metrics'])):
