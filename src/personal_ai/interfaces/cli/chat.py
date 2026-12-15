@@ -431,6 +431,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     installation_receipts = {}
     viewed_versions = {}
     viewed_revisions = []
+    viewed_feedback = []
     viewed_repairs = []
     viewed_review = None
     suggested_handoffs = set()
@@ -2418,6 +2419,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
+                previous_feedback, viewed_feedback = viewed_feedback, []
                 previous_repairs, viewed_repairs = viewed_repairs, []
                 previous_review, viewed_review = viewed_review, None
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
@@ -2501,7 +2503,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看流程修复，请稍后重试。')
                         continue
-                    if numbers := explanation_query(prompt, previous_revisions):
+                    from .rsi import weekly_selection
+                    selected_feedback = weekly_selection(prompt, previous_feedback, permission_menu)
+                    if selected_feedback == []:
+                        viewed_feedback, viewed_revisions = previous_feedback, previous_revisions
+                        print('已返回，仍可说“看看第一条”。')
+                        continue
+                    if numbers := selected_feedback or explanation_query(prompt, previous_revisions):
                         if len(numbers) > 1:
                             print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
                             continue
@@ -2549,7 +2557,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         continue
                                     params = {'project_key': active_project, 'period': 'week' if query == 'week' else 'recent'}
                                     report = call_api('/rsi/week?' + urlencode(params))
-                                    viewed_revisions = [str(item['latest']) for item in report['items']]
+                                    viewed_feedback = report['items']
+                                    viewed_revisions = [str(item['latest']) for item in viewed_feedback]
                                     print(weekly_text(report).translate(_TERMINAL_CONTROLS))
                                     continue
                                 if query == 'experience':

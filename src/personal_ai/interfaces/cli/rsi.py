@@ -70,6 +70,31 @@ def version_query(text):
                              r'还是用原来的吗|还在用旧版吗|以后都会用新版吗)(?:呢)?', text))
 
 
+def weekly_selection(text, items, choose):
+    """只在刚展示的反馈列表内选择，返回空列表表示取消或超出范围。"""
+    if not items:
+        return None
+    request = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    match = re.fullmatch(r'(?:帮我)?(?:看看|看一下|查看|说说)?第([一二三四五六七八九]|[1-9]\d?)(?:条|项|组|个)(?:反馈|建议)?(?:的)?(?:详情|进度|怎么样了|改了吗)?', request)
+    if match:
+        value = match[1]
+        index = int(value) if value.isdigit() else '一二三四五六七八九'.index(value) + 1
+        if index <= len(items):
+            return [str(items[index - 1]['latest'])]
+    elif not (re.fullmatch(r'(?:这些|这个|这条|那条|那)?(?:反馈|建议)?(?:进度怎么样了?|改了吗|处理了吗|看看详情|查看详情|处理得怎么样了?)', request)
+              or (len(items) > 1 and explanation_query(text, [str(item['latest']) for item in items]) == [str(item['latest']) for item in items])):
+        return None
+    elif len(items) == 1:
+        return [str(items[0]['latest'])]
+    from .terminal import TERMINAL_CONTROLS
+    labels = ['返回']
+    for item in items:
+        summary = ' '.join((item.get('feedback') or '反馈内容待核对').split())[:48]
+        labels.append(f"{summary} · 修订 #{item['latest']}".translate(TERMINAL_CONTROLS))
+    selected = choose('想看哪条反馈的进度？', labels)
+    return [str(items[selected - 1]['latest'])] if selected else []
+
+
 def explanation_query(text, previous):
     if previous and (version_query(text) or release_query(text) or trial_usage_query(text)):
         return previous
@@ -240,6 +265,8 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    if history := detail.get('feedback_history'):
+        lines.append('原始要求  ' + ' '.join(str(history[-1]).split()))
     if verdict in ('revise', 'clarify'):
         from ...domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
         from .terminal import TERMINAL_CONTROLS

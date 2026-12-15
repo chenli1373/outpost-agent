@@ -73,12 +73,12 @@ def weekly_text(report):
              f"记录了 {report['total']} 条反馈，归为 {report['groups']} 组。发布了 {report['releases']} 个版本。"]
     if report['repeats']:
         lines.append(f"有 {report['repeats']} 组反馈在不同任务中重复出现。")
-        for item in report['items']:
+        for index, item in enumerate(report['items'], 1):
             text = ' '.join((item['feedback'] or '').split())
-            lines.append(f"  {item['tasks']} 个任务 · {text}（技能修订 #{item['latest']}）")
+            lines.append(f"  {index}. {item['tasks']} 个任务 · {text}（技能修订 #{item['latest']}）")
             if item.get('progress'):
                 lines.append('    最近一次反馈 · ' + item['progress'])
-        lines.append(f"想看详情，可以说“查看技能修订{report['items'][0]['latest']}”。")
+        lines.append('想看详情，可以说“看看第一条”或“进度怎么样了”。')
     else:
         lines.append('暂未发现跨任务重复的相同反馈。')
     lines.append('只统计有时间记录的反馈。同一技能版本和验收规则下，按相同原文归组。')
