@@ -2436,6 +2436,21 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
+                    from .rsi import trial_request, try_round
+                    if previous_revisions and (trial := trial_request(prompt)):
+                        viewed_revisions = previous_revisions
+                        try:
+                            submitted_id = try_round(trial, active_project, previous_revisions, call_api, permission_menu)
+                        except _LOOKUP_ERRORS as error:
+                            detail = http_error_detail(error) if isinstance(error, HTTPError) and error.code == 409 else None
+                            print_error((detail if isinstance(detail, str) else
+                                         '试用结果未确认，请先用 /resume 查看任务，避免重复提交。').translate(_TERMINAL_CONTROLS))
+                            continue
+                        if submitted_id is None:
+                            continue
+                        task_id, opened_history, viewed_revisions = submitted_id, False, []
+                        print(f'已提交第 {trial[0]} 轮方案的单次试用，任务 #{task_id}。')
+                        break
                     if repair_number := repair_query(prompt):
                         try:
                             print(repair_text(call_api('/repairs/' + repair_number)))

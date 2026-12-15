@@ -480,3 +480,33 @@ def ask_feedback(ask, read=input):
     if index == len(choices):
         return custom or None
     return '以后处理同类任务时，' + choices[index][1] + '。' + (' 补充要求：' + custom if custom else '')
+
+
+def trial_request(text):
+    match = re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:先|再)?(?:用|拿|按|试试|试用|试一下)\s*第\s*([一二三123])\s*'
+                         r'(?:种|个|轮|版)(?:的)?(?:方案|做法|方法)?(?:来)?(?:试试看|试一下|试一次|试试|试用一次|试用|试)?'
+                         r'(?:吧)?(?:\s*[：:，,\n]\s*(.*))?', text.strip(), re.S)
+    if match:
+        return '一二三123'.index(match[1]) % 3 + 1, (match[2] or '').strip()
+
+
+def try_round(request, project, viewed, call_api, choose):
+    from .terminal import TERMINAL_CONTROLS
+    attempt, prompt = request
+    if not project or len(viewed) != 1:
+        print('请在原项目里先查看一项技能修订，再选择想试的方案。')
+        return
+    if not prompt or prompt.startswith('/'):
+        print(f'请带上新材料，例如“用第{attempt}种试一下：帮我整理这段文字……”')
+        return
+    path = f'/skill-library/revisions/{viewed[0]}/try-once'
+    body = {'attempt': attempt, 'project_key': project, 'prompt': prompt}
+    preview = call_api(path, method='POST', body=body)
+    details = (f'项目 {project} · 技能修订 #{viewed[0]}', preview['change'],
+               f"用 {preview['model']} 处理新文字，最多调用一次，不使用工具。",
+               '会新开一次试用，不会发布或改变项目默认版本。')
+    if choose(f'用第 {attempt} 轮方案试一次？', ['暂不试用', '只试这一次'],
+              details=tuple(line.translate(TERMINAL_CONTROLS) for line in details)) != 1:
+        print('已取消，没有提交试用。')
+        return
+    return call_api(path, method='POST', body=dict(body, confirmation=preview['confirmation']))['task_id']

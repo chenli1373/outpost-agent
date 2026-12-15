@@ -233,6 +233,14 @@ class InstalledSkillRevisionBudget(BaseModel):
     total_limit: int = Field(gt=0, le=2**63 - 1, strict=True)
 
 
+class SkillRoundTrial(BaseModel):
+    model_config = {'extra': 'forbid'}
+    project_key: str = Field(max_length=512, pattern=r'\S')
+    prompt: str = Field(max_length=100_000, pattern=r'\S')
+    attempt: int = Field(strict=True, gt=0, le=2**63 - 1)
+    confirmation: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+
+
 class AlternativeRequest(BaseModel):
     model_config = {'extra': 'forbid'}
     evaluation: int = Field(gt=0, strict=True)
@@ -3017,6 +3025,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
+            return await submit_runtime_task(request, inbox)
+
+        async def submit_runtime_task(request, inbox, *, record_trial=None):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -3171,6 +3182,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 submit_kwargs['record_input'] = proactive.link_input(request.work_link)
+            if record_trial is not None:
+                submit_kwargs['record_input'] = record_trial
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             if managed_runtime and request.approval_review:
                 runtime_service.approval_reviewer.bind(handle, request)
@@ -3178,6 +3191,34 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'status': runtime_service.status(handle.task_id)['status'],
                     **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
                     **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
+
+        @app.post('/skill-library/revisions/{number}/try-once')
+        async def try_skill_round(number: int, request: SkillRoundTrial, inbox: Inbox):
+            if not managed_runtime:
+                raise StateConflict('当前服务不支持单次试用。')
+            preview = await asyncio.to_thread(package_comparisons.trial_preview, number, request.attempt,
+                                              request.project_key, request.prompt)
+            selection = preview['selection']
+            alias = frozen_catalog_alias(selection)
+            if request.confirmation is None:
+                return {'change': preview['change'], 'model': selected_model_id(selection),
+                        'confirmation': preview['confirmation']}
+            if request.confirmation != preview['confirmation']:
+                raise StateConflict('这次试用的材料、方案或授权已变化，请重新确认。')
+
+            def record_trial(db, task_id, session_id, message_id):
+                current = package_comparisons.trial_preview(number, request.attempt, request.project_key,
+                                                            request.prompt, db=db)
+                if current['confirmation'] != request.confirmation:
+                    raise StateConflict('这次试用已提交或条件有变化，请先查看任务记录。')
+                db.execute('INSERT INTO skill_round_trials VALUES (?,?,?,?)',
+                           (request.confirmation, number, request.attempt, task_id))
+
+            return await submit_runtime_task(RuntimeTaskRequest(
+                prompt=request.prompt, project_key=request.project_key, skill_scope='installed',
+                skill_version=preview['version'], skill_trial=True, skill_trial_criteria='核对新材料与这轮修改要求。',
+                model_alias=alias, reference_configuration=selection['configuration'], model_call_limit=1,
+                tool_call_limit=0, tool_proposal_limit=0, notify_completion=False), inbox, record_trial=record_trial)
 
         @app.get('/runtime/tasks/{task_id}/skill-management')
         async def skill_management_requests(task_id: int):

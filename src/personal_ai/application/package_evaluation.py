@@ -39,6 +39,10 @@ class PackageComparisons:
                 digest TEXT NOT NULL, evaluation INTEGER NOT NULL REFERENCES evaluations(id),
                 request_digest TEXT NOT NULL, PRIMARY KEY(candidate,digest))''')
 
+            db.execute('''CREATE TABLE IF NOT EXISTS skill_round_trials (
+                confirmation TEXT PRIMARY KEY, candidate INTEGER NOT NULL, attempt INTEGER NOT NULL,
+                task_id INTEGER NOT NULL UNIQUE)''')
+
     def freeze_holdouts(self, number, cases):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -751,6 +755,62 @@ class PackageComparisons:
                 (project_digest,skill_id,previous_version,version,action) VALUES (?,?,?,?,'publish')''',
                        (inputs['project_digest'], parent['skill_id'], row['parent'], version))
             return dict(db.execute('SELECT * FROM skill_package_releases WHERE candidate=?', (number,)).fetchone())
+
+    def trial_preview(self, number, attempt, project, prompt, *, db=None):
+        """只复用已有的受审试用包。确认时重新读取同一轮的权威记录。"""
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
+            row, inputs, _ = self.candidates._baseline(db, number)
+            if inputs['project_digest'] != sha256(project.encode()).hexdigest():
+                raise StateConflict('这次修改属于另一个项目，请先切换项目。')
+            control = db.execute('SELECT state,authorized,epoch FROM skill_package_revision_controls WHERE candidate=?',
+                                 (number,)).fetchone()
+            if (not control or not control['authorized'] or control['state'] != 'reviewed'
+                    or not inputs.get('presentation_only') or not inputs.get('model_selection')
+                    or inputs['replay_conditions']['tool_scope'].get('skill_scripts')
+                    or db.execute('SELECT 1 FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()
+                    or self.candidates.frozen_holdouts(db, number) is not None):
+                raise StateConflict('目前只能单次试用仍获授权、未发布的文字呈现方案。')
+            digest = row['candidate_digest']
+            if attempt != row['candidate_attempt']:
+                history = db.execute('''SELECT h.digest,a.evaluation,a.payload_digest
+                    FROM skill_package_candidate_history h JOIN skill_package_alternatives a USING(candidate,attempt)
+                    WHERE h.candidate=? AND h.attempt=?''', (number, attempt)).fetchone()
+                if not history:
+                    raise StateConflict('没有找到这一轮通过检查的备选方案，请先查看对照结果。')
+                digest = history['digest']
+            trial = db.execute('''SELECT t.version,c.evaluation FROM skill_package_trial_versions t
+                JOIN skill_package_comparisons c USING(candidate,digest) WHERE t.candidate=? AND t.digest=?''',
+                (number, digest)).fetchone()
+            if not trial:
+                raise StateConflict('这一轮缺少试用版本或对照记录。')
+            eid = trial['evaluation']
+            result = self.assessments(number, db=db, include_metrics=True).get(str(eid), {})
+            if (result.get('round') != attempt or result.get('sample_choice') not in
+                    ('improved', 'lower', 'higher', 'tradeoff', 'equal') or result['case_count'] < 2):
+                raise StateConflict('这一轮还没有通过原任务和相近任务的完整检查。')
+            payload = json.loads(self.evaluations.read(db, eid)['payload'])
+            if attempt != row['candidate_attempt'] and (eid != history['evaluation'] or _digest(payload) != history['payload_digest']):
+                raise StateConflict('之前的对照记录已变化，请重新核对。')
+            library = self.candidates.library
+            item = library._detail(db, trial['version'])
+            origin = item['source']
+            if (item['status'] != 'pending' or item['removed_at'] or item['digest'] != digest
+                    or origin.get('kind') != 'rsi_candidate' or origin.get('revision') != number
+                    or origin.get('parent') != row['parent'] or origin.get('project_digest') != inputs['project_digest']
+                    or origin.get('rules_digest') != inputs['rules_digest']
+                    or origin.get('plan_digest') != _digest(inputs['validation_plan'])
+                    or (item.get('acceptance_rules') or {}).get('digest') != inputs['rules_digest']):
+                raise StateConflict('试用版本或验收要求已变化，请先核对。')
+            library._snapshot(db, trial['version'], digest)
+            selection = inputs['model_selection']
+            generation = db.execute('SELECT count(*) FROM skill_round_trials WHERE candidate=? AND attempt=?',
+                                    (number, attempt)).fetchone()[0]
+            stamp = _digest([generation, number, attempt, project, prompt, digest, trial['version'], selection,
+                             row['candidate_digest'], control['epoch'], eid, _digest(payload)])
+            return {'version': trial['version'], 'selection': selection, 'confirmation': stamp,
+                    'change': result.get('change') or '沿用这一轮的做法'}
 
     def alternative(self, number, evaluation, scope, model, *, objective, confirmation=None):
         """预览与确认使用同一份冻结依据，在事务中复核后排队。"""
