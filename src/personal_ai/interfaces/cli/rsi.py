@@ -356,6 +356,52 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
     return viewed
 
 
+def policy_request(text, viewed):
+    if not viewed:
+        return None
+    text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    if re.fullmatch(r'(?:这个技能|它)?(?:以后|现在)?(?:会自动改吗|会自己改吗|会自动生效吗|能自动更新吗|改之前会问我吗|会自动换版本吗)[?？]?', text):
+        return 'policy', None
+    if re.fullmatch(r'(?:这个技能)?(?:以后)?(?:改之前先问我|改动前先问我|别再自动改了|不要自动改|每次都先问我|关闭自动更新)(?:吧)?', text):
+        return 'ask', None
+    if re.fullmatch(r'(?:这个技能)?(?:以后)?(?:格式|排版|格式和排版)(?:调整|修改|改动)?(?:可以自动改|你自己改|不用再问我|可以自动生效)(?:吧)?', text):
+        return 'auto', None
+    return None
+
+
+def manage_policy(action, project, info, call_api, choose):
+    from urllib.parse import quote, urlencode
+    from .terminal import TERMINAL_CONTROLS
+
+    base = '/skill-library/' + quote(info['parent'], safe='')
+    skill = call_api(base)
+    if skill['category'] != 'personal':
+        return '这项设置只适用于个人技能。当前没有更改。'
+    route = base + '/auto-revision-policy'
+    policy = call_api(route + '?' + urlencode({'project_key':project}))
+    if (policy['skill_id'] != skill['skill_id'] or policy['project_digest'] != info['project_digest']
+            or policy['scope'] != 'presentation_only'):
+        return '技能或项目设置已变化，请重新查看修订。当前没有更改。'
+    name = ' '.join(f"项目 {project} · 技能 {skill['alias']}".translate(TERMINAL_CONTROLS).split())
+    enabled = policy['enabled']
+    current = ('仅呈现方式的调整通过规定检查后，可以自动生效。' if enabled else
+               '没有允许自动发布呈现调整。即使检查通过，也会保留当前版本。')
+    if action == 'policy' or enabled == (action == 'auto'):
+        return name + '\n' + current + '这项设置不影响模型调用、程序修改和工具权限。'
+    allow = action == 'auto'
+    title = '允许通过检查的格式调整自动生效？' if allow else '关闭这个技能的自动发布？'
+    label = '允许自动生效' if allow else '关闭自动发布'
+    if choose(title, ['保持现状', label], details=(name, current,
+              '只对本项目的这个个人技能生效，后续版本也沿用。',
+              '包括仍在验证的改进。不会回退已发布版本，也不会启动新的任务。')) != 1:
+        return '已保留原设置。'
+    updated = call_api(route, method='PUT', body={'project_key':project, 'enabled':allow,
+                                                 'expected_revision':policy['revision']})
+    if updated['enabled'] != allow:
+        return '暂时无法确认设置，请重新查看。'
+    return name + ('\n已允许通过检查的呈现调整自动生效。' if allow else '\n已关闭自动发布。当前版本保持不变。')
+
+
 def manage_revision(request, project, viewed, call_api, choose):
     from hashlib import sha256
     from urllib.parse import urlencode
@@ -366,6 +412,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
     if not number and len(viewed) == 1:
         number = viewed[0]
+    if action in ('policy', 'ask', 'auto') and not number:
+        return '有多项修订，请先查看其中一项，再确认这个技能的设置。'
     if not number and action == 'combine':
         return '请先查看一项技能修订，再告诉我要合并哪两种做法。'
     if not number and action in ('tokens', 'time'):
@@ -392,6 +440,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
+    if action in ('policy', 'ask', 'auto'):
+        return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
     if action in ('tokens', 'time', 'combine'):
         evaluations = [key for key, value in info.get('comparison_assessments', {}).items()
