@@ -2448,7 +2448,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             continue
                         if submitted_id is None:
                             continue
-                        task_id, opened_history, viewed_revisions = submitted_id, False, []
+                        task_id, opened_history = submitted_id, False
                         print(f'已提交第 {trial[0]} 轮方案的单次试用，任务 #{task_id}。')
                         break
                     if repair_number := repair_query(prompt):

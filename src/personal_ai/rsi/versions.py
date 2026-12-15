@@ -25,17 +25,31 @@ def version_state(db, number):
             return {'state': 'rolled_back'}
         return {'state': 'replaced'}
     binding = 'original' if row['active'] == row['parent'] else 'other' if row['active'] else 'none'
-    if row['trial']:
-        counts = dict(db.execute("""SELECT status,count(*) FROM runtime_tasks WHERE project_digest=?
-            AND skill_version=? AND skill_scope='installed' GROUP BY status""", (row['project'], row['trial'])))
-        return {'state': 'trial', 'completed_tasks': counts.get('completed', 0),
-                'failed_tasks': counts.get('failed', 0), 'binding': binding}
-    return {'state': 'unpublished', 'binding': binding}
+    info = {'state': 'unpublished', 'binding': binding}
+    trials = db.execute("""SELECT coalesce(h.attempt,c.candidate_attempt) attempt,t.version,
+            count(r.id) total, count(CASE WHEN r.status='completed' THEN 1 END) completed,
+            count(CASE WHEN r.status='failed' THEN 1 END) failed
+        FROM skill_package_candidates c JOIN skill_package_trial_versions t ON t.candidate=c.id
+        LEFT JOIN skill_package_candidate_history h ON h.candidate=c.id AND t.digest=h.digest
+        LEFT JOIN runtime_tasks r ON r.project_digest=? AND r.skill_version=t.version AND r.skill_scope='installed'
+            AND EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=r.id AND e.type='skill_trial_authorized'
+                AND json_extract(e.detail,'$.version')=t.version AND json_extract(e.detail,'$.digest')=t.digest)
+        WHERE c.id=? AND (h.attempt IS NOT NULL OR t.digest=c.candidate_digest)
+        GROUP BY t.version ORDER BY attempt""", (row['project'], number))
+    for trial in trials:
+        if trial['version'] == row['trial']:
+            info.update(state='trial', completed_tasks=trial['completed'], failed_tasks=trial['failed'],
+                        attempt=trial['attempt'])
+        elif trial['total']:
+            info.setdefault('previous_trials', []).append({'attempt': trial['attempt'], 'total': trial['total'],
+                'completed': trial['completed'], 'failed': trial['failed']})
+    return info
 
 
 def version_answer(detail):
     info = detail.get('version_state') or {'state': 'unknown'}
-    lines = [f"技能修订 #{detail['id']} · " + version_notice(info) + '。']
+    current = f"第 {info['attempt']} 轮 · " if info.get('attempt') else ''
+    lines = [f"技能修订 #{detail['id']} · " + current + version_notice(info) + '。']
     binding = {'original': '这个项目仍在用修改前的版本。', 'other': '这个项目正在用另一版。',
                'none': '这个项目目前没有指定这项技能的默认版本。'}
     if info.get('binding') in binding:
@@ -43,6 +57,9 @@ def version_answer(detail):
     if info['state'] == 'trial':
         if info.get('failed_tasks'):
             lines.append(f"另有 {info['failed_tasks']} 次试用未能完成。")
+    for previous in info.get('previous_trials', []):
+        lines.append(f"第 {previous['attempt']} 轮 · 共试用 {previous['total']} 次，完成 {previous['completed']} 次，失败 {previous['failed']} 次。")
+    if info['state'] == 'trial' or info.get('previous_trials'):
         lines.append('试用完成只表示任务跑完了，不代表通过验收。试用不会改变日常使用的版本。')
     if detail.get('status') == 'superseded':
         lines.append('这次修改之后，你又提出了新的要求。')
