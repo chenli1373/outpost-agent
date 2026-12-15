@@ -109,7 +109,10 @@ class ProjectMemory:
         frozen_ids = json.loads(task.get('preference_ids') or '[]')
         source = task.get('observation_scope') or str(inbox)
         scope = self.memory.project_scope(source, task.get('project_digest'))
-        if task.get('project_digest') and task.get('skill_scope') in (None, 'installed'):
+        original = task.get('project_preference_source')
+        if original is not None and original != source:
+            shared = False
+        elif task.get('project_digest') and (original is not None or task.get('skill_scope') in (None, 'installed')):
             configuration = (task.get('model_selection') or {}).get('configuration')
             shared = self.sharing_policy(source, task['project_digest'], identity, configuration)['enabled']
         else:

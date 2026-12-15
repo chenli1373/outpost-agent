@@ -358,6 +358,20 @@ class RuntimeStore:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN classification_attempted INTEGER NOT NULL DEFAULT 0')
             if 'preference_ids' not in columns:
                 db.execute("ALTER TABLE runtime_tasks ADD COLUMN preference_ids TEXT NOT NULL DEFAULT '[]'")
+            if 'project_preference_source' not in columns:
+                # 分类会改写 observation_scope。项目偏好仍须按任务创建时的来源复核。
+                db.execute('ALTER TABLE runtime_tasks ADD COLUMN project_preference_source TEXT')
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='project_preference_source'").fetchone():
+                db.execute("""UPDATE runtime_tasks SET project_preference_source=coalesce(observation_scope,'')
+                    WHERE preference_ids!='[]' AND (skill_scope IS NULL OR skill_scope='installed')""")
+                # 旧任务分类后无法可靠还原原始来源，连同其分支暂停使用旧快照。
+                db.execute("""WITH RECURSIVE classified(id) AS (
+                    SELECT task_id FROM runtime_task_classifications WHERE confirmed IS NOT NULL
+                    UNION SELECT e.task_id FROM runtime_events e JOIN classified c
+                      ON json_extract(e.detail,'$.source_task_id')=c.id WHERE e.type='conversation_forked')
+                    UPDATE runtime_tasks SET project_preference_source=''
+                    WHERE preference_ids!='[]' AND id IN (SELECT id FROM classified)""")
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('project_preference_source')")
             if 'worktree_location' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN worktree_location TEXT')
             if 'project_digest' not in columns:
@@ -568,6 +582,9 @@ class RuntimeStore:
                                   json.dumps(preference_ids), notify_completion, previous_task_id,
                                   json.dumps(model_selection) if model_selection else None,
                                   json.dumps(worktree_location) if worktree_location else None, session_name)).fetchone()[0]
+            if preference_ids and skill_scope in (None, 'installed'):
+                db.execute('UPDATE runtime_tasks SET project_preference_source=? WHERE id=?',
+                           (observation_scope or '', task_id))
             db.execute('INSERT INTO runtime_permissions(task_id,state,capabilities,updated_at) VALUES (?,?,?,?)',
                        (task_id, 'declared', '[]', now))
             attempt_id = db.execute('''INSERT INTO runtime_attempts(
@@ -1973,8 +1990,9 @@ class RuntimeStore:
                 tool_proposal_limit=tool_proposal_limit, context_chars_limit=context_chars_limit,
                 observation_scope=source['observation_scope'], db=db,
             )
-            db.execute('UPDATE runtime_tasks SET project_digest=?, session_name=?, worktree_location=? WHERE id=?',
-                       (source['project_digest'], name, source['worktree_location'], branch))
+            db.execute('UPDATE runtime_tasks SET project_digest=?, session_name=?, worktree_location=?, '
+                       'project_preference_source=? WHERE id=?',
+                       (source['project_digest'], name, source['worktree_location'], source['project_preference_source'], branch))
             source_view = db.execute('''SELECT through_message_id,projection
                 FROM runtime_context_views
                 WHERE session_id=? AND through_message_id<=?''',

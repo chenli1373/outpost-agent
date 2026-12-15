@@ -988,11 +988,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if not ids:
             return True
         source = task['observation_scope']
-        if not source or Path(source) not in workflows:
+        original = task.get('project_preference_source')
+        if not source or Path(source) not in workflows or (original is not None and original != source):
             return False
         current = ProjectMemory(memory).context(
             Path(source), task['project_digest'], selected_model_id(selection),
-            presentation_only=task['skill_scope'] in (None, 'installed'),
+            presentation_only=original is not None or task['skill_scope'] in (None, 'installed'),
             configuration=(selection or {}).get('configuration'))
         return ids <= {row['id'] for row in current}
 
@@ -3739,9 +3740,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def require_task_model(task_id, *, check_reference=False):
             if not (managed_runtime or check_reference):
                 return None
-            selection = runtime_service.runtime.task(task_id)['model_selection']
+            task = runtime_service.runtime.task(task_id)
+            selection = task['model_selection']
             if managed_runtime:
                 frozen_runner(selection)
+                if not frozen_preferences_authorized(task, selection):
+                    raise StateConflict('这段对话带有目前不能使用的记忆。消息未发送，请新开会话继续。')
             return selection
 
         @app.post('/runtime/tasks/{task_id}/budget')
