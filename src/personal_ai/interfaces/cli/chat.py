@@ -30,6 +30,7 @@ from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
+from .revision_approval import approval_request, review_skill_revision
 from .rsi import policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
@@ -2488,6 +2489,17 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         and (task is None or task['status'] == 'completed')):
                     from .rsi import trial_request, try_round, release_query, repair_followup, trial_usage_query
                     from .review_history import review_request, show_review
+                    if numbers := approval_request(prompt, previous_revisions):
+                        viewed_revisions = numbers
+                        try:
+                            print(review_skill_revision(numbers, active_project, call_api, permission_menu,
+                                  composer.ask_question if styled_chat else None,
+                                  lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True)))
+                        except _LOOKUP_ERRORS as error:
+                            detail = http_error_detail(error) if isinstance(error, HTTPError) and error.code == 409 else None
+                            print_error((detail if isinstance(detail, str) else
+                                         '暂时无法确认结果，请先查看修订进度，避免重复提交。').translate(_TERMINAL_CONTROLS))
+                        continue
                     if request := review_request(prompt, task['id'] if task else None, previous_review):
                         try:
                             viewed_review = show_review(request, call_api, permission_menu)

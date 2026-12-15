@@ -807,20 +807,22 @@ class PackageComparisons:
             self.candidates.library._snapshot(db, version, package.digest)
             if diagnostic:
                 if explicit:
-                    return {'state': 'approval', 'notice': '正式对照已通过，还需要人工核对并批准这次改动。'}
+                    return {'state': 'approval', 'evaluation_id': evaluation,
+                            'notice': '正式对照已通过，还需要人工核对并批准这次改动。可以说“审核这次改进”。'}
                 if db.execute('SELECT 1 FROM skill_package_alternatives WHERE candidate=?', (number,)).fetchone():
                     return {'state': 'alternative', 'notice': '这次比较了多种做法，系统会保留原版，不会自动切换。'}
                 return {'state': 'checked', 'notice': '当前检查已通过，正式发布时还会再次核对。'}
-            if explicit:
-                if preview:
-                    return {'candidate': number, 'evaluation_id': evaluation, 'version': version,
-                            'baseline_version': row['parent'], 'project_digest': inputs['project_digest'], **assessment}
-                if approval_digest != assessment['approval_digest']:
-                    raise StateConflict('发布批准已失效，请重新核对当前证据')
             originals = {item.path: item.content for item in baseline.files}
             diff = '\n'.join('\n'.join(unified_diff(originals[item.path].decode('utf-8').splitlines(),
                 item.content.decode('utf-8').splitlines(), fromfile=item.path, tofile=item.path, lineterm=''))
                 for item in package.files if originals[item.path] != item.content)
+            if explicit:
+                if preview:
+                    return {'candidate': number, 'evaluation_id': evaluation, 'version': version,
+                            'baseline_version': row['parent'], 'project_digest': inputs['project_digest'],
+                            'candidate_digest': package.digest, 'diff': diff, **assessment}
+                if approval_digest != assessment['approval_digest']:
+                    raise StateConflict('发布批准已失效，请重新核对当前证据')
             evidence = {'diff': diff, 'assessment': assessment, 'evaluation_payload_sha256': _digest(payload),
                         'rules_digest': inputs['rules_digest'], 'plan_digest': _digest(inputs['validation_plan']),
                         'candidate_digest': package.digest, 'release_basis': ('explicit_blind_approval' if explicit else 'explicit_rule_compliance')}
