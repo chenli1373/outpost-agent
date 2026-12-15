@@ -1050,3 +1050,49 @@ def approve_review_format(store, scope, model, contract, repair_id):
         store.release_review_format(scope, model, contract, repair_id, readiness['verification_ids'],
                                     trigger=trigger, db=db)
         return store.review_format_release(scope, model, db=db)
+
+
+def composition_check(store, first, second):
+    """只核对两份修复的现有证据，不生成可应用补丁或复用审批。"""
+
+    def reply(message, *, ready=False):
+        return {'ready_for_experiment': ready, 'notice': message + ' 未修改程序。'}
+
+    if first == second:
+        return reply('这是同一条修复记录，请选择两条不同的记录。')
+    changes = []
+    for number in (first, second):
+        try:
+            repair, candidate, replay = _runtime_repair_candidate(store, number, require_strong_isolation=True)
+            before = replay.get('baseline') or {}
+            if (probe(replay)[0] != 'tested' or before.get('verdict') != 'fail'
+                    or not before.get('executed_cases_digest')
+                    or before['executed_cases_digest'] != replay.get('executed_cases_digest')):
+                return reply(f'流程修复 #{number} 还没有证明原版失败、修改后通过同一组检查。')
+            path, source, checked, task = check_runtime_apply_evidence(store, number)
+            if checked != candidate or task != repair['trigger']['task_id']:
+                return reply('候选或来源任务已经变化，请重新核对。')
+            patch = replay.get('patch') or {}
+            updated = source.replace(candidate['old_text'], candidate['new_text'], 1)
+            if sha256(updated.encode()).hexdigest() != patch.get('patched_digest'):
+                return reply(f'流程修复 #{number} 的回放版本无法确认，请重新验证。')
+            changes.append((path, source, candidate))
+        except StateConflict as error:
+            return reply(f'流程修复 #{number} 暂不能组合。{error}')
+    if changes[0][0] == changes[1][0]:
+        _, source, left = changes[0]
+        _, other, right = changes[1]
+        if source != other:
+            return reply('两份方案依据的文件版本不同，请先核对。')
+        a_start, b_start = source.index(left['old_text']), source.index(right['old_text'])
+        if max(a_start, b_start) < min(a_start + len(left['old_text']), b_start + len(right['old_text'])):
+            return reply('两份改动涉及相同位置，不能直接组合。')
+
+        def combine(a, b):
+            text = source.replace(a['old_text'], a['new_text'], 1)
+            if text.count(b['old_text']) == 1:
+                return text.replace(b['old_text'], b['new_text'], 1)
+        merged = combine(left, right)
+        if not merged or merged == source or merged != combine(right, left):
+            return reply('两份改动可能互相覆盖，不能直接组合。')
+    return reply('两项改动各自有改善证据。组合后仍须重新隔离验证、核对原任务和独立任务，并另行审批。', ready=True)

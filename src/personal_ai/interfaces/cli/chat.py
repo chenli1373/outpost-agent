@@ -2464,6 +2464,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         task_id, opened_history = submitted_id, False
                         print(f'已提交第 {trial[0]} 轮方案的单次试用，任务 #{task_id}。')
                         break
+                    from .rsi import composition_query
+                    if pair := composition_query(prompt, previous_repairs):
+                        try:
+                            check = call_api(f'/repairs/{pair[0]}/composition-check/{pair[1]}')
+                            print(check['notice'].translate(_TERMINAL_CONTROLS))
+                            viewed_repairs = list(pair)
+                        except _LOOKUP_ERRORS:
+                            print_error('暂时无法比较这两项流程修复，请核对记录编号。')
+                        continue
                     repair_number = repair_query(prompt) or repair_followup(prompt, previous_repairs, permission_menu)
                     if repair_number == '':
                         print('已取消查看。')

@@ -540,6 +540,16 @@ def repair_followup(text, previous, choose):
     return previous[selected - 1] if selected else ''
 
 
+def composition_query(text, viewed):
+    question = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    match = re.fullmatch(r'流程修复#?([1-9]\d{0,17})(?:和|跟|、)(?:流程修复)?#?([1-9]\d{0,17})'
+                         r'(?:可以|能|能不能)(?:一起用|合并|一起试|组合)(?:吗)?', question)
+    if match:
+        return match.groups()
+    if len(viewed) == 2 and re.fullmatch(r'(?:这|那)两(?:项|个|种)(?:修复|方案|改动)?(?:能不能|能|可以)(?:合并|一起用|一起试|组合)吗?', question):
+        return tuple(viewed)
+
+
 def repair_query(text):
     match = re.fullmatch(r'(?:请|帮我)?(?:查看|看看|查询|看一下)?(?:任务执行流程|流程修复)\s*#?\s*([1-9][0-9]{0,18})\s*(?:的进度|怎么样了|修好了吗|的验证结果)?[。？?！!]*', text.strip())
     return match[1] if match and int(match[1]) < 2**63 else None

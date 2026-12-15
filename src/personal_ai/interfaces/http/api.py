@@ -6445,6 +6445,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def repairs(task_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
         return store.list_repairs(runtime_task_id=task_id)
 
+    @app.get('/repairs/{repair_id}/composition-check/{other_id}')
+    def check_repair_combination(repair_id: int, other_id: int):
+        from ...application.harness_repair import composition_check
+        return composition_check(store, repair_id, other_id)
+
     @app.get('/repairs/{repair_id}')
     async def show_repair(repair_id: int):
         repair = store.get_repair(repair_id)
