@@ -4880,7 +4880,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'notice': task_progress_text(db, task_id, 'task')}
 
     @app.get('/rsi/week')
-    def rsi_week(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], period: Literal['week','recent'] = 'week'):
+    def rsi_week(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], period: Literal['week', 'recent', 'previous'] = 'week'):
         from ...rsi.weekly import project_week
         return project_week(store, project_key, period=period)
 
