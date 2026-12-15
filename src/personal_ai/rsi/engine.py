@@ -2,7 +2,7 @@
 
 import json
 
-from ..domain.skill_repair import REPEATED_CANDIDATE
+from ..domain.skill_repair import REPEATED_CANDIDATE, REPEATED_REGRESSION
 from .interruption import budget_notice, interruption_notice
 from .evaluations import evaluations
 from .experiments import harness_progress
@@ -50,8 +50,8 @@ def progress(row):
     if status in ('revoked', 'superseded'):
         return 'stopped', '授权已撤回。' if status == 'revoked' else '已由新反馈接替。'
     if status in ('waiting', 'failed', 'interrupted'):
-        if reason == REPEATED_CANDIDATE:
-            return 'attention', REPEATED_CANDIDATE
+        if reason in (REPEATED_CANDIDATE, REPEATED_REGRESSION):
+            return 'attention', reason
         if notice := budget_notice(reason):
             return 'blocked', notice
         if reason in ('service_interrupted', 'service_stopped') or status == 'interrupted':

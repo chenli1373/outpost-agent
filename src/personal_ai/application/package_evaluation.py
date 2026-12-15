@@ -966,6 +966,17 @@ class PackageComparisons:
                     or request['signature']['materials'] != materials_digest
                     or request['signature']['rules'] != inputs['rules_digest']):
                 raise StateConflict('失败样稿的材料或规则与冻结条件不符')
+            prior = db.execute('''SELECT evaluation, payload_digest FROM skill_package_sample_repairs
+                WHERE candidate=? AND next_evaluation=? AND attempt=?''',
+                (number, evaluation, row['candidate_attempt'] - 1)).fetchone()
+            if prior:
+                from ..domain.skill_repair import REPEATED_REGRESSION
+                from ..rsi.comparison import repeated_regression
+                original = json.loads(self.evaluations.read(db, prior['evaluation'])['payload'])
+                if _digest(original) != prior['payload_digest']:
+                    raise StateConflict('前一轮样稿记录已变化，暂停自动修改。')
+                if repeated_regression(original, payload):
+                    raise StateConflict(REPEATED_REGRESSION)
             self.candidates.require_cycle_budget(db, number, control['call_limit'], candidate_proposal=True)
             cycle = self.cycle_budget(number, request['call_limit'], db=db)
             if extra_calls:

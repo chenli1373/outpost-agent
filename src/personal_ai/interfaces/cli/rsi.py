@@ -249,7 +249,10 @@ def explanation_text(detail):
             if isinstance(finding, str):
                 lines.append('  审查意见 · ' + ' '.join(finding.translate(TERMINAL_CONTROLS).split()))
     execution = detail.get('execution') or {}
-    if notice := execution.get('interruption_notice'):
+    from ...domain.skill_repair import REPEATED_REGRESSION
+    if execution.get('error') == REPEATED_REGRESSION:
+        lines.append(REPEATED_REGRESSION)
+    elif notice := execution.get('interruption_notice'):
         lines.append(notice)
     elif execution.get('state') in ('waiting', 'failed', 'interrupted') and (notice := budget_notice(execution.get('error'))):
         lines.append(notice)

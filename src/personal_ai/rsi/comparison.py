@@ -248,3 +248,16 @@ def complementary_rounds(first, second, first_id):
         return False
     a, b = (item['metrics']['candidate'] for item in (first, second))
     return (a['tokens'] - b['tokens']) * (a['elapsed_call_seconds'] - b['elapsed_call_seconds']) < 0
+
+
+def repeated_regression(previous, current):
+    """同一冻结样稿连续两轮从通过变为退回。证据不足和双侧失败单独处理。"""
+    conditions = sample_conditions(previous)
+    if not conditions or sample_conditions(current) != conditions:
+        return False
+    def losses(payload):
+        metrics = sample_metrics(payload, {'case_usage': {}})
+        if not metrics:
+            return set()
+        return {i for i, case in enumerate(metrics['cases']) if case['change'] == 'regressed'}
+    return bool(losses(previous) & losses(current))

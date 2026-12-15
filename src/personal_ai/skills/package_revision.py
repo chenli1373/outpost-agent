@@ -20,7 +20,7 @@ from ..agents.reviewer import fenced_json
 from ..rsi.interruption import interruption_notice
 from ..rsi.reflection import saved_reflection
 from ..rsi.versions import version_state
-from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, SKILL_REPAIR_MAX_ROUNDS
+from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, REPEATED_REGRESSION, SKILL_REPAIR_MAX_ROUNDS
 from ..agents.skill_package import apply_package_patch, editable_documents
 from ..persistence.database import StateConflict, comparable_packet
 from ..runtime.skill_invocation import REPLAY_INVOCATION_FILE
@@ -965,8 +965,8 @@ class PackageCandidates:
                         and self._plan_clarification(db, number)):
                     action = (f'用 {inspect} 查看规划需澄清的问题。明确范围后，用 revise-skill --installed '
                               f'--expected-revision {number} 对原任务和产物提交补充反馈。')
-                elif row['error'] == REPEATED_CANDIDATE:
-                    action = REPEATED_CANDIDATE
+                elif row['error'] in (REPEATED_CANDIDATE, REPEATED_REGRESSION):
+                    action = row['error']
                 elif row['state'] == 'waiting' and row['error'] == 'output_limit':
                     diagnostic = package_output_diagnostic(db, number)
                     if diagnostic is not None:
@@ -1311,8 +1311,8 @@ class PackageCandidates:
                     raise StateConflict('这项建议已处理或已暂停，本次没有重新启动。请重新查看进度。')
                 if (row['model_selection'], row['call_limit']) != (serialized, call_limit):
                     raise StateConflict('原修订的模型与额度已冻结，不能重建或重置')
-                if row['error'] == REPEATED_CANDIDATE:
-                    raise StateConflict(REPEATED_CANDIDATE)
+                if row['error'] in (REPEATED_CANDIDATE, REPEATED_REGRESSION):
+                    raise StateConflict(row['error'])
                 if row['state'] in ('queued', 'running') and bool(row['plan_only']) != plan_only:
                     raise StateConflict('当前修订已排队或执行，不能中途切换仅规划模式')
                 if row['state'] == 'planned' and plan_only:
