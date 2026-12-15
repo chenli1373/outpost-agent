@@ -114,9 +114,21 @@ def feedback_progress(db, number):
     return '暂时无法核对这次修改的进度。'
 
 
+def release_summary(db):
+    from datetime import date
+    from .weekly import _since
+
+    _, since = _since(date.today(), 6)
+    active = db.execute('''SELECT count(*) FROM skill_package_releases r
+        JOIN installed_skill_bindings b ON b.project_digest=r.project_digest AND b.version=r.version
+        WHERE r.created_at BETWEEN ? AND CURRENT_TIMESTAMP''', (since,)).fetchone()[0]
+    enabled = db.execute('SELECT count(*) FROM installed_skill_revision_policies WHERE enabled=1').fetchone()[0]
+    return dict(active_recent=active, preauthorized=enabled)
+
+
 def snapshot(store, *, pending=False, limit=8):
     items = []
-    total = 0
+    total = running = queued = 0
     with store.session() as db:
         db.execute('BEGIN')
         for source, query in _SOURCES.items():
@@ -126,6 +138,11 @@ def snapshot(store, *, pending=False, limit=8):
                 if pending and state != 'attention':
                     continue
                 total += 1
+                if state == 'active':
+                    if row['status'] == 'queued':
+                        queued += 1
+                    else:
+                        running += 1
                 if shown < limit:
                     if source == 'package':
                         message = package_notice(db, row, message)
@@ -133,10 +150,12 @@ def snapshot(store, *, pending=False, limit=8):
                                   'state': state, 'message': message})
                     shown += 1
         if not pending:
-            count, results = evaluations(db, store, limit)
+            count, results, validating, waiting = evaluations(db, store, limit)
             total += count
             items.extend(results)
-    return {'total': total, 'items': items}
+            overview = dict(running=running, queued=queued + waiting, validating=validating, **release_summary(db))
+            return dict(total=total, items=items, overview=overview)
+    return dict(total=total, items=items)
 
 
 def task_progress_text(db, task_id, query):

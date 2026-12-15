@@ -31,7 +31,8 @@ def _status(row, payload):
 def evaluations(db, store, limit):
     # 续跑会创建新编号。只取末次记录，按原链路统计用量，避免重复计数。
     condition = "json_extract(payload,'$.continued_by') IS NULL"
-    count = db.execute(f'SELECT COUNT(*) FROM evaluations WHERE {condition}').fetchone()[0]
+    count, validating, queued = db.execute(f"""SELECT count(*), count(CASE WHEN status='running' THEN 1 END),
+        count(CASE WHEN status='queued' THEN 1 END) FROM evaluations WHERE {condition}""").fetchone()
     items = []
     for row in db.execute(f'''SELECT id,status,payload,progress,
             (SELECT count(*) FROM json_each(scores)) scored FROM evaluations
@@ -59,4 +60,4 @@ def evaluations(db, store, limit):
             details.append(f'{unknown} 次用量不完整')
         items.append({'id': f"evaluation:{row['id']}", 'label': '效果对照', 'state': state,
                       'message': message + '、'.join(details) + '。'})
-    return count, items
+    return count, items, validating, queued

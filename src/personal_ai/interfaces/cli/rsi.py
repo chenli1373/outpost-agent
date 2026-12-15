@@ -449,7 +449,15 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
 
     def page(tab):
         if tab == 0:
-            return [(None, '本机记录', f"{recent['total']} 条"),
+            summary = recent.get('overview')
+            rows = []
+            if summary:
+                enabled = summary['preauthorized']
+                rows = [(None, '格式调整预授权', f'{enabled} 项已开启' if enabled else '未开启'),
+                        (None, '本机运行', f"{summary['running']} 项处理中，{summary['queued']} 项排队"),
+                        (None, '正在验证', f"{summary['validating']} 项对照"),
+                        (None, '近七天发布', f"{summary['active_recent']} 个个人技能版本仍在用")]
+            return [(None, '本机记录', f"{recent['total']} 条"), *rows,
                     (None, '等你确认', f"{pending['total']} 条"),
                     *([(None, '本项目本周', f"{week['total']} 条反馈，{week['repeats']} 组跨任务重复，发布 {week['releases']} 个版本")] if week else []),
                     (None, '查看方法', '左右切页，选中一项按回车查看原因和进度。'),
