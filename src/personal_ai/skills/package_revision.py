@@ -1438,8 +1438,12 @@ class PackageCandidates:
 
     def finish_execution(self, job, state, error=None):
         with self.store.session() as db:
-            db.execute("""UPDATE skill_package_revision_controls SET state=?,error=?
-                WHERE candidate=? AND epoch=? AND state='running'""", (state, error, job['candidate'], job['epoch']))
+            if error == 'service_interrupted':
+                db.execute("""UPDATE skill_package_revision_controls SET state=?,authorized=0,epoch=epoch+1,error=?
+                    WHERE candidate=? AND epoch=? AND state='running'""", (state, error, job['candidate'], job['epoch']))
+            else:
+                db.execute("""UPDATE skill_package_revision_controls SET state=?,error=?
+                    WHERE candidate=? AND epoch=? AND state='running'""", (state, error, job['candidate'], job['epoch']))
 
     def revoke_execution(self, number, *, expected_epoch=None):
         with self.store.session() as db:
