@@ -1631,14 +1631,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def classify_in_background(task_id, inbox):
         try:
             await propose_runtime_workflow(task_id, inbox, automatic=True)
-        except (WorkerError, ValidationError, StateConflict, ContextLimit) as error:
+        except (DispatchBudgetReached, WorkerError, ValidationError, StateConflict, ContextLimit) as error:
             error_type = type(error).__name__
+            error_code = {
+                'DispatchBudgetReached': 'dispatch_budget_exhausted',
+                'WorkerError': 'model_call_failed',
+                'ValidationError': 'invalid_model_output',
+                'StateConflict': 'authorization_or_state_changed',
+                'ContextLimit': 'context_limit',
+            }[error_type]
             logger.info('Runtime task %s classification stopped: %s', task_id, error_type)
             try:
                 runtime_service.runtime.event(task_id, None, 'runtime_classification_stopped',
-                                              {'error_type': error_type, 'automatic': True})
+                                              {'error_code': error_code, 'automatic': True})
             except Exception:
-                logger.debug('Could not record runtime classification diagnostic', exc_info=True)
+                logger.debug('Could not record runtime classification diagnostic')
 
     async def execute_weekly_revision(job, inbox):
         await run_skill_revision(store, auto_revisions, skill_sets[inbox], job,
