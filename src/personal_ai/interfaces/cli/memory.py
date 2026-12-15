@@ -588,25 +588,51 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 display('项目偏好没有变化。')
         return True
     if operation == 'suggestions':
-        query = '?' + urlencode({'project_key': project_key}) if project_key else ''
-        report = call('/daily-chat/memories/suggestions' + query)
-        items = report['items']
-        methods = report.get('methods', [])
-        if not items and not methods:
-            display('目前没有待确认的记忆建议。想看看过去认可的做法，可以问“哪些做法反复有效？”')
+        if replacement == 'project' and not project_key:
+            display('请先打开对应的项目，再查看项目记忆建议。')
             return True
-        display('最近的记忆建议 · 只有你确认后才会生效。确认后，已获授权的模型可在对应范围内使用。')
-        options = []
-        for item in items:
-            source = f"任务 #{item['source_ticket']}" if item['source_ticket'] else f"经验批次 #{item['source_batch']}"
-            expiry = datetime.fromtimestamp(item['expires_at']).strftime(' · 有效至 %Y-%m-%d %H:%M') if item['expires_at'] else ''
-            options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
-        for group in methods:
-            extra = '，也有反例' if group['exceptions'] else ''
-            options.append(f"当前项目 · {len(group['support'])} 项工作认可{extra} · {group['method']}".translate(TERMINAL_CONTROLS))
-        selected = choose('想核对哪一条？', options + ['暂不处理'], selected=len(options))
-        if selected not in range(len(options)):
-            return True
+        params = {}
+        if project_key:
+            params['project_key'] = project_key
+        if target in ('research', 'weekly'):
+            params['source'] = target
+        pages = [None]
+        while True:
+            if pages[-1] is None:
+                params.pop('before', None)
+            else:
+                params['before'] = pages[-1]
+            query = '?' + urlencode(params) if params else ''
+            report = call('/daily-chat/memories/suggestions' + query)
+            items = report['items']
+            methods = report.get('methods', [])
+            if not items and not methods:
+                display('目前没有待确认的记忆建议。想看看过去认可的做法，可以问“哪些做法反复有效？”')
+                return True
+            display('最近的记忆建议 · 只有你确认后才会生效。确认后，已获授权的模型可在对应范围内使用。')
+            options = []
+            for item in items:
+                source = f"任务 #{item['source_ticket']}" if item['source_ticket'] else f"经验批次 #{item['source_batch']}"
+                expiry = datetime.fromtimestamp(item['expires_at']).strftime(' · 有效至 %Y-%m-%d %H:%M') if item['expires_at'] else ''
+                options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
+            for group in methods:
+                extra = '，也有反例' if group['exceptions'] else ''
+                options.append(f"当前项目 · {len(group['support'])} 项工作认可{extra} · {group['method']}".translate(TERMINAL_CONTROLS))
+            navigation = []
+            if len(pages) > 1:
+                navigation.append('上一页')
+            if report.get('next_before'):
+                navigation.append('下一页')
+            choices = options + navigation + ['暂不处理']
+            selected = choose('想核对哪一条？', choices, selected=len(choices)-1)
+            if selected not in range(len(choices)-1):
+                return True
+            if selected < len(options):
+                break
+            if choices[selected] == '上一页':
+                pages.pop()
+            else:
+                pages.append(report['next_before'])
         if selected >= len(items):
             group = methods[selected - len(items)]
             for field, title in [('support', '认可'), ('exceptions', '反例')]:

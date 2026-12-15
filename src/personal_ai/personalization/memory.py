@@ -465,19 +465,40 @@ class Memory:
         return db.execute("""SELECT 1 FROM tickets WHERE id=? AND
             (status='accepted' OR (status='returned' AND length(feedback)>0))""", (number,)).fetchone() is not None
 
-    def suggestions(self, scope):
+    def _valid_suggestions(self, db, scopes, before=None):
+        query = """SELECT * FROM memories WHERE status='candidate'
+                   AND scope IN (SELECT value FROM json_each(?))"""
+        args = [json.dumps(list(scopes))]
+        if before is not None:
+            query += ' AND id<?'
+            args.append(before)
+        for row in db.execute(query + ' ORDER BY id DESC', args):
+            try:
+                self._check_suggestion(db, row)
+            except StateConflict:
+                continue
+            yield row
+
+    def suggestion_count(self, scopes):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            return sum(1 for _ in self._valid_suggestions(db, scopes))
+
+    def suggestion_page(self, labels, *, before=None):
         with self.store.session() as db:
             db.execute('BEGIN')
             items = []
-            for row in db.execute("SELECT * FROM memories WHERE status='candidate' AND scope=? ORDER BY id DESC", (scope,)):
-                try:
-                    self._check_suggestion(db, row)
-                except StateConflict:
-                    continue
-                items.append({key: row[key] for key in ('id', 'value', 'source_ticket', 'source_batch', 'expires_at')})
+            for row in self._valid_suggestions(db, labels, before):
                 if len(items) == 20:
-                    break
-            return items
+                    return {'items': items, 'next_before': items[-1]['id']}
+                item = {key: row[key] for key in ('id', 'value', 'source_ticket', 'source_batch', 'expires_at')}
+                if labels[row['scope']]:
+                    item['label'] = labels[row['scope']]
+                items.append(item)
+            return {'items': items}
+
+    def suggestions(self, scope):
+        return self.suggestion_page({scope: None})['items']
 
     def confirm(self, memory_id: int):
         with self.store.session() as db:

@@ -5653,9 +5653,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                       count=len(b['observation_ids'])) for b in batches[:5]])
             result.append(item)
         response = {'sources': result}
-        memory_sources = {str(source_inbox) for source_inbox in sources.values()}
-        pending_memories = (sum(len(memory.suggestions(memory.project_scope(source_inbox, project)))
-                            for source_inbox in memory_sources) if project else 0)
+        pending_memories = memory.suggestion_count(memory.project_scope(path, project) for path in sources.values())
         if pending_memories:
             response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
@@ -5995,20 +5993,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'items': items}
 
     @app.get('/daily-chat/memories/suggestions')
-    def memory_suggestions(inbox: Inbox, project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S'),
-                           source: Literal['research', 'weekly'] | None = None):
-        scopes = [('全局', 'global'), ('微信专用', 'channel:wechat')]
-        if source is not None and source not in sources:
-            raise HTTPException(404, 'Inbox is not configured')
-        selected_sources = {source: sources[source]} if source is not None else sources
+    def memory_suggestions(project_key: str | None = Query(default=None, min_length=1, max_length=512, pattern=r'\S'),
+                           source: Literal['research', 'weekly'] | None = None,
+                           before: int | None = Query(default=None, gt=0, le=2**63 - 1)):
+        inbox = select_inbox(source or 'research')
+        labels = {'global': '全局', 'channel:wechat': '微信专用'} if source is None else {}
         if project_key:
             project_digest = sha256(project_key.encode()).hexdigest()
-            for name, source_inbox in selected_sources.items():
-                label = '当前项目' if len(selected_sources) == 1 else f"当前项目·{'常规任务' if name == 'research' else '周报任务'}"
-                scopes.append((label, memory.project_scope(source_inbox, project_digest)))
+            for name, path in sources.items():
+                if source is not None and name != source:
+                    continue
+                label = '当前项目'
+                if len(sources) > 1:
+                    label += '·常规任务' if name == 'research' else '·周报任务'
+                labels[memory.project_scope(path, project_digest)] = label
         else:
-            scopes.append(('当前工作区', str(selected_sources.get(source, inbox))))
-        items = [dict(row, label=label) for label, scope in scopes for row in memory.suggestions(scope)]
+            labels[str(inbox)] = '当前工作区'
+        result = memory.suggestion_page(labels, before=before)
+        if source is not None or before is not None:
+            return result
         patterns = proactive.work_pattern_report() if project_key else {}
         same = project_key and patterns.get('project') == sha256(project_key.encode()).hexdigest()
         methods = []
@@ -6017,7 +6020,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             keys = {item['key'] for item in memory.list(scope=scope) if item['key'].startswith('work_method_')}
             methods = [group for group in patterns['items']
                        if not proactive.method_reviewed(keys, patterns['project'], group)]
-        result = {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
         if methods:
             from ...rsi.practices import targets
             with store.session() as db:
