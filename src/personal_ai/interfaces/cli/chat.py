@@ -432,6 +432,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     viewed_versions = {}
     viewed_revisions = []
     viewed_repairs = []
+    viewed_review = None
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
@@ -2418,6 +2419,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
                 previous_repairs, viewed_repairs = viewed_repairs, []
+                previous_review, viewed_review = viewed_review, None
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
                         viewed_revisions = show_rsi_panel(composer, call_api, repairs=viewed_repairs)
@@ -2439,6 +2441,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
                     from .rsi import trial_request, try_round, release_query, repair_followup, trial_usage_query
+                    from .review_history import review_request, show_review
+                    if request := review_request(prompt, task['id'] if task else None, previous_review):
+                        try:
+                            viewed_review = show_review(request, call_api, permission_menu)
+                        except _LOOKUP_ERRORS:
+                            print_error('暂时无法读取审核记录，请核对任务编号后再试。')
+                        continue
                     if previous_revisions and (trial := trial_request(prompt)):
                         viewed_revisions = previous_revisions
                         try:
