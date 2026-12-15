@@ -461,6 +461,12 @@ def manage_revision(request, project, viewed, call_api, choose):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
     if action in ('tokens', 'time', 'combine'):
+        execution = info.get('execution') or {}
+        if execution.get('state') in ('queued', 'running'):
+            progress = '正在调整做法' if execution['state'] == 'running' else '已经排队等待调整'
+            return f'这项改进{progress}，无需重复提交。稍后可以说“查看技能修订{number}”。'
+        if notice := execution.get('interruption_notice'):
+            return notice + f'可以说“查看技能修订{number}”。'
         evaluations = [key for key, value in info.get('comparison_assessments', {}).items()
                        if value.get('current_candidate') and value.get('verified_review')]
         if len(evaluations) != 1 or info.get('published'):
@@ -469,7 +475,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         preview = call_api(path + '/alternative', method='POST', body=body)
         goal = '更快' if action == 'time' else '更省用量'
         title = '结合前两轮的优点，重新验证第三种做法？' if action == 'combine' else f'再试一个{goal}的方案？'
-        if choose(title, ['保留现有方案', '试用另一种做法'], details=(scope,
+        reasons = (preview['combination_reason'],) if preview.get('combination_reason') else ()
+        if choose(title, ['保留现有方案', '试用另一种做法'], details=(scope, *reasons,
                   f"沿用 {preview['model']} 和原任务材料、技能、反馈及样稿，重新独立审查和对照。".translate(TERMINAL_CONTROLS),
                   f"修订最多再调用 {preview['revision_left']} 次，对照最多 {preview['comparison_left']} 次。",
                   '原方案会存入历史记录。本次试验不会自动切换项目版本。')) != 1:

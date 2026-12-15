@@ -883,14 +883,15 @@ class PackageComparisons:
                 raise StateConflict('本次改进已经试过这个方向，请查看已有结果。')
             parents = None
             if objective == 'combine':
-                from ..rsi.comparison import complementary_rounds
+                from ..rsi.comparison import combination_assessment
                 prior = db.execute("""SELECT evaluation,metrics,payload_digest FROM skill_package_alternatives
                     WHERE candidate=? AND attempt=1 AND next_evaluation=?""", (number, evaluation)).fetchone()
                 if not prior or row['candidate_attempt'] != 2:
                     raise StateConflict('需要先在同一组样稿上比较两种通过审核的做法。')
                 first = results.get(str(prior['evaluation']))
-                if not complementary_rounds(first, result, str(prior['evaluation'])):
-                    raise StateConflict('还没有证据表明两种做法各有优势。先保留现有方案，不再花费额度。')
+                worthwhile, explanation = combination_assessment(first, result, str(prior['evaluation']))
+                if not worthwhile:
+                    raise StateConflict('还没有证据表明两种做法各有优势。' + explanation + '已保留原方案，不再花费额度。')
                 original = json.loads(self.evaluations.read(db, prior['evaluation'])['payload'])
                 if (_digest(original) != prior['payload_digest'] or
                         first['metrics']['candidate'] != json.loads(prior['metrics'])):
@@ -908,6 +909,7 @@ class PackageComparisons:
                        'comparison_left': trials, 'project_digest': inputs['project_digest'], 'epoch': control['epoch']}
             if parents:
                 preview['parent_digests'] = parents
+                preview['combination_reason'] = explanation
             stamp = _digest([number, preview, payload])
             if confirmation is None:
                 return dict(preview, confirmation=stamp)

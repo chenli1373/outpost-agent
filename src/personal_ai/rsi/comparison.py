@@ -233,21 +233,37 @@ def assess_objectives(results, trials):
                        difference=round(delta, 3))
 
 
-def complementary_rounds(first, second, first_id):
-    """两轮各有可测优势时，才值得用最后一轮试验组合。"""
+def combination_assessment(first, second, first_id):
+    """用同一份证据决定是否组合，并说明这两轮各自的长处。"""
     if (not first or first.get('round') != 1 or second.get('round') != 2
             or first_id not in second.get('peer_costs', {})
             or not all(item.get('verified_review') for item in (first, second))):
-        return False
+        return False, '还缺少两轮在相同条件下通过独立审查的记录。'
     if all('stages' in item['metrics'] for item in (first, second)):
         left, right = (item['metrics']['stages']['candidate']['Execution'] for item in (first, second))
-        outcomes = {cost_relation(a,b) for a,b in zip(left,right,strict=True)}
-        if {'higher', 'lower'} <= outcomes:
-            return True
-    if second['peer_costs'][first_id] != 'tradeoff' or not first.get('cost_frontier') or not second.get('cost_frontier'):
-        return False
+        outcomes = [cost_relation(a, b) for a, b in zip(left, right, strict=True)]
+        if 'higher' in outcomes and 'lower' in outcomes:
+            return True, (f"只看生成过程，第一轮在第 {outcomes.index('higher') + 1} 份样稿上更省，"
+                          f"第二轮在第 {outcomes.index('lower') + 1} 份上更省。")
     a, b = (item['metrics']['candidate'] for item in (first, second))
-    return (a['tokens'] - b['tokens']) * (a['elapsed_call_seconds'] - b['elapsed_call_seconds']) < 0
+    tokens = a['tokens'] - b['tokens']
+    seconds = round(a['elapsed_call_seconds'] - b['elapsed_call_seconds'], 3)
+    calls = a['attempted_dispatches'] - b['attempted_dispatches']
+    complementary = bool(second['peer_costs'][first_id] == 'tradeoff' and first.get('cost_frontier')
+                         and second.get('cost_frontier') and tokens * seconds < 0)
+    changes = []
+    if tokens:
+        changes.append(f"{'少用' if tokens > 0 else '多用'}了 {abs(tokens):,} Token")
+    if seconds:
+        changes.append(f"耗时{'少' if seconds > 0 else '多'}了 {abs(seconds):.3f} 秒")
+    if calls:
+        changes.append(f"{'少' if calls > 0 else '多'}调用了 {abs(calls)} 次模型")
+    detail = '第二轮比第一轮' + '，'.join(changes) if changes else '两轮用量、耗时和调用次数相同'
+    return complementary, '这组样稿算上审核，' + detail + '。'
+
+
+def complementary_rounds(first, second, first_id):
+    return combination_assessment(first, second, first_id)[0]
 
 
 def repeated_regression(previous, current):
