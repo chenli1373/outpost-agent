@@ -364,6 +364,8 @@ def explanation_text(detail):
         lines.append(REPEATED_REGRESSION)
     elif notice := execution.get('interruption_notice'):
         lines.append(notice)
+        if execution.get('resume_digest'):
+            lines.append('想从保存的位置接着做，可以说“继续刚才的优化”。')
     elif execution.get('state') in ('waiting', 'failed', 'interrupted') and (notice := budget_notice(execution.get('error'))):
         lines.append(notice)
     if (budget := detail.get('dispatch_budget')) and budget.get('total_limit') is not None:
@@ -592,6 +594,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         number = viewed[0]
     if action in ('policy', 'ask', 'auto', 'record') and not number:
         return '有多项修订，请先查看其中一项，再确认这个技能的设置。'
+    if not number and action == 'resume':
+        return '请先查看一项中断的技能修订，再说“继续刚才的优化”。'
     if not number and action == 'combine':
         return '请先查看一项技能修订，再告诉我要合并哪两种做法。'
     if not number and action in ('tokens', 'time'):
@@ -621,6 +625,22 @@ def manage_revision(request, project, viewed, call_api, choose):
     if action in ('policy', 'ask', 'auto', 'record'):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action == 'resume':
+        control = info.get('execution') or {}
+        if not control.get('resume_digest') or not info.get('revision_model'):
+            return (control.get('interruption_notice') or '没有可以从中断处继续的记录。') + '本次没有重新启动。'
+        budget = info['dispatch_budget']
+        remaining = budget['total_limit'] - budget['used']
+        operation = '只继续制定方案' if control['plan_only'] else '继续生成和审核草稿'
+        if choose('从上次中断的位置继续？', ['保持暂停', operation], details=(scope,
+                  control['interruption_notice'],
+                  f"沿用 {info['revision_model']}，最多再调用 {remaining} 次。".translate(TERMINAL_CONTROLS),
+                  '按原范围发送任务材料、技能和反馈，不增加额度，不发布。')) != 1:
+            return '已保持暂停。'
+        result = call_api(path + '/run', method='POST', body={'allow_model_revision': True,
+                          'call_limit': control['call_limit'], 'plan_only': bool(control['plan_only']),
+                          'resume_digest': control['resume_digest']})
+        return f'已提交继续请求。可以说“查看技能修订{number}”。' if result.get('execution') else '请核对修订进度。'
     if action in ('tokens', 'time', 'combine'):
         execution = info.get('execution') or {}
         if execution.get('state') in ('queued', 'running'):

@@ -52,6 +52,9 @@ def progress_query(text):
 
 
 def change_request(text, *, revision_context=False):
+    resume = re.fullmatch(r'请?(?:帮我)?(?:继续|接着|恢复)(?:刚才|上次|之前|这次|中断)?的?(技能修订|技能优化|优化|改进)\s*#?([1-9][0-9]{0,17})?吧?[。！!]*', text.strip())
+    if resume and (revision_context or (resume[1].startswith('技能') and resume[2])):
+        return 'resume', resume[2]
     text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
     if revision_context and re.fullmatch(
             r'(?:请|帮我|试着)?(?:把|将)?(?:这|那|前)?两(?:种|个|套|轮)(?:方案|做法|方法)(?:的)?(?:优点|长处)?'
