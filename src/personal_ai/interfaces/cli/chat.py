@@ -30,7 +30,7 @@ from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
-from .rsi import repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
+from .rsi import repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2450,7 +2450,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         try:
                             detail = call_api('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
-                            print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
+                            answer = version_answer(detail) if version_query(prompt) else explanation_text(detail)
+                            print(answer.translate(_TERMINAL_CONTROLS))
                         except _LOOKUP_ERRORS as error:
                             print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看修改说明，请稍后重试。')

@@ -2,7 +2,7 @@
 
 
 def version_state(db, number):
-    row = db.execute('''SELECT p.version released,b.version active,t.version trial,
+    row = db.execute('''SELECT c.parent,p.version released,b.version active,t.version trial,
             json_extract(c.inputs,'$.project_digest') project,i.skill_id
         FROM skill_package_candidates c JOIN skill_installations i ON i.version=c.parent
         LEFT JOIN skill_package_releases p ON p.candidate=c.id
@@ -24,11 +24,29 @@ def version_state(db, number):
                 and last['previous_version'] == row['released']):
             return {'state': 'rolled_back'}
         return {'state': 'replaced'}
+    binding = 'original' if row['active'] == row['parent'] else 'other' if row['active'] else 'none'
     if row['trial']:
-        count = db.execute("""SELECT count(*) FROM runtime_tasks WHERE project_digest=?
-            AND skill_version=? AND status='completed'""", (row['project'], row['trial'])).fetchone()[0]
-        return {'state': 'trial', 'completed_tasks': count}
-    return {'state': 'unpublished'}
+        counts = dict(db.execute("""SELECT status,count(*) FROM runtime_tasks WHERE project_digest=?
+            AND skill_version=? AND skill_scope='installed' GROUP BY status""", (row['project'], row['trial'])))
+        return {'state': 'trial', 'completed_tasks': counts.get('completed', 0),
+                'failed_tasks': counts.get('failed', 0), 'binding': binding}
+    return {'state': 'unpublished', 'binding': binding}
+
+
+def version_answer(detail):
+    info = detail.get('version_state') or {'state': 'unknown'}
+    lines = [f"技能修订 #{detail['id']} · " + version_notice(info) + '。']
+    binding = {'original': '这个项目仍在用修改前的版本。', 'other': '这个项目正在用另一版。',
+               'none': '这个项目目前没有指定这项技能的默认版本。'}
+    if info.get('binding') in binding:
+        lines.append(binding[info['binding']])
+    if info['state'] == 'trial':
+        if info.get('failed_tasks'):
+            lines.append(f"另有 {info['failed_tasks']} 次试用未能完成。")
+        lines.append('试用完成只表示任务跑完了，不代表通过验收。试用不会改变日常使用的版本。')
+    if detail.get('status') == 'superseded':
+        lines.append('这次修改之后，你又提出了新的要求。')
+    return '\n'.join(lines)
 
 
 def version_notice(info):

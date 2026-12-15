@@ -82,9 +82,11 @@ def sample_choice(assessment):
     if (checks == 'failed' or metrics['candidate']['rejected']
             or any(case['change'] in ('regressed', 'both_failed') for case in metrics['cases'])):
         return 'failed'
-    if assessment.get('verified_review') is False:
+    if assessment.get('verified_review') is not True:
         return 'unverified_review'
-    if checks not in ('passed', 'not_applicable') or any(case['change'] == 'unknown' for case in metrics['cases']):
+    if (checks not in ('passed', 'not_applicable') or not metrics['cases']
+            or assessment.get('case_count', len(metrics['cases'])) != len(metrics['cases'])
+            or any(case['change'] not in ('improved', 'both_passed') for case in metrics['cases'])):
         return 'unknown'
     relation = cost_relation(metrics['baseline'], metrics['candidate'])
     if relation == 'incomplete_cost':
@@ -124,18 +126,25 @@ def compare_samples(results, conditions):
             result['sample_choice'] = 'unverified_conditions'
         elif choice not in ('failed', 'unknown', 'incomplete_cost'):
             eligible[number] = result['metrics']['candidate']
+    def comparable(left, right):
+        if not conditions.get(left) or conditions[left] != conditions.get(right):
+            return False
+        def names(key):
+            return [case.get('name') for case in results[key]['metrics']['cases']]
+        return names(left) == names(right)
+
     rounds = sorted((row['round'], number) for number, row in results.items()
                     if row.get('round') and 'metrics' in row)
     for (before, prior), (after, number) in zip(rounds, rounds[1:]):
         if before >= after:
             continue
         outcome = 'unverified'
-        if conditions.get(number) and conditions[number] == conditions.get(prior):
+        if comparable(number, prior):
             outcome = repair_outcome(results[prior], results[number])
         results[number]['round_comparison'] = {'previous': before, 'outcome': outcome}
     for number, costs in eligible.items():
         peers = {other: cost_relation(values, costs) for other, values in eligible.items()
-                 if other != number and conditions[number] == conditions[other]}
+                 if other != number and comparable(number, other)}
         if peers:
             results[number]['peer_costs'] = peers
             better = [other for other, relation in peers.items() if relation == 'higher']

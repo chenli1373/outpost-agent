@@ -3,7 +3,7 @@ import re
 
 from ...rsi.interruption import budget_notice
 from ...rsi.queries import progress_query as progress_query
-from ...rsi.versions import version_notice
+from ...rsi.versions import version_notice, version_answer
 
 
 def progress_text(data, pending):
@@ -49,7 +49,16 @@ def quality_text(data):
     return '\n'.join(lines)
 
 
+def version_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    return bool(re.fullmatch(r'(?:那|这个项目|这次|刚才)?(?:现在|目前)?(?:用的是哪(?:一)?版(?:本)?|在用哪(?:一)?版(?:本)?|'
+                             r'换成新版了吗|新(?:版|方法|方案)生效了吗|已经生效了吗|试用了几次|试用过几次|试用成功了吗|'
+                             r'还是用原来的吗|还在用旧版吗|以后都会用新版吗)(?:呢)?', text))
+
+
 def explanation_query(text, previous):
+    if previous and version_query(text):
+        return previous
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
