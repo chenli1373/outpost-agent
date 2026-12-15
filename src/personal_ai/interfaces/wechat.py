@@ -489,6 +489,15 @@ class WeChatConnector:
                                ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
                 change = change_request(item['text'])
+                if change and change[0] == 'resume' and not change[1]:
+                    has_revision = None
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_candidates'").fetchone():
+                        has_revision = db.execute("""SELECT 1 FROM skill_package_candidates
+                            WHERE json_extract(inputs,'$.origin.task_id')=?
+                            AND id NOT IN (SELECT superseded_by FROM skill_package_revision_lineage WHERE superseded_by IS NOT NULL)
+                            LIMIT 1""", (item['task_id'],)).fetchone()
+                    if has_revision is None:
+                        change = None
                 if change or approval_request(item['text'], []):
                     action = change[0] if change else 'approve'
                     if action in ('resume', 'approve'):
