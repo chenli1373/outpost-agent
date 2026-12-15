@@ -553,7 +553,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not project_key:
             display('请先打开对应的项目，再说“查看项目记忆”。')
             return True
-        items = call('/daily-chat/memories/project?' + urlencode({'project_key': project_key}))['items']
+        items = call('/daily-chat/memories/project?' + urlencode({'project_key': project_key, 'source': 'all'}))['items']
         now = datetime.now(timezone.utc).timestamp()
         labels = []
         numbers = []

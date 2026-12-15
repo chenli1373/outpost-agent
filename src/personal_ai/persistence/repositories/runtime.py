@@ -372,6 +372,18 @@ class RuntimeStore:
                     UPDATE runtime_tasks SET project_preference_source=''
                     WHERE preference_ids!='[]' AND id IN (SELECT id FROM classified)""")
                 db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('project_preference_source')")
+            if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='project_preference_source_orphans'").fetchone():
+                # 旧库可能已删除分类所属的父任务。仅暂停无法追溯来源的无版本分支快照。
+                db.execute("""WITH RECURSIVE forks(id,parent) AS (
+                    SELECT task_id,json_extract(detail,'$.source_task_id') FROM runtime_events
+                    WHERE type='conversation_forked'
+                ), orphan(id) AS (
+                    SELECT f.id FROM forks f WHERE NOT EXISTS (SELECT 1 FROM runtime_tasks t WHERE t.id=f.parent)
+                    UNION SELECT f.id FROM forks f JOIN orphan o ON f.parent=o.id
+                ) UPDATE runtime_tasks SET project_preference_source=''
+                    WHERE id IN (SELECT id FROM orphan) AND preference_ids!='[]'
+                    AND project_preference_source IS NULL AND skill_version IS NULL""")
+                db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('project_preference_source_orphans')")
             if 'worktree_location' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN worktree_location TEXT')
             if 'project_digest' not in columns:
@@ -2082,8 +2094,9 @@ class RuntimeStore:
             budget = self.store.daily_budget(db)
             if budget['limit'] is None or budget['used'] >= budget['limit']:
                 return None
-            tasks = db.execute("""SELECT t.id,t.project_digest FROM runtime_tasks t
+            tasks = db.execute("""SELECT t.id,t.project_digest,t.observation_scope FROM runtime_tasks t
                 WHERE t.status='completed' AND t.skill_scope IS NULL AND t.project_digest IS NOT NULL
+                AND t.session_deleted_at IS NULL AND t.session_archived=0
                 AND NOT t.classification_attempted
                 AND NOT EXISTS (SELECT 1 FROM settings
                     WHERE key='runtime_project_workflow:' || t.project_digest)
@@ -2094,6 +2107,8 @@ class RuntimeStore:
                 if task['project_digest'] in pending_projects:
                     continue
                 for scope in scopes:
+                    if task['observation_scope'] not in (None, str(scope)):
+                        continue
                     key = self.store._observation_policy_key(scope, task['project_digest'])
                     if db.execute('SELECT 1 FROM skill_observation_policies WHERE scope=? AND observe_enabled AND extract_enabled',
                                   (key,)).fetchone():
@@ -2110,7 +2125,8 @@ class RuntimeStore:
                    row_number() OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS rank,
                    lead(c.candidate) OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS previous
             FROM runtime_task_classifications c JOIN runtime_tasks t ON t.id=c.task_id
-            WHERE c.confirmed IS NULL AND t.status='completed'
+            WHERE c.confirmed IS NULL AND t.status='completed' AND t.session_deleted_at IS NULL
+            AND t.session_archived=0 AND (t.observation_scope IS NULL OR t.observation_scope=c.authorized_scope)
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
         ) SELECT task_id,authorized_scope,candidate,project_digest FROM latest
           WHERE rank=1 AND (NOT automatic OR candidate=previous) ORDER BY task_id""")]
@@ -2119,9 +2135,14 @@ class RuntimeStore:
         if db is None:
             with self.store.session() as connection:
                 return self.classification_input(task_id, scope, db=connection)
-        task = db.execute('SELECT project_digest,status,skill_scope FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+        task = db.execute("""SELECT project_digest,status,skill_scope,session_deleted_at,session_archived,
+                             observation_scope FROM runtime_tasks WHERE id=?""", (task_id,)).fetchone()
         if task is None:
             raise KeyError(task_id)
+        if task['session_deleted_at'] is not None or task['session_archived']:
+            raise StateConflict('会话已归档或删除，已停止任务分类')
+        if task['observation_scope'] not in (None, str(scope)):
+            raise StateConflict('任务来源与分类授权不一致')
         digest = task['project_digest']
         if not digest or task['status'] != 'completed' or task['skill_scope'] is not None:
             raise StateConflict('仅对已完成且尚无任务类型的项目任务提议分类')
