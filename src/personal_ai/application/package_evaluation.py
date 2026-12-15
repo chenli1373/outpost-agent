@@ -443,6 +443,7 @@ class PackageComparisons:
                 if review['verdict'] == 'pass':
                     semantic_reviews = review.get('semantic_only_cases', [])
             result = {}
+            conditions = {}
             for link in db.execute('''SELECT digest,evaluation,request_digest FROM skill_package_comparisons
                                       WHERE candidate=? ORDER BY evaluation''', (number,)):
                 row = self.evaluations.read(db, link['evaluation'])
@@ -496,11 +497,12 @@ class PackageComparisons:
                             assessment['status'] = 'no_demonstrated_improvement'
                         assessment['case_count'] = len(reviews)
                         if include_metrics:
-                            from ..rsi.comparison import sample_metrics
+                            from ..rsi.comparison import sample_metrics, sample_conditions
                             usage = self.store.usage(db, 'evaluation', link['evaluation'], reveal=False,
                                                      resumed_from=payload.get('resumed_from'))
                             if metrics := sample_metrics(payload, usage):
                                 assessment['metrics'] = metrics
+                                conditions[str(link['evaluation'])] = sample_conditions(payload)
                         assessment['program_checks'] = package_format_checks(payload, inputs['validation_plan'], bindings=bindings,
                                                                              semantic_reviews=semantic_reviews)
                         assessment['review_status'] = assessment['status']
@@ -508,6 +510,9 @@ class PackageComparisons:
                             assessment['status'] = 'candidate_failed'
                             assessment['candidate_compliance'] = 'failed'
                 result[str(link['evaluation'])] = assessment
+            if include_metrics:
+                from ..rsi.comparison import compare_samples
+                compare_samples(result, conditions)
             return result
 
     def publication_artifacts(self, number):

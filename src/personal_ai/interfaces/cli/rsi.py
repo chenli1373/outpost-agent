@@ -52,7 +52,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -88,6 +88,19 @@ def comparison_text(detail):
         if result.get('evaluation_status') == 'review_blocked':
             reason = '同一题两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由。'
         lines.append(f"{title}对照 #{number} · " + reason)
+        costs = {'lower': '至少一项消耗更少，其余没有增加', 'higher': '至少一项消耗更多，其余没有减少',
+                 'tradeoff': '各有优势', 'equal': '各项相同', 'incomplete_cost': '记录不全，暂时无法比较'}
+        choice = result.get('sample_choice')
+        if choice == 'failed':
+            lines.append('  新方法有未通过的检查，先处理退回问题。速度优势不能抵消缺陷。')
+        elif choice == 'unknown':
+            lines.append('  检查依据不足，暂时无法推荐方法。')
+        elif choice == 'improved':
+            lines.append('  新方法在这组样稿中通过了更多检查，建议继续用独立任务验证。')
+        elif choice in costs:
+            lines.append('  两种方法都通过了样稿审查。比较调用次数、用量和耗时，新方法' + costs[choice] + '。')
+        for peer, relation in result.get('peer_costs', {}).items():
+            lines.append(f'  与同等条件下的方案 #{peer} 相比，本方案' + costs[relation] + '。')
         if result.get('missing_evidence'):
             from .terminal import TERMINAL_CONTROLS
             lines.append('  两份结果都缺少可核实的资料。请先补齐依据，无需评分。')
