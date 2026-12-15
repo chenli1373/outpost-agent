@@ -110,6 +110,7 @@ def inherit(db, owner, source):
         return
     for table, fields in (('daily_dream_policy', 'identity,idle'),
                           ('daily_dream_versions', 'number,version,through,facts,created'),
+                          ('work_practice_candidates', 'number,version,evidence'),
                           ('daily_dream_queue', "number,hex(randomblob(16)),CASE WHEN status='running' THEN 'uncertain' ELSE status END,updated")):
         db.execute(f'INSERT INTO {table} SELECT ?,{fields} FROM {table} WHERE owner=?', (owner, source))
 
@@ -176,8 +177,19 @@ def control(db, owner, number, action, identity, idle):
         JOIN daily_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
     queue = [dict(r) for r in rows]
     for item in queue:
-        if item['status'] == 'suggestions' and (item['number'] != number or not _unreviewed(db, owner, number)):
-            item['status'] = 'done'
+        if item['status'] == 'suggestions':
+            pending = {}
+            if item['number'] == number:
+                saved = {row[0] for row in db.execute('''SELECT evidence FROM work_practice_candidates
+                    WHERE owner=? AND number=? AND version=(SELECT max(version) FROM daily_dream_versions
+                    WHERE owner=? AND number=?)''', (owner, number, owner, number))}
+                # 旧版队列只保留提示，沿用实时核对。
+                pending = {key: conflict for key, conflict in _candidates(db, owner, number).items()
+                           if not saved or key in saved}
+            if pending:
+                item.update(candidate_count=len(pending), conflict_count=sum(pending.values()))
+            else:
+                item['status'] = 'done'
         if not _safe(item['title']):
             item['title'] = '工作 #' + str(item['number'])
     return {'unchanged': unchanged, 'enabled': bool(policy), 'matches': bool(policy and policy['identity'] == identity),
@@ -306,27 +318,32 @@ def check(db, job, *, dispatched=False):
         raise StateConflict('空闲整理依据已变更')
 
 
-def _unreviewed(db, owner, number):
+def _candidates(db, owner, number):
     from .work_context import WorkContext
 
     report = WorkContext.patterns_for(db, owner, number)
     if not report['items'] or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='memories'").fetchone():
-        return False
+        return {}
     project = report['project']
     keys = [row[0] for row in db.execute("""SELECT key FROM memories
         WHERE key GLOB 'work_method_*' AND scope LIKE ?""", ('%:project:' + project,))]
-    return any(not WorkContext.method_reviewed(keys, project, group)
-               and not WorkContext.suggested_skill(db, project, group) for group in report['items'])
+    return {WorkContext.method_revision(0, project, group): bool(group['exceptions'])
+            for group in report['items'] if not WorkContext.method_reviewed(keys, project, group)
+            and not WorkContext.suggested_skill(db, project, group)}
+
+
+def _unreviewed(db, owner, number):
+    return bool(_candidates(db, owner, number))
 
 
 def pending_methods(store, job):
-    # Persist only a hint in the summary queue. Recheck sources on display and confirmation.
+    # 仅保存证据指纹，展示和确认时重新读取当前授权范围内的来源。
     if job['more']:
         return False
     with store.session() as db:
         db.execute('BEGIN')
         check(db, job, dispatched=True)
-        return _unreviewed(db, job['owner'], job['number'])
+        return tuple(_candidates(db, job['owner'], job['number']))
 
 
 def save(store, job, facts, *, dispatched=False, suggestions=False):
@@ -338,6 +355,11 @@ def save(store, job, facts, *, dispatched=False, suggestions=False):
         db.execute('''INSERT INTO daily_dream_versions(owner,number,version,through,facts) VALUES (?,?,?,?,?)''',
                    (*pair, version, job['messages'][-1]['id'], json.dumps(facts, ensure_ascii=False)))
         db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version<=?', (*pair, version-3))
+        if suggestions and not job['more']:
+            if suggestions is True:
+                suggestions = tuple(_candidates(db, *pair))
+            db.executemany('INSERT INTO work_practice_candidates(owner,number,version,evidence) VALUES (?,?,?,?)',
+                           ((*pair, version, key) for key in suggestions))
         db.execute("UPDATE daily_dream_queue SET status=?,stamp=? WHERE stamp=?",
                    ('pending' if job['more'] else 'suggestions' if suggestions else 'done', uuid4().hex, job['stamp']))
 

@@ -103,6 +103,12 @@ class ProactiveChatRecords(WorkContext):
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
             chat_schema.finish_upgrade(db, upgrade)
+            # 派生索引随对应摘要删除，不修改已有会话表的校验记录。
+            db.execute("""CREATE TABLE IF NOT EXISTS work_practice_candidates (
+                owner INTEGER, number INTEGER, version INTEGER, evidence TEXT NOT NULL,
+                PRIMARY KEY(owner,number,version,evidence),
+                FOREIGN KEY(owner,number,version) REFERENCES daily_dream_versions(owner,number,version) ON DELETE CASCADE
+            )""")
 
     def get(self):
         with self.store.session() as db:

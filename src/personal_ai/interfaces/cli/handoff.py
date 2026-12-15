@@ -187,7 +187,13 @@ def _dream_control(api, action, display, confirm):
     if budget['used'] >= (budget['limit'] or 0):
         labels['pending'] = labels['requested'] = '已排队，等待自动额度恢复，无需重复提交'
     for row in state['queue']:
-        display(f"  {row['title']} · {labels[row['status']]}")
+        description = labels[row['status']]
+        if count := row.get('candidate_count'):
+            description = f'{count} 条做法等你确认'
+            if conflicts := row.get('conflict_count'):
+                description += f'，其中 {conflicts} 条也有反例，需要说明适用条件'
+            description += '。说“查看记忆建议”核对来源，确认前不会改变做法。'
+        display(f"  {row['title']} · {description}")
     display('说“查看工作摘要”核对结果，问“上次整理改了什么”，或说“关闭空闲整理”。')
 
 
