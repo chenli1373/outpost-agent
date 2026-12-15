@@ -102,7 +102,13 @@ def holdout_query(text):
                              r'(?:盲评|独立验证)(?:要|需要)准备什么|材料锁定了吗)(?:呢)?', text))
 
 
-def holdout_answer(detail):
+def holdout_request(text):
+    return bool(re.fullmatch(r'(?:请|帮我|我想|我要)?(?:先)?(?:检查|提交|准备|录入|添加|锁定)(?:一下)?'
+                             r'(?:两份|这次的)?(?:独立验证|独立测试|盲评|独立)(?:用的|的)?(?:材料|任务|样例)(?:吧)?',
+                             re.sub(r'[\s，,]', '', text).rstrip('。！!')))
+
+
+def holdout_blocker(detail):
     if detail.get('status') == 'superseded':
         return '这条要求已有更新，请先查看最新的技能修订。'
     if detail.get('presentation_only'):
@@ -113,8 +119,57 @@ def holdout_answer(detail):
         return '这轮已经结束，无需再准备材料。'
     if detail.get('holdout_window_closed'):
         return '这轮已经开始设计改法，不能再补交独立材料。下轮请在开始改进前先锁定材料。'
-    return ('请在开始改进前准备 2 份没用过的真实任务，分别写清要做什么、怎样算做好。'
-            '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。')
+    return None
+
+
+def holdout_answer(detail):
+    if notice := holdout_blocker(detail):
+        return notice
+    hint = ' 可以说“检查独立验证材料”。' if detail.get('holdout_text_only') else ''
+    return ('还没有锁定材料。请在开始改进前准备 2 份没用过的真实任务，分别写清要做什么、怎样算做好。'
+            '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。' + hint)
+
+
+def collect_holdouts(number, project, call_api, read, choose):
+    from hashlib import sha256
+    from .terminal import TERMINAL_CONTROLS
+
+    path = f'/skill-library/revisions/{number}'
+    info = call_api(path)
+    if not project or info['project_digest'] != sha256(project.encode()).hexdigest():
+        return '请在这项修订所属的项目里准备材料。'
+    if notice := holdout_blocker(info):
+        return notice
+    if not info.get('holdout_text_only'):
+        return '这里仅支持纯文字任务。这次请先核对文件和工具要求，再用完整材料清单检查。'
+    cases = []
+    for index in (1, 2):
+        text = read(f'第 {index} 份独立任务 · 写下任务和要求，留空取消 > ')
+        if not text or not text.strip() or text.strip() in ('取消', '/cancel'):
+            return '已取消，没有锁定材料。'
+        if len(text) > 128_000:
+            return f'第 {index} 份超过 128000 字，未截断或锁定。请精简后重新检查。'
+        case = {'name': f'独立任务 {index}', 'packet': text}
+        if info['holdout_explicit_skill']:
+            arguments = read(f'第 {index} 份处理要求 · 希望这个技能怎么处理？留空取消 > ')
+            if not arguments or not arguments.strip() or arguments.strip() in ('取消', '/cancel'):
+                return '已取消，没有锁定材料。'
+            if len(arguments) > 128_000:
+                return f'第 {index} 份处理要求超过 128000 字，未截断或锁定。'
+            case['skill_arguments'] = arguments
+        cases.append(case)
+    check = call_api(path + '/holdouts-check', method='POST', body={'cases': cases})
+    if not check['ready']:
+        reasons = [f"第 {issue['index']} 份 · {issue['reason']}" for issue in check.get('issues', ())]
+        return '\n'.join([*reasons, check['notice']]).translate(TERMINAL_CONTROLS)
+    if choose(f'技能修订 #{number} · 两份材料未发现重复，是否锁定？',
+              ['只检查，暂不锁定', '确认均为未参与改进的真实任务，锁定这两份'],
+              details=(f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS),
+                       '锁定后保存在本机，本轮不能替换。请确认有权使用这些材料。',
+                       '本次不调用模型，不授权后续外发或发布。')) != 1:
+        return '已检查，没有锁定材料。'
+    result = call_api(path + '/holdouts', method='POST', body={'cases': cases, 'real_holdouts': True})
+    return f"已锁定 {result['case_count']} 份独立材料。尚未开始评测。"
 
 
 def explanation_query(text, previous):

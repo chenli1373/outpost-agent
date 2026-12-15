@@ -2503,7 +2503,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看流程修复，请稍后重试。')
                         continue
-                    from .rsi import holdout_answer, holdout_query, weekly_selection
+                    from .rsi import collect_holdouts, holdout_answer, holdout_query, holdout_request, weekly_selection
+                    if previous_revisions and holdout_request(prompt):
+                        viewed_revisions = previous_revisions
+                        if len(previous_revisions) != 1:
+                            print('请先查看一项技能修订，再检查独立验证材料。')
+                            continue
+                        try:
+                            print(collect_holdouts(previous_revisions[0], active_project, call_api,
+                                  lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True), permission_menu))
+                        except _LOOKUP_ERRORS:
+                            print_error('未能确认材料状态，请先问“材料锁定了吗”，再决定是否重试。')
+                        continue
                     selected_feedback = weekly_selection(prompt, previous_feedback, permission_menu)
                     if selected_feedback == []:
                         viewed_feedback, viewed_revisions = previous_feedback, previous_revisions

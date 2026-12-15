@@ -692,6 +692,8 @@ class PackageCandidates:
                 state = 'no_change_required'
             publication = db.execute('SELECT * FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()
             cycle = self.revision_cycle(number, db=db)
+            conditions = inputs.get('replay_conditions') or {}
+            scope = conditions.get('tool_scope', {})
             return {'id': number, 'status': ('published' if publication else 'superseded'
                         if cycle['superseded_by'] is not None else state), 'execution': execution, 'parent': row['parent'],
                     'task_id': inputs['origin']['task_id'], 'artifact_id': inputs['artifact_id'],
@@ -699,6 +701,9 @@ class PackageCandidates:
                     'revision_model': (inputs.get('model_selection') or {}).get('model'),
                     'parent_digest': inputs['parent_digest'], 'rules_digest': inputs['rules_digest'],
                     'revision_cycle': cycle,
+                    'holdout_text_only': bool(conditions) and not scope.get('skill_scripts') and
+                        set(scope.get('capabilities', ())) <= {'document.read'},
+                    'holdout_explicit_skill': frozen_skill_invocation(conditions.get('context', ())) is not None,
                     'holdout_window_closed': self.holdout_window_closed(db, row, cycle),
                     **saved_reflection(db, row, inputs),
                     'version_state': version_state(db, number),
