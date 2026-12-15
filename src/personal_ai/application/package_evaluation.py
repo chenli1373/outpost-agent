@@ -75,7 +75,8 @@ class PackageComparisons:
         prior = self.evaluations.holdout_conflicts(cases, include_prior_evaluations=True, db=db)
         local = package_holdout_conflicts(inputs, cases,
             [PackageReplayCase.model_validate(case) for case in self.candidates._replay_cases(db, number)],
-            self.candidates._replay_materials(db, number) or {})
+            self.candidates._replay_materials(db, number) or {},
+            prior_materials=self.candidates.earlier_revision_materials(db, cycle, number))
         issues = []
         for index, (case, history, overlap) in enumerate(zip(cases, prior, local, strict=True), 1):
             reason = history or overlap

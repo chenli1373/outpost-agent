@@ -35,11 +35,13 @@ def frozen_skill_invocation(context):
                  if message['kind'] == 'skill_invocation' or message.get('navigation') == 'invocation-v1'), None)
 
 
-def package_holdout_conflicts(inputs, holdouts, regressions, original_files):
+def package_holdout_conflicts(inputs, holdouts, regressions, original_files, *, prior_materials=()):
     conditions = inputs.get('replay_conditions') or {}
     context = conditions.get('context', ())
     invocation = frozen_skill_invocation(context)
     historical = [inputs['feedback'], *inputs.get('feedback_history', ()), *original_files.values()]
+    if content := inputs.get('origin', {}).get('content'):
+        historical.append(content)
     if conditions:
         historical.append(conditions['goal'])
     historical.extend(message['content'] for message in context if 'content' in message)
@@ -50,6 +52,7 @@ def package_holdout_conflicts(inputs, holdouts, regressions, original_files):
         names.add(case.name.strip())
         historical.extend([case.packet, *case.material_turns(), *case.read_files.values()])
     frozen = {comparable_packet(text) for text in historical}
+    frozen.update(comparable_packet(text) for text in prior_materials if text.strip())
     conflicts = []
     for case in holdouts:
         texts = [case.packet, *case.material_turns(), *case.read_files.values()]
@@ -1276,6 +1279,27 @@ class PackageCandidates:
         with self.store.session() as db:
             self._baseline(db, number)
             return self._replay_cases(db, number)
+
+    def earlier_revision_materials(self, db, cycle, number):
+        # 同一轮追加反馈后，旧稿、原始快照及回归题仍属于改进材料。未使用的盲评题不自动继承。
+        for member in cycle['members']:
+            if member == number:
+                continue
+            row = db.execute('SELECT inputs FROM skill_package_candidates WHERE id=?', (member,)).fetchone()
+            inputs = json.loads(row['inputs'])
+            yield inputs['feedback']
+            yield inputs['origin']['content']
+            if inputs.get('replay_conditions'):
+                conditions = self._frozen_replay_conditions(inputs)
+                yield conditions['goal']
+                if invocation := frozen_skill_invocation(conditions['context']):
+                    yield invocation['arguments']
+            yield from (self._replay_materials(db, member) or {}).values()
+            for data in self._replay_cases(db, member):
+                case = PackageReplayCase.model_validate(data)
+                yield case.packet
+                yield from case.material_turns()
+                yield from case.read_files.values()
 
     @staticmethod
     def holdout_window_closed(db, row, cycle):
