@@ -431,6 +431,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     installation_receipts = {}
     viewed_versions = {}
     viewed_revisions = []
+    viewed_repairs = []
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
@@ -2416,9 +2417,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
+                previous_repairs, viewed_repairs = viewed_repairs, []
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
-                        viewed_revisions = show_rsi_panel(composer, call_api)
+                        viewed_revisions = show_rsi_panel(composer, call_api, repairs=viewed_repairs)
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
@@ -2436,7 +2438,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
-                    from .rsi import trial_request, try_round, release_query
+                    from .rsi import trial_request, try_round, release_query, repair_followup
                     if previous_revisions and (trial := trial_request(prompt)):
                         viewed_revisions = previous_revisions
                         try:
@@ -2451,9 +2453,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         task_id, opened_history = submitted_id, False
                         print(f'已提交第 {trial[0]} 轮方案的单次试用，任务 #{task_id}。')
                         break
-                    if repair_number := repair_query(prompt):
+                    repair_number = repair_query(prompt) or repair_followup(prompt, previous_repairs, permission_menu)
+                    if repair_number == '':
+                        print('已取消查看。')
+                        continue
+                    if repair_number:
                         try:
-                            print(repair_text(call_api('/repairs/' + repair_number)))
+                            repair = call_api('/repairs/' + repair_number)
+                            if repair['kind'] == 'runtime_harness':
+                                viewed_repairs = [repair_number]
+                            print(repair_text(repair))
                         except _LOOKUP_ERRORS as error:
                             print_error('没有找到这项流程修复。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看流程修复，请稍后重试。')
@@ -2510,6 +2519,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 result = call_api('/rsi?pending=true' if pending else '/rsi')
                                 viewed_revisions = [item['id'].split(':')[1] for item in result['items']
                                                     if item['id'].startswith('package:')]
+                                if not viewed_revisions:
+                                    viewed_repairs = [item['id'].split(':')[1] for item in result['items']
+                                                      if item['label'] == '任务执行流程' and item['id'].startswith('repair:')]
                                 print(progress_text(result, pending).translate(_TERMINAL_CONTROLS))
                             except _LOOKUP_ERRORS:
                                 print_error('暂时无法查看自我优化进度，稍后可以再问一次。')

@@ -272,7 +272,7 @@ def experience_text(entries):
     return '\n'.join(lines)
 
 
-def show_rsi_panel(composer, call_api):
+def show_rsi_panel(composer, call_api, *, repairs=None):
     from .status_panel import show_status_panel
 
     recent = call_api('/rsi')
@@ -298,9 +298,15 @@ def show_rsi_panel(composer, call_api):
 
     def detail(key):
         item = records[key]
+        viewed.clear()
+        if repairs is not None:
+            repairs.clear()
         kind, number = key.split(':')
         if kind == 'repair' and item['label'] == '任务执行流程':
-            return [(None, line, None) for line in repair_text(call_api('/repairs/' + number)).splitlines()]
+            lines = repair_text(call_api('/repairs/' + number)).splitlines()
+            if repairs is not None:
+                repairs.append(number)
+            return [(None, line, None) for line in lines]
         if kind == 'package':
             lines = explanation_text(call_api('/skill-library/revisions/' + number)).splitlines()
             viewed[:] = [number]
@@ -411,6 +417,18 @@ def manage_revision(request, project, viewed, call_api, choose):
     if result.get('changed') and result['version'] == release['previous_version']:
         return '已恢复之前的技能版本。之后这个项目使用该技能时会采用原来的方法。'
     return '没有更改，请重新查看项目当前使用的版本。'
+
+
+def repair_followup(text, previous, choose):
+    if not previous or not re.fullmatch(
+            r'(?:那|所以)?(?:刚才|刚刚|上次)?(?:这个问题|那个问题|的问题|这次故障|这个故障|这个流程|流程修复)?'
+            r'(?:已经|到底|现在)?(?:修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的)',
+            re.sub(r'[\s，,]', '', text).rstrip('？?。！!')):
+        return None
+    if len(previous) == 1:
+        return previous[0]
+    selected = choose('想查看哪次流程修复？', ['返回'] + [f'流程修复 #{n}' for n in previous])
+    return previous[selected - 1] if selected else ''
 
 
 def repair_query(text):
