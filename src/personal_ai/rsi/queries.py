@@ -32,6 +32,10 @@ def progress_query(text):
 
 def change_request(text, *, revision_context=False):
     text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    if revision_context and re.fullmatch(
+            r'(?:请|帮我|试着)?(?:把|将)?(?:这|那|前)?两(?:种|个|套|轮)(?:方案|做法|方法)(?:的)?(?:优点|长处)?'
+            r'(?:合并|结合|组合|合到一起|合起来|取长补短)(?:一下|起来)?(?:试试|试一下)?(?:吧)?', text):
+        return 'combine', None
     if revision_context and (alternative := re.fullmatch(
             r'(?:请|麻烦你)?(?:帮我)?(?:再|另外)?(?:试试|试一下|试|换|想)(?:一?个|一种)?(?:更|比较)?'
             r'(省|省用量|省点用量|省资源|快|省时间|快一点)的?(?:方案|做法|方法)(?:吧)?', text)):

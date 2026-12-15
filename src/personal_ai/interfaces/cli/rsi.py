@@ -116,6 +116,11 @@ def comparison_text(detail):
                 'unchanged': '各份样稿的通过情况没有变化。',
                 'unverified': '条件或检查记录无法核实，暂时无法判断变化。'}
     for number, result in results.items():
+        if combination := result.get('combination_result'):
+            lines.append({'improved': '组合后通过了检查，本次样稿消耗优于前两种做法。',
+                          'mixed': '组合后通过了检查，但消耗没有同时优于前两种做法。',
+                          'failed': '组合后的做法未通过检查，不能采用。',
+                          'unverified': '无法同时核实与前两种做法的对照，暂时不能判断组合效果。'}[combination['status']])
         if goal := result.get('objective_result'):
             tokens = goal['objective'] == 'tokens'
             target = '减少用量' if tokens else '缩短模型调用时间'
@@ -358,6 +363,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
     if not number and len(viewed) == 1:
         number = viewed[0]
+    if not number and action == 'combine':
+        return '请先查看一项技能修订，再告诉我要合并哪两种做法。'
     if not number and action in ('tokens', 'time'):
         return '请先查看想比较的技能修订，再告诉我希望更快还是更省用量。'
     if not number:
@@ -383,7 +390,7 @@ def manage_revision(request, project, viewed, call_api, choose):
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
-    if action in ('tokens', 'time'):
+    if action in ('tokens', 'time', 'combine'):
         evaluations = [key for key, value in info.get('comparison_assessments', {}).items()
                        if value.get('current_candidate') and value.get('verified_review')]
         if len(evaluations) != 1 or info.get('published'):
@@ -391,7 +398,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         body = {'evaluation': int(evaluations[0]), 'objective': action}
         preview = call_api(path + '/alternative', method='POST', body=body)
         goal = '更快' if action == 'time' else '更省用量'
-        if choose(f'再试一个{goal}的方案？', ['保留现有方案', '试用另一种做法'], details=(scope,
+        title = '结合前两轮的优点，重新验证第三种做法？' if action == 'combine' else f'再试一个{goal}的方案？'
+        if choose(title, ['保留现有方案', '试用另一种做法'], details=(scope,
                   f"沿用 {preview['model']} 和原任务材料、技能、反馈及样稿，重新独立审查和对照。".translate(TERMINAL_CONTROLS),
                   f"修订最多再调用 {preview['revision_left']} 次，对照最多 {preview['comparison_left']} 次。",
                   '原方案会存入历史记录。本次试验不会自动切换项目版本。')) != 1:

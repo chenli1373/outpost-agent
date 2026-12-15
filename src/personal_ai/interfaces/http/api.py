@@ -244,7 +244,7 @@ class SkillRoundTrial(BaseModel):
 class AlternativeRequest(BaseModel):
     model_config = {'extra': 'forbid'}
     evaluation: int = Field(gt=0, strict=True)
-    objective: Literal['tokens', 'time']
+    objective: Literal['tokens', 'time', 'combine']
     confirmation: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 

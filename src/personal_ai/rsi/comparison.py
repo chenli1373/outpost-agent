@@ -115,7 +115,7 @@ def compare_samples(results, conditions):
     """Compare only eligible methods under identical conditions, including all earlier peers."""
     eligible = {}
     for number, result in results.items():
-        for field in ('peer_costs', 'cost_frontier', 'sample_choice', 'round_comparison', 'dominated_by', 'objective_result'):
+        for field in ('peer_costs', 'cost_frontier', 'sample_choice', 'round_comparison', 'dominated_by', 'objective_result', 'combination_result'):
             result.pop(field, None)
         if 'metrics' not in result:
             continue
@@ -172,12 +172,22 @@ def repair_outcome(previous, current):
 
 def assess_objectives(results, trials):
     """只比较用户确认时指定的方案和复验结果，不以其他轮次替代。"""
+    trials = list(trials)
     for trial in trials:
         start, end = str(trial['evaluation']), str(trial['next_evaluation'])
         previous, current = results.get(start), results.get(end)
         if not previous or not current or 'metrics' not in current or 'metrics' not in previous:
             continue
         objective = trial['objective']
+        if objective == 'combine':
+            first = next((str(t['evaluation']) for t in trials if str(t['next_evaluation']) == start), None)
+            summary = current['combination_result'] = {'status': 'unverified'}
+            if current.get('sample_choice') == 'failed':
+                summary['status'] = 'failed'
+            elif first and {first, start} <= current.get('peer_costs', {}).keys():
+                relations = [current['peer_costs'][key] for key in (first, start)]
+                summary['status'] = 'improved' if relations == ['lower', 'lower'] else 'mixed'
+            continue
         if objective not in ('tokens', 'time'):
             continue
         summary = current['objective_result'] = {'objective': objective, 'previous': start}
@@ -188,3 +198,13 @@ def assess_objectives(results, trials):
         delta = current['metrics']['candidate'][field] - previous['metrics']['candidate'][field]
         summary.update(status='improved' if delta < 0 else 'unchanged' if not delta else 'worse',
                        difference=round(delta, 3))
+
+
+def complementary_rounds(first, second, first_id):
+    """两轮各有可测优势时，才值得用最后一轮试验组合。"""
+    if (not first or first.get('round') != 1 or second.get('round') != 2
+            or second.get('peer_costs', {}).get(first_id) != 'tradeoff'
+            or not all(item.get('verified_review') and item.get('cost_frontier') for item in (first, second))):
+        return False
+    a, b = (item['metrics']['candidate'] for item in (first, second))
+    return (a['tokens'] - b['tokens']) * (a['elapsed_call_seconds'] - b['elapsed_call_seconds']) < 0

@@ -849,7 +849,7 @@ class PackageComparisons:
     def alternative(self, number, evaluation, scope, model, *, objective, confirmation=None):
         """预览与确认使用同一份冻结依据，在事务中复核后排队。"""
         from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
-        if objective not in ('tokens', 'time'):
+        if objective not in ('tokens', 'time', 'combine'):
             raise StateConflict('请说明希望减少用量还是缩短等待。')
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE' if confirmation else 'BEGIN')
@@ -862,7 +862,8 @@ class PackageComparisons:
                     or self.candidates.frozen_holdouts(db, number) is not None
                     or db.execute('SELECT 1 FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()):
                 raise StateConflict('目前只能为尚未发布、仅调整呈现方式的普通样稿试用其他方案。')
-            result = self.assessments(number, db=db, include_metrics=True).get(str(evaluation))
+            results = self.assessments(number, db=db, include_metrics=True)
+            result = results.get(str(evaluation))
             if (not result or not result['current_candidate'] or result.get('sample_choice') not in
                     ('improved', 'lower', 'higher', 'tradeoff', 'equal')):
                 raise StateConflict('请先完成原方案的审查和样稿对照，并核对用量。')
@@ -878,6 +879,21 @@ class PackageComparisons:
             if db.execute('SELECT 1 FROM skill_package_alternatives WHERE candidate=? AND objective=?',
                           (number, objective)).fetchone():
                 raise StateConflict('本次改进已经试过这个方向，请查看已有结果。')
+            parents = None
+            if objective == 'combine':
+                from ..rsi.comparison import complementary_rounds
+                prior = db.execute("""SELECT evaluation,metrics,payload_digest FROM skill_package_alternatives
+                    WHERE candidate=? AND attempt=1 AND next_evaluation=?""", (number, evaluation)).fetchone()
+                if not prior or row['candidate_attempt'] != 2:
+                    raise StateConflict('需要先在同一组样稿上比较两种通过审核的做法。')
+                first = results.get(str(prior['evaluation']))
+                if not complementary_rounds(first, result, str(prior['evaluation'])):
+                    raise StateConflict('还没有证据表明一种更快、另一种更省用量。先保留现有方案，不再花费额度。')
+                original = json.loads(self.evaluations.read(db, prior['evaluation'])['payload'])
+                if (_digest(original) != prior['payload_digest'] or
+                        first['metrics']['candidate'] != json.loads(prior['metrics'])):
+                    raise StateConflict('第一次对照的记录已变化，暂时无法合并。')
+                parents = [prior['payload_digest'], _digest(payload)]
             revision = self.candidates.revision_budget(number, db=db)
             comparison = self.cycle_budget(number, request['call_limit'], db=db)
             daily = self.store.daily_budget(db)
@@ -888,6 +904,8 @@ class PackageComparisons:
                 raise StateConflict(f'剩余额度不足，至少需要 2 次修订和 {minimum} 次对照调用。已保留原方案。')
             preview = {'evaluation': evaluation, 'objective': objective, 'model': model, 'revision_left': left,
                        'comparison_left': trials, 'project_digest': inputs['project_digest'], 'epoch': control['epoch']}
+            if parents:
+                preview['parent_digests'] = parents
             stamp = _digest([number, preview, payload])
             if confirmation is None:
                 return dict(preview, confirmation=stamp)
