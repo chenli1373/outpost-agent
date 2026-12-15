@@ -2,6 +2,13 @@
 import re
 
 
+def task_version_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    return bool(re.fullmatch(r'(?:请问|帮我看看|查一下)?(?:这个任务|这次任务|当前任务|这个会话|这次)(?:的)?'
+                             r'(?:新方法|新做法|技能改进|技能优化|新版本|改进)(?:现在|已经)?'
+                             r'(?:生效了吗|启用了吗|在用吗|发布了吗|用上了吗|还是试用吗)(?:呢)?', text))
+
+
 def progress_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if re.fullmatch(r'(?:你)?(?:最近|这几天|现在)?(?:又|都)?(?:学会了?|学到了?|改进了?|优化了?)(?:哪些新东西|哪些地方|什么|啥)(?:了|啊|吗|呢)?', text) and text.startswith(('你', '最近', '这几天')):

@@ -2,7 +2,7 @@
 import re
 
 from ...rsi.interruption import budget_notice
-from ...rsi.queries import progress_query as progress_query
+from ...rsi.queries import progress_query as progress_query, task_version_query
 from ...rsi.versions import version_notice, version_answer
 
 
@@ -62,6 +62,8 @@ def trial_usage_query(text):
 
 
 def version_query(text):
+    if task_version_query(text):
+        return True
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     return bool(re.fullmatch(r'(?:那|这个项目|这次|刚才)?(?:现在|目前)?(?:用的是哪(?:一)?版(?:本)?|在用哪(?:一)?版(?:本)?|'
                              r'换成新版了吗|新(?:版|方法|方案)生效了吗|已经生效了吗|试用了几次|试用过几次|试用成功了吗|'

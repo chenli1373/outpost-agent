@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from . import wechat_inbox
 from ..domain.questions import model_question
-from ..rsi.queries import change_request, progress_query
+from ..rsi.queries import change_request, progress_query, task_version_query
 from ..rsi.engine import task_progress_text
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
@@ -70,6 +70,13 @@ class WeChatReceipt:
     reason: str | None = None
     task_id: int | None = None
     session_id: int | None = None
+
+
+def _session_title(goal, limit):
+    if not goal:
+        return None
+    title = goal.partition('\n\n本轮项目目录：')[0].strip()
+    return ' '.join(title.split())[:limit] or '当前会话'
 
 
 class WeChatConnector:
@@ -486,7 +493,7 @@ class WeChatConnector:
                     message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
-                if query := progress_query(item['text']):
+                if query := ('version' if task_version_query(item['text']) else progress_query(item['text'])):
                     task = db.execute("""SELECT w.task_id FROM wechat_private_sessions w
                         JOIN runtime_tasks t ON t.id=w.task_id
                         WHERE w.generation=? AND w.selection=? AND t.session_archived=0
@@ -579,8 +586,9 @@ class WeChatConnector:
         if match is None:
             return None
         number, topic = match.groups()
+        db.create_function('wechat_title', 2, _session_title)
         candidates = db.execute('''SELECT DISTINCT i.selection,i.task_id,
-                COALESCE(t.session_name,substr(t.goal,1,80)) AS title
+                COALESCE(t.session_name,wechat_title(t.goal,80)) AS title
             FROM wechat_private_inputs i JOIN runtime_tasks t ON t.id=i.task_id
             JOIN wechat_web_approvals a ON a.input_id=i.id
             JOIN wechat_private_sessions w ON w.generation=i.generation AND w.selection=i.selection AND w.task_id=i.task_id
@@ -642,8 +650,9 @@ class WeChatConnector:
                 self._reserve(db, task_id, row['id'])
 
     def _sessions(self, db, generation):
+        db.create_function('wechat_title', 2, _session_title)
         sessions = [dict(row) for row in db.execute('''SELECT w.selection,w.task_id,
-                CASE WHEN w.selection='main' THEN '总会话' ELSE COALESCE(t.session_name,substr(t.goal,1,70)) END AS title,
+                CASE WHEN w.selection='main' THEN '总会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
                 s.id AS session_id,p.directory AS project
             FROM wechat_private_sessions w JOIN runtime_tasks t ON t.id=w.task_id
             LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
@@ -692,7 +701,7 @@ class WeChatConnector:
                    (generation,))
         db.execute('UPDATE wechat_private_binding SET selection=?,task_id=? WHERE generation=? AND active=1',
                    (row['selection'], row['task_id'], generation))
-        return f"已切换到 {row['title']}。"
+        return f"已切换到 {row['title'].rstrip('。')}。"
 
     def local_session_control(self, *, to_main=False):
         with self.store.session() as db:
@@ -1515,9 +1524,10 @@ class WeChatConnector:
     def _claim_queue_notice(self):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.create_function('wechat_title', 2, _session_title)
             row = db.execute('''SELECT i.*,b.chat_id,'queue' AS delivery_kind,
                 CASE WHEN i.selection='main' THEN '总会话'
-                    ELSE COALESCE(t.session_name,substr(t.goal,1,70),'当前会话') END AS title
+                    ELSE COALESCE(t.session_name,wechat_title(t.goal,70),'当前会话') END AS title
                 FROM wechat_private_inputs i JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
                 LEFT JOIN wechat_private_sessions s ON s.generation=i.generation AND s.selection=i.selection
                 LEFT JOIN runtime_tasks t ON t.id=COALESCE(i.task_id,s.task_id)
@@ -1530,8 +1540,9 @@ class WeChatConnector:
     def _claim_reply(self):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.create_function('wechat_title', 2, _session_title)
             row = db.execute('''SELECT i.*, b.chat_id, 'reply' AS delivery_kind,
-                COALESCE(t.session_name,substr(t.goal,1,70)) AS title, m.content AS reply,
+                COALESCE(t.session_name,wechat_title(t.goal,70)) AS title, m.content AS reply,
                 json_extract(f.detail,'$.status') AS finish_status
                 FROM wechat_private_inputs i JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
                 LEFT JOIN runtime_tasks t ON t.id=i.task_id

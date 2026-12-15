@@ -125,7 +125,7 @@ def snapshot(store, *, pending=False, limit=8):
 
 def task_progress_text(db, task_id, query):
     """只返回指定任务的固定状态文案，避免暴露跨任务的反思、编号和统计。"""
-    if query not in ('all', 'pending'):
+    if query not in ('all', 'pending', 'version'):
         return '微信只显示当前任务的技能改进进度。项目经验和审核统计请在电脑上查看。'
     if task_id is None:
         return '请先切换到要查看的任务会话，再问“你最近优化了什么？”。说“有哪些会话”可以查看列表。'
@@ -141,6 +141,11 @@ def task_progress_text(db, task_id, query):
             continue
         if row['status'] == 'reviewed' and not row['released'] and row['outcome'] == 'pass':
             message = '审查通过，尚未发布。请在电脑上核对效果。'
+        if query == 'version':
+            if row['released']:
+                message = version_notice(version_state(db, row['id'])) + '。'
+            else:
+                message = '还没有生效。' + message
         messages.append(message)
         if len(messages) == 5:
             break
