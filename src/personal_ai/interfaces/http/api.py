@@ -5653,7 +5653,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                       count=len(b['observation_ids'])) for b in batches[:5]])
             result.append(item)
         response = {'sources': result}
-        pending_memories = len(memory.suggestions(memory.project_scope(inbox, project))) if project else 0
+        memory_sources = {str(source_inbox) for source_inbox in sources.values()}
+        pending_memories = (sum(len(memory.suggestions(memory.project_scope(source_inbox, project)))
+                            for source_inbox in memory_sources) if project else 0)
         if pending_memories:
             response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
