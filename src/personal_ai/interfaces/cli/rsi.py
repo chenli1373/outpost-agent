@@ -142,33 +142,44 @@ def collect_holdouts(number, project, call_api, read, choose):
         return notice
     if not info.get('holdout_text_only'):
         return '这里仅支持纯文字任务。这次请先核对文件和工具要求，再用完整材料清单检查。'
-    cases = []
-    for index in (1, 2):
-        text = read(f'第 {index} 份独立任务 · 写下任务和要求，留空取消 > ')
-        if not text or not text.strip() or text.strip() in ('取消', '/cancel'):
-            return '已取消，没有锁定材料。'
-        if len(text) > 128_000:
-            return f'第 {index} 份超过 128000 字，未截断或锁定。请精简后重新检查。'
-        case = {'name': f'独立任务 {index}', 'packet': text}
-        if info['holdout_explicit_skill']:
-            arguments = read(f'第 {index} 份处理要求 · 希望这个技能怎么处理？留空取消 > ')
-            if not arguments or not arguments.strip() or arguments.strip() in ('取消', '/cancel'):
+    cases = {}
+    pending = [1, 2]
+    while True:
+        for index in pending:
+            text = read(f'第 {index} 份独立任务 · 写下任务和要求，留空取消 > ')
+            if not text or not text.strip() or text.strip() in ('取消', '/cancel'):
                 return '已取消，没有锁定材料。'
-            if len(arguments) > 128_000:
-                return f'第 {index} 份处理要求超过 128000 字，未截断或锁定。'
-            case['skill_arguments'] = arguments
-        cases.append(case)
-    check = call_api(path + '/holdouts-check', method='POST', body={'cases': cases})
-    if not check['ready']:
-        reasons = [f"第 {issue['index']} 份 · {issue['reason']}" for issue in check.get('issues', ())]
-        return '\n'.join([*reasons, check['notice']]).translate(TERMINAL_CONTROLS)
+            if len(text) > 128_000:
+                return f'第 {index} 份超过 128000 字，未截断或锁定。请精简后重新检查。'
+            case = {'name': f'独立任务 {index}', 'packet': text}
+            if info['holdout_explicit_skill']:
+                arguments = read(f'第 {index} 份处理要求 · 希望这个技能怎么处理？留空取消 > ')
+                if not arguments or not arguments.strip() or arguments.strip() in ('取消', '/cancel'):
+                    return '已取消，没有锁定材料。'
+                if len(arguments) > 128_000:
+                    return f'第 {index} 份处理要求超过 128000 字，未截断或锁定。'
+                case['skill_arguments'] = arguments
+            cases[index] = case
+        batch = [cases[1], cases[2]]
+        check = call_api(path + '/holdouts-check', method='POST', body={'cases': batch})
+        if check['ready']:
+            break
+        issues = check.get('issues', ())
+        pending = sorted({issue['index'] for issue in issues})
+        if not pending or not set(pending) <= cases.keys():
+            return check['notice'].translate(TERMINAL_CONTROLS)
+        reasons = [f"第 {issue['index']} 份 · {issue['reason']}".translate(TERMINAL_CONTROLS) for issue in issues]
+        label = '重新填写两份' if len(pending) == 2 else f'只换第 {pending[0]} 份，保留另一份'
+        if choose('材料还不能锁定，要换一份再检查吗？' if len(pending) == 1 else '两份材料都需要调整，要重新填写吗？',
+                  ['先退出，不保存材料', label], details=tuple(reasons)) != 1:
+            return '已取消，没有锁定材料。'
     if choose(f'技能修订 #{number} · 两份材料未发现重复，是否锁定？',
               ['只检查，暂不锁定', '确认均为未参与改进的真实任务，锁定这两份'],
               details=(f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS),
                        '锁定后保存在本机，本轮不能替换。请确认有权使用这些材料。',
                        '本次不调用模型，不授权后续外发或发布。')) != 1:
         return '已检查，没有锁定材料。'
-    result = call_api(path + '/holdouts', method='POST', body={'cases': cases, 'real_holdouts': True})
+    result = call_api(path + '/holdouts', method='POST', body={'cases': batch, 'real_holdouts': True})
     return f"已锁定 {result['case_count']} 份独立材料。尚未开始评测。"
 
 
