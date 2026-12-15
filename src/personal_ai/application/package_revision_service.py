@@ -14,7 +14,7 @@ from ..persistence.database import DispatchBudgetReached, StateConflict
 
 
 async def generate_package_candidate(candidates, number, *, runner, model_id, call_limit,
-                                     authorize, budget=None):
+                                     authorize, budget=None, before_dispatch=None):
     """authorize(db) 由正式服务提供，不能用准备候选时的旧授权代替。"""
     inputs, package, saved = _start_package_run(candidates, number, model_id, call_limit, authorize)
     if inputs['validation_plan'] is None:
@@ -45,7 +45,7 @@ async def generate_package_candidate(candidates, number, *, runner, model_id, ca
         async def call(prompt):
             nonlocal response
             response = await _package_call(candidates, number, prompt, stage='candidate', attempt=attempt,
-                runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize)
+                runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize, before_dispatch=before_dispatch)
             return response
 
         try:
@@ -64,7 +64,7 @@ async def generate_package_candidate(candidates, number, *, runner, model_id, ca
 
 
 async def _package_call(candidates, number, prompt, *, stage, attempt, runner, model_id,
-                        call_limit, authorize, candidate_digest=None):
+                        call_limit, authorize, candidate_digest=None, before_dispatch=None):
     store = candidates.store
     request_digest = sha256((model_id + '\n' + prompt).encode()).hexdigest()
 
@@ -107,12 +107,13 @@ async def _package_call(candidates, number, prompt, *, stage, attempt, runner, m
             WHERE candidate=? AND stage=? AND attempt=?''', (text, number, stage, attempt))
 
     return await measured_call(store, runner, prompt, kind='skill_package_revision', owner=number,
-        attempt=attempt, model=model_id, stage='Skill package ' + stage, authorize=lambda: None,
+        attempt=attempt, model=model_id, stage='Skill package ' + stage,
+        authorize=before_dispatch or (lambda: None),
         authorize_in_transaction=dispatch, automatic=True,
         dispatch_budget=(candidates.revision_cycle(number)['root'], 'validation', call_limit), save_result=save_response)
 
 
-async def review_package_coverage(candidates, number, *, runner, model_id, call_limit, authorize, budget=None):
+async def review_package_coverage(candidates, number, *, runner, model_id, call_limit, authorize, budget=None, before_dispatch=None):
     from ..agents.experience import review_skill_coverage, SkillReviewFormatError
 
     with candidates.store.session() as db:
@@ -144,7 +145,7 @@ async def review_package_coverage(candidates, number, *, runner, model_id, call_
     for review_attempt in (1, 2):
         async def call(prompt):
             return await _package_call(candidates, number, prompt, stage=f'coverage:{attempt}', attempt=review_attempt,
-                runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize)
+                runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize, before_dispatch=before_dispatch)
         try:
             history = inputs.get('feedback_history', [inputs['feedback']])
             result = await review_skill_coverage(call, baseline, history, budget=budget, previous_error=error,
@@ -168,7 +169,7 @@ async def review_package_coverage(candidates, number, *, runner, model_id, call_
         return result
 
 
-async def review_package_candidate(candidates, number, *, runner, model_id, authorize, budget=None):
+async def review_package_candidate(candidates, number, *, runner, model_id, authorize, budget=None, before_dispatch=None):
     from ..agents.experience import SkillReviewFormatError
     from ..agents.skill_package import review_package
 
@@ -197,7 +198,7 @@ async def review_package_candidate(candidates, number, *, runner, model_id, auth
         async def call(prompt):
             return await _package_call(candidates, number, prompt, stage=f"consistency:{current['candidate_attempt']}", attempt=attempt,
                 runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize,
-                candidate_digest=candidate.digest)
+                candidate_digest=candidate.digest, before_dispatch=before_dispatch)
 
         try:
             result = await review_package(call, baseline, candidate, feedback=inputs['feedback'],
@@ -244,7 +245,7 @@ def _start_package_run(candidates, number, model_id, call_limit, authorize):
 
 
 async def plan_package_candidate(candidates, number, *, runner, model_id, call_limit, authorize, budget=None,
-                                 candidate_model_id=None):
+                                 candidate_model_id=None, before_dispatch=None):
     from ..agents.experience import plan_skill_validation
     from ..agents.skill_package import editable_documents
 
@@ -267,7 +268,7 @@ async def plan_package_candidate(candidates, number, *, runner, model_id, call_l
         nonlocal attempt
         attempt += 1
         return await _package_call(candidates, number, prompt, stage='plan', attempt=attempt,
-            runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize)
+            runner=runner, model_id=model_id, call_limit=call_limit, authorize=authorize, before_dispatch=before_dispatch)
 
     def save_error(error):
         with candidates.store.session() as db:
@@ -295,11 +296,12 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
         candidates.require_execution(db, job)
         resolve_runner(job['model_selection'])
 
-    def yield_after_save():
-        if should_yield is None or not should_yield():
-            return False
-        candidates.finish_execution(job, 'queued', 'foreground_pending')
-        return True
+    class ForegroundPending(Exception):
+        pass
+
+    def check_foreground():
+        if should_yield is not None and should_yield():
+            raise ForegroundPending
 
     try:
         readiness = candidates.candidate_readiness(job['candidate'])
@@ -318,7 +320,8 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
         candidates.freeze_budget(job, budget)
         if isinstance(runner, PiRunner) and budget is not None and budget.thinking_level is not None:
             runner = runner.for_evaluation(budget.thinking_level)
-        options = dict(runner=runner, model_id=model_id, call_limit=job['call_limit'], authorize=authorize, budget=budget)
+        options = dict(runner=runner, model_id=model_id, call_limit=job['call_limit'],
+                       authorize=authorize, budget=budget, before_dispatch=check_foreground)
         await plan_package_candidate(candidates, job['candidate'], **options)
         if job['plan_only']:
             candidates.finish_execution(job, 'planned')
@@ -329,8 +332,7 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
                                         readiness['reason'])
             return
         while True:
-            if yield_after_save():
-                return 'yielded'
+            check_foreground()
             try:
                 await generate_package_candidate(candidates, job['candidate'], **options)
             except SkillEvidenceInsufficient as decision:
@@ -345,14 +347,16 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
                     break
                 continue
 
-            if yield_after_save():
-                return 'yielded'
+            check_foreground()
             review = await review_package_candidate(candidates, job['candidate'], runner=runner, model_id=model_id,
-                                                   authorize=authorize, budget=budget)
+                                                   authorize=authorize, budget=budget, before_dispatch=check_foreground)
             if review['verdict'] != 'revise':
                 candidates.finish_execution(job, 'reviewed')
                 break
             candidates.retire_rejected_candidate(job['candidate'], authorize=authorize)
+    except ForegroundPending:
+        candidates.finish_execution(job, 'queued', 'foreground_pending')
+        return 'yielded'
     except asyncio.CancelledError:
         candidates.finish_execution(job, 'waiting', 'service_interrupted')
         raise
