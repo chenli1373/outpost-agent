@@ -2464,12 +2464,26 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         task_id, opened_history = submitted_id, False
                         print(f'已提交第 {trial[0]} 轮方案的单次试用，任务 #{task_id}。')
                         break
-                    from .rsi import composition_query
-                    if pair := composition_query(prompt, previous_repairs):
+                    from .rsi import composition_query, composition_trial
+                    trial = composition_trial(prompt, previous_repairs)
+                    if pair := trial or composition_query(prompt, previous_repairs):
                         try:
                             check = call_api(f'/repairs/{pair[0]}/composition-check/{pair[1]}')
                             print(check['notice'].translate(_TERMINAL_CONTROLS))
                             viewed_repairs = list(pair)
+                            if check['ready_for_experiment'] and trial:
+                                choice = permission_menu(f'一起测试流程修复 #{pair[0]} 和 #{pair[1]}？',
+                                    ['暂时不试', '在副本里试一次'], details=(
+                                        '在隔离副本里分别检查原版和组合版，通常需要几分钟。',
+                                        '不联网、不调用模型，也不会替换正在使用的程序。'))
+                                if choice == 1:
+                                    result = call_api(f'/runtime/repairs/{pair[0]}/composition-replay/{pair[1]}',
+                                                      method='POST', body={'confirmation': check['confirmation']}, timeout=150)
+                                    print(result['notice'].translate(_TERMINAL_CONTROLS))
+                                else:
+                                    print('没有启动测试。')
+                            elif check['ready_for_experiment']:
+                                print('想在副本里验证，可以说“把这两项一起试试”。')
                         except _LOOKUP_ERRORS:
                             print_error('暂时无法比较这两项流程修复，请核对记录编号。')
                         continue

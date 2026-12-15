@@ -427,17 +427,42 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
         raise StateConflict('该目标文件没有配置固定的隔离回放测试集')
 
     root = Path(__file__).resolve().parents[3]
+    def started(record):
+        store.record_repair_attempt(repair_id, record)
+
+    record = _isolated_comparison(root, repair_id, tests, candidate_digest, patch,
+                                  [(repair, candidate, patch['original_digest'])], started, timeout)
+    with store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            store.check_runtime_repair_origin(repair['trigger'], db=db)
+        except StateConflict:
+            record.update(verdict='interrupted', error='repair_origin_changed')
+        _, record['comparison_note'] = probe(record)
+        store.record_repair_attempt(repair_id, record, db=db)
+    return record | {'status': store.get_repair(repair_id)['status']}
+
+
+def _isolated_comparison(root, repair_id, tests, candidate_digest, patch, changes, started, timeout, *, frozen_tests=None):
+    """原版与修改版共用固定用例和超时，只在临时副本写入修改。"""
     replay_root = Path(tempfile.mkdtemp(prefix=f'personal-ai-repair-{repair_id}-', dir='/tmp'))
     replay_started = False
     baseline = {}
     try:
         for name in ('src', 'tests'):
             shutil.copytree(root / name, replay_root / name)
-        _require_runtime_source_context(repair, candidate['target'], root=replay_root)
-        replay_target = replay_root / candidate['target']
-        source = replay_target.read_text()
-        if sha256(source.encode()).hexdigest() != patch['original_digest']:
-            raise StateConflict('回放副本的目标文件在结构检查后发生变化，请重新发起隔离回放')
+        updates = {}
+        for repair, candidate, expected in changes:
+            target = candidate['target']
+            _require_runtime_source_context(repair, target, root=replay_root)
+            path = replay_root / target
+            source = path.read_text()
+            if sha256(source.encode()).hexdigest() != expected:
+                raise StateConflict('回放副本的目标文件在结构检查后发生变化，请重新发起隔离回放')
+            current = updates.get(path, source)
+            if current.count(candidate['old_text']) != 1:
+                raise StateConflict('修改位置已变化，请重新核对。')
+            updates[path] = current.replace(candidate['old_text'], candidate['new_text'], 1)
         replay_home = replay_root / '.home'
         replay_tmp = replay_root / '.tmp'
         replay_home.mkdir()
@@ -468,12 +493,15 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
                       'isolation_mode': 'unavailable'}
         else:
             test_digests = _fixed_test_digests(replay_root, tests)
+            if frozen_tests is not None and test_digests != frozen_tests:
+                raise StateConflict('组合测试范围已变化，请重新核对。')
             env['PYTHONPATH'] = f'{replay_root / "src"}:{site_packages}'
-            sandbox_pythonpath = f'/workspace/src:{site_packages}'
+            # 虚拟环境可能位于 /tmp，挂载到独立位置以免被隔离临时目录遮盖。
+            sandbox_pythonpath = '/workspace/src:/opt/replay-deps'
             command = [str(bwrap), '--unshare-all', '--die-with-parent', '--cap-drop', 'ALL', '--clearenv',
                        '--ro-bind', str(replay_root / 'src'), '/workspace/src',
                        '--ro-bind', str(replay_root / 'tests'), '/workspace/tests',
-                       '--ro-bind', str(venv_root), str(venv_root),
+                       '--ro-bind', str(site_packages.resolve()), '/opt/replay-deps',
                        '--ro-bind', str(python_root), str(python_root),
                        '--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
                        '--ro-bind-try', '/lib64', '/lib64', '--ro-bind', '/bin', '/bin',
@@ -483,7 +511,7 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
                        '--setenv', 'LANG', env['LANG'], '--setenv', 'LC_ALL', env['LC_ALL'],
                        '--setenv', 'PYTHONNOUSERSITE', '1', '--setenv', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD', '1',
                        '--', str(python_binary), '-c', _FIXED_TEST_RUNNER, *tests]
-            store.record_repair_attempt(repair_id, {
+            started({
                 'stage': 'isolated_replay', 'verification_kind': 'isolated_test',
                 'verdict': 'running', 'behavior_verified': False, 'production_applied': False,
                 'repair_id': repair_id, 'tests': list(tests), 'candidate_digest': candidate_digest,
@@ -503,7 +531,8 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
             baseline = _fixed_test_result(original)
             if monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(command, timeout)
-            replay_target.write_text(source.replace(candidate['old_text'], candidate['new_text'], 1))
+            for path, updated in updates.items():
+                path.write_text(updated)
             result = subprocess.run(command, cwd=replay_root, env=env, capture_output=True,
                                     text=True, timeout=max(0, deadline - monotonic()), check=False)
             test_result = _fixed_test_result(result)
@@ -534,15 +563,7 @@ def run_isolated_runtime_replay(store, repair_id, *, timeout=120):
         shutil.rmtree(replay_root, ignore_errors=True)
     if baseline:
         record['baseline'] = baseline
-    with store.session() as db:
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            store.check_runtime_repair_origin(repair['trigger'], db=db)
-        except StateConflict:
-            record.update(verdict='interrupted', error='repair_origin_changed')
-        _, record['comparison_note'] = probe(record)
-        store.record_repair_attempt(repair_id, record, db=db)
-    return record | {'status': store.get_repair(repair_id)['status']}
+    return record
 
 
 def _runtime_repair_candidate(store, repair_id, *, require_strong_isolation=False):
@@ -1052,15 +1073,15 @@ def approve_review_format(store, scope, model, contract, repair_id):
         return store.review_format_release(scope, model, db=db)
 
 
-def composition_check(store, first, second):
+def _composition_plan(store, first, second):
     """只核对两份修复的现有证据，不生成可应用补丁或复用审批。"""
 
     def reply(message, *, ready=False):
-        return {'ready_for_experiment': ready, 'notice': message + ' 未修改程序。'}
+        return {'ready_for_experiment': ready, 'notice': message + ' 未修改程序。'}, changes
 
+    changes = []
     if first == second:
         return reply('这是同一条修复记录，请选择两条不同的记录。')
-    changes = []
     for number in (first, second):
         try:
             repair, candidate, replay = _runtime_repair_candidate(store, number, require_strong_isolation=True)
@@ -1076,12 +1097,12 @@ def composition_check(store, first, second):
             updated = source.replace(candidate['old_text'], candidate['new_text'], 1)
             if sha256(updated.encode()).hexdigest() != patch.get('patched_digest'):
                 return reply(f'流程修复 #{number} 的回放版本无法确认，请重新验证。')
-            changes.append((path, source, candidate))
+            changes.append((path, source, candidate, repair, replay))
         except StateConflict as error:
             return reply(f'流程修复 #{number} 暂不能组合。{error}')
     if changes[0][0] == changes[1][0]:
-        _, source, left = changes[0]
-        _, other, right = changes[1]
+        _, source, left, *_ = changes[0]
+        _, other, right, *_ = changes[1]
         if source != other:
             return reply('两份方案依据的文件版本不同，请先核对。')
         a_start, b_start = source.index(left['old_text']), source.index(right['old_text'])
@@ -1096,3 +1117,55 @@ def composition_check(store, first, second):
         if not merged or merged == source or merged != combine(right, left):
             return reply('两份改动可能互相覆盖，不能直接组合。')
     return reply('两项改动各自有改善证据。组合后仍须重新隔离验证、核对原任务和独立任务，并另行审批。', ready=True)
+
+
+def _composition_preview(store, first, second):
+    preview, changes = _composition_plan(store, first, second)
+    if preview['ready_for_experiment']:
+        evidence = [(repair['trigger'], candidate, replay) for _, _, candidate, repair, replay in changes]
+        preview['confirmation'] = _runtime_candidate_digest([first, second, evidence])
+    return preview, changes
+
+
+def composition_check(store, first, second):
+    return _composition_preview(store, first, second)[0]
+
+
+def replay_composition(store, first, second, confirmation, *, timeout=120):
+    """组合实验的证据独立留存，不作为任一单项的应用凭证。"""
+    preview, changes = _composition_preview(store, first, second)
+    if not confirmation or preview.get('confirmation') != confirmation:
+        raise StateConflict('修复方案或验证依据已变化，请重新核对后再试。')
+    root = Path(__file__).resolve().parents[3]
+    tests = tuple(dict.fromkeys(test for _, _, patch, _, _ in changes for test in ISOLATED_TESTS[patch['target']]))
+    frozen = _fixed_test_digests(root, tests)
+    inputs = []
+    outputs = {}
+    for _, source, candidate, repair, replay in changes:
+        if any(frozen.get(name) != digest for name, digest in replay['test_digests'].items()):
+            raise StateConflict('固定测试内容已变化，请重新核对。')
+        inputs.append((repair, candidate, replay['patch']['original_digest']))
+        target = candidate['target']
+        outputs[target] = outputs.get(target, source).replace(candidate['old_text'], candidate['new_text'], 1)
+    digests = {target: sha256(text.encode()).hexdigest() for target, text in outputs.items()}
+    result = _isolated_comparison(root, first, tests, confirmation, digests, inputs, lambda _: None,
+                                  timeout, frozen_tests=frozen)
+    result.update(stage='composition_replay', parents=[first, second], verification_kind='combined_fixed_tests')
+    for item in (result, result.get('baseline', {})):
+        for field in ('stdout_tail', 'stderr_tail'):
+            item.pop(field, None)
+    outcome, note = probe(result)
+    reproduced = result.get('baseline', {}).get('verdict') == 'fail'
+    with store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if composition_check(store, first, second).get('confirmation') != confirmation:
+                raise StateConflict('组合依据已变化')
+        except (StateConflict, KeyError):
+            result['verdict'] = 'interrupted'
+            outcome, note = probe(result)
+        result['improvement_observed'] = outcome == 'tested' and reproduced
+        result['notice'] = '组合试验结束。' + note + ' 未修改正在使用的程序。'
+        for number in (first, second):
+            store.record_repair_attempt(number, dict(result, repair_id=number), db=db)
+    return {'notice': result['notice'], 'improvement_observed': result['improvement_observed']}

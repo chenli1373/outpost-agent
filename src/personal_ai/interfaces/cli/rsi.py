@@ -547,6 +547,15 @@ def repair_followup(text, previous, choose):
     return previous[selected - 1] if selected else ''
 
 
+def composition_trial(text, viewed):
+    if len(viewed) != 2:
+        return None
+    request = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    if re.fullmatch(r'(?:请|帮我|那就|那)?(?:把|让)?(?:这|那)两(?:项|个|种)(?:修复|方案|改动)?'
+                    r'(?:合起来|放在一起|一起|组合起来|合并后)(?:试一下|试试|试一试|验证一下|测一下)吧?', request):
+        return tuple(viewed)
+
+
 def composition_query(text, viewed):
     question = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     match = re.fullmatch(r'流程修复#?([1-9]\d{0,17})(?:和|跟|、)(?:流程修复)?#?([1-9]\d{0,17})'
@@ -578,6 +587,10 @@ def repair_text(detail, *, question=""):
              progress[1] if progress else '暂无最终结论。',
              f"原任务执行记录 #{attempts[-1]}" if attempts else '未记录原任务执行编号。',
              f'另有 {count} 条模型、工具和事件记录可供核对。']
+    combined = next((item for item in reversed(history) if item.get('stage') == 'composition_replay'), None)
+    if combined:
+        first, second = combined['parents']
+        lines.append(f"上次一起测试 #{first} 和 #{second} · {combined['notice']}")
     stability = re.search(r'(结果稳定吗|每次结果都一样吗)[？?。！!\s]*$', question)
     if stability:
         lines.insert(1, replay_history(history, explain=True))

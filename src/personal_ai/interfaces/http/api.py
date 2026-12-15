@@ -552,6 +552,10 @@ class RuntimeHarnessApplyRequest(BaseModel):
     approve: Literal[True]
 
 
+class CompositionReplayRequest(BaseModel):
+    confirmation: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
 class RuntimeHarnessReplayRequest(BaseModel):
     allow_cli_replay: Literal[True]
 
@@ -3418,20 +3422,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             require_replay_idle(repair_id)
             return verify_runtime_harness_proposal(store, repair_id)
 
-        @app.post('/runtime/repairs/{repair_id}/replay')
-        async def runtime_repair_replay(repair_id: int):
-            require_replay_idle(repair_id)
-            job = isolated_replays[repair_id] = asyncio.create_task(
-                asyncio.to_thread(run_isolated_runtime_replay, store, repair_id))
+        async def isolated_job(ids, operation, *args):
+            for number in ids:
+                require_replay_idle(number)
+            job = asyncio.create_task(asyncio.to_thread(operation, store, *ids, *args))
+            for number in ids:
+                isolated_replays[number] = job
 
             def replay_finished(completed):
-                del isolated_replays[repair_id]
+                for number in ids:
+                    del isolated_replays[number]
                 if not completed.cancelled():
                     completed.exception()
 
             job.add_done_callback(replay_finished)
-            # The worker thread can still write replay evidence after an HTTP caller disconnects.
+            # 客户端断开时保留两个编号的占用，直至后台写完证据。
             return await asyncio.shield(job)
+
+        @app.post('/runtime/repairs/{repair_id}/replay')
+        async def runtime_repair_replay(repair_id: int):
+            return await isolated_job((repair_id,), run_isolated_runtime_replay)
+
+        @app.post('/runtime/repairs/{repair_id}/composition-replay/{other_id}')
+        async def runtime_composition_replay(repair_id: int, other_id: int, request: CompositionReplayRequest):
+            from ...application.harness_repair import replay_composition
+            if repair_id == other_id:
+                raise StateConflict('请选择两条不同的修复记录。')
+            return await isolated_job((repair_id, other_id), replay_composition, request.confirmation)
 
         @app.post('/runtime/repairs/{repair_id}/apply')
         async def runtime_repair_apply(repair_id: int, request: RuntimeHarnessApplyRequest):
