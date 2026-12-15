@@ -408,9 +408,20 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 }
                 display(reasons.get(report.get('reason'), '暂时没有足够依据。至少要在同一项目的两项已验收工作中，都明确提过同一个有效做法。'))
                 return True
-            display('同项目里多次提到的做法 · 仅供核对，还没有写入长期记忆')
+            display('同一项目里反复认可的做法 · 处理情况与依据')
             for group in groups:
                 display(('  ' + group['method']).translate(TERMINAL_CONTROLS))
+                if preference := group.get('preference'):
+                    status = {'confirmed': '已确认', 'disabled': '已停用', 'deleted': '已删除'}.get(
+                        preference['status'], '待核对')
+                    display(f"    项目偏好 #{preference['id']} · {status}")
+                if suggestion := group.get('suggestion'):
+                    status = {'active': '当前项目已启用', 'unpublished': '尚未发布', 'unbound': '当前项目未启用',
+                              'rolled_back': '已回退', 'replaced': '已换用其他版本'}.get(suggestion['state'], '待核对')
+                    number = suggestion['id']
+                    display(f'    技能建议 #{number} · {status}。可以说“查看技能修订 {number}”。')
+                if not group.get('preference') and not group.get('suggestion'):
+                    display('    这组记录还没处理。可以说“查看记忆建议”。')
                 for field, label in (('support', '认可'), ('exceptions', '也提到过问题，请核对')):
                     for item in group[field]:
                         display(f"    {label} · 工作 #{item['work']} · 成果 #{item['artifact']} · 原文 #{item['message']}")

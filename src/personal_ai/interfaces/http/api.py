@@ -4489,8 +4489,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'deleted': True}
 
     @app.get('/daily-chat/work-patterns')
-    async def daily_work_patterns():
-        return proactive.work_pattern_report()
+    def daily_work_patterns(inbox: Inbox):
+        return proactive.work_pattern_report(inbox=inbox)
 
     @app.post('/daily-chat/work-patterns/confirm')
     def confirm_work_method(inbox: Inbox, request: MethodConfirmation):

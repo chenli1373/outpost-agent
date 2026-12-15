@@ -283,12 +283,25 @@ class WorkContext:
     def work_patterns(self):
         return self.work_pattern_report()['items']
 
-    def work_pattern_report(self):
+    def work_pattern_report(self, *, inbox=None):
         """只在当前会话可见、与当前工作同项目的已验收事项中核对原话。"""
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
-            return self.patterns_for(db, owner, work_items.focus(db, owner))
+            report = self.patterns_for(db, owner, work_items.focus(db, owner))
+            if inbox is not None and report['items']:
+                from ...rsi.versions import version_state
+                project = report['project']
+                rows = db.execute("""SELECT id,key,status FROM memories WHERE scope=?
+                    AND key GLOB 'work_method_*' ORDER BY id DESC""", (f'{inbox}:project:{project}',)).fetchall()
+                for group in report['items']:
+                    for row in rows:
+                        if self.method_reviewed([row['key']], project, group):
+                            group['preference'] = {'id': row['id'], 'status': row['status']}
+                            break
+                    if number := self.suggested_skill(db, project, group):
+                        group['suggestion'] = {'id': number, 'state': version_state(db, number)['state']}
+            return report
 
     @staticmethod
     def patterns_for(db, owner, focus):
