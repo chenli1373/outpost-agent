@@ -981,6 +981,8 @@ def show_project_learning(project_key, call, display):
               'queued': '排队中', 'running': '正在整理', 'candidate_ready': '候选已生成，等待评测',
               'evaluating': '已送交评测，请核对评测结果', 'published': '已发布', 'no_change': '未修改技能',
               'failed': '整理失败，请核对诊断', 'interrupted': '整理中断', 'rejected': '已关闭'}
+    if data.get('memory_suggestions'):
+        display(f"有 {data['memory_suggestions']} 条项目记忆建议等待你确认。确认前不会用于新任务。可以说“查看记忆建议”。")
     for group in data['sources']:
         display(f"{group['name']} · 观察 {group['total']} 条，其中通过审查且已验收 {group['accepted']} 条")
         if 'observe' in group:

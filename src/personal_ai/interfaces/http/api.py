@@ -5648,10 +5648,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         for source, inbox in sources.items():
             counts = store.observation_counts(inbox, project)
             batches = store.skill_observation_batches(inbox, project_digest=project)
-            result.append(dict(counts, name={'research': '常规任务', 'weekly': '周报任务'}.get(source, source),
-                               batches=[dict(id=b['id'], status=b.get('trial', b)['status'],
-                                             count=len(b['observation_ids'])) for b in batches[:5]]))
+            item = dict(counts, name={'research': '常规任务', 'weekly': '周报任务'}.get(source, source),
+                        batches=[dict(id=b['id'], status=b.get('trial', b)['status'],
+                                      count=len(b['observation_ids'])) for b in batches[:5]])
+            result.append(item)
         response = {'sources': result}
+        pending_memories = len(memory.suggestions(memory.project_scope(inbox, project))) if project else 0
+        if pending_memories:
+            response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
             reason = runtime_service.runtime.latest_classification_stop(project)
             if reason in ('dispatch_budget_exhausted', 'authorization_changed', 'model_call_failed',
