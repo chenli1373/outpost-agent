@@ -291,6 +291,9 @@ def main(argv=None):
     freeze_holdouts.add_argument('id', type=int)
     freeze_holdouts.add_argument('request', type=Path, help='JSON 文件包含真实留出 cases')
     freeze_holdouts.add_argument('--real-holdouts', action='store_true', required=True)
+    check_holdouts = sub.add_parser('check-skill-revision-holdouts', help='只读检查整包盲评留出材料，不冻结、不调用模型')
+    check_holdouts.add_argument('id', type=int)
+    check_holdouts.add_argument('request', type=Path, help='JSON 文件包含 cases')
     compare_package = sub.add_parser('compare-skill-revision-original', help='授权原任务整包对照；满足项目预授权和发布门槛时切换版本')
     compare_package.add_argument('id', type=int)
     compare_package.add_argument('--allow-model-evaluation', action='store_true', required=True)
@@ -827,12 +830,16 @@ def main(argv=None):
             if not isinstance(body, dict):
                 parser.error('历史读取证据清单须为包含 sources 的 JSON 对象')
             body['allow_historical_recovery'] = args.allow_historical_recovery
-        case 'freeze-skill-revision-holdouts':
+        case 'freeze-skill-revision-holdouts' | 'check-skill-revision-holdouts':
+            freeze = args.command == 'freeze-skill-revision-holdouts'
             method, path = 'POST', f'/skill-library/revisions/{args.id}/holdouts'
-            body = read_evaluation_json(args.request, '真实留出清单')
+            body = read_evaluation_json(args.request, '盲评材料清单')
             if not isinstance(body, dict):
-                parser.error('真实留出清单须为包含 cases 的 JSON 对象')
-            body['real_holdouts'] = args.real_holdouts
+                parser.error('盲评材料清单须为包含 cases 的 JSON 对象')
+            if freeze:
+                body['real_holdouts'] = args.real_holdouts
+            else:
+                path += '-check'
         case 'freeze-skill-revision-materials':
             method, path = 'POST', f'/skill-library/revisions/{args.id}/replay-materials'
             body = read_evaluation_json(args.request, 'Skill 对照材料清单')

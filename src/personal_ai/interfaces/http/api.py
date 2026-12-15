@@ -281,10 +281,13 @@ class InstalledSkillReplayMaterials(BaseModel):
     scenario_bindings: dict[str, str] | None = None
 
 
-class InstalledSkillHoldouts(BaseModel):
+class HoldoutPreview(BaseModel):
     model_config = {'extra': 'forbid'}
-    real_holdouts: Literal[True]
     cases: list[PackageReplayCase] = Field(min_length=2, max_length=PACKAGE_COMPARISON_MAX_CASES - 2)
+
+
+class InstalledSkillHoldouts(HoldoutPreview):
+    real_holdouts: Literal[True]
 
 
 class InstalledSkillFeedback(BaseModel):
@@ -6212,6 +6215,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/skill-library/revisions/{number}/holdouts', status_code=201)
     async def freeze_installed_skill_holdouts(number: int, request: InstalledSkillHoldouts):
         return await asyncio.to_thread(package_comparisons.freeze_holdouts, number, request.cases)
+
+    @app.post('/skill-library/revisions/{number}/holdouts-check')
+    async def check_installed_skill_holdouts(number: int, request: HoldoutPreview):
+        return await asyncio.to_thread(package_comparisons.check_holdouts, number, request.cases)
 
     @app.get('/skill-library/revisions/{number}/release-check')
     async def installed_skill_release_check(number: int):

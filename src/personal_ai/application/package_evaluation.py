@@ -15,7 +15,7 @@ from ..artifacts.file_evidence import frozen_new_write_status
 from ..domain.session import Message
 from ..evaluation.read_replay import read_replay_manifest
 from ..evaluation.runner import PackageReplayCase, RUBRIC, replay_tools
-from ..skills.package_revision import check_package_holdout_overlap, frozen_skill_invocation
+from ..skills.package_revision import check_package_holdout_overlap, frozen_skill_invocation, package_holdout_conflicts
 from ..evaluation.script_artifacts import script_artifact_files
 from ..persistence.database import DispatchBudgetReached, StateConflict
 
@@ -43,6 +43,44 @@ class PackageComparisons:
                 confirmation TEXT PRIMARY KEY, candidate INTEGER NOT NULL, attempt INTEGER NOT NULL,
                 task_id INTEGER NOT NULL UNIQUE)''')
 
+    def _holdout_issues(self, db, number, row, inputs, cases):
+        cycle = self.candidates.revision_cycle(number, db=db)
+        if row['candidate_digest'] is not None or db.execute("""
+            SELECT 1 FROM skill_package_revision_lineage l
+            JOIN skill_package_candidate_calls c ON c.candidate=l.candidate
+            WHERE l.root=? LIMIT 1""", (cycle['root'],)).fetchone():
+            raise StateConflict('须在本轮任何提炼派发前冻结真实留出和评分规则。本轮已开始，不能补录。')
+        invocation = frozen_skill_invocation((inputs.get('replay_conditions') or {}).get('context', ()))
+        prior = self.evaluations.holdout_conflicts(cases, include_prior_evaluations=True, db=db)
+        local = package_holdout_conflicts(inputs, cases,
+            [PackageReplayCase.model_validate(case) for case in self.candidates._replay_cases(db, number)],
+            self.candidates._replay_materials(db, number) or {})
+        issues = []
+        for index, (case, history, overlap) in enumerate(zip(cases, prior, local, strict=True), 1):
+            reason = history or overlap
+            if (invocation is not None) != (getattr(case, 'skill_arguments', None) is not None):
+                reason = '真实留出须匹配原任务的显式 Skill 调用方式和参数'
+            if reason:
+                issues.append({'index': index, 'reason': reason})
+        return issues
+
+    def check_holdouts(self, number, cases):
+        """只核对材料，不冻结、不派发模型，也不返回材料内容。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            row, inputs, _ = self.candidates._baseline(db, number)
+            if inputs.get('presentation_only', False):
+                return {'ready': False, 'notice': '这次只调整呈现方式，沿用原有样稿验证。'}
+            if self.candidates.frozen_holdouts(db, number):
+                return {'ready': False, 'notice': '本轮材料已经锁定，不能替换。'}
+            try:
+                issues = self._holdout_issues(db, number, row, inputs, cases)
+            except StateConflict as error:
+                return {'ready': False, 'notice': str(error)}
+            notice = ('请按序号调整材料，之后再检查一次。' if issues else
+                      '未发现重复。请确认这些是真实任务、未参与方案设计，并核对允许共享的范围。')
+            return {'ready': not issues, 'issues': issues, 'notice': notice + ' 本次没有锁定材料或调用模型。'}
+
     def freeze_holdouts(self, number, cases):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -58,19 +96,9 @@ class PackageComparisons:
                 if saved['digest'] != receipt['digest']:
                     raise StateConflict('真实留出已冻结，不能替换材料或评分规则')
                 return receipt
-            cycle = self.candidates.revision_cycle(number, db=db)
-            if row['candidate_digest'] is not None or db.execute('''
-                SELECT 1 FROM skill_package_revision_lineage l
-                JOIN skill_package_candidate_calls c ON c.candidate=l.candidate
-                WHERE l.root=? LIMIT 1''', (cycle['root'],)).fetchone():
-                raise StateConflict('须在本轮任何提炼派发前冻结真实留出和评分规则')
-            invocation = frozen_skill_invocation((inputs.get('replay_conditions') or {}).get('context', ()))
-            if any((invocation is not None) != (isinstance(case, PackageReplayCase) and case.skill_arguments is not None) for case in cases):
-                raise StateConflict('真实留出须匹配原任务的显式 Skill 调用方式和参数')
-            self.evaluations.check_holdout(cases, include_prior_evaluations=True, db=db)
-            check_package_holdout_overlap(inputs, cases,
-                [PackageReplayCase.model_validate(case) for case in self.candidates._replay_cases(db, number)],
-                self.candidates._replay_materials(db, number) or {})
+            issues = self._holdout_issues(db, number, row, inputs, cases)
+            if issues:
+                raise StateConflict(f"第 {issues[0]['index']} 份材料 · {issues[0]['reason']}")
             db.execute('INSERT INTO skill_package_holdouts VALUES (?,?,?)',
                        (number, json.dumps(manifest, ensure_ascii=False), receipt['digest']))
             return receipt

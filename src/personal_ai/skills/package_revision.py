@@ -35,11 +35,11 @@ def frozen_skill_invocation(context):
                  if message['kind'] == 'skill_invocation' or message.get('navigation') == 'invocation-v1'), None)
 
 
-def check_package_holdout_overlap(inputs, holdouts, regressions, original_files):
+def package_holdout_conflicts(inputs, holdouts, regressions, original_files):
     conditions = inputs.get('replay_conditions') or {}
     context = conditions.get('context', ())
     invocation = frozen_skill_invocation(context)
-    historical = [inputs['feedback'], *original_files.values()]
+    historical = [inputs['feedback'], *inputs.get('feedback_history', ()), *original_files.values()]
     if conditions:
         historical.append(conditions['goal'])
     historical.extend(message['content'] for message in context if 'content' in message)
@@ -50,11 +50,23 @@ def check_package_holdout_overlap(inputs, holdouts, regressions, original_files)
         names.add(case.name.strip())
         historical.extend([case.packet, *case.material_turns(), *case.read_files.values()])
     frozen = {comparable_packet(text) for text in historical}
+    conflicts = []
     for case in holdouts:
         texts = [case.packet, *case.material_turns(), *case.read_files.values()]
-        if case.name.strip() in names or any(comparable_packet(text) in frozen for text in texts):
-            raise StateConflict('真实留出与原任务、反馈或回归案例重复')
+        if case.name.strip() in names:
+            conflicts.append('真实留出与原任务、反馈或回归案例重复。案例名称重复，请换一个名称')
+        elif any(comparable_packet(text) in frozen for text in texts):
+            conflicts.append('真实留出与原任务、反馈或回归案例重复，请换一份未参与改进的材料')
+        else:
+            conflicts.append(None)
         names.add(case.name.strip())
+    return conflicts
+
+
+def check_package_holdout_overlap(inputs, holdouts, regressions, original_files):
+    for reason in package_holdout_conflicts(inputs, holdouts, regressions, original_files):
+        if reason:
+            raise StateConflict(reason)
 
 
 class PackageCandidates:
