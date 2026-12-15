@@ -3,6 +3,7 @@
 import json
 
 from ..domain.skill_repair import REPEATED_CANDIDATE
+from .interruption import interruption_notice
 from .evaluations import evaluations
 from .experiments import harness_progress
 from .versions import version_state, version_notice
@@ -88,6 +89,13 @@ _SOURCES = {
 }
 
 
+def recorded_progress(db, row):
+    if row['kind'] == 'package' and not row['released']:
+        if notice := interruption_notice(db, row['id'], row['status']):
+            return 'blocked', notice
+    return progress(row)
+
+
 def snapshot(store, *, pending=False, limit=8):
     items = []
     total = 0
@@ -96,7 +104,7 @@ def snapshot(store, *, pending=False, limit=8):
         for source, query in _SOURCES.items():
             shown = 0
             for row in db.execute(query + ' ORDER BY id DESC'):
-                state, message = progress(row)
+                state, message = recorded_progress(db, row)
                 if pending and state != 'attention':
                     continue
                 total += 1
@@ -128,7 +136,7 @@ def task_progress_text(db, task_id, query):
         ORDER BY l.candidate DESC''', (task_id,))
     messages = []
     for row in rows:
-        state, message = progress(row)
+        state, message = recorded_progress(db, row)
         if query == 'pending' and state != 'attention':
             continue
         if row['status'] == 'reviewed' and not row['released'] and row['outcome'] == 'pass':

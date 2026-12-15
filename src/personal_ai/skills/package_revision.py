@@ -17,6 +17,7 @@ from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPAR
 from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
+from ..rsi.interruption import interruption_notice
 from ..rsi.reflection import saved_reflection
 from ..rsi.versions import version_state
 from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, SKILL_REPAIR_MAX_ROUNDS
@@ -649,6 +650,8 @@ class PackageCandidates:
                      'planned' if inputs['validation_plan'] is not None else 'prepared')
             control = db.execute('SELECT state,authorized,epoch,call_limit,error,plan_only,context_budget FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
             execution = dict(control) if control else None
+            if execution and (notice := interruption_notice(db, number, execution['state'])):
+                execution['interruption_notice'] = notice
             frozen_budget = execution.pop('context_budget') if execution is not None else None
             coverage_history = [{'attempt': item['attempt'], 'review': json.loads(item['review'])}
                                 for item in db.execute('''SELECT attempt,review FROM skill_package_coverage_reviews

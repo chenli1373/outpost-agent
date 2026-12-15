@@ -52,7 +52,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -162,6 +162,8 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    if notice := (detail.get('execution') or {}).get('interruption_notice'):
+        lines.append(notice)
     lines.extend(comparison_text(detail))
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
@@ -277,6 +279,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订已被新的反馈接替。请查看最新进度。'
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
     if action == 'verify':
+        if notice := (info.get('execution') or {}).get('interruption_notice'):
+            return notice + f'可以说“查看技能修订{number}”。'
         if info.get('execution') or info.get('published') or info.get('candidate_digest'):
             return '这项建议已有处理记录。请先查看技能修订' + number + '，本次没有重复启动。'
         budget = info['dispatch_budget']
