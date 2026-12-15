@@ -814,6 +814,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     wake = asyncio.Event()
     auxiliary = asyncio.Lock()
     daily_reply_lock = asyncio.Lock()
+    pending_replies = 0
+
+    @asynccontextmanager
+    async def foreground_reply():
+        nonlocal pending_replies
+        pending_replies += 1
+        try:
+            async with daily_reply_lock:
+                yield
+        finally:
+            pending_replies -= 1
+            if not pending_replies:
+                wake.set()
+
     foreground_chat_clients = {}
     proactive = None
     chat_job = None
@@ -1596,7 +1610,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def execute_installed_revision(job):
         result = await execute_package_revision(package_candidates, job, resolve_runner=frozen_runner,
-            context_budget=context_budget, should_yield=lambda: runtime_runnable() or daily_reply_lock.locked()
+            context_budget=context_budget, should_yield=lambda: runtime_runnable() or pending_replies or daily_reply_lock.locked()
             or store.has_runnable_ticket(workflows, model_id))
         if result != 'yielded':
             package_comparisons.advance_sample_repair(job['candidate'])
@@ -1701,7 +1715,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     job = active[ticket['id']] = asyncio.create_task(
                         run_exclusive(execute, ticket, intake_pause_generation.copy()))
                     job.add_done_callback(lambda _: wake.set())
-                elif pending and not runtime_runnable():
+                elif pending and not pending_replies and not runtime_runnable():
                     evaluation_id = pending['id']
                     metadata, _ = evaluations.pending_request(evaluation_id)
                     if Path(metadata['scope']) not in failed_scans:
@@ -1711,7 +1725,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         job.add_done_callback(lambda _: wake.set())
                     else:
                         evaluations.transition(evaluation_id, 'queued', 'not_run', error='Cannot check the inbox')
-                elif runner is not None and not runtime_runnable():
+                elif runner is not None and not pending_replies and not runtime_runnable():
                     queued = store.claim_review_format_repair()
                     if queued:
                         pause_generation = intake_pause_generation.get(Path(queued['scope']))
@@ -4626,7 +4640,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_daily_session(session_id)
             return binding
 
-        async with daily_reply_lock:
+        async with foreground_reply():
             cancel_dream()
             is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
             if wechat_generation is not None:
