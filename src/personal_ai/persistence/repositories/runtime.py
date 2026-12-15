@@ -2696,10 +2696,9 @@ class RuntimeStore:
                     WHERE e.task_id=? AND e.type='approval_decision' ORDER BY e.id DESC""", (task_id,)):
                 item = json.loads(row['detail'])
                 counts['requests'] += 1
-                reused = item['reason'] == 'task_grant'
-                if reused:
+                if item['reason'] == 'task_grant':
                     counts['reused'] += 1
-                if item['layer'] == 4 and not reused:
+                elif item['layer'] == 4:
                     counts['human'] += 1
                 elif item['outcome'] == 'deny':
                     counts['denied'] += 1

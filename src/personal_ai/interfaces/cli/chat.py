@@ -268,9 +268,9 @@ def permission_fields(status):
         scope += f" · 剩余 {status['remaining']} 次" if status['remaining'] else ' · 额度已用完'
     fields = [('审批模式', mode), ('独立审批', scope)]
     if counts := status.get('counts'):
-        fields.extend((label, str(counts[key])) for label, key in (
+        fields.extend((label, str(counts.get(key, 0))) for label, key in (
             ('工具请求', 'requests'), ('规则批准', 'rules'), ('模型批准', 'model'),
-            ('自动拒绝', 'denied'), ('转交人工', 'human'), ('复用已有授权', 'reused')))
+            ('自动拒绝', 'denied'), ('转交人工', 'human'), ('沿用审批结果', 'reused')))
         for tool, usage in status['usage'].items():
             if usage['attempted_dispatches']:
                 amount = usage['reported_tokens']
@@ -320,28 +320,33 @@ def _approval_report(status):
 
 
 def _approval_explanation(status):
-    counts = status.get('counts') or {}
-    if not counts.get('requests'):
-        print('这次任务还没有需要审批的工具请求。')
+    counts = status.get('counts')
+    if counts is None:
+        print('请先打开想查看的任务，再问“这次为什么要确认？”')
         return
-    print(f"这次任务共有 {counts['requests']} 次工具审批，其中规则处理 {counts['rules']} 次、模型处理 {counts['model']} 次、转交你确认 {counts['human']} 次。")
-    if counts.get('human'):
-        print('需要你确认，是因为这类操作超出了当前自动审批范围，或涉及一次性授权。')
+    if not counts['requests']:
+        print('当前任务还没有工具审批记录。补充任务要求的提问不计入审批。')
+        return
+    print(f"当前任务共有 {counts['requests']} 次工具审批。规则批准 {counts['rules']} 次，模型批准 {counts['model']} 次，"
+          f"自动拒绝 {counts['denied']} 次，转交你确认 {counts['human']} 次。")
     if counts.get('reused'):
-        print(f"其中 {counts['reused']} 次请求复用了之前的一次性授权，没有重新询问你。")
-    elif counts.get('denied'):
-        print('没有转交你确认的请求，部分操作已被安全规则直接拦截。')
-    else:
-        print('这次没有把工具请求转交给你，现有规则或模型审批已完成处理。')
-    labels = {'web_fetch': '读取网页', 'web_search': '搜索网页', 'edit': '修改文件', 'bash': '运行测试'}
-    for item in status.get('decisions', ())[:5]:
-        outcome = {'allow': '自动通过', 'deny': '自动拒绝', 'ask': '需要你确认'}.get(item['outcome'], '待确认')
-        reason = {'user_confirmation': '一次性授权', 'overwrite': '会覆盖原文件',
-                  'authorized_scope': '已在授权范围内', 'guard': '安全规则',
-                  'rule_denied': '超出当前规则', 'task_grant': '任务授权'}.get(item['reason'], '审批规则')
-        print(f"  {labels.get(item['tool'], item['tool'])} · {outcome} · {reason}")
-    if counts.get('human'):
-        print('你可以说“查看审批记录”，或用 /permissions review status 查看完整记录。')
+        print(f"另有 {counts['reused']} 次请求沿用同一任务的审批结果，没有再次询问。")
+    labels = {'web_fetch': '读取网页', 'web_search': '搜索网页', 'edit': '修改文件', 'bash': '运行命令',
+              'read': '读取文件', 'write': '写入文件', 'skill': '使用技能'}
+    reasons = {'user_confirmation': '需要单独确认', 'overwrite': '可能覆盖原文件',
+               'authorized_scope': '已在授权范围内', 'guard': '安全检查', 'rule_denied': '超出当前规则',
+               'task_grant': '沿用任务审批结果', 'intent': '模型核对了你的要求', 'source': '模型核对了资料来源',
+               'local_intent': '模型核对了项目操作', 'prior_denial': '相同请求曾被拒绝', 'once_consumed': '单次授权已用完'}
+    for item in status.get('decisions', ())[:10]:
+        if item['reason'] == 'task_grant':
+            outcome = '获准' if item['outcome'] == 'allow' else '未获准'
+        elif item['layer'] == 4:
+            outcome = {'allow': '确认后获准', 'deny': '未获批准', 'ask': '需核对授权'}.get(item['outcome'], '待核对')
+        else:
+            outcome = {'allow': '自动通过', 'deny': '自动拒绝'}.get(item['outcome'], '待核对')
+        print(f"  {labels.get(item['tool'], '工具操作')} · {outcome} · {reasons.get(item['reason'], '审批规则')}")
+    if counts['requests'] > 10:
+        print('以上仅列出最近 10 次审批。')
 
 
 def _worktree_projects(directory, *, roots=None):
@@ -2449,9 +2454,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看修改说明，请稍后重试。')
                         continue
-                if workspace_chat and not input_images and answer_to is None and approval_query(prompt):
+                if workspace_chat and not input_images and answer_to is None and not queued_prompt and approval_query(prompt):
                     try:
-                        params = '?' + urlencode({'task_id': task['id']}) if task and task.get('status') not in ('completed', 'interrupted', 'context_limit') else ''
+                        params = '?' + urlencode({'task_id': task['id']}) if task else ''
                         _approval_explanation(call_api('/runtime/approval-review' + params))
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看审批记录，请稍后再试。')
