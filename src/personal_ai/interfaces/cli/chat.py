@@ -37,7 +37,7 @@ from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import calendar_intent, show_calendar
 from .project_watch import intent as watch_intent, show_watch
-from .memory import format_memories, manage_personal_memory, memory_query, storage_fields
+from .memory import choose_practice, format_memories, manage_personal_memory, memory_query, storage_fields
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
@@ -2614,6 +2614,70 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看审批记录，请稍后再试。')
                     continue
+                if (not input_images and not queued_prompt and answer_to is None
+                        and ((workspace_chat and task is None) or (task and task['status'] == 'completed'
+                             and task.get('mode') == 'interactive'))
+                        and (general := long_term_feedback(prompt)) is not None
+                        and (general or (task and (task.get('skill_scope') == 'installed' or any(
+                            item.get('loaded_skills') for item in task.get('artifacts', ())))))):
+                    options = []
+                    scope = task.get('skill_scope') if task else None
+                    artifacts = task.get('artifacts', ()) if task and active_project and scope in (None, 'installed') else ()
+                    for item in reversed(artifacts):
+                        if item['kind'] not in ('runtime_response', 'runtime_file'):
+                            continue
+                        versions = [None] if task.get('skill_scope') == 'installed' else list(dict.fromkeys(
+                            record['version'] for record in item.get('loaded_skills', ())))
+                        for version in versions:
+                            label = artifact_label(item, {}) + f" · #{item['id']}"
+                            if version and len(versions) > 1:
+                                label += ' · ' + version.translate(_TERMINAL_CONTROLS)
+                            options.append((label, item['id'], version))
+                    feedback = prompt
+
+                    def read_rule(label):
+                        return composer.read(label, '', lambda _: [], cancel_on_escape=True)
+
+                    if general:
+                        feedback = None
+                        if options:
+                            from .rsi import ask_feedback
+                            feedback = ask_feedback(composer.ask_question if styled_chat else None, read=read_rule)
+                            if not feedback:
+                                print('没有保存长期要求。')
+                                continue
+                    source = options[0][0] if len(options) == 1 else ('下一步选择成果' if options else None)
+                    try:
+                        if not choose_practice(feedback, active_project, source, call_api, permission_menu, print, read_rule):
+                            continue
+                    except ValueError as error:
+                        print_error(str(error).translate(_TERMINAL_CONTROLS))
+                        continue
+                    except (HTTPError, *_LOOKUP_ERRORS):
+                        print_error('未确认保存结果，请用 /memory 核对。')
+                        continue
+                    if len(options) > 1:
+                        selected = permission_menu('想沿用哪份成果的做法？', [item[0] for item in options])
+                        if selected is None:
+                            continue
+                    else:
+                        selected = 0
+                    label, artifact_id, version = options[selected]
+                    body = {'artifact_id': artifact_id, 'feedback': feedback, 'project_key': active_project,
+                            'editable_paths': ['SKILL.md']}
+                    if version:
+                        body['skill_version'] = version
+                    try:
+                        revision = call_api(f'/runtime/tasks/{task_id}/skill-revisions', method='POST', body=body)
+                    except HTTPError as error:
+                        detail = http_error_detail(error)
+                        print_error((detail if isinstance(detail, str) else '暂时无法保存，请核对这次成果和项目。').translate(_TERMINAL_CONTROLS))
+                    except _LOOKUP_ERRORS:
+                        print_error('未能确认是否已记录，请先核对反馈，避免重复提交。')
+                    else:
+                        viewed_revisions = [str(revision['id'])]
+                        print(f"已记录技能修订 #{revision['id']} 的建议，当前做法未改变。可以说“验证刚才的建议”。")
+                    continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
                         if query:
@@ -3506,64 +3570,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     except _LOOKUP_ERRORS:
                         print_error('查询或保存结果未确认，请用 /feedback <成果编号> 或 /memory 核对。')
-                    continue
-                if (task and task['status'] == 'completed' and task.get('mode') == 'interactive'
-                        and not input_images and not queued_prompt and answer_to is None
-                        and (task.get('skill_scope') == 'installed' or (task.get('skill_scope') is None
-                             and any(item.get('loaded_skills') for item in task.get('artifacts', ()))))
-                        and (general := long_term_feedback(prompt)) is not None):
-                    if not active_project:
-                        print('暂时无法确认这项工作的项目。请从原项目打开这段对话，再提交长期要求。')
-                        continue
-                    options = []
-                    for item in reversed(task.get('artifacts', ())):
-                        if item['kind'] not in ('runtime_response', 'runtime_file'):
-                            continue
-                        versions = [None] if task.get('skill_scope') == 'installed' else list(dict.fromkeys(
-                            record['version'] for record in item.get('loaded_skills', ())))
-                        for version in versions:
-                            label = artifact_label(item, {}) + f" · #{item['id']}"
-                            if version and len(versions) > 1:
-                                label += ' · ' + version.translate(_TERMINAL_CONTROLS)
-                            options.append((label, item['id'], version))
-                    if not options:
-                        print('这次没有找到可关联的回复或文件。没有保存长期要求。')
-                        continue
-                    if len(options) > 1:
-                        selected = permission_menu('想沿用哪份成果的做法？', [item[0] for item in options])
-                        if selected is None:
-                            continue
-                    else:
-                        selected = 0
-                    label, artifact_id, version = options[selected]
-                    feedback = prompt
-                    if general:
-                        from .rsi import ask_feedback
-                        feedback = ask_feedback(composer.ask_question if styled_chat else None,
-                                                  read=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True))
-                        if not feedback or not feedback.strip():
-                            print('没有保存长期要求。')
-                            continue
-                        feedback = feedback.strip()
-                    if permission_menu('把这条要求留给本项目的同类任务？', ['暂不保存', '保存为改进建议'], details=(
-                            active_project.translate(_TERMINAL_CONTROLS), label, feedback.translate(_TERMINAL_CONTROLS),
-                            '只记录建议和关联成果，暂不调用模型或更改技能。')) != 1:
-                        print('没有保存长期要求。')
-                        continue
-                    body = {'artifact_id': artifact_id, 'feedback': feedback, 'project_key': active_project,
-                            'editable_paths': ['SKILL.md']}
-                    if version:
-                        body['skill_version'] = version
-                    try:
-                        revision = call_api(f'/runtime/tasks/{task_id}/skill-revisions', method='POST', body=body)
-                    except HTTPError as error:
-                        detail = http_error_detail(error)
-                        print_error((detail if isinstance(detail, str) else '暂时无法保存，请核对这次成果和项目。').translate(_TERMINAL_CONTROLS))
-                    except _LOOKUP_ERRORS:
-                        print_error('未能确认是否已记录，请先核对反馈，避免重复提交。')
-                    else:
-                        viewed_revisions = [str(revision['id'])]
-                        print(f"已记录技能修订 #{revision['id']} 的建议，当前做法未改变。可以说“验证刚才的建议”。")
                     continue
                 if command == '/learn':
                     scope = task.get('skill_scope') if task else None

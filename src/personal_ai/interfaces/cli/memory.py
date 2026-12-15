@@ -281,6 +281,81 @@ def _memory_menu(choose):
             return operation, target, ''
 
 
+def _save_requested_preference(payload, project_key, call, choose, display):
+    if payload['scope'] is None:
+        raise ValueError('没有保存。请先打开对应的项目，再告诉我要记住什么。')
+    channel = payload['scope'] == 'channel:wechat'
+    project = not channel and payload['scope'] != 'global'
+    if project:
+        payload['scope'] = call(memory_query('', project_key=project_key))['scope']
+        if ':project:' not in payload['scope']:
+            raise ValueError('没有确认项目范围，未保存。')
+    result = _store_preference(payload, call, choose, display)
+    if result is None:
+        return True
+    display(f"已在本机保存{'项目' if project else '微信专用' if channel else '个人'}记忆 #{result['id']}。")
+    if payload.get('expires_at'):
+        display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
+    if channel:
+        display('电脑聊天不使用这条偏好。可说“查看微信记忆”或“开启微信记忆共享”。')
+    elif not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
+        display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
+    return True
+
+
+def choose_practice(feedback, project, artifact, call, choose, display, read):
+    """只有选择技能建议才返回 True，记忆路径不接收成果内容。"""
+    from ...application.memory_dialogue import remember_request
+    from ...rsi.queries import long_term_feedback
+    from .terminal import TERMINAL_CONTROLS
+
+    choices = ['只用这一次，不保存']
+    details = []
+    if project:
+        details.append('当前项目  ' + project)
+    if artifact:
+        choices.append('给本项目的技能提建议，审核通过并发布后才生效')
+        details.append('技能建议会关联这份成果  ' + artifact)
+    if project:
+        choices.append('记为项目偏好，只用于当前项目')
+    choices.append('记为个人偏好，其他项目也适用')
+    if feedback:
+        details.append(feedback)
+    selection = choose('以后怎么用这个做法？', choices,
+                       details=[line.translate(TERMINAL_CONTROLS) for line in details])
+    if selection is None or not 0 < selection < len(choices):
+        display('没有保存长期要求。')
+        return False
+    if artifact and selection == 1:
+        return True
+    local = selection != len(choices) - 1
+
+    def vague(text):
+        return (not text or '刚才' in text or long_term_feedback(text) is True
+                or re.fullmatch(r'(?:就|按|照|沿用)*(?:这样|这么|这个|这种|上面|之前)(?:的)?(?:做法|方式|格式|来|做|处理)?[吧。！!]*', text))
+
+    if vague(feedback):
+        feedback = read('具体想记住什么？比如“回答先给结论”，回车取消 > ')
+    rule = (feedback or '').strip()
+    if rule.startswith('/') or vague(rule):
+        display('没有保存。请写出下次也能单独看懂的具体要求。')
+        return False
+    payload = remember_request('请记住，' + rule, project_key=project)
+    if not payload or payload['scope'] not in (('global', project) if local else ('global',)):
+        raise ValueError('没有保存。要求里的适用范围与所选范围不一致。')
+    if vague(payload['text']):
+        raise ValueError('没有保存。请写出具体要求。')
+    scope = '当前项目' if local else '所有项目'
+    if choose(f'把这条偏好用于{scope}吗？', ['取消', '确认记住'],
+              details=[payload['text'].translate(TERMINAL_CONTROLS), '只保存这条要求，不关联成果或修改技能。']) != 1:
+        display('没有保存长期要求。')
+        return False
+    if local:
+        payload['scope'] = project
+    _save_requested_preference(payload, project, call, choose, display)
+    return False
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None, *, ask=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -342,25 +417,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         payload = remember_request(prompt, project_key=project_key)
         if not payload:
             return False
-        if payload['scope'] is None:
-            raise ValueError('没有保存。请先打开对应的项目，再告诉我要记住什么。')
-        channel = payload['scope'] == 'channel:wechat'
-        project = not channel and payload['scope'] != 'global'
-        if project:
-            payload['scope'] = call(memory_query('', project_key=project_key))['scope']
-            if ':project:' not in payload['scope']:
-                raise ValueError('没有确认项目范围，未保存。')
-        result = _store_preference(payload, call, choose, display)
-        if result is None:
-            return True
-        display(f"已在本机保存{'项目' if project else '微信专用' if channel else '个人'}记忆 #{result['id']}。")
-        if payload.get('expires_at'):
-            display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
-        if channel:
-            display('电脑聊天不使用这条偏好。可说“查看微信记忆”或“开启微信记忆共享”。')
-        elif not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
-            display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
-        return True
+        return _save_requested_preference(payload, project_key, call, choose, display)
     if action[0] == 'manage':
         action = _memory_menu(choose)
         if not action:
