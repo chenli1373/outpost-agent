@@ -77,6 +77,11 @@ def composition_outcome(result, parents):
     return True, note
 
 
+def _matching_digest(original, restored):
+    return (isinstance(original, str) and len(original) == 64 and original == restored
+            and all(c in '0123456789abcdef' for c in original))
+
+
 def rollback_notice(history):
     applied = None
     restored = None
@@ -87,12 +92,16 @@ def rollback_notice(history):
             restored = entry
     if not applied or not restored:
         return '记录显示已回退，但缺少修改前后的记录，无法确认恢复结果。'
-    digest = applied.get('before_digest')
-    if (not isinstance(digest, str) or len(digest) != 64 or digest != restored.get('digest')
+    if (not _matching_digest(applied.get('before_digest'), restored.get('digest'))
             or not applied.get('target') or applied['target'] != restored.get('target')
             or not applied.get('task_id') or applied['task_id'] != restored.get('task_id')
             or restored.get('verification_kind') != 'controlled_rollback'):
         return '回退记录与原改动无法核对，请先检查程序文件和原任务。'
+    byte_fields = ('before_bytes', 'after_bytes', 'original_newline')
+    if 'restored_bytes' not in restored and not any(key in applied for key in byte_fields):
+        return '旧记录只能确认文字内容一致，无法确认换行格式是否恢复。原任务仍需验证。'
+    if not _matching_digest(applied.get('before_bytes'), restored.get('restored_bytes')):
+        return '回退记录不完整或不一致，无法确认文件已完整恢复。请先核对程序文件，再验证原任务。'
     return '回退时，程序文件内容已恢复到修改前。原任务是否恢复仍需验证。'
 
 
