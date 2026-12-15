@@ -191,6 +191,9 @@ class WeChatConnector:
             ''')
 
             db.execute('BEGIN IMMEDIATE')
+            if 'revision_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN revision_id INTEGER')
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN revision_until REAL')
             if 'inbox_menu' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN inbox_menu TEXT')
             if 'material_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_document_questions)')}:
@@ -375,6 +378,20 @@ class WeChatConnector:
                     memory_epoch=?,memory_identity=NULL,memory_mode=NULL WHERE active=1''',
                            (session_id, selection, task_id, uuid4().hex))
 
+    @staticmethod
+    def _recent_revision(db, item):
+        previous = db.execute("""SELECT i.revision_id FROM wechat_private_inputs i
+            JOIN wechat_private_outbox o ON o.input_id=i.id AND o.status='sent'
+            JOIN wechat_private_sessions w USING(generation, selection, task_id)
+            JOIN runtime_tasks t ON t.id=i.task_id AND t.session_archived=0 AND t.session_deleted_at IS NULL
+            WHERE i.id=(SELECT max(id) FROM wechat_private_inputs WHERE generation=? AND id<?)
+            AND i.selection=? AND i.task_id=? AND i.revision_until>?""",
+            (item['generation'], item['id'], item['selection'], item['task_id'], time())).fetchone()
+        return previous and db.execute("""SELECT 1 FROM skill_package_revision_lineage l
+            JOIN skill_package_candidates c ON c.id=l.candidate
+            WHERE l.candidate=? AND l.superseded_by IS NULL AND json_extract(c.inputs,'$.origin.task_id')=?""",
+            (previous[0], item['task_id'])).fetchone()
+
     def share_session(self, task_id):
         binding = self.binding()
         task = self.runtime.task(task_id)
@@ -490,13 +507,7 @@ class WeChatConnector:
                     return WeChatReceipt(event.message_id, 'notice')
                 change = change_request(item['text'])
                 if change and change[0] == 'resume' and not change[1]:
-                    has_revision = None
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_candidates'").fetchone():
-                        has_revision = db.execute("""SELECT 1 FROM skill_package_candidates
-                            WHERE json_extract(inputs,'$.origin.task_id')=?
-                            AND id NOT IN (SELECT superseded_by FROM skill_package_revision_lineage WHERE superseded_by IS NOT NULL)
-                            LIMIT 1""", (item['task_id'],)).fetchone()
-                    if has_revision is None:
+                    if not self._recent_revision(db, item):
                         change = None
                 if change or approval_request(item['text'], []):
                     action = change[0] if change else 'approve'
@@ -513,8 +524,10 @@ class WeChatConnector:
                         JOIN runtime_tasks t ON t.id=w.task_id
                         WHERE w.generation=? AND w.selection=? AND t.session_archived=0
                         AND t.session_deleted_at IS NULL""", (item['generation'], item['selection'])).fetchone()
-                    message = task_progress_text(db, task[0] if task else None, query)
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                    displayed = []
+                    message = task_progress_text(db, task[0] if task else None, query, displayed=displayed)
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=?,revision_id=? WHERE id=?",
+                               (message, displayed[0] if len(displayed) == 1 else None, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
             if not event.transcribed and self._approval_control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
@@ -1492,6 +1505,9 @@ class WeChatConnector:
                             db.execute('UPDATE wechat_tool_notices SET status=? WHERE input_id=? AND tool_id=? AND phase=?',
                                        (status, row['id'], row['tool_id'], row['phase']))
                         else:
+                            if status == 'sent':
+                                db.execute('UPDATE wechat_private_inputs SET revision_until=? WHERE id=? AND revision_id IS NOT NULL',
+                                           (time() + _FOLLOWUP_SECONDS, row['id']))
                             if status == 'sent' and question:
                                 menu.update(option_count=len(question.choices), expires=time() + _FOLLOWUP_SECONDS)
                                 db.execute('UPDATE wechat_private_inputs SET work_question=? WHERE id=?',
