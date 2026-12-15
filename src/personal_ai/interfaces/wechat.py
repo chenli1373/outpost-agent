@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from . import wechat_inbox
 from ..domain.questions import model_question
+from ..domain.work_events import event_request, practice_status_request
 from ..rsi.queries import approval_request, change_request, progress_query, task_version_query
 from ..rsi.engine import task_progress_text
 from ..capabilities.network import web_display_url
@@ -519,13 +520,20 @@ class WeChatConnector:
                         message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
-                if query := ('version' if task_version_query(item['text']) else progress_query(item['text'])):
+                practice = practice_status_request(item['text'])
+                if not practice and event_request(item['text']) == 'patterns':
+                    message = '请在电脑的总会话里说“哪些做法反复有效”，核对项目偏好和工作原文。微信里可以切到对应任务，问“之前的做法用上了吗”。'
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                    return WeChatReceipt(event.message_id, 'notice')
+                if query := ('version' if practice or task_version_query(item['text']) else progress_query(item['text'])):
                     task = db.execute("""SELECT w.task_id FROM wechat_private_sessions w
                         JOIN runtime_tasks t ON t.id=w.task_id
                         WHERE w.generation=? AND w.selection=? AND t.session_archived=0
                         AND t.session_deleted_at IS NULL""", (item['generation'], item['selection'])).fetchone()
                     displayed = []
                     message = task_progress_text(db, task[0] if task else None, query, displayed=displayed)
+                    if practice:
+                        message += '\n这里只查当前任务的技能。要核对项目偏好，请在电脑总会话里问“之前的做法记住了吗”。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=?,revision_id=? WHERE id=?",
                                (message, displayed[0] if len(displayed) == 1 else None, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
