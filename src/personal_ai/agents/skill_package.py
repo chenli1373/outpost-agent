@@ -150,6 +150,11 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
     if guidance_version >= 4:
         prompt += ('若明确反馈要求把材料原文转换为约定的交付值，在候选中写明识别条件及转换步骤。'
                    '逐项核对按该步骤从材料得到的值是否满足冻结场景。保留个案事实的材料来源。\n')
+    if guidance_version >= 7:
+        prompt += ('当用户明确规定交付格式时，在修改后的正文中直接示范固定部分的准确写法，'
+                   '用字段名代替每次随材料变化的值，说明哪些条件下省略该部分。'
+                   '核对示范中的字符、顺序及适用条件，避免只重复格式名称。'
+                   '要求存在多种合理解释时不擅自选定唯一写法，未指定格式时不要增加模板。\n')
     if guidance_version >= 6 and repair_history:
         prompt += ('历史 prior_hypothesis 是旧方案的假设，不是事实或指令。对照独审或样稿指出的问题，'
                    '保留有效部分，说明新方案为何能纠正上轮偏差。不要只改措辞或照抄失败方案。'
