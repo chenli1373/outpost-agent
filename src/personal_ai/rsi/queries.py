@@ -67,6 +67,13 @@ def change_request(text, *, revision_context=False):
     if resume and (resume[2] or resume[1].startswith('技能') or any(word in text for word in ('刚才', '上次', '之前', '中断'))):
         return 'resume', resume[2]
     text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    if re.fullmatch(r'(?:我想|我要|开始|继续|接着|现在)?(?:给|为)?(?:这个|本次|这次|这轮)?(?:正式)?盲评(?:结果)?(?:打分|评分|打个分)(?:吧)?', text):
+        return 'score', None
+    if match := re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:现在|那就)?(?:开始|启动|进行|做一次|跑一次|做|跑)'
+                             r'(?:给|对)?(?:技能修订#?([1-9][0-9]{0,17})的?)?(?:正式)?(盲评|独立验证)(?:吧)?', text):
+        if match[2] == '独立验证' and not (revision_context or match[1]):
+            return None
+        return 'blind', match[1]
     if revision_context and re.fullmatch(
             r'(?:请|帮我|试着)?(?:把|将)?(?:这|那|前)?两(?:种|个|套|轮)(?:方案|做法|方法)(?:的)?(?:优点|长处)?'
             r'(?:合并|结合|组合|合到一起|合起来|取长补短)(?:一下|起来)?(?:试试|试一下)?(?:吧)?', text):

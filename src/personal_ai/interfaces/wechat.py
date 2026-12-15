@@ -517,7 +517,7 @@ class WeChatConnector:
                         example = '继续刚才的优化' if action == 'resume' else '审核这次改进'
                         message = f'还没有更改。请在电脑上打开对应项目，查看这项技能修订，再说“{example}”并核对范围。'
                     else:
-                        example = {'verify': '验证技能建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}.get(action, '查看自我优化进度')
+                        example = {'score': '给盲评打分', 'blind': '开始盲评', 'verify': '验证技能建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}.get(action, '查看自我优化进度')
                         message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')

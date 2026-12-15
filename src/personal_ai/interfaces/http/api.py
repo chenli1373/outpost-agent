@@ -256,6 +256,13 @@ class AlternativeRequest(BaseModel):
     confirmation: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
+class BlindComparisonRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+    project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
+    confirmation: str = Field(pattern=r'^[a-f0-9]{64}$')
+    allow_model_evaluation: Literal[True]
+
+
 class InstalledSkillComparisonRun(BaseModel):
     model_config = {'extra': 'forbid'}
     stop_on_review_failure: bool = Field(default=False, strict=True)
@@ -6359,6 +6366,39 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if result.get('state') == 'queued':
             wake.set()
         return result
+
+    @app.get('/skill-library/revisions/{number}/blind-comparison')
+    async def preview_blind_comparison(number: int, inbox: Inbox,
+                                       project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        inputs = package_candidates.baseline(number)['inputs']
+        if inputs['project_digest'] != observation_project(project_key):
+            raise StateConflict('请在这项修订所属的项目核对盲评。')
+        selected, selected_id = frozen_runner(inputs['model_selection'])
+        if not inputs['model_selection'] or not isinstance(selected, PiRunner):
+            raise StateConflict('请先核对原任务的模型配置。')
+        return await asyncio.to_thread(package_comparisons.blind_preview, number, inbox, selected_id)
+
+    @app.post('/skill-library/revisions/{number}/blind-comparison', status_code=202)
+    async def start_blind_comparison(number: int, request: BlindComparisonRequest, inbox: Inbox):
+        preview = await preview_blind_comparison(number, inbox, request.project_key)
+        if preview['confirmation'] != request.confirmation:
+            raise StateConflict('评测条件或可用额度已变化，请重新核对。')
+        selected, model = frozen_runner(package_candidates.baseline(number)['inputs']['model_selection'])
+        try:
+            budget = await selected.budget()
+        except WorkerError as error:
+            raise HTTPException(502, '暂时无法确认模型配置。') from error
+
+        def check(db):
+            current = package_comparisons.blind_preview(number, inbox, model, db=db)
+            if current['confirmation'] != request.confirmation:
+                raise StateConflict('评测条件或可用额度已变化，请重新核对。')
+
+        evaluation = await asyncio.to_thread(package_comparisons.submit, number, inbox, model, budget,
+            preview['call_limit'], include_adjacent=True, include_holdouts=True, stop_on_review_failure=True,
+            authorize=check)
+        wake.set()
+        return {'evaluation_id': evaluation, 'status': evaluations.get(evaluation)['status']}
 
     @app.post('/skill-library/revisions/{number}/original-comparison', status_code=202)
     async def compare_installed_skill_original(number: int, request: InstalledSkillComparisonRun, inbox: Inbox):

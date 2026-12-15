@@ -14,7 +14,7 @@ from ..agents.executor import SKILL_INVOCATION_SEPARATOR
 from ..artifacts.file_evidence import frozen_new_write_status
 from ..domain.session import Message
 from ..evaluation.read_replay import read_replay_manifest
-from ..evaluation.runner import PackageReplayCase, RUBRIC, replay_tools
+from ..evaluation.runner import PackageReplayCase, RUBRIC, blind_review_blocked_cases, replay_tools
 from ..skills.package_revision import check_package_holdout_overlap, frozen_skill_invocation, package_holdout_conflicts
 from ..evaluation.script_artifacts import script_artifact_files
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -401,6 +401,47 @@ class PackageComparisons:
                            **({'context_chars_limit': limits['context_chars_limit']}
                               if model_skills is None and limits['context_chars_limit'] is not None else {})}}
 
+    def blind_preview(self, number, scope, model, *, db=None):
+        """只读确认范围，不登记试用版本，不返回盲评题目和答案。"""
+        if db is None:
+            with self.store.session() as connection:
+                connection.execute('BEGIN')
+                return self.blind_preview(number, scope, model, db=connection)
+        row, inputs, _ = self.candidates._baseline(db, number)
+        control = db.execute('SELECT state,authorized,epoch FROM skill_package_revision_controls WHERE candidate=?',
+                             (number,)).fetchone()
+        review = db.execute('SELECT * FROM skill_package_candidate_reviews WHERE candidate=?', (number,)).fetchone()
+        if not control or not control['authorized'] or control['state'] != 'reviewed':
+            raise StateConflict('请先核对修订的执行授权和审核进度。')
+        if (not review or json.loads(review['review'])['verdict'] != 'pass' or
+                (review['digest'], review['rules_digest'], review['plan_digest']) !=
+                (row['candidate_digest'], inputs['rules_digest'], _digest(inputs['validation_plan']))):
+            raise StateConflict('请先让当前方案通过独立审核。')
+        if db.execute('SELECT 1 FROM skill_package_releases WHERE candidate=?', (number,)).fetchone():
+            raise StateConflict('这个版本已经发布。')
+        if db.execute('SELECT 1 FROM skill_package_comparisons WHERE candidate=?', (number,)).fetchone():
+            raise StateConflict('这项修订已有评测，请查看原评测进度。')
+        frozen = self.candidates.frozen_holdouts(db, number)
+        adjacent = self.candidates._replay_cases(db, number)
+        if not frozen or not adjacent or inputs.get('presentation_only'):
+            raise StateConflict('需要先锁定独立材料和相近任务。')
+        cases = frozen['manifest']['cases']
+        daily = self.store.daily_budget(db)
+        if not daily['limit'] or daily['used'] >= daily['limit']:
+            raise StateConflict('今天没有可用的自动调用额度。请核对每日限额或改天再试。')
+        limit = (1 + len(adjacent) + len(cases)) * 4
+        cycle = self.cycle_budget(number, limit, db=db)
+        if cycle['used'] >= cycle['limit']:
+            raise StateConflict('本轮对照额度已用完，请先查看原评测记录。')
+        preview = dict(project_digest=inputs['project_digest'], model=model, task_id=inputs['origin']['task_id'],
+                       adjacent=len(adjacent), independent=len(cases), call_limit=limit,
+                       remaining=cycle['limit'] - cycle['used'], daily_left=daily['limit'] - daily['used'])
+        materials = self.candidates._replay_materials(db, number)
+        bindings = self.candidates.scenario_bindings(number, db=db)
+        proof = [number, str(scope), preview, daily, control['epoch'], row['candidate_digest'],
+                 _digest(inputs), frozen['digest'], _digest(adjacent), _digest(materials), _digest(bindings)]
+        return preview | {'confirmation': _digest(proof)}
+
     def submit(self, number, scope, model_id, budget, call_limit, *, retry_of=None, extra_calls=0, include_adjacent=False, include_holdouts=False, stop_on_review_failure=False, authorize=None):
         snapshot = self.snapshot(number, include_adjacent=include_adjacent, include_holdouts=include_holdouts)
         request = {'package_revision': number, 'scope': str(scope), 'model': model_id, 'versions': snapshot['versions'], 'signature': snapshot['signature'],
@@ -516,6 +557,13 @@ class PackageComparisons:
                               'current_candidate': link['digest'] == current['candidate_digest'],
                               'candidate_compliance': 'unknown', 'rework_reduction_proven': False,
                               'publication_authorized': False}
+                frozen_request = request or json.loads(row['request'] or '{}')
+                if (frozen_request.get('include_holdouts') and _digest(frozen_request) == link['request_digest']
+                        and frozen_request.get('package_revision') == number):
+                    summary = self.evaluations.summary(row, payload)
+                    assessment['blind'] = {'total': summary['total_cases'], 'done': summary['completed_cases'],
+                                           'scored': len(json.loads(row['scores'])),
+                                           'blocked': bool(blind_review_blocked_cases(payload.get('cases', [])))}
                 if row['status'] == 'review_blocked' and payload.get('cases'):
                     frozen = json.loads(row['request'] or '{}')
                     if (_digest(frozen) == link['request_digest'] and frozen.get('stop_on_review_failure')

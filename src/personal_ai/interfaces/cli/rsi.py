@@ -222,6 +222,11 @@ def holdout_answer(detail, prompt=''):
                    (not adjacent and detail.get('replay_materials_digest'))):
         return notice
     if frozen and detail.get('comparisons'):
+        current = [value for value in detail.get('comparison_assessments', {}).values()
+                   if value.get('blind') and value.get('current_candidate')]
+        if len(current) == 1:
+            from .blind_scoring import progress
+            return '已有盲评，无需重复提交。' + progress(current[0])
         return (f"已锁定 {frozen['case_count']} 份独立材料，已有关联评测。"
                 '请先查看原评测进度和累计用量，避免重复提交。')
     if frozen and not adjacent and (detail.get('candidate_digest') or detail.get('candidate_started')):
@@ -236,7 +241,7 @@ def holdout_answer(detail, prompt=''):
     if frozen:
         if adjacent:
             return (f"已锁定 {frozen['case_count']} 份独立材料和 {adjacent} 份相近任务。"
-                    '新方法通过独立审核后，核对模型、材料分享范围和调用额度，再确认是否开始盲评。')
+                    '新方法通过独立审核后，说“开始盲评”，就能核对模型、材料分享范围和调用额度。')
         step = '先确定验证计划，再' if not detail.get('validation_plan') else '请'
         return (f"已锁定 {frozen['case_count']} 份独立材料。{step}准备至少一份相近任务，"
                 '用来检查原有做法是否仍然有效。在生成新方法前，随对照材料一起锁定。可以说“补一份类似的任务”。')
@@ -385,6 +390,10 @@ def comparison_text(detail):
     for number, result in results.items():
         title = '当前方案' if result['current_candidate'] else '旧方案'
         reason = labels.get(result['status'], '对照依据有待核对。')
+        if result.get('blind'):
+            from .blind_scoring import progress
+            lines.append(f"{title}盲评 #{number} · " + progress(result))
+            continue
         if result.get('evaluation_status') == 'review_blocked':
             reason = '同一题两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由。'
         if result.get('round'):
@@ -729,16 +738,47 @@ def manage_policy(action, project, info, call_api, choose):
     return name + ('\n已允许通过检查的呈现调整自动生效。' if allow else '\n已关闭自动发布。当前版本保持不变。')
 
 
+def start_blind_comparison(number, project, info, scope, call_api, choose):
+    from urllib.parse import urlencode
+    from .terminal import TERMINAL_CONTROLS
+
+    if (info.get('presentation_only') or info.get('comparisons') or not info.get('holdouts')
+            or not info.get('replay_adjacent_cases') or info['status'] in ('published', 'no_change_required')):
+        return holdout_answer(info)
+    if info['status'] != 'reviewed' or (info.get('review') or {}).get('verdict') != 'pass':
+        return '当前方案还未通过独立审核。请先查看修订进度。没有启动盲评。'
+    path = f'/skill-library/revisions/{number}/blind-comparison'
+    preview = call_api(path + '?' + urlencode({'project_key': project}))
+    if preview['project_digest'] != info['project_digest'] or preview['task_id'] != info['task_id']:
+        return '项目或来源任务已变化。请重新查看这项修订。'
+    details = (scope, f"原任务 1 份、相近任务 {preview['adjacent']} 份、独立任务 {preview['independent']} 份。",
+               f"使用 {preview['model']}，发送已锁定的任务、材料、技能和评分要求。".translate(TERMINAL_CONTROLS),
+               f"本轮对照最多再调用 {preview['remaining']} 次，今天的共享额度还剩 {preview['daily_left']} 次。",
+               '新旧方法分别作答并审核。额度不足时暂停，已确定无法通过时提前结束。',
+               '评测不会自动发布。请确认这些材料可交给上面的模型处理。')
+    if choose(f'开始技能修订 #{number} 的正式盲评？', ['暂不开始', '确认材料可共享，开始盲评'], details=details) != 1:
+        return '没有启动盲评，已锁定的材料保持不变。'
+    result = call_api(path, method='POST', body={'project_key': project, 'allow_model_evaluation': True,
+                                                'confirmation': preview['confirmation']})
+    return f"已提交盲评 #{result['evaluation_id']}。可以说“查看技能修订{number}”核对进度。"
+
+
 def manage_revision(request, project, viewed, call_api, choose):
     from hashlib import sha256
     from urllib.parse import urlencode
     from .terminal import TERMINAL_CONTROLS
 
     action, number = request
+    if action == 'score':
+        return '请在电脑的项目对话里查看一项技能修订，再说“给盲评打分”。'
+    if not project and action == 'blind':
+        return '请先打开修订所属项目，查看一项技能修订，再说“开始盲评”。'
     if not project:
         return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
     if not number and len(viewed) == 1:
         number = viewed[0]
+    if action == 'blind' and not number:
+        return '请先查看一项技能修订，再说“开始盲评”。'
     if action in ('policy', 'ask', 'auto', 'record') and not number:
         return '有多项修订，请先查看其中一项，再确认这个技能的设置。'
     if not number and action == 'generate':
@@ -776,6 +816,8 @@ def manage_revision(request, project, viewed, call_api, choose):
     if action in ('policy', 'ask', 'auto', 'record'):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action == 'blind':
+        return start_blind_comparison(number, project, info, scope, call_api, choose)
     if action == 'resume':
         control = info.get('execution') or {}
         if not control.get('resume_digest') or not info.get('revision_model'):
