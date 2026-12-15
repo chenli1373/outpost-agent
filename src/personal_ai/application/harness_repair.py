@@ -1123,7 +1123,11 @@ def _composition_preview(store, first, second):
     preview, changes = _composition_plan(store, first, second)
     if preview['ready_for_experiment']:
         evidence = [(repair['trigger'], candidate, replay) for _, _, candidate, repair, replay in changes]
-        preview['confirmation'] = _runtime_candidate_digest([first, second, evidence])
+        previous = next((entry for entry in reversed(changes[0][3].get('history', []))
+                         if entry.get('stage') == 'composition_replay'
+                         and entry.get('parents') == [first, second]), None)
+        preview['confirmation'] = _runtime_candidate_digest([first, second, evidence,
+                                                              previous and previous.get('candidate_digest')])
     return preview, changes
 
 
@@ -1134,6 +1138,13 @@ def composition_check(store, first, second):
 def replay_composition(store, first, second, confirmation, *, timeout=120):
     """组合实验的证据独立留存，不作为任一单项的应用凭证。"""
     preview, changes = _composition_preview(store, first, second)
+    if confirmation and preview.get('confirmation') != confirmation:
+        history = store.get_repair(first)['history']
+        previous = next((entry for entry in reversed(history) if entry.get('stage') == 'composition_replay'
+                         and entry.get('parents') == [first, second] and entry.get('candidate_digest') == confirmation), None)
+        if previous:
+            return {'notice': '这次请求已处理，未重复运行。上次结果如下。' + previous['notice'],
+                    'improvement_observed': previous['improvement_observed'], 'reused': True}
     if not confirmation or preview.get('confirmation') != confirmation:
         raise StateConflict('修复方案或验证依据已变化，请重新核对后再试。')
     root = Path(__file__).resolve().parents[3]
