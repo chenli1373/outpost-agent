@@ -212,6 +212,11 @@ class DailyChatMemorySharing(BaseModel):
     expected_identity: str | None = None
 
 
+class ProjectSharing(BaseModel):
+    enabled: bool = Field(strict=True)
+    revision: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class AutoRevisionFeedback(BaseModel):
     artifact_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     feedback: str = Field(min_length=1, max_length=2000, pattern=r'\S')
@@ -983,7 +988,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         source = task['observation_scope']
         if not source or Path(source) not in workflows:
             return False
-        current = authorized_project_context(Path(source), task['project_digest'], None, selection)
+        current = ProjectMemory(memory).context(
+            Path(source), task['project_digest'], selected_model_id(selection),
+            presentation_only=task['skill_scope'] in (None, 'installed'),
+            configuration=(selection or {}).get('configuration'))
         return ids <= {row['id'] for row in current}
 
     def task_context(inbox, packet, *, allow_memory_fallback=False):
@@ -3192,7 +3200,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     # 普通项目会话与个人技能只带入已共享的呈现偏好，不检索项目材料。
                     digest = sha256(request.project_key.encode()).hexdigest()
                     preferences = ProjectMemory(memory).context(
-                        inbox, digest, selected_model_id(selection), request.prompt, presentation_only=True)
+                        inbox, digest, selected_model_id(selection), request.prompt, presentation_only=True,
+                        configuration=(selection or {}).get('configuration'))
                     if preferences:
                         submit_kwargs.update(observation_scope=str(inbox), preferences=preferences)
             if request.model_call_limit is not None:
@@ -5916,6 +5925,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(502, 'Experience output failed schema validation') from error
         finally:
             wake.set()
+
+    def project_sharing_policy(inbox, project_key, policy=None):
+        selection = daily_model_choice() if model_catalog else native_selection()
+        digest = sha256(project_key.encode()).hexdigest()
+        return ProjectMemory(memory).sharing_policy(
+            inbox, digest, selected_model_id(selection), (selection or {}).get('configuration'),
+            enabled=policy.enabled if policy else None, expected=policy.revision if policy else None)
+
+    @app.get('/daily-chat/memories/project-sharing')
+    def project_sharing(inbox: Inbox, project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        return project_sharing_policy(inbox, project_key)
+
+    @app.put('/daily-chat/memories/project-sharing')
+    def change_project_sharing(inbox: Inbox, policy: ProjectSharing,
+                               project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        return project_sharing_policy(inbox, project_key, policy)
 
     @app.get('/daily-chat/memories/project')
     def project_preferences(inbox: Inbox, project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):

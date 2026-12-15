@@ -121,6 +121,10 @@ class Memory:
             row = db.execute('SELECT value FROM settings WHERE key=?', ('memory_sharing:' + str(source),)).fetchone()
             return row is not None and row[0] == model
 
+    @staticmethod
+    def project_sharing_prefix(source):
+        return 'memory_sharing:project:' + sha256(str(source).encode()).hexdigest() + ':'
+
     def set_sharing(self, source, model, enabled):
         with self.store.session() as db:
             key = 'memory_sharing:' + str(source)
@@ -128,6 +132,7 @@ class Memory:
                 db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, model))
             else:
                 db.execute('DELETE FROM settings WHERE key=?', (key,))
+                db.execute("UPDATE settings SET value='off:' || hex(randomblob(16)) WHERE key GLOB ?", (self.project_sharing_prefix(source) + '*',))
 
     def list(self, *, scope=None, status=None):
         conditions, params = [], []

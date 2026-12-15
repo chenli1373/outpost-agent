@@ -88,6 +88,14 @@ def intent(text):
         return 'manage', '', ''
     if re.fullmatch(r'(?:看看|查一下)?(?:这个项目|当前项目|本项目)?(?:离|距离|想要|要)?(?:生成|学会|提炼)(?:一个)?技能还(?:差|缺|需要)(?:什么|多少(?:份材料|次验收)?)', text):
         return 'learning', '', ''
+    if match := re.fullmatch(r'(开启|打开|允许|关闭|停止|撤销|查看|看看|检查)(?:这个|当前|本)?项目(?:的)?(?:记忆|偏好)共享', text):
+        verb = match[1]
+        return 'project_sharing', ('on' if verb in ('开启','打开','允许') else
+                                   'off' if verb in ('关闭','停止','撤销') else 'status'), ''
+    if re.fullmatch(r'(?:允许|让)(?:这个|当前|本)项目(?:使用|读取)(?:我的|已保存的)?偏好', text):
+        return 'project_sharing', 'on', ''
+    if re.fullmatch(r'(?:为什么|怎么)(?:这个|当前|本)?项目(?:没|没有|没能)(?:用上|用|使用|读取)(?:我的)?(?:偏好|记忆)', text):
+        return 'project_sharing', 'status', ''
     if re.fullmatch(r'(?:查看|看看|列出|检查一下|看一下)?(?:这个|当前|本)?项目(?:里|中)?(?:的)?(?:偏好|记忆|习惯|保存的做法)|(?:这个|当前|本)项目(?:里|中)?(?:你)?(?:都)?(?:记住|记得|保存)了?(?:哪些|什么)(?:偏好|记忆|做法|习惯)?', text):
         return 'project_list', '', ''
     if match := re.fullmatch(r'(?:停用|关闭|不再使用|别再使用|不要再使用)(?:这个|当前|本)?项目(?:里|中)?(?:的)?(?:偏好|记忆|习惯|保存的做法)(?:\s*[#＃]?\s*(\d+))?', text):

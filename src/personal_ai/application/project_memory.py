@@ -1,10 +1,13 @@
 """按项目和当前模型授权选择记忆，并解释原任务的冻结快照。"""
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import logging
+from secrets import token_hex
 from sqlite3 import OperationalError
 
+from ..persistence.database import StateConflict
 from ..personalization.retrieval import search_terms
 
 
@@ -15,8 +18,37 @@ class ProjectMemory:
     def __init__(self, memory):
         self.memory = memory
 
-    def context(self, inbox, project_digest, identity, packet=None, *, preferences_only=False, presentation_only=False):
-        if not project_digest or not self.memory.store.auto_enabled(inbox, identity) or not self.memory.sharing(inbox, identity):
+    def sharing_policy(self, inbox, digest, identity, configuration, *, enabled=None, expected=None):
+        """项目对话独立授权。显式关闭优先于收件箱共享，授权绑定模型配置与执行授权轮次。"""
+        key = self.memory.project_sharing_prefix(inbox) + digest
+        store = self.memory.store
+        with store.session() as db:
+            db.execute('BEGIN IMMEDIATE' if enabled is not None else 'BEGIN')
+            epoch = store.authorization_epoch(inbox, identity, db=db)
+            row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+            inherited = db.execute('SELECT 1 FROM settings WHERE key=? AND value=?',
+                                   ('memory_sharing:' + str(inbox), identity)).fetchone() is not None
+            grant = sha256(json.dumps([key, identity, configuration, epoch]).encode()).hexdigest()
+            saved = row[0] if row else None
+            def revision_for(value):
+                return sha256(json.dumps([grant, value, inherited]).encode()).hexdigest()
+            shared = epoch is not None and (saved.partition(':')[0] == grant if row else inherited)
+            if enabled is not None:
+                if expected != revision_for(saved) or (enabled and epoch is None):
+                    raise StateConflict('模型或共享设置已变化，请重新查看项目记忆共享。')
+                saved = (grant if enabled else 'off') + ':' + token_hex(16)
+                db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, saved))
+                shared = enabled
+            return dict(model=identity, authorized=epoch is not None, enabled=shared, revision=revision_for(saved))
+
+    def context(self, inbox, project_digest, identity, packet=None, *, preferences_only=False,
+                presentation_only=False, configuration=None):
+        if not project_digest:
+            return []
+        if presentation_only:
+            if not self.sharing_policy(inbox, project_digest, identity, configuration)['enabled']:
+                return []
+        elif not self.memory.store.auto_enabled(inbox, identity) or not self.memory.sharing(inbox, identity):
             return []
         scope = self.memory.project_scope(inbox, project_digest)
         try:
@@ -51,7 +83,11 @@ class ProjectMemory:
         frozen_ids = json.loads(task.get('preference_ids') or '[]')
         source = task.get('observation_scope') or str(inbox)
         scope = self.memory.project_scope(source, task.get('project_digest'))
-        shared = self.memory.sharing(source, identity)
+        if task.get('project_digest') and task.get('skill_scope') in (None, 'installed'):
+            configuration = (task.get('model_selection') or {}).get('configuration')
+            shared = self.sharing_policy(source, task['project_digest'], identity, configuration)['enabled']
+        else:
+            shared = self.memory.sharing(source, identity)
         authorized = self.memory.store.auto_enabled(source, identity)
         now = int(datetime.now(timezone.utc).timestamp())
         eligible, filtered = [], []

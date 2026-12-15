@@ -480,6 +480,46 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         else:
             display('当前对话里没有可复述的上一条回复。')
         return True
+    if operation == 'project_sharing':
+        if not project_key:
+            display('请先打开对应的项目，再说“查看项目记忆共享”。')
+            return True
+        path = '/daily-chat/memories/project-sharing?' + urlencode({'project_key': project_key})
+        policy = call(path)
+        display(f"当前项目 · {project_key} · {policy['model']}".translate(TERMINAL_CONTROLS))
+        display('适用于普通项目对话和个人技能。其他工作流、微信和个人聊天有各自的设置。')
+        if target == 'status':
+            if policy['enabled']:
+                display('已开启。新任务可以使用已确认的项目偏好。可说“关闭项目记忆共享”。')
+            elif policy['authorized']:
+                display('尚未共享。可说“开启项目记忆共享”。')
+            else:
+                display('这个模型还没有获得处理当前来源的授权。已保存的偏好仍在本机。')
+            return True
+        enable = target == 'on'
+        if enable:
+            if not policy['authorized']:
+                display('这个模型还没有获得处理当前来源的授权。没有开启共享。')
+                return True
+            if policy['enabled']:
+                display('已开启项目记忆共享。')
+                return True
+            if choose('允许这个模型使用当前项目的偏好吗？', ['仅允许当前项目', '暂不共享'], selected=1,
+                      details=[str(project_key).translate(TERMINAL_CONTROLS), policy['model'].translate(TERMINAL_CONTROLS),
+                               '包括已经确认和以后确认的项目偏好与反馈。不会开启自动处理。']) != 0:
+                display('项目共享设置没有变化。')
+                return True
+        try:
+            call(path, method='PUT', body=dict(enabled=enable, revision=policy['revision']))
+        except HTTPError as error:
+            if error.code != 409:
+                raise
+            error.close()
+            display('模型或授权已变化，请重新说“查看项目记忆共享”。')
+            return True
+        display('已开启项目记忆共享。新任务可以使用这些偏好。' if enable else
+                '已关闭项目记忆共享。偏好仍在本机。含旧偏好的任务请新开会话。')
+        return True
     if operation in ('project_list', 'project_stop'):
         if not project_key:
             display('请先打开对应的项目，再说“查看项目记忆”。')
@@ -506,7 +546,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not labels:
             display('当前项目没有符合条件的偏好。可以说“查看记忆建议”核对待确认的做法。')
         elif operation == 'project_list':
-            display('当前项目的偏好 · 实际使用还需要相应的共享授权。')
+            display('当前项目的偏好 · 可说“查看项目记忆共享”核对模型和权限。')
             for label in labels:
                 display(label)
             display('想停止使用某条偏好，可以说“停用项目偏好”。')
