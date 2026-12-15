@@ -213,6 +213,8 @@ class DailyChatMemorySharing(BaseModel):
 
 
 class ProjectSharing(BaseModel):
+    declared_public_or_synthetic: bool = Field(default=False, strict=True)
+    daily_model_limit: int | None = Field(default=None, strict=True, gt=0, le=2**63-1)
     enabled: bool = Field(strict=True)
     revision: str = Field(pattern=r'^[0-9a-f]{64}$')
 
@@ -5931,6 +5933,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         digest = sha256(project_key.encode()).hexdigest()
         return ProjectMemory(memory).sharing_policy(
             inbox, digest, selected_model_id(selection), (selection or {}).get('configuration'),
+            setup=runner is not None and selected_model_id(selection) == model_id and inbox == inbox_root,
+            consent=policy.declared_public_or_synthetic if policy else False,
+            daily_limit=policy.daily_model_limit if policy else None,
             enabled=policy.enabled if policy else None, expected=policy.revision if policy else None)
 
     @app.get('/daily-chat/memories/project-sharing')

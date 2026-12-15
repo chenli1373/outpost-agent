@@ -18,28 +18,54 @@ class ProjectMemory:
     def __init__(self, memory):
         self.memory = memory
 
-    def sharing_policy(self, inbox, digest, identity, configuration, *, enabled=None, expected=None):
+    def sharing_policy(self, inbox, digest, identity, configuration, *, enabled=None, expected=None,
+                       setup=False, consent=False, daily_limit=None):
         """项目对话独立授权。显式关闭优先于收件箱共享，授权绑定模型配置与执行授权轮次。"""
         key = self.memory.project_sharing_prefix(inbox) + digest
         store = self.memory.store
         with store.session() as db:
             db.execute('BEGIN IMMEDIATE' if enabled is not None else 'BEGIN')
             epoch = store.authorization_epoch(inbox, identity, db=db)
+            initial = None
+            if setup and epoch is None:
+                source = db.execute('SELECT epoch FROM inbox_policies WHERE source=? AND model IS NULL '
+                                    "AND paused=0 AND workflow='research'", (str(inbox),)).fetchone()
+                if source:
+                    initial = dict(source=str(inbox), epoch=source[0], limit=store.daily_budget(db)['limit'])
             row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
             inherited = db.execute('SELECT 1 FROM settings WHERE key=? AND value=?',
                                    ('memory_sharing:' + str(inbox), identity)).fetchone() is not None
-            grant = sha256(json.dumps([key, identity, configuration, epoch]).encode()).hexdigest()
+            def grant_for(number):
+                return sha256(json.dumps([key, identity, configuration, number]).encode()).hexdigest()
+
+            grant = grant_for(epoch)
             saved = row[0] if row else None
             def revision_for(value):
-                return sha256(json.dumps([grant, value, inherited]).encode()).hexdigest()
+                return sha256(json.dumps([grant, value, inherited, initial]).encode()).hexdigest()
             shared = epoch is not None and (saved.partition(':')[0] == grant if row else inherited)
             if enabled is not None:
-                if expected != revision_for(saved) or (enabled and epoch is None):
+                if expected != revision_for(saved):
+                    raise StateConflict('模型或共享设置已变化，请重新查看项目记忆共享。')
+                if consent:
+                    if not enabled or not initial or inherited:
+                        raise StateConflict('来源授权已变化，请重新查看项目记忆共享。')
+                    if initial['limit'] is None:
+                        if type(daily_limit) is not int or not 1 <= daily_limit <= 2**63 - 1:
+                            raise StateConflict('请设置每日自动调用上限。')
+                        db.execute("INSERT INTO settings VALUES ('auto_daily_limit',?)", (str(daily_limit),))
+                    elif daily_limit is not None:
+                        raise StateConflict('已有每日调用上限，不会覆盖。')
+                    db.execute('UPDATE inbox_policies SET model=?,intake_enabled=0,epoch=epoch+1 WHERE source=?',
+                               (identity, str(inbox)))
+                    epoch = store.authorization_epoch(inbox, identity, db=db)
+                    grant = grant_for(epoch)
+                    initial = None
+                if enabled and epoch is None:
                     raise StateConflict('模型或共享设置已变化，请重新查看项目记忆共享。')
                 saved = (grant if enabled else 'off') + ':' + token_hex(16)
                 db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, saved))
                 shared = enabled
-            return dict(model=identity, authorized=epoch is not None, enabled=shared, revision=revision_for(saved))
+            return dict(model=identity, setup=initial, authorized=epoch is not None, enabled=shared, revision=revision_for(saved))
 
     def context(self, inbox, project_digest, identity, packet=None, *, preferences_only=False,
                 presentation_only=False, configuration=None):

@@ -390,6 +390,28 @@ def _suggest_skill(group, project, call, choose, display, ask):
     display(f"已记录技能建议 #{result['id']}，当前做法未改变。可以说“查看技能修订 {result['id']}”。")
 
 
+def _confirm_source(policy, choose, display, ask):
+    from .terminal import TERMINAL_CONTROLS
+
+    setup = policy.get('setup')
+    if not setup:
+        display('当前模型无法直接获得授权。请核对默认模型和收件箱的暂停或授权状态。没有更改设置。')
+        return None
+    if choose('这个收件箱里的材料都可以交给该模型处理吗？',
+              ['确认全部是公开或合成材料，允许处理', '取消，保留原设置'], selected=1,
+              details=[setup['source'].translate(TERMINAL_CONTROLS), policy['model'].translate(TERMINAL_CONTROLS),
+                       '这项授权适用于整个收件箱，不会开启自动收件。关闭项目共享后，收件箱授权仍保留。',
+                       '有私人材料或不确定时请取消。下一步再确认当前项目的偏好。']) != 0:
+        return None
+    body = dict(declared_public_or_synthetic=True)
+    if setup['limit'] is None:
+        value = (ask('每天最多允许所有自动任务合计调用模型几次？输入正整数，回车取消 › ') or '').strip() if ask else ''
+        if not re.fullmatch(r'[1-9][0-9]{0,17}', value):
+            return None
+        body['daily_model_limit'] = int(value)
+    return body
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None, *, ask=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -494,23 +516,30 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             elif policy['authorized']:
                 display('尚未共享。可说“开启项目记忆共享”。')
             else:
-                display('这个模型还没有获得处理当前来源的授权。已保存的偏好仍在本机。')
+                display('模型尚未获收件箱授权。说“开启项目记忆共享”可核对授权范围。')
             return True
         enable = target == 'on'
+        body = dict(enabled=enable, revision=policy['revision'])
         if enable:
+            details = []
             if not policy['authorized']:
-                display('这个模型还没有获得处理当前来源的授权。没有开启共享。')
-                return True
+                setup = _confirm_source(policy, choose, display, ask)
+                if not setup:
+                    display('没有开启共享，收件箱和调用上限保持原样。')
+                    return True
+                body.update(setup)
+                limit = setup.get('daily_model_limit', policy['setup']['limit'])
+                details.append(f'同时确认收件箱授权。全部自动任务每日合计上限为 {limit} 次。')
             if policy['enabled']:
                 display('已开启项目记忆共享。')
                 return True
-            if choose('允许这个模型使用当前项目的偏好吗？', ['仅允许当前项目', '暂不共享'], selected=1,
-                      details=[str(project_key).translate(TERMINAL_CONTROLS), policy['model'].translate(TERMINAL_CONTROLS),
+            if choose('允许这个模型使用当前项目的偏好吗？', ['确认两项授权' if details else '仅允许当前项目', '暂不共享'], selected=1,
+                      details=details + [str(project_key).translate(TERMINAL_CONTROLS), policy['model'].translate(TERMINAL_CONTROLS),
                                '包括已经确认和以后确认的项目偏好与反馈。不会开启自动处理。']) != 0:
                 display('项目共享设置没有变化。')
                 return True
         try:
-            call(path, method='PUT', body=dict(enabled=enable, revision=policy['revision']))
+            call(path, method='PUT', body=body)
         except HTTPError as error:
             if error.code != 409:
                 raise
