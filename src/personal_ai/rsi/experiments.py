@@ -38,9 +38,29 @@ def probe(record):
     return 'tested', f"同一组测试中原版有 {before['failed_reports']['call']} 项检查失败，候选通过。实际任务仍需复验。"
 
 
+def rollback_notice(history):
+    applied = None
+    restored = None
+    for entry in history:
+        if entry.get('stage') == 'applied':
+            applied, restored = entry, None
+        elif entry.get('stage') == 'rolled_back':
+            restored = entry
+    if not applied or not restored:
+        return '记录显示已回退，但缺少修改前后的记录，无法确认恢复结果。'
+    digest = applied.get('before_digest')
+    if (not isinstance(digest, str) or len(digest) != 64 or digest != restored.get('digest')
+            or not applied.get('target') or applied['target'] != restored.get('target')
+            or not applied.get('task_id') or applied['task_id'] != restored.get('task_id')
+            or restored.get('verification_kind') != 'controlled_rollback'):
+        return '回退记录与原改动无法核对，请先检查程序文件和原任务。'
+    return '回退时，程序文件内容已恢复到修改前。原任务是否恢复仍需验证。'
+
+
 def harness_progress(status, history, acknowledged):
+    if status == 'rolled_back':
+        return 'rolled_back', rollback_notice(history) + ' 已发出的消息和已写入的业务文件不会自动撤销。'
     final = {
-        'rolled_back': ('rolled_back', '已回退，此次改动已撤销。'),
         'applied': ('applied', '已应用改动，尚需核对实际任务结果。'),
         'cli_replay_failed': ('attention', '应用后的任务复验未通过，请核对原因和回退方案。'),
         'cli_replay_passed': ('tested', '应用后的任务复验通过，仍需核对独立任务。'),

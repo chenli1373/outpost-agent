@@ -427,7 +427,7 @@ def manage_revision(request, project, viewed, call_api, choose):
 def repair_followup(text, previous, choose):
     if not previous or not re.fullmatch(
             r'(?:那|所以)?(?:刚才|刚刚|上次)?(?:这个问题|那个问题|的问题|这次故障|这个故障|这个流程|流程修复)?'
-            r'(?:已经|到底|现在)?(?:修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的|结果稳定吗|每次结果都一样吗)',
+            r'(?:已经|到底|现在)?(?:恢复了吗|回退了吗|撤销了吗|修好了吗|修复了吗|解决了吗|修好了没|验证通过了吗|还有问题吗|有没有修好|改好了吗|怎么验证的|结果稳定吗|每次结果都一样吗)',
             re.sub(r'[\s，,]', '', text).rstrip('？?。！!')):
         return None
     if len(previous) == 1:
@@ -474,7 +474,8 @@ def repair_text(detail, *, question=""):
     elif plan:
         lines.append('没有隔离测试结果，无法确认原问题已解决。')
     if finished := latest.get('cli_replay_finished'):
-        lines.append('实际任务 · ' + ('执行完成，交付质量需另行核对。' if finished.get('task_status') == 'completed' else '未正常完成。'))
+        label = '回退前的任务复验' if detail['status'] == 'rolled_back' else '实际任务'
+        lines.append(label + ' · ' + ('执行完成，交付质量需另行核对。' if finished.get('task_status') == 'completed' else '未正常完成。'))
     if plan and not plan.get('target'):
         lines.append('目前只有排查建议，没有修改程序。建议先在本机核对具体报错和出错位置。')
     if plan:
