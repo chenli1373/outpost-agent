@@ -28,7 +28,7 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from ...rsi.queries import change_request, long_term_feedback
+from ...rsi.queries import approval_query, change_request, long_term_feedback
 from .rsi import repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
@@ -317,6 +317,29 @@ def _approval_report(status):
         print(f"  {when}  {labels.get(item['tool'], '其他')}  {outcomes.get(item['outcome'], '未知')}")
     if not status.get('history') and 'history' in status:
         print('当前任务还没有独立审批记录。')
+
+
+def _approval_explanation(status):
+    counts = status.get('counts') or {}
+    if not counts.get('requests'):
+        print('这次任务还没有需要审批的工具请求。')
+        return
+    print(f"这次任务共有 {counts['requests']} 次工具审批，其中规则处理 {counts['rules']} 次、模型处理 {counts['model']} 次、转交你确认 {counts['human']} 次。")
+    if counts.get('human'):
+        print('需要你确认，是因为这类操作超出了当前自动审批范围，或涉及一次性授权。')
+    elif counts.get('denied'):
+        print('没有转交你确认的请求，部分操作已被安全规则直接拦截。')
+    else:
+        print('这次没有把工具请求转交给你，现有规则或模型审批已完成处理。')
+    labels = {'web_fetch': '读取网页', 'web_search': '搜索网页', 'edit': '修改文件', 'bash': '运行测试'}
+    for item in status.get('decisions', ())[:5]:
+        outcome = {'allow': '自动通过', 'deny': '自动拒绝', 'ask': '需要你确认'}.get(item['outcome'], '待确认')
+        reason = {'user_confirmation': '一次性授权', 'overwrite': '会覆盖原文件',
+                  'authorized_scope': '已在授权范围内', 'guard': '安全规则',
+                  'rule_denied': '超出当前规则', 'task_grant': '任务授权'}.get(item['reason'], '审批规则')
+        print(f"  {labels.get(item['tool'], item['tool'])} · {outcome} · {reason}")
+    if counts.get('human'):
+        print('你可以说“查看审批记录”，或用 /permissions review status 查看完整记录。')
 
 
 def _worktree_projects(directory, *, roots=None):
@@ -2424,6 +2447,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看修改说明，请稍后重试。')
                         continue
+                if workspace_chat and not input_images and answer_to is None and approval_query(prompt):
+                    try:
+                        params = '?' + urlencode({'task_id': task['id']}) if task and task.get('status') not in ('completed', 'interrupted', 'context_limit') else ''
+                        _approval_explanation(call_api('/runtime/approval-review' + params))
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法查看审批记录，请稍后再试。')
+                    continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
                         if query := progress_query(prompt):

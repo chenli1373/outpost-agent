@@ -49,3 +49,12 @@ def long_term_feedback(text):
     if re.fullmatch(r'(?:请|麻烦你)?(?:以后|今后|往后)(?:遇到|处理)?(?:同类|这类|类似|这种|这样的|所有此类).{2,}(?:都|统一|请|记得|不要|必须|改成|按|用|先).+', text):
         return False
     return None
+
+
+def approval_query(text):
+    """识别只读的审批解释请求，不授予或改变任何权限。"""
+    compact = re.sub(r'[\s，,]', '', text).rstrip('。！？!?')
+    if compact in ('为什么要确认', '为什么还要确认', '为什么每次都要问我', '这次为什么要问我',
+                   '这次审批怎么样', '这次审批情况', '审批情况怎么样', '审批记录', '确认记录', '查看审批记录', '查看确认记录'):
+        return True
+    return bool(re.fullmatch(r'(?:这次|刚才|本次)?(?:为什么|怎么)(?:还)?要(?:我)?(?:确认|审批|决定)', compact))
