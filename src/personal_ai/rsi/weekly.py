@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 
+from .engine import feedback_progress
+
 
 def record_feedback(db, number, project, version, rules, feedback):
     signature = sha256(feedback.strip().encode()).hexdigest()
@@ -59,6 +61,8 @@ def project_week(store, project_key, *, period='week', today=None):
             source = db.execute("""SELECT substr(json_extract(inputs,'$.feedback_history[#-1]'),1,120)
                 FROM skill_package_candidates WHERE id=? AND json_extract(inputs,'$.project_digest')=?""", (item['latest'],project)).fetchone()
             item['feedback'] = source[0] if source else None
+            if source:
+                item['progress'] = feedback_progress(db, item['latest'])
         releases = db.execute('''SELECT count(*) FROM skill_package_releases WHERE project_digest=?
             AND created_at BETWEEN ? AND CURRENT_TIMESTAMP''', (project,since)).fetchone()[0]
         return dict(start=start, releases=releases, **result)
@@ -72,7 +76,9 @@ def weekly_text(report):
         for item in report['items']:
             text = ' '.join((item['feedback'] or '').split())
             lines.append(f"  {item['tasks']} 个任务 · {text}（技能修订 #{item['latest']}）")
-        lines.append(f"想看处理进度，可以说“查看技能修订{report['items'][0]['latest']}”。")
+            if item.get('progress'):
+                lines.append('    最近一次反馈 · ' + item['progress'])
+        lines.append(f"想看详情，可以说“查看技能修订{report['items'][0]['latest']}”。")
     else:
         lines.append('暂未发现跨任务重复的相同反馈。')
     lines.append('只统计有时间记录的反馈。同一技能版本和验收规则下，按相同原文归组。')

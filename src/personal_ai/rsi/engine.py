@@ -96,6 +96,24 @@ def recorded_progress(db, row):
     return progress(row)
 
 
+def package_notice(db, row, message):
+    if row['released'] or row['status'] == 'reviewed':
+        info = version_state(db, row['id'])
+        if row['released'] or info['state'] == 'trial':
+            return version_notice(info) + '。'
+    return message
+
+
+def feedback_progress(db, number):
+    row = db.execute(_SOURCES['package'] + ' AND l.candidate=?', (number,)).fetchone()
+    if row:
+        return package_notice(db, row, recorded_progress(db, row)[1])
+    if db.execute('SELECT 1 FROM skill_package_revision_lineage WHERE candidate=? AND superseded_by IS NOT NULL',
+                  (number,)).fetchone():
+        return '已由新反馈接替。'
+    return '暂时无法核对这次修改的进度。'
+
+
 def snapshot(store, *, pending=False, limit=8):
     items = []
     total = 0
@@ -110,9 +128,7 @@ def snapshot(store, *, pending=False, limit=8):
                 total += 1
                 if shown < limit:
                     if source == 'package':
-                        info = version_state(db, row['id'])
-                        if row['released'] or (row['status'] == 'reviewed' and info['state'] == 'trial'):
-                            message = version_notice(info) + '。'
+                        message = package_notice(db, row, message)
                     items.append({'id': f"{source}:{row['id']}", 'label': _LABELS.get(row['kind'], '流程检查'),
                                   'state': state, 'message': message})
                     shown += 1
