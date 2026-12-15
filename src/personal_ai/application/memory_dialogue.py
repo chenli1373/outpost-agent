@@ -80,6 +80,9 @@ def remember_request(text, *, project_key=None, now=None):
 
 def intent(text):
     text = re.sub(r'^(?:请你?|麻烦你?)?(?:帮我)?', '', text.strip().rstrip('。！？?!'))
+    if re.fullmatch(r'(?:撤销|取消|清除|重置|撤回)(?:一下)?(?:这个|当前|本)?项目(?:的)?(?:默认)?(?:任务)?分类'
+                    r'|(?:这个|当前|本)项目(?:的)?(?:默认)?分类(?:选错了|弄错了|分错了)', text):
+        return 'classification', 'reset', ''
     if re.fullmatch(r'(?:查看|看看|看一下|查一下|确认|选择|核对|处理)(?:一下)?(?:这个|当前|本)?项目(?:的)?(?:任务)?(?:分类|类型)(?:建议)?'
                     r'|(?:这个|当前|本)项目(?:应该|该|要)?(?:怎么分类|算哪一类|属于哪一类|属于什么类型)', text):
         return 'classification', '', ''

@@ -731,6 +731,29 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             return True
         query = urlencode({'project_key': project_key})
         data = call('/skills/learning-status?' + query)
+        if target == 'reset':
+            workflow = data.get('project_workflow')
+            if not workflow:
+                display('当前项目没有已生效的默认分类，无需撤销。')
+                return True
+            choice = choose(f'撤销当前项目的默认分类“{_WORKFLOW_NAMES[workflow]}”？',
+                            ['撤销默认分类', '保留原样'], selected=1,
+                            details=[str(project_key).translate(TERMINAL_CONTROLS),
+                                     '只影响新任务。历史成果、已有会话和技能绑定都保留。',
+                                     '项目学习设置保持不变，以后可能根据新任务再次提出建议。'])
+            if choice != 0:
+                display('已保留原来的项目分类。')
+                return True
+            try:
+                call('/runtime/project-workflow/reset?' + query, method='POST',
+                     body={'expected': workflow, 'revision': data['workflow_revision']})
+            except HTTPError as error:
+                if error.code not in (404, 409):
+                    raise
+                display('项目分类已变化，本次没有撤销。请重新查看项目分类。')
+                return True
+            display('已撤销当前项目的默认分类。新任务不再沿用它，历史成果仍保留。')
+            return True
         proposal = _show_classification(data, display)
         if not proposal:
             if not data.get('project_workflow'):
@@ -1025,7 +1048,7 @@ _WORKFLOW_NAMES = {'research': '常规任务', 'weekly': '周报任务'}
 
 def _show_classification(data, display):
     if workflow := data.get('project_workflow'):
-        display(f'当前项目的默认分类为“{_WORKFLOW_NAMES[workflow]}”。')
+        display(f'当前项目的默认分类为“{_WORKFLOW_NAMES[workflow]}”。选错了可以说“撤销项目分类”。')
     elif proposal := data.get('classification'):
         name = _WORKFLOW_NAMES[proposal['candidate']]
         display(f"根据任务 #{proposal['task_id']}，建议把这个项目归为“{name}”。尚未生效。")

@@ -583,6 +583,11 @@ class RuntimeClassificationRequest(BaseModel):
     allow_model_review: Literal[True]
 
 
+class ResetProjectWorkflow(BaseModel):
+    expected: Literal['research', 'weekly']
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
 class WorkLink(BaseModel):
     owner: int = Field(ge=0, le=2**63-1)
     number: int = Field(ge=0, le=2**63-1)
@@ -3764,6 +3769,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 task_id, sources[request.workflow], request.workflow,
                 expected_project=sha256(project_key.encode()).hexdigest() if project_key else None)
 
+        @app.post('/runtime/project-workflow/reset')
+        def reset_project_workflow(request: ResetProjectWorkflow,
+                                   project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+            runtime_service.runtime.reset_workflow(sha256(project_key.encode()).hexdigest(),
+                                                   request.expected, request.revision)
+            return {'status': 'reset'}
+
         def require_task_model(task_id, *, check_reference=False):
             if not (managed_runtime or check_reference):
                 return None
@@ -5668,9 +5680,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             response['memory_suggestions'] = pending_memories
         if isinstance(runtime_service, RuntimeService):
             runtime = runtime_service.runtime
-            workflow = runtime.proposed_workflow(project)
-            if workflow in sources:
+            workflow, cutoff = runtime.workflow_state(project)
+            if workflow in ('research', 'weekly'):
                 response['project_workflow'] = workflow
+                response['workflow_revision'] = runtime.workflow_revision(project, workflow, cutoff)
             elif workflow is None:
                 paths = {str(path) for path in sources.values()}
                 for proposal in runtime.pending_classifications():

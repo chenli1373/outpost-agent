@@ -524,7 +524,7 @@ class WeChatConnector:
                 memory = memory_intent(item['text'])
                 if memory and memory[0] in ('project_sharing', 'project_list', 'project_stop', 'project_rule', 'suggestions', 'classification'):
                     command = {'project_sharing': '查看项目记忆共享', 'suggestions': '查看记忆建议',
-                               'classification': '查看项目分类'}.get(
+                               'classification': '撤销项目分类' if memory[1] == 'reset' else '查看项目分类'}.get(
                         memory[0], '查看项目记忆')
                     message = f'微信里没有更改任何设置。请在电脑上打开对应项目，在总会话里说“{command}”。'
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))

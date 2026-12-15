@@ -2082,11 +2082,37 @@ class RuntimeStore:
             self._event(db, branch, session, 'conversation_forked', {'source_task_id': task_id, 'source_artifact_id': reply['id']})
             return branch, session, reply['session_id']
 
-    def proposed_workflow(self, project_digest):
-        key = 'runtime_project_workflow:' + project_digest
+    @staticmethod
+    def _workflow_state(db, project_digest):
+        row = db.execute("""SELECT (SELECT value FROM settings WHERE key=?),
+                           coalesce((SELECT value FROM settings WHERE key=?),0)""",
+                         ('runtime_project_workflow:' + project_digest,
+                          'runtime_classification_cutoff:' + project_digest)).fetchone()
+        return row[0], int(row[1])
+
+    def workflow_state(self, project_digest):
         with self.store.session() as db:
-            row = db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
-            return row['value'] if row else None
+            return self._workflow_state(db, project_digest)
+
+    def proposed_workflow(self, project_digest):
+        return self.workflow_state(project_digest)[0]
+
+    @staticmethod
+    def workflow_revision(project_digest, workflow, cutoff):
+        return sha256(f'{project_digest}:{workflow}:{cutoff}'.encode()).hexdigest()
+
+    def reset_workflow(self, project_digest, expected, revision):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            active, cutoff = self._workflow_state(db, project_digest)
+            if active != expected or revision != self.workflow_revision(project_digest, active, cutoff):
+                raise StateConflict('项目分类已变化，请重新查看')
+            # 旧任务和建议留作历史，只有撤销后新建的任务参与下一轮分类。
+            latest = db.execute("""SELECT max(coalesce((SELECT max(id) FROM runtime_tasks),0),
+                                coalesce((SELECT id FROM runtime_retired_ids WHERE kind='task'),0))""").fetchone()[0]
+            db.execute('DELETE FROM settings WHERE key=?', ('runtime_project_workflow:' + project_digest,))
+            db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)',
+                       ('runtime_classification_cutoff:' + project_digest, str(latest)))
 
     def claim_classification(self, scopes):
         with self.store.session() as db:
@@ -2097,6 +2123,8 @@ class RuntimeStore:
             tasks = db.execute("""SELECT t.id,t.project_digest,t.observation_scope FROM runtime_tasks t
                 WHERE t.status='completed' AND t.skill_scope IS NULL AND t.project_digest IS NOT NULL
                 AND t.session_deleted_at IS NULL AND t.session_archived=0
+                AND t.id>coalesce((SELECT CAST(value AS INTEGER) FROM settings
+                    WHERE key='runtime_classification_cutoff:' || t.project_digest),0)
                 AND NOT t.classification_attempted
                 AND NOT EXISTS (SELECT 1 FROM settings
                     WHERE key='runtime_project_workflow:' || t.project_digest)
@@ -2125,7 +2153,9 @@ class RuntimeStore:
                    row_number() OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS rank,
                    lead(c.candidate) OVER (PARTITION BY t.project_digest ORDER BY c.task_id DESC) AS previous
             FROM runtime_task_classifications c JOIN runtime_tasks t ON t.id=c.task_id
-            WHERE c.confirmed IS NULL AND t.status='completed' AND t.session_deleted_at IS NULL
+            WHERE t.id>coalesce((SELECT CAST(value AS INTEGER) FROM settings
+                    WHERE key='runtime_classification_cutoff:' || t.project_digest),0)
+            AND c.confirmed IS NULL AND t.status='completed' AND t.session_deleted_at IS NULL
             AND t.session_archived=0 AND (t.observation_scope IS NULL OR t.observation_scope=c.authorized_scope)
             AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
         ) SELECT task_id,authorized_scope,candidate,project_digest FROM latest
@@ -2148,7 +2178,10 @@ class RuntimeStore:
             raise StateConflict('仅对已完成且尚无任务类型的项目任务提议分类')
         if not self.store.observation_enabled(db, scope, digest):
             raise StateConflict('项目已关闭观察')
-        if db.execute('SELECT 1 FROM settings WHERE key=?', ('runtime_project_workflow:' + digest,)).fetchone():
+        workflow, cutoff = self._workflow_state(db, digest)
+        if task_id <= cutoff:
+            raise StateConflict('已撤销项目分类，请使用新任务')
+        if workflow is not None:
             raise StateConflict('项目已有确认的任务类型')
         if db.execute('SELECT 1 FROM runtime_task_classifications WHERE task_id=?', (task_id,)).fetchone():
             raise StateConflict('该任务已有分类记录')
@@ -2163,6 +2196,8 @@ class RuntimeStore:
             row = db.execute("""SELECT json_extract(e.detail,'$.error_code') FROM runtime_events e
                 JOIN runtime_tasks t ON t.id=e.task_id
                 WHERE t.project_digest=? AND t.session_deleted_at IS NULL AND t.session_archived=0
+                  AND t.id>coalesce((SELECT CAST(value AS INTEGER) FROM settings
+                    WHERE key='runtime_classification_cutoff:' || t.project_digest),0)
                   AND t.status='completed' AND t.skill_scope IS NULL AND e.type='runtime_classification_stopped'
                   AND NOT EXISTS (SELECT 1 FROM runtime_task_classifications WHERE task_id=t.id)
                   AND NOT EXISTS (SELECT 1 FROM settings WHERE key='runtime_project_workflow:' || t.project_digest)
