@@ -976,6 +976,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def authorized_project_context(inbox, project_digest, packet, selected_model=None):
         return ProjectMemory(memory).context(inbox, project_digest, selected_model_id(selected_model), packet)
 
+    def frozen_preferences_authorized(task, selection):
+        ids = set(json.loads(task['preference_ids']))
+        if not ids:
+            return True
+        source = task['observation_scope']
+        if not source or Path(source) not in workflows:
+            return False
+        current = authorized_project_context(Path(source), task['project_digest'], None, selection)
+        return ids <= {row['id'] for row in current}
+
     def task_context(inbox, packet, *, allow_memory_fallback=False):
         rows = []
         if memory.sharing(inbox, model_id):
@@ -1988,12 +1998,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             frozen_runner(selection)
                         except StateConflict as error:
                             raise ModelDispatchBlocked('model_configuration_changed') from error
-                    preferences = set(json.loads(task['preference_ids']))
-                    if preferences:
-                        inbox = sources[task['skill_scope']]
-                        current = authorized_project_context(inbox, task['project_digest'], None, task['model_selection'])
-                        if not preferences <= {row['id'] for row in current}:
-                            raise ModelDispatchBlocked('memory_not_authorized')
+                    if not frozen_preferences_authorized(task, selection):
+                        raise ModelDispatchBlocked('memory_not_authorized')
                     version = task['skill_version']
                     if version is None:
                         return
@@ -2561,11 +2567,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             current = task['model_selection']
             if selection == current:
                 return selection
-            preferences = set(json.loads(task['preference_ids']))
-            if preferences:
-                available = authorized_project_context(sources[task['skill_scope']], task['project_digest'], None, selection)
-                if not preferences <= {row['id'] for row in available}:
-                    raise StateConflict('当前会话含目标模型尚未获准使用的项目偏好')
+            if not frozen_preferences_authorized(task, selection):
+                raise StateConflict('当前会话含目标模型尚未获准使用的项目偏好')
             try:
                 if restoring:
                     await frozen_runner(selection)[0].budget()
@@ -3183,6 +3186,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     submit_kwargs['observation_scope'] = str(sources[scope])
                     submit_kwargs['preferences'] = authorized_project_context(
                         sources[scope], sha256(request.project_key.encode()).hexdigest(), request.prompt, selection)
+                elif (managed_runtime and request.mode == 'interactive' and request.project_path
+                      and not request.skill_trial and record_trial is None
+                      and (scope is None or skill_library.detail(version)['category'] == 'personal')):
+                    # 普通项目会话与个人技能只带入已共享的呈现偏好，不检索项目材料。
+                    digest = sha256(request.project_key.encode()).hexdigest()
+                    preferences = ProjectMemory(memory).context(
+                        inbox, digest, selected_model_id(selection), request.prompt, presentation_only=True)
+                    if preferences:
+                        submit_kwargs.update(observation_scope=str(inbox), preferences=preferences)
             if request.model_call_limit is not None:
                 submit_kwargs['model_call_limit'] = request.model_call_limit
             if request.tool_call_limit is not None:

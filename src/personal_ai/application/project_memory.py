@@ -15,7 +15,7 @@ class ProjectMemory:
     def __init__(self, memory):
         self.memory = memory
 
-    def context(self, inbox, project_digest, identity, packet=None, *, preferences_only=False):
+    def context(self, inbox, project_digest, identity, packet=None, *, preferences_only=False, presentation_only=False):
         if not project_digest or not self.memory.store.auto_enabled(inbox, identity) or not self.memory.sharing(inbox, identity):
             return []
         scope = self.memory.project_scope(inbox, project_digest)
@@ -29,7 +29,7 @@ class ProjectMemory:
             else:
                 logger.warning('项目记忆读取失败，新任务使用空记忆快照')
             return []
-        if preferences_only:
+        if preferences_only or presentation_only:
             return [row for row in rows if row['kind'] in {'user', 'feedback', 'preference'}]
         if packet is None:
             # Rechecks validate the frozen IDs against current authorization; they do not re-rank by a new query.
