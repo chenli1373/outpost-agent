@@ -67,9 +67,13 @@ def composition_outcome(result, parents):
     required = [failures(parent) for parent in parents]
     if not observed or len(required) != 2 or not all(required):
         return False, '组合版通过了检查，但缺少完整的失败明细。请重新分别测试两项修复，再一起验证。'
-    missing = set.union(*required) - observed
+    expected = set.union(*required)
+    missing = expected - observed
     if missing:
         return False, f'组合版通过了检查，但原版有 {len(missing)} 项先前失败的检查未能复现，暂时无法确认两项修复都有效。'
+    extra = observed - expected
+    if extra:
+        return False, f'组合版通过了检查，但原版比单独测试时多出 {len(extra)} 项失败。请先核对测试条件，再判断改动效果。'
     return True, note
 
 
