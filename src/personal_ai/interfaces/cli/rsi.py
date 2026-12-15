@@ -1,6 +1,7 @@
 """本机自我优化查询。只响应完整的查询句，不消费任务内容。"""
 import re
 
+from ...rsi.interruption import budget_notice
 from ...rsi.queries import progress_query as progress_query
 from ...rsi.versions import version_notice
 
@@ -52,7 +53,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -167,8 +168,14 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
-    if notice := (detail.get('execution') or {}).get('interruption_notice'):
+    execution = detail.get('execution') or {}
+    if notice := execution.get('interruption_notice'):
         lines.append(notice)
+    elif execution.get('state') in ('waiting', 'failed', 'interrupted') and (notice := budget_notice(execution.get('error'))):
+        lines.append(notice)
+    if (budget := detail.get('dispatch_budget')) and budget.get('total_limit') is not None:
+        left = max(0, budget['total_limit'] - budget['used'])
+        lines.append(f"修订共可调用 {budget['total_limit']} 次，已用 {budget['used']} 次，剩余 {left} 次。对照和当日额度另计。")
     lines.extend(comparison_text(detail))
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')

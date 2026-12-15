@@ -17,3 +17,16 @@ def interruption_notice(db, number, state):
     saved = '已有草稿保存在本机。' if row['saved'] else '目前没有保存好的草稿。'
     cause = '达到输出上限' if row['reason'] == 'output_limit' else '没有保存完整结果'
     return f'已停在{stage}这一步，{cause}。{saved}为避免重复调用，已停止重试。请先核对这次调用的记录和用量。'
+
+
+def budget_notice(error):
+    code, _, stage = (error or '').partition('（')
+    if code == 'daily_dispatch_budget_exhausted' or code.startswith('Daily automatic model call limit reached;'):
+        return '今天的自动调用额度已用完。请等额度恢复后再查看进度。'
+    if code != 'dispatch_budget_exhausted':
+        return None
+    if stage == 'Skill package comparison cycle）':
+        return '这次对照的调用额度已用完。已有结果会保留，请先查看对照结果，再决定是否追加验证。'
+    if stage == 'Skill package revision cycle）':
+        return '这次技能修订的调用额度已用完。请先核对草稿和已用次数，再决定是否继续。'
+    return '调用额度不足，已停止。请先核对可用额度。'

@@ -3,7 +3,7 @@
 import json
 
 from ..domain.skill_repair import REPEATED_CANDIDATE
-from .interruption import interruption_notice
+from .interruption import budget_notice, interruption_notice
 from .evaluations import evaluations
 from .experiments import harness_progress
 from .versions import version_state, version_notice
@@ -52,8 +52,8 @@ def progress(row):
     if status in ('waiting', 'failed', 'interrupted'):
         if reason == REPEATED_CANDIDATE:
             return 'attention', REPEATED_CANDIDATE
-        if reason in ('dispatch_budget_exhausted', 'daily_dispatch_budget_exhausted'):
-            return 'blocked', '调用额度不足，已停止。请先核对可用额度。'
+        if notice := budget_notice(reason):
+            return 'blocked', notice
         if reason in ('service_interrupted', 'service_stopped') or status == 'interrupted':
             return 'blocked', '上次运行中断，继续前请先核对已执行的操作。'
         if reason == 'sample_required':
