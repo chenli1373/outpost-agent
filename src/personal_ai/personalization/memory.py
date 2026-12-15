@@ -332,7 +332,8 @@ class Memory:
             group = next((item for item in report['items'] if item['revision'] == revision), None)
             if not group or report['project'] != digest:
                 raise StateConflict('工作、项目或反馈已变化，请重新查看建议。')
-            if group['exceptions'] and (not rule or group['method'] == rule.strip()):
+            from ..domain.work_events import needs_condition
+            if needs_condition(group, rule):
                 raise StateConflict('这条做法也有反例，请说明适用条件。')
             text = (rule or group['method']).strip()
             payload = remember_request('记住，只在当前项目里' + text, project_key=project_key)

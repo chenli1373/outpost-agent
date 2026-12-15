@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta
 import re
 
+from .preference import practice_key
+
 _QUERY = re.compile(r'(?:请你?|麻烦你?)?(?:帮我)?(?:看看|查看|回顾一下|回顾|列出|列一下|说说)?'
                     r'(?:这项工作|这个任务|我们|我)?(?:之前|当时|以前|最近|过去)?(?:我们|我)?'
                     r'(?:做过哪些决定|做了哪些决定|有哪些决定|是怎么决定的|怎么决定的|为什么这么选|为什么这么决定|'
@@ -88,12 +90,37 @@ def repeated_methods(observations):
         method = observation['method']
         if not 3 <= len(method) <= 100:
             continue
-        group = groups.setdefault(method, {'method': method, 'support': {}, 'exceptions': {}})
+        key = practice_key(method)
+        group = groups.setdefault(key, {'support': {}, 'exceptions': {}})
         field = 'support' if observation['kind'] == '用户认可的做法' else 'exceptions'
-        group[field].setdefault(source['work'], source | {'quote': observation['statement']})
+        entry = source | {'quote': observation['statement']}
+        if source['work'] not in group[field]:
+            group[field][source['work']] = entry
+            if field == 'support' and ('first' not in group or source['message'] < group['first']):
+                group.update(first=source['message'], method=method)
     result = []
-    for group in groups.values():
+    for (slot, value), group in groups.items():
         support = list(group['support'].values())
-        if len({item['task'] for item in support}) >= 2:
-            result.append(dict(group, support=support, exceptions=list(group['exceptions'].values())))
+        if len({item['task'] for item in support}) < 2:
+            continue
+        exceptions = list(group['exceptions'].values())
+        if slot:
+            for (other_slot, other_value), other in groups.items():
+                if other_slot == slot and value != other_value and other['support']:
+                    source = min(other['support'].values(), key=lambda item: item['message'])
+                    exceptions.append(dict(source, alternative=other['method']))
+        result.append(dict(method=group['method'], support=support, exceptions=exceptions))
     return sorted(result, key=lambda group: -len(group['support']))
+
+
+def needs_condition(group, rule):
+    if not group['exceptions']:
+        return False
+    if not rule or not rule.strip():
+        return True
+    key = practice_key(rule)
+    if key[0] or key == practice_key(group['method']):
+        return True
+    # 仅改写原要求、换一个取值或回复“好的”都没有说明适用范围。
+    return not re.search(r'(?:如果|除非|仅限|只在|仅在|针对|涉及|适用于|用于|面向|仅供|遇到|凡是).+|'
+                         r'.{2,}(?:的时候|时(?!区|间|长|限|效)[，, ]?|情况下|场景下|期间|才用|才需要).+', rule.strip())

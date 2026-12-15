@@ -40,7 +40,8 @@ def require_practice(db, project, revision, task, artifact, version, feedback):
         for group in report['items']:
             if group['revision'] != revision:
                 continue
-            if group['exceptions'] and feedback.strip(' ，。！') == group['method'].strip(' ，。！'):
+            from ..domain.work_events import needs_condition
+            if needs_condition(group, feedback):
                 raise StateConflict('这条做法也有反例，请说明适用条件。')
             if any((item['task'], item['artifact'], item['version']) == (task, artifact, version)
                    for item in targets(db, project, group)):

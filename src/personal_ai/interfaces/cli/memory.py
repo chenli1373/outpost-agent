@@ -6,6 +6,7 @@ import shlex
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
+from ...domain.work_events import needs_condition
 from ...domain.preference import override_key, overridden_id, overrides, preference_slot
 
 
@@ -371,7 +372,7 @@ def _suggest_skill(group, project, call, choose, display, ask):
     rule = group['method']
     if group['exceptions']:
         rule = (ask('哪些情况才适用？请写完整要求，回车取消 › ') or '').strip() if ask else ''
-        if not rule or rule.startswith('/') or rule.strip(' ，。！') == group['method'].strip(' ，。！'):
+        if not rule or rule.startswith('/') or needs_condition(group, rule):
             display('没有提交。请写清适用条件，避免把反例也算进去。')
             return
     if choose('把这条要求单独提交给本项目的技能？', ['取消', '提交改进建议'], details=[
@@ -424,7 +425,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                     display('    这组记录还没处理。可以说“查看记忆建议”。')
                 for field, label in (('support', '认可'), ('exceptions', '也提到过问题，请核对')):
                     for item in group[field]:
-                        display(f"    {label} · 工作 #{item['work']} · 成果 #{item['artifact']} · 原文 #{item['message']}")
+                        title = '另一次选择' if 'alternative' in item else label
+                        display(f"    {title} · 工作 #{item['work']} · 成果 #{item['artifact']} · 原文 #{item['message']}")
                         if field == 'exceptions':
                             display(('    ' + item['quote']).translate(TERMINAL_CONTROLS))
             display(f"说“查看原文 {groups[0]['support'][0]['message']}”核对当时的说法。")
@@ -536,12 +538,13 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             group = methods[selected - len(items)]
             for field, title in [('support', '认可'), ('exceptions', '反例')]:
                 for source in group[field]:
-                    display(f"{title} · 工作 #{source['work']} · 原文 #{source['message']} · {source['quote']}".translate(TERMINAL_CONTROLS))
+                    label = '另一次选择' if 'alternative' in source else title
+                    display(f"{label} · 工作 #{source['work']} · 原文 #{source['message']} · {source['quote']}".translate(TERMINAL_CONTROLS))
             choices = ['补充适用条件', '暂不处理']
             if not group['exceptions']:
                 choices.insert(0, '只在这个项目记住')
             else:
-                display('你也提过不适用的情况，请说明什么时候才采用。')
+                display('不同工作里的要求不一样。请写清什么时候才这样做，比如“整理多份材料时，先列清单”。')
             if group.get('skills'):
                 choices.insert(-1, '给用过的个人技能提建议')
             answer = choose('以后怎么用这条做法？', choices, selected=len(choices)-1, details=[options[selected]])
@@ -553,6 +556,9 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             rule = None
             if choices[answer] == '补充适用条件':
                 rule = (ask('输入带适用条件的完整要求，留空取消 › ') or '').strip() if ask else ''
+                if rule and needs_condition(group, rule):
+                    display('没有保存。请写清适用条件，比如“整理多份材料时，先列清单”。')
+                    return True
                 if not rule or choose('仅在当前项目记住这条要求吗？', ['确认记住', '取消'], selected=1,
                                       details=[rule.translate(TERMINAL_CONTROLS)]) != 0:
                     return True
