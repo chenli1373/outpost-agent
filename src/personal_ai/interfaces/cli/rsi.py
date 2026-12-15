@@ -53,7 +53,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|跟上次有什么不同|这次改对了吗|上次的问题解决了吗|每轮改了什么|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|跟上次有什么不同|这次改对了吗|上次的问题解决了吗|每轮改了什么|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|省了多少|快了多少|真的更省了吗|达到目标了吗|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -92,7 +92,20 @@ def comparison_text(detail):
                 'regressed': '有原本通过的样稿被退回，先核对退化原因。',
                 'unchanged': '各份样稿的通过情况没有变化。',
                 'unverified': '条件或检查记录无法核实，暂时无法判断变化。'}
-    for result in results.values():
+    for number, result in results.items():
+        if goal := result.get('objective_result'):
+            tokens = goal['objective'] == 'tokens'
+            target = '减少用量' if tokens else '缩短模型调用时间'
+            if goal['status'] == 'failed':
+                lines.append(f'本次想{target}，但新方案未通过检查，不能采用。')
+            elif goal['status'] == 'unverified':
+                lines.append(f'暂时无法确认是否{target}，请先核对两次对照的条件和结果。')
+            else:
+                delta = goal['difference']
+                amount = f'{abs(delta):,} Token' if tokens else f'{abs(delta):.3f} 秒'
+                change = ('少用' if tokens else '缩短') if delta < 0 else ('多用' if tokens else '增加')
+                outcome = f'{change}了 {amount}' if delta else '没有变化'
+                lines.append(f"本次目标是{target}。对照 #{number} 比 #{goal['previous']} {outcome}。")
         if prior := result.get('round_comparison'):
             lines.append(f"第 {result['round']} 轮与第 {prior['previous']} 轮相比，" + outcomes[prior['outcome']])
     shown = set()

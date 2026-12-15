@@ -540,6 +540,10 @@ class PackageComparisons:
             if include_metrics:
                 from ..rsi.comparison import compare_samples
                 compare_samples(result, conditions)
+                from ..rsi.comparison import assess_objectives
+                trials = db.execute('''SELECT evaluation,next_evaluation,objective FROM skill_package_alternatives
+                    WHERE candidate=? AND next_evaluation IS NOT NULL''', (number,))
+                assess_objectives(result, trials)
             return result
 
     def publication_artifacts(self, number):

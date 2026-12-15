@@ -155,3 +155,23 @@ def repair_outcome(previous, current):
     if (False, True) in changes:
         return 'improved' if all(after for _, after in changes) else 'partial'
     return 'unchanged'
+
+
+def assess_objectives(results, trials):
+    """只比较用户确认时指定的方案和复验结果，不以其他轮次替代。"""
+    for trial in trials:
+        start, end = str(trial['evaluation']), str(trial['next_evaluation'])
+        previous, current = results.get(start), results.get(end)
+        if not previous or not current or 'metrics' not in current or 'metrics' not in previous:
+            continue
+        objective = trial['objective']
+        if objective not in ('tokens', 'time'):
+            continue
+        summary = current['objective_result'] = {'objective': objective, 'previous': start}
+        if start not in current.get('peer_costs', {}):
+            summary['status'] = 'failed' if current.get('sample_choice') == 'failed' else 'unverified'
+            continue
+        field = 'tokens' if objective == 'tokens' else 'elapsed_call_seconds'
+        delta = current['metrics']['candidate'][field] - previous['metrics']['candidate'][field]
+        summary.update(status='improved' if delta < 0 else 'unchanged' if not delta else 'worse',
+                       difference=round(delta, 3))
