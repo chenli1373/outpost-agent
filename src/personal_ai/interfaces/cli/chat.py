@@ -2428,9 +2428,32 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
-                if (workspace_chat and not input_images and answer_to is None and not queued_prompt
-                        and progress_query(prompt) == 'task'):
+                query = progress_query(prompt) if workspace_chat and not input_images and answer_to is None and not queued_prompt else None
+                if query in ('task', 'week', 'recent_week', 'experience'):
                     try:
+                        if (query != 'task' and task and task.get('project_digest') and active_project
+                                and sha256(active_project.encode()).hexdigest() != task['project_digest']):
+                            print('无法核对当前会话所属的项目，请重新打开项目后再查。')
+                            continue
+                        if query in ('week', 'recent_week'):
+                            from ...rsi.weekly import weekly_text
+                            if not active_project:
+                                print('请先打开想查看的项目，再问“这周哪些问题反复出现？”')
+                                continue
+                            params = {'project_key': active_project, 'period': 'week' if query == 'week' else 'recent'}
+                            report = call_api('/rsi/week?' + urlencode(params))
+                            viewed_feedback = report['items']
+                            viewed_revisions = [str(item['latest']) for item in viewed_feedback]
+                            print(weekly_text(report).translate(_TERMINAL_CONTROLS))
+                            continue
+                        if query == 'experience':
+                            if not active_project:
+                                print('请先打开想查看的项目，再问“这个项目积累了什么经验？”')
+                                continue
+                            entries = call_api('/rsi/experience?' + urlencode({'project_key': active_project}))
+                            viewed_revisions = [str(entry['revision']) for entry in entries]
+                            print(experience_text(entries).translate(_TERMINAL_CONTROLS))
+                            continue
                         if task:
                             print(call_api(f"/rsi/tasks/{task['id']}")['notice'].translate(_TERMINAL_CONTROLS))
                         elif len(previous_revisions) == 1 and '任务' not in prompt and '会话' not in prompt:
@@ -2574,28 +2597,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if workspace_chat and task is None and not input_images:
                     if answer_to is None:
-                        if query := progress_query(prompt):
+                        if query:
                             pending = query == 'pending'
                             try:
-                                if query in ('week', 'recent_week'):
-                                    from ...rsi.weekly import weekly_text
-                                    if not active_project:
-                                        print('请先打开想查看的项目，再问“这周哪些问题反复出现？”')
-                                        continue
-                                    params = {'project_key': active_project, 'period': 'week' if query == 'week' else 'recent'}
-                                    report = call_api('/rsi/week?' + urlencode(params))
-                                    viewed_feedback = report['items']
-                                    viewed_revisions = [str(item['latest']) for item in viewed_feedback]
-                                    print(weekly_text(report).translate(_TERMINAL_CONTROLS))
-                                    continue
-                                if query == 'experience':
-                                    if not active_project:
-                                        print('请先打开想查看的项目，再问“这个项目积累了什么经验？”')
-                                        continue
-                                    entries = call_api('/rsi/experience?' + urlencode({'project_key': active_project}))
-                                    viewed_revisions = [str(entry['revision']) for entry in entries]
-                                    print(experience_text(entries).translate(_TERMINAL_CONTROLS))
-                                    continue
                                 if query in ('quality', 'recent_quality'):
                                     route = '/rsi/quality?recent=true' if query == 'recent_quality' else '/rsi/quality'
                                     print(quality_text(call_api(route)))
