@@ -4840,6 +4840,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...rsi.engine import snapshot
         return snapshot(store, pending=pending)
 
+    @app.get('/rsi/week')
+    def rsi_week(project_key: Annotated[str, Query(max_length=512, pattern=r'\S')], period: Literal['week','recent'] = 'week'):
+        from ...rsi.weekly import project_week
+        return project_week(store, project_key, period=period)
+
     @app.get('/rsi/quality')
     def rsi_quality(recent: bool = False):
         from ...rsi.quality import review_quality

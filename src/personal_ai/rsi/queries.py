@@ -16,6 +16,8 @@ def progress_query(text):
     if text in ('/rsi', '/rsi待确认'):
         return 'pending' if text.endswith('待确认') else 'all'
     text = re.sub(r'^(?:请问|请|麻烦你)?(?:帮我)?(?:看看|查一下|看一下|查看|查询|说说)?', '', text)
+    if re.fullmatch(r'(?:本周|这周|最近一周|近七天|近7天)(?:这个项目|本项目)?(?:的)?(?:哪些问题反复出现|有哪些重复反馈|哪些问题重复出现了?|有哪些反复出现的问题|我反复提了什么|自我优化总结|技能改进情况)(?:了|吗|呢)?', text):
+        return 'week' if text.startswith(('本周', '这周')) else 'recent_week'
     if text == '/rsi经验' or re.fullmatch(
             r'(?:你|你在)?(?:这个项目|本项目|当前项目|这里)(?:里|中)?(?:最近)?(?:学到了?什么|积累了什么经验|有哪些经验|的优化经验|之前的改进哪些还在用|有哪些改进在用|有哪些改进生效了|的改进哪些生效了)', text):
         return 'experience'

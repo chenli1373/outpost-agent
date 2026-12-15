@@ -2517,6 +2517,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if query := progress_query(prompt):
                             pending = query == 'pending'
                             try:
+                                if query in ('week', 'recent_week'):
+                                    from ...rsi.weekly import weekly_text
+                                    if not active_project:
+                                        print('请先打开想查看的项目，再问“这周哪些问题反复出现？”')
+                                        continue
+                                    params = {'project_key': active_project, 'period': 'week' if query == 'week' else 'recent'}
+                                    report = call_api('/rsi/week?' + urlencode(params))
+                                    viewed_revisions = [str(item['latest']) for item in report['items']]
+                                    print(weekly_text(report).translate(_TERMINAL_CONTROLS))
+                                    continue
                                 if query == 'experience':
                                     if not active_project:
                                         print('请先打开想查看的项目，再问“这个项目积累了什么经验？”')

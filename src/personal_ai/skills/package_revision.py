@@ -70,6 +70,12 @@ class PackageCandidates:
                     inputs TEXT NOT NULL,
                     candidate_digest TEXT, candidate_attempt INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS rsi_feedback_events (
+                    candidate INTEGER PRIMARY KEY REFERENCES skill_package_candidates(id) ON DELETE CASCADE,
+                    project TEXT NOT NULL, version TEXT NOT NULL, rules TEXT NOT NULL, signature TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS rsi_feedback_project ON rsi_feedback_events(project,created_at);
                 CREATE TABLE IF NOT EXISTS skill_package_holdouts (
                     candidate INTEGER PRIMARY KEY REFERENCES skill_package_candidates(id),
                     manifest TEXT NOT NULL, digest TEXT NOT NULL
@@ -519,6 +525,8 @@ class PackageCandidates:
                                              if validation_plan is not None else None)
             number = db.execute('INSERT INTO skill_package_candidates(request_digest,parent,inputs) VALUES (?,?,?)',
                 (request_digest, parent, json.dumps(inputs, ensure_ascii=False, sort_keys=True))).lastrowid
+            from ..rsi.weekly import record_feedback
+            record_feedback(db, number, project, parent, inputs['rules_digest'], feedback)
             root = min(roots) if roots else number
             db.execute('INSERT INTO skill_package_revision_lineage(candidate,root,previous) VALUES (?,?,?)',
                        (number, root, pending[-1]['id'] if pending else None))
