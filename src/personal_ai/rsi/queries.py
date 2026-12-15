@@ -25,6 +25,10 @@ def progress_query(text):
 
 def change_request(text, *, revision_context=False):
     text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
+    if revision_context and (alternative := re.fullmatch(
+            r'(?:请|麻烦你)?(?:帮我)?(?:再|另外)?(?:试试|试一下|试|换|想)(?:一?个|一种)?(?:更|比较)?'
+            r'(省|省用量|省点用量|省资源|快|省时间|快一点)的?(?:方案|做法|方法)(?:吧)?', text)):
+        return ('time' if alternative[1] in ('快', '省时间', '快一点') else 'tokens'), None
     if match := re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:开始|试着)?(?:验证|检查|试试|试一下)(?:一下)?(?:上次|刚才|这次|这条|这个)?(?:的)?(技能修订|技能(?:改进|优化)?建议|改进建议|优化建议|建议)#?([1-9][0-9]{0,17})?(?:吧)?', text):
         if not revision_context and not match[1].startswith('技能'):
             return None

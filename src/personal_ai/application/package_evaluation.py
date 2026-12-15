@@ -748,6 +748,62 @@ class PackageComparisons:
                        (inputs['project_digest'], parent['skill_id'], row['parent'], version))
             return dict(db.execute('SELECT * FROM skill_package_releases WHERE candidate=?', (number,)).fetchone())
 
+    def alternative(self, number, evaluation, scope, model, *, objective, confirmation=None):
+        """预览与确认使用同一份冻结依据，在事务中复核后排队。"""
+        from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
+        if objective not in ('tokens', 'time'):
+            raise StateConflict('请说明希望减少用量还是缩短等待。')
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE' if confirmation else 'BEGIN')
+            row, inputs, _ = self.candidates._baseline(db, number)
+            control = db.execute('SELECT * FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
+            if not control or not control['authorized'] or control['state'] != 'reviewed':
+                raise StateConflict('请先核对原方案的授权和审查进度。')
+            if (not inputs.get('presentation_only') or inputs.get('revision_guidance_version', 0) < 7
+                    or inputs['replay_conditions']['tool_scope'].get('skill_scripts')
+                    or self.candidates.frozen_holdouts(db, number) is not None
+                    or db.execute('SELECT 1 FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()):
+                raise StateConflict('目前只能为尚未发布、仅调整呈现方式的普通样稿试用其他方案。')
+            result = self.assessments(number, db=db, include_metrics=True).get(str(evaluation))
+            if (not result or not result['current_candidate'] or result.get('sample_choice') not in
+                    ('improved', 'lower', 'higher', 'tradeoff', 'equal')):
+                raise StateConflict('请先完成原方案的审查和样稿对照，并核对用量。')
+            payload = json.loads(self.evaluations.read(db, evaluation)['payload'])
+            request = payload['package_comparison_request']
+            if request['scope'] != str(scope) or request['model'] != model:
+                raise StateConflict('来源或原模型已变化，请先核对。')
+            if not request.get('include_adjacent') or result['case_count'] < 2:
+                raise StateConflict('还缺相近任务的对照，先保留原方案。')
+            cycle = self.candidates.revision_cycle(number, db=db)
+            if max(row['candidate_attempt'], cycle['candidate_rounds_used']) >= SKILL_REPAIR_MAX_ROUNDS:
+                raise StateConflict('这次改进已用完三轮，原方案仍保留。')
+            if db.execute('SELECT 1 FROM skill_package_alternatives WHERE candidate=? AND objective=?',
+                          (number, objective)).fetchone():
+                raise StateConflict('本次改进已经试过这个方向，请查看已有结果。')
+            revision = self.candidates.revision_budget(number, db=db)
+            comparison = self.cycle_budget(number, request['call_limit'], db=db)
+            daily = self.store.daily_budget(db)
+            left = revision['total_limit'] - revision['used']
+            trials = comparison['limit'] - comparison['used']
+            minimum = 4 * result['case_count']
+            if left < 2 or trials < minimum or (daily['limit'] or 0) - daily['used'] < minimum + 2:
+                raise StateConflict(f'剩余额度不足，至少需要 2 次修订和 {minimum} 次对照调用。已保留原方案。')
+            preview = {'evaluation': evaluation, 'objective': objective, 'model': model, 'revision_left': left,
+                       'comparison_left': trials, 'project_digest': inputs['project_digest'], 'epoch': control['epoch']}
+            stamp = _digest([number, preview, payload])
+            if confirmation is None:
+                return dict(preview, confirmation=stamp)
+            if stamp != confirmation:
+                raise StateConflict('原方案、授权或额度已变化，请重新查看。')
+            self.candidates._archive_candidate(db, number, verdict='pass')
+            db.execute('''INSERT INTO skill_package_alternatives
+                (candidate,attempt,evaluation,objective,metrics,payload_digest,request) VALUES (?,?,?,?,?,?,?)''',
+                (number, row['candidate_attempt'], evaluation, objective,
+                 json.dumps(result['metrics']['candidate']), _digest(payload), json.dumps(request, ensure_ascii=False)))
+            db.execute("""UPDATE skill_package_revision_controls SET state='queued',epoch=epoch+1,
+                plan_only=0,error=NULL WHERE candidate=?""", (number,))
+            return {'state': 'queued', 'published': False}
+
     def queue_sample_repair(self, number, evaluation, *, extra_calls=0):
         """完成且可归因的样稿失败才触发经验 Agent；与归档、排队原子提交。"""
         with self.store.session() as db:
@@ -819,7 +875,10 @@ class PackageComparisons:
         """新候选通过后复用原对照请求；提交回执可在中断后幂等恢复。"""
         from ..runtime.context import ContextBudget
         with self.store.session() as db:
-            row = db.execute('SELECT * FROM skill_package_sample_repairs WHERE candidate=? ORDER BY attempt DESC LIMIT 1', (number,)).fetchone()
+            row = db.execute('''SELECT attempt,evaluation,next_evaluation,payload_digest,request,0 alternative
+                    FROM skill_package_sample_repairs WHERE candidate=? UNION ALL
+                    SELECT attempt,evaluation,next_evaluation,payload_digest,request,1 alternative
+                    FROM skill_package_alternatives WHERE candidate=? ORDER BY attempt DESC LIMIT 1''', (number, number)).fetchone()
             if row is None:
                 return None
             if row['next_evaluation'] is not None:
@@ -867,7 +926,8 @@ class PackageComparisons:
             request['call_limit'], include_adjacent=request.get('include_adjacent', False),
             stop_on_review_failure=request.get('stop_on_review_failure', False), authorize=authorize)
         with self.store.session() as db:
-            db.execute('UPDATE skill_package_sample_repairs SET next_evaluation=? WHERE candidate=? AND attempt=?',
+            table = 'skill_package_alternatives' if row['alternative'] else 'skill_package_sample_repairs'
+            db.execute(f'UPDATE {table} SET next_evaluation=? WHERE candidate=? AND attempt=?',
                        (evaluation, number, row['attempt']))
         return evaluation
 
@@ -982,6 +1042,8 @@ class PackageComparisons:
             return
         if snapshot['inputs'].get('presentation_only', False) and not self.candidates.status(number)['historical_recovery']:
             with self.store.session() as db:
+                if db.execute('SELECT 1 FROM skill_package_alternatives WHERE candidate=?', (number,)).fetchone():
+                    return
                 policy = db.execute('''SELECT p.revision FROM installed_skill_revision_policies p
                     JOIN skill_installations i ON i.skill_id=p.skill_id
                     WHERE i.version=? AND p.project_digest=? AND p.enabled=1''',

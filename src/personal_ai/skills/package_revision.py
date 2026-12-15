@@ -118,6 +118,13 @@ class PackageCandidates:
                     review_model TEXT NOT NULL, rules_digest TEXT NOT NULL, plan_digest TEXT NOT NULL,
                     diff TEXT NOT NULL, PRIMARY KEY(candidate,attempt)
                 );
+                CREATE TABLE IF NOT EXISTS skill_package_alternatives (
+                    candidate INTEGER NOT NULL REFERENCES skill_package_candidates(id),
+                    attempt INTEGER NOT NULL, evaluation INTEGER NOT NULL UNIQUE,
+                    objective TEXT NOT NULL, metrics TEXT NOT NULL, payload_digest TEXT NOT NULL,
+                    request TEXT NOT NULL, next_evaluation INTEGER,
+                    PRIMARY KEY(candidate,attempt), UNIQUE(candidate,objective)
+                );
                 CREATE TABLE IF NOT EXISTS skill_package_sample_repairs (
                     candidate INTEGER NOT NULL REFERENCES skill_package_candidates(id),
                     attempt INTEGER NOT NULL, evaluation INTEGER NOT NULL UNIQUE,
@@ -1464,7 +1471,11 @@ class PackageCandidates:
                 'SELECT attempt,evidence FROM skill_package_sample_repairs WHERE candidate=?', (number,))}
             inputs = json.loads(db.execute('SELECT inputs FROM skill_package_candidates WHERE id=?',
                                            (number,)).fetchone()[0]) if history else {}
+            alternatives = {row['attempt']: {'objective': row['objective'], 'metrics': json.loads(row['metrics'])}
+                for row in db.execute('SELECT attempt,objective,metrics FROM skill_package_alternatives WHERE candidate=?', (number,))}
             for item in history:
+                if item['attempt'] in alternatives:
+                    item['alternative'] = alternatives[item['attempt']]
                 if inputs.get('revision_guidance_version', 0) >= 6:
                     archived = {'id': number, 'candidate_attempt': item['attempt'],
                                 'candidate_digest': item['candidate_digest']}

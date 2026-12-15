@@ -61,9 +61,10 @@ def project_experience(store, project_key, *, limit=10, model_matches=None):
             inputs = {'revision_guidance_version': row['guidance'] or 0}
             previous = []
             for old in db.execute('''SELECT attempt candidate_attempt,digest candidate_digest,candidate id,
-                        json_extract(review,'$.verdict') verdict
-                    FROM skill_package_candidate_history WHERE candidate=? ORDER BY attempt''', (number,)):
-                previous.append({'attempt': old['candidate_attempt'], 'verdict': old['verdict'],
+                        json_extract(review,'$.verdict') verdict,
+                        EXISTS(SELECT 1 FROM skill_package_alternatives a WHERE a.candidate=? AND a.attempt=h.attempt) alternative
+                    FROM skill_package_candidate_history h WHERE candidate=? ORDER BY attempt''', (number, number)):
+                previous.append({'attempt': old['candidate_attempt'], 'verdict': old['verdict'], 'alternative': bool(old['alternative']),
                                  **saved_reflection(db, old, inputs)})
             entries.append({'revision': number, 'task': row['task'], 'review': row['verdict'],
                             'published_at': row['published_at'], 'superseded': bool(row['superseded_by']),

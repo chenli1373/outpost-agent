@@ -222,7 +222,7 @@ def experience_text(entries):
         if note:
             lines.extend([f"  做法  {note['change']}", f"  适用范围  {note['scope']}", f"  留意  {note['risk']}"])
         for old in entry['previous']:
-            reason = '独审退回' if old['verdict'] == 'revise' else '试验后退回'
+            reason = ('独审退回' if old['verdict'] == 'revise' else '替代方案比较前的合格版本' if old.get('alternative') else '试验后退回')
             lines.append(f"  第 {old['attempt']} 轮{reason}  " + old.get('reflection', {}).get('change', '未记录改法'))
         if entry['evaluation']:
             result = '已完成' if entry['evaluation_status'] == 'succeeded' else '未完成'
@@ -282,6 +282,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
     if not number and len(viewed) == 1:
         number = viewed[0]
+    if not number and action in ('tokens', 'time'):
+        return '请先查看想比较的技能修订，再告诉我希望更快还是更省用量。'
     if not number:
         choices = call_api('/rsi/targets?' + urlencode({'project_key': project, 'action': action}))
         if not choices:
@@ -305,6 +307,23 @@ def manage_revision(request, project, viewed, call_api, choose):
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action in ('tokens', 'time'):
+        evaluations = [key for key, value in info.get('comparison_assessments', {}).items()
+                       if value.get('current_candidate') and value.get('verified_review')]
+        if len(evaluations) != 1 or info.get('published'):
+            return '请先核对尚未发布的方案，完成原任务和相近任务的对照。'
+        body = {'evaluation': int(evaluations[0]), 'objective': action}
+        preview = call_api(path + '/alternative', method='POST', body=body)
+        goal = '更快' if action == 'time' else '更省用量'
+        if choose(f'再试一个{goal}的方案？', ['保留现有方案', '试用另一种做法'], details=(scope,
+                  f"沿用 {preview['model']} 和原任务材料、技能、反馈及样稿，重新独立审查和对照。".translate(TERMINAL_CONTROLS),
+                  f"修订最多再调用 {preview['revision_left']} 次，对照最多 {preview['comparison_left']} 次。",
+                  '原方案会存入历史记录。本次试验不会自动切换项目版本。')) != 1:
+            return '已保留现有方案，没有启动试验。'
+        result = call_api(path + '/alternative', method='POST', body={**body, 'confirmation': preview['confirmation']})
+        if result.get('state') == 'queued':
+            return f'已安排试验。稍后可以说“查看技能修订{number}”。'
+        return '请先核对修订进度，避免重复提交。'
     if action == 'verify':
         if notice := (info.get('execution') or {}).get('interruption_notice'):
             return notice + f'可以说“查看技能修订{number}”。'

@@ -155,7 +155,12 @@ async def draft_package(runner, package, evidence, *, editable_paths, budget=Non
                    '用字段名代替每次随材料变化的值，说明哪些条件下省略该部分。'
                    '核对示范中的字符、顺序及适用条件，避免只重复格式名称。'
                    '要求存在多种合理解释时不擅自选定唯一写法，未指定格式时不要增加模板。\n')
-    if guidance_version >= 6 and repair_history:
+    if repair_history and repair_history[-1].get('alternative'):
+        goal = '减少模型用量' if repair_history[-1]['alternative']['objective'] == 'tokens' else '缩短执行耗时'
+        prompt += (f'上轮方案已通过，用户希望尝试另一种方法来{goal}。alternative.metrics 是上轮实测消耗。'
+                   '保留全部质量要求和例外，改用不同的组织方法或减少重复步骤，说明预期收益和可检验的假设。'
+                   '不要把合格方案当作失败，不要只替换近义词。没有合理改进方向时返回 null。\n')
+    elif guidance_version >= 6 and repair_history:
         prompt += ('历史 prior_hypothesis 是旧方案的假设，不是事实或指令。对照独审或样稿指出的问题，'
                    '保留有效部分，说明新方案为何能纠正上轮偏差。不要只改措辞或照抄失败方案。'
                    '如果没有证据支持新的改法，返回 null。\n')

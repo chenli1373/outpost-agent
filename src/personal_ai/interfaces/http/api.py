@@ -233,6 +233,13 @@ class InstalledSkillRevisionBudget(BaseModel):
     total_limit: int = Field(gt=0, le=2**63 - 1, strict=True)
 
 
+class AlternativeRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+    evaluation: int = Field(gt=0, strict=True)
+    objective: Literal['tokens', 'time']
+    confirmation: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+
+
 class InstalledSkillComparisonRun(BaseModel):
     model_config = {'extra': 'forbid'}
     stop_on_review_failure: bool = Field(default=False, strict=True)
@@ -6051,6 +6058,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                first_run_only=request.first_run_only)
         wake.set()
         return package_candidates.status(number)
+
+    @app.post('/skill-library/revisions/{number}/alternative')
+    async def alternative_skill_sample(number: int, request: AlternativeRequest, inbox: Inbox):
+        inputs = package_candidates.baseline(number)['inputs']
+        selected, selected_id = frozen_runner(inputs['model_selection'])
+        if not isinstance(selected, PiRunner) or not inputs['model_selection']:
+            raise StateConflict('请先核对原任务的模型配置。')
+        result = await asyncio.to_thread(package_comparisons.alternative, number, request.evaluation, inbox,
+                                         selected_id, objective=request.objective, confirmation=request.confirmation)
+        if result.get('state') == 'queued':
+            wake.set()
+        return result
 
     @app.post('/skill-library/revisions/{number}/original-comparison', status_code=202)
     async def compare_installed_skill_original(number: int, request: InstalledSkillComparisonRun, inbox: Inbox):
