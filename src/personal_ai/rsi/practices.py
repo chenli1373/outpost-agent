@@ -47,3 +47,81 @@ def require_practice(db, project, revision, task, artifact, version, feedback):
                    for item in targets(db, project, group)):
                 return WorkContext.method_revision(0, project, group)
     raise StateConflict('工作、反馈或学习范围已变化，请重新查看记忆建议。')
+
+
+PRACTICE_NOTICE = ('这项建议依据的工作、反馈或学习权限已变化，已暂停使用。'
+                   '可以说“查看记忆建议”重新核对，或用新的成果单独提出改进。')
+
+
+def record_source(db, evidence):
+    owner = WorkContext._current(db)
+    db.execute('INSERT OR IGNORE INTO skill_practice_sources(evidence,owner,work) VALUES (?,?,?)',
+               (evidence, owner, work_items.focus(db, owner)))
+
+
+def invalid_practices(db, root, project):
+    """按提交时的范围复核，不要求用户保持原工作在前台。无法证明来源的旧回执需重新确认。"""
+    records = db.execute('''SELECT r.candidate,r.evidence,s.owner,s.work,c.parent,
+            json_extract(c.inputs,'$.origin.task_id') task, json_extract(c.inputs,'$.artifact_id') artifact
+        FROM skill_package_revision_lineage l JOIN skill_practice_receipts r ON r.candidate=l.candidate
+        JOIN skill_package_candidates c ON c.id=l.candidate
+        LEFT JOIN skill_practice_sources s ON s.evidence=r.evidence WHERE l.root=?''', (root,))
+    invalid = set()
+    reports = {}
+    for row in records:
+        origin, work = row['owner'], row['work']
+        if origin is None:
+            invalid.add(row['candidate'])
+            continue
+        owners = [origin]
+        active = WorkContext._current(db)
+        if active != origin and db.execute('SELECT 1 FROM daily_work_sources WHERE owner=? AND origin=?',
+                                           (active, origin)).fetchone():
+            owners.append(active)
+        for owner in owners:
+            if (owner, work) not in reports:
+                reports[owner, work] = WorkContext.patterns_for(db, owner, work)
+            report = reports[owner, work]
+            group = next((item for item in report['items'] if report.get('project') == project
+                          and WorkContext.method_revision(0, project, item) == row['evidence']), None)
+            if not group or not any((item['task'], item['artifact'], item['version']) ==
+                                    (row['task'], row['artifact'], row['parent']) for item in targets(db, project, group)):
+                invalid.add(row['candidate'])
+                break
+    return invalid
+
+
+def pending_source(db, project, group):
+    """只允许补认当前可见的原始成果，已发布或已被替换的建议不重新激活。"""
+    evidence = WorkContext.method_revision(0, project, group)
+    row = db.execute('''SELECT c.id,c.parent,c.inputs FROM skill_practice_receipts r
+        JOIN skill_package_candidates c ON c.id=r.candidate
+        JOIN skill_package_revision_lineage l ON l.candidate=c.id
+        LEFT JOIN skill_practice_sources s ON s.evidence=r.evidence
+        LEFT JOIN skill_package_releases p ON p.candidate=c.id
+        LEFT JOIN skill_package_revision_controls a ON a.candidate=c.id
+        WHERE r.evidence=? AND s.evidence IS NULL AND p.candidate IS NULL AND l.superseded_by IS NULL
+        AND COALESCE(a.authorized,0)=0''', (evidence,)).fetchone()
+    if row is None:
+        return None
+    inputs = json.loads(row['inputs'])
+    target = inputs['origin']['task_id'], inputs['artifact_id'], row['parent']
+    if inputs['project_digest'] == project and any((item['task'], item['artifact'], item['version']) == target
+                                                 for item in targets(db, project, group)):
+        return dict(id=row['id'], artifact=target[1], feedback=inputs.get('feedback_history', [inputs['feedback']])[-1])
+
+
+def confirm_source(store, project, revision, candidate):
+    with store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        owner = WorkContext._current(db)
+        report = WorkContext.patterns_for(db, owner, work_items.focus(db, owner))
+        if report.get('project') == project:
+            for group in report['items']:
+                if group['revision'] != revision:
+                    continue
+                pending = pending_source(db, project, group)
+                if pending and pending['id'] == candidate:
+                    record_source(db, WorkContext.method_revision(0, project, group))
+                    return {'id': candidate}
+        raise StateConflict('原建议或学习范围已变化，请重新查看记忆建议。')

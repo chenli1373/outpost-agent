@@ -463,6 +463,8 @@ def comparison_text(detail):
 
 
 def explanation_text(detail):
+    if detail.get('practice_notice'):
+        return f"技能修订 #{detail['id']} · {detail['practice_notice']}"
     if detail.get('status') == 'prepared' and not detail.get('execution'):
         lines = [f"技能修订 #{detail['id']} · 已记录建议，尚未开始修订。"]
         if history := detail.get('feedback_history'):
@@ -813,6 +815,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
+    if info.get('practice_notice') and action in ('plan', 'verify', 'generate', 'resume', 'blind'):
+        return info['practice_notice']
     if action in ('policy', 'ask', 'auto', 'record'):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)

@@ -623,6 +623,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
             for group in methods:
                 extra = '，也有反例' if group['exceptions'] else ''
+                if group.get('confirm_source'):
+                    extra += '，旧建议待核对'
                 options.append(f"当前项目 · {len(group['support'])} 项工作认可{extra} · {group['method']}".translate(TERMINAL_CONTROLS))
             navigation = []
             if len(pages) > 1:
@@ -645,6 +647,23 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 for source in group[field]:
                     label = '另一次选择' if 'alternative' in source else title
                     display(f"{label} · 工作 #{source['work']} · 原文 #{source['message']} · {source['quote']}".translate(TERMINAL_CONTROLS))
+            if pending := group.get('confirm_source'):
+                number = pending['id']
+                if choose(f'确认技能建议 #{number} 来自这些工作吗？', ['暂不处理', '确认原建议来源'],
+                          details=[f"原成果 #{pending['artifact']}", pending['feedback'].translate(TERMINAL_CONTROLS),
+                                   '只补全来源记录，不启动验证、不发布，也不改变共享设置。']) != 1:
+                    return True
+                try:
+                    call('/daily-chat/work-patterns/confirm-source', method='POST', body=dict(
+                        project_key=project_key, revision=group['revision'], candidate=number, confirm=True))
+                except HTTPError as error:
+                    if error.code != 409:
+                        raise
+                    error.close()
+                    display('建议或学习范围已变化。没有修改，请重新查看记忆建议。')
+                    return True
+                display(f'已核对原建议来源。可以说“查看技能修订{number}”了解进度。')
+                return True
             choices = ['补充适用条件', '暂不处理']
             if not group['exceptions']:
                 choices.insert(0, '只在这个项目记住')

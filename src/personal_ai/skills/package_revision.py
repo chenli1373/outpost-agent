@@ -19,6 +19,7 @@ from ..domain.session import Message
 from ..agents.experience import SkillValidationPlan, SkillPatchError
 from ..agents.reviewer import fenced_json
 from ..rsi.interruption import interruption_notice
+from ..rsi.practices import PRACTICE_NOTICE, invalid_practices, record_source
 from ..rsi.reflection import saved_reflection
 from ..rsi.versions import version_state
 from ..domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, REPEATED_CANDIDATE, REPEATED_REGRESSION, SKILL_REPAIR_MAX_ROUNDS
@@ -91,6 +92,11 @@ class PackageCandidates:
                     evidence TEXT PRIMARY KEY,
                     candidate INTEGER NOT NULL REFERENCES skill_package_candidates(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS skill_practice_sources (
+                    evidence TEXT PRIMARY KEY REFERENCES skill_practice_receipts(evidence) ON DELETE CASCADE,
+                    owner INTEGER NOT NULL, work INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS practice_receipts_by_candidate ON skill_practice_receipts(candidate);
                 CREATE TABLE IF NOT EXISTS rsi_weekly_cache (
                     project TEXT PRIMARY KEY, since TEXT NOT NULL, latest INTEGER NOT NULL,
                     total INTEGER NOT NULL, summary TEXT NOT NULL
@@ -271,12 +277,16 @@ class PackageCandidates:
 
             def record_submission(number):
                 if evidence:
-                    db.execute('INSERT INTO skill_practice_receipts(evidence,candidate) VALUES (?,?) '
+                    inserted = db.execute('INSERT INTO skill_practice_receipts(evidence,candidate) VALUES (?,?) '
                                'ON CONFLICT(evidence) DO NOTHING', (evidence, number))
                     saved = db.execute('SELECT candidate FROM skill_practice_receipts WHERE evidence=?',
                                        (evidence,)).fetchone()[0]
                     if saved != number:
                         raise StateConflict(f'这条做法已提交为技能建议 #{saved}，请先查看该建议。')
+                    if inserted.rowcount:
+                        record_source(db, evidence)
+                    elif not db.execute('SELECT 1 FROM skill_practice_sources WHERE evidence=?', (evidence,)).fetchone():
+                        raise StateConflict('请先说“查看记忆建议”，核对旧建议来源。')
                 return number
 
             require_personal(db, parent)
@@ -523,10 +533,17 @@ class PackageCandidates:
                             'parent_digest', 'rules_digest', 'bound_version', 'editable_paths', 'model_selection'))):
                         raise StateConflict('待发布反馈的冻结基线、模型、规则或编辑范围不兼容，不能另开周期绕过')
                 marks = ','.join('?' for _ in roots)
-                prior_requests = db.execute(f'''SELECT c.inputs FROM skill_package_candidates c
+                excluded = set().union(*(invalid_practices(db, root, project) for root in roots))
+                for previous in pending:
+                    excluded.update(json.loads(previous['inputs']).get('excluded_practices', ()))
+                if excluded:
+                    inputs['excluded_practices'] = sorted(excluded)
+                prior_requests = db.execute(f'''SELECT c.id,c.inputs FROM skill_package_candidates c
                     JOIN skill_package_revision_lineage l ON l.candidate=c.id
                     WHERE l.root IN ({marks}) ORDER BY c.id''', tuple(roots))
                 for prior_request in prior_requests:
+                    if prior_request['id'] in excluded:
+                        continue
                     prior_inputs = json.loads(prior_request['inputs'])
                     entry = prior_inputs.get('feedback_history', [prior_inputs['feedback']])[-1]
                     if not history or history[-1] != entry:
@@ -549,7 +566,7 @@ class PackageCandidates:
             if pending:
                 previous = pending[-1]
                 previous_inputs = json.loads(previous['inputs'])
-                if previous_inputs['origin']['task_id'] == task_id and previous_inputs['artifact_id'] == artifact_id:
+                if not excluded and previous_inputs['origin']['task_id'] == task_id and previous_inputs['artifact_id'] == artifact_id:
                     revision = previous['id']
                     review = db.execute('SELECT review FROM skill_package_candidate_reviews WHERE candidate=?',
                                         (revision,)).fetchone()
@@ -725,7 +742,9 @@ class PackageCandidates:
             cycle = self.revision_cycle(number, db=db)
             conditions = inputs.get('replay_conditions') or {}
             scope = conditions.get('tool_scope', {})
-            return {'id': number, 'status': ('published' if publication else 'superseded'
+            blocked = (not publication and not cycle['superseded_by'] and
+                       invalid_practices(db, cycle['root'], inputs['project_digest']).difference(inputs.get('excluded_practices', ())))
+            return {**({'practice_notice': PRACTICE_NOTICE} if blocked else {}), 'id': number, 'status': ('published' if publication else 'superseded'
                         if cycle['superseded_by'] is not None else state), 'execution': execution, 'parent': row['parent'],
                     'task_id': inputs['origin']['task_id'], 'artifact_id': inputs['artifact_id'],
                     'project_digest': inputs['project_digest'], 'editable_paths': inputs['editable_paths'],
@@ -1543,9 +1562,12 @@ class PackageCandidates:
         row = db.execute('SELECT * FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
         if row is None:
             raise KeyError(number)
-        if db.execute('SELECT superseded_by FROM skill_package_revision_lineage WHERE candidate=?', (number,)).fetchone()['superseded_by'] is not None:
+        lineage = db.execute('SELECT root,superseded_by FROM skill_package_revision_lineage WHERE candidate=?', (number,)).fetchone()
+        if lineage['superseded_by'] is not None:
             raise StateConflict('同一项目 Skill 已有更新反馈，旧候选已归档，不能继续生成或发布')
         inputs = json.loads(row['inputs'])
+        if invalid_practices(db, lineage['root'], inputs['project_digest']).difference(inputs.get('excluded_practices', ())):
+            raise StateConflict(PRACTICE_NOTICE)
         task = db.execute('''SELECT preference_ids,memory_chars_used,project_digest,observation_scope,
                              project_preference_source,skill_scope FROM runtime_tasks WHERE id=?''',
                           (inputs['origin']['task_id'],)).fetchone()

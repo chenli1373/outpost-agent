@@ -178,6 +178,14 @@ class ReplaceTicket(BaseModel):
     replacement_id: int = Field(gt=0)
 
 
+class PracticeSourceConfirmation(BaseModel):
+    model_config = {'extra': 'forbid'}
+    project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+    candidate: int = Field(gt=0, le=2**63 - 1)
+    confirm: Literal[True]
+
+
 class MethodConfirmation(BaseModel):
     project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
@@ -4623,6 +4631,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def confirm_work_method(inbox: Inbox, request: MethodConfirmation):
         return {'id': memory.accept_method(inbox, request.project_key, request.revision, request.rule)}
 
+    @app.post('/daily-chat/work-patterns/confirm-source')
+    def confirm_practice_source(request: PracticeSourceConfirmation):
+        from ...rsi.practices import confirm_source
+        return confirm_source(store, sha256(request.project_key.encode()).hexdigest(), request.revision, request.candidate)
+
     @app.get('/daily-chat/work-events')
     async def daily_work_events(decisions_only: bool = False, review: bool = False):
         return proactive.work_events(decisions_only=decisions_only, review=review and not decisions_only)
@@ -6128,16 +6141,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if same:
             scope = memory.project_scope(inbox, patterns['project'])
             keys = {item['key'] for item in memory.list(scope=scope) if item['key'].startswith('work_method_')}
-            methods = [group for group in patterns['items']
-                       if not proactive.method_reviewed(keys, patterns['project'], group)]
-        if methods:
-            from ...rsi.practices import targets
+            from ...rsi.practices import pending_source, targets
             with store.session() as db:
-                methods = [group for group in methods
-                           if not proactive.suggested_skill(db, patterns['project'], group)][:10]
-                for group in methods:
-                    if choices := list(targets(db, patterns['project'], group)):
+                db.execute('BEGIN')
+                for group in patterns['items']:
+                    if proactive.suggested_skill(db, project_digest, group):
+                        pending = pending_source(db, project_digest, group)
+                        if not pending:
+                            continue
+                        group['confirm_source'] = pending
+                    elif proactive.method_reviewed(keys, project_digest, group):
+                        continue
+                    elif choices := list(targets(db, project_digest, group)):
                         group['skills'] = choices
+                    methods.append(group)
+                    if len(methods) == 10:
+                        break
             if methods:
                 result['methods'] = methods
         return result
