@@ -14,18 +14,28 @@ def probe(record):
         return 'blocked', '缺少完整的原版与候选测试结果，暂时无法判断改动效果。'
     if record.get('same_executed_cases') is False:
         return 'blocked', '两版实际运行的测试不同，请先核对跳过或缺失的用例。'
+    if record.get('same_executed_cases') is not True:
+        return 'blocked', '记录不足以确认两版运行了相同的固定测试，请先核对测试范围。'
+    for label, item in [('原版', before), ('候选', record)]:
+        reports = item.get('failed_reports')
+        if reports is None and item['verdict'] == 'pass':
+            continue
+        if not isinstance(reports, dict) or any(type(reports.get(k)) is not int or reports[k] < 0
+                                                for k in ('setup', 'call', 'teardown')):
+            return 'blocked', f'{label}缺少失败阶段记录，无法确认问题是否出在实际检查中。'
+        if reports['setup'] or reports['teardown']:
+            return 'blocked', f'{label}在准备或清理测试时出现错误，请先核对测试环境。'
+        if bool(reports['call']) != (item['verdict'] == 'fail'):
+            return 'blocked', f'{label}的检查记录与结论不一致，暂时无法判断效果。'
     if candidate == 'fail':
         if original == 'pass':
             return 'blocked', '原版通过，候选未通过。请检查改动是否引入了新问题。'
         return 'blocked', '两版都未通过。还需核对失败原因是否相同。'
-    if record.get('same_executed_cases') is not True or record.get('fixed_test_passed') is not True:
+    if record.get('fixed_test_passed') is not True:
         return 'blocked', '候选测试通过，但记录不足以确认两版运行了相同的固定测试。'
     if original == 'pass':
         return 'tested', '两版都通过了相同测试。原问题没有在这些测试中复现。'
-    failures = before.get('failed_reports') or {}
-    if failures.get('setup') or failures.get('teardown'):
-        return 'blocked', '原版在准备或清理测试时出现错误，请先核对测试环境。'
-    return 'tested', '同一组测试中原版未通过、候选通过。实际任务仍需复验。'
+    return 'tested', f"同一组测试中原版有 {before['failed_reports']['call']} 项检查失败，候选通过。实际任务仍需复验。"
 
 
 def harness_progress(status, history, acknowledged):

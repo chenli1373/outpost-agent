@@ -447,6 +447,8 @@ def repair_text(detail):
         lines.append('没有隔离测试结果，无法确认原问题已解决。')
     if finished := latest.get('cli_replay_finished'):
         lines.append('实际任务 · ' + ('执行完成，交付质量需另行核对。' if finished.get('task_status') == 'completed' else '未正常完成。'))
+    if plan and not plan.get('target'):
+        lines.append('目前只有排查建议，没有修改程序。建议先在本机核对具体报错和出错位置。')
     if plan:
         lines.append('以下是模型的分析和建议，仍需证据验证。')
         lines.append('请先核对已有记录。若任务可能已发送消息或改动文件，请勿直接重跑。')
