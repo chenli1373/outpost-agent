@@ -270,7 +270,7 @@ def permission_fields(status):
     if counts := status.get('counts'):
         fields.extend((label, str(counts[key])) for label, key in (
             ('工具请求', 'requests'), ('规则批准', 'rules'), ('模型批准', 'model'),
-            ('自动拒绝', 'denied'), ('转交人工', 'human')))
+            ('自动拒绝', 'denied'), ('转交人工', 'human'), ('复用已有授权', 'reused')))
         for tool, usage in status['usage'].items():
             if usage['attempted_dispatches']:
                 amount = usage['reported_tokens']
@@ -327,6 +327,8 @@ def _approval_explanation(status):
     print(f"这次任务共有 {counts['requests']} 次工具审批，其中规则处理 {counts['rules']} 次、模型处理 {counts['model']} 次、转交你确认 {counts['human']} 次。")
     if counts.get('human'):
         print('需要你确认，是因为这类操作超出了当前自动审批范围，或涉及一次性授权。')
+    if counts.get('reused'):
+        print(f"其中 {counts['reused']} 次请求复用了之前的一次性授权，没有重新询问你。")
     elif counts.get('denied'):
         print('没有转交你确认的请求，部分操作已被安全规则直接拦截。')
     else:

@@ -2688,7 +2688,7 @@ class RuntimeStore:
                     WHERE task_id=? AND type='approval_review' ORDER BY id DESC LIMIT 10""", (task_id,)):
                 detail = json.loads(row['detail'])
                 history.append({'time': row['created_at'], 'tool': detail['tool'], 'outcome': detail['outcome']})
-            counts = {'requests': 0, 'rules': 0, 'model': 0, 'denied': 0, 'human': 0}
+            counts = {'requests': 0, 'rules': 0, 'model': 0, 'denied': 0, 'human': 0, 'reused': 0}
             decisions = []
             for row in db.execute("""
                     SELECT e.created_at, e.detail, c.tool, c.status FROM runtime_events e
@@ -2696,7 +2696,10 @@ class RuntimeStore:
                     WHERE e.task_id=? AND e.type='approval_decision' ORDER BY e.id DESC""", (task_id,)):
                 item = json.loads(row['detail'])
                 counts['requests'] += 1
-                if item['layer'] == 4:
+                reused = item['reason'] == 'task_grant'
+                if reused:
+                    counts['reused'] += 1
+                if item['layer'] == 4 and not reused:
                     counts['human'] += 1
                 elif item['outcome'] == 'deny':
                     counts['denied'] += 1
