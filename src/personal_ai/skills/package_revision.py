@@ -1461,7 +1461,8 @@ class PackageCandidates:
     def recover_executions(self):
         with self.store.session() as db:
             db.execute("""UPDATE skill_package_revision_controls SET state='waiting',authorized=0,
-                epoch=epoch+1,error='service_interrupted' WHERE state='running'""")
+                epoch=epoch+1,error='service_interrupted'
+                WHERE state='running' OR (state='waiting' AND authorized=1 AND error='service_interrupted')""")
 
     def _baseline(self, db, number):
         row = db.execute('SELECT * FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
