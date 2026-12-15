@@ -53,7 +53,7 @@ def explanation_query(text, previous):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):
         return [match[1]]
-    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
+    if previous and re.fullmatch(r'(?:这次|刚才|这个)?(?:卡在哪了|卡在哪里了|停在哪一步了|到哪一步了|草稿还在吗|能接着做吗|为什么停了|还剩多少次数|额度用完了吗|为什么暂停了|跟上次有什么不同|这次改对了吗|上次的问题解决了吗|每轮改了什么|为什么没通过|哪里没过|哪里出错了|哪儿错了|为什么被退回|为什么要改|为什么改|改了什么|为啥要改|有什么风险|怎么验证|为什么这么慢|哪里费时间|效果怎么样|效果如何|哪个方案更好|哪种方法更好|哪个更省|哪个更快|有改善吗|真的变好了吗|时间花在哪了|耗时多久|用了多少时间|消耗了多少)(?:呢|的)?', text):
         return previous
     return []
 
@@ -86,6 +86,14 @@ def comparison_text(detail):
               'no_demonstrated_improvement': '两种方法都通过了审查，暂未证明质量有提升。',
               'formal_blind_evaluation': '已完成盲评，按评分流程核对结果。', 'incomplete': '对照未完成。'}
     results = detail.get('comparison_assessments', {})
+    outcomes = {'improved': '之前没通过的样稿这次通过了，其余样稿也都通过了。',
+                'partial': '部分样稿有改善，仍有样稿未通过。',
+                'regressed': '有原本通过的样稿被退回，先核对退化原因。',
+                'unchanged': '各份样稿的通过情况没有变化。',
+                'unverified': '条件或检查记录无法核实，暂时无法判断变化。'}
+    for result in results.values():
+        if prior := result.get('round_comparison'):
+            lines.append(f"第 {result['round']} 轮与第 {prior['previous']} 轮相比，" + outcomes[prior['outcome']])
     shown = set()
     for number, result in results.items():
         if number in shown or not result.get('peer_costs'):
@@ -104,7 +112,11 @@ def comparison_text(detail):
         reason = labels.get(result['status'], '对照依据有待核对。')
         if result.get('evaluation_status') == 'review_blocked':
             reason = '同一题两份结果都未通过审查，已停止后续对照。请先核对材料和退回理由。'
+        if result.get('round'):
+            title = f"第 {result['round']} 轮 · " + title
         lines.append(f"{title}对照 #{number} · " + reason)
+        if result.get('change'):
+            lines.append('  本轮改法 · ' + result['change'].translate(TERMINAL_CONTROLS))
         costs = {'lower': '至少一项消耗更少，其余没有增加', 'higher': '至少一项消耗更多，其余没有减少',
                  'tradeoff': '各有优势', 'equal': '各项相同', 'incomplete_cost': '记录不全，暂时无法比较'}
         choice = result.get('sample_choice')

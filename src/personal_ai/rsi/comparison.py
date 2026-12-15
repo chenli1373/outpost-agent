@@ -110,7 +110,7 @@ def compare_samples(results, conditions):
     """Compare only eligible methods under identical conditions, including all earlier peers."""
     eligible = {}
     for number, result in results.items():
-        for field in ('peer_costs', 'cost_frontier', 'sample_choice'):
+        for field in ('peer_costs', 'cost_frontier', 'sample_choice', 'round_comparison'):
             result.pop(field, None)
         if 'metrics' not in result:
             continue
@@ -119,9 +119,35 @@ def compare_samples(results, conditions):
             result['sample_choice'] = 'unverified_conditions'
         elif choice not in ('failed', 'unknown', 'incomplete_cost'):
             eligible[number] = result['metrics']['candidate']
+    rounds = sorted((row['round'], number) for number, row in results.items()
+                    if row.get('round') and 'metrics' in row)
+    for (before, prior), (after, number) in zip(rounds, rounds[1:]):
+        if before >= after:
+            continue
+        outcome = 'unverified'
+        if conditions.get(number) and conditions[number] == conditions.get(prior):
+            outcome = repair_outcome(results[prior], results[number])
+        results[number]['round_comparison'] = {'previous': before, 'outcome': outcome}
     for number, costs in eligible.items():
         peers = {other: cost_relation(values, costs) for other, values in eligible.items()
                  if other != number and conditions[number] == conditions[other]}
         if peers:
             results[number]['peer_costs'] = peers
             results[number]['cost_frontier'] = 'higher' not in peers.values()
+
+
+def repair_outcome(previous, current):
+    """只核对逐题审查变化，不能用通过总数掩盖原本通过的案例退化。"""
+    if any(row['program_checks']['status'] not in ('passed', 'not_applicable') for row in (previous, current)):
+        return 'unverified'
+    passed = {'both_passed', 'improved'}
+    changes = []
+    for old, new in zip(previous['metrics']['cases'], current['metrics']['cases'], strict=True):
+        if 'unknown' in (old['change'], new['change']):
+            return 'unverified'
+        changes.append((old['change'] in passed, new['change'] in passed))
+    if (True, False) in changes:
+        return 'regressed'
+    if (False, True) in changes:
+        return 'improved' if all(after for _, after in changes) else 'partial'
+    return 'unchanged'

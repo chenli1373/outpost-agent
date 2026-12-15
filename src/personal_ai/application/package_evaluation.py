@@ -431,7 +431,7 @@ class PackageComparisons:
     def assessments(self, number, *, db=None, include_metrics=False):
         """汇总独立审查的合规变化，不代替返工评分或发布审批。"""
         with (self.store.session() if db is None else nullcontext(db)) as db:
-            current = db.execute('SELECT candidate_digest,inputs FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
+            current = db.execute('SELECT candidate_digest,candidate_attempt,inputs FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
             if current is None:
                 raise KeyError(number)
             inputs = json.loads(current['inputs'])
@@ -444,6 +444,12 @@ class PackageComparisons:
                     semantic_reviews = review.get('semantic_only_cases', [])
             result = {}
             conditions = {}
+            archived = {}
+            if include_metrics:
+                archived = {item['digest']: item for item in db.execute('''SELECT candidate id,digest candidate_digest,
+                    digest,attempt candidate_attempt,review FROM skill_package_candidate_history
+                    WHERE candidate=? AND rules_digest=? AND plan_digest=?''',
+                    (number, inputs['rules_digest'], _digest(inputs['validation_plan'])))}
             for link in db.execute('''SELECT digest,evaluation,request_digest FROM skill_package_comparisons
                                       WHERE candidate=? ORDER BY evaluation''', (number,)):
                 row = self.evaluations.read(db, link['evaluation'])
@@ -503,8 +509,21 @@ class PackageComparisons:
                             if metrics := sample_metrics(payload, usage):
                                 assessment['metrics'] = metrics
                                 conditions[str(link['evaluation'])] = sample_conditions(payload)
-                        assessment['program_checks'] = package_format_checks(payload, inputs['validation_plan'], bindings=bindings,
-                                                                             semantic_reviews=semantic_reviews if assessment['current_candidate'] else ())
+                        evidence = semantic_reviews if assessment['current_candidate'] else ()
+                        if 'metrics' in assessment and payload['package_digests'].get('candidate') == link['digest']:
+                            from ..rsi.reflection import saved_reflection
+                            version = current if assessment['current_candidate'] else archived.get(link['digest'])
+                            if version is not None:
+                                assessment['round'] = version['candidate_attempt']
+                                note = saved_reflection(db, dict(version, id=number), inputs).get('reflection')
+                                if note:
+                                    assessment['change'] = note['change']
+                                if not assessment['current_candidate']:
+                                    previous = json.loads(version['review'])
+                                    if previous['verdict'] == 'pass':
+                                        evidence = previous.get('semantic_only_cases', [])
+                        assessment['program_checks'] = package_format_checks(
+                            payload, inputs['validation_plan'], bindings=bindings, semantic_reviews=evidence)
                         assessment['review_status'] = assessment['status']
                         if assessment['program_checks']['status'] == 'failed':
                             assessment['status'] = 'candidate_failed'
