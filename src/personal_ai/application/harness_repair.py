@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pydantic_core import PydanticCustomError
 
 from .repair_service import SKILL_REPAIR_MAX_ROUNDS
-from ..rsi.experiments import probe
+from ..rsi.experiments import composition_outcome, probe
 from ..rsi.review import review_decision
 from ..adapters.pi.runner import WorkerError, measured_call
 from ..domain.calls import NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
@@ -1154,8 +1154,6 @@ def replay_composition(store, first, second, confirmation, *, timeout=120):
     for item in (result, result.get('baseline', {})):
         for field in ('stdout_tail', 'stderr_tail'):
             item.pop(field, None)
-    outcome, note = probe(result)
-    reproduced = result.get('baseline', {}).get('verdict') == 'fail'
     with store.session() as db:
         db.execute('BEGIN IMMEDIATE')
         try:
@@ -1163,8 +1161,7 @@ def replay_composition(store, first, second, confirmation, *, timeout=120):
                 raise StateConflict('组合依据已变化')
         except (StateConflict, KeyError):
             result['verdict'] = 'interrupted'
-            outcome, note = probe(result)
-        result['improvement_observed'] = outcome == 'tested' and reproduced
+        result['improvement_observed'], note = composition_outcome(result, [row[4] for row in changes])
         result['notice'] = '组合试验结束。' + note + ' 未修改正在使用的程序。'
         for number in (first, second):
             store.record_repair_attempt(number, dict(result, repair_id=number), db=db)

@@ -49,6 +49,30 @@ def probe(record):
     return 'tested', f"同一组测试中原版有 {before['failed_reports']['call']} 项检查失败，候选通过。实际任务仍需复验。"
 
 
+def composition_outcome(result, parents):
+    """逐项核对单独回放时失败的检查，避免用另一项的改善代替。"""
+    outcome, note = probe(result)
+    if outcome != 'tested' or result['baseline']['verdict'] != 'fail':
+        return False, note
+
+    def failures(record):
+        baseline = record.get('baseline') or {}
+        ids = baseline.get('failed_case_ids')
+        if (not isinstance(ids, list) or not ids or not all(isinstance(item, str) and item for item in ids)
+                or len(set(ids)) != len(ids) or len(ids) != (baseline.get('failed_reports') or {}).get('call')):
+            return None
+        return set(ids)
+
+    observed = failures(result)
+    required = [failures(parent) for parent in parents]
+    if not observed or len(required) != 2 or not all(required):
+        return False, '组合版通过了检查，但缺少完整的失败明细。请重新分别测试两项修复，再一起验证。'
+    missing = set.union(*required) - observed
+    if missing:
+        return False, f'组合版通过了检查，但原版有 {len(missing)} 项先前失败的检查未能复现，暂时无法确认两项修复都有效。'
+    return True, note
+
+
 def rollback_notice(history):
     applied = None
     restored = None
