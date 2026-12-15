@@ -88,7 +88,7 @@ def project_experience(store, project_key, *, limit=10, model_matches=None):
 def revision_targets(store, project_key, action):
     project = sha256(project_key.encode()).hexdigest()
     with store.session() as db:
-        return [dict(row) for row in db.execute('''SELECT c.id, s.alias name,
+        return [dict(row) for row in db.execute('''SELECT c.id, s.alias name, i.skill_id, r.epoch,
                 json_extract(c.inputs,'$.origin.task_id') task
             FROM skill_package_candidates c JOIN skill_installations i ON i.version=c.parent
             JOIN skill_library s ON s.id=i.skill_id

@@ -499,11 +499,50 @@ def policy_request(text, viewed):
     text = re.sub(r'[\s，,]', '', text).rstrip('。！!')
     if re.fullmatch(r'(?:这个技能|它)?(?:以后|现在)?(?:会自动改吗|会自己改吗|会自动生效吗|能自动更新吗|改之前会问我吗|会自动换版本吗)[?？]?', text):
         return 'policy', None
+    if re.fullmatch(r'(?:请|帮我)?(?:这个技能)?(?:以后|现在|先)?(?:仅记录建议|只记建议|只记录建议|只保存建议|关闭自动优化|关闭这个技能的自动优化|别再自动优化了)(?:吧)?', text):
+        return 'record', None
     if re.fullmatch(r'(?:这个技能)?(?:以后)?(?:改之前先问我|改动前先问我|别再自动改了|不要自动改|每次都先问我|关闭自动更新)(?:吧)?', text):
         return 'ask', None
     if re.fullmatch(r'(?:这个技能)?(?:以后)?(?:格式|排版|格式和排版)(?:调整|修改|改动)?(?:可以自动改|你自己改|不用再问我|可以自动生效)(?:吧)?', text):
         return 'auto', None
     return None
+
+
+def _record_suggestions(project, name, route, policy, call_api, choose):
+    from http.client import IncompleteRead
+    from json import JSONDecodeError
+    from urllib.parse import urlencode
+    from urllib.error import URLError
+
+    def targets():
+        rows = call_api('/rsi/targets?' + urlencode({'project_key': project, 'action': 'stop'}))
+        return [(row['id'], row['epoch']) for row in rows if row['skill_id'] == policy['skill_id']]
+
+    pending = targets()
+    if not pending and not policy['enabled']:
+        return name + '。自动发布已关闭，没有待暂停的修订。新建议只会记录，验证需要另行授权。'
+    details = [name, '关闭自动发布，保留当前版本。之后记录新建议时不会自动启动验证。']
+    if pending:
+        details.extend(['暂停技能修订 ' + '、'.join(f'#{number}' for number, _ in pending),
+                        '已发出的模型请求仍可能计费。再次验证需要重新授权。'])
+    if choose('以后只记录建议？', ['保持现状', '只记录建议'], details=tuple(details)) != 1:
+        return '已保留原设置。'
+    if targets() != pending:
+        return '待暂停的修订已变化，请重新查看后再决定。没有更改。'
+    updated = call_api(route, method='PUT', body={'project_key': project, 'enabled': False,
+                                                  'expected_revision': policy['revision']})
+    if updated['enabled']:
+        return '没有确认自动发布已关闭，请重新核对设置。'
+    for number, epoch in pending:
+        try:
+            result = call_api(f'/skill-library/revisions/{number}/revoke?expected_epoch={epoch}', method='POST')
+        except (URLError, OSError, IncompleteRead, JSONDecodeError):
+            result = {}
+        if (result.get('execution') or {}).get('state') != 'revoked':
+            return f'已关闭自动发布。未能确认修订 #{number} 已暂停，请核对这项及后续修订。'
+    if targets():
+        return '已关闭自动发布。还有其他已获授权的修订，请重新查看。'
+    return name + '。已关闭自动发布。' + (f'已暂停 {len(pending)} 项修订。' if pending else '') + '新建议只会记录，验证需要另行授权。'
 
 
 def manage_policy(action, project, info, call_api, choose):
@@ -520,6 +559,8 @@ def manage_policy(action, project, info, call_api, choose):
             or policy['scope'] != 'presentation_only'):
         return '技能或项目设置已变化，请重新查看修订。当前没有更改。'
     name = ' '.join(f"项目 {project} · 技能 {skill['alias']}".translate(TERMINAL_CONTROLS).split())
+    if action == 'record':
+        return _record_suggestions(project, name, route, policy, call_api, choose)
     enabled = policy['enabled']
     current = ('仅呈现方式的调整通过规定检查后，可以自动生效。' if enabled else
                '没有允许自动发布呈现调整。即使检查通过，也会保留当前版本。')
@@ -530,7 +571,7 @@ def manage_policy(action, project, info, call_api, choose):
     label = '允许自动生效' if allow else '关闭自动发布'
     if choose(title, ['保持现状', label], details=(name, current,
               '只对本项目的这个个人技能生效，后续版本也沿用。',
-              '包括仍在验证的改进。不会回退已发布版本，也不会启动新的任务。')) != 1:
+              '不会暂停已授权的修订，也不会回退已发布版本。想同时暂停，可以说“只记建议”。')) != 1:
         return '已保留原设置。'
     updated = call_api(route, method='PUT', body={'project_key':project, 'enabled':allow,
                                                  'expected_revision':policy['revision']})
@@ -549,7 +590,7 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '请先打开想调整的项目，再告诉我要暂停或撤销哪次技能优化。当前没有更改。'
     if not number and len(viewed) == 1:
         number = viewed[0]
-    if action in ('policy', 'ask', 'auto') and not number:
+    if action in ('policy', 'ask', 'auto', 'record') and not number:
         return '有多项修订，请先查看其中一项，再确认这个技能的设置。'
     if not number and action == 'combine':
         return '请先查看一项技能修订，再告诉我要合并哪两种做法。'
@@ -577,7 +618,7 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
-    if action in ('policy', 'ask', 'auto'):
+    if action in ('policy', 'ask', 'auto', 'record'):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
     if action in ('tokens', 'time', 'combine'):
