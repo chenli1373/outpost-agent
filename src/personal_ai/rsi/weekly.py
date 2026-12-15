@@ -1,6 +1,7 @@
 """本机按反馈发生时间归组。不同项目、技能版本和规则独立统计。"""
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
+import json
 
 
 def record_feedback(db, number, project, version, rules, feedback):
@@ -9,27 +10,58 @@ def record_feedback(db, number, project, version, rules, feedback):
                   VALUES (?,?,?,?,?)''', (number,project,version,rules,signature))
 
 
+def _since(today, days):
+    start = today - timedelta(days=days)
+    return start.isoformat(), datetime.combine(start, datetime.min.time()).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _summary(db, project, since):
+    rows = db.execute('''SELECT count(*) occurrences, max(e.candidate) latest,
+        count(DISTINCT json_extract(c.inputs,'$.origin.task_id')) tasks
+        FROM rsi_feedback_events e JOIN skill_package_candidates c ON c.id=e.candidate
+        WHERE e.project=? AND e.created_at BETWEEN ? AND CURRENT_TIMESTAMP
+        GROUP BY e.version,e.rules,e.signature ORDER BY tasks DESC, occurrences DESC, latest DESC''',
+        (project,since)).fetchall()
+    repeated = [dict(row) for row in rows if row['tasks'] > 1]
+    return dict(total=sum(r['occurrences'] for r in rows), groups=len(rows), repeats=len(repeated), items=repeated[:5])
+
+
+def prepare_week(store):
+    """每次空闲最多整理一个项目。缓存只有计数和编号，不保存反馈正文。"""
+    today = date.today()
+    _, since = _since(today, today.weekday())
+    with store.session() as db:
+        db.execute('BEGIN')
+        event = db.execute('''SELECT e.project, max(e.candidate) latest, count(*) total
+            FROM rsi_feedback_events e LEFT JOIN rsi_weekly_cache w ON w.project=e.project
+            WHERE e.created_at BETWEEN ? AND CURRENT_TIMESTAMP
+            GROUP BY e.project HAVING w.since IS NULL OR w.since<>? OR w.latest<>max(e.candidate)
+                OR w.total<>count(*) ORDER BY latest LIMIT 1''', (since,since)).fetchone()
+        if not event:
+            return False
+        result = _summary(db, event['project'], since)
+        db.execute('''INSERT OR REPLACE INTO rsi_weekly_cache(project,since,latest,total,summary)
+            VALUES(?,?,?,?,?)''', (event['project'], since, event['latest'], event['total'], json.dumps(result)))
+        return True
+
+
 def project_week(store, project_key, *, period='week', today=None):
     today = today or date.today()
-    start = today - timedelta(days=today.weekday() if period == 'week' else 6)
-    since = datetime.combine(start, datetime.min.time()).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    start, since = _since(today, today.weekday() if period == 'week' else 6)
     project = sha256(project_key.encode()).hexdigest()
     with store.session() as db:
         db.execute('BEGIN')
-        rows = db.execute('''SELECT count(*) occurrences, max(e.candidate) latest,
-            count(DISTINCT json_extract(c.inputs,'$.origin.task_id')) tasks
-            FROM rsi_feedback_events e JOIN skill_package_candidates c ON c.id=e.candidate
-            WHERE e.project=? AND e.created_at BETWEEN ? AND CURRENT_TIMESTAMP
-            GROUP BY e.version,e.rules,e.signature ORDER BY tasks DESC, occurrences DESC, latest DESC''',
-            (project,since)).fetchall()
-        repeated = [dict(row) for row in rows if row['tasks'] > 1]
-        for item in repeated[:5]:
-            item['feedback'] = db.execute("""SELECT substr(json_extract(inputs,'$.feedback_history[#-1]'),1,120)
-                FROM skill_package_candidates WHERE id=?""", (item['latest'],)).fetchone()[0]
+        cached = db.execute('''SELECT summary FROM rsi_weekly_cache WHERE project=? AND since=?
+            AND (latest,total)=(SELECT max(candidate),count(*) FROM rsi_feedback_events
+                WHERE project=? AND created_at BETWEEN ? AND CURRENT_TIMESTAMP)''', (project,since,project,since)).fetchone()
+        result = json.loads(cached[0]) if cached else _summary(db,project,since)
+        for item in result['items']:
+            source = db.execute("""SELECT substr(json_extract(inputs,'$.feedback_history[#-1]'),1,120)
+                FROM skill_package_candidates WHERE id=? AND json_extract(inputs,'$.project_digest')=?""", (item['latest'],project)).fetchone()
+            item['feedback'] = source[0] if source else None
         releases = db.execute('''SELECT count(*) FROM skill_package_releases WHERE project_digest=?
             AND created_at BETWEEN ? AND CURRENT_TIMESTAMP''', (project,since)).fetchone()[0]
-        return dict(start=start.isoformat(), total=sum(r['occurrences'] for r in rows), groups=len(rows),
-                    repeats=len(repeated), items=repeated[:5], releases=releases)
+        return dict(start=start, releases=releases, **result)
 
 
 def weekly_text(report):

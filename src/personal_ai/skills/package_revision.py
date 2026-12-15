@@ -70,6 +70,10 @@ class PackageCandidates:
                     inputs TEXT NOT NULL,
                     candidate_digest TEXT, candidate_attempt INTEGER NOT NULL DEFAULT 1
                 );
+                CREATE TABLE IF NOT EXISTS rsi_weekly_cache (
+                    project TEXT PRIMARY KEY, since TEXT NOT NULL, latest INTEGER NOT NULL,
+                    total INTEGER NOT NULL, summary TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS rsi_feedback_events (
                     candidate INTEGER PRIMARY KEY REFERENCES skill_package_candidates(id) ON DELETE CASCADE,
                     project TEXT NOT NULL, version TEXT NOT NULL, rules TEXT NOT NULL, signature TEXT NOT NULL,

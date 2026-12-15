@@ -1630,6 +1630,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job, dream_job
         loop = asyncio.get_running_loop()
         next_scan = 0
+        next_rsi_summary = 0
         proactive_defer_pending = False
         while True:
             proactive_clock_ready = True
@@ -1770,6 +1771,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     for number in discovered:
                         desktop_notifications.discovered(number)
                 await asyncio.to_thread(store.archive_large_observation)
+                if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not dream_busy()):
+                    from ...rsi.weekly import prepare_week
+                    next_rsi_summary = loop.time() + 60
+                    try:
+                        if await asyncio.to_thread(prepare_week, store):
+                            next_rsi_summary = loop.time() + interval
+                    except OperationalError:
+                        logger.info('本周反馈暂未整理，空闲后再试')
             if (proactive_clock_ready and runner is not None and chat_job is None
                     and (proactive_defer_pending or proactive.ready())):
                 if (proactive_defer_pending or active or evaluation_job or repair_job or extraction_job

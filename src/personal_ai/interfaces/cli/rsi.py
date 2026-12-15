@@ -308,9 +308,11 @@ def experience_text(entries):
     return '\n'.join(lines)
 
 
-def show_rsi_panel(composer, call_api, *, repairs=None):
+def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
     from .status_panel import show_status_panel
 
+    from urllib.parse import urlencode
+    week = call_api('/rsi/week?' + urlencode({'project_key':project})) if project else None
     recent = call_api('/rsi')
     pending = call_api('/rsi?pending=true')
     records = {item['id']: item for item in recent['items'] + pending['items']}
@@ -320,6 +322,7 @@ def show_rsi_panel(composer, call_api, *, repairs=None):
         if tab == 0:
             return [(None, '本机记录', f"{recent['total']} 条"),
                     (None, '等你确认', f"{pending['total']} 条"),
+                    *([(None, '本项目本周', f"{week['total']} 条反馈，{week['repeats']} 组跨任务重复，发布 {week['releases']} 个版本")] if week else []),
                     (None, '查看方法', '左右切页，选中一项按回车查看原因和进度。'),
                     (None, '统计范围', '各类记录分别按新到旧排列。审查通过后仍需核对是否已启用。')]
         if tab == 3:

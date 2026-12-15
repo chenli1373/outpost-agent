@@ -2422,7 +2422,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 previous_review, viewed_review = viewed_review, None
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
-                        viewed_revisions = show_rsi_panel(composer, call_api, repairs=viewed_repairs)
+                        viewed_revisions = show_rsi_panel(composer, call_api, repairs=viewed_repairs, project=active_project)
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
