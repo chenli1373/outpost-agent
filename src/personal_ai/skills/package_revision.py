@@ -220,7 +220,7 @@ class PackageCandidates:
                 if column not in columns:
                     db.execute(f'ALTER TABLE skill_package_candidate_runs ADD COLUMN {column} TEXT')
 
-    def prepare(self, runtime, *, task_id, artifact_id, project_key, feedback, editable_paths, validation_plan=None, presentation_only=False, expected_revision=None, skill_version=None, include_file_review=False):
+    def prepare(self, runtime, *, task_id, artifact_id, project_key, feedback, editable_paths, validation_plan=None, presentation_only=False, expected_revision=None, skill_version=None, include_file_review=False, method_revision=None):
         if not feedback.strip():
             raise StateConflict('个人 Skill 修订需要明确反馈')
         artifact = runtime.read_artifact(task_id, artifact_id)
@@ -231,6 +231,9 @@ class PackageCandidates:
             if (task is None or task['status'] != 'completed'
                     or task['project_digest'] != project or task['mode'] != 'interactive'):
                 raise StateConflict('请选择同一项目下已完成的个人安装 Skill 任务')
+            if method_revision is not None:
+                from ..rsi.practices import require_practice
+                require_practice(db, project, method_revision, task_id, artifact_id, skill_version, feedback)
             automatic = task['skill_scope'] is None and bool(artifact['loaded_skills'])
             if task['skill_scope'] != 'installed' and not automatic:
                 raise StateConflict('请选择同一项目下已完成的个人安装 Skill 任务')

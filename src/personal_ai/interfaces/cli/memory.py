@@ -356,6 +356,39 @@ def choose_practice(feedback, project, artifact, call, choose, display, read):
     return False
 
 
+def _suggest_skill(group, project, call, choose, display, ask):
+    from .terminal import TERMINAL_CONTROLS
+
+    skills = group['skills']
+    labels = [f"{item['alias']} · 工作 #{item['work']} · 成果 #{item['artifact']}".translate(TERMINAL_CONTROLS)
+              for item in skills]
+    selected = 0
+    if len(skills) > 1:
+        selected = choose('把哪份成果作为改进依据？', labels + ['取消'], selected=len(labels))
+        if selected not in range(len(labels)):
+            return
+    target = skills[selected]
+    rule = group['method']
+    if group['exceptions']:
+        rule = (ask('哪些情况才适用？请写完整要求，回车取消 › ') or '').strip() if ask else ''
+        if not rule or rule.startswith('/') or rule.strip(' ，。！') == group['method'].strip(' ，。！'):
+            display('没有提交。请写清适用条件，避免把反例也算进去。')
+            return
+    if choose('把这条要求单独提交给本项目的技能？', ['取消', '提交改进建议'], details=[
+            labels[selected], rule.translate(TERMINAL_CONTROLS), '只关联所选成果，不附其他工作原文。',
+            '不写入偏好，不调用模型。后续更改仍需验证和审批。']) != 1:
+        return
+    try:
+        result = call(f"/runtime/tasks/{target['task']}/skill-revisions", method='POST', body=dict(
+            project_key=project, artifact_id=target['artifact'], skill_version=target['version'],
+            feedback=rule, method_revision=group['revision']))
+    except HTTPError as error:
+        error.close()
+        display('未确认提交。请先查看技能修订，再核对项目、成果与学习范围。')
+        return
+    display(f"已记录技能建议 #{result['id']}，当前做法未改变。可以说“查看技能修订 {result['id']}”。")
+
+
 def manage_personal_memory(prompt, call, choose, display, project_key=None, *, ask=None):
     from ...application.memory_dialogue import candidates, intent, remember_request
     from .terminal import TERMINAL_CONTROLS
@@ -498,8 +531,13 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 choices.insert(0, '只在这个项目记住')
             else:
                 display('你也提过不适用的情况，请说明什么时候才采用。')
+            if group.get('skills'):
+                choices.insert(-1, '给用过的个人技能提建议')
             answer = choose('以后怎么用这条做法？', choices, selected=len(choices)-1, details=[options[selected]])
             if answer not in range(len(choices)-1):
+                return True
+            if choices[answer] == '给用过的个人技能提建议':
+                _suggest_skill(group, project_key, call, choose, display, ask)
                 return True
             rule = None
             if choices[answer] == '补充适用条件':

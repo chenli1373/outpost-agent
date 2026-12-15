@@ -292,6 +292,7 @@ class InstalledSkillHoldouts(HoldoutPreview):
 
 
 class InstalledSkillFeedback(BaseModel):
+    method_revision: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     include_file_review: bool = Field(default=False, strict=True)
     model_config = {'extra': 'forbid'}
     expected_revision: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
@@ -5936,6 +5937,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                        if not proactive.method_reviewed(keys, patterns['project'], group)][:10]
         result = {'items': sorted(items, key=lambda row: row['id'], reverse=True)[:20]}
         if methods:
+            from ...rsi.practices import targets
+            with store.session() as db:
+                for group in methods:
+                    if choices := list(targets(db, patterns['project'], group)):
+                        group['skills'] = choices
             result['methods'] = methods
         return result
 
