@@ -340,9 +340,12 @@ status = pytest.main(['-q', *sys.argv[1:]], plugins=[fixed_tests])
 if status == pytest.ExitCode.OK and not fixed_tests.passed:
     status = pytest.ExitCode.NO_TESTS_COLLECTED
 cases_digest = sha256(json.dumps(sorted(fixed_tests.executed)).encode()).hexdigest()
+failure_list = ""
+if 0 < len(fixed_tests.failed_cases) <= 128:
+    failure_list = ":" + ",".join(sorted(sha256(json.dumps(item).encode()).hexdigest() for item in fixed_tests.failed_cases))
 print("\\n{_FIXED_TEST_COMPLETION}" + str(int(status)) + ":" + cases_digest
       + ":" + ":".join(map(str, fixed_tests.failures.values()))
-      + ":" + sha256(json.dumps(sorted(fixed_tests.failed_cases)).encode()).hexdigest(), flush=True)
+      + ":" + sha256(json.dumps(sorted(fixed_tests.failed_cases)).encode()).hexdigest() + failure_list, flush=True)
 sys.exit(status)
 """
 
@@ -350,7 +353,8 @@ sys.exit(status)
 def _fixed_test_result(process):
     output, _, footer = process.stdout.rstrip('\n').rpartition('\n')
     marker = f'{_FIXED_TEST_COMPLETION}{process.returncode}:'
-    completion = re.fullmatch(r'([0-9a-f]{64}):([0-9]+):([0-9]+):([0-9]+)(?::([0-9a-f]{64}))?', footer.removeprefix(marker))
+    completion = re.fullmatch(r'([0-9a-f]{64}):([0-9]+):([0-9]+):([0-9]+)'
+                              r'(?::([0-9a-f]{64})(?::([0-9a-f]{64}(?:,[0-9a-f]{64}){0,127}))?)?', footer.removeprefix(marker))
     completed = footer.startswith(marker) and completion is not None
     details = {'return_code': process.returncode, 'pytest_completed': completed,
                'stdout_tail': (output.rstrip('\n') if completed else process.stdout)[-4000:],
@@ -366,7 +370,9 @@ def _fixed_test_result(process):
     }.get(process.returncode)
     if pytest_error:
         return details | {'verdict': 'unavailable', 'error': pytest_error}
-    digest, setup, call, teardown, failures = completion.groups()
+    digest, setup, call, teardown, failures, failure_list = completion.groups()
+    if failure_list and len(failure_list.split(',')) == int(call) and setup == teardown == '0':
+        details['failed_case_ids'] = failure_list.split(',')
     if failures:
         details['failed_cases_digest'] = failures
     return details | {'verdict': 'pass' if process.returncode == 0 else 'fail',

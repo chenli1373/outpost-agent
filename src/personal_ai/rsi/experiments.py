@@ -30,6 +30,17 @@ def probe(record):
     if candidate == 'fail':
         if original == 'pass':
             return 'blocked', '原版通过，候选未通过。请检查改动是否引入了新问题。'
+        prior, current = before.get('failed_case_ids'), record.get('failed_case_ids')
+        if (prior and current and len(set(prior)) == before['failed_reports']['call']
+                and len(set(current)) == record['failed_reports']['call']):
+            old, new = set(prior), set(current)
+            if new - old:
+                return 'blocked', (f'候选仍未通过。原有 {len(old & new)} 项仍失败，{len(old - new)} 项不再失败，'
+                                   f'新增 {len(new - old)} 项失败。请先核对新增问题。')
+            if old - new:
+                return 'blocked', f'原有 {len(old - new)} 项不再失败，仍有 {len(new)} 项失败，暂不能采用。'
+        if before.get('failed_cases_digest') and before['failed_cases_digest'] == record.get('failed_cases_digest'):
+            return 'blocked', '两版失败的检查项相同。仅凭检查项无法确认具体原因是否相同。'
         return 'blocked', '两版都未通过。还需核对失败原因是否相同。'
     if record.get('fixed_test_passed') is not True:
         return 'blocked', '候选测试通过，但记录不足以确认两版运行了相同的固定测试。'
