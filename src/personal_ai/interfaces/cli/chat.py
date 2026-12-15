@@ -3398,7 +3398,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     label, artifact_id, version = options[selected]
                     feedback = prompt
                     if general:
-                        feedback = composer.read('具体想保留什么做法？ ', '', lambda _: [], cancel_on_escape=True) if styled_chat else input('具体想保留什么做法？回车取消 > ')
+                        from .rsi import ask_feedback
+                        feedback = ask_feedback(composer.ask_question if styled_chat else None)
                         if not feedback or not feedback.strip():
                             print('没有保存长期要求。')
                             continue

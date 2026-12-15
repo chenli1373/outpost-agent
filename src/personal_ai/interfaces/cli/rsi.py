@@ -396,3 +396,33 @@ def repair_text(detail):
         for step in plan.get('verification', []):
             lines.append('建议检查 · ' + ' '.join(step.split()))
     return '\n'.join(lines).translate(TERMINAL_CONTROLS)
+
+
+def ask_feedback(ask, read=input):
+    choices = [
+        ('表达格式和语气', '沿用刚才的格式、语气和信息组织方式'),
+        ('处理步骤和核对方式', '沿用刚才的处理顺序和核对方法'),
+        ('判断标准', '沿用刚才判断哪些信息可信、哪些还需确认的方法'),
+    ]
+    title = '想把哪种做法留给同类任务？'
+    if ask:
+        answer = ask(title, choices)
+        if answer is None:
+            return None
+        index, custom = answer
+    else:
+        print(title)
+        for number, (label, _) in enumerate(choices, 1):
+            print(f'{number}. {label}')
+        custom = read('具体想保留什么做法？输入编号或直接写要求，回车取消 > ').strip()
+        index = len(choices)
+        if custom.isdecimal():
+            if custom not in ('1', '2', '3'):
+                return None
+            index, custom = int(custom) - 1, ''
+    custom = custom.strip()
+    if custom.startswith('/'):
+        return None
+    if index == len(choices):
+        return custom or None
+    return '以后处理同类任务时，' + choices[index][1] + '。' + (' 补充要求：' + custom if custom else '')
