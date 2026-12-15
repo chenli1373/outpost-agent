@@ -43,11 +43,35 @@ class PackageComparisons:
                 confirmation TEXT PRIMARY KEY, candidate INTEGER NOT NULL, attempt INTEGER NOT NULL,
                 task_id INTEGER NOT NULL UNIQUE)''')
 
+    def _require_holdout_scope(self, case, conditions):
+        scope = conditions['tool_scope']
+        capabilities = set(scope['capabilities'] or ())
+        writing = not scope.get('skill_scripts') and capabilities == {'document.read', 'artifact.write'}
+        if case.shell or case.mcp_tools:
+            raise StateConflict('独立验证不支持执行命令或调用外部工具，请换一份无需这些操作的任务。')
+        if case.output_files and not writing:
+            raise StateConflict('原任务不支持写入文件，请换一份只需文字回复的任务。')
+        if case.followups and not conditions.get('model_skill_catalog'):
+            raise StateConflict('本轮只支持单轮任务，请把要求合并到第一条消息。')
+        if case.read_files and 'document.read' not in capabilities:
+            raise StateConflict('原任务没有读取文件的权限，请换一份无需读文件的任务。')
+        limit = conditions['limits']['model_call_limit']
+        if limit is not None and 1 + len(case.followups) > limit:
+            raise StateConflict('原任务的模型额度不足以执行全部轮次，请减少追问。')
+        if writing:
+            self.candidates.require_isolated_delivery(case)
+        elif case.read_files:
+            try:
+                read_replay_manifest(case.read_files)
+            except ValueError as error:
+                raise StateConflict(str(error)) from error
+
     def _holdout_issues(self, db, number, row, inputs, cases):
         cycle = self.candidates.revision_cycle(number, db=db)
         if self.candidates.holdout_window_closed(db, row, cycle):
             raise StateConflict('须在本轮任何提炼派发前冻结真实留出和评分规则。本轮已开始，不能补录。')
-        invocation = frozen_skill_invocation((inputs.get('replay_conditions') or {}).get('context', ()))
+        conditions = self.candidates._frozen_replay_conditions(inputs)
+        invocation = frozen_skill_invocation(conditions['context'])
         prior = self.evaluations.holdout_conflicts(cases, include_prior_evaluations=True, db=db)
         local = package_holdout_conflicts(inputs, cases,
             [PackageReplayCase.model_validate(case) for case in self.candidates._replay_cases(db, number)],
@@ -57,6 +81,11 @@ class PackageComparisons:
             reason = history or overlap
             if (invocation is not None) != (getattr(case, 'skill_arguments', None) is not None):
                 reason = '真实留出须匹配原任务的显式 Skill 调用方式和参数'
+            if not reason:
+                try:
+                    self._require_holdout_scope(case, conditions)
+                except StateConflict as error:
+                    reason = str(error)
             if reason:
                 issues.append({'index': index, 'reason': reason})
         return issues
@@ -334,14 +363,7 @@ class PackageComparisons:
             self.evaluations.check_holdout(holdouts)
             check_package_holdout_overlap(inputs, holdouts, cases, files)
             for holdout in holdouts:
-                if (holdout.shell or holdout.mcp_tools or (holdout.output_files and not output_paths)
-                        or (holdout.followups and model_skills is None)
-                        or (holdout.read_files and 'document.read' not in capabilities)):
-                    raise StateConflict('真实留出工具或轮次超出可用的整包隔离回放条件')
-                if limits['model_call_limit'] is not None and 1 + len(holdout.followups) > limits['model_call_limit']:
-                    raise StateConflict('原任务的模型额度不足以执行真实留出的全部轮次')
-                if output_paths:
-                    self.candidates.require_isolated_delivery(holdout)
+                self._require_holdout_scope(holdout, conditions)
                 pair = independent_invocation(holdout) or {name: [*prefix, Message('user', holdout.packet)]
                         for name, prefix in self._independent_system_messages(dialogues, len(notes)).items()}
                 for messages in pair.values():
