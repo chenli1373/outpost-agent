@@ -108,6 +108,89 @@ def holdout_query(text):
                              r'(?:盲评|独立验证)(?:要|需要)准备什么|材料锁定了吗)(?:呢)?', text))
 
 
+def adjacent_request(text):
+    return bool(re.fullmatch(r'(?:请|帮我|我想|我要)?(?:先|再)?(?:补充|补|添加|录入|准备|提交|加)(?:一下)?'
+                             r'(?:一份|一个|几份)?(?:相近|类似|同类|相似)的?(?:任务|例子|样例|案例)(?:吧)?',
+                             re.sub(r'[\s，,]', '', text).rstrip('。！!')))
+
+
+def collect_adjacent(number, project, call_api, read, choose):
+    from hashlib import sha256
+    from ...workflows.weekly.validation_plan import compile_validation_plan
+    from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES
+    from .terminal import TERMINAL_CONTROLS
+
+    path = f'/skill-library/revisions/{number}'
+    info = call_api(path)
+    if not project or info['project_digest'] != sha256(project.encode()).hexdigest():
+        return '请在这项修订所属的项目里准备材料。'
+    if info.get('status') in ('superseded', 'published', 'no_change_required'):
+        return '这轮已经结束，请查看最新的技能修订。'
+    if info.get('replay_materials_digest'):
+        return f"对照材料已锁定，包含 {info['replay_adjacent_cases']} 份相近任务，本轮不能替换。"
+    if info.get('candidate_digest') or info.get('candidate_started'):
+        return '这轮已开始生成新方法，不能再补交相近任务。'
+    if not info.get('validation_plan'):
+        return '请先确定验证计划，再说“补一份类似的任务”。'
+    if not info.get('holdout_text_only'):
+        return '这项任务涉及文件或工具，请用完整对照清单核对原有权限和材料。'
+    from ...persistence.database import StateConflict
+    try:
+        scenarios = compile_validation_plan(info['validation_plan']['validation_cases'])
+    except (StateConflict, ValueError, KeyError):
+        return '无法核对原验证计划，请先检查这项修订。'
+    if len(scenarios) > PACKAGE_COMPARISON_MAX_CASES:
+        return '需要核对的情况超过本次可验证的数量，请先检查验证计划。'
+
+    def preview(value):
+        text = ' '.join(value.translate(TERMINAL_CONTROLS).split())
+        return text[:90] + ('…' if len(text) > 90 else '')
+
+    cancelled = '已取消，没有锁定对照材料。'
+    bindings = {}
+    if len(scenarios) > 1:
+        selected = choose('原任务属于哪一种情况？', ['先退出'] + [preview(s['name']) for s in scenarios],
+                          details=tuple(preview(s['condition']) for s in scenarios))
+        if not selected:
+            return cancelled
+        bindings['原任务对照'] = scenarios.pop(selected - 1)['name']
+    cases = []
+    details = [f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)]
+    for index, scenario in enumerate(scenarios, 1):
+        name = f'相近任务 {index}'
+        case = {'name': name}
+        fields = [('packet', f"{name} · {preview(scenario['condition'])} · 请提供不同于原题和独立材料的例子")]
+        if info['holdout_explicit_skill']:
+            fields.append(('skill_arguments', '处理要求 · 希望怎么做'))
+        for field, label in fields:
+            value = read(label + '，留空取消 > ')
+            if not value or value.strip() in ('', '取消', '/cancel'):
+                return cancelled
+            if len(value) > 128_000:
+                return '材料超过 128000 字，没有截断或锁定。'
+            case[field] = value
+        cases.append(case)
+        if bindings:
+            bindings[name] = scenario['name']
+        details.append(f"{preview(scenario['name'])} · {preview(case['packet'])}")
+        if 'skill_arguments' in case:
+            details.append('处理要求 · ' + preview(case['skill_arguments']))
+    details.append('仅在本机锁定，本轮不能替换。不会启动评测或发布。')
+    if choose(f'技能修订 #{number} · 锁定这组对照材料吗？', ['先退出，不保存', '确认锁定'], details=tuple(details)) != 1:
+        return cancelled
+    body = {'sources': {}, 'adjacent_cases': cases, 'allow_material_snapshot': True}
+    if bindings:
+        body['scenario_bindings'] = bindings
+    from urllib.error import HTTPError
+    try:
+        call_api(path + '/replay-materials', method='POST', body=body)
+    except HTTPError as error:
+        if error.code not in (409, 422):
+            raise
+        return '未能锁定。请检查任务是否重复、原任务是否还需要文件，以及这轮是否已开始生成。'
+    return f'已锁定 {len(cases)} 份相近任务。尚未启动评测。'
+
+
 def holdout_request(text):
     return bool(re.fullmatch(r'(?:请|帮我|我想|我要)?(?:先)?(?:检查|提交|准备|录入|添加|锁定)(?:一下)?'
                              r'(?:两份|这次的)?(?:独立验证|独立测试|盲评|独立)(?:用的|的)?(?:材料|任务|样例)(?:吧)?',
@@ -141,7 +224,7 @@ def holdout_answer(detail, prompt=''):
     if frozen and detail.get('comparisons'):
         return (f"已锁定 {frozen['case_count']} 份独立材料，已有关联评测。"
                 '请先查看原评测进度和累计用量，避免重复提交。')
-    if frozen and not adjacent and (detail.get('candidate_digest') or detail.get('candidate_rounds_used')):
+    if frozen and not adjacent and (detail.get('candidate_digest') or detail.get('candidate_started')):
         return '已锁定独立材料，但新方法已经开始生成，无法再补交相近任务。请下轮提前准备。'
     if holdout_cost_query(prompt):
         independent = frozen['case_count'] if frozen else 2
@@ -156,7 +239,7 @@ def holdout_answer(detail, prompt=''):
                     '新方法通过独立审核后，核对模型、材料分享范围和调用额度，再确认是否开始盲评。')
         step = '先确定验证计划，再' if not detail.get('validation_plan') else '请'
         return (f"已锁定 {frozen['case_count']} 份独立材料。{step}准备至少一份相近任务，"
-                '用来检查原有做法是否仍然有效。在生成新方法前，随对照材料一起锁定。')
+                '用来检查原有做法是否仍然有效。在生成新方法前，随对照材料一起锁定。可以说“补一份类似的任务”。')
     hint = ' 可以说“检查独立验证材料”。' if detail.get('holdout_text_only') else ''
     return ('还没有锁定材料。请在开始改进前准备 2 份没用过的真实任务，分别写清要做什么、怎样算做好。'
             '请避开原任务、之前的反馈和测试样例，先确认哪些内容可以分享。此次查询没有锁定材料。' + hint +

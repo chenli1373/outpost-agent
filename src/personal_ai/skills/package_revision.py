@@ -728,6 +728,9 @@ class PackageCandidates:
                         'SELECT attempt,evaluation,next_evaluation FROM skill_package_sample_repairs WHERE candidate=? ORDER BY attempt', (number,))],
                     'coverage_review': coverage,
                     'coverage_review_history': coverage_history,
+                    'candidate_started': db.execute(
+                        "SELECT 1 FROM skill_package_candidate_calls WHERE candidate=? AND stage='candidate' LIMIT 1",
+                        (number,)).fetchone() is not None,
                     'candidate_attempt': row['candidate_attempt'],
                     'candidate_rounds_used': cycle['candidate_rounds_used'],
                     'history': [dict(item) for item in db.execute(
