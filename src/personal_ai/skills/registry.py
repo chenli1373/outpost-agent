@@ -64,9 +64,15 @@ class SkillVersions:
 
     @staticmethod
     def needs_review(db, version):
-        return db.execute('''SELECT 1 FROM skill_memory_dependencies d JOIN memories m ON m.id=d.memory
-            WHERE d.version=? AND (m.status!='confirmed' OR m.expires_at<=unixepoch()) LIMIT 1''',
-            (version,)).fetchone() is not None
+        from ..personalization.memory import Memory
+
+        rows = db.execute("""SELECT m.key,m.scope,m.source_ticket,m.source_batch,
+            (m.id IS NULL OR m.status!='confirmed' OR m.expires_at<=unixepoch()) AS inactive
+            FROM skill_memory_dependencies d LEFT JOIN memories m ON m.id=d.memory
+            WHERE d.version=?""", (version,))
+        reports, invalid_batches = {}, set()
+        return any(row['inactive'] or not Memory.source_current(db, row, reports, invalid_batches)
+                   for row in rows)
 
     def active(self, db, scope):
         row = db.execute('SELECT value FROM settings WHERE key=?', (self.setting + scope,)).fetchone()

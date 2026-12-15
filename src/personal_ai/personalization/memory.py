@@ -376,6 +376,22 @@ class Memory:
                 return False
         return True
 
+    @classmethod
+    def source_current(cls, db, row, reports, invalid_batches):
+        """在同一读取事务内检查记忆及其衍生技能的原始依据。"""
+        if row['key'].startswith('work_method_') and not cls._method_current(db, row, reports):
+            return False
+        if row['source_ticket'] is not None and not cls._ticket_valid(db, row['source_ticket']):
+            return False
+        batch = row['source_batch']
+        if batch is not None:
+            if batch in invalid_batches:
+                return False
+            if Store.observation_sources_deleted(db, batch):
+                invalid_batches.add(batch)
+                return False
+        return True
+
     def diagnostic_metadata(self, scope):
         with self.store.session() as db:
             return [dict(row) | {'category': canonical_memory_kind(row['kind'])}
@@ -398,17 +414,8 @@ class Memory:
             invalid_batches = set()
             reports = {}
             for row in rows:
-                if row['key'].startswith('work_method_') and not self._method_current(db, row, reports):
+                if not self.source_current(db, row, reports, invalid_batches):
                     continue
-                if row['source_ticket'] is not None and not self._ticket_valid(db, row['source_ticket']):
-                    continue
-                batch = row['source_batch']
-                if batch is not None:
-                    if batch in invalid_batches:
-                        continue
-                    if self.store.observation_sources_deleted(db, batch):
-                        invalid_batches.add(batch)
-                        continue
                 available[row['id']] = dict(row)
             active = overrides(available.values(), now)
             current = {row['key']: row for row in available.values() if row['id'] not in active
