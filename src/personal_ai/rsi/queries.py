@@ -58,3 +58,9 @@ def approval_query(text):
                    '这次审批怎么样', '这次审批情况', '审批情况怎么样', '审批记录', '确认记录', '查看审批记录', '查看确认记录'):
         return True
     return bool(re.fullmatch(r'(?:这次|刚才|本次)?(?:为什么|怎么)(?:还)?要(?:我)?(?:确认|审批|决定)', compact))
+
+
+def timing_query(text):
+    compact = re.sub(r'[\s，,]', '', text).rstrip('。！？!?')
+    return bool(re.fullmatch(r'(?:刚才|这次|刚刚|这个任务|这次任务)?(?:太慢了|有点慢)?(?:帮我)?(?:看看|查一下)?'
+                             r'(?:为什么这么慢|怎么这么慢|哪里费时间|时间花在哪了|耗时多久|用了多少时间|哪一步最慢)(?:呢|了)?', compact))

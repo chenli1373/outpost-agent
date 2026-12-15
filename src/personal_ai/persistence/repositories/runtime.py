@@ -2822,6 +2822,10 @@ class RuntimeStore:
                                      LEFT JOIN runtime_read_evidence r ON r.tool_record_id=c.id
                                      WHERE c.task_id=? AND (? IS NULL OR s.attempt_id=?)
                                       ORDER BY c.id''', params).fetchall()
+            starts = {(row['session_id'], row['call_id']): row['created_at'] for row in db.execute('''
+                SELECT e.session_id,json_extract(e.detail,'$.call_id') call_id,e.created_at
+                FROM runtime_events e JOIN runtime_sessions s ON e.session_id=s.id
+                WHERE e.task_id=? AND e.type='tool_started' AND (? IS NULL OR s.attempt_id=?) ORDER BY e.id''', params)}
             retries = db.execute('''SELECT e.id,e.session_id,e.created_at,
                                            json_extract(e.detail, '$.model_call_id') AS model_call_id,
                                            json_extract(e.detail, '$.reason') AS reason
@@ -2834,7 +2838,9 @@ class RuntimeStore:
                     'token_usage': json.loads(row['token_usage']) if row['token_usage'] else None,
                 } for row in model_calls],
                 'tool_calls': [{key: row[key] for key in row.keys()
-                                if key != 'read_evidence_sha256' or row[key] is not None} for row in tool_calls],
+                                if key != 'read_evidence_sha256' or row[key] is not None} | (
+                                    {'review_started_at': timestamp} if (timestamp := starts.get((row['session_id'], row['call_id']))) else {})
+                               for row in tool_calls],
                 'provider_retry_events': [dict(row) for row in retries]} | (
                     {'attempt_id': attempt_id} if attempt_id is not None else {})
 

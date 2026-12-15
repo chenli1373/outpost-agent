@@ -28,7 +28,8 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
-from ...rsi.queries import approval_query, change_request, long_term_feedback
+from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
+from ...rsi.timing import timing_text
 from .rsi import repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
@@ -2454,6 +2455,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看修改说明，请稍后重试。')
                         continue
+                if (workspace_chat and task and not input_images and answer_to is None and not queued_prompt
+                        and timing_query(prompt)):
+                    try:
+                        print(timing_text(call_api(f"/runtime/tasks/{task['id']}/trace")))
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法查询这次任务的耗时。')
+                    continue
                 if workspace_chat and not input_images and answer_to is None and not queued_prompt and approval_query(prompt):
                     try:
                         params = '?' + urlencode({'task_id': task['id']}) if task else ''
