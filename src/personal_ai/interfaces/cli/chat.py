@@ -2436,7 +2436,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed')):
-                    from .rsi import trial_request, try_round
+                    from .rsi import trial_request, try_round, release_query
                     if previous_revisions and (trial := trial_request(prompt)):
                         viewed_revisions = previous_revisions
                         try:
@@ -2463,6 +2463,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print('有几项技能修订。请告诉我想看哪一项，例如“查看技能修订' + numbers[0] + '”。')
                             continue
                         try:
+                            if release_query(prompt):
+                                check = call_api('/skill-library/revisions/' + numbers[0] + '/release-check')
+                                viewed_revisions = numbers
+                                print(check['notice'].translate(_TERMINAL_CONTROLS))
+                                continue
                             detail = call_api('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
                             answer = version_answer(detail) if version_query(prompt) else explanation_text(detail)

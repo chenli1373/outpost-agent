@@ -49,6 +49,13 @@ def quality_text(data):
     return '\n'.join(lines)
 
 
+def release_query(text):
+    text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
+    return bool(re.fullmatch(r'(?:那|这个项目|这次)?(?:新版|新方案|新方法|这版|这个版本)?(?:现在)?'
+                             r'(?:(?:怎么|为啥|为什么)(?:还)?(?:没|没有|不能)(?:生效|启用|发布|换成新版)|'
+                             r'可以发布了吗|能发布了吗|离发布还差什么|发布还差什么|能正式用了吗)(?:呢)?', text))
+
+
 def version_query(text):
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     return bool(re.fullmatch(r'(?:那|这个项目|这次|刚才)?(?:现在|目前)?(?:用的是哪(?:一)?版(?:本)?|在用哪(?:一)?版(?:本)?|'
@@ -57,7 +64,7 @@ def version_query(text):
 
 
 def explanation_query(text, previous):
-    if previous and version_query(text):
+    if previous and (version_query(text) or release_query(text)):
         return previous
     text = re.sub(r'[\s，,]', '', text).rstrip('？?。！!')
     if match := re.fullmatch(r'(?:/rsi(?:技能)?|(?:看看|解释一下|查看)?(?:整套)?技能(?:修订|改进|优化))#?([1-9][0-9]{0,17})(?:的)?(?:原因|详情|为什么要改)?', text):

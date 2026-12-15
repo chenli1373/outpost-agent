@@ -658,11 +658,27 @@ class PackageComparisons:
         return self.publish(number, evaluation, preview=True)
 
     def publish(self, number, evaluation, *, expected_policy_revision=None, approval_digest=None, preview=False):
+        return self._release(number, evaluation, expected_policy_revision, approval_digest, preview)
+
+    def release_check(self, number):
+        """只说明现有条件，不提供用于发布的审批凭据。"""
+        try:
+            return self._release(number, None, None, None, True, diagnostic=True)
+        except StateConflict as error:
+            return {'state': 'blocked', 'notice': str(error)}
+
+    def _release(self, number, evaluation, expected_policy_revision, approval_digest, preview, *, diagnostic=False):
         """在事务内验证发布依据并原子切换版本。"""
         with self.store.session() as db:
+            if diagnostic:
+                db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN' if preview else 'BEGIN IMMEDIATE')
             previous = db.execute('SELECT * FROM skill_package_releases WHERE candidate=?', (number,)).fetchone()
             if previous:
+                if diagnostic:
+                    from ..rsi.versions import version_state, version_notice
+                    info = version_state(db, number)
+                    return {'state': info['state'], 'notice': version_notice(info) + '。'}
                 evidence = json.loads(previous['evidence'])
                 if (preview or previous['evaluation'] != evaluation
                         or evidence.get('approval_digest') != approval_digest
@@ -680,12 +696,18 @@ class PackageComparisons:
             explicit = not inputs.get('presentation_only', False)
             if explicit and (expected_policy_revision is not None or not (preview or approval_digest)):
                 raise StateConflict('仅呈现修订可走预授权发布；专业判断或关键流程须显式批准盲评证据')
-            if not explicit and (preview or approval_digest is not None or expected_policy_revision is None):
+            if not explicit and not diagnostic and (preview or approval_digest is not None or expected_policy_revision is None):
                 raise StateConflict('呈现修订须使用项目预授权发布')
             if inputs['bound_version'] != row['parent'] or parent['status'] != 'verified':
+                if diagnostic:
+                    raise StateConflict('这个项目还没有验收并启用原版。请先核对原版，再决定是否启用。')
                 raise StateConflict('须以当前项目已验收并启用的版本为基线，不能借修订发布首次安装')
             policy = db.execute('SELECT enabled,revision FROM installed_skill_revision_policies WHERE project_digest=? AND skill_id=?',
                                 (inputs['project_digest'], parent['skill_id'])).fetchone()
+            if diagnostic and not explicit:
+                if not policy or not policy['enabled']:
+                    raise StateConflict('这个项目目前没有允许自动发布这项技能的格式调整。')
+                expected_policy_revision = policy['revision']
             if not explicit and (policy is None or not policy['enabled'] or policy['revision'] != expected_policy_revision):
                 raise StateConflict('项目预授权未开启、已撤回或 revision 已变化')
             control = db.execute('SELECT authorized,epoch FROM skill_package_revision_controls WHERE candidate=?', (number,)).fetchone()
@@ -703,6 +725,12 @@ class PackageComparisons:
                     or (review['digest'], review['rules_digest'], review['plan_digest']) !=
                     (package.digest, inputs['rules_digest'], _digest(inputs['validation_plan']))):
                 raise StateConflict('候选缺少对应规则和计划的独立一致性通过证据')
+            if diagnostic:
+                link = db.execute('SELECT evaluation FROM skill_package_comparisons WHERE candidate=? AND digest=?',
+                                  (number, package.digest)).fetchone()
+                if not link:
+                    raise StateConflict('这一版还缺少和原版的正式对照，单次试用不能代替这项检查。')
+                evaluation = link['evaluation']
             if explicit:
                 assessment = self._blind_release_evidence(db, number, evaluation, row, inputs, baseline, package, control)
             else:
@@ -727,6 +755,12 @@ class PackageComparisons:
                 raise StateConflict('对照未使用当前完整试用版本')
             version = trial['version']
             self.candidates.library._snapshot(db, version, package.digest)
+            if diagnostic:
+                if explicit:
+                    return {'state': 'approval', 'notice': '正式对照已通过，还需要人工核对并批准这次改动。'}
+                if db.execute('SELECT 1 FROM skill_package_alternatives WHERE candidate=?', (number,)).fetchone():
+                    return {'state': 'alternative', 'notice': '这次比较了多种做法，系统会保留原版，不会自动切换。'}
+                return {'state': 'checked', 'notice': '当前检查已通过，正式发布时还会再次核对。'}
             if explicit:
                 if preview:
                     return {'candidate': number, 'evaluation_id': evaluation, 'version': version,

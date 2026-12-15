@@ -3960,6 +3960,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(409, 'Runtime task cannot be authorized in its current state')
             return runtime_service.status(task_id)
 
+        @app.post('/runtime/tasks/{task_id}/local-approval')
+        async def resolve_local_approval(task_id: int, request: RuntimeWebApproval):
+            if not request.once or not runtime_service.resolve_local_once(task_id, request.request_id, request.approved):
+                raise HTTPException(409, '单次项目审批已失效')
+            return {'resolved': True}
+
         @app.post('/runtime/tasks/{task_id}/web-approval')
         async def resolve_runtime_web_approval(task_id: int, request: RuntimeWebApproval):
             return await TaskDecisions(runtime_service).decide_web(task_id, request.request_id, request.approved, once=request.once)
@@ -3969,12 +3975,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not await runtime_service.revoke(task_id):
                 raise HTTPException(409, 'Runtime task cannot be revoked in its current state')
             return runtime_service.status(task_id)
-
-        @app.post('/runtime/tasks/{task_id}/local-approval')
-        async def resolve_local_approval(task_id: int, request: RuntimeWebApproval):
-            if not request.once or not runtime_service.resolve_local_once(task_id, request.request_id, request.approved):
-                raise HTTPException(409, '单次项目审批已失效')
-            return {'resolved': True}
 
         @app.post('/runtime/tasks/{task_id}/recover')
         async def recover_runtime_task(task_id: int):
@@ -6167,6 +6167,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/skill-library/revisions/{number}/holdouts', status_code=201)
     async def freeze_installed_skill_holdouts(number: int, request: InstalledSkillHoldouts):
         return await asyncio.to_thread(package_comparisons.freeze_holdouts, number, request.cases)
+
+    @app.get('/skill-library/revisions/{number}/release-check')
+    async def installed_skill_release_check(number: int):
+        return await asyncio.to_thread(package_comparisons.release_check, number)
 
     @app.get('/skill-library/revisions/{number}/publication-artifacts')
     async def installed_skill_publication_artifacts(number: int):
