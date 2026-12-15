@@ -583,17 +583,32 @@ def _runtime_repair_candidate(store, repair_id, *, require_strong_isolation=Fals
     return repair, candidate, replay
 
 
-def _commit_runtime_patch(store, repair_id, path, source, updated, status, record, *, recheck=None):
+def _commit_runtime_patch(store, repair_id, path, source, updated, status, record, *, recheck=None, applied=None):
     original = path.read_bytes()
+    if applied and 'after_bytes' in applied and sha256(original).hexdigest() != applied['after_bytes']:
+        raise StateConflict('目标文件内容或换行格式已变化，拒绝回滚')
     with path.open() as current:
         if current.read() != source:
             raise StateConflict('目标文件在提交前发生变化，请重新核对修复记录')
         newline = current.newlines
+    if isinstance(newline, tuple):
+        raise StateConflict('文件混用了多种换行格式，无法确保完整恢复，已保留原文件。')
+    if applied:
+        newline = applied.get('original_newline', newline)
     mode = S_IMODE(path.stat().st_mode)
     with tempfile.TemporaryDirectory(dir=path.parent, prefix='.harness-repair-') as directory:
         temporary = Path(directory) / path.name
         temporary.write_text(updated, newline=newline if isinstance(newline, str) else None)
         replacement = temporary.read_bytes()
+        if temporary.read_text() != updated:
+            raise StateConflict('修改后的换行格式无法准确还原，已保留原文件。')
+        if status == 'applied':
+            record.update(original_newline=newline, before_bytes=sha256(original).hexdigest(),
+                          after_bytes=sha256(replacement).hexdigest())
+        elif applied and 'before_bytes' in applied:
+            if sha256(replacement).hexdigest() != applied['before_bytes']:
+                raise StateConflict('恢复内容与原文件字节不一致，已保留当前文件。')
+            record['restored_bytes'] = applied['before_bytes']
         temporary.chmod(mode)
         if path.read_bytes() != original:
             raise StateConflict('目标文件在提交前发生变化，请重新核对修复记录')
@@ -679,9 +694,14 @@ def check_applied_runtime_source(repair, applied):
         return
     if any(entry.get('stage') == 'source_context' for entry in repair['history']):
         _require_runtime_source_context(repair, target, applied_digest=applied['after_digest'])
-        return
+        if 'after_bytes' not in applied:
+            return
     path = Path(__file__).resolve().parents[3] / target
     try:
+        if 'after_bytes' in applied:
+            if sha256(path.read_bytes()).hexdigest() != applied['after_bytes']:
+                raise StateConflict('Harness 补丁的目标文件在应用后已变化，暂不能复验')
+            return
         source = path.read_text()
     except (OSError, UnicodeError) as error:
         raise StateConflict('无法读取 Harness 补丁的目标文件，暂不能复验') from error
@@ -716,7 +736,7 @@ def rollback_runtime_repair(store, repair_id, *, root=None):
     record = {'stage': 'rolled_back', 'verification_kind': 'controlled_rollback',
               'target': str(candidate['target']), 'digest': sha256(updated.encode()).hexdigest(),
               'production_applied': False, 'task_id': repair['trigger']['task_id']}
-    _commit_runtime_patch(store, repair_id, path, source, updated, 'rolled_back', record)
+    _commit_runtime_patch(store, repair_id, path, source, updated, 'rolled_back', record, applied=applied)
     return record | {'repair_id': repair_id, 'status': 'rolled_back'}
 
 
