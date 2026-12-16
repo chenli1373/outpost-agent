@@ -1711,6 +1711,9 @@ class PackageCandidates:
                       'content_sha256': package.digest, 'rules_digest': inputs['rules_digest'],
                       'project_digest': inputs['project_digest'],
                       'plan_digest': plan_digest, 'license': parent['source'].get('license')}
+            # 评测仍按同一套冻结标准。将已确认要求和待确认建议分别随新版留存。
+            source['project_checks'] = inputs['replay_conditions'].get('project_checks', [])
+            source['suggested_checks'] = self._rule_proposal(db, row, inputs).get('suggested_checks', [])
             original = db.execute('SELECT * FROM skill_versions WHERE id=?', (row['parent'],)).fetchone()
             self.library._prepare_runtime_resources(package)
             db.execute("""INSERT INTO skill_versions(id,markdown,parent,metadata,dependencies,evidence)

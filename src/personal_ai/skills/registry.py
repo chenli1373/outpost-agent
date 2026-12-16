@@ -6,6 +6,7 @@ from uuid import uuid4
 from ..persistence.database import StateConflict
 from ..capabilities import ToolRegistry
 from . import identity
+from .personal_rules import DEFAULT_RULES
 from .loader import SkillFormatError, parse, validate_dependency_snapshot
 
 BASELINE = 'technical-research-v1'
@@ -26,6 +27,10 @@ def initialize_version_tables(store):
                 evidence TEXT NOT NULL DEFAULT '[]',
                 published_by_evaluation INTEGER,
                 rejected INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS workflow_skill_rules (
+                version TEXT PRIMARY KEY REFERENCES skill_versions(id) ON DELETE CASCADE,
+                content BLOB NOT NULL, digest TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS skill_memory_dependencies (
                 version TEXT NOT NULL REFERENCES skill_versions(id),
@@ -52,6 +57,14 @@ def initialize_version_tables(store):
                        (json.dumps(document_dependencies, ensure_ascii=False), row['id']))
 
     identity.initialize(store)
+
+
+def _bind_workflow_rules(db, version, parent):
+    rules = db.execute('SELECT content,digest FROM workflow_skill_rules WHERE version=?', (parent,)).fetchone()
+    content, digest = rules or DEFAULT_RULES[1:]
+    if sha256(content).hexdigest() != digest:
+        raise StateConflict('个人技能验收规则快照已变化')
+    db.execute('INSERT INTO workflow_skill_rules VALUES (?,?,?)', (version, content, digest))
 
 
 class SkillVersions:
@@ -101,6 +114,11 @@ class SkillVersions:
         with self.store.session() as db:
             item = self.read(db, version)
             item['identity'] = identity.get(db, version)
+            rules = db.execute('SELECT content,digest FROM workflow_skill_rules WHERE version=?', (version,)).fetchone()
+            if rules:
+                if sha256(rules['content']).hexdigest() != rules['digest']:
+                    raise StateConflict('个人技能验收规则快照已变化')
+                item['acceptance_rules'] = {'text': rules['content'].decode(), 'digest': rules['digest']}
             item['metadata'] = json.loads(item.get('metadata') or '{}')
             item['dependencies'] = json.loads(item.get('dependencies') or '{}')
             evidence = json.loads(item['evidence'])
@@ -149,6 +167,7 @@ class SkillVersions:
                           VALUES (?,?,?,?,?,?,?)''',
                        (version, document.markdown, metadata, dependencies, scope, parent, json.dumps(evidence)))
             identity.inherit_personal(db, version, parent)
+            _bind_workflow_rules(db, version, parent)
             db.execute('''INSERT INTO skill_memory_dependencies(version,memory)
                           SELECT ?,memory FROM skill_memory_dependencies WHERE version=?''', (version, parent))
             db.executemany('INSERT OR IGNORE INTO skill_memory_dependencies VALUES (?,?)',
@@ -309,6 +328,7 @@ class SkillVersions:
                 owner = f'observation:{batch_id}'
                 identity.register(db, owner, 'personal', {'kind': 'observation', 'batch_id': batch_id})
                 identity.attach(db, version, owner)
+            _bind_workflow_rules(db, version, parent)
             if kind == 'revision':
                 db.execute("""INSERT INTO skill_memory_dependencies(version,memory)
                               SELECT ?,memory FROM skill_memory_dependencies WHERE version=?""", (version, parent))

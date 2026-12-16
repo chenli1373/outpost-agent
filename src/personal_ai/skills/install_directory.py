@@ -12,6 +12,7 @@ from uuid import uuid4
 from ..persistence.database import StateConflict
 from .github import NAME, SHA, repository_name
 from .loader import SkillFormatError
+from .personal_rules import AUTO, DEFAULT_RULES
 from .package import SkillPackage, read_package
 
 
@@ -161,7 +162,7 @@ class InstallDirectory:
             raise StateConflict('个人技能验收规则目录不可用')
         return folder / (name + '.json')
 
-    def personal_rules(self, name, digest):
+    def personal_rules(self, name, digest, *, updating=False):
         path = self.rule_file(name)
         if not path.exists() and not path.is_symlink():
             return None
@@ -170,6 +171,10 @@ class InstallDirectory:
                 raise ValueError
             data = json.loads(path.read_text(encoding='utf-8'))
             content = data['text'].encode('utf-8')
+            if data.get('automatic') and (updating or data['package'] == digest):
+                if (content, data['digest']) != DEFAULT_RULES[1:]:
+                    raise ValueError
+                return DEFAULT_RULES
             if (data['package'] != digest or sha256(content).hexdigest() != data['digest']
                     or not data['text'].strip() or len(content) > 1024 * 1024):
                 raise ValueError
@@ -204,8 +209,7 @@ class InstallDirectory:
 
     def register_personal(self, name, digest, rules, register, *, source=None):
         # 调用方持有安装锁。规则在包外，不能作为技能文件交给模型改写。
-        if not rules:
-            return register()
+        rules = rules or DEFAULT_RULES
         path = self.rule_file(name)
         path.parent.mkdir(mode=0o700, exist_ok=True)
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 7 * 1024 * 1024)):
@@ -213,9 +217,17 @@ class InstallDirectory:
         previous = path.read_bytes() if path.exists() else None
         if rules[0] == str(path):
             return register()
+        if rules[0] == AUTO and previous and not source:
+            # 从 personal/ 重新导入时保留原始来源，供下一次跨实例更新核对。
+            prior = _json(path)
+            if prior.get('automatic') and prior.get('package') == digest:
+                return register()
         record = dict(package=digest, text=rules[1].decode('utf-8'), digest=rules[2])
+        if rules[0] == AUTO:
+            record['automatic'] = True
         if source:
             record['source_hash'] = sha256(source.encode()).hexdigest()
+        if source and rules[0] != AUTO:
             record['rules_path'] = rules[0]
             record['link_digest'] = sha256(os.fsencode(source + '\0' + rules[0])).hexdigest()
         _write_json(path, record)
@@ -229,6 +241,42 @@ class InstallDirectory:
                     backup.write(previous)
                 Path(backup.name).replace(path)
             raise
+
+    @contextmanager
+    def move_personal(self, name, identity, digest, rules_digest, *, restore):
+        """安装锁内移动两份文件。数据库提交失败时按相反顺序恢复。"""
+        if not self.personal_group() or not identity.isalnum() or Path(name).name != name or name in ('', '.', '..'):
+            raise StateConflict('个人技能目录不可用')
+        folder = self.personal / name
+        rule = self.rule_file(name)
+        archive = self.root / '.personal-archive'
+        archive.mkdir(mode=0o700, exist_ok=True)
+        if not _directory(archive):
+            raise StateConflict('个人技能归档目录不可用')
+        moves = [(folder, archive / identity), (rule, archive / (identity + '.json'))]
+        if restore:
+            moves = [(dst, src) for src, dst in moves]
+        if any(dst.exists() or dst.is_symlink() or src.is_symlink() for src, dst in moves):
+            raise StateConflict('个人技能或规则位置已被占用，请先核对。')
+        moved = []
+        try:
+            if not restore:
+                self._verify_pair(name, folder, digest, rules_digest)
+            for src, dst in moves:
+                src.rename(dst)
+                moved.append((src, dst))
+            if restore:
+                self._verify_pair(name, folder, digest, rules_digest)
+            yield
+        except BaseException:
+            for src, dst in reversed(moved):
+                dst.rename(src)
+            raise
+
+    def _verify_pair(self, name, folder, digest, rules_digest):
+        rules = self.personal_rules(name, digest)
+        if not rules or rules[2] != rules_digest or read_package(folder).digest != digest:
+            raise StateConflict('个人技能或验收规则已变化，请先同步后再操作。')
 
     def publish_personal(self, name, package, register, *, previous=None):
         """Publish the exact bytes approved for import. Never replace independent edits."""
