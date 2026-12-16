@@ -31,7 +31,7 @@ from . import http_error_detail
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
-from .rsi import revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
+from .rsi import progress_path, revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2702,13 +2702,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     route = '/rsi/quality?recent=true' if query == 'recent_quality' else '/rsi/quality'
                                     print(quality_text(call_api(route)))
                                     continue
-                                result = call_api('/rsi?pending=true' if pending else '/rsi')
+                                result = call_api(progress_path(active_project, pending))
                                 viewed_revisions = [item['id'].split(':')[1] for item in result['items']
                                                     if item['id'].startswith('package:')]
                                 if not viewed_revisions:
                                     viewed_repairs = [item['id'].split(':')[1] for item in result['items']
                                                       if item['label'] == '任务执行流程' and item['id'].startswith('repair:')]
-                                print(progress_text(result, pending).translate(_TERMINAL_CONTROLS))
+                                print(progress_text(result, pending, project=active_project).translate(_TERMINAL_CONTROLS))
                             except _LOOKUP_ERRORS:
                                 print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                             continue

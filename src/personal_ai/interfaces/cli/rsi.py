@@ -23,9 +23,19 @@ def revision_api(call_api, project, *, unresolved=False):
     return scoped
 
 
-def progress_text(data, pending):
+def progress_path(project, pending=False):
+    from urllib.parse import urlencode
+    params = {'pending': 'true'} if pending else {}
+    if project:
+        params['project_key'] = project
+    return '/rsi?' + urlencode(params) if params else '/rsi'
+
+
+def progress_text(data, pending, *, project=None):
     if not data['total']:
-        return '目前没有等你确认的改进。' if pending else '这台设备上还没有自我优化记录。'
+        if pending:
+            return '目前没有等你确认的改进。'
+        return '当前项目还没有自我优化记录。' if project else '这台设备上还没有自我优化记录。'
     heading = '等你确认的改进' if pending else '自我优化 · 按类别查看最近记录'
     lines = [heading]
     for item in data['items']:
@@ -648,8 +658,8 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
 
     from urllib.parse import urlencode
     week = call_api('/rsi/week?' + urlencode({'project_key':project})) if project else None
-    recent = call_api('/rsi')
-    pending = call_api('/rsi?pending=true')
+    recent = call_api(progress_path(project))
+    pending = call_api(progress_path(project, pending=True))
     records = {item['id']: item for item in recent['items'] + pending['items']}
     viewed = []
 
@@ -660,19 +670,19 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
             if summary:
                 enabled = summary['preauthorized']
                 rows = [(None, '格式调整预授权', f'{enabled} 项已开启' if enabled else '未开启'),
-                        (None, '本机运行', f"{summary['running']} 项处理中，{summary['queued']} 项排队"),
+                        (None, '运行情况', f"{summary['running']} 项处理中，{summary['queued']} 项排队"),
                         (None, '正在验证', f"{summary['validating']} 项对照"),
                         (None, '近七天发布', f"{summary['active_recent']} 个个人技能版本仍在用")]
-            return [(None, '本机记录', f"{recent['total']} 条"), *rows,
+            return [(None, '本项目与本机流程' if project else '本机记录', f"{recent['total']} 条"), *rows,
                     (None, '等你确认', f"{pending['total']} 条"),
                     *([(None, '本项目本周', f"{week['total']} 条反馈，{week['repeats']} 组跨任务重复，发布 {week['releases']} 个版本")] if week else []),
                     (None, '查看方法', '左右切页，选中一项按回车查看原因和进度。'),
-                    (None, '统计范围', '各类记录分别按新到旧排列。审查通过后仍需核对是否已启用。')]
+                    (None, '统计范围', '技能和对照按当前项目显示，流程修复和审核历史按本机显示。' if project else '各类记录分别按新到旧排列。审查通过后仍需核对是否已启用。')]
         if tab == 3:
             return [(None, line, None) for line in quality_text(call_api('/rsi/quality')).splitlines()]
         data = pending if tab == 2 else recent
         if not data['total']:
-            return [(None, progress_text(data, tab == 2), None)]
+            return [(None, progress_text(data, tab == 2, project=project), None)]
         rows = [(item['id'], f"{item['label']} #{item['id'].split(':')[1]}", item['message']) for item in data['items']]
         if len(rows) < data['total']:
             rows.append((None, f"显示各类最近记录，共展示 {len(rows)} / {data['total']} 条。", None))

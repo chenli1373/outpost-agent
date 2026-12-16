@@ -185,6 +185,15 @@ RUBRIC = {
 }
 
 
+def sample_comparison(payload):
+    """只有明确标为样稿且没有任何独立题的对照才省略盲评提示。"""
+    request = payload.get('package_comparison_request') or {}
+    cases = payload.get('cases') or []
+    return (request.get('sample_only') is True and not request.get('include_holdouts')
+            and (payload.get('manifest') or {}).get('real_holdouts') is False
+            and bool(cases) and all(case.get('split') == 'regression' for case in cases))
+
+
 def blind_review_blocked_cases(cases):
     blocked = []
     for number, case in enumerate(cases, 1):
@@ -352,6 +361,8 @@ class Evaluations:
         error = row['error']
         if error and error.startswith('文件回放工具 '):
             error = '文件回放中存在未成功的工具调用'
+        if row['status'] == 'succeeded' and sample_comparison(payload):
+            continuation['sample_only'] = True
         return {'id': row['id'], 'status': row['status'], 'model': payload['model'], 'total_cases': total,
                 'completed_cases': total if row['status'] == 'succeeded' else row['progress'],
                 'detail': ('Waiting for the execution slot; formal tickets have priority'

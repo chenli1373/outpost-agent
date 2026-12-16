@@ -114,26 +114,36 @@ def feedback_progress(db, number):
     return '暂时无法核对这次修改的进度。'
 
 
-def release_summary(db):
+def release_summary(db, project=None):
     from datetime import date
     from .weekly import _since
 
     _, since = _since(date.today(), 6)
     active = db.execute('''SELECT count(*) FROM skill_package_releases r
         JOIN installed_skill_bindings b ON b.project_digest=r.project_digest AND b.version=r.version
-        WHERE r.created_at BETWEEN ? AND CURRENT_TIMESTAMP''', (since,)).fetchone()[0]
-    enabled = db.execute('SELECT count(*) FROM installed_skill_revision_policies WHERE enabled=1').fetchone()[0]
+        WHERE r.created_at BETWEEN ? AND CURRENT_TIMESTAMP AND (? IS NULL OR r.project_digest=?)''', (since, project, project)).fetchone()[0]
+    enabled = db.execute('SELECT count(*) FROM installed_skill_revision_policies WHERE enabled=1 AND (? IS NULL OR project_digest=?)',
+                         (project, project)).fetchone()[0]
     return dict(active_recent=active, preauthorized=enabled)
 
 
-def snapshot(store, *, pending=False, limit=8):
+def snapshot(store, *, pending=False, limit=8, project_key=None):
+    from hashlib import sha256
+    project = sha256(project_key.encode()).hexdigest() if project_key else None
     items = []
     total = running = queued = 0
     with store.session() as db:
         db.execute('BEGIN')
         for source, query in _SOURCES.items():
             shown = 0
-            for row in db.execute(query + ' ORDER BY id DESC'):
+            params = ()
+            if project and source == 'package':
+                query += " AND l.candidate IN (SELECT id FROM skill_package_candidates WHERE json_extract(inputs,'$.project_digest')=?)"
+                params = (project,)
+            elif project and source == 'revision':
+                query += ' WHERE project=?'
+                params = (project_key,)
+            for row in db.execute(query + ' ORDER BY id DESC', params):
                 state, message = recorded_progress(db, row)
                 if pending and state != 'attention':
                     continue
@@ -150,10 +160,10 @@ def snapshot(store, *, pending=False, limit=8):
                                   'state': state, 'message': message})
                     shown += 1
         if not pending:
-            count, results, validating, waiting = evaluations(db, store, limit)
+            count, results, validating, waiting = evaluations(db, store, limit, project=project)
             total += count
             items.extend(results)
-            overview = dict(running=running, queued=queued + waiting, validating=validating, **release_summary(db))
+            overview = dict(running=running, queued=queued + waiting, validating=validating, **release_summary(db, project))
             return dict(total=total, items=items, overview=overview)
     return dict(total=total, items=items)
 

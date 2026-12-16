@@ -5014,9 +5014,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return discovery_plan(number)
 
     @app.get('/rsi')
-    def rsi_progress(pending: bool = False):
+    def rsi_progress(pending: bool = False, project_key: str | None = Query(default=None, max_length=512, pattern=r'\S')):
         from ...rsi.engine import snapshot
-        return snapshot(store, pending=pending)
+        return snapshot(store, pending=pending, project_key=project_key)
 
     @app.get('/rsi/tasks/{task_id}')
     def rsi_task_progress(task_id: int):

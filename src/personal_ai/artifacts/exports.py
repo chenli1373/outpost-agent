@@ -159,6 +159,8 @@ def _evaluation_comparison(evaluation, blocked_cases):
         return {'status': 'incomplete', 'reason': '预检未通过，正式盲评未启动。'}
     if status != 'succeeded':
         return {'status': 'incomplete', 'reason': f'评测处于 `{status}`，需先完成正式评测才能提交人工评分。'}
+    if evaluation.get('sample_only'):
+        return {'status': 'sample_only', 'reason': '仅供核对样稿，无需盲评打分。发布需另行核对。'}
     if (not cases or not all(str(case.get('case', index)) in scores and 'mapping' in case
                        for index, case in enumerate(cases, 1))):
         if evaluation.get('release_blocker') == 'holdout_material_conflict':
@@ -239,6 +241,8 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
         return '未记录' if value is None else '已启动' if value else '未启动'
     phase_label = '样稿对照' if evaluation.get('sample_only') else '正式盲评'
     scoring_line = f"- 人工评分：{report['scoring']['submitted_cases']}/{report['scoring']['total_cases']} 案例"
+    if evaluation.get('sample_only'):
+        scoring_line = '- 人工评分为可选项，本轮只核对样稿。'
     if 'skipped_cases' in report['formal_evaluation']:
         scoring_line = f'- 已完成 {completed}/{total} 例对照，剩余 {total-completed} 例未执行。本轮已停止，无需补评分。'
     lines = [f'# 评测 {evaluation_id} 对照报告', '',
@@ -276,7 +280,7 @@ def export_evaluation_report(evaluation: dict, destination: Path) -> Path:
             lines += ['', f'- 案例 {case_numbers} 的 A、B 两侧均未通过独立审查。']
     comparison = report['comparison']
     lines += ['', '## 人工评分与发布门禁', '']
-    if comparison['status'] == 'incomplete':
+    if comparison['status'] in ('incomplete', 'sample_only'):
         lines.append('- ' + comparison['reason'])
     else:
         lines += [f"- 对照状态：`{comparison['status']}`",
@@ -410,7 +414,9 @@ def _write_evaluation_packet(evaluation, output, score_prefix, cleanup, include_
     cleanup.callback(index_path.unlink)
 
     identities_revealed = any('mapping' in case for case in cases)
-    lines = [f"# 评测 {evaluation_id} 盲评材料", '',
+    sample = evaluation.get('sample_only') is True
+    title = '样稿对照' if sample else '盲评材料'
+    lines = [f"# 评测 {evaluation_id} {title}", '',
              f"- 状态：`{evaluation.get('status', 'unknown')}`",
              f"- 案例数：{len(cases)}",
              f"- 已提交评分：{sum(str(case['case']) in scored for case in cases)}/{len(cases)}",
@@ -424,6 +430,8 @@ def _write_evaluation_packet(evaluation, output, score_prefix, cleanup, include_
     optional_scoring = not identities_revealed and bool(_blocked_review_cases(cases))
     if scoring_blocked:
         lines.extend(['留出材料与历史记录重复，评测已停止接收评分。', ''])
+    elif sample:
+        lines.extend(['直接查看下方两份稿件即可，无需盲评打分。', ''])
     elif optional_scoring:
         lines.extend(['有案例的两份稿件都未通过独立审查，无需为发布补评分。'
                       '请先查看[评测报告](evaluation-report.md)。评分文件保留供自愿对照。', ''])
@@ -483,7 +491,7 @@ def _write_evaluation_packet(evaluation, output, score_prefix, cleanup, include_
             *review_scope, *user_turn_links, *prior_reply_links, *delivery_links, '',
             f"- 评分：[case-{case_number}/scores.json](case-{case_number}/scores.json)",
             '  评分已提交，无需再次提交。' if str(case_number) in scored else
-            '  当前无法提交评分。' if scoring_blocked else f"  提交命令 `{score_command}`", '',
+            '  当前无法提交评分。' if scoring_blocked else '  本轮评分可选。' if sample else f"  提交命令 `{score_command}`", '',
         ])
     report_command = shell_join((*score_prefix, 'export-evaluation-report', str(evaluation_id),
                                  '--destination', str(output.parent)))
