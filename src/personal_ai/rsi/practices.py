@@ -60,7 +60,7 @@ def record_source(db, evidence):
 
 
 def invalid_practices(db, root, project):
-    """按提交时的范围复核，不要求用户保持原工作在前台。无法证明来源的旧回执需重新确认。"""
+    """按提交时的范围复核，也检查提交之后从该范围接续的会话。"""
     records = db.execute('''SELECT r.candidate,r.evidence,s.owner,s.work,c.parent,
             json_extract(c.inputs,'$.origin.task_id') task, json_extract(c.inputs,'$.artifact_id') artifact
         FROM skill_package_revision_lineage l JOIN skill_practice_receipts r ON r.candidate=l.candidate
@@ -73,19 +73,48 @@ def invalid_practices(db, root, project):
         if origin is None:
             invalid.add(row['candidate'])
             continue
+
+        def get_report(owner):
+            key = owner, work
+            if key not in reports:
+                reports[key] = WorkContext.patterns_for(db, owner, work)
+            return reports[key]
+
+        original = get_report(origin)
+        group = next((item for item in original['items']
+                      if original.get('project') == project
+                      and WorkContext.method_revision(0, project, item) == row['evidence']), None)
+        if not group:
+            invalid.add(row['candidate'])
+            continue
+        target = (row['task'], row['artifact'], row['parent'])
+        if not any((item['task'], item['artifact'], item['version']) == target
+                   for item in targets(db, project, group)):
+            invalid.add(row['candidate'])
+            continue
+
+        # 交接快照必须包含原始证据形成之后的消息。更早创建的分支不能否决该建议。
+        anchors, exceptions = WorkContext.method_sources(group)
+        source = next((item for item in group['support'] if item['artifact'] == row['artifact']), None)
+        if source is None:
+            invalid.add(row['candidate'])
+            continue
+        evidence = anchors + exceptions + [source]
+        tasks = json.dumps([item['task'] for item in evidence])
+        receipt = db.execute("""SELECT max(t.receipt) FROM daily_work_tasks t
+            JOIN daily_chat_messages m ON m.id=t.receipt WHERE m.session_id=?
+            AND t.task IN (SELECT value FROM json_each(?))""", (origin, tasks)).fetchone()[0]
+        through = max(receipt or 0, max(item['message'] for item in evidence))
         owners = [origin]
-        active = WorkContext._current(db)
-        if active != origin and db.execute('SELECT 1 FROM daily_work_sources WHERE owner=? AND origin=?',
-                                           (active, origin)).fetchone():
-            owners.append(active)
-        for owner in owners:
-            if (owner, work) not in reports:
-                reports[owner, work] = WorkContext.patterns_for(db, owner, work)
-            report = reports[owner, work]
-            group = next((item for item in report['items'] if report.get('project') == project
-                          and WorkContext.method_revision(0, project, item) == row['evidence']), None)
-            if not group or not any((item['task'], item['artifact'], item['version']) ==
-                                    (row['task'], row['artifact'], row['parent']) for item in targets(db, project, group)):
+        owners.extend(item[0] for item in db.execute(
+            'SELECT owner FROM daily_work_sources WHERE origin=? AND through>=?', (origin, through)))
+        for owner in dict.fromkeys(owners):
+            report = get_report(owner)
+            current = next((item for item in report['items']
+                            if report.get('project') == project
+                            and WorkContext.method_revision(0, project, item) == row['evidence']), None)
+            if not current or not any((item['task'], item['artifact'], item['version']) == target
+                                      for item in targets(db, project, current)):
                 invalid.add(row['candidate'])
                 break
     return invalid

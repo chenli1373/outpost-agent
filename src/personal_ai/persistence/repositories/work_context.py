@@ -357,7 +357,7 @@ class WorkContext:
         return {'items': groups, 'project': project}
 
     @staticmethod
-    def method_revision(owner, project, group):
+    def method_sources(group):
         # Keep the first two independent approvals stable when more praise arrives.
         anchors = {}
         for source in sorted(group['support'], key=lambda item: item['message']):
@@ -365,7 +365,12 @@ class WorkContext:
             if len(anchors) == 2:
                 break
         exceptions = sorted(group['exceptions'], key=lambda item: item['message'])
-        evidence = json.dumps([owner, project, group['method'], list(anchors.values()), exceptions], sort_keys=True)
+        return list(anchors.values()), exceptions
+
+    @staticmethod
+    def method_revision(owner, project, group):
+        anchors, exceptions = WorkContext.method_sources(group)
+        evidence = json.dumps([owner, project, group['method'], anchors, exceptions], sort_keys=True)
         return sha256(evidence.encode()).hexdigest()
 
     @staticmethod
