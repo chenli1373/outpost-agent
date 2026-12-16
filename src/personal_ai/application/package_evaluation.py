@@ -401,12 +401,12 @@ class PackageComparisons:
                            **({'context_chars_limit': limits['context_chars_limit']}
                               if model_skills is None and limits['context_chars_limit'] is not None else {})}}
 
-    def blind_preview(self, number, scope, model, *, db=None):
+    def comparison_preview(self, number, scope, model, *, sample_only=False, db=None):
         """只读确认范围，不登记试用版本，不返回盲评题目和答案。"""
         if db is None:
             with self.store.session() as connection:
                 connection.execute('BEGIN')
-                return self.blind_preview(number, scope, model, db=connection)
+                return self.comparison_preview(number, scope, model, sample_only=sample_only, db=connection)
         row, inputs, _ = self.candidates._baseline(db, number)
         control = db.execute('SELECT state,authorized,epoch FROM skill_package_revision_controls WHERE candidate=?',
                              (number,)).fetchone()
@@ -423,9 +423,14 @@ class PackageComparisons:
             raise StateConflict('这项修订已有评测，请查看原评测进度。')
         frozen = self.candidates.frozen_holdouts(db, number)
         adjacent = self.candidates._replay_cases(db, number)
-        if not frozen or not adjacent or inputs.get('presentation_only'):
+        if sample_only:
+            if frozen:
+                raise StateConflict('已锁定独立材料，请使用正式盲评。')
+            if not adjacent:
+                raise StateConflict('本轮没有提前锁定相近任务。下次请在生成草稿前补充。')
+        elif not frozen or not adjacent or inputs.get('presentation_only'):
             raise StateConflict('需要先锁定独立材料和相近任务。')
-        cases = frozen['manifest']['cases']
+        cases = [] if sample_only else frozen['manifest']['cases']
         daily = self.store.daily_budget(db)
         if not daily['limit'] or daily['used'] >= daily['limit']:
             raise StateConflict('今天没有可用的自动调用额度。请核对每日限额或改天再试。')
@@ -439,10 +444,10 @@ class PackageComparisons:
         materials = self.candidates._replay_materials(db, number)
         bindings = self.candidates.scenario_bindings(number, db=db)
         proof = [number, str(scope), preview, daily, control['epoch'], row['candidate_digest'],
-                 _digest(inputs), frozen['digest'], _digest(adjacent), _digest(materials), _digest(bindings)]
+                 _digest(inputs), None if sample_only else frozen['digest'], _digest(adjacent), _digest(materials), _digest(bindings)]
         return preview | {'confirmation': _digest(proof)}
 
-    def submit(self, number, scope, model_id, budget, call_limit, *, retry_of=None, extra_calls=0, include_adjacent=False, include_holdouts=False, stop_on_review_failure=False, authorize=None):
+    def submit(self, number, scope, model_id, budget, call_limit, *, retry_of=None, extra_calls=0, include_adjacent=False, include_holdouts=False, stop_on_review_failure=False, sample_only=False, authorize=None):
         snapshot = self.snapshot(number, include_adjacent=include_adjacent, include_holdouts=include_holdouts)
         request = {'package_revision': number, 'scope': str(scope), 'model': model_id, 'versions': snapshot['versions'], 'signature': snapshot['signature'],
                    'budget': vars(budget), 'call_limit': call_limit}
@@ -454,6 +459,10 @@ class PackageComparisons:
             if not include_adjacent:
                 raise StateConflict('提前停止需要同时选择相近任务对照')
             request['stop_on_review_failure'] = True
+        if sample_only:
+            if include_holdouts or not include_adjacent:
+                raise StateConflict('样稿试跑只使用原任务和相近任务。')
+            request['sample_only'] = True
         request_digest = _digest(request)
         candidate_digest = snapshot['packages']['candidate'].digest
         with self.store.session() as db:
@@ -1045,6 +1054,8 @@ class PackageComparisons:
                 return False
             payload = json.loads(self.evaluations.read(db, evaluation)['payload'])
             request = payload['package_comparison_request']
+            if request.get('sample_only'):
+                return False
             # 缺证与实际不合规可能同时出现；缺证时不能用另一项失败掩盖等待条件。
             if any(review['verdict'] == 'missing_evidence'
                    for case in payload['cases'] for review in case['reviews'].values()):
@@ -1157,7 +1168,8 @@ class PackageComparisons:
 
         evaluation = self.submit(number, request['scope'], request['model'], ContextBudget(**request['budget']),
             request['call_limit'], include_adjacent=request.get('include_adjacent', False),
-            stop_on_review_failure=request.get('stop_on_review_failure', False), authorize=authorize)
+            stop_on_review_failure=request.get('stop_on_review_failure', False),
+            sample_only=request.get('sample_only', False), authorize=authorize)
         with self.store.session() as db:
             table = 'skill_package_alternatives' if row['alternative'] else 'skill_package_sample_repairs'
             db.execute(f'UPDATE {table} SET next_evaluation=? WHERE candidate=? AND attempt=?',
@@ -1267,7 +1279,7 @@ class PackageComparisons:
             model_skills=snapshot['model_skills'],
             model_skill_review_dialogue=snapshot['inputs']['replay_conditions'].get('model_skill_review_dialogue', 0),
             model_skill_review_resources=snapshot['inputs']['replay_conditions'].get('model_skill_review_resources', 0))
-        if request.get('include_holdouts'):
+        if request.get('include_holdouts') or request.get('sample_only'):
             return
         status = self.assessments(number).get(str(evaluation), {}).get('status')
         if status in {'candidate_failed', 'evidence_mismatch'}:

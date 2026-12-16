@@ -6295,7 +6295,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             new_id = await asyncio.to_thread(package_comparisons.submit, number, inbox, selected_id,
                 budget, request['call_limit'], retry_of=evaluation_id, extra_calls=extra_calls,
                 include_adjacent=request.get('include_adjacent', False), include_holdouts=request.get('include_holdouts', False),
-                stop_on_review_failure=request.get('stop_on_review_failure', False))
+                stop_on_review_failure=request.get('stop_on_review_failure', False),
+                sample_only=request.get('sample_only', False))
             wake.set()
             return {'evaluation_id': new_id, 'status': evaluations.get(new_id)['status'], 'published': False}
         if metadata['scope'] != str(inbox) or metadata['model'] != model_id:
@@ -6403,17 +6404,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/skill-library/revisions/{number}/blind-comparison')
     async def preview_blind_comparison(number: int, inbox: Inbox,
                                        project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        return await comparison_preview(number, inbox, project_key, sample_only=False)
+
+    @app.get('/skill-library/revisions/{number}/sample-comparison')
+    async def preview_sample_comparison(number: int, inbox: Inbox,
+                                        project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        return await comparison_preview(number, inbox, project_key, sample_only=True)
+
+    async def comparison_preview(number, inbox, project_key, *, sample_only):
         inputs = package_candidates.baseline(number)['inputs']
         if inputs['project_digest'] != observation_project(project_key):
-            raise StateConflict('请在这项修订所属的项目核对盲评。')
+            raise StateConflict('请在这项修订所属的项目核对评测。')
         selected, selected_id = frozen_runner(inputs['model_selection'])
         if not inputs['model_selection'] or not isinstance(selected, PiRunner):
             raise StateConflict('请先核对原任务的模型配置。')
-        return await asyncio.to_thread(package_comparisons.blind_preview, number, inbox, selected_id)
+        return await asyncio.to_thread(package_comparisons.comparison_preview, number, inbox, selected_id,
+                                       sample_only=sample_only)
 
     @app.post('/skill-library/revisions/{number}/blind-comparison', status_code=202)
     async def start_blind_comparison(number: int, request: BlindComparisonRequest, inbox: Inbox):
-        preview = await preview_blind_comparison(number, inbox, request.project_key)
+        return await start_comparison(number, request, inbox, sample_only=False)
+
+    @app.post('/skill-library/revisions/{number}/sample-comparison', status_code=202)
+    async def start_sample_comparison(number: int, request: BlindComparisonRequest, inbox: Inbox):
+        return await start_comparison(number, request, inbox, sample_only=True)
+
+    async def start_comparison(number, request, inbox, *, sample_only):
+        preview = await comparison_preview(number, inbox, request.project_key, sample_only=sample_only)
         if preview['confirmation'] != request.confirmation:
             raise StateConflict('评测条件或可用额度已变化，请重新核对。')
         selected, model = frozen_runner(package_candidates.baseline(number)['inputs']['model_selection'])
@@ -6423,13 +6440,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(502, '暂时无法确认模型配置。') from error
 
         def check(db):
-            current = package_comparisons.blind_preview(number, inbox, model, db=db)
+            current = package_comparisons.comparison_preview(number, inbox, model, sample_only=sample_only, db=db)
             if current['confirmation'] != request.confirmation:
                 raise StateConflict('评测条件或可用额度已变化，请重新核对。')
 
         evaluation = await asyncio.to_thread(package_comparisons.submit, number, inbox, model, budget,
-            preview['call_limit'], include_adjacent=True, include_holdouts=True, stop_on_review_failure=True,
-            authorize=check)
+            preview['call_limit'], include_adjacent=True, include_holdouts=not sample_only, stop_on_review_failure=True,
+            sample_only=sample_only, authorize=check)
         wake.set()
         return {'evaluation_id': evaluation, 'status': evaluations.get(evaluation)['status']}
 
