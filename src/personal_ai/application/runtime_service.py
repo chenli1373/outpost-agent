@@ -1235,7 +1235,9 @@ class RuntimeService:
             raise StateConflict('请在任务结束后重新保存产物')
         if self.runtime.project_archive_failures(task_id):
             self._archive_project_artifacts(task_id, self.runtime.project_directory(task_id))
-        return self.status(task_id)
+        result = self.status(task_id)
+        result['delivery_retry_candidates'] = self.runtime.delivery_retry_candidates(task_id)
+        return result
 
     def delivery_conflict(self, task_id, artifact_id, *, decision=None):
         task = self.runtime.task(task_id)

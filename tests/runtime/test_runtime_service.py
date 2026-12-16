@@ -3455,9 +3455,9 @@ def test_newer_artifact_supersedes_older_ready_version(tmp_path):
     store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
     task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
     first = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
-                                  content_ref='file:///tmp/old.txt', version=1)
+                                  content_ref='file:///tmp/result.txt', version=1)
     second = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
-                                   content_ref='file:///tmp/new.txt', version=2)
+                                   content_ref='file:///tmp/result.txt', version=2)
     rows = {item['id']: item for item in store.artifacts(task_id)}
     assert rows[first['id']]['status'] == 'superseded'
     assert rows[second['id']]['status'] == 'ready'
@@ -3494,3 +3494,16 @@ def test_dispatched_file_tool_creates_building_artifact(tmp_path):
     assert record and len(artifacts) == 1
     assert artifacts[0]['status'] == 'building'
     assert artifacts[0]['content_ref'] == f'runtime-file-pending://{record}'
+
+
+def test_delivery_retry_candidates_require_ready_artifact_and_permission(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    ready = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain', content_ref='file:///tmp/r')
+    pending = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain', content_ref='file:///tmp/p', version=2, status='building')
+    store.record_delivery(task_id, ready['id'], channel='wechat', target='u', idempotency_key='retry-safe-1',
+                          status='unknown', retry_allowed=True)
+    store.record_delivery(task_id, pending['id'], channel='wechat', target='u', idempotency_key='retry-safe-2',
+                          status='failed', retry_allowed=True)
+    candidates = store.delivery_retry_candidates(task_id)
+    assert [item['artifact_id'] for item in candidates] == [ready['id']]

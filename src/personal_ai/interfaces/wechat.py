@@ -1500,6 +1500,7 @@ class WeChatConnector:
                         locations.append(location)
                 message = ('结果位置：' + '；'.join(locations[:5])) if locations else '当前还没有可查看的产物位置。'
                 with self.store.session() as db:
+                    self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                 receipts.append(WeChatReceipt(item['source_id'], 'notice'))
                 continue
@@ -1510,6 +1511,7 @@ class WeChatConnector:
                 else:
                     message = '当前还没有可核对的外部发送记录。结果仍保存在本机。'
                 with self.store.session() as db:
+                    self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                 receipts.append(WeChatReceipt(item['source_id'], 'notice'))
                 continue

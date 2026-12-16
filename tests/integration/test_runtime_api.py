@@ -5154,3 +5154,28 @@ def test_delivery_summary_endpoint(tmp_path):
         result = client.get(f'/runtime/tasks/{task_id}/delivery-summary')
         assert result.status_code == 200
         assert result.json() == []
+
+
+def test_delivery_retry_endpoint_only_returns_safe_candidates(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runtime = RuntimeStore(Store(tmp_path / 'tickets.sqlite3'))
+    task_id, session_id = runtime.create_submission('目标', '问题', system_messages=lambda _: ())
+    ready = runtime.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                    content_ref='file:///tmp/result.txt')
+    building = runtime.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                       content_ref='runtime-file-pending://2', version=2, status='building')
+    runtime.record_delivery(task_id, ready['id'], channel='wechat', target='user',
+                            idempotency_key='retry-api-1', status='failed', retry_allowed=True)
+    runtime.record_delivery(task_id, building['id'], channel='wechat', target='user',
+                            idempotency_key='retry-api-2', status='failed', retry_allowed=True)
+    runtime.complete_reply(task_id, session_id, "已生成", turn_detail={"stop_reason": "stop"})
+    runner = PiRunner(tmp_path, 'deepseek', 'test-model', None, session_cwd=tmp_path)
+    app = create_app(tmp_path, inbox, 'token', runner=runner,
+                     launch_directory=tmp_path, project_archive_root=tmp_path / 'archive')
+    with TestClient(app, headers={'Authorization': 'Bearer token'}) as client:
+        result = client.post(f'/runtime/tasks/{task_id}/delivery/retry')
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert [item['artifact_id'] for item in body['delivery_retry_candidates']] == [ready['id']]
+        assert runtime.delivery_summary(task_id)[0]['status'] == 'failed'

@@ -466,3 +466,23 @@ def test_separate_document_question_stays_local_until_approved(tmp_path):
         await service.shutdown()
 
     asyncio.run(run())
+
+
+def test_delivery_query_releases_reserved_input_for_followup(tmp_path):
+    async def run():
+        connector, service = make_connector(tmp_path, Transport())
+        connector.bind('owner', 'owner')
+        first = connector.receive(event(1, '先说一句'))
+        handle, = await connector.process_pending()
+        await service.wait(handle.task_id)
+        await connector.sync_replies()
+        connector.receive(event(2, '结果有没有发出去'))
+        receipts = await connector.process_pending()
+        assert receipts[0].status == 'notice'
+        connector.receive(event(3, '继续补充一个要求'))
+        followups = await connector.process_pending()
+        assert followups[0].status == 'accepted'
+        await service.wait(followups[0].task_id)
+        await service.shutdown()
+
+    asyncio.run(run())

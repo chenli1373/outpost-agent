@@ -1679,6 +1679,10 @@ class RuntimeStore:
                 self._approval_event(db, call['task_id'], call['session_id'], tool_call_id,
                                      call['tool'], status, reason, now)
             self._save_edit_preview(db, tool_call_id, edit_preview, None)
+            if status != 'ok' and call['tool'] in {'write', 'edit'}:
+                pending = self._pending_file_artifact(db, call['task_id'], tool_call_id)
+                if pending is not None:
+                    db.execute('DELETE FROM runtime_artifacts WHERE id=?', (pending['id'],))
             if (status == 'ok' and previous['status'] == 'dispatched' and project_file is not None
                     and call['tool'] in {'read', 'edit', 'write'}):
                 self._record_skill_directories(db, call, project_file, tool_call_id)
@@ -1735,7 +1739,8 @@ class RuntimeStore:
                     else:
                         pending = self._pending_file_artifact(db, call['task_id'], tool_call_id)
                         if pending is not None:
-                            db.execute("UPDATE runtime_artifacts SET status='failed' WHERE id=?", (pending['id'],))
+                            # 没有可验证的文件证据时，不把临时记录暴露为产物。
+                            db.execute('DELETE FROM runtime_artifacts WHERE id=?', (pending['id'],))
                         self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
                             'tool_record_id': tool_call_id, 'reason': failure})
                 else:
@@ -1966,8 +1971,9 @@ class RuntimeStore:
             raise KeyError((task_id, session_id))
         if version > 1:
             db.execute('''UPDATE runtime_artifacts SET status='superseded'
-                WHERE task_id=? AND kind=? AND version<? AND status IN ('building','ready')''',
-                       (task_id, kind, version))
+                WHERE task_id=? AND kind=? AND content_ref=? AND version<?
+                AND status IN ('building','ready')''',
+                       (task_id, kind, content_ref, version))
         row = db.execute('''INSERT INTO runtime_artifacts(
                                     task_id,session_id,skill_version,loaded_skills,kind,format,version,content_ref,status,created_at)
                                 VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id,task_id,session_id,skill_version,loaded_skills,
@@ -2080,6 +2086,12 @@ class RuntimeStore:
                     item['target'] if item['channel'] == 'local' and item.get('target') != 'runtime-message' else item['content_ref'])
                 result.append(item)
             return result
+
+    def delivery_retry_candidates(self, task_id):
+        summary = self.delivery_summary(task_id)
+        return [item for item in summary
+                if item['status'] in {'failed', 'unknown'}
+                and item.get('retry_allowed') and item.get('artifact_status') == 'ready']
 
     def artifacts(self, task_id):
         with self.store.session() as db:
