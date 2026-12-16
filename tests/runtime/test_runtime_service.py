@@ -3482,3 +3482,15 @@ def test_delivery_summary_keeps_only_latest_attempt_per_channel(tmp_path):
     summary = store.delivery_summary(task_id)
     assert len(summary) == 1 and summary[0]['id'] == second['id']
     assert len(store.deliveries(task_id)) == 2
+
+
+def test_dispatched_file_tool_creates_building_artifact(tmp_path):
+    from personal_ai.domain.calls import ToolCall
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    record = store.record_tool_call(task_id, session_id, ToolCall('c1', 'write', {'path': '/tmp/result.md'}),
+                                    status='dispatched')
+    artifacts = store.artifacts(task_id)
+    assert record and len(artifacts) == 1
+    assert artifacts[0]['status'] == 'building'
+    assert artifacts[0]['content_ref'] == f'runtime-file-pending://{record}'

@@ -1537,7 +1537,18 @@ class RuntimeStore:
                 db.execute('INSERT INTO runtime_script_inputs VALUES (?,?,?,?,?)',
                            (record_id, json.dumps(manifest, ensure_ascii=False, sort_keys=True), raw,
                             sha256(raw).hexdigest() if raw is not None else None, failure))
+            if status == 'dispatched' and call.name in {'write', 'edit'}:
+                path = str(arguments.get('path', ''))
+                suffix = path.rsplit('.', 1)[-1].lower() if '.' in path else 'txt'
+                format = {'md': 'text/markdown', 'html': 'text/html'}.get(suffix, 'text/plain')
+                self._record_artifact(db, task_id, session_id, 'runtime_file', format,
+                                      f'runtime-file-pending://{record_id}', 1, now, 'building')
             return record_id
+
+    @staticmethod
+    def _pending_file_artifact(db, task_id, tool_record_id):
+        return db.execute("SELECT a.id FROM runtime_artifacts a WHERE a.task_id=? AND a.content_ref=? AND a.status='building'",
+                          (task_id, f'runtime-file-pending://{tool_record_id}')).fetchone()
 
     def _approval_event(self, db, task, session, record, tool, status, reason, now):
         from ...policy.approval_flow import Review, current_review
@@ -1708,14 +1719,23 @@ class RuntimeStore:
                             replay_write_output = raw
                         suffix = preview['path'].rsplit('.', 1)[-1].lower()
                         format = {'md': 'text/markdown', 'html': 'text/html'}.get(suffix, 'text/plain')
-                        artifact = self._record_artifact(db, call['task_id'], call['session_id'], 'runtime_file',
-                            format, f'runtime-file-snapshot://{tool_call_id}', 1, now)
+                        pending = self._pending_file_artifact(db, call['task_id'], tool_call_id)
+                        if pending is not None:
+                            db.execute("UPDATE runtime_artifacts SET format=?,content_ref=?,status='ready' WHERE id=?",
+                                       (format, f'runtime-file-snapshot://{tool_call_id}', pending['id']))
+                            artifact = db.execute('SELECT * FROM runtime_artifacts WHERE id=?', (pending['id'],)).fetchone()
+                        else:
+                            artifact = self._record_artifact(db, call['task_id'], call['session_id'], 'runtime_file',
+                                format, f'runtime-file-snapshot://{tool_call_id}', 1, now)
                         db.execute('INSERT INTO runtime_file_snapshots VALUES (?,?,?,?,?)',
                                    (artifact['id'], tool_call_id, preview['path'], preview['after_sha256'], raw))
                         self._event(db, call['task_id'], call['session_id'], 'artifact_written', {
                             'artifact_id': artifact['id'], 'tool_record_id': tool_call_id,
                             'kind': 'runtime_file', 'sha256': preview['after_sha256'], 'bytes': len(raw)})
                     else:
+                        pending = self._pending_file_artifact(db, call['task_id'], tool_call_id)
+                        if pending is not None:
+                            db.execute("UPDATE runtime_artifacts SET status='failed' WHERE id=?", (pending['id'],))
                         self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
                             'tool_record_id': tool_call_id, 'reason': failure})
                 else:
