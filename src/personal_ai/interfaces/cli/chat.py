@@ -1831,6 +1831,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     fields.append(('后台服务', background.get('summary', '未知')))
                     if background.get('attention'):
                         fields.append(('后台待核对', '、'.join(row.get('name', '后台任务') for row in background['attention'])))
+                    recovery = call_api('/runtime/background/recovery')
+                    if recovery.get('count'):
+                        fields.append(('待处理事项', recovery.get('summary', '有事项需要核对')))
                 except _LOOKUP_ERRORS:
                     fields.append(('后台服务', '暂时无法查询'))
             elif tab == STORAGE_TAB:
@@ -2462,8 +2465,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
-                background_query = workspace_chat and not args and not input_images and re.search(
-                    r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒', prompt.strip())
+                background_query = workspace_chat and not input_images and re.search(
+                    r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip())
+                recovery_query = bool(background_query and re.search(
+                    r'提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip()))
                 background_restart = (workspace_chat and not args and not input_images
                                     and not re.search(r'不要|别|不用|无需|不必', prompt.strip())
                                     and re.search(r'(?:恢复|重新启动|重启)(?:一下)?(?:后台|后台任务|后台服务)', prompt.strip()))
@@ -2477,6 +2482,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             for name in targets:
                                 restarted.extend(call_api(f'/runtime/background/{name}/restart', method='POST').get('restarted', ()))
                             print(f'已重新启动 {len(restarted)} 项后台服务。'.translate(_TERMINAL_CONTROLS))
+                        elif recovery_query:
+                            report = call_api('/runtime/background/recovery')
+                            print(f"事项核对：{report.get('summary', '未知')}".translate(_TERMINAL_CONTROLS))
+                            for item in report.get('items', ()):
+                                title = item.get('title') or item.get('kind', '后台事项')
+                                status = item.get('status', '未知')
+                                message = item.get('message', '')
+                                suggestion = item.get('suggestion', '')
+                                print(f"  {item.get('kind', '后台事项')} · {status} · {title}".translate(_TERMINAL_CONTROLS))
+                                if message:
+                                    print(f"    {message}".translate(_TERMINAL_CONTROLS))
+                                if suggestion:
+                                    print(f"    建议：{suggestion}".translate(_TERMINAL_CONTROLS))
                         else:
                             report = call_api('/runtime/background')
                             print(f"后台状态：{report.get('summary', '未知')}".translate(_TERMINAL_CONTROLS))

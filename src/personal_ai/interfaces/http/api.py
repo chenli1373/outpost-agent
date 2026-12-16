@@ -2336,6 +2336,68 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'attention': [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
                               if row['status'] in {'paused', 'recovering', 'previously_interrupted', 'cancelled'}]}
 
+    @app.get('/runtime/background/recovery')
+    async def background_recovery():
+        """Return a read-only, user-facing summary of work that needs checking.
+
+        This endpoint deliberately does not retry work or resend notifications.  A
+        lost delivery receipt must remain an explicit user decision.
+        """
+        items = []
+        try:
+            if runtime_service is not None:
+                for task in runtime_service.background_tasks():
+                    action = task.get('pending_action')
+                    if action or task.get('recovered') or task.get('recovery_block_message'):
+                        title = task.get('title') or f"后台任务 #{task.get('id')}"
+                        hint = task.get('recovery_block_message') or {
+                            'recover': '上次运行中断，请先核对后继续',
+                            'confirm_tool': '等待确认工具操作',
+                            'approve_write': '等待确认写入',
+                            'authorize_tool': '等待授权工具操作',
+                        }.get(action, '需要核对任务状态')
+                        items.append({'kind': '后台任务', 'id': task.get('id'), 'status': action or 'recovered',
+                                      'title': title, 'message': hint,
+                                      'suggestion': f"打开任务 #{task.get('id')} 查看详情"})
+        except Exception:
+            items.append({'kind': '后台任务', 'status': 'unknown', 'title': '后台任务',
+                          'message': '任务状态暂时无法核对', 'suggestion': '稍后再查'})
+        try:
+            if calendar_tasks is not None:
+                for plan in calendar_tasks.list():
+                    latest = plan.get('latest') or {}
+                    status = latest.get('status')
+                    delivery = latest.get('delivery')
+                    if status in {'failed', 'missed', 'unknown', 'cancelled'} or delivery in {'failed', 'unknown'}:
+                        reason = latest.get('reason') or ('结果暂时无法确认' if status == 'unknown' else '本轮未完成')
+                        items.append({'kind': '定时任务', 'id': plan.get('id'), 'status': status or delivery or 'unknown',
+                                      'title': plan.get('spec', {}).get('title') or '定时任务', 'message': reason,
+                                      'suggestion': '查看定时任务历史，确认是否需要重新运行'})
+        except Exception:
+            items.append({'kind': '定时任务', 'status': 'unknown', 'title': '定时任务',
+                          'message': '定时任务状态暂时无法核对', 'suggestion': '稍后再查'})
+        try:
+            if clawbot is not None:
+                for delivery in clawbot.connector.outbound():
+                    items.append({'kind': '微信投递', 'id': delivery.get('task_id'),
+                                  'status': delivery.get('status', 'unknown'), 'title': '微信消息或结果',
+                                  'message': '已生成，但暂时无法确认手机是否收到',
+                                  'suggestion': '先核对手机，确认后再决定是否重发'})
+        except Exception:
+            items.append({'kind': '微信投递', 'status': 'unknown', 'title': '微信投递',
+                          'message': '微信投递状态暂时无法核对', 'suggestion': '稍后再查'})
+        attention = [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
+                     if row.get('status') in {'paused', 'recovering', 'previously_interrupted', 'cancelled'}]
+        for worker in attention:
+            items.append({'kind': '后台服务', 'status': worker.get('status', 'unknown'),
+                          'title': {'scheduler': '定时任务服务', 'wechat-poll': '微信接收',
+                                    'wechat-dispatch': '微信发送', 'wechat-documents': '微信文件处理'}.get(
+                                        worker.get('name'), '后台服务'),
+                          'message': worker.get('last_error') or '后台服务需要核对',
+                          'suggestion': '可输入“恢复后台服务”尝试恢复'})
+        return {'items': items, 'count': len(items),
+                'summary': '有事项需要核对' if items else '目前没有发现需要核对的事项'}
+
     @app.get('/runtime/sandbox')
     async def sandbox_status():
         return sandbox.status() if sandbox is not None else {'status': 'disabled'}
