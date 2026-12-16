@@ -1049,6 +1049,7 @@ def repair_text(detail, *, question=""):
             lines.append('重复验证 · ' + note)
         if detail['status'] != 'needs_review':
             lines.append('隔离测试 · ' + probe(replay)[1].removesuffix('实际任务仍需复验。'))
+            lines.append('说明 · 这是副本中的受控检查，不等于线上任务已经恢复。')
     elif plan:
         lines.append('没有隔离测试结果，无法确认原问题已解决。')
     if finished := latest.get('cli_replay_finished'):
