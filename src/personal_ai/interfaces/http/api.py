@@ -6516,8 +6516,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def check_installed_skill_holdouts(number: int, request: HoldoutPreview):
         return await asyncio.to_thread(package_comparisons.check_holdouts, number, request.cases)
 
+    def require_revision_project(number, project):
+        if project is None:  # 本机全局管理命令不限定项目
+            return
+        with store.session() as db:
+            row = db.execute("SELECT json_extract(inputs,'$.project_digest') FROM skill_package_candidates WHERE id=?",
+                             (number,)).fetchone()
+        if row is None:
+            raise HTTPException(404, '没有找到这项技能修订。')
+        if row[0] != project:
+            raise HTTPException(409, '这项修订属于另一个项目。请切换到所属项目。')
+
     @app.get('/skill-library/revisions/{number}/release-check')
-    async def installed_skill_release_check(number: int):
+    async def installed_skill_release_check(number: int, project: ObservationProject):
+        require_revision_project(number, project)
         return await asyncio.to_thread(package_comparisons.release_check, number)
 
     @app.get('/skill-library/revisions/{number}/publication-artifacts')
@@ -6540,7 +6552,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                        observation_project(project_key))
 
     @app.get('/skill-library/revisions/{number}')
-    async def installed_skill_revision(number: int):
+    async def installed_skill_revision(number: int, project: ObservationProject):
+        require_revision_project(number, project)
         with store.session() as db:
             holdouts = package_candidates.frozen_holdouts(db, number)
         frozen = ({'holdouts': {'digest': holdouts['digest'], 'case_count': len(holdouts['manifest']['cases'])}}

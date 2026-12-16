@@ -31,7 +31,7 @@ from . import http_error_detail
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
-from .rsi import plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
+from .rsi import revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -2330,10 +2330,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     print_error('原工作树目录不可用或不在当前仓库清单中。已打开会话历史。')
                     if session_id := task.get('session_id'):
                         print(f'要使用该会话的 Skill，请从原项目目录运行 runtime-chat --resume {session_id}。')
+                viewed_revisions, viewed_feedback, viewed_repairs, viewed_review = [], [], [], None
                 active_project = resolved_project
                 skill_task_id = task_id
                 available_skills = {}
                 next_skill_check = 0.0
+            scoped_revision = revision_api(call_api, active_project, unresolved=unresolved_project)
             while True:
                 check_watched_tasks()
                 open_latest, continue_latest = continue_latest, False
@@ -2425,7 +2427,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 previous_review, viewed_review = viewed_review, None
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
-                        viewed_revisions = show_rsi_panel(composer, call_api, repairs=viewed_repairs, project=active_project)
+                        viewed_revisions = show_rsi_panel(composer, scoped_revision, repairs=viewed_repairs, project=active_project)
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
@@ -2465,13 +2467,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if task:
                             print(call_api(f"/rsi/tasks/{task['id']}")['notice'].translate(_TERMINAL_CONTROLS))
                         elif len(previous_revisions) == 1 and '任务' not in prompt and '会话' not in prompt:
-                            detail = call_api('/skill-library/revisions/' + previous_revisions[0])
+                            detail = scoped_revision('/skill-library/revisions/' + previous_revisions[0])
                             viewed_revisions = previous_revisions
                             print(explanation_text(detail).translate(_TERMINAL_CONTROLS))
                         else:
                             print('请先打开要查看的任务会话，再问“这次改进怎么样了？”')
-                    except _LOOKUP_ERRORS:
-                        print_error('暂时无法查看这次改进，请核对当前会话。')
+                    except _LOOKUP_ERRORS as error:
+                        print_error('这项修订属于另一个项目。请切换到所属项目。' if isinstance(error, HTTPError) and error.code == 409
+                                    else '暂时无法查看这次改进，请核对当前会话。')
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed') and (change := plan_request(prompt, previous_revisions) or policy_request(prompt, previous_revisions) or change_request(
@@ -2483,12 +2486,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     try:
                         if change[0] == 'score':
                             from .blind_scoring import score_next
-                            print(score_next(active_project, previous_revisions, call_api, permission_menu,
+                            print(score_next(active_project, previous_revisions, scoped_revision, permission_menu,
                                              lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True), print))
                         else:
-                            print(manage_revision(change, active_project, previous_revisions, call_api, permission_menu))
+                            print(manage_revision(change, active_project, previous_revisions, scoped_revision, permission_menu))
                     except _LOOKUP_ERRORS as error:
                         if isinstance(error, HTTPError) and error.code in (404, 409):
+                            viewed_revisions = []
                             message = http_error_detail(error)
                             print_error((message if isinstance(message, str) else '修订状态已变化，请先核对进度。').translate(_TERMINAL_CONTROLS))
                         else:
@@ -2501,10 +2505,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if numbers := approval_request(prompt, previous_revisions):
                         viewed_revisions = numbers
                         try:
-                            print(review_skill_revision(numbers, active_project, call_api, permission_menu,
+                            print(review_skill_revision(numbers, active_project, scoped_revision, permission_menu,
                                   composer.ask_question if styled_chat else None,
                                   lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True)))
                         except _LOOKUP_ERRORS as error:
+                            viewed_revisions = []
                             detail = http_error_detail(error) if isinstance(error, HTTPError) and error.code == 409 else None
                             print_error((detail if isinstance(detail, str) else
                                          '暂时无法确认结果，请先查看修订进度，避免重复提交。').translate(_TERMINAL_CONTROLS))
@@ -2575,7 +2580,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print('请先查看一项技能修订，再准备材料。')
                             continue
                         try:
-                            print(collect(previous_revisions[0], active_project, call_api,
+                            print(collect(previous_revisions[0], active_project, scoped_revision,
                                   lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True), permission_menu))
                         except _LOOKUP_ERRORS:
                             print_error('未能确认材料状态，请先问“材料锁定了吗”，再决定是否重试。')
@@ -2591,11 +2596,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             continue
                         try:
                             if release_query(prompt):
-                                check = call_api('/skill-library/revisions/' + numbers[0] + '/release-check')
+                                check = scoped_revision('/skill-library/revisions/' + numbers[0] + '/release-check')
                                 viewed_revisions = numbers
                                 print(check['notice'].translate(_TERMINAL_CONTROLS))
                                 continue
-                            detail = call_api('/skill-library/revisions/' + numbers[0])
+                            detail = scoped_revision('/skill-library/revisions/' + numbers[0])
                             viewed_revisions = numbers
                             if holdout_query(prompt):
                                 answer = holdout_answer(detail, prompt)
@@ -2606,7 +2611,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 answer = version_answer(detail) if version_query(prompt) else explanation_text(detail)
                             print(answer.translate(_TERMINAL_CONTROLS))
                         except _LOOKUP_ERRORS as error:
-                            print_error('没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
+                            print_error('这项修订属于另一个项目。请切换到所属项目。' if isinstance(error, HTTPError) and error.code == 409
+                                        else '没有找到这项技能修订。' if isinstance(error, HTTPError) and error.code == 404
                                         else '暂时无法查看修改说明，请稍后重试。')
                         continue
                 if (workspace_chat and task and not input_images and answer_to is None and not queued_prompt

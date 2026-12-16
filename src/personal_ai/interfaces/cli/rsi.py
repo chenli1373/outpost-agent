@@ -6,6 +6,23 @@ from ...rsi.queries import progress_query as progress_query, status_followup, ta
 from ...rsi.versions import version_notice, version_answer
 
 
+def revision_api(call_api, project, *, unresolved=False):
+    """只为修订详情和发布核对附加项目，保留其他请求的原始参数。"""
+    from urllib.parse import urlencode
+    if not project and not unresolved:
+        return call_api
+    query = '?' + urlencode({'project_key': project})
+
+    def scoped(path, **kwargs):
+        if kwargs.get('method', 'GET') == 'GET' and re.fullmatch(r'/skill-library/revisions/[0-9]+(?:/release-check)?', path):
+            if unresolved:
+                from urllib.error import HTTPError
+                raise HTTPError(path, 409, '请先打开修订所属的项目。', {}, None)
+            path += query
+        return call_api(path, **kwargs)
+    return scoped
+
+
 def progress_text(data, pending):
     if not data['total']:
         return '目前没有等你确认的改进。' if pending else '这台设备上还没有自我优化记录。'
@@ -627,6 +644,7 @@ def experience_text(entries):
 
 def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
     from .status_panel import show_status_panel
+    from urllib.error import HTTPError
 
     from urllib.parse import urlencode
     week = call_api('/rsi/week?' + urlencode({'project_key':project})) if project else None
@@ -672,7 +690,12 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
                 repairs.append(number)
             return [(None, line, None) for line in lines]
         if kind == 'package':
-            lines = explanation_text(call_api('/skill-library/revisions/' + number)).splitlines()
+            try:
+                lines = explanation_text(call_api('/skill-library/revisions/' + number)).splitlines()
+            except HTTPError as error:
+                if error.code != 409:
+                    raise
+                return [(None, '请切换到这项修订所属的项目再查看。', None)]
             viewed[:] = [number]
             return [(None, '进度', item['message'])] + [(None, line, None) for line in lines]
         return [(None, item['label'], '#' + number), (None, '进度', item['message'])]
