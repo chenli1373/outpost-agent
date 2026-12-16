@@ -533,6 +533,26 @@ class PackageComparisons:
                                                          resumed_from=payload.get('resumed_from'))
             return result
 
+    def sample_outputs(self, number, evaluation, project_digest):
+        """仅按需读取当前修订已核实的普通样稿，不返回输入、工具记录或盲评身份。"""
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            _, inputs, _ = self.candidates._baseline(db, number)
+            if inputs['project_digest'] != project_digest:
+                raise StateConflict('请切换到这次修订所属的项目。')
+            if self.candidates.frozen_holdouts(db, number):
+                raise StateConflict('正式盲评只能查看匿名结果。')
+            result = self.assessments(number, db=db, include_metrics=True).get(str(evaluation))
+            if not (result and result['current_candidate'] and result.get('verified_review')
+                    and result.get('metrics') and not result.get('blind')):
+                raise StateConflict('还没有可核实的当前样稿，请重新查看修订进度。')
+            if not result.get('text_samples'):
+                raise StateConflict('这组样稿包含文件或记录不完整，无法展示两份文字回复。')
+            payload = json.loads(self.evaluations.read(db, evaluation)['payload'])
+            pairs = [{side: case['artifacts'][key] for key, side in case['mapping'].items()}
+                     for case in payload['cases']]
+            return {'evaluation': evaluation, 'pairs': pairs}
+
     def assessments(self, number, *, db=None, include_metrics=False):
         """汇总独立审查的合规变化，不代替返工评分或发布审批。"""
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -627,6 +647,11 @@ class PackageComparisons:
                                                      resumed_from=payload.get('resumed_from'))
                             if metrics := sample_metrics(payload, usage):
                                 assessment['metrics'] = metrics
+                                assessment['text_samples'] = all(
+                                    not (case.get('shell') or 'script_artifacts' in case or case.get('output_files'))
+                                    and isinstance(case.get('artifacts'), dict)
+                                    and all(isinstance(case['artifacts'].get(key), str) for key in ('a', 'b'))
+                                    for case in payload['cases'])
                                 assessment['verified_review'] = assessment['current_candidate'] and review_passed
                         evidence = semantic_reviews if assessment['current_candidate'] else ()
                         if 'metrics' in assessment:
@@ -1359,6 +1384,8 @@ def package_format_checks(payload, plan, *, bindings=None, semantic_reviews=()):
                     return {'status': 'not_checked', 'reason': 'script_delivery_markdown_unresolved'}
                 body = markdown[0]['text']
             else:
+                if not isinstance(case.get('artifacts'), dict) or not isinstance(case['artifacts'].get(label), str):
+                    return {'status': 'not_checked', 'reason': 'artifact_missing'}
                 body = case['artifacts'][label]
             findings[version] = layout_findings(body, scenario.get('sections'),
                                                section_checks=scenario.get('section_checks'),

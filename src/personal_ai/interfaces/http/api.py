@@ -6533,6 +6533,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return await asyncio.to_thread(package_comparisons.publish, number, request.evaluation_id,
                                        expected_policy_revision=request.expected_policy_revision, approval_digest=request.approval_digest)
 
+    @app.get('/skill-library/revisions/{number}/sample-outputs/{evaluation}')
+    async def sample_outputs(number: int, evaluation: int,
+                             project_key: str = Query(min_length=1, max_length=512, pattern=r'\S')):
+        return await asyncio.to_thread(package_comparisons.sample_outputs, number, evaluation,
+                                       observation_project(project_key))
+
     @app.get('/skill-library/revisions/{number}')
     async def installed_skill_revision(number: int):
         with store.session() as db:

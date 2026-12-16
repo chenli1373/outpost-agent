@@ -480,6 +480,14 @@ def comparison_text(detail):
     return lines
 
 
+def _text_samples(detail):
+    if detail.get('holdouts') or detail.get('rules_notice') or detail.get('practice_notice'):
+        return []
+    return [key for key, item in detail.get('comparison_assessments', {}).items()
+            if item.get('current_candidate') and item.get('verified_review') and item.get('text_samples')
+            and item.get('metrics') and not item.get('blind')]
+
+
 def explanation_text(detail):
     if notice := detail.get('rules_notice') or detail.get('practice_notice'):
         return f"技能修订 #{detail['id']} · {notice}"
@@ -543,6 +551,8 @@ def explanation_text(detail):
         left = max(0, budget['total_limit'] - budget['used'])
         lines.append(f"修订共可调用 {budget['total_limit']} 次，已用 {budget['used']} 次，剩余 {left} 次。对照和当日额度另计。")
     lines.extend(comparison_text(detail))
+    if len(_text_samples(detail)) == 1:
+        lines.append('想看两份实际回复，可以说“看看新旧样稿”。')
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
     if not note and execution.get('state') in ('queued', 'running'):
@@ -672,6 +682,9 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
 def plan_request(text, viewed):
     if not viewed:
         return None
+    if re.fullmatch(r'(?:请|帮我|我想)?(?:看|看看|查看|看一下|对比)(?:一下)?(?:两份|新旧|前后|修改前后|改前改后|优化前后)的?(?:样稿|原文|实际输出|回答|回复|结果)',
+                    re.sub(r'[\s，,]', '', text).rstrip('。！!？?')):
+        return 'outputs', None
     if re.fullmatch(r'(?:请|帮我)?(?:先)?(?:用(?:原任务|原题)(?:和|跟)(?:类似|相近)的?任务(?:试试|试一下|跑一遍)|'
                     r'(?:对比|比较|对照)(?:一下)?(?:新旧|两种)(?:做法|方法|方案)|(?:开始|试试|跑一次)样稿对照)吧?',
                     re.sub(r'[\s，,]', '', text).rstrip('。！!')):
@@ -820,6 +833,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '请先查看一项技能修订，再保存验收要求。'
     if action == 'score':
         return '请在电脑的项目对话里查看一项技能修订，再说“给盲评打分”。'
+    if action == 'outputs' and (not project or len(viewed) != 1):
+        return '请先在对应项目查看一项技能修订，再说“看看新旧样稿”。'
     if not project and action == 'blind':
         return '请先打开修订所属项目，查看一项技能修订，再说“开始盲评”。'
     if not project:
@@ -864,6 +879,22 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
+    if action == 'outputs':
+        from .blind_scoring import _clean
+        if info.get('holdouts'):
+            return '正式盲评只展示匿名结果。可以说“给盲评打分”，核对后也可以退出。'
+        if notice := info.get('rules_notice') or info.get('practice_notice'):
+            return notice
+        matches = _text_samples(info)
+        if len(matches) != 1:
+            return f'还没有可核实的当前样稿。可以说“查看技能修订{number}”核对进度。'
+        result = call_api(path + '/sample-outputs/' + matches[0] + '?' + urlencode({'project_key': project}))
+        lines = [f"样稿对照 #{matches[0]} · 仅查看，不会切换版本。"]
+        for index, pair in enumerate(result['pairs']):
+            lines.append(f'相近任务 {index}' if index else '原任务')
+            for side, label in [('baseline', '原方法'), ('candidate', '新方法')]:
+                lines.append(label + '  ' + _clean(pair[side]).replace('\n', '\n        '))
+        return '\n'.join(lines)
     if action in ('plan', 'verify', 'generate', 'resume', 'blind', 'sample'):
         if notice := info.get('rules_notice') or info.get('practice_notice'):
             return notice
