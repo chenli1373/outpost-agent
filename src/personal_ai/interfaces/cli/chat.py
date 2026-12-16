@@ -18,6 +18,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
+from ...application.intent import parse as parse_intent
 from ...application.desktop_documents import snapshot as document_snapshot
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
@@ -1233,9 +1234,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         names = list(dict.fromkeys(references))
         path = Path(names[0])
         question = _REFERENCE.sub('', prompt).strip()
+        interpreted = parse_intent(question)
         suffix = path.suffix.lower()
         if (allow_upload and workspace_chat and len(names) == 1 and suffix in documents.FORMATS
                 and model.get('configuration') and 0 < len(question) <= 4000
+                and not interpreted.local_only
                 and not documents.PRIVATE.search(str(path) + question)):
             purpose = documents.route(suffix, question)
             explicit = re.search('deepseek|云端|图文解析', question, re.I)

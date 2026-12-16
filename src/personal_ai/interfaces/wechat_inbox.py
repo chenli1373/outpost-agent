@@ -54,7 +54,9 @@ def batch_notice(connector, db, item, original):
 def document_job(text):
     # 收到单个文档后，用户往往直接描述想知道的内容，不必先学习固定命令。
     # 这里仅识别“确实在交办”的自然语言，具体走云端阅读还是本机办公由模型判断。
-    if re.search(r'不要|别再|先别|不用|不需要|暂不|禁止|不想', text):
+    from ..application.intent import parse as parse_intent
+    intent = parse_intent(text)
+    if intent.action != 'work':
         return False
     return len(text) <= 400 and re.search(
         r'算一下|统计|重算|清洗|去重|求和|平均|拆分|旋转|改成|改一下|修改|做成|转成|另存|'

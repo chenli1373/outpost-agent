@@ -4,6 +4,8 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 import re
 
+from .intent import parse as parse_intent
+
 
 _ACTION = re.compile(r'总结下|总结|概括|归纳|提重点|划重点|提个要点|整理|提炼|提取|分析|汇总|合并|翻译|对比|比较|比对|比一比|比一下|看看.{0,6}差别|核对|转换|生成|写成|导出|找出.{0,8}(?:问题|风险)|按.{0,12}(?:任务单|要求|步骤|说明).*做')
 _PROGRESS = re.compile(
@@ -32,7 +34,10 @@ def pending_material(item):
 
 
 def action(text):
-    if re.search(r'不要|别再|不用再|不想|不需要', text):
+    # 保留收件箱已有的细粒度历史匹配。共享结果只在确实识别出限制时
+    # 改变入口判断，避免把“帮我处理一下”这类需要继续追问的说法直接执行。
+    if re.match(r'\s*(?:先别|不要|别|不用|不需要|禁止|不准)', text) and not re.search(
+            r'(?:然后|但是|不过|只要|改为|告诉我|算一下|统计|总数)', text):
         return 'show'
     if _HOLD.search(text):
         return 'hold'
@@ -40,8 +45,9 @@ def action(text):
         return 'history'
     if re.search(r'总结好了吗|总结了吗|处理完了吗|处理了吗|处理过吗|结果(?:在哪|呢|怎么样)|处理结果|历史记录|做过什么|还在吗|还没处理|放哪了|生成的.{0,10}在哪', text):
         return 'history'
-    if re.search(r'别|不要|不用|暂不|先不|不想|是否|能否自动|怎么(?:实现|开发)', text):
-        return 'show'
+    interpreted = parse_intent(text)
+    if interpreted.prohibitions or interpreted.output_exclusions:
+        return interpreted.action
     return 'work' if _ACTION.search(text) else 'show'
 
 
