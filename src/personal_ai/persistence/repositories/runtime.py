@@ -248,7 +248,24 @@ class RuntimeStore:
                     format TEXT NOT NULL,
                     version INTEGER NOT NULL DEFAULT 1,
                     content_ref TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ready',
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runtime_delivery_attempts (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
+                    artifact_id INTEGER NOT NULL REFERENCES runtime_artifacts(id),
+                    channel TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    request_digest TEXT,
+                    external_receipt TEXT,
+                    error_category TEXT,
+                    retry_allowed INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    UNIQUE(channel, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS runtime_artifact_notes (
                     id INTEGER PRIMARY KEY,
@@ -315,6 +332,7 @@ class RuntimeStore:
                 CREATE INDEX IF NOT EXISTS runtime_model_call_task ON runtime_model_calls(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_tool_call_task ON runtime_tool_calls(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_artifact_task ON runtime_artifacts(task_id, id);
+                CREATE INDEX IF NOT EXISTS runtime_delivery_task ON runtime_delivery_attempts(task_id, id);
             ''')
             db.execute('BEGIN IMMEDIATE')
             reply_review_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_reply_reviews)')}
@@ -426,6 +444,8 @@ class RuntimeStore:
             artifact_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_artifacts)')}
             if 'skill_version' not in artifact_columns:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN skill_version TEXT')
+            if 'status' not in artifact_columns:
+                db.execute("ALTER TABLE runtime_artifacts ADD COLUMN status TEXT NOT NULL DEFAULT 'ready'")
             if 'loaded_skills' not in artifact_columns:
                 db.execute("ALTER TABLE runtime_artifacts ADD COLUMN loaded_skills TEXT NOT NULL DEFAULT '[]'")
                 for row in db.execute("""SELECT a.id,a.task_id,a.session_id,m.id AS message_id
@@ -1861,26 +1881,76 @@ class RuntimeStore:
                                  WHERE task_id=? AND tool=? AND arguments_digest=? AND status='unknown'
                                  LIMIT 1''', (task_id, call.name, self.arguments_digest(call.arguments))).fetchone() is not None
 
-    def record_artifact(self, task_id, session_id, *, kind, format, content_ref, version=1):
+    def record_artifact(self, task_id, session_id, *, kind, format, content_ref, version=1, status='ready'):
         if not kind or not format or not content_ref or version < 1:
             raise ValueError('Artifact kind, format, content reference and version are required')
+        if status not in {'building', 'ready', 'accepted', 'superseded', 'failed'}:
+            raise ValueError(f'未知的产物状态：{status}')
         with self.store.session() as db:
-            return self._record_artifact(db, task_id, session_id, kind, format, content_ref, version, _now())
+            return self._record_artifact(db, task_id, session_id, kind, format, content_ref, version, _now(), status)
+
+    def record_delivery(self, task_id, artifact_id, *, channel, target='', idempotency_key,
+                        status='pending', request_digest=None, retry_allowed=False):
+        """Create one delivery attempt without replacing an earlier attempt."""
+        if status not in {'pending', 'sending', 'sent', 'failed', 'unknown', 'not_delivered', 'cancelled'}:
+            raise ValueError(f'未知的交付状态：{status}')
+        if not channel or not idempotency_key:
+            raise ValueError('交付渠道和幂等键不能为空')
+        with self.store.session() as db:
+            row = db.execute('''SELECT id,task_id,artifact_id,channel,target,idempotency_key,status,
+                                       request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at
+                                FROM runtime_delivery_attempts WHERE channel=? AND idempotency_key=?''',
+                             (channel, idempotency_key)).fetchone()
+            if row is not None:
+                return dict(row)
+            if not db.execute('SELECT 1 FROM runtime_artifacts WHERE id=? AND task_id=?',
+                              (artifact_id, task_id)).fetchone():
+                raise KeyError((task_id, artifact_id))
+            now = _now()
+            row = db.execute('''INSERT INTO runtime_delivery_attempts(
+                    task_id,artifact_id,channel,target,idempotency_key,status,request_digest,retry_allowed,started_at)
+                    VALUES (?,?,?,?,?,?,?,?,?) RETURNING id,task_id,artifact_id,channel,target,idempotency_key,status,
+                    request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at''',
+                             (task_id, artifact_id, channel, target, idempotency_key, status, request_digest,
+                              int(retry_allowed), now)).fetchone()
+            return dict(row)
+
+    def finish_delivery(self, delivery_id, status, *, external_receipt=None, error_category=None,
+                        retry_allowed=False):
+        if status not in {'sent', 'failed', 'unknown', 'not_delivered', 'cancelled'}:
+            raise ValueError(f'交付完成状态无效：{status}')
+        with self.store.session() as db:
+            row = db.execute('''UPDATE runtime_delivery_attempts
+                SET status=?,external_receipt=?,error_category=?,retry_allowed=?,finished_at=?
+                WHERE id=? RETURNING id,task_id,artifact_id,channel,target,idempotency_key,status,
+                request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at''',
+                             (status, external_receipt, error_category, int(retry_allowed), _now(), delivery_id)).fetchone()
+            if row is None:
+                raise KeyError(delivery_id)
+            return dict(row)
+
+    def deliveries(self, task_id, *, artifact_id=None):
+        with self.store.session() as db:
+            rows = db.execute('''SELECT id,task_id,artifact_id,channel,target,idempotency_key,status,
+                    request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at
+                FROM runtime_delivery_attempts WHERE task_id=?
+                AND (? IS NULL OR artifact_id=?) ORDER BY id''', (task_id, artifact_id, artifact_id))
+            return [dict(row) | {'retry_allowed': bool(row['retry_allowed'])} for row in rows]
 
     @staticmethod
-    def _record_artifact(db, task_id, session_id, kind, format, content_ref, version, now):
+    def _record_artifact(db, task_id, session_id, kind, format, content_ref, version, now, status='ready'):
         attempt = db.execute('''SELECT a.id,a.skill_version FROM runtime_sessions s
                                JOIN runtime_attempts a ON a.id=s.attempt_id AND a.task_id=s.task_id
                                WHERE s.id=? AND s.task_id=?''', (session_id, task_id)).fetchone()
         if attempt is None:
             raise KeyError((task_id, session_id))
         row = db.execute('''INSERT INTO runtime_artifacts(
-                                    task_id,session_id,skill_version,loaded_skills,kind,format,version,content_ref,created_at)
-                                VALUES (?,?,?,?,?,?,?,?,?) RETURNING id,task_id,session_id,skill_version,loaded_skills,
-                                    kind,format,version,content_ref,created_at''',
+                                    task_id,session_id,skill_version,loaded_skills,kind,format,version,content_ref,status,created_at)
+                                VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id,task_id,session_id,skill_version,loaded_skills,
+                                    kind,format,version,content_ref,status,created_at''',
                          (task_id, session_id, attempt['skill_version'],
                           json.dumps(RuntimeStore._loaded_skills(db, task_id, session_id=session_id)),
-                          kind, format, version, content_ref, now)).fetchone()
+                          kind, format, version, content_ref, status, now)).fetchone()
         return RuntimeStore._artifact_row(row) | {'attempt_id': attempt['id']}
 
     @staticmethod
@@ -1896,6 +1966,12 @@ class RuntimeStore:
                                     (session_id, text, now)).fetchone()[0]
             artifact = self._record_artifact(db, task_id, session_id, 'runtime_response', 'text/plain',
                                              f'runtime-message://{message_id}', 1, now)
+            db.execute('''INSERT INTO runtime_delivery_attempts(
+                    task_id,artifact_id,channel,target,idempotency_key,status,request_digest,
+                    retry_allowed,started_at,finished_at)
+                VALUES (?,?,?,?,?,'sent',?,?,?,?)''',
+                       (task_id, artifact['id'], 'local', 'runtime-message',
+                        f'runtime-message:{message_id}', sha256(text.encode()).hexdigest(), 0, now, now))
             db.execute('''UPDATE runtime_file_revisions SET result=? WHERE result IS NULL AND input_id=(
                 SELECT max(id) FROM runtime_messages WHERE session_id=? AND role='user')''', (artifact['id'], session_id))
             self._event(db, task_id, session_id, 'model_turn', turn_detail)
@@ -1943,6 +2019,34 @@ class RuntimeStore:
                    (self.store.next_observation_id(db), scope, task_type, project_digest, task_id, artifact['id'],
                     sha256(initial.encode()).hexdigest(),
                     sha256(text.encode()).hexdigest(), artifact['skill_version'], json.dumps(evidence)))
+
+    def set_artifact_status(self, task_id, artifact_id, status):
+        if status not in {'building', 'ready', 'accepted', 'superseded', 'failed'}:
+            raise ValueError(f'未知的产物状态：{status}')
+        with self.store.session() as db:
+            row = db.execute("UPDATE runtime_artifacts SET status=? WHERE task_id=? AND id=? RETURNING id,task_id,status",
+                             (status, task_id, artifact_id)).fetchone()
+            if row is None:
+                raise KeyError((task_id, artifact_id))
+            return dict(row)
+
+    def delivery_summary(self, task_id):
+        status_text = {
+            'pending': '等待发送', 'sending': '正在发送', 'sent': '已发送',
+            'failed': '发送失败', 'unknown': '暂时无法确认是否送达',
+            'not_delivered': '未发送', 'cancelled': '已取消',
+        }
+        with self.store.session() as db:
+            rows = db.execute("""SELECT d.*,a.kind,a.format,a.version,a.content_ref,a.status AS artifact_status
+                FROM runtime_delivery_attempts d JOIN runtime_artifacts a ON a.id=d.artifact_id
+                WHERE d.task_id=? ORDER BY d.id""", (task_id,)).fetchall()
+            result=[]
+            for row in rows:
+                item=dict(row)
+                item['status_text']=status_text.get(item['status'], '状态待核实')
+                item['channel_text']={'local':'本机','wechat':'微信','desktop':'桌面通知'}.get(item['channel'], item['channel'])
+                result.append(item)
+            return result
 
     def artifacts(self, task_id):
         with self.store.session() as db:
@@ -2316,6 +2420,8 @@ class RuntimeStore:
                         or artifact['session_status'] != 'completed'):
                     raise StateConflict('仅可接受已完成交互任务的回复产物')
                 self._event(db, task_id, artifact['session_id'], 'artifact_accepted', decision)
+                db.execute("UPDATE runtime_artifacts SET status='accepted' WHERE id=? AND task_id=?",
+                           (artifact_id, task_id))
                 observation = db.execute('''SELECT scope,project_key FROM skill_observations
                     WHERE runtime_task_id=? AND runtime_artifact_id=? AND expires_at>datetime('now')''',
                                          (task_id, artifact_id)).fetchone()
@@ -3495,7 +3601,7 @@ class RuntimeStore:
                                       'runtime_script_workspaces', 'runtime_script_environments')),
             ('message_id', messages, ('runtime_hook_context_files',)),
             ('session_id', sessions, ('runtime_output_continuations', 'runtime_context_views')),
-            ('task_id', tasks, ('runtime_context_checkpoints', 'runtime_events', 'runtime_artifacts',
+            ('task_id', tasks, ('runtime_delivery_attempts', 'runtime_context_checkpoints', 'runtime_events', 'runtime_artifacts',
                                'runtime_tool_calls', 'runtime_model_calls', 'runtime_task_classifications',
                                'runtime_permissions', 'runtime_script_runtime_bindings', 'runtime_history_index',
                                'runtime_project_read_roots', 'runtime_project_schedules', 'runtime_project_sessions')),

@@ -2041,7 +2041,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if event['status'] == 'completed' and not task['notify_completion']:
                         return
                     if runtime_store.claim_desktop_outcome(task['id'], event['session_id'], event['status']):
-                        desktop_notifications.finished(event)
+                        artifact = runtime_store.artifacts(task['id'])[-1:]
+                        delivery = None
+                        if artifact:
+                            delivery = runtime_store.record_delivery(
+                                task['id'], artifact[0]['id'], channel='desktop', target='desktop',
+                                idempotency_key=f'desktop:{task["id"]}:{event["session_id"]}:{event["status"]}',
+                                status='sending')
+                        try:
+                            desktop_notifications.finished(event)
+                        except Exception as error:
+                            if delivery:
+                                runtime_store.finish_delivery(delivery['id'], 'unknown',
+                                                               error_category=type(error).__name__, retry_allowed=True)
+                            raise
+                        else:
+                            if delivery:
+                                runtime_store.finish_delivery(delivery['id'], 'sent')
 
                 def check_runtime_dependencies(item, *, task_id=None, selected_model=None):
                     required = set(item['dependencies']['capabilities'])
@@ -2560,6 +2576,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.get('/runtime/tasks')
         async def list_runtime_background():
             return runtime_service.background_tasks()
+
+        @app.get('/runtime/tasks/{task_id}/delivery-attempts')
+        async def list_runtime_delivery_attempts(task_id: int, artifact_id: int | None = Query(default=None, gt=0)):
+            return runtime_service.runtime.deliveries(task_id, artifact_id=artifact_id)
+
+        @app.get('/runtime/tasks/{task_id}/delivery-summary')
+        async def runtime_delivery_summary(task_id: int):
+            return runtime_service.runtime.delivery_summary(task_id)
 
         @app.get('/runtime/mcp')
         async def list_runtime_mcp():

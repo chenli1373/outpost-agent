@@ -1488,6 +1488,16 @@ class WeChatConnector:
             queue_key = task_id if task_id is not None else item['selection']
             if queue_key in blocked:
                 continue
+            if task_id is not None and re.search(r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', item['text'].strip()):
+                summary = self.runtime.delivery_summary(task_id)
+                if summary:
+                    message = '；'.join(f"{row['channel_text']}：{row['status_text']}" for row in summary[-5:])
+                else:
+                    message = '当前还没有可核对的外部发送记录。结果仍保存在本机。'
+                with self.store.session() as db:
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                receipts.append(WeChatReceipt(item['source_id'], 'notice'))
+                continue
 
             def record(db, task, session, message):
                 self._record_input(item, db, task, session, message)
@@ -1571,6 +1581,13 @@ class WeChatConnector:
                         text = f"任务 #{row['task_id']} · {detail}。请在电脑端查看详情。"
                 provider_id = None
                 status = 'unknown'
+                unified_delivery = None
+                if row['task_id'] is not None:
+                    artifacts = self.runtime.artifacts(row['task_id'])
+                    artifact = artifacts[-1] if artifacts else None
+                    unified_delivery = self._unified_delivery_start(
+                        row['task_id'], artifact['id'] if artifact else None,
+                        target=row['chat_id'], idempotency_key=client_id)
                 try:
                     sender = self.transport.send_text
                     details = {}
@@ -1599,6 +1616,10 @@ class WeChatConnector:
                     # The remote side may have accepted the text even if the response was lost.
                     pass
                 finally:
+                    self._unified_delivery_finish(
+                        unified_delivery['id'] if unified_delivery else None, status,
+                        provider_id=provider_id,
+                        error_category='send_rejected' if status == 'failed' else 'delivery_unknown' if status == 'unknown' else None)
                     with self.store.session() as db:
                         if kind == 'queue':
                             db.execute('UPDATE wechat_private_inputs SET queue_notice=? WHERE id=?', (status, row['id']))
@@ -1625,6 +1646,8 @@ class WeChatConnector:
                         f"{excerpt[:_REPORT_EXCERPT_LENGTH]}{'…' if len(excerpt) > _REPORT_EXCERPT_LENGTH else ''}\n\n"
                         f"回复「把简报 #{artifact_id} 全文发给我」可获取文件。")
                 status = 'unknown'
+                unified_delivery = self._unified_delivery_start(
+                    report['task_id'], artifact_id, target=report['chat_id'], idempotency_key=client_id)
                 try:
                     await self.transport.send_text(report['chat_id'], text, context_token=report['context_token'],
                                                    idempotency_key=client_id)
@@ -1638,10 +1661,33 @@ class WeChatConnector:
                     # The provider may already have accepted the send.
                     pass
                 finally:
+                    self._unified_delivery_finish(
+                        unified_delivery['id'] if unified_delivery else None, status,
+                        error_category='send_rejected' if status == 'failed' else 'delivery_unknown' if status == 'unknown' else None)
                     with self.store.session() as db:
                         db.execute('UPDATE wechat_report_deliveries SET status=? WHERE artifact_id=?',
                                    (status, artifact_id))
             return count
+
+    def _unified_delivery_start(self, task_id, artifact_id, *, target, idempotency_key):
+        if task_id is None or artifact_id is None:
+            return None
+        try:
+            return self.runtime.record_delivery(task_id, artifact_id, channel='wechat', target=target,
+                                                idempotency_key=idempotency_key, status='sending')
+        except (KeyError, ValueError):
+            return None
+
+    def _unified_delivery_finish(self, delivery_id, status, *, provider_id=None, error_category=None):
+        if delivery_id is None:
+            return
+        try:
+            self.runtime.finish_delivery(delivery_id, status, external_receipt=provider_id,
+                                         error_category=error_category,
+                                         retry_allowed=status in {'failed', 'unknown'})
+        except (KeyError, ValueError):
+            # 渠道专用账本仍然是发送事实的后备记录。
+            return
 
     def typing_input(self, generation):
         awaiting = {request['task_id'] for request in self.service.pending_web_requests()}

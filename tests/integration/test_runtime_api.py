@@ -1525,6 +1525,11 @@ def test_runtime_failed_classification_is_not_automatically_dispatched_again(tmp
         while database.automatic_usage()['used'] == 0 and monotonic() < deadline:
             sleep(0.02)
         assert database.automatic_usage()['used'] == 1
+        info = client.get('/skills/learning-status', params={'project_key': '项目甲'}).raise_for_status().json()
+        assert info['classification_stop'] == 'invalid_model_output'
+        assert 'classification_stop' not in client.get('/skills/learning-status', params={'project_key': '项目乙'}).json()
+        assert [e['detail'] for e in runtime.events(task) if e['type']=='runtime_classification_stopped'] == [
+            {'error_code': 'invalid_model_output', 'automatic': True}]
     assert RuntimeStore(database).claim_classification([inbox]) is None
     with TestClient(app(), headers=AUTH) as client:
         assert client.get('/attention').json() == []
@@ -5136,3 +5141,16 @@ def test_session_picker_includes_all_visible_sessions_with_directory_metadata(tm
         grouped = client.get('/runtime/sessions?picker=true', headers=AUTH).raise_for_status().json()
         assert {item['session_id']: item['directory'] for item in grouped} == visible
         assert all(item['updated_at'] for item in grouped)
+
+
+def test_delivery_summary_endpoint(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, _ = runtime.create_submission('目标', '问题', system_messages=lambda _: ())
+    service = RuntimeService(runtime, lambda: None)
+    app = create_app(tmp_path, inbox, 'token', runtime_service=service)
+    with TestClient(app, headers={'Authorization': 'Bearer token'}) as client:
+        result = client.get(f'/runtime/tasks/{task_id}/delivery-summary')
+        assert result.status_code == 200
+        assert result.json() == []

@@ -2468,6 +2468,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
+                delivery_query = workspace_chat and not input_images and re.search(
+                    r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', prompt.strip())
                 background_query = workspace_chat and not input_images and re.search(
                     r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip())
                 recovery_query = bool(background_query and re.search(
@@ -2475,9 +2477,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 background_restart = (workspace_chat and not args and not input_images
                                     and not re.search(r'不要|别|不用|无需|不必', prompt.strip())
                                     and re.search(r'(?:恢复|重新启动|重启)(?:一下)?(?:后台|后台任务|后台服务)', prompt.strip()))
-                if background_query or background_restart:
+                if delivery_query or background_query or background_restart:
                     try:
-                        if background_restart:
+                        if delivery_query and task is not None:
+                            report = call_api(f"/runtime/tasks/{task['id']}/delivery-summary")
+                            if not report:
+                                print('当前任务还没有记录可核对的外部发送。结果已经保存在本机。'.translate(_TERMINAL_CONTROLS))
+                            else:
+                                for item in report:
+                                    print(f"{item.get('channel_text', item.get('channel', '渠道'))} · {item.get('status_text', item.get('status', '状态待核实'))}".translate(_TERMINAL_CONTROLS))
+                        elif background_restart:
                             report = call_api('/runtime/background')
                             targets = [row['name'] for row in report.get('workers', ())
                                        if row.get('status') in {'paused', 'cancelled', 'previously_interrupted'}]

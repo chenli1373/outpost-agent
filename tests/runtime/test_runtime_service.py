@@ -3411,3 +3411,41 @@ def test_legacy_web_interrupt_can_continue_only_without_unconfirmed_writes(tmp_p
         assert [m.content for m in runtime.messages(session) if m.role == 'user'] == ['读网页', '继续']
 
     asyncio.run(run())
+
+
+def test_completed_reply_records_local_delivery_attempt(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    artifact = store.complete_reply(task_id, session_id, '结果', turn_detail={'stop_reason': 'stop'})
+    attempts = store.deliveries(task_id, artifact_id=artifact['id'])
+    assert len(attempts) == 1
+    assert attempts[0]['channel'] == 'local'
+    assert attempts[0]['status'] == 'sent'
+    assert attempts[0]['idempotency_key'] == f"runtime-message:{artifact['content_ref'].rsplit('//', 1)[1]}"
+
+
+def test_artifact_lifecycle_and_delivery_summary(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    artifact = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                     content_ref='file:///tmp/result.txt', status='building')
+    assert artifact['status'] == 'building'
+    store.set_artifact_status(task_id, artifact['id'], 'ready')
+    attempt = store.record_delivery(task_id, artifact['id'], channel='wechat', target='user',
+                                    idempotency_key='test-wechat-1', status='sending')
+    store.finish_delivery(attempt['id'], 'unknown', error_category='connection_lost', retry_allowed=True)
+    summary = store.delivery_summary(task_id)
+    assert summary[0]['channel_text'] == '微信'
+    assert summary[0]['status_text'] == '暂时无法确认是否送达'
+    assert summary[0]['artifact_status'] == 'ready'
+
+
+def test_accept_artifact_updates_lifecycle_status(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    artifact = store.complete_reply(task_id, session_id, '结果', turn_detail={'stop_reason': 'stop'})
+    with store.store.session() as db:
+        db.execute('UPDATE runtime_tasks SET status=\'completed\' WHERE id=?', (task_id,))
+        db.execute('UPDATE runtime_sessions SET status=\'completed\' WHERE id=?', (session_id,))
+    store.accept_artifact(task_id, artifact['id'])
+    assert store.artifacts(task_id)[0]['status'] == 'accepted'

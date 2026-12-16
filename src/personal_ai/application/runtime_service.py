@@ -1371,6 +1371,9 @@ class RuntimeService:
                         office = bool(environment and environment.get('office_image'))
                     output = export_runtime_artifact(artifact, destination, office=office)
                 self.runtime.record_project_archive(task_id, item['id'], str(output))
+                self.runtime.record_delivery(task_id, item['id'], channel='local', target=str(output),
+                                              idempotency_key=f'local-file:{item["id"]}:{sha256(str(output).encode()).hexdigest()}',
+                                              status='sent', request_digest=sha256(str(output).encode()).hexdigest())
                 latest[str(output)] = item['id']
             except (OSError, ValueError, KeyError) as error:
                 if output is not None:
@@ -2544,6 +2547,8 @@ class RuntimeService:
 
     def status(self, task_id, *, after=None):
         task = self.runtime.task(task_id)
+        task['delivery_attempts'] = self.runtime.deliveries(task_id)
+        task['delivery_summary'] = self.runtime.delivery_summary(task_id)
         if task['status'] == 'failed':
             with self.runtime.store.session() as db:
                 row = db.execute('''SELECT detail FROM runtime_events WHERE task_id=? AND type='document_failed'
