@@ -515,7 +515,10 @@ def explanation_text(detail):
         lines.append('可以说“保存这些验收要求”，下次在这个项目改进技能时使用。')
     elif detail.get('checks_saved'):
         lines.append('已保存补充验收要求，下一次在此项目改进技能时使用。')
-    if (detail.get('execution') or {}).get('state') == 'planned' and detail.get('status') == 'planned':
+    execution = detail.get('execution') or {}
+    if execution.get('state') == 'revoked' and not detail.get('published'):
+        lines.append('这次修订已暂停。已保存的进度会保留，不会自动继续。')
+    if execution.get('state') in ('planned', 'revoked') and detail.get('status') == 'planned' and not detail.get('candidate_started'):
         lines.append('验证计划已保存，尚未生成草稿。')
         for case in (detail.get('validation_plan') or {}).get('validation_cases', []):
             lines.append('  • ' + ' '.join(case['condition'].split()))
@@ -533,7 +536,6 @@ def explanation_text(detail):
         for finding in detail['review'].get('findings', ()):
             if isinstance(finding, str):
                 lines.append('  审查意见 · ' + ' '.join(finding.translate(TERMINAL_CONTROLS).split()))
-    execution = detail.get('execution') or {}
     from ...domain.skill_repair import REPEATED_REGRESSION
     if execution.get('state') == 'queued' and execution.get('error') == 'foreground_pending':
         lines.append('先处理你正在做的任务，空闲后会自动继续这次改进。你不用重新提交。')
@@ -555,7 +557,7 @@ def explanation_text(detail):
         lines.append('想看两份实际回复，可以说“看看新旧样稿”。')
     lines.extend(revision_usage_text(detail.get('usage', {})))
     note = detail.get('reflection')
-    if not note and execution.get('state') in ('queued', 'running'):
+    if not note and execution.get('state') in ('queued', 'running', 'planned', 'revoked'):
         return '\n'.join(lines)
     if not note:
         return '\n'.join(lines) + '\n这次没有保存修改说明，无法从记录确认修改原因。'
@@ -915,6 +917,8 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '已保存。下次改进这项技能时，会在这个项目里一并检查。'
     if action in ('blind', 'sample'):
         return start_comparison(number, project, info, scope, call_api, choose, sample=action == 'sample')
+    if action == 'resume' and (info.get('execution') or {}).get('state') == 'revoked' and info['execution'].get('generation_digest'):
+        action = 'generate'
     if action == 'resume':
         control = info.get('execution') or {}
         if not control.get('resume_digest') or not info.get('revision_model'):
@@ -990,7 +994,14 @@ def manage_revision(request, project, viewed, call_api, choose):
         details.append('只制定检查标准，不生成草稿、不评测、不发布。' if planning else
                        '按已保存计划生成并独立审查草稿，不启用新版本。' if generating else
                        '只生成和审查草稿，不运行实际任务对照，不启用新版本。')
-        if choose(title, ['只保留建议', operation], details=tuple(details)) != 1:
+        paused = generating and execution.get('state') == 'revoked'
+        if paused:
+            from .blind_scoring import _clean
+            details.extend('检查要求 · ' + ' '.join(_clean(case['condition']).split())
+                           for case in info['validation_plan']['validation_cases'])
+        if choose(title, ['保持暂停' if paused else '只保留建议', operation], details=tuple(details)) != 1:
+            if paused:
+                return '已保持暂停。'
             return '已保留建议，未启动修订。'
         body = {'allow_model_revision': True, 'call_limit': limit}
         if planning:

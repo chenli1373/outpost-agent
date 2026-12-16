@@ -2476,6 +2476,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
                         and (task is None or task['status'] == 'completed') and (change := plan_request(prompt, previous_revisions) or policy_request(prompt, previous_revisions) or change_request(
                             prompt, revision_context=bool(previous_revisions)))):
+                    if change[0] in ('stop', 'resume') and (change[1] or len(previous_revisions) == 1):
+                        viewed_revisions = [change[1]] if change[1] else previous_revisions
                     if change[0] in ('policy', 'ask', 'auto', 'record', 'plan', 'blind', 'sample', 'outputs', 'score', 'checks'):
                         viewed_revisions = previous_revisions
                     try:

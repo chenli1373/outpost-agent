@@ -1470,7 +1470,7 @@ class PackageCandidates:
         return [self.status(number) for number in numbers]
 
     def _generation_digest(self, db, number, control):
-        if (not control or control['state'] != 'planned' or not control['authorized']
+        if (not control or (control['state'], control['authorized']) not in (('planned', 1), ('revoked', 0))
                 or not control['plan_only'] or control['error']):
             return None
         row = db.execute('SELECT inputs,candidate_digest FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
@@ -1521,7 +1521,7 @@ class PackageCandidates:
             if resume_digest is not None:
                 expected = None
                 if row and not first_run_only:
-                    if row['state'] == 'planned' and not plan_only:
+                    if row['state'] in ('planned', 'revoked') and not plan_only:
                         expected = self._generation_digest(db, number, row)
                     elif bool(row['plan_only']) == plan_only:
                         expected = self._resume_digest(db, number, row)
