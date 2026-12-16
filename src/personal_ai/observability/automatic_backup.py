@@ -137,9 +137,11 @@ def run_due(state, today=None):
             return 'failed'
 
 
-async def monitor(state, busy, wake, stop):
+async def monitor(state, busy, wake, stop, heartbeat=None):
     delay = 60
     while not stop.is_set():
+        if heartbeat is not None:
+            heartbeat()
         try:
             await asyncio.wait_for(wake.wait(), timeout=delay)
         except TimeoutError:

@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
 from ...application.desktop_documents import Upload
+from ...application.background_tasks import BackgroundSupervisor
 from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
@@ -895,6 +896,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     intake_pause_generation = dict.fromkeys(workflows, 0)
     clawbot = None
     calendar_tasks = None
+    background_supervisor = None
 
     async def run_exclusive(job, *args):
         async with auxiliary:
@@ -1752,6 +1754,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         next_rsi_summary = 0
         proactive_defer_pending = False
         while True:
+            if background_supervisor is not None:
+                background_supervisor.heartbeat('scheduler')
             proactive_clock_ready = True
             try:
                 observe_proactive_tick()
@@ -1970,7 +1974,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks
+        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks, background_supervisor
         with (state / 'service.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2199,6 +2203,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 async def dispatch_wechat():
                     while True:
+                        background_supervisor.heartbeat('wechat-dispatch')
                         if clawbot.status == 'connected':
                             await clawbot.connector.process_pending()
                             await clawbot.connector.sync_replies()
@@ -2206,39 +2211,53 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 async def dispatch_wechat_proactive():
                     while True:
+                        background_supervisor.heartbeat('wechat-proactive')
                         if clawbot.status == 'connected':
                             await clawbot.connector.process_proactive()
                         await asyncio.sleep(0.5)
 
                 async def dispatch_wechat_documents():
                     while True:
+                        background_supervisor.heartbeat('wechat-documents')
                         if clawbot.status == 'connected':
                             await clawbot.connector.process_document()
                         await asyncio.sleep(0.5)
 
-                wechat_jobs = [asyncio.create_task(clawbot.poll_forever()), asyncio.create_task(dispatch_wechat()),
-                               asyncio.create_task(clawbot.typing_forever()), asyncio.create_task(dispatch_wechat_proactive()),
-                               asyncio.create_task(dispatch_wechat_documents())]
+                async def poll_wechat():
+                    await clawbot.poll_forever(lambda: background_supervisor.heartbeat('wechat-poll'))
+
+                async def typing_wechat():
+                    while True:
+                        background_supervisor.heartbeat('wechat-typing')
+                        await clawbot.sync_typing()
+                        await asyncio.sleep(0.5)
+
+                background_supervisor = BackgroundSupervisor()
+                background_supervisor.register('wechat-poll', poll_wechat)
+                background_supervisor.register('wechat-dispatch', dispatch_wechat)
+                background_supervisor.register('wechat-typing', typing_wechat)
+                background_supervisor.register('wechat-proactive', dispatch_wechat_proactive)
+                background_supervisor.register('wechat-documents', dispatch_wechat_documents)
+            else:
+                background_supervisor = BackgroundSupervisor()
             backup_stop = asyncio.Event()
-            backups = asyncio.create_task(automatic_backup.monitor(
-                state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop))
-            checks = asyncio.create_task(memory_maintenance.monitor(
-                memory, lambda: dream_job is not None or dream_busy(), backup_stop))
-            scheduler = asyncio.create_task(schedule())
+            background_supervisor.register('backup', lambda: automatic_backup.monitor(
+                state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop,
+                heartbeat=lambda: background_supervisor.heartbeat('backup')))
+            background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
+                memory, lambda: dream_job is not None or dream_busy(), backup_stop,
+                heartbeat=lambda: background_supervisor.heartbeat('memory-maintenance')))
+            background_supervisor.register('scheduler', schedule)
             try:
                 yield
             finally:
                 backup_stop.set()
                 backup_wake.set()
-                await asyncio.gather(backups, checks)
-                scheduler.cancel()
-                for job in wechat_jobs:
-                    job.cancel()
-                if wechat_jobs:
-                    await asyncio.gather(*wechat_jobs, return_exceptions=True)
+                await background_supervisor.stop()
                 try:
                     with suppress(asyncio.CancelledError):
-                        await scheduler
+                        await asyncio.gather(*[job for job in (background_supervisor.tasks())
+                                               if job is not None], return_exceptions=True)
                 finally:
                     if calendar_tasks is not None:
                         await calendar_tasks.close()
@@ -2298,6 +2317,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                   docs_url=None, redoc_url=None, openapi_url=None)
     managed_runtime = runtime_service is None and isinstance(runner, PiRunner)
     sandbox = DockerSandbox.from_environment(state=state) if managed_runtime else None
+
+    @app.get('/runtime/background')
+    async def background_status():
+        return {'workers': background_supervisor.snapshot() if background_supervisor is not None else [],
+                'summary': ('正常' if background_supervisor is not None and all(
+                    row['status'] in {'registered', 'running', 'starting'} for row in background_supervisor.snapshot())
+                    else '部分后台能力需要核对') if background_supervisor is not None else '服务尚未启动'}
 
     @app.get('/runtime/sandbox')
     async def sandbox_status():

@@ -2455,6 +2455,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
+                if (workspace_chat and not args and not input_images
+                        and re.fullmatch(r'(?:后台(?:任务|服务)?|系统后台|后台运行)(?:还)?(?:正常吗|正常不|状态如何|怎么样|有没有问题|有问题吗)?', prompt.strip())):
+                    try:
+                        report = call_api('/runtime/background')
+                        print(f"后台状态：{report.get('summary', '未知')}".translate(_TERMINAL_CONTROLS))
+                        for worker in report.get('workers', ()):
+                            state = {'running': '运行中', 'starting': '启动中', 'recovering': '恢复中',
+                                     'paused': '已暂停', 'stopped': '已停止', 'registered': '已登记',
+                                     'cancelled': '已取消'}.get(worker.get('status'), worker.get('status', '未知'))
+                            detail = f"{state} · 连续失败 {worker.get('consecutive_failures', 0)} 次"
+                            if worker.get('last_error'):
+                                detail += f" · 最近错误 {worker['last_error']}"
+                            print(f"  {worker.get('name', '后台任务')}：{detail}".translate(_TERMINAL_CONTROLS))
+                    except _LOOKUP_ERRORS:
+                        print_error('暂时无法查询后台状态，请稍后再试。')
+                    continue
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
                 previous_feedback, viewed_feedback = viewed_feedback, []

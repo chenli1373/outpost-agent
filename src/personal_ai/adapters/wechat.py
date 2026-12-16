@@ -334,11 +334,13 @@ class ClawBot:
             notices.append('如需问图，请发「用 DeepSeek 看图片『文件名』：你的问题」。')
         return '\n'.join(notices), single
 
-    async def poll_forever(self):
+    async def poll_forever(self, heartbeat=None):
         expired_generation = None
         self.expire_voice()
         clean_at = monotonic() + 3600
         while True:
+            if heartbeat is not None:
+                heartbeat()
             if monotonic() >= clean_at:
                 self.expire_voice()
                 clean_at = monotonic() + 3600
