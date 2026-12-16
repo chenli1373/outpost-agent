@@ -3461,3 +3461,13 @@ def test_newer_artifact_supersedes_older_ready_version(tmp_path):
     rows = {item['id']: item for item in store.artifacts(task_id)}
     assert rows[first['id']]['status'] == 'superseded'
     assert rows[second['id']]['status'] == 'ready'
+
+
+def test_delivery_summary_includes_artifact_location(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    artifact = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                     content_ref='file:///tmp/result.txt')
+    store.record_delivery(task_id, artifact['id'], channel='local', target='/tmp/result.txt',
+                          idempotency_key='local-location-1', status='sent')
+    assert store.delivery_summary(task_id)[0]['artifact_location'] == '/tmp/result.txt'

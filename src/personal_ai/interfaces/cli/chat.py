@@ -2470,6 +2470,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 command, *args = prompt.split(maxsplit=1)
                 delivery_query = workspace_chat and not input_images and re.search(
                     r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', prompt.strip())
+                artifact_query = workspace_chat and not input_images and re.search(
+                    r'(?:结果|文件|产物|报告).{0,8}(?:在哪|在哪里|放哪|保存到哪)|保存在哪里', prompt.strip())
                 background_query = workspace_chat and not input_images and re.search(
                     r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip())
                 recovery_query = bool(background_query and re.search(
@@ -2477,9 +2479,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 background_restart = (workspace_chat and not args and not input_images
                                     and not re.search(r'不要|别|不用|无需|不必', prompt.strip())
                                     and re.search(r'(?:恢复|重新启动|重启)(?:一下)?(?:后台|后台任务|后台服务)', prompt.strip()))
-                if delivery_query or background_query or background_restart:
+                if delivery_query or artifact_query or background_query or background_restart:
                     try:
-                        if delivery_query and task is not None:
+                        if artifact_query and task is not None:
+                            report = call_api(f"/runtime/tasks/{task['id']}/delivery-summary")
+                            if not report:
+                                print('当前任务还没有可查看的产物记录。'.translate(_TERMINAL_CONTROLS))
+                            else:
+                                seen = set()
+                                for item in reversed(report):
+                                    location = item.get('artifact_location')
+                                    key = (item.get('artifact_id'), location)
+                                    if key in seen:
+                                        continue
+                                    seen.add(key)
+                                    print(f"第 {item.get('version', '?')} 版 · {location or '位置待核对'} · {item.get('artifact_status', '状态待核实')}".translate(_TERMINAL_CONTROLS))
+                        elif delivery_query and task is not None:
                             report = call_api(f"/runtime/tasks/{task['id']}/delivery-summary")
                             if not report:
                                 print('当前任务还没有记录可核对的外部发送。结果已经保存在本机。'.translate(_TERMINAL_CONTROLS))

@@ -1488,6 +1488,18 @@ class WeChatConnector:
             queue_key = task_id if task_id is not None else item['selection']
             if queue_key in blocked:
                 continue
+            if task_id is not None and re.search(r'(?:结果|文件|产物|报告).{0,8}(?:在哪|在哪里|放哪|保存到哪)|保存在哪里', item['text'].strip()):
+                summary = self.runtime.delivery_summary(task_id)
+                locations = []
+                for row in reversed(summary):
+                    location = row.get('artifact_location')
+                    if location and location not in locations:
+                        locations.append(location)
+                message = ('结果位置：' + '；'.join(locations[:5])) if locations else '当前还没有可查看的产物位置。'
+                with self.store.session() as db:
+                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                receipts.append(WeChatReceipt(item['source_id'], 'notice'))
+                continue
             if task_id is not None and re.search(r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', item['text'].strip()):
                 summary = self.runtime.delivery_summary(task_id)
                 if summary:

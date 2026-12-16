@@ -2041,14 +2041,18 @@ class RuntimeStore:
             'not_delivered': '未发送', 'cancelled': '已取消',
         }
         with self.store.session() as db:
-            rows = db.execute("""SELECT d.*,a.kind,a.format,a.version,a.content_ref,a.status AS artifact_status
+            rows = db.execute("""SELECT d.*,a.kind,a.format,a.version,a.content_ref,a.status AS artifact_status,
+                    f.path AS artifact_file_path
                 FROM runtime_delivery_attempts d JOIN runtime_artifacts a ON a.id=d.artifact_id
+                LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                 WHERE d.task_id=? ORDER BY d.id""", (task_id,)).fetchall()
             result=[]
             for row in rows:
                 item=dict(row)
                 item['status_text']=status_text.get(item['status'], '状态待核实')
                 item['channel_text']={'local':'本机','wechat':'微信','desktop':'桌面通知'}.get(item['channel'], item['channel'])
+                item['artifact_location'] = item.get('artifact_file_path') or (
+                    item['target'] if item['channel'] == 'local' and item.get('target') != 'runtime-message' else item['content_ref'])
                 result.append(item)
             return result
 
