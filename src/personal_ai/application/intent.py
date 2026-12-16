@@ -23,6 +23,9 @@ class Intent:
     missing: tuple[str, ...] = ()
     delivery_query: bool = False
     artifact_query: bool = False
+    background_query: bool = False
+    background_recovery: bool = False
+    background_restart: bool = False
 
     @property
     def local_only(self):
@@ -96,6 +99,14 @@ def parse(text: str) -> Intent:
         r'(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', text))
     artifact_query = bool(re.search(
         r'(?:结果|文件|产物|报告).{0,8}(?:在哪|在哪里|放哪|保存到哪)|保存在哪里', text))
+    background_query = bool(re.search(
+        r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|'
+        r'结果.*(?:没收到|未收到|没有收到)|有没有.*失败', text))
+    background_recovery = bool(background_query and re.search(
+        r'提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', text))
+    background_restart = bool(
+        not re.search(r'不要|别|不用|无需|不必', text) and
+        re.search(r'(?:恢复|重新启动|重启)(?:一下)?(?:后台|后台任务|后台服务)', text))
     missing = ()
     if action == 'work' and not has_action and not has_query:
         missing = ('具体要做什么',)
@@ -103,4 +114,5 @@ def parse(text: str) -> Intent:
     goal = positive_text.strip(' ，,。！？!?')
     return Intent(action, tuple(dict.fromkeys(prohibitions)), tuple(dict.fromkeys(exclusions)),
                   source, tuple(evidence), goal, output, delivery, time_expression,
-                  confidence, 'rules', missing, delivery_query, artifact_query)
+                  confidence, 'rules', missing, delivery_query, artifact_query,
+                  background_query, background_recovery, background_restart)

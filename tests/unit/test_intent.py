@@ -56,3 +56,10 @@ def test_shared_intent_classifies_delivery_and_artifact_queries():
     assert parse('结果有没有发出去').delivery_query
     assert parse('报告保存在哪里').artifact_query
     assert not parse('帮我生成报告').delivery_query
+
+
+def test_shared_intent_classifies_background_status_and_recovery():
+    assert parse('后台正常吗').background_query
+    assert parse('上午的提醒为什么没来').background_recovery
+    assert parse('恢复后台服务').background_restart
+    assert not parse('不要恢复后台服务').background_restart

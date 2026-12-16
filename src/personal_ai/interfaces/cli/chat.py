@@ -2471,13 +2471,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 shared_intent = parse_intent(prompt)
                 delivery_query = workspace_chat and not input_images and shared_intent.delivery_query
                 artifact_query = workspace_chat and not input_images and shared_intent.artifact_query
-                background_query = workspace_chat and not input_images and re.search(
-                    r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip())
-                recovery_query = bool(background_query and re.search(
-                    r'提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip()))
-                background_restart = (workspace_chat and not args and not input_images
-                                    and not re.search(r'不要|别|不用|无需|不必', prompt.strip())
-                                    and re.search(r'(?:恢复|重新启动|重启)(?:一下)?(?:后台|后台任务|后台服务)', prompt.strip()))
+                background_query = workspace_chat and not input_images and shared_intent.background_query
+                recovery_query = bool(background_query and shared_intent.background_recovery)
+                background_restart = (workspace_chat and not args and not input_images and shared_intent.background_restart)
                 if delivery_query or artifact_query or background_query or background_restart:
                     try:
                         if artifact_query and task is not None:
