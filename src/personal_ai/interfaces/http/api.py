@@ -178,6 +178,13 @@ class ReplaceTicket(BaseModel):
     replacement_id: int = Field(gt=0)
 
 
+class ProjectChecksConfirmation(BaseModel):
+    model_config = {'extra': 'forbid'}
+    project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
+    confirmation: str = Field(pattern=r'^[a-f0-9]{64}$')
+    confirm: bool = Field(strict=True)
+
+
 class PracticeSourceConfirmation(BaseModel):
     model_config = {'extra': 'forbid'}
     project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
@@ -6460,6 +6467,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await cancel_evaluation(evaluation)
         return package_candidates.status(number)
 
+
+    @app.post('/skill-library/revisions/{number}/project-checks')
+    async def confirm_project_checks(number: int, request: ProjectChecksConfirmation):
+        if not request.confirm:
+            return {'saved': False}
+        return await asyncio.to_thread(package_candidates.confirm_checks, number, request.project_key, request.confirmation)
 
     @app.post('/skill-library/revisions/{number}/trial-version', status_code=201)
     async def prepare_installed_skill_trial_version(number: int):

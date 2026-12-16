@@ -67,13 +67,47 @@ def _invocation_metadata(metadata, markdown=''):
     return item
 
 
+_INSTALLATIONS = """CREATE TABLE IF NOT EXISTS skill_installations (
+                    version TEXT PRIMARY KEY REFERENCES skill_versions(id),
+                    skill_id TEXT NOT NULL REFERENCES skill_library(id),
+                    digest TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','verified','rejected')),
+                    listing_fallback TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );"""
+
+
+def _migrate_rule_versions(db):
+    # 同一份包可有多版冻结规则。保留 rowid，旧库按它选择默认版本。
+    if any(index['origin'] == 'u' for index in db.execute('PRAGMA index_list(skill_installations)')):
+        db.execute('PRAGMA foreign_keys=OFF')
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            if any(index['origin'] == 'u' for index in db.execute('PRAGMA index_list(skill_installations)')):
+                db.execute(_INSTALLATIONS.replace('IF NOT EXISTS skill_installations', 'new_skill_installations'))
+                fields = 'rowid,version,skill_id,digest,source,status,listing_fallback,created_at'
+                db.execute(f'INSERT INTO new_skill_installations({fields}) SELECT {fields} FROM skill_installations')
+                db.execute('DROP TABLE skill_installations')
+                db.execute('ALTER TABLE new_skill_installations RENAME TO skill_installations')
+                if db.execute('PRAGMA foreign_key_check').fetchone():
+                    raise StateConflict('技能版本关联异常，已取消升级')
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.execute('PRAGMA foreign_keys=ON')
+    db.execute('CREATE INDEX IF NOT EXISTS skill_content_lookup ON skill_installations(skill_id,digest)')
+
+
 class SkillLibrary:
     def __init__(self, store, install_root=None):
         self.store = store
         self.install_directory = InstallDirectory(install_root) if install_root is not None else None
         initialize_version_tables(store)
         with store.session() as db:
-            db.executescript('''
+            db.executescript(f'''
                 CREATE TABLE IF NOT EXISTS skill_library (
                     id TEXT PRIMARY KEY,
                     alias TEXT NOT NULL UNIQUE,
@@ -82,16 +116,7 @@ class SkillLibrary:
                     source_locator TEXT NOT NULL,
                     UNIQUE(source_kind, source_locator)
                 );
-                CREATE TABLE IF NOT EXISTS skill_installations (
-                    version TEXT PRIMARY KEY REFERENCES skill_versions(id),
-                    skill_id TEXT NOT NULL REFERENCES skill_library(id),
-                    digest TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK(status IN ('pending','verified','rejected')),
-                    listing_fallback TEXT,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(skill_id, digest)
-                );
+                {_INSTALLATIONS}
                 CREATE TABLE IF NOT EXISTS skill_install_sources (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     version TEXT NOT NULL REFERENCES skill_installations(version),
@@ -167,6 +192,7 @@ class SkillLibrary:
             columns = {row['name'] for row in db.execute('PRAGMA table_info(skill_installations)')}
             if 'listing_fallback' not in columns:
                 db.execute('ALTER TABLE skill_installations ADD COLUMN listing_fallback TEXT')
+            _migrate_rule_versions(db)
             db.execute('''INSERT OR IGNORE INTO skill_install_sources(version,source,acquired_at)
                           SELECT version,source,created_at FROM skill_installations''')
             self._migrate_installed_files(db)
@@ -1019,7 +1045,9 @@ class SkillLibrary:
     def _read_acceptance_rules(path):
         path = Path(path).expanduser().absolute()
         try:
-            with path.open('rb') as stream:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
+                if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError('需要普通文件')
                 content = stream.read(1024 * 1024 + 1)
             if len(content) > 1024 * 1024 or not content.decode('utf-8').strip():
                 raise ValueError('规则为空或超过限制')
@@ -1098,6 +1126,53 @@ class SkillLibrary:
             db.execute("UPDATE skill_installations SET status='verified' WHERE version=?", (version,))
             return self._detail(db, version)
 
+    @staticmethod
+    def is_current_local(db, version):
+        return db.execute("SELECT 1 FROM skill_library WHERE local_default_version=? AND source_kind='local'",
+                          (version,)).fetchone() is not None
+
+    @staticmethod
+    def require_trial_rules(db, version, parent):
+        if not db.execute("""SELECT 1 FROM skill_acceptance_rules trial JOIN skill_acceptance_rules original
+                ON original.version=? AND original.digest=trial.digest AND original.content=trial.content
+                AND original.source_path=trial.source_path WHERE trial.version=?""", (parent, version)).fetchone():
+            raise StateConflict('试用版验收规则与本轮标准不一致，已暂停。请重新核对。')
+
+    def check_rule_source(self, db, version):
+        row = db.execute("""SELECT r.source_path,r.digest,l.alias,l.source_locator,local.digest package,
+            current.digest current_rules FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
+            JOIN skill_acceptance_rules r ON r.version=i.version
+            LEFT JOIN skill_installations local ON local.version=l.local_default_version
+            LEFT JOIN skill_acceptance_rules current ON current.version=l.local_default_version
+            WHERE i.version=?""", (version,)).fetchone()
+        if not row:
+            raise StateConflict('缺少验收规则，请重新同步技能。')
+        shared = self.install_directory
+        try:
+            if shared and Path(row['source_path']) == shared.rule_file(Path(row['source_locator']).name):
+                current = shared.personal_rules(Path(row['source_locator']).name, row['package'])
+            else:
+                current = self._read_acceptance_rules(row['source_path'])
+        except StateConflict as error:
+            raise StateConflict('无法核对原验收规则，已暂停改进。请检查规则文件并重新同步技能。') from error
+        if not current or row['digest'] != current[2] or row['current_rules'] not in (None,row['digest']):
+            raise StateConflict('验收规则已更新，已暂停旧方案。请同步技能和规则，用新版本重新试用后再提交反馈。')
+
+    def _linked_rules(self, db, locator):
+        row = db.execute(f"""SELECT r.source_path FROM skill_library l
+            JOIN skill_installations i ON i.rowid=({_DEFAULT_INSTALLATION_ROW})
+            JOIN skill_acceptance_rules r ON r.version=i.version
+            WHERE l.source_kind='local' AND l.source_locator=? AND l.category='personal'""", (locator,)).fetchone()
+        if row:
+            try:
+                if self.install_directory and Path(row['source_path']) == self.install_directory.rule_file(Path(locator).name):
+                    if not Path(row['source_path']).is_file():
+                        raise StateConflict('共享规则丢失')
+                    return None
+                return self._read_acceptance_rules(row['source_path'])
+            except StateConflict as error:
+                raise StateConflict('原验收规则无法读取，请重新指定规则文件。技能未更新。') from error
+
     def install_local(self, directory, *, personal=False, alias=None, for_invocation=False, expected_entry_sha256=None,
                       rules_path=None):
         directory = Path(directory).expanduser().absolute()
@@ -1134,7 +1209,7 @@ class SkillLibrary:
                 # Preserve already registered local identities and their frozen project versions.
                 if old and old['source']:
                     prior = json.loads(old['source'])
-                    for key in ('origin', 'upstream_skill_id', 'upstream_version', 'upstream_source'):
+                    for key in ('imported_from', 'origin', 'upstream_skill_id', 'upstream_version', 'upstream_source'):
                         if key in prior:
                             source[key] = prior[key]
                 if grouped and not old and alias is None and _SKILL_ALIAS.fullmatch(directory.name):
@@ -1151,10 +1226,30 @@ class SkillLibrary:
 
                 def register(path):
                     managed = source | {'path': str(path.resolve()), 'imported_from': source['path']}
-                    return self._register(package, managed, managed['path'], name, category='personal',
-                                          alias=name, rules=rules)
+                    current = rules
+                    if current is None:
+                        with self.store.session() as db:
+                            current = self._linked_rules(db, target)
+                        if current is None:
+                            current = shared.personal_rules(name, package.digest)
+                    return shared.register_personal(name, package.digest, current, lambda: self._register(
+                        package, managed, managed['path'], name, category='personal', alias=name, rules=current),
+                        source=source['path'])
 
-                return shared.publish_personal(name, package, register, previous=prior['digest'] if prior else None)
+                previous = prior['digest'] if prior else shared.previous_import(name, source['path'])
+                return shared.publish_personal(name, package, register, previous=previous)
+            if grouped:
+                with shared.locked():
+                    if read_package(directory).digest != package.digest:
+                        raise StateConflict('技能已变化，请重新确认。')
+                    if rules is None:
+                        with self.store.session() as db:
+                            rules = self._linked_rules(db, source['path'])
+                        if rules is None:
+                            rules = shared.personal_rules(directory.name, package.digest)
+                    return shared.register_personal(directory.name, package.digest, rules, lambda: self._register(
+                        package, source, source['path'], directory.name, category='personal', alias=alias, rules=rules),
+                        source=source.get('imported_from'))
         return self._register(package, source, source['path'], directory.name,
                               category='personal' if personal else 'external', alias=alias, rules=rules)
 
@@ -1360,9 +1455,14 @@ class SkillLibrary:
                     raise StateConflict('重新安装不能隐式修改已有 Skill 别名')
                 skill_id = identity['id']
                 requested_alias = identity['alias']
-                existing = db.execute("""SELECT version,status,json_extract(source,'$.kind') AS kind
-                    FROM skill_installations WHERE skill_id=? AND digest=?""",
-                                      (skill_id, package.digest)).fetchone()
+                if rules is None and category == 'personal' and source['kind'] == 'local':
+                    rules = self._linked_rules(db, locator)
+                existing = db.execute("""SELECT i.version,i.status,json_extract(i.source,'$.kind') AS kind
+                    FROM skill_installations i LEFT JOIN skill_acceptance_rules r ON r.version=i.version
+                    WHERE i.skill_id=? AND i.digest=? AND (? IS NULL OR (r.digest=? AND r.source_path=?)
+                        OR (r.version IS NULL AND i.status='pending' AND json_extract(i.source,'$.kind')='local'))
+                    ORDER BY (r.version IS NOT NULL) DESC, i.rowid DESC LIMIT 1""",
+                    (skill_id, package.digest, rules and rules[2], rules and rules[2], rules and rules[0])).fetchone()
                 if existing:
                     if adopted:
                         db.execute('UPDATE skill_installations SET source=? WHERE version=?',
@@ -1377,9 +1477,7 @@ class SkillLibrary:
                     if category != 'builtin':
                         self._sync_default_path(db, requested_alias)
                     return self._with_named_path(self._detail(db, existing['version'])) | {'already_installed': True}
-                if rules is None and category == 'personal' and source['kind'] == 'local':
-                    rules = db.execute('SELECT source_path,content,digest FROM skill_acceptance_rules WHERE version=?',
-                                       (identity['local_default_version'],)).fetchone()
+
             else:
                 requested_alias = alias if alias is not None else (default_alias if source['kind'] in {'github', 'filesystem'}
                                                                   else document.metadata.get('name', default_alias))

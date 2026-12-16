@@ -202,6 +202,12 @@ class PackageCandidates:
                     plan_digest TEXT NOT NULL, model TEXT NOT NULL, review TEXT NOT NULL,
                     PRIMARY KEY(candidate,attempt)
                 );
+                CREATE TABLE IF NOT EXISTS skill_project_rule_versions (
+                    candidate INTEGER PRIMARY KEY REFERENCES skill_package_candidates(id),
+                    project TEXT NOT NULL, skill TEXT NOT NULL, rules_digest TEXT NOT NULL,
+                    checks TEXT NOT NULL, confirmation TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS project_rule_versions ON skill_project_rule_versions(project,skill,rules_digest);
                 CREATE TABLE IF NOT EXISTS skill_package_candidate_reviews (
                     candidate INTEGER PRIMARY KEY REFERENCES skill_package_candidates(id),
                     digest TEXT NOT NULL, rules_digest TEXT NOT NULL, plan_digest TEXT NOT NULL,
@@ -297,6 +303,7 @@ class PackageCandidates:
                 raise StateConflict('试用候选的反馈必须归入原修订，不能新建修订重置轮次或额度')
             if item['removed_at'] is not None or item['status'] == 'rejected' or item['acceptance_rules'] is None:
                 raise StateConflict('个人包不可用或尚未登记冻结验收规则')
+            self.library.check_rule_source(db, parent)
             package = self.library._snapshot(db, parent, item['digest'])
             rules = db.execute('SELECT content,digest FROM skill_acceptance_rules WHERE version=?', (parent,)).fetchone()
             if automatic:
@@ -320,6 +327,9 @@ class PackageCandidates:
                 raise StateConflict('项目已停用原来按需加载的 Skill 版本')
             documents = editable_documents(package, editable_paths)
             rule_text = rules['content'].decode('utf-8')
+            additions = self._project_checks(db, project, item['skill_id'], rules['digest'])
+            if additions:
+                rule_text += '\n\n用户确认的本项目补充验收要求：\n' + '\n'.join(additions)
             permission = db.execute('SELECT * FROM runtime_permissions WHERE task_id=?', (task_id,)).fetchone()
             execution_limit = 1 if permission['skill_scripts'] else PACKAGE_COMPARISON_MAX_CASES
             plan = (self._plan(validation_plan, package, sorted(documents), feedback, rule_text,
@@ -456,6 +466,8 @@ class PackageCandidates:
                 from .script_evidence import freeze_script_evidence
 
                 replay_conditions['script_evidence'] = freeze_script_evidence(db, artifact, boundary_message_id=boundary)
+            if additions:
+                replay_conditions['project_checks'] = additions
             replay_digest = sha256(json.dumps(replay_conditions, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             inputs = {'parent_digest': package.digest, 'rules_digest': rules['digest'], 'rules': rule_text,
                       'project_digest': project, 'bound_version': bound_version,
@@ -529,6 +541,10 @@ class PackageCandidates:
             if pending:
                 for previous in pending:
                     old = json.loads(previous['inputs'])
+                    if (previous['parent'] != parent and old['rules_digest'] != inputs['rules_digest']
+                            and self.library.is_current_local(db, parent)):
+                        # 新标准须有重新执行的成果。沿用旧周期的预算和轮次，旧反馈不自动转成新规则。
+                        continue
                     if (previous['parent'] != parent or any(old[key] != inputs[key] for key in (
                             'parent_digest', 'rules_digest', 'bound_version', 'editable_paths', 'model_selection'))):
                         raise StateConflict('待发布反馈的冻结基线、模型、规则或编辑范围不兼容，不能另开周期绕过')
@@ -538,11 +554,11 @@ class PackageCandidates:
                     excluded.update(json.loads(previous['inputs']).get('excluded_practices', ()))
                 if excluded:
                     inputs['excluded_practices'] = sorted(excluded)
-                prior_requests = db.execute(f'''SELECT c.id,c.inputs FROM skill_package_candidates c
+                prior_requests = db.execute(f'''SELECT c.id,c.inputs,c.parent FROM skill_package_candidates c
                     JOIN skill_package_revision_lineage l ON l.candidate=c.id
                     WHERE l.root IN ({marks}) ORDER BY c.id''', tuple(roots))
                 for prior_request in prior_requests:
-                    if prior_request['id'] in excluded:
+                    if prior_request['id'] in excluded or prior_request['parent'] != parent:
                         continue
                     prior_inputs = json.loads(prior_request['inputs'])
                     entry = prior_inputs.get('feedback_history', [prior_inputs['feedback']])[-1]
@@ -712,6 +728,44 @@ class PackageCandidates:
                        (json.dumps(inputs, ensure_ascii=False, sort_keys=True), number))
             return plan
 
+    @staticmethod
+    def _project_checks(db, project, skill, digest):
+        rows = db.execute("""SELECT checks FROM skill_project_rule_versions
+            WHERE project=? AND skill=? AND rules_digest=? ORDER BY candidate""", (project, skill, digest))
+        return list(dict.fromkeys(text for row in rows for text in json.loads(row['checks'])))
+
+    def _rule_proposal(self, db, row, inputs):
+        number = row['id']
+        if db.execute('SELECT 1 FROM skill_project_rule_versions WHERE candidate=?', (number,)).fetchone():
+            return {'checks_saved': True}
+        review = db.execute('SELECT * FROM skill_package_candidate_reviews WHERE candidate=?', (number,)).fetchone()
+        plan = inputs.get('validation_plan')
+        if (not plan or not review or json.loads(review['review'])['verdict'] != 'pass'
+                or review['digest'] != row['candidate_digest'] or review['rules_digest'] != inputs['rules_digest']
+                or review['plan_digest'] != sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode()).hexdigest()):
+            return {}
+        checks = list(dict.fromkeys(' '.join(case['condition'].split()) for case in plan['validation_cases']
+            if any(ref['source'] == 'feedback' for ref in case['sources']) and case['condition'] not in inputs['rules']))
+        if not checks:
+            return {}
+        stamp = [number, inputs['project_digest'], review['digest'], review['rules_digest'], review['plan_digest'], checks]
+        return {'suggested_checks': checks, 'checks_confirmation': sha256(json.dumps(stamp).encode()).hexdigest()}
+
+    def confirm_checks(self, number, project_key, confirmation):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row, inputs, _ = self._baseline(db, number, confirming_checks=True)
+            if sha256(project_key.encode()).hexdigest() != inputs['project_digest']:
+                raise StateConflict('这次改进属于其他项目。')
+            proposal = self._rule_proposal(db, row, inputs)
+            if not confirmation or proposal.get('checks_confirmation') != confirmation:
+                raise StateConflict('条目已经保存或内容有变化，请重新查看这次改进。')
+            skill = db.execute('SELECT skill_id FROM skill_installations WHERE version=?', (row['parent'],)).fetchone()[0]
+            db.execute('''INSERT INTO skill_project_rule_versions(candidate,project,skill,rules_digest,checks,confirmation)
+                VALUES (?,?,?,?,?,?)''', (number, inputs['project_digest'], skill, inputs['rules_digest'],
+                json.dumps(proposal['suggested_checks'], ensure_ascii=False), confirmation))
+            return {'saved': True}
+
     def status(self, number):
         from ..observability.diagnostics import package_output_diagnostic
 
@@ -744,7 +798,17 @@ class PackageCandidates:
             scope = conditions.get('tool_scope', {})
             blocked = (not publication and not cycle['superseded_by'] and
                        invalid_practices(db, cycle['root'], inputs['project_digest']).difference(inputs.get('excluded_practices', ())))
-            return {**({'practice_notice': PRACTICE_NOTICE} if blocked else {}), 'id': number, 'status': ('published' if publication else 'superseded'
+            notices = {'practice_notice': PRACTICE_NOTICE} if blocked else {}
+            if not publication and not cycle['superseded_by']:
+                try:
+                    self.library.check_rule_source(db, row['parent'])
+                except StateConflict as error:
+                    notices['rules_notice'] = str(error)
+            if not notices and not cycle['superseded_by']:
+                notices.update(self._rule_proposal(db, row, inputs))
+            if conditions.get('project_checks'):
+                notices['project_checks'] = conditions['project_checks']
+            return {**notices, 'id': number, 'status': ('published' if publication else 'superseded'
                         if cycle['superseded_by'] is not None else state), 'execution': execution, 'parent': row['parent'],
                     'task_id': inputs['origin']['task_id'], 'artifact_id': inputs['artifact_id'],
                     'project_digest': inputs['project_digest'], 'editable_paths': inputs['editable_paths'],
@@ -1558,7 +1622,7 @@ class PackageCandidates:
                     dict(task), inputs['model_selection'], replay_context=inputs['replay_conditions']['context'])):
             raise StateConflict('原任务用过的项目偏好已变化或无法共享。请用当前设置完成一次新任务，再提出改进。')
 
-    def _baseline(self, db, number):
+    def _baseline(self, db, number, *, confirming_checks=False):
         row = db.execute('SELECT * FROM skill_package_candidates WHERE id=?', (number,)).fetchone()
         if row is None:
             raise KeyError(number)
@@ -1579,9 +1643,17 @@ class PackageCandidates:
         package = self.library._snapshot(db, row['parent'], inputs['parent_digest'])
         if item['acceptance_rules'] is None or item['acceptance_rules']['digest'] != inputs['rules_digest']:
             raise StateConflict('冻结验收规则已变化')
+        self.library.check_rule_source(db, row['parent'])
         binding = db.execute('SELECT version FROM installed_skill_bindings WHERE project_digest=? AND skill_id=?',
                              (inputs['project_digest'], item['skill_id'])).fetchone()
-        if (binding['version'] if binding else None) != inputs['bound_version']:
+        expected = inputs['bound_version']
+        if confirming_checks:
+            release = db.execute('SELECT version FROM skill_package_releases WHERE candidate=? AND project_digest=?',
+                                 (number, inputs['project_digest'])).fetchone()
+            if release:
+                self.library.require_trial_rules(db, release['version'], row['parent'])
+                expected = release['version']
+        if (binding['version'] if binding else None) != expected:
             raise StateConflict('项目绑定已变化，旧候选不能继续处理')
         return row, inputs, package
 
@@ -1628,6 +1700,7 @@ class PackageCandidates:
                                   (number, package.digest)).fetchone()
             if previous:
                 self.library._snapshot(db, previous['version'], package.digest)
+                self.library.require_trial_rules(db, previous['version'], row['parent'])
                 return self.library._detail(db, previous['version'])
             parent = self.library._detail(db, row['parent'])
             if db.execute('SELECT 1 FROM skill_installations WHERE skill_id=? AND digest=?',
@@ -1651,6 +1724,7 @@ class PackageCandidates:
             db.execute('INSERT INTO skill_install_sources(version,source) VALUES (?,?)', (version, json.dumps(source, ensure_ascii=False)))
             db.execute("""INSERT INTO skill_acceptance_rules(version,source_path,content,digest)
                 SELECT ?,source_path,content,digest FROM skill_acceptance_rules WHERE version=?""", (version, row['parent']))
+            self.library.require_trial_rules(db, version, row['parent'])
             db.execute('INSERT INTO skill_package_trial_versions VALUES (?,?,?)', (number, package.digest, version))
             return self.library._detail(db, version)
 

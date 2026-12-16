@@ -154,6 +154,65 @@ class InstallDirectory:
                 and not any((self.personal / name).exists() or (self.personal / name).is_symlink()
                             for name in ('SKILL.md', 'repository.json')))
 
+    def rule_file(self, name):
+        folder = self.root / '.personal-rules'
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise StateConflict('个人技能验收规则目录不可用')
+        return folder / (name + '.json')
+
+    def personal_rules(self, name, digest):
+        path = self.rule_file(name)
+        if not path.exists() and not path.is_symlink():
+            return None
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 7 * 1024 * 1024:
+                raise ValueError
+            data = json.loads(path.read_text(encoding='utf-8'))
+            content = data['text'].encode('utf-8')
+            if (data['package'] != digest or sha256(content).hexdigest() != data['digest']
+                    or not data['text'].strip() or len(content) > 1024 * 1024):
+                raise ValueError
+            return str(path), content, data['digest']
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as error:
+            raise StateConflict('共享技能与验收规则不匹配，请从原目录重新同步。') from error
+
+    def previous_import(self, name, source):
+        path = self.rule_file(name)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 7 * 1024 * 1024:
+            return None
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if data.get('source_hash') == sha256(source.encode()).hexdigest():
+                return data.get('package')
+        except (ValueError, AttributeError, OSError, RecursionError):
+            return None
+
+    def register_personal(self, name, digest, rules, register, *, source=None):
+        # 调用方持有安装锁。规则在包外，不能作为技能文件交给模型改写。
+        if not rules:
+            return register()
+        path = self.rule_file(name)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 7 * 1024 * 1024)):
+            raise StateConflict('共享规则文件不可用')
+        previous = path.read_bytes() if path.exists() else None
+        if not source and rules[0] == str(path):
+            return register()
+        record = dict(package=digest, text=rules[1].decode('utf-8'), digest=rules[2])
+        if source:
+            record['source_hash'] = sha256(source.encode()).hexdigest()
+        _write_json(path, record)
+        try:
+            return register()
+        except Exception:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                with NamedTemporaryFile(dir=path.parent, delete=False) as backup:
+                    backup.write(previous)
+                Path(backup.name).replace(path)
+            raise
+
     def publish_personal(self, name, package, register, *, previous=None):
         """Publish the exact bytes approved for import. Never replace independent edits."""
         with self.locked():

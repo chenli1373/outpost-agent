@@ -856,6 +856,7 @@ class PackageComparisons:
                 raise StateConflict('对照未使用当前完整试用版本')
             version = trial['version']
             self.candidates.library._snapshot(db, version, package.digest)
+            self.candidates.library.require_trial_rules(db, version, row['parent'])
             if diagnostic:
                 if explicit:
                     return {'state': 'approval', 'evaluation_id': evaluation,

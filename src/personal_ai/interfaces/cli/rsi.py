@@ -463,8 +463,8 @@ def comparison_text(detail):
 
 
 def explanation_text(detail):
-    if detail.get('practice_notice'):
-        return f"技能修订 #{detail['id']} · {detail['practice_notice']}"
+    if notice := detail.get('rules_notice') or detail.get('practice_notice'):
+        return f"技能修订 #{detail['id']} · {notice}"
     if detail.get('status') == 'prepared' and not detail.get('execution'):
         lines = [f"技能修订 #{detail['id']} · 已记录建议，尚未开始修订。"]
         if history := detail.get('feedback_history'):
@@ -483,6 +483,12 @@ def explanation_text(detail):
     else:
         status += ' · 尚未发布'
     lines = [f"技能修订 #{detail['id']} · {status}"]
+    if detail.get('suggested_checks') and detail.get('status') in ('reviewed', 'published'):
+        lines.append('建议补充的验收要求（待你确认，本轮标准保持不变）')
+        lines.extend('  • ' + ' '.join(text.split()) for text in detail['suggested_checks'])
+        lines.append('可以说“保存这些验收要求”，下次在这个项目改进技能时使用。')
+    elif detail.get('checks_saved'):
+        lines.append('已保存补充验收要求，下一次在此项目改进技能时使用。')
     if (detail.get('execution') or {}).get('state') == 'planned' and detail.get('status') == 'planned':
         lines.append('验证计划已保存，尚未生成草稿。')
         for case in (detail.get('validation_plan') or {}).get('validation_cases', []):
@@ -645,6 +651,8 @@ def show_rsi_panel(composer, call_api, *, repairs=None, project=None):
 def plan_request(text, viewed):
     if not viewed:
         return None
+    if re.fullmatch(r'(?:请|帮我)?(?:保存|记住|采用|加上|同步|更新)(?:这些|这几条|新的|以上|这次的)?验收(?:条目|要求|规则|标准)[。！!]*', text.strip()):
+        return 'checks', None
     if re.fullmatch(r'先看看怎么(?:验收|验证)[，,]?先别生成方案[。！!]*', text.strip()):
         return 'plan', None
     if re.fullmatch(r'(?:请|麻烦你)?(?:帮我)?(?:先|只|先只)?(?:做|出|给我|制定|生成|准备|列)(?:一份|一个|个|份|一下)?'
@@ -771,6 +779,8 @@ def manage_revision(request, project, viewed, call_api, choose):
     from .terminal import TERMINAL_CONTROLS
 
     action, number = request
+    if action == 'checks' and len(viewed) != 1:
+        return '请先查看一项技能修订，再保存验收要求。'
     if action == 'score':
         return '请在电脑的项目对话里查看一项技能修订，再说“给盲评打分”。'
     if not project and action == 'blind':
@@ -815,11 +825,24 @@ def manage_revision(request, project, viewed, call_api, choose):
         return '这次修订属于另一个项目。请先切换项目，当前没有更改。'
     if info['status'] == 'superseded':
         return '这次修订已被新的反馈接替。请查看最新进度。'
-    if info.get('practice_notice') and action in ('plan', 'verify', 'generate', 'resume', 'blind'):
-        return info['practice_notice']
+    if action in ('plan', 'verify', 'generate', 'resume', 'blind'):
+        if notice := info.get('rules_notice') or info.get('practice_notice'):
+            return notice
     if action in ('policy', 'ask', 'auto', 'record'):
         return manage_policy(action, project, info, call_api, choose)
     scope = f"项目 {project} · 来源任务 #{info['task_id']}".translate(TERMINAL_CONTROLS)
+    if action == 'checks':
+        if info.get('checks_saved'):
+            return '已保存，没有重复添加。'
+        if not info.get('checks_confirmation'):
+            return info.get('rules_notice') or info.get('practice_notice') or '还没有通过独立审查的新条目。'
+        details = [scope, *('• ' + line.translate(TERMINAL_CONTROLS) for line in info['suggested_checks']),
+                   '只用于这个项目后续同一套标准下的技能改进。原规则文件和本次评分保持不变。']
+        if choose('把这些要求加入下一版验收规则？', ['暂不保存', '确认保存'], details=details) != 1:
+            return '已取消，没有更改验收规则。'
+        call_api(path + '/project-checks', method='POST', body=dict(project_key=project, confirm=True,
+                 confirmation=info['checks_confirmation']))
+        return '已保存。下次改进这项技能时，会在这个项目里一并检查。'
     if action == 'blind':
         return start_blind_comparison(number, project, info, scope, call_api, choose)
     if action == 'resume':
