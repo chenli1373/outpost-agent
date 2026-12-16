@@ -2046,9 +2046,14 @@ class RuntimeStore:
                 FROM runtime_delivery_attempts d JOIN runtime_artifacts a ON a.id=d.artifact_id
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                 WHERE d.task_id=? ORDER BY d.id""", (task_id,)).fetchall()
-            result=[]
+            latest = {}
             for row in rows:
                 item=dict(row)
+                key=(item['artifact_id'], item['channel'])
+                # 摘要只展示每个产物和渠道的最新尝试，完整历史由 deliveries() 提供。
+                latest[key]=item
+            result=[]
+            for item in latest.values():
                 item['status_text']=status_text.get(item['status'], '状态待核实')
                 item['channel_text']={'local':'本机','wechat':'微信','desktop':'桌面通知'}.get(item['channel'], item['channel'])
                 item['artifact_location'] = item.get('artifact_file_path') or (

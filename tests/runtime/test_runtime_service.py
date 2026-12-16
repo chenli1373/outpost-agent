@@ -3471,3 +3471,14 @@ def test_delivery_summary_includes_artifact_location(tmp_path):
     store.record_delivery(task_id, artifact['id'], channel='local', target='/tmp/result.txt',
                           idempotency_key='local-location-1', status='sent')
     assert store.delivery_summary(task_id)[0]['artifact_location'] == '/tmp/result.txt'
+
+
+def test_delivery_summary_keeps_only_latest_attempt_per_channel(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    artifact = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain', content_ref='file:///tmp/r')
+    first = store.record_delivery(task_id, artifact['id'], channel='wechat', target='u', idempotency_key='retry-1', status='unknown')
+    second = store.record_delivery(task_id, artifact['id'], channel='wechat', target='u', idempotency_key='retry-2', status='sent')
+    summary = store.delivery_summary(task_id)
+    assert len(summary) == 1 and summary[0]['id'] == second['id']
+    assert len(store.deliveries(task_id)) == 2
