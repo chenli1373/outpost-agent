@@ -2468,10 +2468,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
-                delivery_query = workspace_chat and not input_images and re.search(
-                    r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', prompt.strip())
-                artifact_query = workspace_chat and not input_images and re.search(
-                    r'(?:结果|文件|产物|报告).{0,8}(?:在哪|在哪里|放哪|保存到哪)|保存在哪里', prompt.strip())
+                shared_intent = parse_intent(prompt)
+                delivery_query = workspace_chat and not input_images and shared_intent.delivery_query
+                artifact_query = workspace_chat and not input_images and shared_intent.artifact_query
                 background_query = workspace_chat and not input_images and re.search(
                     r'后台|系统后台|后台任务|后台服务|提醒.*(?:没来|未到|没有)|(?:没来|未到|没有).*提醒|结果.*(?:没收到|未收到|没有收到)|有没有.*失败', prompt.strip())
                 recovery_query = bool(background_query and re.search(

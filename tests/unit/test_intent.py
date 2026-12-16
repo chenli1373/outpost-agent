@@ -33,8 +33,26 @@ def test_document_entry_keeps_goal_when_upload_is_forbidden():
     assert not document_job('先别处理')
 
 
+def test_shared_intent_exposes_structured_context_for_other_entries():
+    result = parse('明天把微信发来的报告只在本机统计总数，告诉我结果，原件别动')
+    assert result.action == 'work'
+    assert result.goal
+    assert result.output == 'message'
+    assert result.source == '微信'
+    assert result.delivery == 'local'
+    assert result.time_expression == '明天'
+    assert result.confidence == 'high'
+    assert 'modify_original' in result.prohibitions
+
+
 def test_explicit_constraints_do_not_authorize_side_effects():
     result = parse('不要上传，只在本机算一下')
     assert result.action == 'work'
     assert result.local_only
     assert 'upload' in result.prohibitions
+
+
+def test_shared_intent_classifies_delivery_and_artifact_queries():
+    assert parse('结果有没有发出去').delivery_query
+    assert parse('报告保存在哪里').artifact_query
+    assert not parse('帮我生成报告').delivery_query

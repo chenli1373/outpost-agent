@@ -16,6 +16,7 @@ from . import wechat_inbox
 from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
+from ..application.intent import parse as parse_intent
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
 from ..rsi.queries import approval_request, change_request, progress_query, task_version_query
@@ -1488,7 +1489,8 @@ class WeChatConnector:
             queue_key = task_id if task_id is not None else item['selection']
             if queue_key in blocked:
                 continue
-            if task_id is not None and re.search(r'(?:结果|文件|产物|报告).{0,8}(?:在哪|在哪里|放哪|保存到哪)|保存在哪里', item['text'].strip()):
+            shared_intent = parse_intent(item['text'])
+            if task_id is not None and shared_intent.artifact_query:
                 summary = self.runtime.delivery_summary(task_id)
                 locations = []
                 for row in reversed(summary):
@@ -1500,7 +1502,7 @@ class WeChatConnector:
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                 receipts.append(WeChatReceipt(item['source_id'], 'notice'))
                 continue
-            if task_id is not None and re.search(r'(?:有没有|是否|到底有没有).{0,8}(?:发出去|送达|收到)|(?:结果|文件|消息).{0,8}(?:发出去|送达|收到没有|有没有收到)|为什么(?:还)?没收到', item['text'].strip()):
+            if task_id is not None and shared_intent.delivery_query:
                 summary = self.runtime.delivery_summary(task_id)
                 if summary:
                     message = '；'.join(f"{row['channel_text']}：{row['status_text']}" for row in summary[-5:])
