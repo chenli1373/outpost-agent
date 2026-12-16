@@ -929,12 +929,8 @@ class SkillLibrary:
                 continue
             update = {'directory': str(source), 'personal': row['category'] == 'personal'}
             if row['source_path'] and update['personal']:
-                shared = self.install_directory
                 try:
-                    if shared and source.parent == shared.personal and row['source_path'] in (AUTO, str(shared.rule_file(source.name))):
-                        current = shared.personal_rules(source.name, row['digest'])
-                    else:
-                        current = DEFAULT_RULES if row['source_path'] == AUTO else self._read_acceptance_rules(row['source_path'])
+                    current = self._current_rules(source, row['digest'], row['source_path'], row['rules_digest'])
                     if not current:
                         update['rules_unavailable'] = True
                     elif current[2] != row['rules_digest']:
@@ -1239,6 +1235,16 @@ class SkillLibrary:
                 AND original.source_path=trial.source_path WHERE trial.version=?""", (parent, version)).fetchone():
             raise StateConflict('试用版验收规则与本轮标准不一致，已暂停。请重新核对。')
 
+    def _current_rules(self, folder, package, path, expected):
+        shared = self.install_directory
+        if shared and folder.parent == shared.personal:
+            snapshot = shared.personal_rules(folder.name, package)
+            if not snapshot or snapshot[2] != expected or path in (AUTO, str(shared.rule_file(folder.name))):
+                return snapshot
+            if snapshot[0] == AUTO:
+                raise StateConflict('规则来源已变化，请重新同步。')
+        return DEFAULT_RULES if path == AUTO else self._read_acceptance_rules(path)
+
     def check_rule_source(self, db, version):
         row = db.execute("""SELECT r.source_path,r.digest,l.alias,l.source_locator,local.digest package,
             current.digest current_rules FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
@@ -1248,24 +1254,25 @@ class SkillLibrary:
             WHERE i.version=?""", (version,)).fetchone()
         if not row:
             raise StateConflict('缺少验收规则，请重新同步技能。')
-        shared = self.install_directory
         try:
-            if shared and Path(row['source_locator']).parent == shared.personal and row['source_path'] in (AUTO, str(shared.rule_file(Path(row['source_locator']).name))):
-                current = shared.personal_rules(Path(row['source_locator']).name, row['package'])
-            else:
-                current = DEFAULT_RULES if row['source_path'] == AUTO else self._read_acceptance_rules(row['source_path'])
+            current = self._current_rules(Path(row['source_locator']), row['package'], row['source_path'], row['digest'])
         except StateConflict as error:
             raise StateConflict('无法核对原验收规则，已暂停改进。请检查规则文件并重新同步技能。') from error
         if not current or row['digest'] != current[2] or row['current_rules'] not in (None,row['digest']):
             raise StateConflict('验收规则已更新，已暂停旧方案。请同步技能和规则，用新版本重新试用后再提交反馈。')
 
     def _linked_rules(self, db, locator):
-        row = db.execute(f"""SELECT r.source_path FROM skill_library l
+        row = db.execute(f"""SELECT r.source_path, i.digest, r.digest AS rules_digest FROM skill_library l
             JOIN skill_installations i ON i.rowid=({_DEFAULT_INSTALLATION_ROW})
             JOIN skill_acceptance_rules r ON r.version=i.version
             WHERE l.source_kind='local' AND l.source_locator=? AND l.category='personal'""", (locator,)).fetchone()
         if row:
             try:
+                shared = self.install_directory
+                if shared and Path(locator).parent == shared.personal:
+                    snapshot = shared.personal_rules(Path(locator).name, row['digest'], updating=True)
+                    if snapshot and snapshot[2] != row['rules_digest']:
+                        return None  # 当前共享版本优先，避免旧实例写回旧标准。
                 if self.install_directory and Path(row['source_path']) == self.install_directory.rule_file(Path(locator).name):
                     if not Path(row['source_path']).is_file():
                         raise StateConflict('共享规则丢失')
@@ -1331,13 +1338,13 @@ class SkillLibrary:
                     managed = source | {'path': str(path.resolve()), 'imported_from': source['path']}
                     current = rules
                     if current is None:
-                        with self.store.session() as db:
-                            current = self._linked_rules(db, target)
-                        if current is None:
-                            linked = shared.previous_import(name, source['path'], rules_path=True)
-                            if linked:
-                                current = self._read_acceptance_rules(linked)
-                            else:
+                        linked = shared.previous_import(name, source['path'], rules_path=True)
+                        if linked:
+                            current = self._read_acceptance_rules(linked)
+                        else:
+                            with self.store.session() as db:
+                                current = self._linked_rules(db, target)
+                            if current is None:
                                 current = shared.personal_rules(name, package.digest, updating=True)
                     return shared.register_personal(name, package.digest, current, lambda: self._register(
                         package, managed, managed['path'], name, category='personal', alias=name, rules=current),
