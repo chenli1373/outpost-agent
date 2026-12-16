@@ -132,6 +132,22 @@ def selection(text):
 
 def choices(text):
     """仅在列表后解析连续编号，保留用户指定的顺序。"""
+    range_match = re.fullmatch(r'(?:请选|请|帮我|把|就|选|我要|用|看|拿|先)?\s*前([0-9一二两三四五六七八九十]+)(?:个|份|张|篇|项|号)?[，,。\s]*(.*)', text.strip())
+    if range_match:
+        token = range_match[1].replace('两', '二')
+        if token.isdecimal():
+            count = int(token)
+        elif token in '零一二三四五六七八九十':
+            count = '零一二三四五六七八九十'.index(token)
+        elif token.startswith('十'):
+            count = 10 + ('零一二三四五六七八九'.index(token[1]) if len(token) == 2 else 0)
+        elif token.endswith('十') and token[0] in '一二三四五六七八九':
+            count = '一二三四五六七八九'.index(token[0]) * 10
+        else:
+            return None
+        if 1 <= count <= 16 and (not range_match[2] or followup(range_match[2])):
+            return list(range(count)), range_match[2]
+        return None
     parts = re.split(r'\s*(?:和|跟|还有|以及|、|,|，)\s*(?=第?[0-9一二两三四五六七八九十])', text)
     if len(parts) > 16:
         return None
