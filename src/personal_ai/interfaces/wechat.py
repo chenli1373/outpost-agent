@@ -239,6 +239,7 @@ class WeChatConnector:
                     JOIN wechat_private_sessions s ON i.generation=s.generation AND i.selection=s.selection
                     WHERE i.status='queued' ORDER BY i.id""").fetchall():
                 self._reserve(db, row['task_id'], row['id'])
+        self.reconcile_unified_deliveries()
         self.service.shared_session = self.is_shared
 
     def is_shared(self, task_id):
@@ -1702,6 +1703,47 @@ class WeChatConnector:
         except (KeyError, ValueError):
             # 渠道专用账本仍然是发送事实的后备记录。
             return
+
+    def reconcile_unified_deliveries(self):
+        """将旧微信交付账本幂等补入 Runtime 统一账本，不触发发送。"""
+        legacy = []
+        with self.store.session() as db:
+            rows = db.execute('''SELECT i.id AS input_id,i.task_id,i.session_id,i.generation,
+                    o.status,o.provider_id,a.id AS artifact_id,m.content
+                FROM wechat_private_outbox o JOIN wechat_private_inputs i ON i.id=o.input_id
+                JOIN runtime_artifacts a ON a.task_id=i.task_id AND a.session_id=i.session_id
+                JOIN runtime_messages m ON a.content_ref='runtime-message://'||m.id
+                    AND m.role='assistant' AND m.id>i.input_id
+                WHERE i.task_id IS NOT NULL
+                AND a.id=(SELECT min(a2.id) FROM runtime_artifacts a2 JOIN runtime_messages m2
+                    ON a2.content_ref='runtime-message://'||m2.id
+                    WHERE a2.task_id=i.task_id AND a2.session_id=i.session_id
+                    AND a2.kind='runtime_response' AND m2.role='assistant' AND m2.id>i.input_id)
+                ORDER BY i.id''').fetchall()
+            legacy.extend(('reply', dict(row)) for row in rows)
+            rows = db.execute('''SELECT d.artifact_id,a.task_id,d.generation,d.status,b.chat_id
+                FROM wechat_report_deliveries d JOIN runtime_artifacts a ON a.id=d.artifact_id
+                LEFT JOIN wechat_private_binding b ON b.generation=d.generation
+                WHERE 1=1 ''').fetchall()
+            legacy.extend(('report', dict(row)) for row in rows)
+        status_map = {'pending': 'pending', 'sending': 'unknown', 'retry': 'pending', 'sent': 'sent',
+                      'failed': 'failed', 'unknown': 'unknown'}
+        for kind, row in legacy:
+            if kind == 'reply':
+                status = status_map.get(row['status'], 'unknown')
+                self.runtime.record_delivery(
+                    row['task_id'], row['artifact_id'], channel='wechat', target='legacy',
+                    idempotency_key=f"legacy-wechat:{row['input_id']}", status=status,
+                    request_digest=sha256((row['content'] or '').encode()).hexdigest(),
+                    retry_allowed=status in {'failed', 'unknown'})
+            else:
+                status = status_map.get(row['status'], 'unknown')
+                self.runtime.record_delivery(
+                    row['task_id'], row['artifact_id'], channel='wechat',
+                    target=row.get('chat_id') or 'legacy',
+                    idempotency_key=f"legacy-wechat-report:{row['artifact_id']}", status=status,
+                    retry_allowed=status in {'failed', 'unknown'})
+        return len(legacy)
 
     def typing_input(self, generation):
         awaiting = {request['task_id'] for request in self.service.pending_web_requests()}
