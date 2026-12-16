@@ -21,6 +21,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Reques
 from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
+from ...application.desktop_documents import Upload
 from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
@@ -622,6 +623,7 @@ class WorkLink(BaseModel):
 
 
 class RuntimeFollowupRequest(RuntimePrompt):
+    upload: Upload | None = None
     work_link: WorkLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
@@ -740,7 +742,14 @@ class RuntimeBudgetRequest(BaseModel):
     total_limit: int = Field(strict=True, ge=1, le=2**63 - 1)
 
 
+class OfficeReceipt(BaseModel):
+    number: int = Field(gt=0, lt=2**63)
+    digest: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class RuntimeTaskRequest(RuntimePrompt):
+    upload: Upload | None = None
+    wechat_office: OfficeReceipt | None = None
     work_link: WorkLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     session_name: str | None = Field(default=None, max_length=200)
@@ -2185,7 +2194,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proactive_latest=lambda: next((row['content'] for row in reversed(
                         proactive.messages(limit=20, proactive_session=True)) if row['source'] == 'proactive'), None),
                     prepare_image=prepare_wechat_image,
-                    documents=clawbot,
+                    documents=clawbot, document_runner=frozen_runner if managed_runtime else None,
                 )
 
                 async def dispatch_wechat():
@@ -3062,6 +3071,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             project_work().cancel_schedule(task_id)
             return {'cancelled': True}
 
+        @app.get('/runtime/cloud-files')
+        def cloud_files():
+            return runtime_service.documents.files()
+
+        @app.delete('/runtime/cloud-files/{number}')
+        async def delete_cloud_file(number: int):
+            await runtime_service.documents.delete(number)
+            return {'deleted': True}
+
         @app.get('/runtime/approval-review')
         async def approval_review_status(task_id: int | None = None):
             if not managed_runtime:
@@ -3320,6 +3338,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['record_input'] = proactive.link_input(request.work_link)
             if record_trial is not None:
                 submit_kwargs['record_input'] = record_trial
+            if request.upload:
+                if request.wechat_office or not request.reference_configuration:
+                    raise StateConflict('请单独核对文件和模型。')
+                submit_kwargs['upload'] = request.upload
+            if receipt := request.wechat_office:
+                if (not managed_runtime or scope != 'installed' or request.skill_trial or request.mode != 'interactive'
+                        or len(request.references) != 1 or request.work_link or request.previous_task_id or request.project_path
+                        or not skill_library.invocation_metadata([version])[version].get('office_source')):
+                    raise StateConflict('微信办公申请只能在电脑上单独交给本机办公工具。')
+                submit_kwargs['record_input'] = require_clawbot().connector.office_receipt(
+                    receipt.number, receipt.digest, request.references[0], request.prompt)
             handle = await runtime_service.submit(request.prompt, **submit_kwargs)
             if managed_runtime and request.approval_review:
                 runtime_service.approval_reviewer.bind(handle, request)
@@ -3896,6 +3925,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 reference_options['record_input'] = proactive.link_input(request.work_link)
+            if request.upload:
+                if not request.reference_configuration:
+                    raise StateConflict('请核对文件和模型。')
+                reference_options['upload'] = request.upload
             handle = await runtime_service.followup(task_id, request.prompt, **reference_options)
             if handle and managed_runtime and request.approval_review:
                 runtime_service.approval_reviewer.bind(handle, request)

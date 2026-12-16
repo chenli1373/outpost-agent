@@ -795,7 +795,7 @@ class RuntimeStore:
         row = db.execute('SELECT COUNT(*), COALESCE(MAX(turn), 0) FROM runtime_model_calls WHERE session_id=?',
                          (session_id,)).fetchone()
         auxiliary = db.execute("""SELECT COUNT(*) FROM model_calls
-            WHERE kind IN ('wechat_document','approval_review') AND budget_bucket='runtime_session' AND budget_owner=?""",
+            WHERE kind IN ('wechat_document','document_route','desktop_document','approval_review') AND budget_bucket='runtime_session' AND budget_owner=?""",
             (session_id,)).fetchone()[0]
         return row[0] + auxiliary, row[1]
 

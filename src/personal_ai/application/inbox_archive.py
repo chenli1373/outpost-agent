@@ -210,7 +210,7 @@ class InboxArchive:
         """每批材料只查当前绑定的申请编号和状态，优先显示尚未结束的申请。"""
         if not items or not db.execute("SELECT 1 FROM pragma_table_info('wechat_document_questions') WHERE name='material_id'").fetchone():
             return {}
-        rows = db.execute("""SELECT d.material_id,d.input_id,d.status FROM wechat_document_questions d
+        rows = db.execute("""SELECT d.material_id,d.input_id,d.status,d.purpose FROM wechat_document_questions d
             JOIN wechat_private_inputs i ON i.id=d.input_id
             JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
             WHERE d.material_id IN (SELECT value FROM json_each(?))
@@ -219,7 +219,10 @@ class InboxArchive:
             (json.dumps([item['id'] for item in items]), generation, generation))
         latest = {}
         for row in rows:
-            latest.setdefault(row['material_id'], {'input_id': row['input_id'], 'status': row['status']})
+            request = {'input_id': row['input_id'], 'status': row['status']}
+            if row['purpose'] == 'office':
+                request['purpose'] = 'office'
+            latest.setdefault(row['material_id'], request)
         return {key: value for key, value in latest.items() if value['status'] not in ('revoked', 'completed')}
 
     @staticmethod

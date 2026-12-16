@@ -13,6 +13,7 @@ from typing import Callable
 from unicodedata import category
 
 from ..domain.work_versions import DRAFT_GUIDE
+from .desktop_documents import DesktopDocuments
 from .calendar_tasks import ScheduledNetworkGateway
 from .scheduled_reports import standard_tech_weekly
 from ..adapters.pi.model import PiModelAdapter
@@ -96,6 +97,7 @@ class RuntimeService:
         if max_tool_proposals is not None and max_tool_proposals < 0:
             raise ValueError('max_tool_proposals must be non-negative')
         self.runtime = runtime
+        self.documents = DesktopDocuments(runtime)
         self.discovery = DiscoveryRecords(runtime.store)
         self.shared_session: Callable[[int], bool] | None = None
         self.adapter_factory = adapter_factory
@@ -165,7 +167,11 @@ class RuntimeService:
                      discovery_submission=None, skill_trial=None, skill_no_arguments=False, skill_catalog=None, smart_office=False, smart_project=False,
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
-                     watch_baseline=False):
+                     watch_baseline=False, upload=None):
+        if upload:
+            upload.check(references, prompt)
+            if mode != "interactive" or start_paused or include_git or skill_trial or calendar_permission:
+                raise StateConflict("文件上传仅限当次交互请求。")
         if skill_trial is not None and skill_scope != 'installed':
             raise StateConflict('已安装 Skill 需要明确的独立试用授权')
         # Interactive work uses explicit caps; unattended work retains bounded defaults.
@@ -386,7 +392,7 @@ class RuntimeService:
         self._schedule(task_id, session_id, permission=self._project_permission(
             broker, task_id, bound_root, project_access,
             checks=smart_project and mode == 'interactive' and not skill_scope and not start_paused),
-                       paused=start_paused, ordered_input=ordered_input)
+                       paused=start_paused, ordered_input=ordered_input, upload=upload)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules))
 
@@ -536,7 +542,11 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
-                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None):
+                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None):
+        if upload:
+            upload.check(references, prompt)
+            if start_paused or include_git or scheduled_due or harness_replay or existing_material_only:
+                raise StateConflict("请在当前交互会话重新确认文件。")
         self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
@@ -625,7 +635,7 @@ class RuntimeService:
         self._schedule(task_id, session_id, permission=self._project_permission(
             watch_permission or permission, task_id, bound_root, project_access,
             checks=smart_project and not start_paused and scheduled_due is None and not harness_replay
-            and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input)
+            and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input, upload=upload)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules is not None))
 
@@ -744,7 +754,7 @@ class RuntimeService:
             entries.append((str(path), preview))
         return prompt + '\n'.join(lines), updated, entries
 
-    def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False):
+    def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False, upload=None):
         if ordered_input:
             self._ordered_input_tasks.add(task_id)
         resume_event = asyncio.Event()
@@ -756,7 +766,7 @@ class RuntimeService:
         self._finished_progress.pop(task_id, None)
         if permission is not None:
             self._permissions[task_id] = permission
-        job = asyncio.create_task(self._run(task_id, session_id, overwrite=overwrite))
+        job = asyncio.create_task(self._run(task_id, session_id, overwrite=overwrite, upload=upload))
         self._jobs[task_id] = job
         job.add_done_callback(lambda completed: self._remember(task_id, completed))
 
@@ -905,7 +915,7 @@ class RuntimeService:
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
                 (task_id,)).fetchone()
 
-    async def _run(self, task_id, session_id, *, overwrite=None):
+    async def _run(self, task_id, session_id, *, overwrite=None, upload=None):
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
         resume_event = self._resume_events[task_id]
         turn_slot_held = False
@@ -1026,6 +1036,14 @@ class RuntimeService:
                 (policy.replay_read_digests, policy.replay_write_digests, policy.replay_output_bytes,
                  policy.replay_edits) = replay_files
 
+            if upload:
+                def document_scope():
+                    if (not resume_event.is_set() or scheduled or replay or replay_files is not None
+                            or self.runtime.task(task_id)['status'] != 'running' or task['mode'] != 'interactive'):
+                        raise StateConflict('这次文件处理已暂停或失效。')
+                    return self._permissions.get(task_id), policy
+
+                await self.documents.attach(upload, task, session_id, document_scope)
             management_registry = ToolRegistry(()) if existing_material_only else None
             if (gateway is not None and policy is not None and permission is not None
                     and ('network.read' in permission.capabilities
@@ -2526,6 +2544,13 @@ class RuntimeService:
 
     def status(self, task_id, *, after=None):
         task = self.runtime.task(task_id)
+        if task['status'] == 'failed':
+            with self.runtime.store.session() as db:
+                row = db.execute('''SELECT detail FROM runtime_events WHERE task_id=? AND type='document_failed'
+                    AND id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='task_scheduled')''',
+                                 (task_id, task_id)).fetchone()
+                if row:
+                    task['document_error'] = json.loads(row[0])['message']
         if bound := self.runtime.project_directory(task_id):
             task['project_directory'] = bound
         if bound or self.inbox_archive is not None:

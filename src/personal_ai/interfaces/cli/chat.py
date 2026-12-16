@@ -17,7 +17,8 @@ from urllib.parse import urlencode
 from unicodedata import normalize
 from uuid import uuid4
 
-from ...application import inbox_dialogue
+from ...application import inbox_dialogue, document_routing as documents
+from ...application.desktop_documents import snapshot as document_snapshot
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
@@ -78,7 +79,7 @@ _WECHAT_ACTIONS = {
     'unshare': '撤回当前任务会话的共享',
     'share-main': '共享当前电脑总会话并切换',
     'unshare-main': '撤回电脑总会话共享',
-    'files': '查看待确认的文档上传申请',
+    'files': '查看待确认的文件处理申请',
     'voice': '查看转写、朗读用量和回执',
     'reports': '查看当前任务的简报投递',
     'reports-on': '确认后开启定时简报推送',
@@ -442,6 +443,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     footer_models = None
     shown_briefings = set()
     routed_input = None
+    pending_office = None
     routed_images = ()
     daily_queue = deque()
     daily_question_id = None
@@ -1201,7 +1203,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 options.append((*option, hint) if hint else option)
         return options
 
-    def confirm_references(prompt, task, alias, *, project_root=None, trusted=False, inbox_paths=()):
+    def confirm_references(prompt, task, alias, *, project_root=None, trusted=False, inbox_paths=(), allow_upload=True):
         references = list(inbox_paths)
         for quoted, plain in _REFERENCE.findall(prompt):
             path = Path(quoted or plain).expanduser()
@@ -1228,6 +1230,36 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if model.get('supports_tools') is False:
             print('当前模型仅支持聊天，请切换到支持工具的模型后引用文件。')
             return None
+        names = list(dict.fromkeys(references))
+        path = Path(names[0])
+        question = _REFERENCE.sub('', prompt).strip()
+        suffix = path.suffix.lower()
+        if (allow_upload and workspace_chat and len(names) == 1 and suffix in documents.FORMATS
+                and model.get('configuration') and 0 < len(question) <= 4000
+                and not documents.PRIVATE.search(str(path) + question)):
+            purpose = documents.route(suffix, question)
+            explicit = re.search('deepseek|云端|图文解析', question, re.I)
+            if purpose == 'office' and explicit:
+                purpose = documents.route(suffix, question, mode='图文' if documents.VISUAL.search(question) else '纯文字')
+            if purpose != 'office' and (explicit or inbox_dialogue.action(question) == 'work' or documents.VISUAL.search(question)):
+                try:
+                    content, digest = document_snapshot(path)
+                except (OSError, ValueError, RuntimeError) as error:
+                    print_error(str(error).translate(_TERMINAL_CONTROLS))
+                    return None
+                details = [str(path), f'{len(content):,} 字节 · 读取{documents.LABELS[purpose]} · 页数和费用未知',
+                           '问题：' + question, 'DeepSeek 保留副本 7 天，解析与问答可能收费。',
+                           f"答案交给 {model.get('endpoint', '当前模型')}，原件只读。"]
+                del content
+                answer = permission_menu('允许将这份文件和问题交给 DeepSeek？',
+                                         ['按原有方式读取，不上传到文件服务', '允许本次上传与问答', '取消'],
+                                         details=[line.translate(_TERMINAL_CONTROLS) for line in details])
+                if answer == 1:
+                    return {'references': names, 'reference_configuration': model['configuration'],
+                            'upload': {'path': str(path), 'confirmed': True, 'question': question,
+                                       'purpose': purpose, 'digest': digest}}
+                if answer != 0:
+                    return None
         if trusted and not inbox_paths:
             return {'references': list(dict.fromkeys(references))} | (
                 {'reference_configuration': model['configuration']} if 'configuration' in model else {})
@@ -2274,6 +2306,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print('用 /skill-manage status 查看安装进度。')
                     except (*_LOOKUP_ERRORS, HTTPError):
                         print('暂时无法读取安装回执。用 /skill-manage status 查询原请求。')
+                if task.get('document_error'):
+                    print_error(task['document_error'].translate(_TERMINAL_CONTROLS))
                 if styled_chat:
                     guidance = runtime_status_guidance(task)
                     if task['status'] == 'failed':
@@ -2411,6 +2445,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 submitted_draft = composer.snapshot() if input_images and tuple(composer.pasted_images) == input_images else raw_prompt
                 if input_images and isinstance(submitted_draft, str):
                     submitted_draft = (*input_images, *raw_prompt)
+                office_request, pending_office = pending_office, None
                 prompt = raw_prompt.strip()
                 previous_draft, draft = draft, ''
                 if not prompt and input_images:
@@ -2832,6 +2867,24 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法打开主动聊天。')
                     continue
+                cloud = re.fullmatch(r'(?:查看|看看|列出)(?:电脑)?云文件|删除(?:电脑)?云文件\s*#?(\d{1,12})', prompt)
+                if cloud and not queued_prompt and not input_images:
+                    try:
+                        rows = call_api('/runtime/cloud-files')
+                        if not rows:
+                            print('电脑端没有有效的云文件。')
+                        for row in rows:
+                            if cloud[1] and str(row['id']) != cloud[1]:
+                                continue
+                            name = row['name'].translate(_TERMINAL_CONTROLS)
+                            state = {'ready': '可用', 'uploading': '上传结果待核对', 'deleting': '删除中'}.get(row['status'], '删除结果待核对')
+                            print(f"#{row['id']} · {name} · {state}")
+                            if cloud[1] and row['status'] in ('ready', 'delete_unknown') and input('只删除 DeepSeek 副本？[y/N] ').strip().lower() == 'y':
+                                call_api('/runtime/cloud-files/' + cloud[1], method='DELETE', timeout=40)
+                                print('云副本已删除，本机原件保留。')
+                    except _LOOKUP_ERRORS:
+                        print_error('未确认云文件状态，请稍后核对。')
+                    continue
                 wechat_intent = _wechat_intent(prompt) if not queued_prompt else None
                 if command == '/wechat' or wechat_intent:
                     draft = previous_draft
@@ -2964,15 +3017,27 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         if candidate.get('path'):
                                             print(f"{candidate['source']} · {candidate['received_at'][:16]} · {candidate['path']}".translate(_TERMINAL_CONTROLS))
                                         print(('问题 · ' + candidate['question']).translate(_TERMINAL_CONTROLS))
+                                        if candidate['purpose'] == 'office':
+                                            if task_id is not None:
+                                                print('请回到电脑总会话再批准，避免把微信材料带入其他任务。')
+                                                continue
+                                            alias = Path(filename).suffix.lower().lstrip('.')
+                                            if alias not in ('pdf', 'docx', 'xlsx') or not candidate.get('path'):
+                                                print('本机办公工具暂不支持这种材料，已保留原件。')
+                                                continue
+                                            print(f'将用本机办公工具处理「{filename}」的副本。要求和处理结果会交给当前模型。')
+                                            pending_office = candidate
+                                            routed_input = f'${alias} 办理微信文件申请'
+                                            continue
                                         print(f"将上传 {filename}（{candidate['bytes']} 字节）至 DeepSeek。"
-                                              f"解析模式为 {candidate['purpose']}，页数和解析费用请以服务结果为准。"
+                                              f"解析范围为 {documents.LABELS.get(candidate['purpose'], candidate['purpose'])}，云副本保留 7 天，页数和解析费用请以服务结果为准。"
                                               "文档问答结果将交给原会话的模型生成回复。")
                                         confirmation = input('输入「允许上传」确认，其余输入退出：').strip()
                                         if confirmation != '允许上传':
                                             continue
                                     call_api(f"{endpoint}/files/{candidate['input_id']}", method='POST',
                                              body={'approved': approve, 'digest': candidate['digest'] if approve else None})
-                                    print('已批准上传该文件。' if approve else '已拒绝上传。')
+                                    print('已批准上传该文件。' if approve else '已拒绝这次文件申请。')
                             elif requests:
                                 for request in requests:
                                     name = request['name'].translate(_TERMINAL_CONTROLS)
@@ -2980,10 +3045,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                     size = f"{request['bytes']} 字节" if request['bytes'] else '文件不可用'
                                     if request.get('path'):
                                         print(f"{request['source']} · {request['received_at'][:16]} · {request['path']}".translate(_TERMINAL_CONTROLS))
-                                    print(f"#{request['input_id']} · {name} · {size} · {request['purpose']}\n  {question}")
+                                    print(f"#{request['input_id']} · {name} · {size} · {documents.LABELS.get(request['purpose'], request['purpose'])}\n  {question}")
                                 print('可以说“批准微信文件申请 3”或“拒绝微信文件申请 3”，请换成对应的编号。')
                             else:
-                                print('没有待确认的微信文件上传申请。')
+                                print('没有待确认的微信文件申请。')
                         elif action == 'status':
                             result = call_api(endpoint)
                             composer.wechat_connect_shortcut = styled_chat and workspace_chat and not result['bound']
@@ -4431,6 +4496,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = prompt
                         continue
                     choice = skills.get(alias)
+                    if office_request and (not choice or not choice.get('office_source')):
+                        print_error('未找到对应的本机办公工具，申请已保留。')
+                        continue
                     if export:
                         if not choice or not choice.get('office_source'):
                             print_error('没有找到对应的本机办公工具。报告已保留，请检查办公工具安装。')
@@ -4467,7 +4535,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         '不要读取或转述报告正文，不要改用 paragraphs 重写。失败时停止并说明。'
                                         '简短告知核对结果、页数和表格数，不展示内部命令或参数。')
                     references = confirm_references(skill_prompt, task, model_alias, project_root=directory_project,
-                                                    inbox_paths=(str(source),) if export else ())
+                                                    allow_upload=not office_request and not export,
+                                                    inbox_paths=(office_request['path'],) if office_request else (str(source),) if export else ())
+                    if office_request and references is not None:
+                        skill_prompt = office_request['question']
+                        references['wechat_office'] = {'number': office_request['input_id'], 'digest': office_request['digest']}
                     if references is None:
                         draft = prompt
                         continue
@@ -4522,7 +4594,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if pending_session_name:
                         body['session_name'] = pending_session_name
                     try:
-                        if workspace_chat and task_id is None and (link := call_api('/daily-chat/work-link').get('work_link')):
+                        if not office_request and workspace_chat and task_id is None and (link := call_api('/daily-chat/work-link').get('work_link')):
                             body['work_link'] = link
                         submitted = call_api('/runtime/tasks', method='POST', body=body)
                         task_id = submitted['task_id']
@@ -4778,6 +4850,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     new_project = quoted or plain
                     start_new = True
                 elif (workspace_chat and task is None and (not command.startswith('/') or '/' in command[1:])
+                      and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
                       and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True}
@@ -5013,7 +5086,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             draft = submitted_draft
                             continue
                     references = confirm_references(prompt, continued_project if start_new else task,
-                                                    model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths)
+                                                    model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths, allow_upload=not include_git)
                     if references is None:
                         draft = submitted_draft
                         continue

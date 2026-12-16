@@ -13,6 +13,8 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from . import wechat_inbox
+from ..application import document_routing as routing
+from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
@@ -84,7 +86,7 @@ def _session_title(goal, limit):
 class WeChatConnector:
     def __init__(self, runtime_service, transport: WeChatTransport, *, select_model=lambda: None,
                  validate_model=lambda _: None, proactive_reply=None, proactive_latest=None, prepare_image=None,
-                 documents=None, daily_reply=None):
+                 documents=None, daily_reply=None, document_runner=None):
         self.service = runtime_service
         self.runtime = runtime_service.runtime
         self.store = self.runtime.store
@@ -95,6 +97,7 @@ class WeChatConnector:
         self.proactive_latest = proactive_latest
         self.prepare_image = prepare_image
         self.documents = documents
+        self.document_runner = document_runner
         self.daily_reply = daily_reply
         self._delivery_lock = asyncio.Lock()
         with self.store.session() as db:
@@ -183,6 +186,9 @@ class WeChatConnector:
                 UPDATE wechat_private_inputs SET status='notice',text='文档服务请求在中断时状态未确认，请先在电脑端核对。'
                     WHERE status<>'revoked' AND id IN (SELECT input_id FROM wechat_document_questions WHERE status='running');
                 UPDATE wechat_document_questions SET status='unknown' WHERE status='running';
+                UPDATE wechat_private_inputs SET status='notice',text='文件已保存，处理曾中断，请重新交办。'
+                    WHERE status='routing';
+                UPDATE wechat_document_questions SET status='failed' WHERE status='routing';
                 UPDATE wechat_private_inputs SET status='notice',text='云文件删除请求曾中断，请在电脑端核对 DeepSeek 状态。'
                     WHERE id IN (SELECT input_id FROM wechat_document_deletions WHERE status='running');
                 UPDATE wechat_document_deletions SET status='unknown' WHERE status='running';
@@ -421,10 +427,10 @@ class WeChatConnector:
                     WHERE generation=? AND selection=? AND status='queued' ''', (generation, selection)).fetchall():
                     self.runtime.inputs.release_external(db, f"wechat:{row['id']}")
                 db.execute('''UPDATE wechat_private_inputs SET status='revoked'
-                    WHERE generation=? AND selection=? AND status IN ('queued','accepted','notice','send_artifact','send_voice')''',
+                    WHERE generation=? AND selection=? AND status IN ('queued','accepted','notice','send_artifact','send_voice','planning','routing')''',
                            (generation, selection))
                 db.execute('''UPDATE wechat_document_questions SET status='revoked'
-                    WHERE status IN ('waiting','approved','denied') AND input_id IN (
+                    WHERE status IN ('waiting','approved','denied','routing','planning') AND input_id IN (
                         SELECT id FROM wechat_private_inputs WHERE generation=? AND selection=?)''',
                            (generation, selection))
                 if binding['selection'] == selection:
@@ -483,7 +489,11 @@ class WeChatConnector:
                         and wechat_inbox.handle(self, db, item, attachment=name)):
                     return WeChatReceipt(event.message_id, 'notice')
                 if document:
-                    self._request_document(db, item, document[1], name, document[2])
+                    source = item if event.attachment else db.execute("""SELECT generation,source_id FROM wechat_private_inputs
+                        WHERE generation=? AND id<? ORDER BY id DESC LIMIT 1""", (item['generation'], item['id'])).fetchone()
+                    ids = wechat_inbox.received_ids(db, source) if getattr(self.documents, 'inbox', None) else []
+                    self._request_document(db, item, document[1], name, document[2],
+                                           material_id=ids[0] if len(ids) == 1 else None)
                     return WeChatReceipt(event.message_id, 'notice')
             if event.intake_notice and not (attachment and inline_image):
                 result = event.intake_notice
@@ -681,7 +691,7 @@ class WeChatConnector:
             if material:
                 self.runtime._event(db, task_id, session_id, 'wechat_inbox_material', {'inbox_paths': [material[0]]})
             db.execute("""UPDATE model_calls SET budget_owner=?,budget_bucket='runtime_session'
-                WHERE kind='wechat_document' AND owner=? AND budget_owner IS NULL""",
+                WHERE kind IN ('wechat_document','document_route') AND owner=? AND budget_owner IS NULL""",
                 (session_id, int(item['source_id'].removeprefix('document:'))))
         db.execute('INSERT OR IGNORE INTO wechat_private_sessions VALUES (?,?,?)',
                    (item['generation'], item['selection'], task_id))
@@ -806,11 +816,19 @@ class WeChatConnector:
         queued = db.execute("""SELECT COUNT(*) FROM wechat_private_inputs
             WHERE generation=? AND status IN ('queued','proactive_queued','daily_queued') AND id IS NOT ?""",
                             (generation, exclude)).fetchone()[0]
-        documents = db.execute("""SELECT COUNT(*) FROM wechat_document_questions q
-            JOIN wechat_private_inputs i ON q.input_id=i.id WHERE i.generation=? AND q.status='waiting'""",
-                               (generation,)).fetchone()[0]
+        cloud_documents = db.execute("""SELECT COUNT(*) FROM wechat_document_questions q
+            JOIN wechat_private_inputs i ON q.input_id=i.id
+            WHERE i.generation=? AND q.status='waiting' AND q.purpose <> 'office'""",
+                                      (generation,)).fetchone()[0]
+        office_documents = db.execute("""SELECT COUNT(*) FROM wechat_document_questions q
+            JOIN wechat_private_inputs i ON q.input_id=i.id
+            WHERE i.generation=? AND q.status='waiting' AND q.purpose='office'""",
+                                      (generation,)).fetchone()[0]
+        document_status = f'待电脑确认上传 {cloud_documents} 份'
+        if office_documents:
+            document_status += f' · 待电脑确认本机处理 {office_documents} 份'
         return (f'当前微信会话{number} · {title}\n'
-                f'微信排队 {queued} 条 · 待电脑确认上传 {documents} 份\n'
+                f'微信排队 {queued} 条 · {document_status}\n'
                 f'语音识别{"已开启" if binding["voice_asr"] else "已关闭"} · '
                 f'主动聊天提醒{"已开启" if binding["proactive_reminders"] else "已关闭"}')
 
@@ -1079,19 +1097,65 @@ class WeChatConnector:
         db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (result, item['id']))
         return True
 
-    @staticmethod
-    def _request_document(db, item, mode, name, question, *, material_id=None):
+    def _request_document(self, db, item, mode, name, question, *, material_id=None):
         suffix = Path(name).suffix.lower()
-        if suffix not in {'.pdf', '.docx', '.pptx', '.xlsx'} or len(question) > 4000:
+        if suffix not in routing.FORMATS or len(question) > 4000:
             message = '请指定 Inbox 中的 PDF、DOCX、PPTX 或 XLSX，问题最长 4000 字。'
+        elif routing.PRIVATE.search(name + ' ' + question):
+            message = '原件已留在电脑，没有上传。请在电脑收件箱中处理这份受限材料。'
         else:
-            purpose = 'user_data' if suffix == '.xlsx' else (
-                'rich_layout_recognition' if mode == '图文' or (mode is None and suffix == '.pptx') else 'text_recognition')
+            plan = self.document_runner is not None and not mode and material_id is not None
+            purpose = routing.route(suffix, question, mode=mode)
+            status = 'planning' if plan else 'waiting'
+            if not plan and purpose == 'office' and material_id is None:
+                db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
+                           ('这项任务适合本机办公处理。请在电脑收件箱中打开原件。', item['id']))
+                return
             db.execute("""INSERT INTO wechat_document_questions(input_id,name,purpose,question,status,material_id)
-                       VALUES (?,?,?,?,'waiting',?)""", (item['id'], name, purpose, question, material_id))
-            message = (f"文档申请 #{item['id']} 已创建。文件「{name}」，要求「{question[:100]}」。请在电脑说“查看微信文件申请”，核对后批准上传至 DeepSeek。"
-                       f"\n上传后，可说「删除云文件 {item['id']}」撤下云端副本，本机附件会保留。")
+                       VALUES (?,?,?,?,?,?)""", (item['id'], name, purpose, question, status, material_id))
+            if plan:
+                db.execute("UPDATE wechat_private_inputs SET status='planning' WHERE id=?", (item['id'],))
+                return
+            message = self._document_notice(item['id'], name, question, purpose)
         db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+
+    @staticmethod
+    def _document_notice(number, name, question, purpose):
+        if purpose == 'office':
+            return (f'「{name}」适合在电脑上计算或制作文件，原件未上传。'
+                    f'请在电脑说“批准微信文件申请 {number}”，核对后继续。')
+        return (f'文档申请 #{number} 已创建。文件「{name}」，要求「{question[:100]}」。'
+                f'我会读取{routing.LABELS[purpose]}。请在电脑说“查看微信文件申请”，核对后批准上传至 DeepSeek。'
+                f'\n上传后，可说「删除云文件 {number}」撤下云端副本，本机附件会保留。')
+
+    async def _plan_document(self):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT d.*,coalesce(i.task_id,s.task_id) AS target FROM wechat_document_questions d
+                JOIN wechat_private_inputs i ON i.id=d.input_id JOIN wechat_private_binding b
+                ON b.active=1 AND b.generation=i.generation LEFT JOIN wechat_private_sessions s
+                ON s.generation=i.generation AND s.selection=i.selection
+                WHERE d.status='planning' AND i.status='planning' ORDER BY d.input_id LIMIT 1""").fetchone()
+            if row is None:
+                return False
+            number = row['input_id']
+            db.execute("UPDATE wechat_private_inputs SET status='routing' WHERE id=?", (number,))
+            db.execute("UPDATE wechat_document_questions SET status='routing' WHERE input_id=?", (number,))
+        try:
+            verdict = await routing.classify(self, row)
+        except Exception:
+            # 模型不可用时只按原始要求选择路径，不批准任何操作。
+            verdict = ''
+        purpose = routing.route(Path(row['name']).suffix.lower(), row['question'], verdict)
+        hold = purpose == 'hold'
+        text = ('已保留原件，未上传。' if hold else self._document_notice(number, row['name'], row['question'], purpose))
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("""UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=? AND status='routing'
+                    AND generation=(SELECT generation FROM wechat_private_binding WHERE active=1)""", (text, number)).rowcount:
+                db.execute("UPDATE wechat_document_questions SET status=?,purpose=? WHERE input_id=? AND status='routing'",
+                           ('completed' if hold else 'waiting', purpose, number))
+        return True
 
     def _request_document_deletion(self, db, item, number):
         document = db.execute('''SELECT d.*,x.status AS deletion_status FROM wechat_document_questions d
@@ -1167,10 +1231,32 @@ class WeChatConnector:
             })
         return result
 
+    def office_receipt(self, number, digest, path, question):
+        active = next((r for r in self.document_requests() if r['input_id'] == number), None)
+        if (not active or active['purpose'] != 'office' or active['digest'] != digest
+                or active.get('path') != path or question != active['question']):
+            raise StateConflict('文件申请已变化，请重新查看微信文件申请。')
+
+        def record(db, task, session, message):
+            row = db.execute("""SELECT i.* FROM wechat_private_inputs i JOIN wechat_private_binding b
+                ON i.generation=b.generation AND b.active=1 JOIN wechat_document_questions d ON i.id=d.input_id
+                WHERE i.id=? AND i.status='notice' AND d.status='waiting' AND d.purpose='office'""", (number,)).fetchone()
+            if not row or snapshot(Path(path))[1] != digest:
+                raise StateConflict('文件或微信授权已变化。')
+            db.execute("UPDATE wechat_document_questions SET status='completed',digest=? WHERE input_id=?", (digest, number))
+            db.execute("""UPDATE model_calls SET budget_owner=?,budget_bucket='runtime_session'
+                WHERE kind='document_route' AND owner=? AND budget_owner IS NULL""", (session, number))
+            db.execute("""INSERT INTO wechat_private_inputs(generation,source_id,selection,context_token,status,text)
+                VALUES (?,?,?,?,'notice',?)""", (row['generation'], f'document:{number}', row['selection'],
+                row['context_token'], f'电脑端已接手文件申请 #{number}。可在电脑查看任务 #{task} 的进度和交付文件。'))
+        return record
+
     def decide_document(self, input_id, *, approved, digest=None):
         active = next((row for row in self.document_requests() if row['input_id'] == input_id), None)
         if active is None or approved and (digest is None or digest != active['digest']):
             raise StateConflict('文档或申请已变化，请重新查看微信文件申请')
+        if approved and active['purpose'] == 'office':
+            raise StateConflict('本机任务不能转为上传授权，请在电脑端继续。')
         with self.store.session() as db:
             changed = db.execute('''UPDATE wechat_document_questions SET status=?,digest=? WHERE input_id=?
                 AND status='waiting' AND EXISTS (SELECT 1 FROM wechat_private_inputs i JOIN wechat_private_binding b
@@ -1182,7 +1268,7 @@ class WeChatConnector:
     async def process_document(self):
         if self.documents is None:
             return
-        if await self._process_document_deletion():
+        if await self._process_document_deletion() or await self._plan_document():
             return
         with self.store.session() as db:
             item = db.execute('''SELECT d.*,i.generation,i.selection,COALESCE(i.task_id,s.task_id) AS task_id,i.context_token
@@ -1203,7 +1289,7 @@ class WeChatConnector:
                     (generation,source_id,selection,task_id,context_token,status,text)
                     VALUES (?,?,?,?,?,'notice',?)""", (item['generation'], f"document:{item['input_id']}",
                     item['selection'], item['task_id'], item['context_token'],
-                    f"电脑端已拒绝上传申请 #{item['input_id']}，附件仍留在本机。"))
+                    f"电脑端已拒绝{'处理' if item['purpose'] == 'office' else '上传'}申请 #{item['input_id']}，附件仍留在本机。"))
                 return
             db.execute("UPDATE wechat_document_questions SET status='running' WHERE input_id=?", (item['input_id'],))
         prompt = None

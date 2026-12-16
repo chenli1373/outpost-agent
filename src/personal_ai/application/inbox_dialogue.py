@@ -21,6 +21,9 @@ _KINDS = {'表格': {'.xlsx', '.xls', '.csv'}, '图片': {'.png', '.jpg', '.jpeg
 def upload_label(request):
     labels = {'waiting': '等待电脑确认上传', 'approved': '已批准，等待处理', 'running': '文档处理中',
               'denied': '电脑已拒绝上传', 'failed': '文档处理失败', 'unknown': '上传结果待核实'}
+    labels.update(planning='等待判断处理方式', routing='正在判断处理方式')
+    if request.get('purpose') == 'office':
+        labels.update(waiting='等待电脑确认本机处理', denied='电脑已拒绝本机处理')
     return f"微信申请 #{request['input_id']} · {labels.get(request['status'], '状态待核实')}"
 
 
