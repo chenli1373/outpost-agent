@@ -1944,6 +1944,10 @@ class RuntimeStore:
                                WHERE s.id=? AND s.task_id=?''', (session_id, task_id)).fetchone()
         if attempt is None:
             raise KeyError((task_id, session_id))
+        if version > 1:
+            db.execute('''UPDATE runtime_artifacts SET status='superseded'
+                WHERE task_id=? AND kind=? AND version<? AND status IN ('building','ready')''',
+                       (task_id, kind, version))
         row = db.execute('''INSERT INTO runtime_artifacts(
                                     task_id,session_id,skill_version,loaded_skills,kind,format,version,content_ref,status,created_at)
                                 VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id,task_id,session_id,skill_version,loaded_skills,

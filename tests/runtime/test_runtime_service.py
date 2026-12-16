@@ -3449,3 +3449,15 @@ def test_accept_artifact_updates_lifecycle_status(tmp_path):
         db.execute('UPDATE runtime_sessions SET status=\'completed\' WHERE id=?', (session_id,))
     store.accept_artifact(task_id, artifact['id'])
     assert store.artifacts(task_id)[0]['status'] == 'accepted'
+
+
+def test_newer_artifact_supersedes_older_ready_version(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    first = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                  content_ref='file:///tmp/old.txt', version=1)
+    second = store.record_artifact(task_id, session_id, kind='runtime_file', format='text/plain',
+                                   content_ref='file:///tmp/new.txt', version=2)
+    rows = {item['id']: item for item in store.artifacts(task_id)}
+    assert rows[first['id']]['status'] == 'superseded'
+    assert rows[second['id']]['status'] == 'ready'
