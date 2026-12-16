@@ -4032,7 +4032,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 install = ['install-skill', update['directory']]
                                 if update['personal']:
                                     install.append('--personal')
-                                label += f'  SKILL.md 已更新（{shell_join(install)}）'
+                                if update.get('rules_unavailable'):
+                                    label += '  无法核对验收规则，请检查原文件，当前版本保持不变。'
+                                else:
+                                    changed = '验收规则有更新' if update.get('rules_changed') else 'SKILL.md 已更新'
+                                    label += f'  {changed}（{shell_join(install)}）'
                         if description := skill.get('description'):
                             description = ' '.join(description.split()).replace('<', '&lt;').replace('>', '&gt;')
                             label += '  ' + description

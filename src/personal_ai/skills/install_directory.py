@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import fcntl
 import json
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
@@ -176,14 +177,28 @@ class InstallDirectory:
         except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as error:
             raise StateConflict('共享技能与验收规则不匹配，请从原目录重新同步。') from error
 
-    def previous_import(self, name, source):
+    def previous_import(self, name, source, *, rules_path=False):
         path = self.rule_file(name)
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 7 * 1024 * 1024:
             return None
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
             if data.get('source_hash') == sha256(source.encode()).hexdigest():
-                return data.get('package')
+                if not rules_path:
+                    return data.get('package')
+                linked = data.get('rules_path')
+                if linked is None:
+                    return None
+                for item in (self.root, path.parent, path):
+                    stat = item.stat()
+                    if stat.st_uid != os.getuid() or stat.st_mode & 0o022:
+                        raise StateConflict('共享规则来源权限异常，请重新指定规则文件。')
+                if (not isinstance(linked, str) or not Path(linked).is_absolute()
+                        or data.get('link_digest') != sha256(os.fsencode(source + '\0' + linked)).hexdigest()):
+                    raise StateConflict('共享规则路径已变化，请重新指定规则文件。')
+                return linked
+        except StateConflict:
+            raise
         except (ValueError, AttributeError, OSError, RecursionError):
             return None
 
@@ -196,11 +211,13 @@ class InstallDirectory:
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 7 * 1024 * 1024)):
             raise StateConflict('共享规则文件不可用')
         previous = path.read_bytes() if path.exists() else None
-        if not source and rules[0] == str(path):
+        if rules[0] == str(path):
             return register()
         record = dict(package=digest, text=rules[1].decode('utf-8'), digest=rules[2])
         if source:
             record['source_hash'] = sha256(source.encode()).hexdigest()
+            record['rules_path'] = rules[0]
+            record['link_digest'] = sha256(os.fsencode(source + '\0' + rules[0])).hexdigest()
         _write_json(path, record)
         try:
             return register()

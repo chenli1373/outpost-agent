@@ -851,9 +851,11 @@ class SkillLibrary:
         if not versions:
             return {}
         with self.store.session() as db:
-            rows = db.execute(f'''SELECT selected.version, l.source_locator, l.category, current.digest
+            rows = db.execute(f'''SELECT selected.version, l.source_locator, l.category, current.digest,
+                    r.source_path, r.digest AS rules_digest
                 FROM skill_installations selected JOIN skill_library l ON l.id=selected.skill_id
                 JOIN skill_installations current ON current.rowid=({_DEFAULT_INSTALLATION_ROW})
+                LEFT JOIN skill_acceptance_rules r ON r.version=current.version
                 WHERE l.removed_at IS NULL AND l.source_kind='local'
                   AND selected.version IN (SELECT value FROM json_each(?))''', (json.dumps(versions),)).fetchall()
         updates = {}
@@ -867,8 +869,22 @@ class SkillLibrary:
                 registered = next(file.digest for file in package.files if file.path == 'SKILL.md')
             except (OSError, StateConflict):
                 continue
-            if observed != registered:
-                updates[row['version']] = {'directory': str(source), 'personal': row['category'] == 'personal'}
+            update = {'directory': str(source), 'personal': row['category'] == 'personal'}
+            if row['source_path'] and update['personal']:
+                shared = self.install_directory
+                try:
+                    if shared and Path(row['source_path']) == shared.rule_file(source.name):
+                        current = shared.personal_rules(source.name, row['digest'])
+                    else:
+                        current = self._read_acceptance_rules(row['source_path'])
+                    if not current:
+                        update['rules_unavailable'] = True
+                    elif current[2] != row['rules_digest']:
+                        update['rules_changed'] = True
+                except StateConflict:
+                    update['rules_unavailable'] = True
+            if observed != registered or update.get('rules_changed') or update.get('rules_unavailable'):
+                updates[row['version']] = update
         return updates
 
     def invocation_metadata(self, versions):
@@ -1231,7 +1247,11 @@ class SkillLibrary:
                         with self.store.session() as db:
                             current = self._linked_rules(db, target)
                         if current is None:
-                            current = shared.personal_rules(name, package.digest)
+                            linked = shared.previous_import(name, source['path'], rules_path=True)
+                            if linked:
+                                current = self._read_acceptance_rules(linked)
+                            else:
+                                current = shared.personal_rules(name, package.digest)
                     return shared.register_personal(name, package.digest, current, lambda: self._register(
                         package, managed, managed['path'], name, category='personal', alias=name, rules=current),
                         source=source['path'])
