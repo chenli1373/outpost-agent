@@ -1826,6 +1826,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('恢复提示', reason))
                     fields.extend((message, None) for message in runtime_status_guidance(snapshot))
+                try:
+                    background = call_api('/runtime/background')
+                    fields.append(('后台服务', background.get('summary', '未知')))
+                    if background.get('attention'):
+                        fields.append(('后台待核对', '、'.join(row.get('name', '后台任务') for row in background['attention'])))
+                except _LOOKUP_ERRORS:
+                    fields.append(('后台服务', '暂时无法查询'))
             elif tab == STORAGE_TAB:
                 try:
                     fields = storage_fields(call_api('/runtime/doctor?storage=true')['confirmed'].get('database', {}))
