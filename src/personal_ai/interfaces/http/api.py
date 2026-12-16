@@ -2232,22 +2232,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         await clawbot.sync_typing()
                         await asyncio.sleep(0.5)
 
-                background_supervisor = BackgroundSupervisor()
-                background_supervisor.register('wechat-poll', poll_wechat)
-                background_supervisor.register('wechat-dispatch', dispatch_wechat)
-                background_supervisor.register('wechat-typing', typing_wechat)
-                background_supervisor.register('wechat-proactive', dispatch_wechat_proactive)
-                background_supervisor.register('wechat-documents', dispatch_wechat_documents)
+                background_supervisor = BackgroundSupervisor(state_path=state / 'background-workers.json')
+                background_supervisor.register('wechat-poll', poll_wechat, heartbeat_timeout=60)
+                background_supervisor.register('wechat-dispatch', dispatch_wechat, heartbeat_timeout=60)
+                background_supervisor.register('wechat-typing', typing_wechat, heartbeat_timeout=15)
+                background_supervisor.register('wechat-proactive', dispatch_wechat_proactive, heartbeat_timeout=30)
+                background_supervisor.register('wechat-documents', dispatch_wechat_documents, heartbeat_timeout=90)
             else:
-                background_supervisor = BackgroundSupervisor()
+                background_supervisor = BackgroundSupervisor(state_path=state / 'background-workers.json')
             backup_stop = asyncio.Event()
             background_supervisor.register('backup', lambda: automatic_backup.monitor(
                 state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop,
-                heartbeat=lambda: background_supervisor.heartbeat('backup')))
+                heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay)), heartbeat_timeout=3700)
             background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
                 memory, lambda: dream_job is not None or dream_busy(), backup_stop,
-                heartbeat=lambda: background_supervisor.heartbeat('memory-maintenance')))
-            background_supervisor.register('scheduler', schedule)
+                heartbeat=lambda delay: background_supervisor.set_next_check('memory-maintenance', delay)), heartbeat_timeout=1000)
+            background_supervisor.register('scheduler', schedule, heartbeat_timeout=120)
             try:
                 yield
             finally:
@@ -2318,12 +2318,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     managed_runtime = runtime_service is None and isinstance(runner, PiRunner)
     sandbox = DockerSandbox.from_environment(state=state) if managed_runtime else None
 
+    @app.post('/runtime/background/{name}/restart')
+    async def restart_background(name: str):
+        if background_supervisor is None:
+            raise HTTPException(503, '后台监督器尚未启动')
+        restarted = background_supervisor.restart(name)
+        if not restarted:
+            raise HTTPException(409, '后台任务当前仍在运行，或名称不存在')
+        return {'restarted': restarted}
+
     @app.get('/runtime/background')
     async def background_status():
         return {'workers': background_supervisor.snapshot() if background_supervisor is not None else [],
                 'summary': ('正常' if background_supervisor is not None and all(
                     row['status'] in {'registered', 'running', 'starting'} for row in background_supervisor.snapshot())
-                    else '部分后台能力需要核对') if background_supervisor is not None else '服务尚未启动'}
+                    else '部分后台能力需要核对') if background_supervisor is not None else '服务尚未启动',
+                'attention': [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
+                              if row['status'] in {'paused', 'recovering', 'previously_interrupted', 'cancelled'}]}
 
     @app.get('/runtime/sandbox')
     async def sandbox_status():
@@ -4206,6 +4217,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(409, 'Runtime task cannot be authorized in its current state')
             return runtime_service.status(task_id)
 
+        @app.post('/runtime/tasks/{task_id}/local-approval')
+        async def resolve_local_approval(task_id: int, request: RuntimeWebApproval):
+            if not request.once or not runtime_service.resolve_local_once(task_id, request.request_id, request.approved):
+                raise HTTPException(409, '单次项目审批已失效')
+            return {'resolved': True}
+
         @app.post('/runtime/tasks/{task_id}/web-approval')
         async def resolve_runtime_web_approval(task_id: int, request: RuntimeWebApproval):
             return await TaskDecisions(runtime_service).decide_web(task_id, request.request_id, request.approved, once=request.once)
@@ -4215,12 +4232,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not await runtime_service.revoke(task_id):
                 raise HTTPException(409, 'Runtime task cannot be revoked in its current state')
             return runtime_service.status(task_id)
-
-        @app.post('/runtime/tasks/{task_id}/local-approval')
-        async def resolve_local_approval(task_id: int, request: RuntimeWebApproval):
-            if not request.once or not runtime_service.resolve_local_once(task_id, request.request_id, request.approved):
-                raise HTTPException(409, '单次项目审批已失效')
-            return {'resolved': True}
 
         @app.post('/runtime/tasks/{task_id}/recover')
         async def recover_runtime_task(task_id: int):

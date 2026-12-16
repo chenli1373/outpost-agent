@@ -38,7 +38,7 @@ async def monitor(memory, busy, stop, heartbeat=None):
     delay = 60
     while not stop.is_set():
         if heartbeat is not None:
-            heartbeat()
+            heartbeat(delay)
         try:
             await asyncio.wait_for(stop.wait(), timeout=delay)
             break

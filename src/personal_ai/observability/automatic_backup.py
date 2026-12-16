@@ -141,7 +141,7 @@ async def monitor(state, busy, wake, stop, heartbeat=None):
     delay = 60
     while not stop.is_set():
         if heartbeat is not None:
-            heartbeat()
+            heartbeat(delay)
         try:
             await asyncio.wait_for(wake.wait(), timeout=delay)
         except TimeoutError:
