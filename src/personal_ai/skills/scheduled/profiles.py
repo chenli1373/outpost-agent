@@ -134,8 +134,21 @@ def weekly_sections(inputs, items, pages, verify):
             text = re.sub(r'；[^；。！？\n]+(?:改名|更名|待确认|待核实)[^；。！？\n]*？', '。', text)
             quotes = list(selections.pop())
             versions = re.findall(r'\b[A-Z][a-zA-Z]+(?: [A-Z][a-zA-Z]+){0,3} [0-9]+(?:\.[0-9]+)*', text)
-            if any(version not in ' '.join(quotes) for version in versions):
+            # Only supplement with exact version names from the same receipt.
+            missing_version = False
+            for version in dict.fromkeys(versions):
+                pattern = re.compile(r'(?<![A-Za-z0-9])' + re.escape(version) + r'(?![A-Za-z0-9]|\.\d)')
+                if pattern.search(' '.join(quotes)):
+                    continue
+                matches = {part for page in pages[url] if all(q in page for q in quotes)
+                           for part in passages(page) if pattern.search(part)}
+                if not matches or len(quotes) >= 12:
+                    missing_version = True
+                    break
+                quotes.append(min(matches, key=lambda part: (part.index(version), part)))
+            if missing_version:
                 continue
+            text = re.sub(r'(?m)^输入 *→ *关键处理 *→ *输出 *\n(?=[^\n]+→)', '', text)
             item = item | {'evidence': quotes, 'markdown': text}
         status, body = verify({'status': 'completed', 'items': [item]}, pages, first, end, 1,
                               label_sources=True, require_date=True)
