@@ -56,10 +56,14 @@ class ScheduledSkills:
         return doc
 
     def prompt(self, binding, text):
+        if binding.get('script') is not False:
+            raise StateConflict('当前技能未获准作为模型指令执行。')
         doc = self.check(binding)
         return runtime_skill_prompt(binding['version'], doc['markdown']) + '\n定时任务要求：\n' + text
 
     async def execute(self, binding, payload, authorize):
+        if binding.get('script') is not True or not authorize():
+            raise StateConflict('脚本未获授权或计划已失效。')
         await asyncio.to_thread(self.check, binding)
         with self.library.resource_snapshot(binding['version']) as package:
             script = (package / ENTRY).read_bytes()

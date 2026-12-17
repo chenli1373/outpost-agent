@@ -15,12 +15,14 @@ from pathlib import Path
 from markdown_it import MarkdownIt
 
 from .legacy_reports import ExistingReports, SHANGHAI, next_weekly, weekly_bounds
-from .scheduled_reports import report_sources
-from ..skills.scheduled.profiles import packaged_prompt, profile_for, sectioned
+from .scheduled_reports import model_request, render_result, report_sources
+from ..skills.scheduled.catalog import SOURCES
+from ..skills.scheduled.contracts import Collection
 from ..runtime.docker_sandbox import SandboxError
 from ..artifacts.exports import _write_atomic
 from ..capabilities.network import web_fetch_options, weekly_search_proxy
-from ..runtime.web_evidence import complete_excerpts, supported_item, web_sources
+from ..runtime.web_evidence import web_sources
+from ..skills.scheduled.articles import verify_articles
 from ..domain.calls import ToolResult
 from ..persistence.database import StateConflict
 from ..policy.permissions import PermissionBroker
@@ -72,13 +74,14 @@ class ScheduledNetworkGateway:
 
 
 class CalendarTasks(ExistingReports):
-    def __init__(self, store, output_root, *, skills=None):
+    def __init__(self, store, output_root, *, skills=None, catalog=None):
         self.skills = skills
         self.jobs = {}
         self.next_poll = {}
         self.store = store
         self.output_root = Path(output_root)
-        self.sources = report_sources(Path(store.path).parent)
+        self.catalog = dict(SOURCES if catalog is None else catalog)
+        self.sources = report_sources(Path(store.path).parent, self.catalog)
         with store.session() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS calendar_plans (
@@ -303,26 +306,54 @@ class CalendarTasks(ExistingReports):
         if not notify(row['plan_id'], title, record):
             record('unavailable')
 
-    def source_binding(self, name, now):
+    def _source_grant(self, name, now, *, sampling=False):
+        entry = self.catalog.get(name)
+        if entry is None:
+            return None
         with self.store.session() as db:
-            row = db.execute("""SELECT json_extract(spec,'$.sampling') FROM calendar_plans p WHERE state='active'
+            return db.execute("""SELECT json_extract(spec,'$.sampling') FROM calendar_plans p WHERE state='active'
                 AND json_extract(spec,'$.report_source')=? AND json_extract(spec,'$.expires')>?
-                AND json_extract(spec,'$.sampling') IS NOT NULL
+                AND coalesce(json_extract(spec,'$.source_revision'),1)=?
+                AND coalesce(json_extract(spec,'$.network'),0)=?
+                AND (?=0 OR json_extract(spec,'$.sampling') IS NOT NULL)
                 AND (due IS NOT NULL OR EXISTS (SELECT 1 FROM calendar_runs r WHERE r.plan_id=p.id
-                    AND r.status IN ('pending','running'))) ORDER BY id DESC LIMIT 1""", (name, now)).fetchone()
+                    AND r.status IN ('pending','running'))) ORDER BY id DESC LIMIT 1""",
+                              (name, now, entry.revision, entry.network, sampling)).fetchone()
+
+    def source_authorized(self, name, now):
+        return self._source_grant(name, now) is not None
+
+    def source_binding(self, name, now):
+        row = self._source_grant(name, now, sampling=True)
         return json.loads(row[0]) if row else None
 
     def _poll_sources(self, now):
         # A shared feed advances one bounded page per scheduled step. No permanent collector.
         for key, source in self.sources.items():
-            if not hasattr(source, 'poll') or key in self.jobs or now < self.next_poll.get(key, 0):
+            if (key not in self.catalog or not self.catalog[key].collector or key in self.jobs
+                    or now < self.next_poll.get(key, 0)):
                 continue
-            if source.authorized(self, now):
+            if self.source_authorized(key, now) or self._legacy_source_authorized(key, now):
                 self._start_job(key, self._poll(key, source, now))
 
     async def _poll(self, key, source, now):
         try:
-            delay = await source.poll(self, now)
+            def binding(at):
+                return self.source_binding(key, at)
+
+            async def execute(grant, payload, authorize):
+                def valid():
+                    return grant is not None and binding(time.time()) == grant and authorize()
+
+                if not valid():
+                    raise StateConflict('采集授权已失效')
+                return await self.skills.execute(grant, payload, valid)
+
+            collection = Collection(lambda at: self.source_authorized(key, at),
+                                    lambda at: self._legacy_source_authorized(key, at), binding, execute)
+            delay = await source.poll(collection, now)
+            if not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay < 0:
+                raise ValueError('无效采集间隔')
         except (StateConflict, SandboxError, sqlite3.Error, OSError, ValueError, KeyError, RecursionError):
             delay = 60
         self.next_poll[key] = now + delay
@@ -364,7 +395,10 @@ class CalendarTasks(ExistingReports):
             if source:
                 async with asyncio.timeout(max(0, end - time.time())):
                     result = await self.skills.execute(spec['transform'], inputs['payload'], authorized)
-                spec['inputs'] = source.selected(inputs, result, spec['limit'])
+                spec['inputs'] = source.transform_result(spec, inputs, result)
+                if not isinstance(spec['inputs'], dict) or 'payload' in spec['inputs']:
+                    raise ValueError('数据转换未返回最终输入')
+                json.dumps(spec['inputs'], allow_nan=False)
                 if authorized():
                     with self.store.session() as db:
                         db.execute("UPDATE calendar_runs SET spec=? WHERE plan_id=? AND due=? AND status='pending'",
@@ -387,7 +421,7 @@ class CalendarTasks(ExistingReports):
                 if 'state' in result:
                     db.execute('INSERT OR REPLACE INTO calendar_state VALUES(?,?)', (plan_id, json.dumps(result['state'])))
                 self._finish(db, row, 'completed', started=now, finished=time.time(), delivery='local', files=files)
-        except (StateConflict, SandboxError, ValueError, TypeError, IndexError, OSError, KeyError, RecursionError, sqlite3.Error):
+        except (TimeoutError, StateConflict, SandboxError, ValueError, TypeError, IndexError, OSError, KeyError, RecursionError, sqlite3.Error):
             with self.store.session() as db:
                 self._finish(db, row, 'failed', 'script_failed', started=now, finished=time.time())
             return
@@ -398,7 +432,16 @@ class CalendarTasks(ExistingReports):
             self._poll_sources(now)
         for row in self._enqueue(now):
             spec = json.loads(row['spec'])
-            source = self.sources.get(spec.get('report_source'))
+            key = spec.get('report_source')
+            source = self.sources.get(key)
+            entry = self.catalog.get(key)
+            if key and (not entry or source is None or spec.get('source_revision', 1) != entry.revision or
+                        spec.get('network', False) != entry.network):
+                if row['status'] == 'running' and runtime.has_live_job(row['task_id']):
+                    await runtime.cancel(row['task_id'])
+                with self.store.session() as db:
+                    self._finish(db, row, 'failed', 'source_unavailable', finished=now)
+                continue
             if row['status'] == 'running':
                 task = runtime.runtime.task(row['task_id'])
                 if task['status'] in {'running', 'paused'}:
@@ -429,6 +472,8 @@ class CalendarTasks(ExistingReports):
                             files, partial, results = self._task_report(row, spec, reply, pages)
                         else:
                             files, partial, results = self._report(row, reply, pages)
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        status, reason = 'failed', 'source_failed'
                     except OSError:
                         status, reason = 'failed', 'report_save_failed'
                     else:
@@ -474,24 +519,22 @@ class CalendarTasks(ExistingReports):
                 if saved:
                     self._notify(row, notify, '定时提醒（已延迟）' if now - row['due'] >= 60 else '定时提醒')
                 continue
-            if row['module'] == 'github':
-                try:
-                    files, partial, results = self._report(row, '')
-                except OSError:
-                    with self.store.session() as db:
-                        self._finish(db, row, 'failed', 'report_save_failed', started=now, finished=now)
-                else:
-                    with self.store.session() as db:
-                        saved = self._finish(db, row, 'partial' if partial else 'completed', delivery='local',
-                                             files=files, started=now, finished=now, report_data=results)
-                    if saved:
-                        self._notify(row, notify, '周报补充版已保存')
+            if self._legacy_local_delivery(row, now, notify):
                 continue
             if source:
                 if row['plan_id'] in self.jobs:
                     continue
-                inputs = spec.get('inputs') or source.prepare(spec, row['due'], now)
-                if inputs and 'payload' in inputs and spec.get('transform'):
+                try:
+                    inputs = spec['inputs'] if 'inputs' in spec else source.prepare(spec, row['due'], now)
+                    if inputs is not None:
+                        if not isinstance(inputs, dict):
+                            raise ValueError('数据源需要返回 JSON 对象')
+                        json.dumps(inputs, allow_nan=False)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+                    with self.store.session() as db:
+                        self._finish(db, row, 'failed', 'source_failed', finished=now)
+                    continue
+                if inputs and 'payload' in inputs and spec.get('transform') and 'missing' not in inputs:
                     self._start_job(row['plan_id'], self._script(row, spec, now, notify, source, inputs))
                     continue
                 if inputs is None:
@@ -504,6 +547,9 @@ class CalendarTasks(ExistingReports):
                 if 'missing' in inputs:
                     try:
                         files, _, results = self._task_report(row, spec, '', {})
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        with self.store.session() as db:
+                            self._finish(db, row, 'failed', 'source_failed', started=now, finished=now)
                     except OSError:
                         with self.store.session() as db:
                             self._finish(db, row, 'failed', 'report_save_failed', started=now, finished=now)
@@ -531,16 +577,11 @@ class CalendarTasks(ExistingReports):
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
             try:
-                prompt = source.prompt(spec, inputs) if source else spec['text']
-                if binding:
-                    prompt = await asyncio.to_thread(self.skills.prompt, binding, prompt)
-                elif source and (profile := profile_for(spec)):
-                    # Plans predating pinned writing Skills keep their original output contract.
-                    prompt = packaged_prompt(profile) + '\n' + prompt
-                elif spec['kind'] == 'weekly':
+                if spec['kind'] == 'weekly':
                     prompt = self._legacy_prompt(spec, row)
-                if source:
-                    spec['compact_search'] = sectioned(spec)
+                else:
+                    prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
+                                                     spec.get('inputs'))
             except (StateConflict, ValueError, OSError, KeyError):
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
@@ -588,77 +629,18 @@ class CalendarTasks(ExistingReports):
                     sources.setdefault(url, []).append(' '.join(body.split()))
         return sources
 
-    @staticmethod
-    def _ai_module(data, pages, first, end, limit, *, label_sources=False, require_date=False):
-        if not isinstance(data, dict) or data.get('status') == 'failed':
-            return 'failed', '本期未得到有效结果，无法判断。'
-        if data.get('status') == 'empty':
-            urls = data.get('sources')
-            if isinstance(urls, list) and urls and all(isinstance(url, str) and url in pages for url in urls):
-                note = '本周暂无合适专题。' if limit == 2 else '已读资料中未发现合格动态。'
-                return 'empty', note + '\n\n' + '\n'.join(f'- <{url}>' for url in dict.fromkeys(urls))
-        items = data.get('items')
-        if data.get('status') != 'completed' or not isinstance(items, list) or not items:
-            return 'insufficient', '缺少可核对的原文读取记录，本期无法确认结果。'
-        kept, seen = [], set()
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            day, url, evidence, text = (item.get(k) for k in ('date', 'url', 'evidence', 'markdown'))
-            if not all(isinstance(x, str) and x.strip() for x in (day, url, text)):
-                continue
-            try:
-                date = datetime.strptime(day, '%Y-%m-%d').date().isoformat()
-            except ValueError:
-                continue
-            if not first[:10] <= date < end[:10] or url in seen:
-                continue
-            bodies = pages.get(url, ())
-            window = (first[:10], end[:10])
-            supplemented = False
-            if not supported_item(evidence, text, bodies, event_date=date if require_date else None, window=window):
-                if not require_date or not complete_excerpts(evidence, text, bodies, event_date=date, window=window):
-                    continue
-                supplemented = True
-            label = ''
-            if label_sources:
-                primary = item.get('source_type') == 'primary'
-                if not primary and (item.get('kind') == 'deep_dive' or '精讲' in text):
-                    continue
-                label = ('一手资料' if primary else '媒体转述' if item.get('source_type') == 'secondary'
-                         else '来源性质未确认') + ' · '
-            if supplemented:
-                label += '已按原文复核引文 · '
-            tokens = MarkdownIt('commonmark', {'html': False}).parse(text)
-            if re.search(r'(?:https?|file|javascript|data):|\]\s*\(', text, re.I) or any(child.type in ('link_open', 'image')
-                    for token in tokens for child in token.children or ()):
-                continue
-            seen.add(url)
-            if any(char in url for char in '<>\\'):
-                continue
-            kept.append(f'{text.strip()}\n\n{date} · {label}[阅读原文](<{url}>)')
-            if len(kept) == limit:
-                break
-        if len(kept) != len(items):
-            kept.append('部分条目的日期、原文证据或格式未通过核对，已略去。')
-            return 'insufficient', '\n\n'.join(kept)
-        return 'completed', '\n\n'.join(kept)
+    _ai_module = staticmethod(verify_articles)  # old combined report contract
 
     def _task_report(self, row, spec, reply, pages):
-        try:
-            data = json.loads(reply.strip().removeprefix('```json').removesuffix('```').strip())
-        except (ValueError, RecursionError):
-            data = {}
-        source = self.sources[spec['report_source']]
-        status, content = source.render(spec, spec['inputs'], data if isinstance(data, dict) else {}, pages,
-                                        self._ai_module)
+        entry = self.catalog[spec['report_source']]
+        source = self.sources[entry.key]
+        execution = entry.execution(spec)
+        status, content = render_result(source, execution, spec, reply, pages, self._ai_module)
         stamp = datetime.fromtimestamp(row['due'], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
-        title = spec['title'].replace('\n', ' ')
-        layout = None
-        if hasattr(source, 'presentation'):
-            title, layout = source.presentation(spec, title)
+        title = execution.title or spec['title'].replace('\n', ' ')
+        layout = execution.layout
         safe_title = re.sub(r'([\[\]<>`*_])', r'\\\1', title)
-        body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {source.label}\n\n{content}\n'
+        body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {entry.label}\n\n{content}\n'
         target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
         files = self._save_report(target, body, title, layout=layout)
         return files, status not in ('completed', 'empty'), {'report': (status, content)}

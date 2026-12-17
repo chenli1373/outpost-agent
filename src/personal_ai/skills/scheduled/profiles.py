@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 
 from ..package import read_package
+from .contracts import Execution
+from .weekly_reader import weekly_reader
 from ...runtime.report_search import passages
 from ...agents.executor import runtime_skill_prompt
 
@@ -29,28 +31,31 @@ def standard_tech_weekly(text):
 
 
 def profile_for(spec):
+    """Compatibility lookup for old callers. Source registrations own the defaults."""
     if spec.get('skill'):
         return spec['skill']['alias']
-    if spec.get('profile_resolved'):
-        return None
-    if spec.get('report_source') == 'github_stars':
-        return 'github-growth-weekly'
-    if spec.get('report_source') == 'web' and standard_tech_weekly(spec.get('text', '')):
-        return 'ai-technology-weekly'
+    if not spec.get('profile_resolved'):
+        from .catalog import SOURCES
+        entry = SOURCES.get(spec.get('report_source'))
+        if entry:
+            return entry.execution(spec).writer
     return None
 
 
-def bind_profile(skills, spec):
-    if spec.get('skill'):
-        return
-    name = profile_for(spec)
-    spec['profile_resolved'] = True
-    if name:
-        spec['skill'] = skills.install_template(name, script=False)
+def web_execution(spec):
+    binding = spec.get('skill')
+    selected = (binding['alias'] == 'ai-technology-weekly' if binding else
+                not spec.get('profile_resolved') and standard_tech_weekly(spec.get('text', '')))
+    if selected:
+        return Execution(writer='ai-technology-weekly', indexed=True, protocol='indexed-research',
+                         title='AI 技术周报', layout=weekly_reader, render=render_weekly)
+    return Execution(protocol='web-research')
 
 
-def sectioned(spec):
-    return profile_for(spec) == 'ai-technology-weekly'
+def render_weekly(spec, inputs, data, pages, verify):
+    if data.get('status') == 'completed' and isinstance(data.get('items'), list):
+        return weekly_sections(inputs, data['items'], pages, verify)
+    return None
 
 
 report_title = r'(?i:github|ai)\s*(?:技术|增长)?周报'
@@ -66,34 +71,6 @@ def weekly_request(body):
     if not re.search(r'周报|增长|涨星|涨得|涨粉|新增.*星|技术动态', body):
         return False
     return True
-
-
-def report_options(text, number_pattern, parse_number):
-    if re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text):
-        return None
-    if re.search(r'github', text, re.I) and re.search(r'star|增长|涨星|涨得|新增.*星|增星|github\s*周报', text, re.I):
-        count = re.search(rf'(?:top\s*|前\s*|最快的?\s*|最多的?\s*)({number_pattern})(?![0-9十])', text, re.I)
-        limit = parse_number(count[1]) if count else 5
-        if not 1 <= limit <= 20:
-            raise ValueError('请选择 1 至 20 个仓库。')
-        return {'report_source': 'github_stars', 'limit': limit, 'wait_seconds': 1200}
-    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|(?:ai|人工智能)\s*(?:技术动态|周报)', text, re.I):
-        return {'report_source': 'web'}
-    return None
-
-
-def preview_options(text, options, *, custom):
-    if options['report_source'] == 'web':
-        if not custom and standard_tech_weekly(text):
-            yield ('确认后安装并固定 ai-technology-weekly · 动态速览和技术精讲。')
-        yield ('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
-    else:
-        yield ('确认后安装并固定 github-growth-weekly 和 github-star-tracker，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
-        yield ("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
-        yield (f"按已覆盖仓库的 Star 净增长取前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
-        if options['period_days'] == 7:
-            yield ('首次采集没有历史数据时，先积累数据。缺七天前的记录时会尝试八天或六天，并注明实际跨度。')
-        yield ('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
 
 
 def weekly_sections(inputs, items, pages, verify):

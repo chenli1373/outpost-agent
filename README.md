@@ -52,6 +52,16 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 用 `/schedule` 查看计划，`/schedule history 1` 查看第 1 个计划的记录和文件路径。把 `history` 换成 `pause`、`resume`、`cancel` 或 `run` 可暂停、恢复、取消或立即运行。服务离线期间不执行，恢复后只在窗口内补跑最近一期。普通任务窗口为 1 小时，定时报告为 24 小时。
 
+### 使用自己的材料
+
+可以说「明天上午九点帮我按以下材料整理待办：展板已送达，周五前小林核对12张座签」。确认后固定 `material-summary`，模型只收到这份文字和要求，不读取文件或网页。周期计划每次使用同一份文字。已有个人技能时，可说「明天上午九点帮我用技能 brief 按以下材料整理待办：……」。请使用实际安装的技能名。
+
+### 接入数据源和 Skill
+
+`GET /runtime/schedules/sources` 列出可用来源、版本、网页工具权限、后台采集和自选技能支持情况。创建计划时 `report_source` 只接受已注册的名称。数据源与用户技能分开管理。安装技能不会新增主机权限。
+
+在 `src/personal_ai/skills/scheduled/` 下参考 `materials.py` 实现 `Source`，在 `catalog.py` 注册。`match` 返回选项或 `None`，`preview` 说明材料和权限。`prepare` 返回 JSON 对象、等待信号 `None` 或带 `missing` 的缺失说明。`prompt` 只提交获准材料。`Execution` 可声明采样、转换和写作技能，使用 Markdown 或由适配器 `render` 验证结构化回复。转换脚本读取 `payload`，适配器通过 `transform_result` 校验输出。后台采集器用 `poll(collection, now)` 按授权分步推进，返回下次检查间隔秒数。改变授权范围或不兼容的输入输出时须提高 `revision`，旧计划将停止执行并要求重新确认。
+
 ### 分别创建需要的报告
 
 每条请求会展示单独的确认卡。以下是两个例子，可自行调整时间、选题或排名数量。

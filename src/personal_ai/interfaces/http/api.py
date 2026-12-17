@@ -34,7 +34,7 @@ from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.scheduled_skills import ScheduledSkills
-from ...skills.scheduled.profiles import bind_profile
+from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
@@ -661,7 +661,7 @@ class CalendarRequest(BaseModel):
     daily_available: bool = Field(default=False, strict=True)
     skill: CalendarSkill | None = None
     after_plan: int | None = Field(default=None, strict=True, ge=1, le=999999999999)
-    report_source: Literal['web', 'github_stars'] | None = None
+    report_source: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,63}$')
     period_days: Literal[1, 7] = 7
     limit: int = Field(default=5, strict=True, ge=1, le=20)
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
@@ -3003,6 +3003,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def list_calendar():
             return require_calendar().list()
 
+        @app.get('/runtime/schedules/sources')
+        def calendar_sources():
+            return [dict(key=entry.key, label=entry.label, network=entry.network, collector=entry.collector,
+                         custom_skill=entry.custom_skill, revision=entry.revision)
+                    for entry in require_calendar().catalog.values()]
+
         @app.get('/runtime/schedules/skill')
         def preview_scheduled_skill(alias: str, script: bool = False):
             return require_calendar().skills.resolve(alias, script)[0]
@@ -3091,13 +3097,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '计划时间和授权截止时间均须带时区')
             due_at = due.timestamp() if due is not None else None
             repeat = request.repeat_seconds
+            entry = local.catalog.get(request.report_source)
             if request.report_source:
+                if entry is None:
+                    raise HTTPException(422, '这个数据源不可用，请重新选择。')
                 if request.kind != 'task' or request.github_stars:
                     raise HTTPException(422, '报告数据源只适用于独立定时任务')
-                if request.network != (request.report_source == 'web'):
-                    raise HTTPException(422, '网页工具授权与所选数据源不符')
-                if request.report_source == 'github_stars' and request.tool_calls:
-                    raise HTTPException(422, '仓库计数任务不使用网页工具')
+                try:
+                    entry.check(request.network, request.tool_calls, request.skill)
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from error
                 if request.wait_seconds >= request.window:
                     raise HTTPException(422, '资料等待时间须短于补跑窗口')
             if request.kind == 'weekly' or request.github_stars:
@@ -3107,7 +3116,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             binding = request.skill.model_dump(exclude_none=True) if request.skill else None
             script = binding and binding['script']
             if binding:
-                if (request.kind != 'task' or request.report_source not in (None, 'web') or
+                if (request.kind != 'task' or
                         (script and (request.network or request.tool_calls or request.model_alias))):
                     raise HTTPException(422, 'Skill 执行方式与任务授权不一致')
                 await asyncio.to_thread(local.skills.check, binding)
@@ -3131,15 +3140,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
             spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
-            source = local.sources.get(request.report_source)
-            bindings = {}
-            for field, attr in (('transform', 'template'), ('sampling', 'sampling_template')):
-                if template := getattr(source, attr, None):
-                    if template not in bindings:
-                        bindings[template] = await asyncio.to_thread(local.skills.install_template, template)
-                    spec[field] = bindings[template]
-            if source:
-                await asyncio.to_thread(bind_profile, local.skills, spec)
+            if entry:
+                await asyncio.to_thread(bind_source, local.skills, entry, spec)
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
             wake.set()
             return plan

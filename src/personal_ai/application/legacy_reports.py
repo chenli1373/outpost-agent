@@ -127,11 +127,26 @@ class ExistingReports:
             return {'enabled': enabled, 'state': row['state']}
 
     def samples_authorized(self, now):
-        with self.store.session() as db:
-            return db.execute("""SELECT 1 FROM calendar_plans p WHERE state='active'
-                AND json_extract(spec,'$.report_source')='github_stars' AND json_extract(spec,'$.expires')>?
-                AND (due IS NOT NULL OR EXISTS (SELECT 1 FROM calendar_runs r WHERE r.plan_id=p.id
-                    AND r.status IN ('pending','running'))) LIMIT 1""", (now,)).fetchone() is not None
+        return self.source_authorized('github_stars', now)
+
+    def _legacy_source_authorized(self, key, now):
+        return key == 'github_stars' and self.legacy_collection_authorized(now)
+
+    def _legacy_local_delivery(self, row, now, notify):
+        if row['module'] == 'github':
+            try:
+                files, partial, results = self._report(row, '')
+            except OSError:
+                with self.store.session() as db:
+                    self._finish(db, row, 'failed', 'report_save_failed', started=now, finished=now)
+            else:
+                with self.store.session() as db:
+                    saved = self._finish(db, row, 'partial' if partial else 'completed', delivery='local',
+                                         files=files, started=now, finished=now, report_data=results)
+                if saved:
+                    self._notify(row, notify, '周报补充版已保存')
+            return True
+        return False
 
     def github_authorized(self, now):
         return self.samples_authorized(now) or self.legacy_collection_authorized(now)

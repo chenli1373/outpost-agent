@@ -6,7 +6,8 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from ...skills.scheduled.repository_counts import MAX_REQUESTS, PAGES
-from ...skills.scheduled.profiles import report_options, preview_options, weekly_request, combined, report_title
+from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
+from ...skills.scheduled.profiles import weekly_request, combined, report_title
 from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
 
 
@@ -20,7 +21,9 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
 
-_REASONS = {'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
+_REASONS = {'source_unavailable': '数据源已变更或不可用，请重新确认计划。',
+            'source_failed': '读取材料失败，请检查数据源后再试。',
+            'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
             'skill_unavailable': '原 Skill 不再可用，请重新确认版本', 'waiting_for_source': '等待本期数据采集',
             'waiting_for_budget': '自动任务额度不足，等待可用额度。可说“查看定时任务额度”',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
@@ -268,7 +271,7 @@ def _show_plans(plans, display, *, recovery):
             if parent := spec.get('after_plan'):
                 display(f'  等待同日计划 #{parent} 完成')
             if source := spec.get('report_source'):
-                display('  本地报告 · ' + ('公开网页' if source == 'web' else 'GitHub 公开仓库计数'))
+                display('  本地报告 · ' + (SOURCES[source].label if source in SOURCES else '数据源已不可用'))
             if spec['kind'] == 'weekly':
                 display('  GitHub 自动采集 · ' + ('已授权' if spec.get('github_stars') else '未授权'))
     if not recovery:
@@ -474,7 +477,7 @@ def show_calendar(call_api, request, *, display, confirm):
         display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
         return
     options = _report_options(text) if kind == 'task' and not script else None
-    if extra.get('skill') and options and options['report_source'] != 'web':
+    if extra.get('skill') and options and not SOURCES[options['report_source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
         return
     if options:
@@ -489,7 +492,7 @@ def show_calendar(call_api, request, *, display, confirm):
             display('请先设置可用模型。')
             return
     expires = due + timedelta(days=30 if repeat else 1)
-    network = bool(options and options['report_source'] == 'web')
+    network = bool(options and SOURCES[options['report_source']].network)
     window = 86400 if options or daily else 3600
     model_calls = 8 if network else 2
     tool_calls = 8 if network else 0

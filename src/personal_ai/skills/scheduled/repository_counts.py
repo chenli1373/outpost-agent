@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from ...capabilities.network import fetch_bytes
+from .contracts import Source, Execution
 
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -281,10 +282,6 @@ class StarChanges:
         self.schedule = None
 
     @staticmethod
-    def authorized(calendar, now):
-        return calendar.github_authorized(now)
-
-    @staticmethod
     def validate_pages(result):
         pages = result.get('pages')
         if not isinstance(pages, list) or len(pages) != PAGES:
@@ -303,16 +300,16 @@ class StarChanges:
             raise ValueError('存在重复采集页')
         return queries
 
-    async def poll(self, calendar, now):
-        binding = calendar.source_binding('github_stars', now)
+    async def poll(self, collection, now):
+        binding = collection.binding(now)
         fetch = github_page  # Previously authorized schedules have no script grant.
         if binding:
             day = datetime.fromtimestamp(now, SHANGHAI).date()
             if not self.schedule or self.schedule[:2] != (day, binding):
                 def authorized():
-                    return calendar.source_binding('github_stars', time.time()) == binding
+                    return collection.binding(time.time()) == binding
 
-                result = await calendar.skills.execute(binding, {'day': day.isoformat()}, authorized)
+                result = await collection.execute(binding, {'day': day.isoformat()}, authorized)
                 self.schedule = day, binding, self.validate_pages(result)
             pages = self.schedule[2]
 
@@ -321,9 +318,9 @@ class StarChanges:
                     raise ValueError('采集日期已变化')
                 return fetch_page(*pages[index])
 
-        return await asyncio.to_thread(self.stars.step, calendar.github_authorized, fetch=fetch,
-                                       sample_authorized=calendar.samples_authorized,
-                                       legacy_authorized=calendar.legacy_collection_authorized)
+        return await asyncio.to_thread(self.stars.step, collection.authorized, fetch=fetch,
+                                       sample_authorized=collection.active,
+                                       legacy_authorized=collection.legacy)
 
     @staticmethod
     def selected(inputs, result, limit):
@@ -338,6 +335,9 @@ class StarChanges:
             raise ValueError('无效的脚本选择结果')
         return dict(coverage=coverage, missing_start=len(current)-coverage, missing_end=len(previous)-coverage,
                     top=[current[key] | dict(start=previous[key][0], first_at=previous[key][1]) for key in ids])
+
+    def transform_result(self, spec, inputs, result):
+        return self.selected(inputs, result, spec['limit'])
 
     def prepare(self, spec, due, now):
         try:
@@ -378,3 +378,28 @@ class StarChanges:
             lines.append(f"### {rank}. [{name}](https://github.com/{name}) · {row['finish']-row['start']:+,} Star\n\n"
                          f"{start} → {end} · {row['start']:,} → {row['finish']:,}\n\n{detail[:400]}")
         return 'completed' if complete else 'insufficient', '\n\n'.join(lines)
+
+
+def match_counts(text, number_pattern, parse_number):
+    if re.search(r'github', text, re.I) and re.search(r'star|增长|涨星|涨得|新增.*星|增星|github\s*周报', text, re.I):
+        count = re.search(rf'(?:top\s*|前\s*|最快的?\s*|最多的?\s*)({number_pattern})(?![0-9十])', text, re.I)
+        limit = parse_number(count[1]) if count else 5
+        if not 1 <= limit <= 20:
+            raise ValueError('请选择 1 至 20 个仓库。')
+        return {'limit': limit, 'wait_seconds': 1200}
+
+
+def preview_counts(text, options, *, custom):
+    yield ('确认后安装并固定 github-growth-weekly 和 github-star-tracker，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
+    yield ("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
+    yield (f"按已覆盖仓库的 Star 净增长取前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
+    if options['period_days'] == 7:
+        yield ('首次采集没有历史数据时，先积累数据。缺七天前的记录时会尝试八天或六天，并注明实际跨度。')
+    yield ('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
+
+
+REPOSITORIES = Source('github_stars', StarChanges.label,
+                      lambda directory: StarChanges(GithubStars(directory / 'github-stars.sqlite3')),
+                      match_counts, preview_counts,
+                      lambda spec: Execution(writer='github-growth-weekly', sampling=StarChanges.sampling_template,
+                                             transform=StarChanges.template), custom_skill=False, collector=True)
