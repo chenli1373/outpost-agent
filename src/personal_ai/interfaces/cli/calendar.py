@@ -6,12 +6,12 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from ...skills.scheduled.repository_counts import MAX_REQUESTS, PAGES
-from ...application.scheduled_reports import standard_tech_weekly
+from ...skills.scheduled.profiles import report_options, preview_options, weekly_request, combined, report_title
 from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
 
 
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
-        '「每周一上午九点帮我联网整理科技周报」。说“有没有漏掉的任务”查进度，'
+        '「每周一上午九点帮我用 $brief 整理计划」。说“有没有漏掉的任务”查进度，'
         '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
 _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
                     r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
@@ -73,9 +73,7 @@ def _weekly_order(text):
     day, period, body = match.groups()
     if body.startswith(('末', '内', '日后')):
         return text
-    if not re.search(r'github|ai\s*(?:技术|周报)|人工智能', body, re.I):
-        return text
-    if not re.search(r'周报|增长|涨星|涨得|涨粉|新增.*星|技术动态', body):
+    if not weekly_request(body):
         return text
     if re.search(r'提醒|取消|暂停|不想|不用|不要|别再|如何|怎么|\?|？|定时任务|下午|晚上|凌晨|中午|周末|工作日|星期|礼拜|小时|分钟|每周', body):
         return text
@@ -113,24 +111,14 @@ def _normalize_order(text):
     match = re.fullmatch(
         rf'((?:请)?(?:今天|明天|后天|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
         rf'{_NUMBER}(?:点(?:半|\d{{1,2}}分?)?|[:：]\d{{2}}))\s*(之前|前)?[，, ]*'
-        r'(?:给我|为我|帮我)?\s*((?:生成|整理|制作|汇总|收集|写|出一份|一份|联网|看看|找出|列出|查一下|(?i:github|ai)\s*(?:技术|增长)?周报).*)', text)
+        r'(?:给我|为我|帮我)?\s*((?:生成|整理|制作|汇总|收集|写|出一份|一份|联网|看看|找出|列出|查一下|' + report_title + r').*)', text)
     if not match:
         return text
     return match[1] + '帮我' + ('截止前交付 ' if match[2] else '') + match[3]
 
 
 def _report_options(text):
-    if re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text):
-        return None
-    if re.search(r'github', text, re.I) and re.search(r'star|增长|涨星|涨得|新增.*星|增星|github\s*周报', text, re.I):
-        count = re.search(rf'(?:top\s*|前\s*|最快的?\s*|最多的?\s*)({_NUMBER})(?![0-9十])', text, re.I)
-        limit = _number(count[1]) if count else 5
-        if not 1 <= limit <= 20:
-            raise ValueError('请选择 1 至 20 个仓库。')
-        return {'report_source': 'github_stars', 'limit': limit, 'wait_seconds': 1200}
-    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|(?:ai|人工智能)\s*(?:技术动态|周报)', text, re.I):
-        return {'report_source': 'web'}
-    return None
+    return report_options(text, _NUMBER, _number)
 
 
 def calendar_intent(text):
@@ -439,7 +427,7 @@ def show_calendar(call_api, request, *, display, confirm):
     now = datetime.now(SHANGHAI)
     request = _normalize_order(request)
     if request in ('weekly', '创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
-        display('请分别创建计划，例如「每周一上午11点前给我生成 GitHub 周报」和「每周一上午9点帮我联网整理 AI 技术周报」。')
+        display('旧版组合计划已停止新建。请为每份报告分别创建计划。')
         return
     elif match := _DAILY.fullmatch(request):
         due, repeat = now.replace(hour=0, minute=0, second=0, microsecond=0), 86400
@@ -469,8 +457,8 @@ def show_calendar(call_api, request, *, display, confirm):
         if due >= deadline:
             display('请再留一点时间确认计划。')
             return
-    if kind == 'task' and re.search(r'(?i:github)\s*(?:增长)?(?:周报|榜)?\s*[与和、&+]\s*(?:ai|人工智能)\s*(?:技术)?周报|(?:ai|人工智能)\s*(?:技术)?周报\s*[与和、&+]\s*github', text, re.I):
-        display('请分别创建 GitHub 和 AI 两份计划，以便独立授权和交付。')
+    if kind == 'task' and combined(text):
+        display('这些任务使用不同的数据源，请分开创建，以便独立授权和交付。')
         return
     extra = {'daily_available': True} if daily else {}
     if match := re.fullmatch(r'(?:等|等待)(?:计划|定时任务)\s*[#＃]?(\d{1,12})\s*完成后[，, ]*(.+)', text):
@@ -529,17 +517,8 @@ def show_calendar(call_api, request, *, display, confirm):
         display(f'目标是北京时间 {_local_time(deadline.timestamp())} 前完成。关机或资料不足时，可能推迟。')
     if options:
         display('按期保存 HTML 和 Markdown 到本机，不自动发送报告。')
-        if network:
-            if standard_tech_weekly(text):
-                display('动态速览最多五条，技术精讲一至两项。优先核对原始公告、论文和技术文档，证据不足会说明。')
-            display('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
-        else:
-            display('绑定 github-star-tracker，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
-            display("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
-            display(f"按已覆盖仓库的 Star 净增长取前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
-            if options['period_days'] == 7:
-                display('首次采集没有历史数据时，先积累数据。缺七天前的记录时会尝试八天或六天，并注明实际跨度。')
-            display('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
+        for line in preview_options(text, options, custom=bool(extra.get('skill'))):
+            display(line)
     elif 'skill' not in extra:
         display('资料与工具范围 无')
     if not confirm():

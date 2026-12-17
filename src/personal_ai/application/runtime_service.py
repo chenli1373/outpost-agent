@@ -15,7 +15,6 @@ from unicodedata import category
 from ..domain.work_versions import DRAFT_GUIDE
 from .desktop_documents import DesktopDocuments
 from .calendar_tasks import ScheduledNetworkGateway
-from .scheduled_reports import standard_tech_weekly
 from ..adapters.pi.model import PiModelAdapter
 from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
@@ -910,6 +909,7 @@ class RuntimeService:
                 return None
             return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind,
                 json_extract(r.spec,'$.report_source') AS report_source, json_extract(r.spec,'$.text') AS report_topic,
+                json_extract(r.spec,'$.compact_search') AS compact_search,
                 min(json_extract(r.spec, '$.expires'),
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
@@ -1087,7 +1087,7 @@ class RuntimeService:
                 if gateway is not None and 'network.read' in permission.capabilities:
                     if scheduled['report_source'] == 'web':
                         topic = scheduled['report_topic'] or task['goal']
-                        report_search = ReportSearch(topic, compact=standard_tech_weekly(topic))
+                        report_search = ReportSearch(topic, compact=bool(scheduled['compact_search']))
                     gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
                                                        report_search=report_search,
                                                        weekly=scheduled['kind'] == 'weekly' or scheduled['report_source'] == 'web')

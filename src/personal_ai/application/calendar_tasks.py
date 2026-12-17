@@ -16,6 +16,7 @@ from markdown_it import MarkdownIt
 
 from .legacy_reports import ExistingReports, SHANGHAI, next_weekly, weekly_bounds
 from .scheduled_reports import report_sources
+from ..skills.scheduled.profiles import packaged_prompt, profile_for, sectioned
 from ..runtime.docker_sandbox import SandboxError
 from ..artifacts.exports import _write_atomic
 from ..capabilities.network import web_fetch_options, weekly_search_proxy
@@ -529,16 +530,21 @@ class CalendarTasks(ExistingReports):
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
-            prompt = source.prompt(spec, inputs) if source else spec['text']
-            if binding:
-                try:
+            try:
+                prompt = source.prompt(spec, inputs) if source else spec['text']
+                if binding:
                     prompt = await asyncio.to_thread(self.skills.prompt, binding, prompt)
-                except (StateConflict, ValueError, OSError, KeyError):
-                    with self.store.session() as db:
-                        self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
-                    continue
-            if spec['kind'] == 'weekly':
-                prompt = self._legacy_prompt(spec, row)
+                elif source and (profile := profile_for(spec)):
+                    # Plans predating pinned writing Skills keep their original output contract.
+                    prompt = packaged_prompt(profile) + '\n' + prompt
+                elif spec['kind'] == 'weekly':
+                    prompt = self._legacy_prompt(spec, row)
+                if source:
+                    spec['compact_search'] = sectioned(spec)
+            except (StateConflict, ValueError, OSError, KeyError):
+                with self.store.session() as db:
+                    self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
+                continue
             expiry = datetime.fromtimestamp(min(spec['expires'], now + spec['time_limit']), timezone.utc)
             permission = PermissionBroker()
             permission.authorize({'network.read'} if spec['network'] else set(), expires_at=expiry)

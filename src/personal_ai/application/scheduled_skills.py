@@ -19,14 +19,15 @@ class ScheduledSkills:
         self.library = library
         self.sandbox = sandbox
 
-    def install_template(self, name):
+    def install_template(self, name, *, script=True):
         # Only called for an explicitly confirmed, application-selected local template.
         directory = Path(__file__).resolve().parents[1] / 'skills' / 'scheduled' / name
         digest = read_package(directory).digest
         available = next((item for item in self.library.callable_versions() if item['alias'] == name), None)
         if not available:
-            self.library.install_local(directory, personal=True)
-        binding, _ = self.resolve(name, True)
+            rules = directory / 'acceptance.md'
+            self.library.install_local(directory, personal=True, rules_path=rules if rules.exists() else None)
+        binding, _ = self.resolve(name, script)
         if binding['digest'] != digest:
             raise StateConflict('本地 Skill 与报告所需版本不同，未覆盖已有版本。')
         return binding

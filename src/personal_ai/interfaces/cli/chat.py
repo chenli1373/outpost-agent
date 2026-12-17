@@ -227,7 +227,7 @@ _COMMANDS = {
     '/project': '登记目录：/project <短名> <绝对路径>；查看项目会话：/project <短名>',
     '/reads': '查看会话记住的只读范围，可用 /reads remember <项目内路径> 或 /reads revoke',
     '/git': '按指定范围查看 Git，例如 /git @docs/ @README.md',
-    '/schedule': '创建、查看和管理定时提醒、任务及技术周报',
+    '/schedule': '创建、查看和管理定时提醒和任务',
     '/periodic': '/periodic [watch] <间隔秒数> <次数> [项目相对文件名...]，watch 只在有变化时生成简报，cancel 取消',
     '/proactive': '打开主动聊天，可用 enable / disable / pause / resume 设置主动开口',
     '/wechat': '查看微信状态，输入 /wechat 和空格选择操作',

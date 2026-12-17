@@ -34,6 +34,7 @@ from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.scheduled_skills import ScheduledSkills
+from ...skills.scheduled.profiles import bind_profile
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
@@ -3137,6 +3138,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if template not in bindings:
                         bindings[template] = await asyncio.to_thread(local.skills.install_template, template)
                     spec[field] = bindings[template]
+            if source:
+                await asyncio.to_thread(bind_profile, local.skills, spec)
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
             wake.set()
             return plan
