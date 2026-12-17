@@ -57,6 +57,7 @@ def main(root, argv=(), *, development=False):
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
+        parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     launch_directory = Path.cwd()
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
@@ -105,6 +106,8 @@ def main(root, argv=(), *, development=False):
             service_flags = []
             if run is not None:
                 service_flags = [] if args.desktop_notifications else ['--quiet-desktop']
+                if args.skill_install_root:
+                    service_flags.extend(('--skill-install-root', str(args.skill_install_root)))
                 (run / 'runtime.json').write_text(json.dumps({
                     'port': port, 'model_call_limit': args.max_model_calls,
                     'desktop_notifications': args.desktop_notifications,

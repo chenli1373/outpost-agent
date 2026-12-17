@@ -54,7 +54,8 @@ node_modules/
 /src/personal_ai/skills/scheduled/*/
 !/src/personal_ai/skills/scheduled/web-research/
 !/src/personal_ai/skills/scheduled/indexed-research/
-!/src/personal_ai/skills/scheduled/legacy-combined/
 /src/personal_ai/skills/builtins/*/
 !/src/personal_ai/skills/builtins/find-skills/
 !/src/personal_ai/skills/builtins/skill-installer/
+
+/src/personal_ai/skills/scheduled/legacy-combined/

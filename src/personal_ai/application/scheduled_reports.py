@@ -1,6 +1,8 @@
 """Bind a registered source to pinned Skills and a delivery format."""
 import json
 
+from ..skills.scheduled.declarations import declaration
+from ..persistence.database import StateConflict
 from ..skills.scheduled.catalog import SOURCES
 from ..skills.scheduled.profiles import packaged_document, packaged_prompt
 from ..skills.scheduled.web import WebResearch  # compatibility for existing callers
@@ -12,6 +14,16 @@ def report_sources(directory, catalog=None):
 
 
 def bind_source(skills, entry, spec):
+    if spec.get('skill'):
+        try:
+            document = skills.check(spec['skill'])
+            profile = declaration({'category': 'personal', **document})
+        except ValueError as error:
+            raise StateConflict(str(error)) from error
+        if profile:
+            if profile['source'] != entry.key:
+                raise StateConflict('这项技能需要不同的资料，请重新确认。')
+            spec['delivery_profile'] = profile
     execution = entry.execution(spec)
     spec.update(source_revision=entry.revision, profile_resolved=True)
     scripts = {}
@@ -31,7 +43,9 @@ def model_request(skills, spec, source, entry, inputs):
         execution = entry.execution(spec)
         prompt = source.prompt(spec, inputs)
         if execution.protocol:
-            prompt += packaged_document(execution.protocol).strip()
+            prompt += '\n' + packaged_document(execution.protocol).strip()
+            if sections := spec.get('delivery_profile', {}).get('sections'):
+                prompt += '\n每项 kind 使用下列栏目键名，遵守 min 和 max 篇数及 primary 一手资料要求。\n' + json.dumps(sections, ensure_ascii=False)
         spec['compact_search'] = execution.indexed
         if not spec.get('skill') and execution.writer and not spec.get('profile_resolved'):
             # Before plan pinning, the bundled instructions were read at run time.

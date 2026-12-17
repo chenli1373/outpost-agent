@@ -9,6 +9,7 @@ from ..agents.executor import runtime_skill_prompt
 from ..persistence.database import StateConflict
 from ..runtime.docker_sandbox import SandboxError
 from ..skills.package import read_package
+from ..skills.scheduled.declarations import declaration, normalized
 
 
 ENTRY = 'scripts/schedule.cjs'
@@ -18,6 +19,24 @@ class ScheduledSkills:
     def __init__(self, library, sandbox):
         self.library = library
         self.sandbox = sandbox
+
+    def suggestions(self, text):
+        text = normalized(text)
+        choices = []
+        for item in self.library.callable_versions():
+            try:
+                doc = self.library.trial_document(item['version'])
+                profile = declaration(doc)
+                if not profile or doc['dependencies']['capabilities'] or not doc['acceptance_rules']:
+                    continue
+                if not any(normalized(phrase) in text for phrase in profile['phrases']):
+                    continue
+                self.library.require_available(item['version'])
+            except (ValueError, StateConflict):
+                continue
+            choices.append(dict(title=profile['title'], source=profile['source'],
+                                skill=dict(**item, digest=doc['digest'], script=False)))
+        return choices
 
     def install_template(self, name, *, script=True):
         # Only called for an explicitly confirmed, application-selected local template.
@@ -61,7 +80,10 @@ class ScheduledSkills:
         if binding.get('script') is not False:
             raise StateConflict('当前技能未获准作为模型指令执行。')
         doc = self.check(binding)
-        return runtime_skill_prompt(binding['version'], doc['markdown']) + '\n定时任务要求：\n' + text
+        content = doc['markdown']
+        if declaration({'category': 'personal', **doc}) and doc['acceptance_rules']:
+            content += '\n交稿前按以下配套验收规则自查：\n' + doc['acceptance_rules']['text']
+        return runtime_skill_prompt(binding['version'], content) + '\n定时任务要求：\n' + text
 
     async def execute(self, binding, payload, authorize):
         if binding.get('script') is not True or not authorize():

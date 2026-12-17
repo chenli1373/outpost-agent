@@ -43,6 +43,11 @@ def profile_for(spec):
 
 
 def web_execution(spec):
+    if profile := spec.get('delivery_profile'):
+        if profile['sections']:
+            return Execution(indexed=True, protocol='indexed-research', title=profile['title'],
+                             layout=weekly_reader, render=render_sections)
+        return Execution(protocol='web-research', title=profile['title'])
     binding = spec.get('skill')
     selected = (binding['alias'] == 'ai-technology-weekly' if binding else
                 not spec.get('profile_resolved') and standard_tech_weekly(spec.get('text', '')))
@@ -50,6 +55,12 @@ def web_execution(spec):
         return Execution(writer='ai-technology-weekly', indexed=True, protocol='indexed-research',
                          title='AI 技术周报', layout=weekly_reader, render=render_weekly)
     return Execution(protocol='web-research')
+
+
+def render_sections(spec, inputs, data, pages, verify):
+    if data.get('status') != 'completed' or not isinstance(data.get('items'), list):
+        return 'insufficient', '本期没有取得能核对的资料。'
+    return article_sections(inputs, data['items'], pages, verify, spec['delivery_profile']['sections'])
 
 
 def render_weekly(spec, inputs, data, pages, verify):
@@ -66,23 +77,30 @@ def combined(text):
 
 
 def weekly_request(body):
-    if not re.search(r'github|ai\s*(?:技术|周报)|人工智能', body, re.I):
+    # 周期由用户表达决定，具体业务由已安装 Skill 或注册数据源匹配。
+    if re.search(r'提醒|取消|暂停|不想|不用|不要|如何|怎么|定时任务|下午|晚上|凌晨|中午|工作日', body):
         return False
-    if not re.search(r'周报|增长|涨星|涨得|涨粉|新增.*星|技术动态', body):
-        return False
-    return True
+    return bool(re.search(r'周报|简报|动态|进展|整理|汇总|总结|报告|观察|github|涨星|涨粉|增长榜', body, re.I))
 
 
 def weekly_sections(inputs, items, pages, verify):
+    return article_sections(inputs, items, pages, verify, {
+        'brief': dict(title='动态速览', min=1, max=5),
+        'deep_dive': dict(title='技术精讲', min=1, max=2, primary=True)})
+
+
+def article_sections(inputs, items, pages, verify, rules):
     first, end = inputs['first'], inputs['end']
     sections = [f'统计区间（北京时间）{first[:10]} 至 {end[:10]} 零点前，仅覆盖本次查到并核对的资料。']
-    accepted = {'brief': [], 'deep_dive': []}
+    accepted = {key: [] for key in rules}
     seen = set()
     for item in items:
         if not isinstance(item, dict):
             continue
         kind = item.get('kind')
-        if kind not in ('brief', 'deep_dive') or not isinstance(item.get('url'), str):
+        if not isinstance(kind, str) or kind not in rules or not isinstance(item.get('url'), str):
+            continue
+        if rules[kind].get('primary') and item.get('source_type') != 'primary':
             continue
         url = item['url']
         if '#' not in url and url not in pages:
@@ -90,7 +108,7 @@ def weekly_sections(inputs, items, pages, verify):
             if len(candidates) == 1 and re.fullmatch(r'[0-9]+', candidates[0].partition('#')[2]):
                 url = candidates[0]
                 item = item | {'url': url}
-        if url in seen or len(accepted[kind]) >= (5 if kind == 'brief' else 2):
+        if url in seen or len(accepted[kind]) >= rules[kind]['max']:
             continue
         if 'refs' in item:
             refs = item['refs']
@@ -139,10 +157,14 @@ def weekly_sections(inputs, items, pages, verify):
                     and not re.search(r'linear|exponential|quadratic|线性|指数|平方', quotes, re.I)):
                 body += '\n\n> 推断提示 · 上文对成本变化趋势的描述属于推断，所引资料未给出相应实测依据。'
             accepted[kind].append(body)
-    for kind, title in [('brief', '动态速览'), ('deep_dive', '技术精讲')]:
+    for kind, rule in rules.items():
+        if not accepted[kind] and not rule.get('min'):
+            continue
+        title = rule['title']
         sections.append(f'## {title}')
         sections.extend(accepted[kind] or ['本次资料不足，无法确认符合要求的内容。'])
     if len(seen) < len(items):
         sections.append('已略去重复、超出数量上限或未通过原文核对的条目。')
-    complete = all(accepted.values()) and len(seen) == len(items)
+    complete = bool(seen) and len(seen) == len(items) and all(
+        len(accepted[key]) >= rule.get('min', 0) for key, rule in rules.items())
     return ('completed' if complete else 'insufficient'), '\n\n'.join(sections)

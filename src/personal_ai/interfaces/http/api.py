@@ -3009,6 +3009,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                          custom_skill=entry.custom_skill, revision=entry.revision)
                     for entry in require_calendar().catalog.values()]
 
+        @app.get('/runtime/schedules/suggestions')
+        def schedule_suggestions(text: Annotated[str, Query(min_length=1, max_length=4000)]):
+            return {'choices': require_calendar().skills.suggestions(text)}
+
         @app.get('/runtime/schedules/skill')
         def preview_scheduled_skill(alias: str, script: bool = False):
             return require_calendar().skills.resolve(alias, script)[0]

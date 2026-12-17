@@ -14,7 +14,7 @@ from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
         '「每周一上午九点帮我用 $brief 整理计划」。说“有没有漏掉的任务”查进度，'
         '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
-_ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
+_ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
                     r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
 _CONTROL = re.compile(r'^(查看(?:记录)?|暂停|恢复|取消|立即运行)\s*(?:定时任务|计划)\s*[#＃]?\s*(\d{1,12})$')
 _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 'pending': '排队', 'running': '执行中',
@@ -38,7 +38,7 @@ _REASONS = {'source_unavailable': '数据源已变更或不可用，请重新确
 _NUMBER = r'(?:[0-9]{1,4}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
 _DAILY = re.compile(r'^(?:请)?每天(?:第一次|首次)?(?:开机|启动|打开)(?:\s*Outpost)?\s*(?:后|时)[，, ]*(提醒我|帮我)\s*(\S.*)$', re.I)
 _RELATIVE = re.compile(rf'^(?:请)?({_NUMBER})\s*(秒|分钟|小时)后[，, ]*(提醒我|帮我)\s*(\S.*)$')
-_CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|每天|每周[一二三四五六日天])\s*'
+_CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天])\s*'
                     rf'(早上|上午|下午|晚上)?\s*({_NUMBER})(?:点(半|\d{{1,2}}分?)?|[:：](\d{{2}}))'
                     r'[，, ]*(提醒我|帮我)\s*(\S.*)$')
 
@@ -76,7 +76,7 @@ def _weekly_order(text):
     day, period, body = match.groups()
     if body.startswith(('末', '内', '日后')):
         return text
-    if not weekly_request(body):
+    if not weekly_request(body) and not re.search(r'周报|简报|动态|进展|整理|汇总', body):
         return text
     if re.search(r'提醒|取消|暂停|不想|不用|不要|别再|如何|怎么|\?|？|定时任务|下午|晚上|凌晨|中午|周末|工作日|星期|礼拜|小时|分钟|每周', body):
         return text
@@ -112,7 +112,7 @@ def _spoken_time(text):
 
 def _normalize_order(text):
     match = re.fullmatch(
-        rf'((?:请)?(?:今天|明天|后天|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
+        rf'((?:请)?(?:今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
         rf'{_NUMBER}(?:点(?:半|\d{{1,2}}分?)?|[:：]\d{{2}}))\s*(之前|前)?[，, ]*'
         r'(?:给我|为我|帮我)?\s*((?:生成|整理|制作|汇总|收集|写|出一份|一份|联网|看看|找出|列出|查一下|' + report_title + r').*)', text)
     if not match:
@@ -174,6 +174,10 @@ def _due(match, now):
     due = now.replace(hour=int(hour), minute=int(minute), second=int(second or 0), microsecond=0)
     if day in ('今天', '明天', '后天'):
         return due + timedelta(days=('今天', '明天', '后天').index(day)), None
+    if day.startswith('下周'):
+        target = '一二三四五六日'.index(day[-1].replace('天', '日'))
+        days = (target - now.weekday()) % 7 or 7
+        return due + timedelta(days=days), None
     if day == '每天':
         return due + timedelta(days=due <= now), 86400
     if day.startswith('每周'):
@@ -477,6 +481,26 @@ def show_calendar(call_api, request, *, display, confirm):
         display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
         return
     options = _report_options(text) if kind == 'task' and not script else None
+    if kind == 'task' and not extra.get('skill') and (not options or options['report_source'] == 'web'):
+        choices = call_api(path + '/suggestions?' + urlencode({'text': text})).get('choices', [])
+        offline = re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text)
+        choices = [c for c in choices if c['source'] != 'provided' and not (offline and c['source'] == 'web')]
+        if len(choices) > 1:
+            display('有几种做法，请选一种。全部跳过会取消本次创建。')
+            for choice in choices:
+                display(f"使用「{choice['title']}」({choice['skill']['alias']})？")
+                if confirm():
+                    choices = [choice]
+                    break
+            else:
+                display('已取消，没有创建定时任务。')
+                return
+        if choices:
+            match = choices[0]
+            extra['skill'] = match['skill']
+            display(f"按「{match['title']}」整理，确认前可以取消。")
+            if match['source']:
+                options = {'report_source': match['source']}
     if extra.get('skill') and options and not SOURCES[options['report_source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
         return
