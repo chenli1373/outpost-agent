@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from secrets import token_urlsafe, compare_digest
 from urllib.request import build_opener, ProxyHandler, Request
+from urllib.error import HTTPError
 from threading import Lock
 
 
@@ -32,11 +33,19 @@ def preview_server(directory, state, port):
     def activity(path):
         tasks = call('/runtime/tasks')
         if path == '/activity':
+            try:
+                watches = call('/runtime/project-watches')
+            except HTTPError as error:
+                if error.code not in (404, 405):
+                    raise
+                watches = []
+            except KeyError:
+                watches = []
             return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
                               for row in tasks],
                     'pending': [{k: row.get(k) for k in ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query','need_content','side_effect')}
                                 for row in call('/runtime/todo')],
-                    'watches': call('/runtime/project-watches')}
+                    'watches': watches}
         _, _, number, *version = path.split('/')
         if not any(row['id'] == int(number) for row in tasks):
             return None
