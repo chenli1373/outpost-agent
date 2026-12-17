@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Outpost · 工作空间原型</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f5f7;
+      --surface: rgba(255,255,255,.82);
+      --surface-solid: #fff;
+      --surface-soft: #f0f1f4;
+      --line: rgba(27,31,38,.10);
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --subtle: #86868b;
+      --blue: #0876d1;
+      --blue-soft: #e6f2ff;
+      --green: #237a4b;
+      --green-soft: #e7f6ec;
+      --amber: #9a6700;
+      --amber-soft: #fff4d6;
+      --red: #b3261e;
+      --red-soft: #ffebe9;
+      --shadow: 0 18px 50px rgba(0,0,0,.08), 0 2px 8px rgba(0,0,0,.04);
+      --radius: 18px;
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Noto Sans CJK SC", "PingFang SC", sans-serif;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #1d1d1f;
+      --surface: rgba(42,42,45,.88);
+      --surface-solid: #2a2a2d;
+      --surface-soft: #333337;
+      --line: rgba(255,255,255,.11);
+      --text: #f5f5f7;
+      --muted: #b8b8bd;
+      --subtle: #929298;
+      --blue: #64b5f6;
+      --blue-soft: #20394c;
+      --green: #82d69d;
+      --green-soft: #203e2a;
+      --amber: #f5c55b;
+      --amber-soft: #483916;
+      --red: #ff9188;
+      --red-soft: #482624;
+      --shadow: 0 18px 50px rgba(0,0,0,.30), 0 2px 8px rgba(0,0,0,.16);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 1080px; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
+    button, input { font: inherit; }
+    button { border: 0; cursor: pointer; color: inherit; }
+    .app { display: grid; grid-template-rows: 58px 1fr; height: 100vh; }
+    .topbar { display: flex; align-items: center; gap: 18px; padding: 0 22px; background: var(--surface); backdrop-filter: blur(22px); border-bottom: 1px solid var(--line); position: relative; z-index: 3; }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 220px; }
+    .brand-mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 9px; color: white; background: linear-gradient(145deg,#1685e5,#6ca9ff); font-weight: 700; box-shadow: inset 0 1px 1px rgba(255,255,255,.35); }
+    .brand strong { font-size: 15px; letter-spacing: -.01em; }
+    .brand span { color: var(--muted); font-size: 12px; }
+    .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    .icon-button, .quiet-button { min-height: 34px; padding: 0 11px; border-radius: 9px; background: transparent; color: var(--muted); }
+    .icon-button:hover, .quiet-button:hover { background: var(--surface-soft); color: var(--text); }
+    .theme-button { border: 1px solid var(--line); }
+    .workspace { display: grid; grid-template-columns: 252px minmax(520px, 1fr) 316px; min-height: 0; transition: grid-template-columns .2s ease; }
+    body.prototype-a .workspace { grid-template-columns: 280px minmax(520px, 1fr) 370px; }
+    body.prototype-a .main-content { padding-left: 42px; padding-right: 42px; }
+    body.prototype-b .workspace { grid-template-columns: 190px minmax(520px, 1fr) 0; }
+    body.prototype-b .inspector { visibility: hidden; overflow: hidden; padding-left: 0; padding-right: 0; }
+    body.prototype-b .conversation, body.prototype-b .composer { max-width: 700px; }
+    body.prototype-b .main-header { max-width: 780px; width: 100%; margin: 0 auto; }
+    .sidebar, .inspector { background: var(--surface); backdrop-filter: blur(20px); min-height: 0; overflow: auto; }
+    .sidebar { border-right: 1px solid var(--line); padding: 18px 12px; }
+    .inspector { border-left: 1px solid var(--line); padding: 20px 16px; }
+    .section-label { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; color: var(--subtle); font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+    .side-item { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 10px; text-align: left; background: transparent; color: var(--muted); }
+    .side-item:hover, .side-item.active { background: var(--surface-soft); color: var(--text); }
+    .side-item.active { font-weight: 650; }
+    .side-icon { width: 20px; text-align: center; color: var(--subtle); }
+    .badge { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 10px; background: var(--amber-soft); color: var(--amber); text-align: center; font-size: 11px; }
+    .project { margin-top: 20px; }
+    .project-row { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 10px; color: var(--muted); }
+    .project-row:hover { background: var(--surface-soft); color: var(--text); }
+    .project-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .prototype-switcher { display: flex; gap: 6px; padding: 10px; margin: 12px 0 5px; background: var(--surface-soft); border-radius: 12px; }
+    .prototype-switcher button { flex: 1; padding: 6px 4px; background: transparent; color: var(--muted); border-radius: 8px; font-size: 12px; }
+    .prototype-switcher button.active { background: var(--surface-solid); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.08); font-weight: 650; }
+    .main { min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+    .main-header { display: flex; align-items: center; justify-content: space-between; padding: 22px 30px 12px; }
+    .eyebrow { color: var(--subtle); font-size: 12px; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 23px; letter-spacing: -.025em; line-height: 1.25; }
+    h2 { font-size: 16px; letter-spacing: -.01em; }
+    h3 { font-size: 13px; }
+    .main-header .title-line { display: flex; align-items: center; gap: 10px; }
+    .state { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 7px; font-size: 12px; font-weight: 650; }
+    .state.active { color: var(--blue); background: var(--blue-soft); }
+    .state.waiting { color: var(--amber); background: var(--amber-soft); }
+    .state.success { color: var(--green); background: var(--green-soft); }
+    .state.failed { color: var(--red); background: var(--red-soft); }
+    .main-content { flex: 1; overflow: auto; padding: 8px 30px 24px; }
+    .conversation { max-width: 760px; margin: 0 auto; }
+    .message { display: flex; gap: 12px; margin: 22px 0; }
+    .avatar { flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--surface-soft); color: var(--muted); }
+    .message.assistant .avatar { background: var(--blue-soft); color: var(--blue); }
+    .message-body { min-width: 0; flex: 1; }
+    .message-meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
+    .message-meta strong { font-size: 13px; }
+    .message-meta span { color: var(--subtle); font-size: 12px; }
+    .message-text { max-width: 680px; color: var(--text); }
+    .message-text p + p { margin-top: 10px; }
+    .message-text strong { font-weight: 700; }
+    .result-card { margin-top: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); box-shadow: 0 2px 8px rgba(0,0,0,.03); }
+    .result-card-head { display: flex; align-items: center; gap: 9px; }
+    .file-icon { width: 30px; height: 30px; display: grid; place-items: center; background: var(--surface-soft); border-radius: 8px; font-size: 12px; font-weight: 700; color: var(--muted); }
+    .result-card small { color: var(--subtle); }
+    .result-card .meta { display: flex; gap: 12px; margin-top: 10px; color: var(--muted); font-size: 12px; }
+    .composer { margin: 0 auto; width: min(760px, calc(100% - 60px)); padding: 12px; border: 1px solid var(--line); border-radius: 15px; background: var(--surface); box-shadow: var(--shadow); }
+    .composer textarea { width: 100%; min-height: 48px; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+    .composer-footer { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; }
+    .composer-footer .spacer { flex: 1; }
+    .send-button { padding: 7px 13px; border-radius: 9px; color: white; background: var(--blue); font-weight: 650; }
+    .send-button:hover { filter: brightness(1.08); }
+    .detail-card { padding: 14px; margin-bottom: 14px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line); }
+    .detail-card h2 { margin-bottom: 12px; }
+    .detail-row { display: grid; grid-template-columns: 86px 1fr; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+    .detail-row:first-of-type { border-top: 0; }
+    .detail-label { color: var(--subtle); font-size: 12px; }
+    .detail-value { overflow-wrap: anywhere; }
+    .detail-value.muted { color: var(--muted); }
+    .activity { display: grid; gap: 13px; }
+    .activity-item { display: grid; grid-template-columns: 8px 1fr; gap: 9px; }
+    .activity-dot { width: 7px; height: 7px; margin-top: 7px; border-radius: 50%; background: var(--blue); }
+    .activity-item.done .activity-dot { background: var(--green); }
+    .activity-item.waiting .activity-dot { background: var(--amber); }
+    .activity-item p { color: var(--muted); font-size: 12px; }
+    .activity-item time { display: block; color: var(--subtle); font-size: 11px; margin-top: 2px; }
+    .approval { border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
+    .approval .approval-title { display: flex; align-items: center; gap: 7px; color: var(--amber); font-weight: 700; }
+    .approval p { color: var(--text); margin: 7px 0 12px; }
+    .button-row { display: flex; gap: 8px; }
+    .primary, .secondary { padding: 8px 11px; border-radius: 9px; font-weight: 650; }
+    .primary { background: var(--blue); color: white; }
+    .secondary { background: var(--surface-solid); border: 1px solid var(--line); }
+    .primary:hover, .secondary:hover { filter: brightness(1.04); }
+    .hidden { display: none !important; }
+    .palette { position: fixed; inset: 0; display: grid; place-items: start center; padding-top: 14vh; background: rgba(0,0,0,.25); z-index: 10; }
+    .palette-card { width: min(560px, calc(100vw - 40px)); padding: 10px; background: var(--surface-solid); border: 1px solid var(--line); border-radius: 15px; box-shadow: var(--shadow); }
+    .palette input { width: 100%; padding: 11px; border: 0; outline: 0; background: var(--surface-soft); border-radius: 9px; color: var(--text); }
+    .palette-option { display: flex; justify-content: space-between; padding: 11px; border-radius: 8px; color: var(--muted); }
+    .palette-option:first-of-type, .palette-option:hover { background: var(--surface-soft); color: var(--text); }
+    .palette-option kbd { color: var(--subtle); }
+    .toast { position: fixed; right: 24px; bottom: 24px; padding: 10px 13px; border-radius: 10px; color: var(--text); background: var(--surface-solid); border: 1px solid var(--line); box-shadow: var(--shadow); z-index: 12; }
+    @media (max-width: 1150px) { body { min-width: 900px; } .workspace { grid-template-columns: 220px minmax(470px,1fr) 270px; } .main-header, .main-content { padding-left: 22px; padding-right: 22px; } }
+    @media (prefers-reduced-motion: no-preference) { .detail-card, .result-card, .toast { transition: box-shadow .2s ease, transform .2s ease; } .detail-card:hover, .result-card:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(0,0,0,.06); } }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark">O</div><div><strong>Outpost</strong><span> · 个人工作空间</span></div></div>
+      <button class="quiet-button" id="searchButton" aria-label="打开命令面板">⌘ K　快速查找</button>
+      <div class="topbar-actions"><button class="quiet-button" id="helpButton">帮助</button><button class="icon-button theme-button" id="themeButton" aria-label="切换主题">☼</button><button class="icon-button" aria-label="用户设置">尘</button></div>
+    </header>
+    <div class="workspace">
+      <aside class="sidebar" aria-label="工作空间导航">
+        <div class="section-label">工作空间 <button class="icon-button" aria-label="新建会话">＋</button></div>
+        <button class="side-item active"><span class="side-icon">◌</span>对话</button>
+        <button class="side-item"><span class="side-icon">□</span>目标与工作<span class="badge">2</span></button>
+        <button class="side-item"><span class="side-icon">◷</span>活动</button>
+        <button class="side-item"><span class="side-icon">!</span>待我处理<span class="badge">1</span></button>
+        <button class="side-item"><span class="side-icon">▧</span>产物</button>
+        <div class="project"><div class="section-label">项目</div><div class="project-row"><span class="project-dot"></span>Outpost 1.5</div><div class="project-row"><span class="project-dot" style="background:var(--blue)"></span>研究工作</div></div>
+        <div class="prototype-switcher" aria-label="布局原型选择"><button data-prototype="a">A</button><button data-prototype="b">B</button><button class="active" data-prototype="c">C</button></div>
+        <div class="section-label" style="font-size:10px;text-transform:none;letter-spacing:0">布局原型 · 可展开工作空间</div>
+      </aside>
+      <main class="main">
+        <div class="main-header"><div><div class="eyebrow">总会话　›　Outpost 1.5</div><div class="title-line"><h1>继续整理前端体验</h1><span class="state active"><span>●</span>进行中</span></div></div><button class="quiet-button" id="detailsButton">查看详情　⌄</button></div>
+        <div class="main-content"><div class="conversation">
+          <article class="message user"><div class="avatar">尘</div><div class="message-body"><div class="message-meta"><strong>你</strong><span>刚刚</span></div><div class="message-text">把当前任务的进展和需要我决定的事情整理一下。</div></div></article>
+          <article class="message assistant"><div class="avatar">O</div><div class="message-body"><div class="message-meta"><strong>Outpost</strong><span>正在处理</span></div><div class="message-text"><p>我已经完成状态检查，当前任务还在整理界面方案。下面是目前可以确认的进展。</p><div class="result-card"><div class="result-card-head"><div class="file-icon">MD</div><div><h3>前端体验方案</h3><small>第 2 版 · 已生成</small></div><span class="state success" style="margin-left:auto">已保存</span></div><div class="meta"><span>本机保存</span><span>尚未发送</span><span>来源 3 项记录</span></div></div></div></div></article>
+          <article class="message assistant"><div class="avatar">O</div><div class="message-body"><div class="message-meta"><strong>下一步</strong><span>等待你的决定</span></div><div class="detail-card approval"><div class="approval-title">⚠ 需要你的决定</div><p>是否允许本次读取一份外部网页，用于核对设计参考？只影响当前任务，网页内容不会写入长期记忆。</p><div class="button-row"><button class="primary" id="approveButton">允许这次</button><button class="secondary" id="rejectButton">暂不允许</button></div></div></div></article>
+        </div></div>
+        <div class="composer"><textarea aria-label="输入问题或任务" placeholder="输入问题或任务，Outpost 会告诉你正在做什么…"></textarea><div class="composer-footer"><span>Enter 发送</span><span>Shift+Enter 换行</span><span class="spacer"></span><span>本轮 Token 1,409</span><button class="send-button" id="sendButton">发送</button></div></div>
+      </main>
+      <aside class="inspector" aria-label="任务详情">
+        <div class="detail-card"><h2>当前工作</h2><div class="detail-row"><div class="detail-label">状态</div><div class="detail-value"><span class="state active">进行中</span></div></div><div class="detail-row"><div class="detail-label">当前阶段</div><div class="detail-value">整理界面方案</div></div><div class="detail-row"><div class="detail-label">下一步</div><div class="detail-value">核对设计参考</div></div><div class="detail-row"><div class="detail-label">工作目录</div><div class="detail-value muted">~/personal_AI</div></div></div>
+        <div class="detail-card"><h2>活动</h2><div class="activity"><div class="activity-item done"><span class="activity-dot"></span><div><strong>状态检查完成</strong><p>已读取任务、产物和授权记录</p><time>刚刚</time></div></div><div class="activity-item done"><span class="activity-dot"></span><div><strong>结果已保存</strong><p>第 2 版保存在本机</p><time>2 分钟前</time></div></div><div class="activity-item waiting"><span class="activity-dot"></span><div><strong>等待你的决定</strong><p>网页读取尚未授权</p><time>现在</time></div></div></div></div>
+        <div class="detail-card"><h2>产物</h2><div class="detail-row"><div class="detail-label">最新版本</div><div class="detail-value">前端体验方案 · 第 2 版</div></div><div class="detail-row"><div class="detail-label">交付状态</div><div class="detail-value muted">本机已保存，外部发送未开始</div></div><button class="quiet-button" id="openArtifact" style="padding-left:0;color:var(--blue)">打开产物　›</button></div>
+      </aside>
+    </div>
+  </div>
+  <div class="palette hidden" id="palette" role="dialog" aria-modal="true" aria-label="快速查找"><div class="palette-card"><input id="paletteInput" autofocus placeholder="查找任务、产物或操作"><div class="palette-option"><span>打开待我处理</span><kbd>1</kbd></div><div class="palette-option"><span>查看最近产物</span><kbd>2</kbd></div><div class="palette-option"><span>切换到日常聊天</span><kbd>3</kbd></div></div></div>
+  <div class="toast hidden" id="toast" role="status"></div>
+  <script>
+    const root = document.documentElement;
+    const body = document.body;
+    const toast = document.getElementById('toast');
+    const palette = document.getElementById('palette');
+    const paletteInput = document.getElementById('paletteInput');
+    const showToast = (message) => { toast.textContent = message; toast.classList.remove('hidden'); setTimeout(() => toast.classList.add('hidden'), 2400); };
+    document.getElementById('themeButton').addEventListener('click', () => { root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light'; showToast(root.dataset.theme === 'dark' ? '已切换到深色外观' : '已切换到浅色外观'); });
+    document.querySelectorAll('[data-prototype]').forEach(button => button.addEventListener('click', () => {
+      const prototype = button.dataset.prototype;
+      document.querySelectorAll('[data-prototype]').forEach(item => item.classList.toggle('active', item === button));
+      body.classList.remove('prototype-a', 'prototype-b', 'prototype-c');
+      body.classList.add(`prototype-${prototype}`);
+      showToast(`已切换到原型 ${prototype.toUpperCase()} · 当前任务内容保持不变`);
+    }));
+    document.getElementById('approveButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title" style="color:var(--green)">✓ 已提交授权</div><p>网页读取请求已交给后端核对，完成前不会显示为已读取。</p>'; showToast('授权已提交，等待后端确认'); });
+    document.getElementById('rejectButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title">已暂不允许</div><p>当前任务会保留在本机，网页读取没有发生。</p>'; showToast('已拒绝本次网页读取'); });
+    document.getElementById('sendButton').addEventListener('click', () => { const input = document.querySelector('textarea'); if (input.value.trim()) { showToast('消息已提交，后端状态确认后会更新这里'); input.value = ''; } else { input.focus(); showToast('先输入问题或任务'); } });
+    document.getElementById('openArtifact').addEventListener('click', () => showToast('产物预览已打开 · 本原型使用合成内容'));
+    const openPalette = () => { palette.classList.remove('hidden'); paletteInput.focus(); };
+    const closePalette = () => palette.classList.add('hidden');
+    document.getElementById('searchButton').addEventListener('click', openPalette);
+    document.getElementById('helpButton').addEventListener('click', () => showToast('可用方向键、Enter 和 Esc 操作'));
+    palette.addEventListener('click', event => { if (event.target === palette) closePalette(); });
+    document.addEventListener('keydown', event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPalette(); } if (event.key === 'Escape') closePalette(); });
+  </script>
+</body>
+</html>
