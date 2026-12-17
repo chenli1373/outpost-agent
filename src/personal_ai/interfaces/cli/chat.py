@@ -1864,6 +1864,18 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         fields.append(('需要核对', reason))
                     if snapshot.get('interrupted_web_resume_available'):
                         fields.append(('需要核对', '网页读取已中断，可输入“继续”'))
+                    approval = (snapshot.get('pending_local_approval')
+                                or snapshot.get('pending_web_approval'))
+                    if approval:
+                        tool = approval.get('tool') or '当前操作'
+                        target = approval.get('url') or approval.get('path') or approval.get('target')
+                        label = '允许这次' if approval.get('tool') in {'web_search', 'web_fetch'} else '等待你的决定'
+                        detail = tool
+                        if target:
+                            detail += ' · ' + str(target)
+                        fields.append((label, detail))
+                    if pending := snapshot.get('pending_confirmation'):
+                        fields.append(('结果待核实', pending.get('tool') or '上一步操作'))
                     artifacts = snapshot.get('artifacts') or ()
                     if artifacts:
                         status_labels = {
