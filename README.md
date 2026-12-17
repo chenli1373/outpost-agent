@@ -52,6 +52,8 @@ ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 
 用 `/schedule` 查看计划，`/schedule history 1` 查看第 1 个计划的记录和文件路径。把 `history` 换成 `pause`、`resume`、`cancel` 或 `run` 可暂停、恢复、取消或立即运行。服务离线期间不执行，恢复后只在窗口内补跑最近一期。普通任务窗口为 1 小时，定时报告为 24 小时。
 
+个人和外部安装的 Skill、业务模板及其验收规则仅在本机保存。仓库保留产品内置的 `find-skills`、`skill-installer` 和报告协议。下文涉及 `material-summary`、`ai-technology-weekly`、`github-growth-weekly`、`github-star-tracker` 的自动绑定需要本机已配置对应模板，目录为 `src/personal_ai/skills/scheduled/<模板名>/`。全新克隆不会下载这些模板。普通定时任务和显式指定已安装技能的任务不依赖这些模板。
+
 ### 使用自己的材料
 
 可以说「明天上午九点帮我按以下材料整理待办：展板已送达，周五前小林核对12张座签」。确认后固定 `material-summary`，模型只收到这份文字和要求，不读取文件或网页。周期计划每次使用同一份文字。已有个人技能时，可说「明天上午九点帮我用技能 brief 按以下材料整理待办：……」。请使用实际安装的技能名。

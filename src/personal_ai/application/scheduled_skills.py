@@ -22,6 +22,8 @@ class ScheduledSkills:
     def install_template(self, name, *, script=True):
         # Only called for an explicitly confirmed, application-selected local template.
         directory = Path(__file__).resolve().parents[1] / 'skills' / 'scheduled' / name
+        if not (directory / 'SKILL.md').is_file():
+            raise StateConflict(f'本机缺少业务技能 {name}，请先配置对应的本地模板。未创建计划。')
         digest = read_package(directory).digest
         available = next((item for item in self.library.callable_versions() if item['alias'] == name), None)
         if not available:

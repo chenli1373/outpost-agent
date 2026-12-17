@@ -38,3 +38,23 @@ node_modules/
 # 本机办公环境与本地适配后的第三方 Skill
 /office/.image-id*
 /office/.skills/
+
+# 个人与外部安装库、业务数据和定时任务的本地 Skill 包
+/skills/
+/.skills/
+/.claude/skills/
+/personal-ai-data/
+/outputs/
+/state/
+/reports/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+/src/personal_ai/skills/scheduled/*/
+!/src/personal_ai/skills/scheduled/web-research/
+!/src/personal_ai/skills/scheduled/indexed-research/
+!/src/personal_ai/skills/scheduled/legacy-combined/
+/src/personal_ai/skills/builtins/*/
+!/src/personal_ai/skills/builtins/find-skills/
+!/src/personal_ai/skills/builtins/skill-installer/
