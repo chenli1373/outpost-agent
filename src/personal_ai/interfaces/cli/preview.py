@@ -54,8 +54,16 @@ def preview_server(directory, state, port):
                                         for d in task['delivery_summary'] if d['artifact_id'] == item['id']]))
         if version:
             return None
-        return dict(status=task['status'], files=files, tokens=task['usage'].get('reported_tokens'),
-                    steps=[{'title': row['title'], 'status': row['status']} for row in task['steps']])
+        model = task.get('model_selection') or {}
+        return dict(status=task['status'], files=files, tokens=task.get('usage', {}).get('reported_tokens'),
+                    steps=[{'title': row.get('title'), 'status': row.get('status')} for row in task['steps']],
+                    service={'name': model.get('model') or model.get('alias') or '当前模型',
+                             'version': model.get('model') or model.get('alias')},
+                    sharing={'project_directory': task.get('project_directory'),
+                             'shared_inputs': bool(task.get('shared_inputs')),
+                             'references': task.get('references', []) if isinstance(task.get('references'), list) else []},
+                    permissions={'state': (task.get('permission') or {}).get('state'),
+                                 'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))})
 
     class Preview(BaseHTTPRequestHandler):
         def log_message(self, *_):

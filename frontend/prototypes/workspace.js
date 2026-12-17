@@ -458,6 +458,15 @@ async function detail(task) {
       if (!body.isConnected) return;
       status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
       body.replaceChildren();
+      const service = element(body,'section','','detail-card');
+      element(service,'strong','本次执行');
+      element(service,'p',`${data.service?.name || '当前模型'}${data.service?.version ? ` · ${data.service.version}` : ''}`);
+      const shared = data.sharing || {};
+      element(service,'small',shared.project_directory ? `工作目录：${shared.project_directory}` : '未绑定工作目录');
+      if (shared.references?.length) element(service,'p',`引用材料：${shared.references.length} 项`);
+      const perms = data.permissions || {};
+      if (perms.capabilities?.length) element(service,'small',`已授权能力：${perms.capabilities.join('、')}`);
+      else element(service,'small','本次没有额外工具授权');
       const steps = element(body,'details');
       steps.hidden = !data.steps.length;
       steps.open = data.status==='running';
