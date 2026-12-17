@@ -532,7 +532,7 @@ async function activity(name) {
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
         if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
         const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果'); if (task.updated_at) element(copy,'small',`最近更新 · ${shortTime(task.updated_at)}`);
+        if (task.project_label) element(copy,'small',`项目 · ${task.project_label}`); element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果'); if (task.updated_at) element(copy,'small',`最近更新 · ${shortTime(task.updated_at)}`);
       }
       if (watches.length) {
         element(list,'h3','项目跟进');
@@ -559,7 +559,7 @@ async function activity(name) {
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
         if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
         const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物'); if (task.updated_at) element(copy,'small',`发生时间 · ${shortTime(task.updated_at)}`);
+        if (task.project_label) element(copy,'small',`项目 · ${task.project_label}`); element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物'); if (task.updated_at) element(copy,'small',`发生时间 · ${shortTime(task.updated_at)}`);
       }
       for (const watch of watches) {
         const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');
@@ -624,7 +624,7 @@ async function detail(task) {
       element(service,'strong','本次执行');
       element(service,'p',`${data.service?.name || '当前模型'}${data.service?.version ? ` · ${data.service.version}` : ''}`);
       const shared = data.sharing || {};
-      element(service,'small',shared.project_directory ? `工作目录：${shared.project_directory}` : '未绑定工作目录');
+      element(service,'small',shared.project_label ? `工作项目：${shared.project_label}` : '未绑定工作项目');
       if (shared.references?.length) element(service,'p',`引用材料：${shared.references.length} 项`);
       const perms = data.permissions || {};
       if (perms.capabilities?.length) element(service,'small',`已授权能力：${perms.capabilities.join('、')}`);

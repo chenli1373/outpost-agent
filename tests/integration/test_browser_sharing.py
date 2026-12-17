@@ -19,4 +19,6 @@ def test_preview_task_details_explain_service_and_sharing(tmp_path, monkeypatch)
         try:
             c=HTTPConnection(*server.server_address);c.request('GET','/activity/4',headers={'X-Preview':key});r=c.getresponse();body=r.read();assert r.status==200
             assert b'DeepSeek-V4.1' in body and b'private.pdf' in body and b'document.read' in body
+            assert b'project_label' in body and b'project' in body
+            assert b'/tmp/project' not in body
         finally:server.shutdown();t.join()

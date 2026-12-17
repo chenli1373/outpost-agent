@@ -25,6 +25,12 @@ def preview_server(directory, state, port):
     def owner():
         return call('/daily-chat/work-link')['work_link']['owner']
 
+    def project_label(value):
+        if not value:
+            return None
+        clean = str(value).rstrip('/\\')
+        return clean.rsplit('/', 1)[-1].rsplit('\\', 1)[-1] or clean
+
     def delivery_label(row):
         if row['channel'] == 'local' and row['status'] == 'sent':
             return '已保存到本机'
@@ -44,7 +50,7 @@ def preview_server(directory, state, port):
             pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
                               'need_content','side_effect','otherwise','reason','scope','capability',
                               'capabilities','expires_at','artifact_id','channel','state')
-            return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'created_at', 'updated_at', 'has_artifacts')}
+            return {'tasks': [{k: (project_label(row.get('project_directory')) if k == 'project_label' else row.get(k)) for k in ('id', 'title', 'status', 'created_at', 'updated_at', 'project_label', 'has_artifacts')}
                               for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
                                 for row in call('/runtime/todo')],
@@ -80,7 +86,7 @@ def preview_server(directory, state, port):
                     activity=task.get('activity', []),
                     service={'name': model.get('model') or model.get('alias') or '当前模型',
                              'version': model.get('model') or model.get('alias')},
-                    sharing={'project_directory': task.get('project_directory'),
+                    sharing={'project_label': project_label(task.get('project_directory')),
                              'shared_inputs': bool(task.get('shared_inputs')),
                              'references': task.get('references', []) if isinstance(task.get('references'), list) else []},
                     permissions={'state': (task.get('permission') or {}).get('state'),

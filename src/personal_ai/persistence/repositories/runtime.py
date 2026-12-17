@@ -4081,6 +4081,7 @@ class RuntimeStore:
                 pending.setdefault(str(task_id), 'recover')
             return [dict(row) for row in db.execute('''
                 SELECT t.id, t.status, t.created_at, t.updated_at,
+                       (SELECT p.directory FROM runtime_project_sessions p WHERE p.task_id=t.id) AS project_directory,
                        coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
                        coalesce(p.value, CASE WHEN t.status='completed' AND EXISTS (
                            SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
