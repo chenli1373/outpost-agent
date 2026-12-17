@@ -2483,8 +2483,24 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 background_restart = (workspace_chat and not args and not input_images and shared_intent.background_restart)
                 if delivery_query or artifact_query or background_query or background_restart:
                     try:
-                        if artifact_query and task is not None:
-                            report = call_api(f"/runtime/tasks/{task['id']}/delivery-summary")
+                        query_task = task
+                        resolved_reference = None
+                        if artifact_query or delivery_query:
+                            resolved = call_api('/runtime/references/resolve', method='POST', body={
+                                'text': prompt, 'task_id': task.get('id') if task else None})
+                            if resolved.get('status') == 'resolved' and resolved.get('resolved', {}).get('task_id'):
+                                resolved_reference = resolved['resolved']
+                                query_task = query_task or call_api(f"/runtime/tasks/{resolved_reference['task_id']}")
+                            elif resolved.get('status') == 'ambiguous':
+                                print('我找到多个可能的工作，请补充任务名称或编号：')
+                                for item in resolved.get('candidates', ())[:6]:
+                                    if item.get('type') == 'task':
+                                        print(f"  #{item['id']} · {item.get('title', '未命名')} · {item.get('status', '未知')}")
+                                continue
+                        if artifact_query and resolved_reference and resolved_reference.get('type') == 'artifact':
+                            print(f"第 {resolved_reference.get('version', '?')} 版 · {resolved_reference.get('location') or '位置待核对'} · {resolved_reference.get('status', '状态待核实')}".translate(_TERMINAL_CONTROLS))
+                        elif artifact_query and query_task is not None:
+                            report = call_api(f"/runtime/tasks/{query_task['id']}/delivery-summary")
                             if not report:
                                 print('当前任务还没有可查看的产物记录。'.translate(_TERMINAL_CONTROLS))
                             else:
@@ -2496,13 +2512,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                         continue
                                     seen.add(key)
                                     print(f"第 {item.get('version', '?')} 版 · {location or '位置待核对'} · {item.get('artifact_status', '状态待核实')}".translate(_TERMINAL_CONTROLS))
-                        elif delivery_query and task is not None:
-                            report = call_api(f"/runtime/tasks/{task['id']}/delivery-summary")
+                        elif delivery_query and resolved_reference and resolved_reference.get('type') == 'artifact':
+                            deliveries = resolved_reference.get('deliveries') or []
+                            if not deliveries:
+                                print('这份结果目前没有外部发送记录，结果已保存在本机。'.translate(_TERMINAL_CONTROLS))
+                            else:
+                                for item in deliveries[:5]:
+                                    print(f"{item.get('channel_text', item.get('channel', '渠道'))} · {item.get('status_text', item.get('status', '状态待核实'))}".translate(_TERMINAL_CONTROLS))
+                        elif delivery_query and query_task is not None:
+                            report = call_api(f"/runtime/tasks/{query_task['id']}/delivery-summary")
                             if not report:
                                 print('当前任务还没有记录可核对的外部发送。结果已经保存在本机。'.translate(_TERMINAL_CONTROLS))
                             else:
                                 for item in report:
                                     print(f"{item.get('channel_text', item.get('channel', '渠道'))} · {item.get('status_text', item.get('status', '状态待核实'))}".translate(_TERMINAL_CONTROLS))
+                        elif (artifact_query or delivery_query) and query_task is None:
+                            print('暂时无法确定你指的是哪项工作，请说出任务名称、文件名或任务编号。')
                         elif background_restart:
                             report = call_api('/runtime/background')
                             targets = [row['name'] for row in report.get('workers', ())

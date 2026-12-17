@@ -20,6 +20,11 @@ from personal_ai.persistence.database import StateConflict, Store
 from personal_ai.personalization.memory import Memory
 from personal_ai.policy import PermissionBroker
 from personal_ai.runtime import ModelTurn, RuntimeHandle, RuntimeHooks, RuntimeService, RuntimeStore, ToolCall, ToolResult
+
+
+class ReferenceAdapter:
+    async def send(self, messages, tools):
+        return ModelTurn(text='完成')
 from personal_ai.runtime.hooks import _batch_additional_context
 from personal_ai.skills.registry import SkillVersions, WEEKLY
 
@@ -5197,3 +5202,22 @@ def test_delivery_retry_endpoint_only_returns_safe_candidates(tmp_path):
         body = result.json()
         assert [item['artifact_id'] for item in body['delivery_retry_candidates']] == [ready['id']]
         assert runtime.delivery_summary(task_id)[0]['status'] == 'failed'
+
+
+def test_runtime_reference_resolution_endpoint(tmp_path):
+    runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
+    service = RuntimeService(runtime, ReferenceAdapter)
+    task_id = runtime.create_task('整理季度销售数据')
+    session_id = runtime.create_session(task_id)
+    with runtime.store.session() as db:
+        message_id = db.execute("INSERT INTO runtime_messages(session_id,role,content,created_at) VALUES (?,?,?,datetime('now')) RETURNING id",
+                                (session_id, 'user', '销售明细.xlsx')).fetchone()[0]
+        db.execute('INSERT INTO runtime_input_materials(input_id,names) VALUES (?,?)',
+                   (message_id, json.dumps(['销售明细.xlsx'], ensure_ascii=False)))
+    with TestClient(create_app(tmp_path, tmp_path / 'inbox', 'test-token', runtime_service=service), headers=AUTH) as client:
+        response = client.post('/runtime/references/resolve', json={'text': '任务 #1 里的销售明细.xlsx'})
+    assert response.status_code == 200
+    body = response.json()
+    assert body['status'] == 'resolved'
+    assert body['resolved']['type'] == 'material'
+    assert body['resolved']['task_id'] == task_id

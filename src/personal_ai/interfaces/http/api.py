@@ -522,6 +522,14 @@ class RuntimePrompt(BaseModel):
 SteeringId = Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]
 
 
+class ReferenceResolveRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+    task_id: int | None = Field(default=None, gt=0)
+    session_id: int | None = Field(default=None, gt=0)
+    allowed_task_ids: list[int] | None = Field(default=None, max_length=50)
+    limit: int = Field(default=8, ge=1, le=20)
+
+
 class RuntimeSteerRequest(BaseModel):
     id: SteeringId
     prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
@@ -3574,6 +3582,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 runtime_service.runtime._event(db, task_id, session_id, 'skill_management_authorized', {'request_id': number})
             runtime_service._permissions[task_id] = broker
             return {'request_id': number, 'task_id': task_id, 'status': 'authorized'}
+
+        @app.post('/runtime/references/resolve')
+        async def resolve_runtime_references(request: ReferenceResolveRequest):
+            return runtime_service.runtime.resolve_references(
+                request.text, current_task_id=request.task_id, session_id=request.session_id,
+                allowed_task_ids=request.allowed_task_ids, limit=request.limit)
 
         @app.get('/runtime/tasks/{task_id}')
         async def runtime_task_status(task_id: int, progress_after: Annotated[int | None, Query(ge=0)] = None,

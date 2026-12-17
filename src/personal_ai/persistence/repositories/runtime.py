@@ -2110,6 +2110,174 @@ class RuntimeStore:
                 result.append(item)
             return result
 
+    @staticmethod
+    def _reference_terms(text):
+        """提取可用于对象定位的稳定词，避免把整句交给每个入口各自猜。"""
+        text = str(text or '').lower()
+        stop = {
+            '请', '帮我', '告诉我', '看看', '查看', '查一下', '有没有', '在哪里', '在哪',
+            '结果', '文件', '产物', '报告', '消息', '那个', '这个', '刚才', '之前', '上次',
+            '最新', '上一版', '最后一版', '收到', '发出去', '送达', '怎么样', '现在',
+        }
+        terms = set(re.findall(r'[a-z0-9][a-z0-9_.-]{1,}', text))
+        for run in re.findall(r'[\u4e00-\u9fff]{2,}', text):
+            terms.add(run)
+            terms.update(run[index:index + size] for size in (2, 3, 4) for index in range(len(run) - size + 1))
+        return {term for term in terms if term not in stop and len(term) >= 2}
+
+    def resolve_references(self, text, *, current_task_id=None, session_id=None, allowed_task_ids=None, limit=8):
+        """在所有入口共享地定位用户提到的任务、材料、产物和交付版本。
+
+        该方法只提出候选，不执行任务、不授予权限。只有唯一且有明确依据的候选
+        才会放入 ``resolved``，其余情况返回可读候选并要求上层追问。
+        """
+        text = str(text or '').strip()
+        if not text:
+            return {'status': 'not_found', 'resolved': None, 'candidates': [], 'needs': ['原话']}
+        terms = self._reference_terms(text)
+        explicit = re.search(r'(?:任务|工作|会话)?\s*#(\d+)', text)
+        explicit_id = int(explicit.group(1)) if explicit else None
+        latest = bool(re.search(r'最新|最后一版|刚生成|刚刚生成', text))
+        previous = bool(re.search(r'上一版|上一个版本|之前那版|旧版本', text))
+        with self.store.session() as db:
+            task_rows = db.execute('''SELECT id,goal,mode,status,created_at,updated_at,worktree_location
+                FROM runtime_tasks WHERE session_deleted_at IS NULL ORDER BY updated_at DESC,id DESC''').fetchall()
+            if allowed_task_ids is not None:
+                allowed = {int(item) for item in allowed_task_ids}
+                task_rows = [row for row in task_rows if row['id'] in allowed]
+            tasks = []
+            for row in task_rows:
+                goal = row['goal'] or ''
+                haystack = f"{goal} {row['id']}".lower()
+                score = 0
+                evidence = []
+                if explicit_id == row['id']:
+                    score += 100
+                    evidence.append(f'明确任务编号 #{row["id"]}')
+                if current_task_id is not None and row['id'] == current_task_id:
+                    score += 25
+                    evidence.append('当前会话任务')
+                hits = sorted(term for term in terms if term in haystack)
+                if hits:
+                    score += min(50, len(hits) * 10)
+                    evidence.append('目标包含：' + '、'.join(hits[:4]))
+                if session_id is not None and db.execute(
+                        'SELECT 1 FROM runtime_sessions WHERE task_id=? AND id=?', (row['id'], session_id)).fetchone():
+                    score += 20
+                    evidence.append('当前会话关联')
+                if score:
+                    tasks.append({'type': 'task', 'id': row['id'], 'task_id': row['id'],
+                                  'title': goal[:120], 'status': row['status'],
+                                  'location': json.loads(row['worktree_location']) if row['worktree_location'] else None,
+                                  'score': score, 'evidence': evidence})
+
+            if not tasks and not explicit_id:
+                # “上一个任务”“刚才的结果”没有业务关键词时，保留最近任务作为候选，
+                # 由唯一性决定能否自动定位，绝不因为时间近就跨多个任务误选。
+                recent_rows = task_rows[:limit]
+                tasks.extend({'type': 'task', 'id': row['id'], 'task_id': row['id'],
+                              'title': (row['goal'] or '')[:120], 'status': row['status'],
+                              'location': json.loads(row['worktree_location']) if row['worktree_location'] else None,
+                              'score': 5, 'evidence': ['最近更新的任务']} for row in recent_rows)
+            selected_tasks = sorted(tasks, key=lambda item: (-item['score'], -item['id']))
+            if explicit_id and not selected_tasks:
+                return {'status': 'not_found', 'resolved': None, 'candidates': [],
+                        'needs': [f'任务 #{explicit_id}'], 'reason': '任务不存在或已被删除'}
+            task_ids = [item['id'] for item in selected_tasks[:limit]]
+            if explicit_id:
+                task_ids = [explicit_id]
+            objects = list(selected_tasks[:limit])
+            if task_ids:
+                marks = ','.join('?' for _ in task_ids)
+                material_rows = db.execute(f'''SELECT m.id,m.session_id,m.content,m.input_text,i.names,m.created_at,s.task_id
+                    FROM runtime_messages m JOIN runtime_sessions s ON s.id=m.session_id
+                    LEFT JOIN runtime_input_materials i ON i.input_id=m.id
+                    WHERE m.role='user' AND s.task_id IN ({marks})
+                    AND (i.names IS NOT NULL OR m.attachments!='[]') ORDER BY m.id DESC''', task_ids).fetchall()
+                artifact_rows = db.execute(f'''SELECT a.*,f.path AS file_path
+                    FROM runtime_artifacts a LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+                    WHERE a.task_id IN ({marks}) ORDER BY a.id DESC''', task_ids).fetchall()
+                for row in material_rows:
+                    names = json.loads(row['names'] or '[]')
+                    haystack = ' '.join(names) + ' ' + (row['content'] or '')
+                    hits = [term for term in terms if term in haystack.lower()]
+                    if hits or not terms:
+                        objects.append({'type': 'material', 'id': row['id'], 'task_id': row['task_id'],
+                                        'title': ', '.join(names) or '消息附件', 'status': 'received',
+                                        'location': None, 'score': 15 + len(hits) * 8,
+                                        'evidence': ['附件来自任务 #' + str(row['task_id'])] + (['匹配：' + '、'.join(hits[:4])] if hits else [])})
+                for row in artifact_rows:
+                    location = row['file_path'] or row['content_ref']
+                    haystack = f"{location} {row['kind']} {row['format']}".lower()
+                    hits = [term for term in terms if term in haystack]
+                    score = 12 + len(hits) * 8
+                    if latest:
+                        score += 12 if row['status'] in {'ready', 'accepted'} else 0
+                    if previous:
+                        score += 4 if row['status'] == 'superseded' else 0
+                    deliveries = []
+                    for delivery in db.execute('''SELECT channel,target,status,external_receipt,error_category,retry_allowed
+                            FROM runtime_delivery_attempts WHERE artifact_id=? ORDER BY id DESC''', (row['id'],)):
+                        item = dict(delivery)
+                        item['retry_allowed'] = bool(item['retry_allowed'])
+                        item['status_text'] = {'pending': '等待发送', 'sending': '正在发送',
+                                               'sent': '已发送', 'failed': '发送失败',
+                                               'unknown': '暂时无法确认是否送达',
+                                               'not_delivered': '未发送', 'cancelled': '已取消'}.get(
+                                                   item['status'], '状态待核实')
+                        item['channel_text'] = {'local': '本机', 'wechat': '微信',
+                                                'desktop': '桌面通知'}.get(item['channel'], item['channel'])
+                        deliveries.append(item)
+                    objects.append({'type': 'artifact', 'id': row['id'], 'task_id': row['task_id'],
+                                    'title': Path(location).name if location and '://' not in location else row['kind'],
+                                    'version': row['version'], 'status': row['status'],
+                                    'location': location, 'deliveries': deliveries, 'score': score,
+                                    'evidence': ['产物来自任务 #' + str(row['task_id'])] + (['匹配：' + '、'.join(hits[:4])] if hits else [])})
+
+            task_candidates = sorted(selected_tasks, key=lambda item: (-item['score'], -item['id']))
+            if explicit_id:
+                task_candidates = [item for item in task_candidates if item['id'] == explicit_id]
+            if len(task_candidates) == 1:
+                task = task_candidates[0]
+                related = [item for item in objects if item.get('task_id') == task['id'] and item['type'] != 'task']
+                related.sort(key=lambda item: (-item['score'], -item['id']))
+                if related:
+                    artifact_like = [item for item in related if item['type'] == 'artifact']
+                    if latest and artifact_like:
+                        artifact_like.sort(key=lambda item: (item.get('version', 0), item['id']), reverse=True)
+                        resolved = artifact_like[0]
+                    elif previous and artifact_like:
+                        artifact_like.sort(key=lambda item: (item.get('version', 0), item['id']))
+                        # “上一版”只有在确实存在当前版之前的版本时才解析，
+                        # 避免把当前版冒充旧版本交给执行层。
+                        resolved = artifact_like[-2] if len(artifact_like) > 1 else None
+                    elif any(item['type'] == 'material' and len(item['evidence']) > 1 for item in related):
+                        resolved = next(item for item in related if item['type'] == 'material' and len(item['evidence']) > 1)
+                    elif re.search(r'文件|材料|附件', text) and any(item['type'] == 'material' for item in related):
+                        resolved = next(item for item in related if item['type'] == 'material')
+                    elif re.search(r'结果|产物|报告|位置|保存|版本', text) and artifact_like:
+                        resolved = artifact_like[0]
+                    else:
+                        resolved = task
+                else:
+                    resolved = task
+                if resolved is not None:
+                    return {'status': 'resolved', 'resolved': resolved,
+                            'candidates': [task] + related[:limit], 'needs': [],
+                            'reason': '唯一任务依据明确'}
+                return {'status': 'ambiguous', 'resolved': None,
+                        'candidates': [task] + related[:limit], 'needs': ['具体版本'],
+                        'reason': '当前任务没有可确认的上一版'}
+            candidates = sorted(objects, key=lambda item: (-item['score'], item.get('type') != 'task', -item['id']))
+            top = candidates[0] if candidates else None
+            tied = [item for item in candidates if top and item['score'] == top['score']]
+            if top and len(tied) == 1 and top['score'] >= 40:
+                return {'status': 'resolved', 'resolved': top, 'candidates': candidates[:limit], 'needs': [],
+                        'reason': '对象名称或编号唯一匹配'}
+            return {'status': 'ambiguous' if candidates else 'not_found', 'resolved': None,
+                    'candidates': candidates[:limit], 'needs': ['具体任务或文件名称'] if candidates else ['相关任务或文件'],
+                    'reason': '存在多个可能对象，请选择后继续' if candidates else '没有找到可见对象'}
+
     def delivery_retry_candidates(self, task_id):
         summary = self.delivery_summary(task_id)
         return [item for item in summary

@@ -1491,6 +1491,31 @@ class WeChatConnector:
             if queue_key in blocked:
                 continue
             shared_intent = parse_intent(item['text'])
+            if task_id is None and (shared_intent.artifact_query or shared_intent.delivery_query):
+                with self.store.session() as db:
+                    visible_tasks = [row['task_id'] for row in db.execute(
+                        '''SELECT DISTINCT task_id FROM wechat_private_sessions
+                           WHERE generation=? AND task_id IS NOT NULL''', (item['generation'],))]
+                resolved = self.runtime.resolve_references(item['text'], allowed_task_ids=visible_tasks)
+                if resolved['status'] == 'resolved' and resolved.get('resolved', {}).get('task_id'):
+                    task_id = resolved['resolved']['task_id']
+                elif resolved['status'] == 'ambiguous':
+                    labels = []
+                    for candidate in resolved.get('candidates', ())[:5]:
+                        if candidate.get('type') == 'task':
+                            labels.append(f"#{candidate['id']} · {candidate.get('title', '未命名')}")
+                    message = '我找到多个可能的工作，请补充任务名称或编号：' + '；'.join(labels)
+                    with self.store.session() as db:
+                        self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
+                        db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+                    receipts.append(WeChatReceipt(item['source_id'], 'notice'))
+                    continue
+                elif resolved['status'] == 'not_found':
+                    with self.store.session() as db:
+                        self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
+                        db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", ('暂时找不到对应的工作，请补充任务名称或编号。', item['id']))
+                    receipts.append(WeChatReceipt(item['source_id'], 'notice'))
+                    continue
             if task_id is not None and shared_intent.artifact_query:
                 summary = self.runtime.delivery_summary(task_id)
                 locations = []
