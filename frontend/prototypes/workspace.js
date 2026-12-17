@@ -458,6 +458,23 @@ function taskBlocker(task) {
   if (task.status === 'blocked') return '当前工作暂时无法继续';
   return '没有需要处理的阻塞';
 }
+function approvalFacts(parent, item) {
+  const facts = [];
+  const targets = item.urls?.length ? item.urls.join('、') : item.url;
+  if (targets) facts.push(['目标', targets]);
+  if (item.scope) facts.push(['授权范围', item.scope]);
+  if (item.expires_at) facts.push(['有效期', shortTime(item.expires_at)]);
+  if (item.capability) facts.push(['能力', item.capability]);
+  if (item.side_effect) facts.push(['外部影响', item.side_effect === 'none' ? '不会产生外部影响' : item.side_effect]);
+  if (item.otherwise) facts.push(['暂不处理', item.otherwise]);
+  if (!facts.length) return;
+  const box = element(parent, 'div', '', 'approval-facts');
+  for (const [label, value] of facts) {
+    const row = element(box, 'div', '', 'approval-fact');
+    element(row, 'span', label);
+    element(row, 'span', value);
+  }
+}
 function activityCard(parent, task, action) {
   const item = interactive(parent, action, 'overview-item activity-card');
   const dot = element(item, 'span', '', 'status-dot');
@@ -559,6 +576,7 @@ async function activity(name) {
         element(card,'strong',item.missing || item.reason || '有一项工作需要你核对');
         const request = item.tool ? `${item.tool}${item.query ? ` · 查询：${item.query}` : ''}${item.url ? ` · 地址：${item.url}` : ''}${item.need_content ? ' · 需要读取页面内容' : ''}` : item.side_effect ? '任务结果可能产生外部影响，请先核对记录。' : '';
         if (request) element(card,'p',request);
+        approvalFacts(card, item);
         const impact = item.type==='runtime_web_approval' ? '只允许这一次联网请求，决定不会扩大其他任务的权限。' :
           item.type==='runtime_write_approval' ? '允许后可能覆盖已有文件，拒绝后会保留现有文件。' :
           item.type==='runtime_confirmation' ? '任务会等待你的核对结果，不会自动重放工具。' :

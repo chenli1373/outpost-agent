@@ -184,6 +184,10 @@
     .approval { border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
     .approval .approval-title { display: flex; align-items: center; gap: 7px; color: var(--amber); font-weight: 700; }
     .approval p { color: var(--text); margin: 7px 0 12px; }
+    .approval-facts { display: grid; gap: 7px; margin: 12px 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--amber) 25%, var(--line)); border-radius: 10px; background: color-mix(in srgb, var(--surface-solid) 34%, transparent); }
+    .approval-fact { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; line-height: 1.45; }
+    .approval-fact span:first-child { color: var(--subtle); }
+    .approval-fact span:last-child { overflow-wrap: anywhere; }
     .button-row { display: flex; gap: 8px; }
     .primary, .secondary { padding: 8px 11px; border-radius: 9px; font-weight: 650; }
     .primary { background: var(--blue); color: white; }
