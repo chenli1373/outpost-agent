@@ -111,10 +111,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send'):
                 self.chat(None)
                 return
             try:
@@ -161,6 +161,16 @@ def preview_server(directory, state, port):
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/proactive-send':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/proactive-chat/session/{int(body['session_id'])}", 'POST', {'prompt': body['prompt']})
+                    result = {'message_id': result.get('message_id'), 'messages': [
+                        {'id': m['id'], 'role': m['role'], 'content': m['content'], 'created_at': m.get('created_at')}
+                        for m in result.get('messages', []) if m.get('role') in ('user', 'assistant')]}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
             if self.path == '/proactive-read':
                 try:

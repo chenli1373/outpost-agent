@@ -651,6 +651,12 @@ async function proactivePage() {
     const state=data.session || {}; element(box,'p',state.unread?'有未读主动消息':'没有未读主动消息');
     if (!data.messages?.length) element(box,'p','暂无主动消息。');
     for (const message of data.messages || []) { const card=element(box,'article','','detail-card'); element(card,'strong',message.role==='assistant'?'Outpost':'你'); element(card,'p',message.content); element(card,'small',message.created_at || ''); }
-    const last=data.messages?.at(-1); if (state.unread && last && state.id) button(box,'标记为已读',async()=>{ const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})}); if(x.ok){livePendingCount=0;navigate();show('主动消息')}},'primary');
+    const last=data.messages?.at(-1);
+    if (state.unread && last && state.id) button(box,'标记为已读',async()=>{ const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})}); if(x.ok){livePendingCount=0;navigate();show('主动消息')}},'primary');
+    if (state.id) {
+      const composer=element(box,'div','','proactive-reply');
+      const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复主动消息…'; input.setAttribute('aria-label','回复主动消息');
+      button(composer,'发送回复',async()=>{ const prompt=input.value.trim(); if(!prompt)return; const send=await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})}); if(send.ok){input.value='';show('主动消息')} else {element(composer,'small','回复状态待核实，请重新读取。')} },'primary');
+    }
   } catch {box.textContent='暂时无法读取主动消息。';button(box,'重新读取',()=>show('主动消息'))}
 }

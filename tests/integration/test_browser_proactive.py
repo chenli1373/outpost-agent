@@ -9,6 +9,7 @@ def test_preview_proactive_messages_read_contract(tmp_path, monkeypatch):
         from io import BytesIO
         calls.append((request.selector,request.method,request.data))
         if request.selector=='/proactive-chat/session': data={'id':8,'unread':True}
+        elif request.selector=='/proactive-chat/session/8' and request.method=='POST': data={'message_id':12,'messages':[{'id':11,'role':'assistant','content':'请查看任务'},{'id':12,'role':'user','content':'好的'}]}
         elif request.selector=='/proactive-chat/session/8': data={'messages':[{'id':11,'role':'assistant','content':'请查看任务','created_at':'now'}]}
         else: data={'read':True}
         return BytesIO(json.dumps(data).encode())
@@ -19,5 +20,6 @@ def test_preview_proactive_messages_read_contract(tmp_path, monkeypatch):
         try:
             c=HTTPConnection(*server.server_address);c.request('GET','/proactive',headers={'X-Preview':key});r=c.getresponse();assert r.status==200 and json.loads(r.read())['messages'][0]['content']=='请查看任务'
             body=json.dumps({'session_id':8,'through':11}).encode();c.request('POST','/proactive-read',body,{'X-Preview':key,'Origin':origin,'Content-Length':str(len(body))});r=c.getresponse();assert r.status==200
+            body=json.dumps({'session_id':8,'prompt':'好的'}).encode();c.request('POST','/proactive-send',body,{'X-Preview':key,'Origin':origin,'Content-Length':str(len(body))});r=c.getresponse();assert r.status==200
         finally:server.shutdown();t.join()
-    assert calls[-1][0]=='/proactive-chat/session/8/read/11'
+    assert calls[-1][0]=='/proactive-chat/session/8'
