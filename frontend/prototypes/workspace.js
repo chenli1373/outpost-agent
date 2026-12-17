@@ -559,6 +559,22 @@ async function detail(task) {
       if (!body.isConnected) return;
       status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
       body.replaceChildren();
+      const guidance = {
+        running: 'Outpost 正在处理这项工作，页面会保留当前进度。',
+        pending: '任务已经记录，等待开始执行。',
+        scheduled: '任务已经安排，等待到时间后开始执行。',
+        paused: '任务已暂停。确认材料和权限后，可以继续执行。',
+        blocked: '这项工作需要你处理一个阻塞事项，请先查看待我处理。',
+        completed: data.files.length ? '结果已经生成。先核对内容，再决定接受、反馈或继续修改。' : '任务已完成，正在整理可查看的结果。',
+        failed: '任务执行失败。先查看失败说明，再决定是否重新执行。',
+        interrupted: '任务执行中断。先查看已保留的进度，再决定是否继续。',
+        cancelled: '任务已取消，原始记录仍然保留。'
+      }[data.status];
+      if (guidance) {
+        const next = element(body,'section','','detail-card next-step');
+        element(next,'strong','下一步');
+        element(next,'p',guidance);
+      }
       if (data.issue) {
         const issue = element(body,'section','','detail-card');
         element(issue,'strong',data.status==='completed'?'需要核对结果':'发生了需要处理的情况');
