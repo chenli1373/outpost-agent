@@ -1086,6 +1086,7 @@ def test_chat_lists_previews_exports_accepts_and_revises_artifact(tmp_path, monk
 
     runtime_chat(call_api, 7)
     output = capsys.readouterr().out
+    assert '#3  对话回复 · 可预览  ·  已接受' in output
     assert all(text in output for text in ('来源 runtime-message://12', '正文', '已导出到', '原文件保持原样'))
     assert ('已接受产物 #3' in output) is not response_lost
     if response_lost:

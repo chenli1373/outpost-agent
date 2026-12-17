@@ -274,12 +274,18 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     output.clear()
                     os.write(master, b'\x15/tasks\r')
                     read_until('暂无后台任务。')
-                    del output[:output.index('暂无后台任务。'.encode())]
+                    read_until('切页')
+                    output.clear()
+                    os.write(master, b'\x1b')
                     read_until('\x1b[22;3H')
                     output.clear()
                     os.write(master, b'/status\r')
-                    read_until('当前会话：日常聊天')
+                    read_until('Session status')
                     read_until('账户余额')
+                    os.write(master, b'\x1b[C\x1b[C')
+                    read_until('日常聊天')
+                    output.clear()
+                    os.write(master, b'\x1b')
                     read_until('\x1b[22;3H')
                     output.clear()
                     os.write(master, b'/model missing\r')
@@ -335,8 +341,8 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     for key in (b'\x1b', b'\r'):
                         output.clear()
                         os.write(master, b'/tasks\r')
-                        read_until('进行中  #')
-                        read_until('回车打开')
+                        read_until('#1 进行中 检查 Markdown 样式', plain=True)
+                        read_until('Enter 打开', plain=True)
                         output.clear()
                         os.write(master, key)
                         read_until('\x1b[22;3H' if key == b'\x1b' else 'Tab 排队')
@@ -346,6 +352,7 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     assert b'42' in output and b'```' not in output
                     assert output.count('最终正文'.encode()) == 1
                     assert '余额'.encode() not in output
+                    del output[:output.index('本轮用时'.encode())]
                     read_until('\x1b[22;3H')
                     output.clear()
                     os.write(master, b'/new\r')
@@ -386,8 +393,12 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     assert '准备修改的草稿' not in daily_requests[1]
                     output.clear()
                     os.write(master, b'/status\r')
-                    read_until('当前模型：deepseek-flash')
-                    read_until('上一轮用量：闲聊上轮  ·  deepseek-flash  ·  Token 42')
+                    read_until('Session status')
+                    read_until('deepseek-flash')
+                    read_until('上一轮 Token')
+                    read_until('42 · deepseek', plain=True)
+                    output.clear()
+                    os.write(master, b'\x1b')
                     read_until('\x1b[22;3H')
                     output.clear()
                     os.write(master, b'/new\r')

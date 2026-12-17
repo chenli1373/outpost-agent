@@ -91,6 +91,8 @@ def test_cli_background_watch_notifies_other_task_after_missing_detail(tmp_path)
                     termios.tcsetwinsize(terminal, (12, 42))
                     _read_terminal_until(master, output, '\x1b[12;1H')
                     os.write(master, b'/tasks\r')
+                    _read_terminal_until(master, output, 'Session status')
+                    os.write(master, b'\x1b')
                     _read_terminal_until(master, output, ' 已完成。用 /tasks ')
                     assert set(polls) == {7, 8} and len(polls) == 2
                     assert f'后台任务 #{polls[1]} 已完成'.encode() in output
@@ -941,7 +943,7 @@ main()
                         )
                         assert chat_export.returncode == 0, chat_export.stderr
                         assert '目标文件已存在，原文件保持原样' in chat_export.stdout
-                        assert f'#{artifact_id}  runtime_response' in chat_export.stdout
+                        assert f'#{artifact_id}  对话回复' in chat_export.stdout
                         assert collision.read_text(encoding='utf-8') == '用户原文件'
                     followup = cli('runtime-followup', task_id, '继续解释上一条')
                     if mode == 'background':

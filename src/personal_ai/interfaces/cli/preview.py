@@ -1,0 +1,148 @@
+"""Development-only loopback bridge. Never expose the Runtime credential to the page."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+from secrets import token_urlsafe, compare_digest
+from urllib.request import build_opener, ProxyHandler, Request
+from threading import Lock
+
+
+def preview_server(directory, state, port):
+    key = token_urlsafe(32)
+    runtime = f'http://127.0.0.1:{port}'
+    lock = Lock()
+
+    def call(path, method='GET', body=None):
+        request = Request(runtime + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Authorization': 'Bearer ' + (state / 'api.token').read_text(),
+                                   'Content-Type': 'application/json'})
+        with build_opener(ProxyHandler({})).open(request, timeout=100) as response:
+            return json.load(response)
+
+    def owner():
+        return call('/daily-chat/work-link')['work_link']['owner']
+
+    def delivery_label(row):
+        if row['channel'] == 'local' and row['status'] == 'sent':
+            return '已保存到本机'
+        return row['channel_text'] + ' · ' + row['status_text']
+
+    def activity(path):
+        tasks = call('/runtime/tasks')
+        if path == '/activity':
+            return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
+                              for row in tasks],
+                    'pending': [{'id': row.get('task_id'), 'reason': row['missing']}
+                                for row in call('/runtime/todo')]}
+        _, _, number, *version = path.split('/')
+        if not any(row['id'] == int(number) for row in tasks):
+            return None
+        base = '/runtime/tasks/' + number
+        task = call(base)
+        files = []
+        for item in task['artifacts']:
+            if item['kind'] not in ('runtime_response', 'runtime_file'):
+                continue
+            if version and str(item['id']) == version[0]:
+                return {'content': call(base + '/artifacts/' + version[0])['content']}
+            location = item.get('file_path') if item['kind'] == 'runtime_file' else None
+            files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
+                              version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
+                              delivery=[delivery_label(d)
+                                        for d in task['delivery_summary'] if d['artifact_id'] == item['id']]))
+        if version:
+            return None
+        return dict(status=task['status'], files=files, tokens=task['usage'].get('reported_tokens'),
+                    steps=[{'title': row['title'], 'status': row['status']} for row in task['steps']])
+
+    class Preview(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, body, mime='application/json', status=200):
+            self.send_response(status)
+            self.send_header('Content-Type', mime + '; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.headers.get('Host') != host:
+                return self.send_error(403)
+            if self.path == '/':
+                self.reply((directory / 'index.html').read_bytes().replace(b'<html ', b'<html data-live="true" ', 1), 'text/html')
+            elif self.path == '/workspace.js':
+                self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
+            elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
+                self.chat(None)
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if (self.path not in ('/chat', '/switch', '/task') or self.headers.get('Host') != host
+                    or self.headers.get('Origin') != 'http://' + host):
+                return self.send_error(403)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 65536:
+                    return self.send_error(413)
+                prompt = self.rfile.read(size).decode().strip()
+                if not prompt:
+                    return self.send_error(400)
+            except ValueError:
+                return self.send_error(400)
+            self.chat(prompt)
+
+        def chat(self, data):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            if self.path.startswith('/activity'):
+                try:
+                    result = activity(self.path)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode(), status=200 if result else 404)
+            if not lock.acquire(blocking=False):
+                return self.reply(b'{}', status=409)
+            try:
+                if data is not None:
+                    active = owner()
+                    last = call('/daily-chat?limit=1')['messages']
+                    if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
+                        return self.reply(b'{}', status=409)
+                    if self.path == '/task':
+                        result = call('/runtime/tasks', 'POST', dict(prompt=data, mode='background',
+                                      tool_call_limit=0, notify_completion=False))
+                        return self.reply(json.dumps({'id': result['task_id']}).encode(), status=202)
+                    if self.path == '/switch':
+                        if data == 'new':
+                            change = {'action': 'new'}
+                        elif data.isascii() and data.isdecimal() and 0 < int(data) < 2**63:
+                            change = {'action': 'open', 'session_id': int(data)}
+                        else:
+                            return self.send_error(400)
+                        call('/daily-chat/session', 'PUT', change)
+                        data = None
+                result = call('/daily-chat', 'POST', {'prompt': data}) if data else call('/daily-chat')
+                messages = [{'role': m['role'], 'content': m['content'], 'id': m['id']}
+                            for m in result['messages'] if m['role'] in ('user', 'assistant')]
+                rows = call('/runtime/sessions?picker=true&include_daily_chat=true')
+                sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
+                            for row in rows if str(row['session_id']).startswith('daily-chat:')]
+                payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
+                               sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
+                               model=result.get('model_alias') or (result.get('session_model') or {}).get('model'))
+            except (OSError, KeyError, TypeError, ValueError):
+                return self.reply(b'{}', status=502)
+            finally:
+                lock.release()
+            self.reply(json.dumps(payload).encode())
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Preview)
+    host = f'127.0.0.1:{server.server_port}'
+    return server, f'http://{host}/#{key}'

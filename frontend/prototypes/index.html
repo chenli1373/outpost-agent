@@ -13,9 +13,9 @@
       --surface-soft: #f0f1f4;
       --line: rgba(27,31,38,.10);
       --text: #1d1d1f;
-      --muted: #6e6e73;
-      --subtle: #86868b;
-      --blue: #0876d1;
+      --muted: #606067;
+      --subtle: #63636a;
+      --blue: #0063ba;
       --blue-soft: #e6f2ff;
       --green: #237a4b;
       --green-soft: #e7f6ec;
@@ -36,7 +36,7 @@
       --line: rgba(255,255,255,.11);
       --text: #f5f5f7;
       --muted: #b8b8bd;
-      --subtle: #929298;
+      --subtle: #b8b8bd;
       --blue: #64b5f6;
       --blue-soft: #20394c;
       --green: #82d69d;
@@ -48,9 +48,10 @@
       --shadow: 0 18px 50px rgba(0,0,0,.30), 0 2px 8px rgba(0,0,0,.16);
     }
     * { box-sizing: border-box; }
-    body { margin: 0; min-width: 1080px; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
+    body { margin: 0;  background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
     button, input { font: inherit; }
     button { border: 0; cursor: pointer; color: inherit; }
+    :focus-visible { outline: 3px solid color-mix(in srgb, var(--blue) 62%, transparent); outline-offset: 3px; }
     .app { display: grid; grid-template-rows: 58px 1fr; height: 100vh; }
     .topbar { display: flex; align-items: center; gap: 18px; padding: 0 22px; background: var(--surface); backdrop-filter: blur(22px); border-bottom: 1px solid var(--line); position: relative; z-index: 3; }
     .brand { display: flex; align-items: center; gap: 10px; min-width: 220px; }
@@ -61,13 +62,6 @@
     .icon-button, .quiet-button { min-height: 34px; padding: 0 11px; border-radius: 9px; background: transparent; color: var(--muted); }
     .icon-button:hover, .quiet-button:hover { background: var(--surface-soft); color: var(--text); }
     .theme-button { border: 1px solid var(--line); }
-    .workspace { display: grid; grid-template-columns: 252px minmax(520px, 1fr) 316px; min-height: 0; transition: grid-template-columns .2s ease; }
-    body.prototype-a .workspace { grid-template-columns: 280px minmax(520px, 1fr) 370px; }
-    body.prototype-a .main-content { padding-left: 42px; padding-right: 42px; }
-    body.prototype-b .workspace { grid-template-columns: 190px minmax(520px, 1fr) 0; }
-    body.prototype-b .inspector { visibility: hidden; overflow: hidden; padding-left: 0; padding-right: 0; }
-    body.prototype-b .conversation, body.prototype-b .composer { max-width: 700px; }
-    body.prototype-b .main-header { max-width: 780px; width: 100%; margin: 0 auto; }
     .sidebar, .inspector { background: var(--surface); backdrop-filter: blur(20px); min-height: 0; overflow: auto; }
     .sidebar { border-right: 1px solid var(--line); padding: 18px 12px; }
     .inspector { border-left: 1px solid var(--line); padding: 20px 16px; }
@@ -115,7 +109,7 @@
     .result-card small { color: var(--subtle); }
     .result-card .meta { display: flex; gap: 12px; margin-top: 10px; color: var(--muted); font-size: 12px; }
     .composer { margin: 0 auto; width: min(760px, calc(100% - 60px)); padding: 12px; border: 1px solid var(--line); border-radius: 15px; background: var(--surface); box-shadow: var(--shadow); }
-    .composer textarea { width: 100%; min-height: 48px; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+    .composer textarea { width: 100%; min-height: 48px; resize: none; border: 0;  background: transparent; color: var(--text); font: inherit; }
     .composer-footer { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; }
     .composer-footer .spacer { flex: 1; }
     .send-button { padding: 7px 13px; border-radius: 9px; color: white; background: var(--blue); font-weight: 650; }
@@ -142,84 +136,119 @@
     .primary { background: var(--blue); color: white; }
     .secondary { background: var(--surface-solid); border: 1px solid var(--line); }
     .primary:hover, .secondary:hover { filter: brightness(1.04); }
-    .hidden { display: none !important; }
-    .palette { position: fixed; inset: 0; display: grid; place-items: start center; padding-top: 14vh; background: rgba(0,0,0,.25); z-index: 10; }
-    .palette-card { width: min(560px, calc(100vw - 40px)); padding: 10px; background: var(--surface-solid); border: 1px solid var(--line); border-radius: 15px; box-shadow: var(--shadow); }
-    .palette input { width: 100%; padding: 11px; border: 0; outline: 0; background: var(--surface-soft); border-radius: 9px; color: var(--text); }
-    .palette-option { display: flex; justify-content: space-between; padding: 11px; border-radius: 8px; color: var(--muted); }
-    .palette-option:first-of-type, .palette-option:hover { background: var(--surface-soft); color: var(--text); }
-    .palette-option kbd { color: var(--subtle); }
-    .toast { position: fixed; right: 24px; bottom: 24px; padding: 10px 13px; border-radius: 10px; color: var(--text); background: var(--surface-solid); border: 1px solid var(--line); box-shadow: var(--shadow); z-index: 12; }
-    @media (max-width: 1150px) { body { min-width: 900px; } .workspace { grid-template-columns: 220px minmax(470px,1fr) 270px; } .main-header, .main-content { padding-left: 22px; padding-right: 22px; } }
-    @media (prefers-reduced-motion: no-preference) { .detail-card, .result-card, .toast { transition: box-shadow .2s ease, transform .2s ease; } .detail-card:hover, .result-card:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(0,0,0,.06); } }
+    .palette-option { width: 100%; display: flex; justify-content: space-between; padding: 11px; border-radius: 8px; background: transparent; text-align: left; color: var(--muted); }
+    .palette-option.selected, .palette-option:hover { background: var(--surface-soft); color: var(--text); }
+    .palette-option {cursor:pointer}
+    .inspector [aria-pressed=true] {background:var(--blue-soft);font-weight:bold}
+    .result-card + .approval {margin-top:16px}
+    .workspace {display:grid; grid-template-columns:224px minmax(0,1fr); min-height:0}
+    .main {min-height:0; padding-bottom:22px}
+    .main-content {overflow-wrap:anywhere; scrollbar-gutter:stable both-edges}
+    .message-text {font-size:16px;line-height:1.75;white-space:pre-wrap}
+    .message.user .message-text {background:var(--blue-soft);padding:10px 16px;border-radius:16px 16px 4px;max-width:85%;margin-left:auto}
+    .result-card {display:block;text-align:left;width:100%;color:var(--text);background:var(--surface-solid)}
+    .result-card:hover {border-color:var(--blue)}
+    .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
+    .composer textarea {outline:none;font-size:16px;line-height:1.6}
+    .composer textarea::placeholder {color:var(--muted)}
+    .composer:focus-within {border-color:var(--blue)}
+    .primary,.send-button {background:#075fb9;color:white}
+    button:disabled {opacity:.65;cursor:default}
+    .button-row,.meta,.composer-footer,.title-line {flex-wrap:wrap}
+    .main-header {gap:10px}
+    h1 {font-size:20px;overflow-wrap:anywhere}
+    .section-label,.activity-item time {font-size:13px}
+    .project-row {background:none;width:100%;text-align:left}
+    .project-row[aria-current=true],.side-item.active {color:var(--blue);background:var(--blue-soft)}
+    .brand {min-width:0}
+    .sidebar {display:flex;flex-direction:column;gap:3px}
+    .prototype-switcher {margin-top:auto;padding:4px}
+    .prototype-switcher button {min-height:36px;font-size:14px}
+    .inspector {min-width:0;background:var(--surface-solid);padding:20px;overflow-wrap:anywhere}
+    .inspector h2 {margin-bottom:20px}
+    .inspector p,.inspector h3 {margin:14px 0;font-size:15px;line-height:1.8}
+    .inspector .quiet-button {color:var(--blue)}
+    .inspector summary {cursor:pointer;color:var(--muted);padding:12px 0}
+    .inspector .message-text {margin-top:14px}
+    .inspector .detail-card small {display:block;color:var(--muted)}
+    .inspector header {display:flex;justify-content:space-between;align-items:baseline}
+    .detail-row {grid-template-columns:72px 1fr}
+    [hidden] {display:none!important}
+    dialog {color:inherit;background:var(--surface-solid);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);width:min(510px,94vw);padding:20px}
+    dialog::backdrop {background:#0b142642}
+    dialog input {width:100%;padding:12px;background:var(--surface-soft);border:none;border-radius:9px;color:inherit;margin:8px 0}
+    :focus-visible {outline:3px solid var(--blue);outline-offset:2px}
+    #panelButton {white-space:nowrap;color:var(--blue)}
+    #menu {display:none}
+    #notice {color:var(--muted);max-width:680px;margin:auto}
+    #notice:empty {display:none}
+    #empty {padding:12vh 0;text-align:center;color:var(--muted)}
+    #empty h2 {font-size:26px;color:var(--text);margin-bottom:12px}
+    #empty svg {margin-bottom:20px;color:var(--blue)}
+    .workspace.expanded {grid-template-columns:224px minmax(0,1fr) clamp(315px,30vw,520px)}
+    [data-layout=a] .workspace.expanded {grid-template-columns:250px minmax(0,1fr) 340px}
+    [data-layout=b] .sidebar {display:none}
+    [data-layout=b] .workspace {grid-template-columns:minmax(0,1fr)}
+    [data-layout=b] .main-header {width:min(800px,100%);margin:auto}
+    [data-layout=b] #menu {display:block}
+    [data-layout=b] .inspector {position:absolute;inset:58px 0 0 auto;width:min(450px,100%);box-shadow:var(--shadow)}
+    @media(max-width:1020px){
+      body[data-layout] .app .workspace.expanded, body .app .workspace {grid-template-columns:minmax(0,1fr)}
+      .sidebar {display:none}
+      #menu {display:block}
+      .inspector {position:absolute;inset:58px 0 0 auto;width:min(450px,100%);box-shadow:var(--shadow)}
+      .main-header,.main-content {padding-inline:16px}
+      .composer {width:calc(100% - 32px)}
+    }
+    body.drawer .sidebar {display:flex;position:absolute;inset:58px auto 0 0;width:min(290px,100%);background:var(--surface-solid);z-index:5;box-shadow:var(--shadow)}
+    @media(max-width:600px){
+      .topbar {padding:0 8px;gap:4px}
+      .topbar-actions {gap:0}
+      .brand-mark,.wide {display:none}
+      .brand {gap:4px;flex-wrap:wrap}
+      .quiet-button,.icon-button {padding:0 7px}
+      .main-header {padding-top:12px}
+      .message {gap:6px;margin:12px 0}
+      .avatar {display:none}
+      .main {padding-bottom:10px}
+      .main-content {scrollbar-gutter:auto}
+      .composer textarea {min-height:36px}
+      .composer-footer {font-size:12px}
+      .inspector {width:100%}
+    }
+    @media(prefers-reduced-motion:no-preference){button {transition:background-color .15s}}
+    @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:root,[data-theme]{--surface:var(--surface-solid)}}
   </style>
 </head>
-<body>
-  <div class="app">
-    <header class="topbar">
-      <div class="brand"><div class="brand-mark">O</div><div><strong>Outpost</strong><span> · 个人工作空间</span></div></div>
-      <button class="quiet-button" id="searchButton" aria-label="打开命令面板">⌘ K　快速查找</button>
-      <div class="topbar-actions"><button class="quiet-button" id="helpButton">帮助</button><button class="icon-button theme-button" id="themeButton" aria-label="切换主题">☼</button><button class="icon-button" aria-label="用户设置">尘</button></div>
-    </header>
-    <div class="workspace">
-      <aside class="sidebar" aria-label="工作空间导航">
-        <div class="section-label">工作空间 <button class="icon-button" aria-label="新建会话">＋</button></div>
-        <button class="side-item active"><span class="side-icon">◌</span>对话</button>
-        <button class="side-item"><span class="side-icon">□</span>目标与工作<span class="badge">2</span></button>
-        <button class="side-item"><span class="side-icon">◷</span>活动</button>
-        <button class="side-item"><span class="side-icon">!</span>待我处理<span class="badge">1</span></button>
-        <button class="side-item"><span class="side-icon">▧</span>产物</button>
-        <div class="project"><div class="section-label">项目</div><div class="project-row"><span class="project-dot"></span>Outpost 1.5</div><div class="project-row"><span class="project-dot" style="background:var(--blue)"></span>研究工作</div></div>
-        <div class="prototype-switcher" aria-label="布局原型选择"><button data-prototype="a">A</button><button data-prototype="b">B</button><button class="active" data-prototype="c">C</button></div>
-        <div class="section-label" style="font-size:10px;text-transform:none;letter-spacing:0">布局原型 · 可展开工作空间</div>
-      </aside>
-      <main class="main">
-        <div class="main-header"><div><div class="eyebrow">总会话　›　Outpost 1.5</div><div class="title-line"><h1>继续整理前端体验</h1><span class="state active"><span>●</span>进行中</span></div></div><button class="quiet-button" id="detailsButton">查看详情　⌄</button></div>
-        <div class="main-content"><div class="conversation">
-          <article class="message user"><div class="avatar">尘</div><div class="message-body"><div class="message-meta"><strong>你</strong><span>刚刚</span></div><div class="message-text">把当前任务的进展和需要我决定的事情整理一下。</div></div></article>
-          <article class="message assistant"><div class="avatar">O</div><div class="message-body"><div class="message-meta"><strong>Outpost</strong><span>正在处理</span></div><div class="message-text"><p>我已经完成状态检查，当前任务还在整理界面方案。下面是目前可以确认的进展。</p><div class="result-card"><div class="result-card-head"><div class="file-icon">MD</div><div><h3>前端体验方案</h3><small>第 2 版 · 已生成</small></div><span class="state success" style="margin-left:auto">已保存</span></div><div class="meta"><span>本机保存</span><span>尚未发送</span><span>来源 3 项记录</span></div></div></div></div></article>
-          <article class="message assistant"><div class="avatar">O</div><div class="message-body"><div class="message-meta"><strong>下一步</strong><span>等待你的决定</span></div><div class="detail-card approval"><div class="approval-title">⚠ 需要你的决定</div><p>是否允许本次读取一份外部网页，用于核对设计参考？只影响当前任务，网页内容不会写入长期记忆。</p><div class="button-row"><button class="primary" id="approveButton">允许这次</button><button class="secondary" id="rejectButton">暂不允许</button></div></div></div></article>
-        </div></div>
-        <div class="composer"><textarea aria-label="输入问题或任务" placeholder="输入问题或任务，Outpost 会告诉你正在做什么…"></textarea><div class="composer-footer"><span>Enter 发送</span><span>Shift+Enter 换行</span><span class="spacer"></span><span>本轮 Token 1,409</span><button class="send-button" id="sendButton">发送</button></div></div>
-      </main>
-      <aside class="inspector" aria-label="任务详情">
-        <div class="detail-card"><h2>当前工作</h2><div class="detail-row"><div class="detail-label">状态</div><div class="detail-value"><span class="state active">进行中</span></div></div><div class="detail-row"><div class="detail-label">当前阶段</div><div class="detail-value">整理界面方案</div></div><div class="detail-row"><div class="detail-label">下一步</div><div class="detail-value">核对设计参考</div></div><div class="detail-row"><div class="detail-label">工作目录</div><div class="detail-value muted">~/personal_AI</div></div></div>
-        <div class="detail-card"><h2>活动</h2><div class="activity"><div class="activity-item done"><span class="activity-dot"></span><div><strong>状态检查完成</strong><p>已读取任务、产物和授权记录</p><time>刚刚</time></div></div><div class="activity-item done"><span class="activity-dot"></span><div><strong>结果已保存</strong><p>第 2 版保存在本机</p><time>2 分钟前</time></div></div><div class="activity-item waiting"><span class="activity-dot"></span><div><strong>等待你的决定</strong><p>网页读取尚未授权</p><time>现在</time></div></div></div></div>
-        <div class="detail-card"><h2>产物</h2><div class="detail-row"><div class="detail-label">最新版本</div><div class="detail-value">前端体验方案 · 第 2 版</div></div><div class="detail-row"><div class="detail-label">交付状态</div><div class="detail-value muted">本机已保存，外部发送未开始</div></div><button class="quiet-button" id="openArtifact" style="padding-left:0;color:var(--blue)">打开产物　›</button></div>
-      </aside>
+<body data-layout="c">
+<div class="app">
+  <header class="topbar">
+    <button class="quiet-button" id="menu" aria-label="工作空间导航" aria-expanded="false">☰</button>
+    <div class="brand"><div class="brand-mark">O</div><strong>Outpost</strong><span id="mode"></span></div>
+    <div class="topbar-actions">
+      <button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
+      <select class="theme-button icon-button" aria-label="外观" id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
     </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="导航">
+      <nav></nav><div class="section-label">会话</div><div id="sessions"></div>
+      <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
+    </aside>
+    <main class="main">
+      <header class="main-header"><div><div id="context" class="eyebrow"></div><h1></h1></div><button id="panelButton" class="quiet-button" aria-controls="details">查看详情</button></header>
+      <div class="main-content"><div class="conversation"></div></div>
+      <div class="composer">
+        <p id="notice" role="status"></p>
+        <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
+        <div class="composer-footer"><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
+      </div>
+    </main>
+    <aside class="inspector" id="details" aria-label="详情" hidden></aside>
   </div>
-  <div class="palette hidden" id="palette" role="dialog" aria-modal="true" aria-label="快速查找"><div class="palette-card"><input id="paletteInput" autofocus placeholder="查找任务、产物或操作"><div class="palette-option"><span>打开待我处理</span><kbd>1</kbd></div><div class="palette-option"><span>查看最近产物</span><kbd>2</kbd></div><div class="palette-option"><span>切换到日常聊天</span><kbd>3</kbd></div></div></div>
-  <div class="toast hidden" id="toast" role="status"></div>
-  <script>
-    const root = document.documentElement;
-    const body = document.body;
-    const toast = document.getElementById('toast');
-    const palette = document.getElementById('palette');
-    const paletteInput = document.getElementById('paletteInput');
-    const showToast = (message) => { toast.textContent = message; toast.classList.remove('hidden'); setTimeout(() => toast.classList.add('hidden'), 2400); };
-    document.getElementById('themeButton').addEventListener('click', () => { root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light'; showToast(root.dataset.theme === 'dark' ? '已切换到深色外观' : '已切换到浅色外观'); });
-    document.querySelectorAll('[data-prototype]').forEach(button => button.addEventListener('click', () => {
-      const prototype = button.dataset.prototype;
-      document.querySelectorAll('[data-prototype]').forEach(item => item.classList.toggle('active', item === button));
-      body.classList.remove('prototype-a', 'prototype-b', 'prototype-c');
-      body.classList.add(`prototype-${prototype}`);
-      showToast(`已切换到原型 ${prototype.toUpperCase()} · 当前任务内容保持不变`);
-    }));
-    document.getElementById('approveButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title" style="color:var(--green)">✓ 已提交授权</div><p>网页读取请求已交给后端核对，完成前不会显示为已读取。</p>'; showToast('授权已提交，等待后端确认'); });
-    document.getElementById('rejectButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title">已暂不允许</div><p>当前任务会保留在本机，网页读取没有发生。</p>'; showToast('已拒绝本次网页读取'); });
-    const submitMessage = () => { const input = document.querySelector('textarea'); if (input.value.trim()) { showToast('消息已提交，后端状态确认后会更新这里'); input.value = ''; } else { input.focus(); showToast('先输入问题或任务'); } };
-    document.getElementById('sendButton').addEventListener('click', submitMessage);
-    document.querySelector('textarea').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submitMessage(); } });
-    document.querySelectorAll('.side-item').forEach(button => button.addEventListener('click', () => { document.querySelectorAll('.side-item').forEach(item => item.classList.toggle('active', item === button)); showToast(`已打开${button.textContent.replace(/[0-9]/g, '').trim()}`); }));
-    document.querySelectorAll('.palette-option').forEach(option => option.addEventListener('click', () => { showToast(`已选择${option.querySelector('span').textContent}`); closePalette(); }));
-    document.getElementById('openArtifact').addEventListener('click', () => showToast('产物预览已打开 · 本原型使用合成内容'));
-    const openPalette = () => { palette.classList.remove('hidden'); paletteInput.value = ''; paletteInput.focus(); };
-    const closePalette = () => palette.classList.add('hidden');
-    document.getElementById('searchButton').addEventListener('click', openPalette);
-    document.getElementById('helpButton').addEventListener('click', () => showToast('可用方向键、Enter 和 Esc 操作'));
-    palette.addEventListener('click', event => { if (event.target === palette) closePalette(); });
-    document.addEventListener('keydown', event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPalette(); } if (event.key === 'Escape') closePalette(); });
-  </script>
-</body>
-</html>
+</div>
+<dialog aria-label="快速查找"><button class="quiet-button" id="close" style="float:right">关闭</button><h2>快速查找</h2>
+<input autofocus type="search" placeholder="搜索会话或操作" aria-label="搜索会话或操作" role="combobox" aria-expanded="true" aria-controls="options" autocomplete="off">
+<div id="options" role="listbox" aria-label="搜索结果"></div></dialog>
+<script src="workspace.js"></script>
+</body></html>

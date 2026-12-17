@@ -1,0 +1,446 @@
+'use strict';
+const $ = selector => document.querySelector(selector);
+const live = document.documentElement.dataset.live === 'true' && location.hostname === '127.0.0.1';
+const key = location.hash.slice(1);
+const editor = $('textarea');
+const feed = $('.main-content');
+const thread = $('.conversation');
+const panel = $('#details');
+const dialog = $('dialog');
+const search = $('dialog input');
+const system = matchMedia('(prefers-color-scheme: dark)');
+function theme() {
+  const value = $('#theme').value;
+  document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
+}
+system.onchange = theme;
+$('#theme').onchange = theme;
+theme();
+function element(parent, tag, text='', className='') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function button(parent, label, action, style='quiet-button') {
+  const node = element(parent, 'button', label, style);
+  node.onclick = action;
+  return node;
+}
+const sessions = live ? [{id:0,title:'日常对话', messages:[]}] : [
+  {title:'整理调研报告', messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
+    {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
+  {title:'下周安排', messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
+  {title:'日常聊天', messages:[]}
+];
+let current = sessions[0];
+let decision = '';
+let version = 2;
+let opened = '';
+let busy = false;
+let model = '';
+let returnTo = null;
+const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
+  '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
+const pages = live ? ['对话详情','后台任务','待我处理','产物'] : ['目标与工作','活动','待我处理','产物'];
+$('#mode').textContent = live ? '开发会话' : '离线演示';
+function drawer(show) {
+  document.body.classList.toggle('drawer',show);
+  $('#menu').setAttribute('aria-expanded',String(show));
+  if (show) $('nav button').focus();
+}
+$('#menu').onclick = () => drawer(!document.body.classList.contains('drawer'));
+function navigate() {
+  $('nav').replaceChildren();
+  $('#sessions').replaceChildren();
+  for (const name of pages) {
+    const item = button($('nav'),name,()=>show(name),'side-item');
+    if (opened === name) item.classList.add('active');
+    if (name === '待我处理' && !live && !decision) element(item,'span','1','badge');
+  }
+  sessions.forEach(session=>{
+    const item = button($('#sessions'),session.title,()=>switchSession(session),'project-row');
+    item.setAttribute('aria-current',String(session === current));
+  });
+  if (live) button($('#sessions'),'＋ 新建会话',()=>switchSession({id:0})).disabled = busy || !current.id;
+  else button($('#sessions'),'＋ 新建会话',()=>{
+    sessions.push({title:`新会话 ${sessions.length+1}`,messages:[]});
+    switchSession(sessions.at(-1));
+  });
+}
+function switchSession(session) {
+  current.scroll = feed.scrollTop;
+  current.draft = editor.value;
+  if (live) {
+    if (!busy && current.id !== session.id) sync(null, session.id || 'new');
+    return;
+  }
+  current = session;
+  editor.value = current.draft || '';
+  drawer(false);
+  show(document.body.dataset.layout === 'a' ? pages[0] : '',false);
+  render();
+  feed.scrollTop = current.scroll || 0;
+  editor.focus();
+}
+function approval(parent) {
+  const card = element(parent,'section','','detail-card approval');
+  if (decision) {
+    element(card,'strong',decision);
+    element(card,'p','演示文件仍在本机，没有上传。');
+    return;
+  }
+  element(card,'strong','允许上传扫描件吗？','approval-title');
+  element(card,'p','调研记录.pdf · 3 页 · 1.2 MB');
+  element(card,'p','交给 DeepSeek 识别扫描文字，可能产生解析费用。仅限这份文件，不修改原件。');
+  const buttons = element(card,'div','','button-row');
+  for (const label of ['不上传','允许这次','允许本任务']) {
+    button(buttons,label,()=>{
+      if (decision) return;
+      decision = label === '不上传' ? '已拒绝上传' : `模拟提交 · ${label} · 等待确认`;
+      render();
+      show(opened);
+    },'secondary');
+  }
+  element(card,'small','本任务允许重复解析这份文件，任务结束后失效。');
+}
+function render() {
+  $('h1').textContent = current.title;
+  $('#context').textContent = live ? model : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
+  thread.replaceChildren();
+  if (!current.messages.length && !busy) {
+    const empty = element(thread,'div');
+    empty.id = 'empty';
+    element(empty,'h2','今天想聊什么？');
+    element(empty,'p',live ? '直接提问，回复会保留在本轮开发会话。' : '试着输入一句话，或在左侧切换会话。');
+  }
+  for (const message of current.messages) {
+    const user = message.role === 'user';
+    const article = element(thread,'article','',user ? 'message user' : 'message assistant');
+    if (!user) element(article,'span','O','avatar');
+    const content = element(article,'div','','message-body');
+    if (!user) element(content,'strong','Outpost','message-meta');
+    element(content,'div',message.content,'message-text');
+    if (!live && current === sessions[0] && message === current.messages[1]) {
+      const file = button(content,'',()=>show('产物'),'result-card');
+      element(file,'strong','调研报告　›');
+      element(file,'span','第 2 版 · 已保存 · 未接受 · 尚未发送','meta');
+      approval(content);
+    }
+  }
+  $('#hint').textContent = live ? '使用真实模型' : '仅演示，不会外发';
+  navigate();
+}
+function show(name,focus=true) {
+  drawer(false);
+  if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
+  opened = name;
+  panel.hidden = !name;
+  $('.workspace').classList.toggle('expanded',!!name);
+  $('#panelButton').textContent = name ? '收起详情' : '查看详情';
+  $('#panelButton').setAttribute('aria-expanded',String(!!name));
+  navigate();
+  panel.replaceChildren();
+  if (!name) {
+    if (focus) editor.focus();
+    return;
+  }
+  const header = element(panel,'header');
+  element(header,'h2',name);
+  const close = button(header,'关闭',()=>show(''));
+  if (name === '对话详情') {
+    element(panel,'p',model || '模型信息待核实');
+    element(panel,'p',`会话记录 ${current.messages.length} 条`);
+    element(panel,'p','本轮使用独立开发目录。关闭网页不会停止本机服务。');
+    button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
+  } else if (live) {
+    activity(name);
+  } else if (name === '待我处理') {
+    approval(panel);
+  } else if (name === '产物') {
+    element(panel,'h2','调研报告');
+    for (const n of [1,2]) {
+      const option = button(panel,`第 ${n} 版`,()=>{version=n;show(name,false);panel.querySelector('[aria-pressed=true]').focus()});
+      option.setAttribute('aria-pressed',String(n===version));
+    }
+    element(panel,'p',version===1 ? '初稿 · 已接受 · 微信送达待核实' : '修订稿 · 未接受 · 尚未发送','eyebrow');
+    element(panel,'h3','主要发现');
+    element(panel,'p',chapters[version-1]);
+    element(panel,'p','来源 · 访谈记录与问卷汇总');
+    button(panel,'按这一版修改',()=>{
+      if (current!==sessions[0]) switchSession(sessions[0]);
+      editor.value += (editor.value ? '\n' : '')+`请基于《调研报告》第 ${version} 版修改：`;
+      if (matchMedia('(max-width:1020px)').matches || document.body.dataset.layout==='b') show('');
+      editor.focus();
+    },'primary');
+  } else {
+    element(panel,'h3','整理调研报告');
+    element(panel,'p','09:20　整理访谈与问卷');
+    element(panel,'p','09:28　第二版已保存到本机');
+    element(panel,'p','09:30　'+(decision || '扫描件等待授权'));
+    button(panel,'查看报告',()=>show('产物'));
+    if (!decision) button(panel,'核对上传请求',()=>show('待我处理'));
+    if (name === '目标与工作') {
+      element(panel,'h3','下周安排');
+      button(panel,'回到排期讨论',()=>switchSession(sessions[1]));
+    }
+  }
+  panel.scrollTop = current.positions?.[name] || 0;
+  if (focus) close.focus({preventScroll:true});
+}
+$('#panelButton').onclick = ()=>show(opened ? '' : pages[0]);
+function layout(mode) {
+  document.body.dataset.layout = mode;
+  for (const item of document.querySelectorAll('button[data-layout]')) {
+    const selected = item.dataset.layout===mode;
+    item.classList.toggle('active',selected);
+    item.setAttribute('aria-pressed',String(selected));
+    item.onclick = ()=>layout(item.dataset.layout);
+  }
+  show(mode==='a' ? pages[0] : '');
+}
+const actions = () => [...pages.map(name=>[name,()=>show(name)]),
+  ...sessions.map(session=>[session.title,()=>switchSession(session)])];
+let filtered = [], index = 0;
+function select(next) {
+  search.removeAttribute('aria-activedescendant');
+  if (!filtered.length) return;
+  index = (next+filtered.length)%filtered.length;
+  [...$('#options').children].forEach((item,i)=>{
+    item.setAttribute('aria-selected',String(index===i));
+    item.classList.toggle('selected',index===i);
+    if (index===i) {
+      search.setAttribute('aria-activedescendant',item.id);
+      item.scrollIntoView({block:'nearest'});
+    }
+  });
+}
+function choose(i) {
+  if (!filtered[i]) return;
+  dialog.close();
+  filtered[i][1]();
+}
+function filter() {
+  filtered = actions().filter(([name])=>name.includes(search.value.trim()));
+  $('#options').replaceChildren();
+  filtered.forEach(([name],i)=>{
+    const option = element($('#options'),'div',name,'palette-option');
+    option.id = 'item'+i;
+    option.setAttribute('role','option');
+    option.onclick = ()=>choose(i);
+  });
+  if (!filtered.length) element($('#options'),'p','没有匹配项，换个关键词试试。');
+  select(0);
+}
+function openSearch() {
+  returnTo = document.activeElement;
+  search.value = '';
+  dialog.showModal();
+  filter();
+  search.focus();
+}
+$('#searchButton').onclick = openSearch;
+$('#close').onclick = ()=>{dialog.close();returnTo?.focus()};
+search.oninput = filter;
+document.onkeydown = event=>{
+  if (event.isComposing || event.keyCode===229) return;
+  const key = event.key;
+  if (dialog.open) {
+    if (key==='Escape') {event.preventDefault();$('#close').click()}
+    else if (event.target===search && ['ArrowDown','ArrowUp','Enter'].includes(key)) {
+      event.preventDefault();
+      if (key==='Enter') choose(index);
+      else select(index+(key==='ArrowDown'?1:-1));
+    }
+  } else if (((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='k') || (key==='/' && !editor.value && event.target===editor)) {
+    event.preventDefault();openSearch();
+  } else if (key==='Escape') {
+    if (document.body.classList.contains('drawer')) {drawer(false);$('#menu').focus()}
+    else if (opened) show('');
+  } else if (event.target===editor && key==='Enter' && !event.shiftKey && !event.repeat) {
+    event.preventDefault();send();
+  }
+};
+let stamp = '';
+const drafts = new Map();
+async function sync(text, target) {
+  if (busy) return;
+  busy = true;
+  $('#delegate').disabled = $('#sendButton').disabled = true;
+  if (target) editor.readOnly = true;
+  $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
+  try {
+    const response = await fetch(target ? '/switch' : '/chat', {
+      method:target || text ? 'POST' : 'GET',headers:{'X-Preview':key,'X-Session':stamp},body:target || text
+    });
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    const previous = current.id;
+    if (previous !== data.owner && !(text && !previous)) {
+      drafts.set(previous,editor.value);
+      editor.value = drafts.get(data.owner) || '';
+    }
+    sessions.length = 0;
+    sessions.push(...data.sessions);
+    current = sessions.find(item=>item.id===data.owner);
+    if (!current) {
+      current = {id:data.owner,title:'日常对话'};
+      sessions.unshift(current);
+    }
+    current.messages = data.messages;
+    stamp = `${current.id}:${data.messages.at(-1)?.id || 0}`;
+    drawer(false);
+    model = data.model || model;
+    if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
+    $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+  } catch {
+    stamp = '';
+    if (text) {
+      if (current.messages.at(-1)?.pending) current.messages.pop();
+      editor.value = [text,editor.value].filter(Boolean).join('\n');
+    }
+    $('#notice').textContent = '会话状态待核实。请打开详情重新读取记录，避免重复发送。';
+  } finally {
+    busy = false;
+    editor.readOnly = false;
+    $('#delegate').disabled = $('#sendButton').disabled = !stamp;
+    const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+    render();
+    if (target) show('');
+    else if (opened) show(opened,false);
+    if (follow) feed.scrollTop = feed.scrollHeight;
+  }
+}
+function send() {
+  const text = editor.value.trim();
+  if (!text || busy || $('#sendButton').disabled) return;
+  current.messages.push({role:'user',content:text,pending:live});
+  editor.value = '';
+  render();
+  feed.scrollTop = feed.scrollHeight;
+  editor.focus();
+  if (live) sync(text);
+}
+$('#sendButton').onclick = send;
+layout('c');
+render();
+
+const states = {running:'进行中',completed:'已完成',pending:'等待开始',scheduled:'等待开始',
+  failed:'执行失败',paused:'已暂停',cancelled:'已取消',interrupted:'执行中断',
+  blocked:'需要处理',succeeded:'已完成',skipped:'已跳过',iteration_limit:'已达到执行上限'};
+async function readActivity(path) {
+  const response = await fetch('/activity'+path,{headers:{'X-Preview':key}});
+  if (!response.ok) throw Error();
+  return response.json();
+}
+async function activity(name) {
+  const list = element(panel,'section');
+  element(list,'p','正在核对记录…');
+  try {
+    const {tasks,pending} = await readActivity('');
+    if (!list.isConnected) return;
+    list.replaceChildren();
+    button(list,'刷新',()=>show(name));
+    if (name==='待我处理') {
+      if (!pending.length) element(list,'p','暂时没有需要你处理的事。');
+      for (const item of pending) {
+        const task = tasks.find(t=>t.id===item.id);
+        element(list,'h3',task?.title || `任务 ${item.id}`);
+        element(list,'p',item.reason);
+        if (task) button(list,'查看任务',()=>detail(task));
+      }
+      if (pending.length) element(list,'p','此处只显示请求，请在原任务中核对和处理权限。');
+      return;
+    }
+    const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
+    if (!rows.length) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
+    for (const task of rows) {
+      const card = button(list,'',()=>detail(task),'result-card');
+      element(card,'strong',task.title);
+      element(card,'span',states[task.status] || '状态待核实','meta');
+    }
+  } catch {list.textContent='暂时无法读取任务。';button(list,'重新读取',()=>show(name))}
+}
+async function detail(task) {
+  const back = opened;
+  panel.replaceChildren();
+  const header = element(panel,'header');
+  button(header,'‹ 返回列表',()=>show(back)).focus();
+  button(header,'关闭',()=>show(''));
+  element(panel,'h3',task.title);
+  const status = element(panel,'p','正在核对进度…');
+  status.setAttribute('role','status');
+  const body = element(panel,'section');
+  async function update() {
+    if (!body.isConnected) return;
+    try {
+      const data = await readActivity('/'+task.id);
+      if (!body.isConnected) return;
+      status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
+      body.replaceChildren();
+      const steps = element(body,'details');
+      steps.hidden = !data.steps.length;
+      steps.open = data.status==='running';
+      element(steps,'summary',`执行步骤（${data.steps.length}）`);
+      for (const step of data.steps) element(steps,'p',`${step.title || '执行任务'} · ${states[step.status] || '待核实'}`);
+      if (['running','scheduled','pending'].includes(data.status)) {
+        setTimeout(update,1800);
+        return;
+      }
+      if (!data.files.length) element(body,'p','暂时没有可预览的文字结果。');
+      for (const file of data.files.reverse()) {
+        const card = element(body,'section','','detail-card');
+        element(card,'strong',`${file.name} · 第 ${file.version} 版`);
+        element(card,'p',file.accepted?'已接受':'未接受');
+        element(card,'small',file.delivery.join('，') || '暂无交付记录');
+        const preview = element(card,'div','','message-text');
+        const open = button(card,'查看正文',async()=>{
+          if (preview.textContent) {
+            preview.hidden = !preview.hidden;
+            open.textContent = preview.hidden ? '查看正文' : '收起正文';
+            return;
+          }
+          open.disabled = true;
+          try {
+            preview.textContent = (await readActivity(`/${task.id}/${file.id}`)).content || '正文为空';
+            open.textContent = '收起正文';
+          } catch {open.textContent='读取失败，重新读取'}
+          finally {open.disabled=false}
+        });
+      }
+    } catch {status.textContent='暂时无法核对进度。'}
+    if (body.querySelector('details')) body.append(body.querySelector('details'));
+    button(body,'刷新进度',update);
+  }
+  update();
+}
+async function delegate() {
+  const text = editor.value.trim();
+  if (busy || !stamp) return;
+  if (!text) {$('#notice').textContent='请先写下任务要求。后台任务不会带上聊天记录。';editor.focus();return}
+  busy = true;
+  editor.readOnly = $('#delegate').disabled = $('#sendButton').disabled = true;
+  $('#notice').textContent = '正在交办…';
+  try {
+    const response = await fetch('/task',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp},body:text});
+    if (response.status!==202) throw Error();
+    const task = await response.json();
+    editor.value = '';
+    $('#notice').textContent = '已交给后台。可以继续聊天，稍后在「后台任务」查看。';
+    show('后台任务',false);
+    detail({id:task.id,title:text.slice(0,100)});
+  } catch {
+    stamp='';
+    $('#notice').textContent = '交办状态待核实，输入已保留。先查看后台任务，再从对话详情重新读取记录。';
+  } finally {
+    busy = editor.readOnly = false;
+    $('#delegate').disabled = $('#sendButton').disabled = !stamp;
+  }
+}
+if (live) {
+  $('#delegate').hidden = false;
+  $('#delegate').onclick = delegate;
+  $('#delegate').title = '作为独立文字任务执行，不带聊天记录或附件';
+  sync();
+}

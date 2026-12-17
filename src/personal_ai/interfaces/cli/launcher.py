@@ -56,6 +56,7 @@ def main(root, argv=(), *, development=False):
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
+        parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -130,6 +131,13 @@ def main(root, argv=(), *, development=False):
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )
         wait_for_runtime(service, state, port)
+        if development and args.preview:
+            from .preview import preview_server
+            server, url = preview_server(root / 'frontend' / 'prototypes', state, port)
+            with server:
+                print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)
+                server.serve_forever()
+            return
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:
         print()

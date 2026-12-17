@@ -1,0 +1,69 @@
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+from threading import Event, Thread
+
+from personal_ai.interfaces.cli.preview import preview_server
+
+
+def test_preview_limits_access_and_rejects_stale_windows(tmp_path, monkeypatch):
+    started, release = Event(), Event()
+    submitted = []
+    (tmp_path / 'api.token').write_text('private-runtime-token')
+
+    def respond(self, request, **options):
+        from io import BytesIO
+        assert request.get_header('Authorization') == 'Bearer private-runtime-token'
+        path = request.selector
+        if path == '/runtime/tasks' and request.data:
+            submitted.append(json.loads(request.data))
+            started.set()
+            assert release.wait(5)
+            data = {'task_id': 3, 'private': 'hidden'}
+        else:
+            data = {
+                '/daily-chat/work-link': {'work_link': {'owner': 4}},
+                '/daily-chat?limit=1': {'messages': [{'id': 2}]},
+                '/runtime/tasks': [{'id': 3, 'title': '测试', 'status': 'completed', 'private': 'hidden'}],
+                '/runtime/todo': [{'task_id': 3, 'missing': '等待核对', 'action': 'hidden'}],
+            }[path]
+        return BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr('urllib.request.OpenerDirector.open', respond)
+    server, url = preview_server(tmp_path, tmp_path, 12345)
+    origin, key = url.split('/#')
+
+    def send(path='/task', **headers):
+        conn = HTTPConnection(*server.server_address, timeout=5)
+        post = path == '/task'
+        try:
+            conn.request('POST' if post else 'GET', path, b'work' if post else None,
+                         {'Origin': origin, 'X-Session': '4:2', 'X-Preview': key, **headers})
+            reply = conn.getresponse()
+            return reply.status, reply.read()
+        finally:
+            conn.close()
+
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert send(Host='other')[0] == send(Origin='null')[0] == 403
+            assert send('/activity', **{'X-Preview': ''})[0] == 403
+            assert send('/activity/3/../4')[0] == send('/activity/5')[0] == 404
+            assert send(**{'X-Session': '4:1'})[0] == 409
+            assert not submitted
+            with ThreadPoolExecutor(1) as pool:
+                first = pool.submit(send)
+                try:
+                    assert started.wait(3)
+                    assert send()[0] == 409
+                    status, body = send('/activity')
+                    assert status == 200 and b'hidden' not in body
+                finally:
+                    release.set()
+                assert first.result() == (202, b'{"id": 3}')
+            assert submitted == [dict(prompt='work', mode='background', tool_call_limit=0, notify_completion=False)]
+        finally:
+            server.shutdown()
+            thread.join()
