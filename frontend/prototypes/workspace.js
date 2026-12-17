@@ -60,6 +60,7 @@ let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
 let activityFingerprint = null;
+let lastActivityTasks = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
@@ -277,6 +278,17 @@ function show(name,focus=true) {
   if (focus) close.focus({preventScroll:true});
 }
 $('#panelButton').onclick = ()=>show(opened ? '' : pages[0]);
+function openTask(task) {
+  drawer(false);
+  if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
+  opened = '后台任务';
+  panel.hidden = false;
+  $('.workspace').classList.add('expanded');
+  $('#panelButton').textContent = '收起详情';
+  $('#panelButton').setAttribute('aria-expanded','true');
+  navigate();
+  detail(task);
+}
 function layout(mode) {
   document.body.dataset.layout = mode;
   for (const item of document.querySelectorAll('button[data-layout]')) {
@@ -288,7 +300,8 @@ function layout(mode) {
   show(mode==='a' ? pages[0] : '');
 }
 const actions = () => [...pages.map(name=>[name,()=>show(name)]),
-  ...sessions.map(session=>[session.title,()=>switchSession(session)])];
+  ...sessions.map(session=>[session.title,()=>switchSession(session)]),
+  ...lastActivityTasks.map(task=>[`任务 · ${task.title}`,()=>openTask(task)])];
 let filtered = [], index = 0;
 function select(next) {
   search.removeAttribute('aria-activedescendant');
@@ -435,6 +448,7 @@ async function pollActivity() {
   if (!live || busy) return;
   try {
     const data = await readActivity('');
+    lastActivityTasks = data.tasks || [];
     let unreadChanged = false;
     try {
       const settings = await fetch('/settings',{headers:{'X-Preview':key}});
@@ -462,6 +476,7 @@ async function activity(name) {
   element(list,'p','正在核对记录…');
   try {
     const {tasks,pending,watches=[]} = await readActivity('');
+    lastActivityTasks = tasks || [];
     if (!list.isConnected) return;
     list.replaceChildren();
     button(list,'刷新',()=>show(name));
