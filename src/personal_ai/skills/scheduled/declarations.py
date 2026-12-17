@@ -21,7 +21,8 @@ def declaration(document):
     sections = raw.get('sections', {})
     def label(value):
         return isinstance(value, str) and re.fullmatch(r'[\w\- ·（）()]{1,64}', value) and value.strip()
-    if not label(title) or source not in (None, 'web', 'provided'):
+    from .catalog import SOURCES
+    if not label(title) or source is not None and (not isinstance(source, str) or source not in SOURCES):
         raise ValueError('请检查技能名称和所需资料类型')
     if not isinstance(phrases, list) or not phrases or len(phrases) > 32 or not all(label(v) and len(normalized(v)) >= 3 for v in phrases):
         raise ValueError('请用简短的自然语言描述技能用途')

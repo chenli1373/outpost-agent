@@ -14,16 +14,25 @@ def report_sources(directory, catalog=None):
 
 
 def bind_source(skills, entry, spec):
+    spec['declaration_version'] = 1
     if spec.get('skill'):
         try:
             document = skills.check(spec['skill'])
-            profile = declaration({'category': 'personal', **document})
+            profile = declaration(document)
         except ValueError as error:
             raise StateConflict(str(error)) from error
         if profile:
             if profile['source'] != entry.key:
                 raise StateConflict('这项技能需要不同的资料，请重新确认。')
             spec['delivery_profile'] = profile
+    if entry.collector:
+        processor = spec.pop('processor', None)
+        if not processor or not spec.get('delivery_profile') or not processor.get('script'):
+            raise StateConflict('请先安装支持这项采集的个人技能，再确认采集权限。')
+        if any(processor.get(k) != spec['skill'][k] for k in ('alias', 'version', 'digest')):
+            raise StateConflict('处理脚本与所选技能版本不同，请重新确认。')
+        skills.check(processor)
+        spec.update(sampling=processor, transform=processor)
     execution = entry.execution(spec)
     spec.update(source_revision=entry.revision, profile_resolved=True)
     scripts = {}

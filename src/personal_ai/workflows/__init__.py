@@ -1,5 +1,6 @@
 """Task-specific workflows built on the shared Runtime."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..runtime.context import select_context
@@ -13,6 +14,8 @@ class WorkflowSpec:
     task_terms: tuple[str, ...]
     recursive_input: bool
     output_format: str
+    review_evidence: str | None = None
+    artifact_checks: Callable[[str], list[str]] | None = None
 
 
 @dataclass
@@ -45,6 +48,14 @@ class Workflow:
     @property
     def output_format(self):
         return self.spec.output_format
+
+    @property
+    def review_evidence(self):
+        return self.spec.review_evidence
+
+    @property
+    def artifact_checks(self):
+        return self.spec.artifact_checks
 
     def context(self, packet, memories):
         return select_context(packet, memories, self.wiki, task_terms=self.task_terms)

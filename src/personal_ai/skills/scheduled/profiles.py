@@ -48,6 +48,9 @@ def web_execution(spec):
             return Execution(indexed=True, protocol='indexed-research', title=profile['title'],
                              layout=weekly_reader, render=render_sections)
         return Execution(protocol='web-research', title=profile['title'])
+    if spec.get('declaration_version'):
+        return Execution(protocol='web-research')
+    # Historical plans retain their old interpretation until explicitly recreated.
     binding = spec.get('skill')
     selected = (binding['alias'] == 'ai-technology-weekly' if binding else
                 not spec.get('profile_resolved') and standard_tech_weekly(spec.get('text', '')))
@@ -69,7 +72,7 @@ def render_weekly(spec, inputs, data, pages, verify):
     return None
 
 
-report_title = r'(?i:github|ai)\s*(?:技术|增长)?周报'
+report_title = r'(?!提醒|暂停|取消)[\w ]{1,36}(?:周报|日报|简报|报告)'
 
 
 def combined(text):
@@ -80,7 +83,7 @@ def weekly_request(body):
     # 周期由用户表达决定，具体业务由已安装 Skill 或注册数据源匹配。
     if re.search(r'提醒|取消|暂停|不想|不用|不要|如何|怎么|定时任务|下午|晚上|凌晨|中午|工作日', body):
         return False
-    return bool(re.search(r'周报|简报|动态|进展|整理|汇总|总结|报告|观察|github|涨星|涨粉|增长榜', body, re.I))
+    return bool(re.search(r'周报|简报|动态|进展|整理|汇总|总结|报告|观察|看看|增长榜|排名|趋势', body, re.I))
 
 
 def weekly_sections(inputs, items, pages, verify):

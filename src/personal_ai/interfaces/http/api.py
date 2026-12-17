@@ -34,6 +34,8 @@ from ...adapters.wechat import ClawBot
 from ...application.package_evaluation import PackageComparisons
 from ...application.package_revision_service import execute_package_revision
 from ...application.scheduled_skills import ScheduledSkills
+from ...skills.artifact_rules import artifact_rules, checker
+from ...skills.scheduled.declarations import declaration
 from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
 from ...application.runtime_service import normalize_session_name
@@ -660,6 +662,7 @@ class CalendarSkill(BaseModel):
 class CalendarRequest(BaseModel):
     daily_available: bool = Field(default=False, strict=True)
     skill: CalendarSkill | None = None
+    processor: CalendarSkill | None = None
     after_plan: int | None = Field(default=None, strict=True, ge=1, le=999999999999)
     report_source: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,63}$')
     period_days: Literal[1, 7] = 7
@@ -1527,6 +1530,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise
 
             checks = reviewer_checks(inbox)
+            check_artifact = workflows[inbox].artifact_checks
+            try:
+                rules = artifact_rules(skill)
+            except ValueError as error:
+                raise WorkerError('请检查技能的验收规则格式') from error
+            if rules:
+                checks = skill['acceptance_rules']['text']
+                check_artifact = checker(rules)
             contract = review_contract(checks, model_environment=model_environment)
             review_format = active_review_format(store, inbox, model_id, contract)
             if recovery and (recovery['repair_id'] != review_format[0] or recovery['epoch'] != epoch
@@ -1535,7 +1546,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             await run_ticket(store, ticket, authorized_runner, skill=skill['markdown'], selected=selected,
                              budget=await model_budget(), checks=checks,
                              persona=persona.prompt(), review_format=review_format, recovery=recovery,
-                             observation=(inbox, workflows[inbox].name))
+                             observation=(inbox, workflows[inbox].name),
+                             evidence_packet=(ticket['input'] if workflows[inbox].review_evidence == 'input' else None),
+                             artifact_checks=check_artifact)
         except ContextLimit as error:
             current = store.get(ticket['id'])
             status = 'needs_review' if current['draft'] is not None else 'needs_input'
@@ -3084,6 +3097,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             excluded = {'creation_key', 'confirmed'}
             if not request.daily_available:
                 excluded.add('daily_available')
+            if request.processor is None:
+                excluded.add('processor')
             if request.skill is None:
                 excluded.add('skill')
             if request.after_plan is None:
@@ -3102,6 +3117,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             due_at = due.timestamp() if due is not None else None
             repeat = request.repeat_seconds
             entry = local.catalog.get(request.report_source)
+            if request.processor and not (entry and entry.collector):
+                raise HTTPException(422, '当前资料来源无需采集脚本。')
             if request.report_source:
                 if entry is None:
                     raise HTTPException(422, '这个数据源不可用，请重新选择。')
@@ -3117,13 +3134,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '组合周报已停止新建，请分别创建普通计划。')
             if not request.text.strip() or due_at is None:
                 raise HTTPException(422, '请提供任务内容和明确时间')
+            profile = None
             binding = request.skill.model_dump(exclude_none=True) if request.skill else None
             script = binding and binding['script']
             if binding:
                 if (request.kind != 'task' or
                         (script and (request.network or request.tool_calls or request.model_alias))):
                     raise HTTPException(422, 'Skill 执行方式与任务授权不一致')
-                await asyncio.to_thread(local.skills.check, binding)
+                document = await asyncio.to_thread(local.skills.check, binding)
+                if not script and not entry:
+                    try:
+                        profile = declaration(document)
+                    except ValueError as error:
+                        raise StateConflict(str(error)) from error
+                    if profile and profile['source']:
+                        raise StateConflict('这项技能需要资料，请选择资料来源后再确认。')
             if request.daily_available:
                 midnight = datetime.now(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                 if due_at != midnight or repeat != 86400 or request.window != 86400 or expiry.timestamp() <= now:
@@ -3144,6 +3169,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
             spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
+            if not request.processor:
+                spec.pop('processor', None)
+            elif not request.processor.script or not binding:
+                raise StateConflict('请确认采集技能和断网处理方式。')
+            if binding and not script:
+                try:
+                    if rules := artifact_rules(document):
+                        spec['artifact_checks'] = rules
+                except ValueError as error:
+                    raise StateConflict('技能的验收规则格式有误，请检查后再创建计划。') from error
+            if profile:
+                spec['delivery_profile'] = profile
             if entry:
                 await asyncio.to_thread(bind_source, local.skills, entry, spec)
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
@@ -6913,7 +6950,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         try:
             async with auxiliary:
                 return await job(store, inbox, replay, reviewer_checks(inbox), run, authorize, model_id, *args,
-                                 require_evidence=workflows[inbox].name == 'weekly', model_environment=model_environment)
+                                 require_evidence=workflows[inbox].review_evidence == 'input', model_environment=model_environment)
         finally:
             wake.set()
 

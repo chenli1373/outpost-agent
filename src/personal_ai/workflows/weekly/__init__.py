@@ -1,6 +1,7 @@
 """Project weekly report workflow requirements."""
 
 from .. import WorkflowSpec
+from .format import format_findings
 
 DRAFT_STATUS_SOURCES = '草稿可以增加依据列。'
 
@@ -41,7 +42,9 @@ FILE_REVIEW_CHECKS = (
     + '下一步的每一项都使用 Markdown 短横线列表，禁止编号列表或只写“待审批”。优先级的具体写法按本轮冻结 Skill 核对。'
     + _CHECKS_SUFFIX
 )
+
 SPEC = WorkflowSpec('weekly', 'project-weekly-v1', CHECKS,
-                    ('weekly', 'report'), True, 'markdown')
+                    ('weekly', 'report'), True, 'markdown',
+                    review_evidence='input', artifact_checks=format_findings)
 
 __all__ = ['CHECKS', 'FILE_REVIEW_CHECKS', 'SPEC']

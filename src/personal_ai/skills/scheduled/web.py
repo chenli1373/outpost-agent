@@ -4,20 +4,18 @@ import re
 from zoneinfo import ZoneInfo
 
 from .contracts import Source
-from .profiles import packaged_document, standard_tech_weekly, weekly_sections, web_execution
+from .profiles import packaged_document, weekly_sections, web_execution
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 
 
 def match_web(text, *_):
-    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|(?:ai|人工智能)\s*(?:技术动态|周报)', text, re.I):
+    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|技术动态', text, re.I):
         return {}
     return None
 
 
 def preview_web(text, options, *, custom):
-    if not custom and standard_tech_weekly(text):
-        yield ('确认后安装并固定 ai-technology-weekly · 动态速览和技术精讲。')
     yield ('材料范围 公开网页 · DeepSeek 搜索和读取 · ' + ('上一自然周' if options['period_days'] == 7 else '昨天'))
 
 

@@ -1133,7 +1133,7 @@ class PackageCandidates:
     def candidate_readiness(self, number, *, db=None, inputs=None):
         """外部输入和所需场景绑定须在首次候选前冻结。"""
         from contextlib import nullcontext
-        from ..workflows.weekly.validation_plan import compile_validation_plan
+        from ..skills.validation_plan import compile_validation_plan
 
         with (self.store.session() if db is None else nullcontext(db)) as db:
             if inputs is None:
@@ -1313,7 +1313,7 @@ class PackageCandidates:
                     raise StateConflict('相近问题须有不同的名称和正文，不能重复原问题或其他案例')
                 names.add(name)
                 packets.add(normalized)
-            from ..workflows.weekly.validation_plan import compile_validation_plan
+            from ..skills.validation_plan import compile_validation_plan
             plan = inputs['validation_plan']
             if plan is not None and len(compile_validation_plan(plan['validation_cases'])) > 1 and scenario_bindings is None:
                 raise StateConflict('多场景验证计划须与材料同时冻结完整场景绑定，不能只保存材料后再补映射')

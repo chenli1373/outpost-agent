@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 from .legacy_reports import ExistingReports, SHANGHAI, next_weekly, weekly_bounds
 from .scheduled_reports import model_request, render_result, report_sources
 from ..skills.scheduled.catalog import SOURCES
+from ..skills.artifact_rules import checker
 from ..skills.scheduled.contracts import Collection
 from ..runtime.docker_sandbox import SandboxError
 from ..artifacts.exports import _write_atomic
@@ -26,6 +27,14 @@ from ..skills.scheduled.articles import verify_articles
 from ..domain.calls import ToolResult
 from ..persistence.database import StateConflict
 from ..policy.permissions import PermissionBroker
+
+
+def _checked_content(spec, content):
+    if rules := spec.get('artifact_checks'):
+        findings = checker(rules)(content)
+        if findings:
+            return '> 草稿待核对 · ' + '；'.join(findings) + '\n\n' + content, True
+    return content, False
 
 
 class ScheduledNetworkGateway:
@@ -341,6 +350,10 @@ class CalendarTasks(ExistingReports):
             def binding(at):
                 return self.source_binding(key, at)
 
+            # Even a cached page plan requires a current script grant.
+            if grant := binding(now):
+                await asyncio.to_thread(self.skills.check, grant)
+
             async def execute(grant, payload, authorize):
                 def valid():
                     return grant is not None and binding(time.time()) == grant and authorize()
@@ -467,7 +480,8 @@ class CalendarTasks(ExistingReports):
                         pages = self._read_sources(session['id'])
                         if spec.get('skill') and not source:
                             target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
-                            files, partial = self._save_report(target, reply, spec['title']), False
+                            reply, partial = _checked_content(spec, reply)
+                            files = self._save_report(target, reply, spec['title'])
                         elif source:
                             files, partial, results = self._task_report(row, spec, reply, pages)
                         else:
@@ -508,6 +522,15 @@ class CalendarTasks(ExistingReports):
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
                 continue
+            if binding and spec.get('declaration_version'):
+                try:
+                    await asyncio.to_thread(self.skills.check, binding)
+                    if spec.get('sampling'):
+                        await asyncio.to_thread(self.skills.check, spec['sampling'])
+                except (StateConflict, ValueError, KeyError, OSError):
+                    with self.store.session() as db:
+                        self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
+                    continue
             if binding and binding['script']:
                 if row['plan_id'] not in self.jobs:
                     self._start_job(row['plan_id'], self._script(row, spec, now, notify))
@@ -637,6 +660,10 @@ class CalendarTasks(ExistingReports):
         execution = entry.execution(spec)
         status, content = render_result(source, execution, spec, reply, pages, self._ai_module)
         stamp = datetime.fromtimestamp(row['due'], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
+        if status == 'completed':
+            content, incomplete = _checked_content(spec, content)
+            if incomplete:
+                status = 'insufficient'
         title = execution.title or spec['title'].replace('\n', ' ')
         layout = execution.layout
         safe_title = re.sub(r'([\[\]<>`*_])', r'\\\1', title)

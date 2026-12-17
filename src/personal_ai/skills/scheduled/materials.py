@@ -15,8 +15,6 @@ def match_materials(text, *_):
 
 def preview(text, options, *, custom):
     yield '只向模型提供本次填写的文字和任务要求，不读取文件、不访问网页。重复执行会一直使用这份文字。'
-    if not custom:
-        yield '确认后固定材料整理技能，保留原始事实并标明缺少的信息。'
 
 
 class ProvidedText:
@@ -32,4 +30,5 @@ class ProvidedText:
 
 
 PROVIDED = Source('provided', '本次提供的文字', lambda _: ProvidedText(), match_materials, preview,
-                  lambda spec: Execution(writer='material-summary', title='材料整理', markdown=True))
+                  lambda spec: Execution(writer=None if spec.get('declaration_version') else 'material-summary',
+                                         title=spec.get('delivery_profile', {}).get('title', '材料整理'), markdown=True))

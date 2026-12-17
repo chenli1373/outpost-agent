@@ -390,7 +390,7 @@ def match_counts(text, number_pattern, parse_number):
 
 
 def preview_counts(text, options, *, custom):
-    yield ('确认后安装并固定 github-growth-weekly 和 github-star-tracker，断网沙箱生成分页范围、计算排名，首次使用保存本地版本。')
+    yield '按所选技能生成采集范围并在断网沙箱处理快照，凭据仅由连接器使用。'
     yield ("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
     yield (f"按已覆盖仓库的 Star 净增长取前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
     if options['period_days'] == 7:
@@ -401,5 +401,6 @@ def preview_counts(text, options, *, custom):
 REPOSITORIES = Source('github_stars', StarChanges.label,
                       lambda directory: StarChanges(GithubStars(directory / 'github-stars.sqlite3')),
                       match_counts, preview_counts,
-                      lambda spec: Execution(writer='github-growth-weekly', sampling=StarChanges.sampling_template,
-                                             transform=StarChanges.template), custom_skill=False, collector=True)
+                      lambda spec: Execution(title=spec['delivery_profile']['title']) if spec.get('declaration_version')
+                      else Execution(writer='github-growth-weekly', sampling=StarChanges.sampling_template,
+                                             transform=StarChanges.template), collector=True)

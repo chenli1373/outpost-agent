@@ -9,6 +9,7 @@ from ..agents.executor import runtime_skill_prompt
 from ..persistence.database import StateConflict
 from ..runtime.docker_sandbox import SandboxError
 from ..skills.package import read_package
+from ..skills.artifact_rules import artifact_rules, instructions
 from ..skills.scheduled.declarations import declaration, normalized
 
 
@@ -35,6 +36,7 @@ class ScheduledSkills:
             except (ValueError, StateConflict):
                 continue
             choices.append(dict(title=profile['title'], source=profile['source'],
+                                sections=[rule['title'] for rule in profile['sections'].values()],
                                 skill=dict(**item, digest=doc['digest'], script=False)))
         return choices
 
@@ -81,8 +83,9 @@ class ScheduledSkills:
             raise StateConflict('当前技能未获准作为模型指令执行。')
         doc = self.check(binding)
         content = doc['markdown']
-        if declaration({'category': 'personal', **doc}) and doc['acceptance_rules']:
+        if doc.get('category') == 'personal' and doc.get('acceptance_rules'):
             content += '\n交稿前按以下配套验收规则自查：\n' + doc['acceptance_rules']['text']
+            content += '\n' + instructions(artifact_rules(doc))
         return runtime_skill_prompt(binding['version'], content) + '\n定时任务要求：\n' + text
 
     async def execute(self, binding, payload, authorize):

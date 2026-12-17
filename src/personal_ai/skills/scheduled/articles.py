@@ -12,7 +12,7 @@ def verify_articles(data, pages, first, end, limit, *, label_sources=False, requ
     if data.get('status') == 'empty':
         urls = data.get('sources')
         if isinstance(urls, list) and urls and all(isinstance(url, str) and url in pages for url in urls):
-            note = '本周暂无合适专题。' if limit == 2 else '已读资料中未发现合格动态。'
+            note = '已读资料中未发现符合要求的内容。'
             return 'empty', note + '\n\n' + '\n'.join(f'- <{url}>' for url in dict.fromkeys(urls))
     items = data.get('items')
     if data.get('status') != 'completed' or not isinstance(items, list) or not items:
@@ -40,8 +40,6 @@ def verify_articles(data, pages, first, end, limit, *, label_sources=False, requ
         label = ''
         if label_sources:
             primary = item.get('source_type') == 'primary'
-            if not primary and (item.get('kind') == 'deep_dive' or '精讲' in text):
-                continue
             label = ('一手资料' if primary else '媒体转述' if item.get('source_type') == 'secondary'
                      else '来源性质未确认') + ' · '
         if supplemented:

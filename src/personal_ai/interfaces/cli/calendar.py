@@ -464,7 +464,7 @@ def show_calendar(call_api, request, *, display, confirm):
         if due >= deadline:
             display('请再留一点时间确认计划。')
             return
-    if kind == 'task' and combined(text):
+    if kind == 'task' and combined(re.split('[：:]', text, 1)[0]):
         display('这些任务使用不同的数据源，请分开创建，以便独立授权和交付。')
         return
     extra = {'daily_available': True} if daily else {}
@@ -481,10 +481,14 @@ def show_calendar(call_api, request, *, display, confirm):
         display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
         return
     options = _report_options(text) if kind == 'task' and not script else None
-    if kind == 'task' and not extra.get('skill') and (not options or options['report_source'] == 'web'):
-        choices = call_api(path + '/suggestions?' + urlencode({'text': text})).get('choices', [])
+    if kind == 'task' and not extra.get('skill'):
+        provided = options and options['report_source'] == 'provided'
+        request_text = re.split('[：:]', text, 1)[0] if provided else text
+        choices = call_api(path + '/suggestions?' + urlencode({'text': request_text})).get('choices', [])
         offline = re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text)
-        choices = [c for c in choices if c['source'] != 'provided' and not (offline and c['source'] == 'web')]
+        choices = [c for c in choices if (c['source'] == 'provided') == bool(provided)
+                   and not (offline and c['source'] and (SOURCES[c['source']].network or SOURCES[c['source']].collector))
+                   and (not options or c['source'] == options['report_source'])]
         if len(choices) > 1:
             display('有几种做法，请选一种。全部跳过会取消本次创建。')
             for choice in choices:
@@ -499,11 +503,23 @@ def show_calendar(call_api, request, *, display, confirm):
             match = choices[0]
             extra['skill'] = match['skill']
             display(f"按「{match['title']}」整理，确认前可以取消。")
-            if match['source']:
+            if match.get('sections'):
+                display('报告栏目 · ' + '、'.join(match['sections']))
+            if match['source'] and not options:
                 options = {'report_source': match['source']}
     if extra.get('skill') and options and not SOURCES[options['report_source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
         return
+    if options and SOURCES[options['report_source']].collector:
+        if not extra.get('skill'):
+            display('本机没有匹配的采集技能。请先安装，再用刚才的话创建计划。没有启动采集。')
+            return
+        extra['processor'] = call_api(path + '/skill?' + urlencode({'alias': extra['skill']['alias'], 'script': True}))
+        if extra['processor']['version'] != extra['skill']['version']:
+            display('技能刚刚更新，请重新确认计划。')
+            return
+        options.setdefault('limit', 5)
+        options.setdefault('wait_seconds', 1200)
     if options:
         options['period_days'] = 1 if '日报' in text or (repeat == 86400 and '周报' not in text) else 7
         if deadline and 'wait_seconds' in options:
@@ -535,8 +551,10 @@ def show_calendar(call_api, request, *, display, confirm):
         display(f"固定已安装 Skill · {binding['alias']} · {binding['digest'][:12]}")
         if script:
             display('断网沙箱运行 scripts/schedule.cjs，读取任务要求和本计划上期状态，保存新状态和本地报告。无需模型，取消计划时清除状态。')
+        elif processor := extra.get('processor'):
+            display(f"同时使用该版本的采集和处理脚本 · 断网沙箱 {processor['image'][:19]}")
         else:
-            display('向模型提供此版本的 Skill 正文和任务要求，不执行包内脚本。')
+            display('向模型提供此版本的技能正文、验收要求和任务要求，不执行包内脚本。')
     if alias:
         display(f'模型 {alias} · 每期最多 {model_calls} 次模型调用、{tool_calls} 次网页工具调用、300 秒')
         _budget(call_api, display)

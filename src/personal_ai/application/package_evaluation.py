@@ -1261,7 +1261,7 @@ class PackageComparisons:
                   + '\n冻结验收计划：\n' + json.dumps(snapshot['inputs']['validation_plan'], ensure_ascii=False))
         case_checks = None
         if snapshot['scenario_bindings'] is not None:
-            from ..workflows.weekly.validation_plan import compile_validation_plan
+            from ..skills.validation_plan import compile_validation_plan
             scenarios = {item['name']: item for item in compile_validation_plan(snapshot['inputs']['validation_plan']['validation_cases'])}
             format_guidance = ''
             if snapshot['inputs']['replay_conditions'].get('scenario_review_format') == 1:
@@ -1342,7 +1342,7 @@ def _script_failure_case(case):
 def package_format_checks(payload, plan, *, bindings=None, semantic_reviews=()):
     """只核对冻结计划中可共同验证的显式结构，保留模型审查原结论。"""
     from ..artifacts.markdown_layout import layout_findings
-    from ..workflows.weekly.validation_plan import compile_validation_plan
+    from ..skills.validation_plan import compile_validation_plan
 
     semantic_names = {item['name'] for item in semantic_reviews}
     semantic_requirements = {case['name'] for case in plan['validation_cases']

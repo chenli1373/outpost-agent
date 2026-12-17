@@ -149,7 +149,7 @@ def adjacent_request(text):
 
 def collect_adjacent(number, project, call_api, read, choose):
     from hashlib import sha256
-    from ...workflows.weekly.validation_plan import compile_validation_plan
+    from ...skills.validation_plan import compile_validation_plan
     from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES
     from .terminal import TERMINAL_CONTROLS
 
