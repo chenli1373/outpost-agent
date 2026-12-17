@@ -171,6 +171,15 @@
     .goal-card .goal-field small { margin: 0; color: var(--subtle); font-size: 11px; }
     .goal-card .goal-field span { margin-top: 2px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .goal-card .goal-field.muted span { color: var(--muted); }
+    .activity-card .activity-head { display: flex; align-items: flex-start; gap: 10px; }
+    .activity-card .activity-head > span:last-child { flex: 1; min-width: 0; }
+    .activity-card .activity-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .activity-card .activity-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .activity-card .activity-title span { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+    .activity-card .activity-project { margin-top: 4px; color: var(--subtle); font-size: 12px; }
+    .activity-card .activity-summary { margin: 10px 0 0 19px; color: var(--muted); }
+    .activity-card .activity-summary strong { color: var(--text); font-weight: 600; }
+    .activity-card .activity-footer { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 9px 0 0 19px; color: var(--subtle); font-size: 12px; }
     @media(max-width:600px){ .goal-card .goal-grid { grid-template-columns: 1fr; } }
     .approval { border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
     .approval .approval-title { display: flex; align-items: center; gap: 7px; color: var(--amber); font-weight: 700; }

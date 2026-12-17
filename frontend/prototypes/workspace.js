@@ -458,6 +458,28 @@ function taskBlocker(task) {
   if (task.status === 'blocked') return '当前工作暂时无法继续';
   return '没有需要处理的阻塞';
 }
+function activityCard(parent, task, action) {
+  const item = interactive(parent, action, 'overview-item activity-card');
+  const dot = element(item, 'span', '', 'status-dot');
+  if (task.status === 'completed') dot.classList.add('done');
+  if (['pending','scheduled','paused','blocked'].includes(task.status) || task.needs_attention) dot.classList.add('waiting');
+  if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+  const content = element(item, 'span');
+  const head = element(content, 'span', '', 'activity-head');
+  const copy = element(head, 'span');
+  const title = element(copy, 'span', '', 'activity-title');
+  element(title, 'strong', task.title || '未命名工作');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'activity-project');
+  const summary = element(content, 'span', '', 'activity-summary');
+  element(summary, 'strong', '下一步 · ');
+  summary.append(taskNextStep(task));
+  const footer = element(content, 'span', '', 'activity-footer');
+  element(footer, 'span', task.has_artifacts ? '已有结果可查看' : '尚未生成结果');
+  element(footer, 'span', task.needs_attention ? '需要你处理' : '打开任务详情查看依据');
+  if (task.updated_at) element(footer, 'span', `发生时间 · ${shortTime(task.updated_at)}`);
+  return item;
+}
 function goalCard(parent, task, action) {
   const item = interactive(parent, action, 'overview-item goal-card');
   const dot = element(item, 'span', '', 'status-dot');
@@ -592,15 +614,7 @@ async function activity(name) {
       const activityList=element(list,'div','','overview-list');
       const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
       if (!items.length && !watches.length) element(activityList,'p','暂时没有可查看的活动。');
-      for (const task of items) {
-        const item=interactive(activityList,()=>detail(task),'overview-item');
-        const dot=element(item,'span','','status-dot');
-        if (task.status==='completed') dot.classList.add('done');
-        if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
-        if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
-        const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        if (task.project_label) element(copy,'small',`项目 · ${task.project_label}`); element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物'); if (task.updated_at) element(copy,'small',`发生时间 · ${shortTime(task.updated_at)}`);
-      }
+      for (const task of items) activityCard(activityList, task, ()=>detail(task));
       for (const watch of watches) {
         const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');
         const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '项目跟进等待下一次检查');
