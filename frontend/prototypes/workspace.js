@@ -408,7 +408,7 @@ async function activity(name) {
   const list = element(panel,'section');
   element(list,'p','正在核对记录…');
   try {
-    const {tasks,pending} = await readActivity('');
+    const {tasks,pending,watches=[]} = await readActivity('');
     if (!list.isConnected) return;
     list.replaceChildren();
     button(list,'刷新',()=>show(name));
@@ -430,7 +430,16 @@ async function activity(name) {
       return;
     }
     const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
-    if (!rows.length) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
+    if (name==='后台任务' && watches.length) {
+      element(list,'h3','项目跟进');
+      for (const watch of watches) {
+        const card=element(list,'section','','detail-card');
+        element(card,'strong',watch.topic || `任务 ${watch.task_id}`);
+        element(card,'p',watch.reason || (watch.last_check?.type==='project_watch_started' ? '最近一次跟进已完成' : '等待下一次跟进'));
+        if (watch.last_check?.created_at) element(card,'small',`最近检查 · ${watch.last_check.created_at}`);
+      }
+    }
+    if (!rows.length && !(name==='后台任务' && watches.length)) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
     for (const task of rows) {
       const card = button(list,'',()=>detail(task),'result-card');
       element(card,'strong',task.title);
