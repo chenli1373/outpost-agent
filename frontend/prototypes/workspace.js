@@ -458,6 +458,20 @@ function taskBlocker(task) {
   if (task.status === 'blocked') return '当前工作暂时无法继续';
   return '没有需要处理的阻塞';
 }
+function artifactListCard(parent, task, action) {
+  const card = button(parent, '', action, 'result-card artifact-list-card');
+  element(card, 'span', '文', 'file-icon');
+  const copy = element(card, 'span');
+  const title = element(copy, 'span', '', 'artifact-title');
+  element(title, 'strong', task.title || '未命名结果');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'artifact-project');
+  const meta = element(copy, 'span', '', 'artifact-meta');
+  element(meta, 'span', '已有结果可查看');
+  element(meta, 'span', '打开查看版本和发送状态');
+  if (task.updated_at) element(meta, 'span', `最近更新 · ${shortTime(task.updated_at)}`);
+  return card;
+}
 function approvalFacts(parent, item) {
   const facts = [];
   const targets = item.urls?.length ? item.urls.join('、') : item.url;
@@ -642,9 +656,12 @@ async function activity(name) {
     }
     if (!rows.length && !(name==='后台任务' && watches.length)) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
     for (const task of rows) {
-      const card = button(list,'',()=>detail(task),'result-card');
-      element(card,'strong',task.title);
-      element(card,'span',states[task.status] || '状态待核实','meta');
+      if (name === '产物') artifactListCard(list, task, ()=>detail(task));
+      else {
+        const card = button(list,'',()=>detail(task),'result-card');
+        element(card,'strong',task.title);
+        element(card,'span',states[task.status] || '状态待核实','meta');
+      }
     }
   } catch {list.textContent='暂时无法读取任务。';button(list,'重新读取',()=>show(name))}
 }

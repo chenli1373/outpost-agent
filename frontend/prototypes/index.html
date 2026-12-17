@@ -205,6 +205,13 @@
     .message.user .message-text {background:var(--blue-soft);padding:10px 16px;border-radius:16px 16px 4px;max-width:85%;margin-left:auto}
     .result-card {display:block;text-align:left;width:100%;color:var(--text);background:var(--surface-solid)}
     .result-card:hover {border-color:var(--blue)}
+    .artifact-list-card { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 10px; align-items: start; }
+    .artifact-list-card .file-icon { margin-top: 1px; }
+    .artifact-list-card .artifact-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .artifact-list-card .artifact-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .artifact-list-card .artifact-title span { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+    .artifact-list-card .artifact-project { margin-top: 4px; color: var(--subtle); font-size: 12px; }
+    .artifact-list-card .artifact-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 9px; color: var(--muted); font-size: 12px; }
     .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
     .composer textarea {outline:none;font-size:16px;line-height:1.6}
     .composer textarea::placeholder {color:var(--muted)}
