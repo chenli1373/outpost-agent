@@ -628,6 +628,7 @@ async function detail(task) {
           const state = element(row,'span',item.status_text || '状态待核实');
           if (item.status==='unknown' || item.status==='failed') state.classList.add('delivery-warning');
           if (item.target && item.channel!=='local') element(row,'small',`接收方 · ${item.target}`);
+          if (item.location) element(row,'small',`保存位置 · ${item.location}`);
         }
         if (!file.accepted) {
           const acceptAction = button(card,'接受这份结果',async()=>{
