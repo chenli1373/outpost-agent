@@ -102,6 +102,23 @@
     .message-meta span { color: var(--subtle); font-size: 12px; }
     .message-text { max-width: 680px; color: var(--text); }
     .message-text p + p { margin-top: 10px; }
+    .message-text h2,.message-text h3 {margin:1.1em 0 .4em;font-size:1.15em}
+    .message-text h3 {font-size:1em}
+    .message-text :first-child {margin-top:0}
+    .message-text ul {margin:.65em 0;padding-left:1.35em}
+    .message-text li+li {margin-top:.3em}
+    .message-text code,.snippet {background:var(--surface-soft);border-radius:6px}
+    .message-text code {padding:2px 5px}
+    .snippet,.table-scroll {margin:14px 0;border:1px solid var(--line);border-radius:12px}
+    .code-bar {display:flex;align-items:center;justify-content:space-between;padding-left:14px;color:var(--muted);font-size:14px}
+    .message-body .copy {font-size:13px;color:var(--muted);min-height:36px}
+    .message-body .copy:hover {color:var(--blue)}
+    .snippet pre,.table-scroll {overflow:auto;max-width:100%;overscroll-behavior-x:contain}
+    .snippet pre {padding:12px 14px;margin:0;background:var(--surface-solid);border-radius:0 0 12px 12px;font:14px/1.65 monospace}
+    .table-scroll table {border-collapse:collapse;width:100%;font-size:.95em;text-align:left;font-variant-numeric:tabular-nums}
+    .table-scroll th,.table-scroll td {min-width:6em;padding:8px 12px;vertical-align:top}
+    .table-scroll th {background:var(--surface-soft)}
+    .table-scroll td {border-top:1px solid var(--line)}
     .message-text strong { font-weight: 700; }
     .result-card { margin-top: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); box-shadow: 0 2px 8px rgba(0,0,0,.03); }
     .result-card-head { display: flex; align-items: center; gap: 9px; }
@@ -158,7 +175,10 @@
     .main-header {gap:10px}
     h1 {font-size:20px;overflow-wrap:anywhere}
     .section-label,.activity-item time {font-size:13px}
-    .project-row {background:none;width:100%;text-align:left}
+    .main-header>div {min-width:0}
+    .project-row {display:block;background:none;width:100%;text-align:left}
+    .project-row,h1,#context {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .palette-option {overflow-wrap:anywhere}
     .project-row[aria-current=true],.side-item.active {color:var(--blue);background:var(--blue-soft)}
     .brand {min-width:0}
     .sidebar {display:flex;flex-direction:column;gap:3px}

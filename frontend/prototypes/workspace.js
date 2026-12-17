@@ -61,6 +61,7 @@ function navigate() {
   }
   sessions.forEach(session=>{
     const item = button($('#sessions'),session.title,()=>switchSession(session),'project-row');
+    item.title = session.title;
     item.setAttribute('aria-current',String(session === current));
   });
   if (live) button($('#sessions'),'＋ 新建会话',()=>switchSession({id:0})).disabled = busy || !current.id;
@@ -105,8 +106,70 @@ function approval(parent) {
   }
   element(card,'small','本任务允许重复解析这份文件，任务结束后失效。');
 }
+// Treat the reply as text throughout. Never load media or execute markup from the model.
+function inlineText(parent, text) {
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g)) {
+    if (part.startsWith('**') && part.endsWith('**') && part.length>4) element(parent,'strong',part.slice(2,-2));
+    else if (part.startsWith('`') && part.endsWith('`') && part.length>2) element(parent,'code',part.slice(1,-1));
+    else parent.append(part);
+  }
+}
+function copyText(parent, text, label) {
+  const copy = button(parent,label,async()=>{
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = '已复制';
+    } catch {copy.textContent = '请选中文字复制'}
+    setTimeout(()=>{copy.textContent=label},2400);
+  },'quiet-button copy');
+  copy.setAttribute('aria-live','polite');
+}
+function readReply(node,text) {
+  const lines = text.replaceAll('\r\n','\n').split('\n');
+  const cells = line=>line.trim().slice(1,-1).split('|').map(value=>value.trim());
+  const row = line=>/^\s*\|.+\|\s*$/.test(line);
+  let group;
+  for (let i=0;i<lines.length;i++) {
+    const line = lines[i];
+    const bullet = line.match(/^[-*+]\s+(.+)/);
+    if (bullet) {
+      group ||= element(node,'ul');
+      inlineText(element(group,'li'),bullet[1]);
+      continue;
+    }
+    group = null;
+    if (!line.trim()) continue;
+    const title = line.match(/^(#{1,6})\s+(.+)/);
+    const code = line.match(/^```([\w.+-]*)\s*$/);
+    if (code) {
+      const start = ++i;
+      while (i<lines.length && lines[i].trim()!=='```') i++;
+      const source = lines.slice(start,i).join('\n');
+      const block = element(node,'div','','snippet');
+      const bar = element(block,'div',code[1] || '代码','code-bar');
+      copyText(bar,source,'复制代码');
+      const pre = element(block,'pre',source);
+      pre.tabIndex = 0;
+    } else if (title) {
+      inlineText(element(node,title[1].length>2?'h3':'h2'),title[2]);
+    } else if (row(line) && row(lines[i+1]) && cells(lines[i+1]).every(c=>/^:?-{3,}:?$/.test(c))
+               && cells(line).length===cells(lines[i+1]).length) {
+      const viewport = element(node,'div','','table-scroll');
+      viewport.tabIndex = 0;
+      const table = element(viewport,'table');
+      const header = element(element(table,'thead'),'tr');
+      for (const cell of cells(line)) inlineText(element(header,'th'),cell);
+      const body = element(table,'tbody');
+      i++;
+      while (row(lines[i+1])) {
+        const tr = element(body,'tr');
+        for (const cell of cells(lines[++i])) inlineText(element(tr,'td'),cell);
+      }
+    } else inlineText(element(node,'p'),line);
+  }
+}
 function render() {
-  $('h1').textContent = current.title;
+  $('h1').title = $('h1').textContent = current.title;
   $('#context').textContent = live ? model : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
@@ -121,7 +184,11 @@ function render() {
     if (!user) element(article,'span','O','avatar');
     const content = element(article,'div','','message-body');
     if (!user) element(content,'strong','Outpost','message-meta');
-    element(content,'div',message.content,'message-text');
+    if (user) element(content,'div',message.content,'message-text');
+    else {
+      readReply(element(content,'div','','message-text'),message.content);
+      copyText(content,message.content,'复制回复');
+    }
     if (!live && current === sessions[0] && message === current.messages[1]) {
       const file = button(content,'',()=>show('产物'),'result-card');
       element(file,'strong','调研报告　›');
@@ -309,7 +376,10 @@ async function sync(text, target) {
     render();
     if (target) show('');
     else if (opened) show(opened,false);
-    if (follow) feed.scrollTop = feed.scrollHeight;
+    if (follow) {
+      if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
+      else feed.scrollTop = feed.scrollHeight;
+    }
   }
 }
 function send() {
