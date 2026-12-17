@@ -78,15 +78,20 @@ def preview_server(directory, state, port):
                 self.reply((directory / 'index.html').read_bytes().replace(b'<html ', b'<html data-live="true" ', 1), 'text/html')
             elif self.path == '/workspace.js':
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
+            elif self.path == '/memory':
+                self.chat(None)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if self.path == '/memory/action':
+                self.chat(None)
+                return
             try:
                 size = int(self.headers.get('Content-Length', '0'))
                 if not 0 < size <= 65536:
@@ -101,6 +106,28 @@ def preview_server(directory, state, port):
         def chat(self, data):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if self.path == '/memory':
+                try:
+                    result = call('/memories?status=confirmed')
+                    result = {'items': [{'id': item['id'], 'text': item['value'], 'kind': item['kind'],
+                                         'scope': item['scope'], 'status': item['status'],
+                                         'created_at': item.get('created_at'), 'updated_at': item.get('updated_at')}
+                                        for item in result.get('items', [])]}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/memory/action':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    memory_id = int(body['id']); operation = body['operation']
+                    routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
+                              'disable': ('/memories/%d/disable' % memory_id, 'POST'),
+                              'delete': ('/memories/%d/delete' % memory_id, 'POST')}
+                    if operation not in routes: return self.send_error(400)
+                    result = call(routes[operation][0], 'POST', {})
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
             if self.path.startswith('/activity'):
                 try:
                     result = activity(self.path)

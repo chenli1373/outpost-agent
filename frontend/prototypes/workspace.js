@@ -43,7 +43,7 @@ let model = '';
 let returnTo = null;
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const pages = live ? ['对话详情','后台任务','待我处理','产物'] : ['目标与工作','活动','待我处理','产物'];
+const pages = live ? ['对话详情','后台任务','待我处理','产物','长期记忆'] : ['目标与工作','活动','待我处理','产物'];
 $('#mode').textContent = live ? '开发会话' : '离线演示';
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
@@ -222,7 +222,7 @@ function show(name,focus=true) {
     element(panel,'p','本轮使用独立开发目录。关闭网页不会停止本机服务。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    activity(name);
+    if (name==='长期记忆') memoryPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -513,4 +513,26 @@ if (live) {
   $('#delegate').onclick = delegate;
   $('#delegate').title = '作为独立文字任务执行，不带聊天记录或附件';
   sync();
+}
+
+async function memoryPage() {
+  const box=element(panel,'section'); element(box,'p','正在读取已确认的记忆…');
+  try {
+    const response=await fetch('/memory',{headers:{'X-Preview':key}}); if(!response.ok) throw Error();
+    const data=await response.json(); box.replaceChildren();
+    element(box,'p','这里只显示已确认的长期信息。删除记忆不会删除原会话或任务证据。');
+    if(!data.items.length) element(box,'p','还没有已确认的长期记忆。');
+    for (const item of data.items) {
+      const card=element(box,'section','','detail-card');
+      element(card,'strong',item.text); element(card,'small',`${item.kind} · ${item.scope==='global'?'全局':'限定范围'}`);
+      const actions=element(card,'div','','button-row');
+      button(actions,'暂停使用',()=>memoryAction(item.id,'disable',card),'secondary');
+      button(actions,'删除',()=>memoryAction(item.id,'delete',card),'quiet-button');
+    }
+  } catch {box.textContent='暂时无法读取记忆。';button(box,'重新读取',()=>show('长期记忆'))}
+}
+async function memoryAction(id,operation,card) {
+  if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
+  try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
+  catch {element(card,'p','状态待核实，请重新打开长期记忆查看。')}
 }

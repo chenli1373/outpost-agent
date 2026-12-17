@@ -1,0 +1,26 @@
+import json
+from http.client import HTTPConnection
+from threading import Thread
+from personal_ai.interfaces.cli.preview import preview_server
+
+def test_preview_memory_is_limited_and_mutations_are_explicit(tmp_path, monkeypatch):
+    (tmp_path/'api.token').write_text('token')
+    calls=[]
+    def respond(self, request, **kwargs):
+        from io import BytesIO
+        calls.append((request.selector, request.method, request.data))
+        if request.selector.startswith('/memories?'):
+            data={'items':[{'id':2,'value':'偏好先给结论','kind':'preference','scope':'global','status':'confirmed'}]}
+        else: data={'id':2,'status':'disabled'}
+        return BytesIO(json.dumps(data).encode())
+    monkeypatch.setattr('urllib.request.OpenerDirector.open',respond)
+    server,url=preview_server(tmp_path,tmp_path,1234); origin,key=url.split('/#')
+    def request(method,path,body=None):
+        c=HTTPConnection(*server.server_address);c.request(method,path,body,{'X-Preview':key,'Origin':origin,'Content-Length':str(len(body or b''))});r=c.getresponse();return r.status,r.read()
+    with server:
+        t=Thread(target=server.serve_forever,daemon=True);t.start()
+        try:
+            assert request('GET','/memory')[0]==200
+            status,body=request('POST','/memory/action',json.dumps({'id':2,'operation':'disable'}).encode())
+            assert status==200 and b'disabled' in body and calls[-1][0]=='/memories/2/disable'
+        finally:server.shutdown();t.join()
