@@ -113,10 +113,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)
                 return
             try:
@@ -164,6 +164,14 @@ def preview_server(directory, state, port):
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
                 return self.reply(json.dumps(result).encode())
+            if self.path == '/artifact-revise':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    prompt = f"请基于任务产物 #{int(body['artifact_id'])} 的当前内容进行修改。修改要求：{body['text']}"
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/followup", 'POST', {'prompt': prompt, 'existing_material_only': True})
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode(), status=202)
             if self.path == '/artifact-feedback':
                 try:
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
