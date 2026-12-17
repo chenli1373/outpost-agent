@@ -111,10 +111,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action'):
                 self.chat(None)
                 return
             try:
@@ -161,6 +161,13 @@ def preview_server(directory, state, port):
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/artifact-action':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/accept", 'POST')
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
             if self.path == '/proactive-send':
                 try:
