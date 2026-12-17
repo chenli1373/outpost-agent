@@ -159,6 +159,19 @@
     .overview-item strong, .overview-item span, .overview-item small { display: block; }
     .overview-item span { color: var(--muted); margin-top: 3px; }
     .overview-item small { color: var(--subtle); margin-top: 5px; }
+    .goal-card { display: block; }
+    .goal-card .goal-head { display: flex; align-items: flex-start; gap: 10px; }
+    .goal-card .goal-head > span:last-child { flex: 1; min-width: 0; }
+    .goal-card .goal-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .goal-card .goal-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .goal-card .goal-title span { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
+    .goal-card .goal-project { margin-top: 4px; color: var(--subtle); font-size: 12px; }
+    .goal-card .goal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 16px; margin: 13px 0 0 19px; padding-top: 11px; border-top: 1px solid var(--line); }
+    .goal-card .goal-field { min-width: 0; }
+    .goal-card .goal-field small { margin: 0; color: var(--subtle); font-size: 11px; }
+    .goal-card .goal-field span { margin-top: 2px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .goal-card .goal-field.muted span { color: var(--muted); }
+    @media(max-width:600px){ .goal-card .goal-grid { grid-template-columns: 1fr; } }
     .approval { border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
     .approval .approval-title { display: flex; align-items: center; gap: 7px; color: var(--amber); font-weight: 700; }
     .approval p { color: var(--text); margin: 7px 0 12px; }

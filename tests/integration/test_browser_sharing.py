@@ -8,7 +8,7 @@ def test_preview_task_details_explain_service_and_sharing(tmp_path, monkeypatch)
     def respond(self, request, **kwargs):
         from io import BytesIO
         path=request.selector
-        if path=='/runtime/tasks': data=[{'id':4,'title':'材料任务','status':'completed','has_artifacts':True}]
+        if path=='/runtime/tasks': data=[{'id':4,'title':'材料任务','status':'completed','has_artifacts':True,'pending_action':'confirm_tool'}]
         elif path=='/runtime/tasks/4': data={'status':'completed','usage':{'reported_tokens':12},'model_selection':{'alias':'relay','model':'DeepSeek-V4.1'},'project_directory':'/tmp/project','references':['private.pdf'],'permission':{'state':'authorized','capabilities':['document.read']},'artifacts':[],'accepted_artifact_ids':[],'delivery_summary':[],'steps':[]}
         else: data=[]
         return BytesIO(json.dumps(data).encode())

@@ -432,6 +432,54 @@ render();
 const states = {running:'进行中',completed:'已完成',pending:'等待开始',scheduled:'等待开始',
   failed:'执行失败',paused:'已暂停',cancelled:'已取消',interrupted:'执行中断',
   blocked:'需要处理',succeeded:'已完成',skipped:'已跳过',iteration_limit:'已达到执行上限'};
+function taskStage(task) {
+  if (task.needs_attention) return '等待你的决定';
+  if (task.status === 'running') return task.has_artifacts ? '整理结果' : '执行中';
+  if (task.status === 'completed') return task.has_artifacts ? '结果待核对' : '整理执行记录';
+  if (task.status === 'failed' || task.status === 'interrupted') return '需要查看原因';
+  if (task.status === 'paused') return '等待继续';
+  if (task.status === 'blocked') return '等待解除阻塞';
+  if (task.status === 'scheduled') return '等待计划时间';
+  return '等待开始';
+}
+function taskNextStep(task) {
+  if (task.needs_attention) return '打开待我处理';
+  if (task.status === 'completed') return task.has_artifacts ? '核对结果' : '查看记录';
+  if (task.status === 'failed' || task.status === 'interrupted') return '查看失败说明';
+  if (task.status === 'paused') return '确认后继续';
+  if (task.status === 'blocked') return '处理阻塞事项';
+  if (task.status === 'scheduled') return '等待自动开始';
+  return '查看当前进度';
+}
+function taskBlocker(task) {
+  if (task.recovery_message) return task.recovery_message;
+  if (task.needs_attention) return '有一项决定需要你处理';
+  if (task.status === 'failed' || task.status === 'interrupted') return '执行记录中有需要核对的情况';
+  if (task.status === 'blocked') return '当前工作暂时无法继续';
+  return '没有需要处理的阻塞';
+}
+function goalCard(parent, task, action) {
+  const item = interactive(parent, action, 'overview-item goal-card');
+  const dot = element(item, 'span', '', 'status-dot');
+  if (task.status === 'completed') dot.classList.add('done');
+  if (['pending','scheduled','paused','blocked'].includes(task.status) || task.needs_attention) dot.classList.add('waiting');
+  if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+  const content = element(item, 'span');
+  const head = element(content, 'span', '', 'goal-head');
+  const copy = element(head, 'span');
+  const title = element(copy, 'span', '', 'goal-title');
+  element(title, 'strong', task.title || '未命名工作');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'goal-project');
+  const grid = element(content, 'span', '', 'goal-grid');
+  for (const [label, value, muted] of [['当前阶段', taskStage(task)], ['下一步', taskNextStep(task)], ['阻塞情况', taskBlocker(task), true], ['结果', task.has_artifacts ? '已有结果可查看' : '尚未生成结果', !task.has_artifacts]]) {
+    const field = element(grid, 'span', '', `goal-field${muted ? ' muted' : ''}`);
+    element(field, 'small', label);
+    element(field, 'span', value);
+  }
+  if (task.updated_at) element(content, 'small', `最近更新 · ${shortTime(task.updated_at)}`);
+  return item;
+}
 async function readActivity(path) {
   const response = await fetch('/activity'+path,{headers:{'X-Preview':key}});
   if (!response.ok) throw Error();
@@ -525,15 +573,7 @@ async function activity(name) {
       const items = active.length ? active : tasks.slice(0,5);
       const work = element(list,'div','','overview-list');
       if (!items.length) element(work,'p','当前没有正在进行的后台工作。');
-      for (const task of items) {
-        const item=interactive(work,()=>detail(task),'overview-item');
-        const dot=element(item,'span','','status-dot');
-        if (task.status==='completed') dot.classList.add('done');
-        if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
-        if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
-        const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        if (task.project_label) element(copy,'small',`项目 · ${task.project_label}`); element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果'); if (task.updated_at) element(copy,'small',`最近更新 · ${shortTime(task.updated_at)}`);
-      }
+      for (const task of items) goalCard(work, task, ()=>detail(task));
       if (watches.length) {
         element(list,'h3','项目跟进');
         const followups=element(list,'div','','overview-list');

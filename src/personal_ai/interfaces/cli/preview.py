@@ -50,8 +50,17 @@ def preview_server(directory, state, port):
             pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
                               'need_content','side_effect','otherwise','reason','scope','capability',
                               'capabilities','expires_at','artifact_id','channel','state')
-            return {'tasks': [{k: (project_label(row.get('project_directory')) if k == 'project_label' else row.get(k)) for k in ('id', 'title', 'status', 'created_at', 'updated_at', 'project_label', 'has_artifacts')}
-                              for row in tasks],
+            return {'tasks': [{
+                        'id': row.get('id'),
+                        'title': row.get('title'),
+                        'status': row.get('status'),
+                        'created_at': row.get('created_at'),
+                        'updated_at': row.get('updated_at'),
+                        'project_label': project_label(row.get('project_directory')),
+                        'has_artifacts': row.get('has_artifacts'),
+                        'needs_attention': bool(row.get('pending_action')),
+                        'recovery_message': row.get('recovery_block_message'),
+                    } for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
                                 for row in call('/runtime/todo')],
                     'watches': watches}
