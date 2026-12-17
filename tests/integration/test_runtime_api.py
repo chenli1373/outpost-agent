@@ -1336,6 +1336,20 @@ def test_accept_runtime_artifact_requires_explicit_auth_and_correct_task(tmp_pat
     assert sum(event['type'] == 'artifact_accepted' for event in runtime.events(task)) == 1
 
 
+def test_accept_runtime_background_artifact_when_execution_is_complete(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task, session = runtime.create_submission('后台目标', '后台输入', mode='background', system_messages=lambda _: ())
+    artifact = runtime.complete_reply(task, session, '后台结果', turn_detail={})
+    service = RuntimeService(runtime, lambda: None)
+    route = f"/runtime/tasks/{task}/artifacts/{artifact['id']}/accept"
+    with TestClient(create_app(tmp_path, inbox, 'test-token', runtime_service=service)) as client:
+        response = client.post(route, headers=AUTH)
+        assert response.raise_for_status().json()['accepted'] is True
+        assert client.get(f'/runtime/tasks/{task}', headers=AUTH).raise_for_status().json()['accepted_artifact_ids'] == [artifact['id']]
+
+
 def test_runtime_observation_requires_independent_review_and_project_accepts(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()

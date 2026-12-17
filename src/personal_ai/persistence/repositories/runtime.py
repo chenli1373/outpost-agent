@@ -2833,9 +2833,8 @@ class RuntimeStore:
             accepted = db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='artifact_accepted'
                 AND json_extract(detail,'$.artifact_id')=?""", (task_id, artifact_id)).fetchone()
             if accepted is None:
-                if (artifact['mode'] != 'interactive' or artifact['status'] != 'completed'
-                        or artifact['session_status'] != 'completed'):
-                    raise StateConflict('仅可接受已完成交互任务的回复产物')
+                if artifact['status'] != 'completed' or artifact['session_status'] != 'completed':
+                    raise StateConflict('仅可接受已完成任务的回复产物')
                 self._event(db, task_id, artifact['session_id'], 'artifact_accepted', decision)
                 db.execute("UPDATE runtime_artifacts SET status='accepted' WHERE id=? AND task_id=?",
                            (artifact_id, task_id))

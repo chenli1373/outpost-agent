@@ -535,7 +535,7 @@ async function detail(task) {
         element(card,'small',file.delivery.join('，') || '暂无交付记录');
         if (!file.accepted) button(card,'接受这份结果',async()=>{
           const response=await fetch('/artifact-action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id})});
-          if (response.ok) { accepted.textContent='已接受'; render(); } else accepted.textContent='接受状态待核实，请刷新';
+          if (response.ok) { accepted.textContent='已接受'; } else accepted.textContent='接受状态待核实，请刷新';
         },'secondary');
         const feedback=element(card,'div','','artifact-feedback');
         const feedbackInput=element(feedback,'textarea'); feedbackInput.rows=2; feedbackInput.placeholder='告诉 Outpost 这份结果哪里需要改进…'; feedbackInput.setAttribute('aria-label','产物反馈');
