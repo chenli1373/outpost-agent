@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from ..package import read_package
+from ...runtime.report_search import passages
 from ...agents.executor import runtime_skill_prompt
 
 
@@ -114,6 +115,28 @@ def weekly_sections(inputs, items, pages, verify):
                 item = item | {'url': url}
         if url in seen or len(accepted[kind]) >= (5 if kind == 'brief' else 2):
             continue
+        if 'refs' in item:
+            refs = item['refs']
+            if (not isinstance(refs, list) or not 2 <= len(refs) <= 12 or
+                    not all(type(i) is int and i > 0 for i in refs) or len(set(refs)) != len(refs)):
+                continue
+            selections = set()
+            for page in pages.get(url, ()):
+                parts = list(passages(page))
+                if len(parts) >= max(refs):
+                    selections.add(tuple(parts[i - 1] for i in sorted(refs)))
+            if len(selections) != 1:
+                continue
+            text = item.get('markdown')
+            if not isinstance(text, str):
+                continue
+            # Drop unresolved editorial questions after a complete assertion.
+            text = re.sub(r'；[^；。！？\n]+(?:改名|更名|待确认|待核实)[^；。！？\n]*？', '。', text)
+            quotes = list(selections.pop())
+            versions = re.findall(r'\b[A-Z][a-zA-Z]+(?: [A-Z][a-zA-Z]+){0,3} [0-9]+(?:\.[0-9]+)*', text)
+            if any(version not in ' '.join(quotes) for version in versions):
+                continue
+            item = item | {'evidence': quotes, 'markdown': text}
         status, body = verify({'status': 'completed', 'items': [item]}, pages, first, end, 1,
                               label_sources=True, require_date=True)
         if status == 'completed':

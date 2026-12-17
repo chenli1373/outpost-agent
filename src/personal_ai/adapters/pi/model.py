@@ -32,6 +32,7 @@ from ...persistence.repositories.runtime import RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
 from ...runtime.web_evidence import WebEvidence
+from ...runtime.report_search import indexed_view
 from ...runtime.context import ContextLimit
 from ...runtime.docker_sandbox import DockerSandboxTurn, SandboxError
 from ...runtime.office import OfficeInputs, freeze_delivery, input_name, material_paths
@@ -948,6 +949,8 @@ class PiModelAdapter:
                                                           'visible_chars': len(visible)})
             if result.status == 'ok' and call.name in ('web_search', 'web_fetch'):
                 self._web_evidence.observe(call.name, visible, result.data)
+                if self.report_search is not None and self.report_search.compact:
+                    visible = indexed_view(call.name, visible, result.data)
             self._observe_tool_result(call.id, call.name, result.status, binding.side_effect,
                                       visible, call.arguments)
             return {'allowed': True, 'status': result.status,

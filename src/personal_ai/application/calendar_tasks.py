@@ -654,14 +654,17 @@ class CalendarTasks(ExistingReports):
                                         self._ai_module)
         stamp = datetime.fromtimestamp(row['due'], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
         title = spec['title'].replace('\n', ' ')
+        layout = None
+        if hasattr(source, 'presentation'):
+            title, layout = source.presentation(spec, title)
         safe_title = re.sub(r'([\[\]<>`*_])', r'\\\1', title)
         body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {source.label}\n\n{content}\n'
         target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
-        files = self._save_report(target, body, title)
+        files = self._save_report(target, body, title, layout=layout)
         return files, status not in ('completed', 'empty'), {'report': (status, content)}
 
     @staticmethod
-    def _save_report(target, body, title, titles=()):
+    def _save_report(target, body, title, titles=(), *, layout=None):
         renderer = MarkdownIt('commonmark', {'html': False}).enable('table')
         tokens = renderer.parse(body)
         index = 0
@@ -672,7 +675,8 @@ class CalendarTasks(ExistingReports):
         html = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
                 "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">"
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'<title>{escape(title)}</title>'
+                f'<title>{escape(title)}</title>')
+        html += layout(renderer, tokens) if layout else (
                 '<style>body{max-width:50rem;margin:auto;padding:2rem 5%;color:#233343;background:#fafbfc;'
                 'font:1rem/1.8 system-ui;overflow-wrap:anywhere}h1{font-size:1.65rem;line-height:1.4}'
                 'h2{margin-top:2.5rem;border-top:2px solid #187568;padding-top:1rem}a{color:#09665f}'

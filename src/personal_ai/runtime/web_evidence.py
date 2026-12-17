@@ -45,7 +45,7 @@ def _dates(text):
 _OPEN = re.compile(r'开源|open[ -]sourc(?:e|ed|ing)\b', re.I)
 _NEGATED = re.compile(r'未开源|不开源|并非开源|非开源|闭源|(?:not|never|no) (?:fully )?open[ -]source|closed[ -]source', re.I)
 _LICENSE = re.compile(r'(?<![a-z0-9])(?:MIT|BSD(?:-[23]-Clause)?|(?:A?GPL|LGPL)(?:v?[23](?:\.0)?)?|Apache(?:[ -]2\.0)?)(?![a-z0-9])', re.I)
-_BETTER = re.compile(r'优于|超越|胜过|击败|领先于|超过(?!\s*\d)|exceeds?|outperforms?|surpasses?|beats?|better(?: (?:[a-z-]+ )?(?:performance|accuracy|results))? than', re.I)
+_BETTER = re.compile(r'优于|超越|胜过|击败|领先于|超过(?!\s*(?:\d|限额|上限|阈值))|exceeds?|outperforms?|surpasses?|beats?|better(?: (?:[a-z-]+ )?(?:performance|accuracy|results))? than', re.I)
 _EQUAL = re.compile(r'持平|表现相当|水平相当|性能相当|媲美|不相上下|on par|comparable to|matches', re.I)
 
 

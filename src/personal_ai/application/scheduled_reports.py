@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from ..skills.scheduled.repository_counts import GithubStars, StarChanges
+from ..skills.scheduled.weekly_reader import weekly_reader
 from ..skills.scheduled.profiles import packaged_document, sectioned, weekly_sections
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -23,7 +24,12 @@ class WebResearch:
         return (f"用户的定时任务：{spec['text']}\n"
                 f"统计北京时间 {inputs['first']}（含）到 {inputs['end']}（不含）的公开事件。按用户要求组织中文报告，合并重复事件。\n"
                 f"最多 {spec['model_calls']} 次模型请求、{spec['tool_calls']} 次工具调用。"
-                + packaged_document('web-research').strip())
+                + packaged_document('indexed-research' if sectioned(spec) else 'web-research').strip())
+
+    def presentation(self, spec, title):
+        if sectioned(spec):
+            return 'AI 技术周报', weekly_reader
+        return title, None
 
     def render(self, spec, inputs, data, pages, verify):
         if sectioned(spec) and data.get('status') == 'completed':
