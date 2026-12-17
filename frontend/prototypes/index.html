@@ -145,6 +145,20 @@
     .activity-item.waiting .activity-dot { background: var(--amber); }
     .activity-item p { color: var(--muted); font-size: 12px; }
     .activity-item time { display: block; color: var(--subtle); font-size: 11px; margin-top: 2px; }
+    .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 14px 0 22px; }
+    .overview-metric { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+    .overview-metric strong { display: block; font-size: 24px; line-height: 1.15; }
+    .overview-metric span { display: block; color: var(--muted); font-size: 12px; margin-top: 5px; }
+    .overview-list { display: grid; gap: 10px; margin: 0 0 20px; }
+    .overview-item { display: flex; align-items: flex-start; gap: 12px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); text-align: left; }
+    .overview-item:hover { border-color: color-mix(in srgb, var(--blue) 42%, var(--line)); }
+    .overview-item .status-dot { flex: 0 0 auto; width: 9px; height: 9px; margin-top: 7px; border-radius: 50%; background: var(--blue); }
+    .overview-item .status-dot.done { background: var(--green); }
+    .overview-item .status-dot.waiting { background: var(--amber); }
+    .overview-item .status-dot.failed { background: var(--red); }
+    .overview-item strong, .overview-item span, .overview-item small { display: block; }
+    .overview-item span { color: var(--muted); margin-top: 3px; }
+    .overview-item small { color: var(--subtle); margin-top: 5px; }
     .approval { border-color: color-mix(in srgb, var(--amber) 30%, var(--line)); background: var(--amber-soft); }
     .approval .approval-title { display: flex; align-items: center; gap: 7px; color: var(--amber); font-weight: 700; }
     .approval p { color: var(--text); margin: 7px 0 12px; }
@@ -228,6 +242,7 @@
     }
     body.drawer .sidebar {display:flex;position:absolute;inset:58px auto 0 0;width:min(290px,100%);background:var(--surface-solid);z-index:5;box-shadow:var(--shadow)}
     @media(max-width:600px){
+      .overview-grid { grid-template-columns: 1fr; }
       .topbar {padding:0 8px;gap:4px}
       .topbar-actions {gap:0}
       .brand-mark,.wide {display:none}

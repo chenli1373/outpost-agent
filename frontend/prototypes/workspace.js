@@ -45,7 +45,7 @@ let livePendingCount = 0;
 let activityFingerprint = null;
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const pages = live ? ['对话详情','主动消息','后台任务','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
+const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
 $('#mode').textContent = live ? '开发会话' : '离线演示';
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
@@ -463,6 +463,61 @@ async function activity(name) {
         element(card,'p',watch.reason || (watch.last_check?.type==='project_watch_started' ? '最近一次跟进已完成' : '等待下一次跟进'));
         if (watch.last_check?.created_at) element(card,'small',`最近检查 · ${watch.last_check.created_at}`);
       }
+    }
+    if (name==='工作总览') {
+      const active = tasks.filter(task=>['running','pending','scheduled','paused','blocked'].includes(task.status));
+      const completed = tasks.filter(task=>task.status==='completed');
+      const needsAction = pending.length + tasks.filter(task=>['failed','interrupted'].includes(task.status)).length;
+      const metrics = element(list,'div','','overview-grid');
+      for (const [value,label] of [[active.length,'进行中的工作'],[needsAction,'需要你处理'],[completed.length,'已完成']]) {
+        const metric=element(metrics,'div','','overview-metric'); element(metric,'strong',String(value)); element(metric,'span',label);
+      }
+      element(list,'h3','现在的工作');
+      const items = active.length ? active : tasks.slice(0,5);
+      const work = element(list,'div','','overview-list');
+      if (!items.length) element(work,'p','当前没有正在进行的后台工作。');
+      for (const task of items) {
+        const item=button(work,'',()=>detail(task),'overview-item');
+        const dot=element(item,'span','','status-dot');
+        if (task.status==='completed') dot.classList.add('done');
+        if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
+        if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+        const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
+        element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果');
+      }
+      if (watches.length) {
+        element(list,'h3','项目跟进');
+        const followups=element(list,'div','','overview-list');
+        for (const watch of watches) {
+          const item=element(followups,'div','','overview-item');
+          element(item,'span','','status-dot waiting');
+          const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '等待下一次检查');
+          if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${watch.last_check.created_at}`);
+        }
+      }
+      if (pending.length) button(list,`打开待我处理（${pending.length}）`,()=>show('待我处理'),'primary');
+      return;
+    }
+    if (name==='活动') {
+      element(list,'p','这里显示后台工作的当前状态和项目跟进，不会把模型内部思考展示出来。');
+      const activityList=element(list,'div','','overview-list');
+      const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
+      if (!items.length && !watches.length) element(activityList,'p','暂时没有可查看的活动。');
+      for (const task of items) {
+        const item=button(activityList,'',()=>detail(task),'overview-item');
+        const dot=element(item,'span','','status-dot');
+        if (task.status==='completed') dot.classList.add('done');
+        if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
+        if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+        const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
+        element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物');
+      }
+      for (const watch of watches) {
+        const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');
+        const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '项目跟进等待下一次检查');
+        if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${watch.last_check.created_at}`);
+      }
+      return;
     }
     if (!rows.length && !(name==='后台任务' && watches.length)) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
     for (const task of rows) {
