@@ -65,7 +65,9 @@ def preview_server(directory, state, port):
             files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
                               version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
                               feedback=feedback.get('items', []) if isinstance(feedback, dict) else [],
-                              delivery=[delivery_label(d)
+                              delivery=[{'channel': d.get('channel'), 'channel_text': d.get('channel_text'),
+                                         'status': d.get('status'), 'status_text': d.get('status_text'),
+                                         'target': d.get('target')}
                                         for d in task['delivery_summary'] if d['artifact_id'] == item['id']]))
         if version:
             return None

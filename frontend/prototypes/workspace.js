@@ -619,7 +619,16 @@ async function detail(task) {
         const card = element(body,'section','','detail-card');
         element(card,'strong',`${file.name} · 第 ${file.version} 版`);
         const accepted=element(card,'p',file.accepted?'已接受':'未接受');
-        element(card,'small',file.delivery.join('，') || '暂无交付记录');
+        const delivery = element(card,'div','','delivery-state');
+        element(delivery,'strong','发送状态');
+        if (!file.delivery?.length) element(delivery,'small','尚未发送');
+        for (const item of file.delivery || []) {
+          const row = element(delivery,'div','','delivery-row');
+          element(row,'span',item.channel_text || item.channel || '渠道');
+          const state = element(row,'span',item.status_text || '状态待核实');
+          if (item.status==='unknown' || item.status==='failed') state.classList.add('delivery-warning');
+          if (item.target && item.channel!=='local') element(row,'small',`接收方 · ${item.target}`);
+        }
         if (!file.accepted) button(card,'接受这份结果',async()=>{
           const response=await fetch('/artifact-action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id})});
           if (response.ok) { accepted.textContent='已接受'; } else accepted.textContent='接受状态待核实，请刷新';
