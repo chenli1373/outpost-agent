@@ -41,9 +41,12 @@ def preview_server(directory, state, port):
                 watches = []
             except KeyError:
                 watches = []
+            pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
+                              'need_content','side_effect','otherwise','reason','scope','capability',
+                              'capabilities','expires_at','artifact_id','channel','state')
             return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
                               for row in tasks],
-                    'pending': [{k: row.get(k) for k in ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query','need_content','side_effect')}
+                    'pending': [{k: row.get(k) for k in pending_fields if k in row}
                                 for row in call('/runtime/todo')],
                     'watches': watches}
         _, _, number, *version = path.split('/')

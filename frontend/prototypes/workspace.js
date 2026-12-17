@@ -450,18 +450,24 @@ async function activity(name) {
     if (name==='待我处理') {
       if (!pending.length) element(list,'p','暂时没有需要你处理的事。');
       for (const item of pending) {
-        const task = tasks.find(t=>t.id===item.id);
-        element(list,'h3',task?.title || `任务 ${item.id}`);
-        element(list,'p',item.missing || item.reason);
+        const task = tasks.find(t=>t.id===item.task_id);
+        const card = element(list,'section','','detail-card approval');
+        element(card,'h3',task?.title || `任务 ${item.task_id}`);
+        element(card,'strong',item.missing || item.reason || '有一项工作需要你核对');
         const request = item.tool ? `${item.tool}${item.query ? ` · 查询：${item.query}` : ''}${item.url ? ` · 地址：${item.url}` : ''}${item.need_content ? ' · 需要读取页面内容' : ''}` : item.side_effect ? '任务结果可能产生外部影响，请先核对记录。' : '';
-        if (request) element(list,'small',request);
-        const decision = element(list,'div','','button-row');
+        if (request) element(card,'p',request);
+        const impact = item.type==='runtime_web_approval' ? '只允许这一次联网请求，决定不会扩大其他任务的权限。' :
+          item.type==='runtime_write_approval' ? '允许后可能覆盖已有文件，拒绝后会保留现有文件。' :
+          item.type==='runtime_confirmation' ? '任务会等待你的核对结果，不会自动重放工具。' :
+          item.otherwise ? `如果暂不处理：${item.otherwise}` : '';
+        if (impact) element(card,'small',impact);
+        const decision = element(card,'div','','button-row');
         if (item.type==='runtime_web_approval' && item.request_id) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
         else if (item.type==='runtime_confirmation' && item.tool_record_id) { button(decision,'成功',()=>decisionAction(item,{kind:'confirmation',resolution:'succeeded'}),'primary'); button(decision,'失败',()=>decisionAction(item,{kind:'confirmation',resolution:'failed'}),'secondary'); }
         else if (item.type==='runtime_write_approval' && item.tool_record_id) button(decision,'允许覆盖',()=>decisionAction(item,{kind:'write'}),'primary');
-        if (task) button(list,'查看任务',()=>detail(task));
+        if (task) button(card,'查看任务',()=>detail(task));
       }
-      if (pending.length) element(list,'p','此处只显示请求，请在原任务中核对和处理权限。');
+      if (pending.length) element(list,'p','每项决定都会交给 Runtime 重新核对，页面不会扩大授权范围。');
       return;
     }
     const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
