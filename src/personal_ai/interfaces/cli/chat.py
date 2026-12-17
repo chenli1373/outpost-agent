@@ -4048,12 +4048,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if command == '/artifacts' and not args:
                             artifacts = current.get('artifacts', ())
                             accepted = set(current.get('accepted_artifact_ids', ()))
+                            failures = {failure.get('artifact_id'): failure
+                                        for failure in current.get('delivery_failures', ())}
                             for item in artifacts:
-                                label = f"#{item['id']}  {item['kind']}  {item['format']}  {item['content_ref']}"
+                                label = f"#{item['id']}  {artifact_label(item, failures)}"
                                 if item['id'] in accepted:
-                                    label += '  已接受'
+                                    label += '  ·  已接受'
+                                if source := item.get('content_ref'):
+                                    label += f'\n  来源 {source}'
                                 if path_on_disk := item.get('archive_path'):
-                                    label += f'\n  {path_on_disk}'
+                                    label += f'\n  保存位置 {path_on_disk}'
                                 print(label.translate(_TERMINAL_CONTROLS))
                             if not artifacts:
                                 print('暂无产物。')
