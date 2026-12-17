@@ -541,7 +541,7 @@ async function activity(name) {
           const item=element(followups,'div','','overview-item');
           element(item,'span','','status-dot waiting');
           const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '等待下一次检查');
-          if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${watch.last_check.created_at}`);
+          if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${shortTime(watch.last_check.created_at)}`); if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
         }
       }
       if (pending.length) button(list,`打开待我处理（${pending.length}）`,()=>show('待我处理'),'primary');
@@ -564,7 +564,7 @@ async function activity(name) {
       for (const watch of watches) {
         const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');
         const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '项目跟进等待下一次检查');
-        if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${watch.last_check.created_at}`);
+        if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${shortTime(watch.last_check.created_at)}`); if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
       }
       return;
     }
