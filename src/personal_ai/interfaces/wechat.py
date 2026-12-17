@@ -1491,6 +1491,10 @@ class WeChatConnector:
             if queue_key in blocked:
                 continue
             shared_intent = parse_intent(item['text'])
+            resolved_reference = None
+            if shared_intent.artifact_query or shared_intent.delivery_query:
+                if task_id is not None:
+                    resolved_reference = self.runtime.resolve_references(item['text'], current_task_id=task_id).get('resolved')
             if task_id is None and (shared_intent.artifact_query or shared_intent.delivery_query):
                 with self.store.session() as db:
                     visible_tasks = [row['task_id'] for row in db.execute(
@@ -1498,7 +1502,8 @@ class WeChatConnector:
                            WHERE generation=? AND task_id IS NOT NULL''', (item['generation'],))]
                 resolved = self.runtime.resolve_references(item['text'], allowed_task_ids=visible_tasks)
                 if resolved['status'] == 'resolved' and resolved.get('resolved', {}).get('task_id'):
-                    task_id = resolved['resolved']['task_id']
+                    resolved_reference = resolved['resolved']
+                    task_id = resolved_reference['task_id']
                 elif resolved['status'] == 'ambiguous':
                     labels = []
                     for candidate in resolved.get('candidates', ())[:5]:
@@ -1517,24 +1522,33 @@ class WeChatConnector:
                     receipts.append(WeChatReceipt(item['source_id'], 'notice'))
                     continue
             if task_id is not None and shared_intent.artifact_query:
-                summary = self.runtime.delivery_summary(task_id)
-                locations = []
-                for row in reversed(summary):
-                    location = row.get('artifact_location')
-                    if location and location not in locations:
-                        locations.append(location)
-                message = ('结果位置：' + '；'.join(locations[:5])) if locations else '当前还没有可查看的产物位置。'
+                if resolved_reference and resolved_reference.get('type') == 'artifact':
+                    message = (f"第 {resolved_reference.get('version', '?')} 版结果位置："
+                               f"{resolved_reference.get('location') or '位置待核对'}")
+                else:
+                    summary = self.runtime.delivery_summary(task_id)
+                    locations = []
+                    for row in reversed(summary):
+                        location = row.get('artifact_location')
+                        if location and location not in locations:
+                            locations.append(location)
+                    message = ('结果位置：' + '；'.join(locations[:5])) if locations else '当前还没有可查看的产物位置。'
                 with self.store.session() as db:
                     self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
                 receipts.append(WeChatReceipt(item['source_id'], 'notice'))
                 continue
             if task_id is not None and shared_intent.delivery_query:
-                summary = self.runtime.delivery_summary(task_id)
-                if summary:
-                    message = '；'.join(f"{row['channel_text']}：{row['status_text']}" for row in summary[-5:])
+                if resolved_reference and resolved_reference.get('type') == 'artifact':
+                    deliveries = resolved_reference.get('deliveries') or []
+                    message = ('；'.join(f"{row['channel_text']}：{row['status_text']}" for row in deliveries[:5])
+                               if deliveries else '这份结果目前没有外部发送记录，结果已保存在本机。')
                 else:
-                    message = '当前还没有可核对的外部发送记录。结果仍保存在本机。'
+                    summary = self.runtime.delivery_summary(task_id)
+                    if summary:
+                        message = '；'.join(f"{row['channel_text']}：{row['status_text']}" for row in summary[-5:])
+                    else:
+                        message = '当前还没有可核对的外部发送记录。结果仍保存在本机。'
                 with self.store.session() as db:
                     self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
