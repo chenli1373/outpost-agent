@@ -34,7 +34,7 @@ def preview_server(directory, state, port):
         if path == '/activity':
             return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
                               for row in tasks],
-                    'pending': [{k: row.get(k) for k in ('task_id','type','missing','request_id','tool_record_id')}
+                    'pending': [{k: row.get(k) for k in ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query','need_content','side_effect')}
                                 for row in call('/runtime/todo')]}
         _, _, number, *version = path.split('/')
         if not any(row['id'] == int(number) for row in tasks):

@@ -418,6 +418,8 @@ async function activity(name) {
         const task = tasks.find(t=>t.id===item.id);
         element(list,'h3',task?.title || `任务 ${item.id}`);
         element(list,'p',item.missing || item.reason);
+        const request = item.tool ? `${item.tool}${item.query ? ` · 查询：${item.query}` : ''}${item.url ? ` · 地址：${item.url}` : ''}${item.need_content ? ' · 需要读取页面内容' : ''}` : item.side_effect ? '任务结果可能产生外部影响，请先核对记录。' : '';
+        if (request) element(list,'small',request);
         const decision = element(list,'div','','button-row');
         if (item.type==='runtime_web_approval' && item.request_id) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
         else if (item.type==='runtime_confirmation' && item.tool_record_id) { button(decision,'成功',()=>decisionAction(item,{kind:'confirmation',resolution:'succeeded'}),'primary'); button(decision,'失败',()=>decisionAction(item,{kind:'confirmation',resolution:'failed'}),'secondary'); }

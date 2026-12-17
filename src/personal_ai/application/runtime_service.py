@@ -2363,8 +2363,15 @@ class RuntimeService:
             raise StateConflict('无法预览已保存的文件，仍可查看交付记录') from error
 
     def pending_web_requests(self):
-        """仅列出仍在等待决定的请求编号。网址与查询内容留在原任务内。"""
-        return [{'task_id': task, 'request_id': request['id']} for task, request in self.approval_requests()]
+        """列出仍在等待决定的请求摘要，供用户核对授权范围。"""
+        result = []
+        for task, request in self.approval_requests():
+            item = {'task_id': task, 'request_id': request['id'], 'tool': request.get('tool')}
+            for key in ('url', 'urls', 'query', 'need_content'):
+                if key in request:
+                    item[key] = request[key]
+            result.append(item)
+        return result
 
     def background_write_approvals(self):
         return self.runtime.background_write_approvals()
