@@ -28,6 +28,16 @@ function button(parent, label, action, style='quiet-button') {
   node.onclick = action;
   return node;
 }
+function interactive(parent, action, className='') {
+  const node = element(parent, 'div', '', className);
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  node.onclick = action;
+  node.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
+  };
+  return node;
+}
 const sessions = live ? [{id:0,title:'日常对话', messages:[]}] : [
   {title:'整理调研报告', messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
     {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
@@ -477,7 +487,7 @@ async function activity(name) {
       const work = element(list,'div','','overview-list');
       if (!items.length) element(work,'p','当前没有正在进行的后台工作。');
       for (const task of items) {
-        const item=button(work,'',()=>detail(task),'overview-item');
+        const item=interactive(work,()=>detail(task),'overview-item');
         const dot=element(item,'span','','status-dot');
         if (task.status==='completed') dot.classList.add('done');
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
@@ -504,7 +514,7 @@ async function activity(name) {
       const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
       if (!items.length && !watches.length) element(activityList,'p','暂时没有可查看的活动。');
       for (const task of items) {
-        const item=button(activityList,'',()=>detail(task),'overview-item');
+        const item=interactive(activityList,()=>detail(task),'overview-item');
         const dot=element(item,'span','','status-dot');
         if (task.status==='completed') dot.classList.add('done');
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');

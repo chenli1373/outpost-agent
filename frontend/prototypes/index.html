@@ -150,7 +150,7 @@
     .overview-metric strong { display: block; font-size: 24px; line-height: 1.15; }
     .overview-metric span { display: block; color: var(--muted); font-size: 12px; margin-top: 5px; }
     .overview-list { display: grid; gap: 10px; margin: 0 0 20px; }
-    .overview-item { display: flex; align-items: flex-start; gap: 12px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); text-align: left; }
+    .overview-item { appearance: none; -webkit-appearance: none; display: flex; align-items: flex-start; gap: 12px; width: 100%; padding: 13px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); color: var(--text); text-align: left; cursor: pointer; }
     .overview-item:hover { border-color: color-mix(in srgb, var(--blue) 42%, var(--line)); }
     .overview-item .status-dot { flex: 0 0 auto; width: 9px; height: 9px; margin-top: 7px; border-radius: 50%; background: var(--blue); }
     .overview-item .status-dot.done { background: var(--green); }
