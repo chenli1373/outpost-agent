@@ -713,7 +713,7 @@ if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
   $('#delegate').title = '作为独立文字任务执行，不带聊天记录或附件';
-  sync();
+  sync().finally(()=>pollActivity());
   setInterval(pollActivity, 12000);
 }
 
