@@ -57,6 +57,7 @@ def preview_server(directory, state, port):
         model = task.get('model_selection') or {}
         return dict(status=task['status'], files=files, tokens=task.get('usage', {}).get('reported_tokens'),
                     steps=[{'title': row.get('title'), 'status': row.get('status')} for row in task['steps']],
+                    activity=task.get('activity', []),
                     service={'name': model.get('model') or model.get('alias') or '当前模型',
                              'version': model.get('model') or model.get('alias')},
                     sharing={'project_directory': task.get('project_directory'),

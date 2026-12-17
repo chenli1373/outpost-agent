@@ -3590,3 +3590,15 @@ def test_runtime_execution_updates_generic_step_progress(tmp_path):
         ('prepare', 'completed'), ('execute', 'completed'),
         ('persist', 'completed'), ('deliver', 'completed'),
     ]
+
+def test_activity_events_expose_only_user_safe_milestones(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    with store.store.session() as db:
+        db.execute('BEGIN IMMEDIATE')
+        store._event(db, task_id, session_id, 'task_started', {'secret': 'hidden'})
+        store._event(db, task_id, session_id, 'model_reasoning', {'secret': 'should not appear'})
+        store._event(db, task_id, session_id, 'artifact_written', {'artifact_id': 2})
+    events = store.activity_events(task_id)
+    assert [item['type'] for item in events] == ['task_created', 'task_started', 'artifact_written']
+    assert all('secret' not in item for item in events)

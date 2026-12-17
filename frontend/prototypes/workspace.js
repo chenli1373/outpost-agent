@@ -475,6 +475,15 @@ async function detail(task) {
       const perms = data.permissions || {};
       if (perms.capabilities?.length) element(service,'small',`已授权能力：${perms.capabilities.join('、')}`);
       else element(service,'small','本次没有额外工具授权');
+      if (data.activity?.length) {
+        const timeline = element(body,'details'); timeline.open = true;
+        element(timeline,'summary','活动记录');
+        for (const event of data.activity) {
+          const row = element(timeline,'p','', 'activity-line');
+          element(row,'strong',event.title); element(row,'span',` · ${event.outcome}`);
+          element(row,'small',event.created_at || '');
+        }
+      }
       const steps = element(body,'details');
       steps.hidden = !data.steps.length;
       steps.open = data.status==='running';

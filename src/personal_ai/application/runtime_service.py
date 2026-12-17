@@ -2622,6 +2622,7 @@ class RuntimeService:
         task = self.runtime.task(task_id)
         task['artifacts'] = self.runtime.artifacts(task_id)
         task['steps'] = self.runtime.task_steps(task_id)
+        task['activity'] = self.runtime.activity_events(task_id)
         task['resume_plan'] = self.runtime.resume_plan(task_id)
         task['delivery_attempts'] = self.runtime.deliveries(task_id)
         task['delivery_summary'] = self.runtime.delivery_summary(task_id)

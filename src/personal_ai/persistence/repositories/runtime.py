@@ -2278,6 +2278,29 @@ class RuntimeStore:
                     'candidates': candidates[:limit], 'needs': ['具体任务或文件名称'] if candidates else ['相关任务或文件'],
                     'reason': '存在多个可能对象，请选择后继续' if candidates else '没有找到可见对象'}
 
+    def activity_events(self, task_id, limit=80):
+        labels = {
+            'task_created': ('任务已创建', '已记录目标'),
+            'task_scheduled': ('任务已排队', '等待执行'),
+            'task_started': ('开始执行', '已启动运行'),
+            'artifact_written': ('保存结果', '已生成产物'),
+            'project_artifact_archived': ('整理结果', '已保存交付文件'),
+            'session_finished': ('执行结束', '等待核对结果'),
+            'desktop_reminder_queued': ('需要处理', '已加入待处理'),
+            'write_overwrite_rejected': ('写入被拒绝', '等待重新决定'),
+        }
+        with self.store.session() as db:
+            rows = db.execute(
+                'SELECT id,type,created_at FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT ?',
+                (task_id, limit)).fetchall()
+        result = []
+        for row in reversed(rows):
+            title, outcome = labels.get(row['type'], (None, None))
+            if title is not None:
+                result.append({'id': row['id'], 'type': row['type'], 'title': title,
+                               'outcome': outcome, 'created_at': row['created_at']})
+        return result
+
     def delivery_retry_candidates(self, task_id):
         summary = self.delivery_summary(task_id)
         return [item for item in summary
