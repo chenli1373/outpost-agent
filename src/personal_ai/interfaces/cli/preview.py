@@ -119,7 +119,7 @@ def preview_server(directory, state, port):
             if self.path == '/memory':
                 try:
                     result = call('/memories?status=confirmed')
-                    result = {'items': [{'id': item['id'], 'text': item['value'], 'kind': item['kind'],
+                    result = {'items': [{'id': item['id'], 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
                                          'scope': item['scope'], 'status': item['status'],
                                          'created_at': item.get('created_at'), 'updated_at': item.get('updated_at')}
                                         for item in result.get('items', [])]}
@@ -134,8 +134,12 @@ def preview_server(directory, state, port):
                         routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
                                   'disable': ('/memories/%d/disable' % memory_id, 'POST'),
                                   'delete': ('/memories/%d/delete' % memory_id, 'POST')}
-                        if operation not in routes: return self.send_error(400)
-                        result = call(routes[operation][0], 'POST', {})
+                        if operation == 'correct':
+                            result = call('/memories/%d' % memory_id, 'PUT', {
+                                'key': body['key'], 'text': body['text'], 'scope': body['scope'], 'kind': body['kind']})
+                        else:
+                            if operation not in routes: return self.send_error(400)
+                            result = call(routes[operation][0], 'POST', {})
                     else:
                         task_id = int(body['task_id']); kind = body['kind']
                         if kind == 'web':

@@ -550,16 +550,21 @@ async function memoryPage() {
     if(!data.items.length) element(box,'p','还没有已确认的长期记忆。');
     for (const item of data.items) {
       const card=element(box,'section','','detail-card');
-      element(card,'strong',item.text); element(card,'small',`${item.kind} · ${item.scope==='global'?'全局':'限定范围'}`);
+      const title=element(card,'strong',item.text); element(card,'small',`${item.kind} · ${item.scope==='global'?'全局':'限定范围'}`);
+      const editor=element(card,'div','','memory-editor'); editor.hidden=true;
+      const input=element(editor,'input'); input.value=item.text; input.setAttribute('aria-label','修改记忆内容');
+      button(editor,'保存修改',()=>memoryAction(item.id,'correct',card,{...item,text:input.value}),'primary');
+      button(editor,'取消',()=>editor.hidden=true,'quiet-button');
       const actions=element(card,'div','','button-row');
+      button(actions,'修改',()=>{editor.hidden=false;input.focus();input.select()},'secondary');
       button(actions,'暂停使用',()=>memoryAction(item.id,'disable',card),'secondary');
       button(actions,'删除',()=>memoryAction(item.id,'delete',card),'quiet-button');
     }
   } catch {box.textContent='暂时无法读取记忆。';button(box,'重新读取',()=>show('长期记忆'))}
 }
-async function memoryAction(id,operation,card) {
+async function memoryAction(id,operation,card,extra={}) {
   if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
-  try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
+  try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation,...extra})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
   catch {element(card,'p','状态待核实，请重新打开长期记忆查看。')}
 }
 
