@@ -137,6 +137,9 @@ def preview_server(directory, state, port):
                         elif kind == 'write':
                             path = f'/runtime/tasks/{task_id}/approve-write/{int(body["tool_record_id"])}'
                             payload = None
+                        elif kind in ('pause', 'resume', 'cancel', 'retry'):
+                            path = f'/runtime/tasks/{task_id}/{kind}'
+                            payload = None
                         else: return self.send_error(400)
                         result = call(path, 'POST', payload)
                 except (OSError, KeyError, TypeError, ValueError):

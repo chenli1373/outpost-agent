@@ -19,5 +19,7 @@ def test_preview_decisions_keep_runtime_routes_separate(tmp_path, monkeypatch):
             assert send({'kind':'web','task_id':4,'request_id':'a'*32,'approved':True})==200
             assert send({'kind':'confirmation','task_id':5,'tool_record_id':7,'resolution':'failed'})==200
             assert send({'kind':'write','task_id':6,'tool_record_id':8})==200
+            assert send({'kind':'pause','task_id':7})==200
+            assert send({'kind':'retry','task_id':8})==200
         finally:server.shutdown();t.join()
-    assert [c[0] for c in calls]==['/runtime/tasks/4/web-approval','/runtime/tasks/5/resolve','/runtime/tasks/6/approve-write/8']
+    assert [c[0] for c in calls]==['/runtime/tasks/4/web-approval','/runtime/tasks/5/resolve','/runtime/tasks/6/approve-write/8','/runtime/tasks/7/pause','/runtime/tasks/8/retry']

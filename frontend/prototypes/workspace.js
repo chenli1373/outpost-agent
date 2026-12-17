@@ -443,6 +443,11 @@ async function detail(task) {
   button(header,'‹ 返回列表',()=>show(back)).focus();
   button(header,'关闭',()=>show(''));
   element(panel,'h3',task.title);
+  const controls = element(panel,'div','','button-row');
+  if (task.status==='running') button(controls,'暂停',()=>lifecycle(task,'pause'),'secondary');
+  if (task.status==='paused') button(controls,'继续',()=>lifecycle(task,'resume'),'primary');
+  if (['running','paused','scheduled','pending'].includes(task.status)) button(controls,'停止任务',()=>lifecycle(task,'cancel'),'quiet-button');
+  if (['failed','interrupted'].includes(task.status)) button(controls,'重新执行',()=>lifecycle(task,'retry'),'primary');
   const status = element(panel,'p','正在核对进度…');
   status.setAttribute('role','status');
   const body = element(panel,'section');
@@ -545,4 +550,11 @@ async function decisionAction(item, extra) {
   const buttons=panel.querySelectorAll('button'); buttons.forEach(b=>b.disabled=true);
   try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({...extra,task_id:item.task_id,request_id:item.request_id,tool_record_id:item.tool_record_id})}); if(!r.ok) throw Error(); $('#notice').textContent='已提交，正在重新核对状态。'; show('待我处理'); }
   catch { $('#notice').textContent='这项处理状态待核实，请重新打开「待我处理」。'; buttons.forEach(b=>b.disabled=false); }
+}
+
+async function lifecycle(task,kind) {
+  const text=kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
+  if (!confirm(text)) return;
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('后台任务'); }
+  catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
 }
