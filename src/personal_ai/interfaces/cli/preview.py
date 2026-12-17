@@ -101,6 +101,8 @@ def preview_server(directory, state, port):
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
             elif self.path == '/settings':
                 self.chat(None)
+            elif self.path == '/proactive':
+                self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
@@ -109,10 +111,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read'):
                 self.chat(None)
                 return
             try:
@@ -129,6 +131,16 @@ def preview_server(directory, state, port):
         def chat(self, data):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if self.path == '/proactive':
+                try:
+                    state = call('/proactive-chat/session')
+                    session_id = state.get('id')
+                    messages = call(f'/proactive-chat/session/{session_id}')['messages'] if session_id else []
+                    return self.reply(json.dumps({'session': state, 'messages': [
+                        {'id': m['id'], 'role': m['role'], 'content': m['content'], 'created_at': m.get('created_at')}
+                        for m in messages if m.get('role') in ('user', 'assistant')] }).encode())
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
             if self.path == '/settings':
                 try:
                     result = call('/proactive-chat')
@@ -149,6 +161,13 @@ def preview_server(directory, state, port):
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/proactive-read':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/proactive-chat/session/{int(body['session_id'])}/read/{int(body['through'])}", 'PUT')
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
             if self.path == '/settings/action':
                 try:
