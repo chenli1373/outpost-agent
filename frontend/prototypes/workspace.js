@@ -458,6 +458,12 @@ async function detail(task) {
       if (!body.isConnected) return;
       status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
       body.replaceChildren();
+      if (data.issue) {
+        const issue = element(body,'section','','detail-card');
+        element(issue,'strong',data.status==='completed'?'需要核对结果':'发生了需要处理的情况');
+        element(issue,'p',data.issue);
+        if (data.status==='completed') element(issue,'small','任务结果保留在产物和交付记录中，请以记录为准。');
+      }
       const service = element(body,'section','','detail-card');
       element(service,'strong','本次执行');
       element(service,'p',`${data.service?.name || '当前模型'}${data.service?.version ? ` · ${data.service.version}` : ''}`);

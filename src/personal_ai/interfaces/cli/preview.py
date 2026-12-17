@@ -63,7 +63,9 @@ def preview_server(directory, state, port):
                              'shared_inputs': bool(task.get('shared_inputs')),
                              'references': task.get('references', []) if isinstance(task.get('references'), list) else []},
                     permissions={'state': (task.get('permission') or {}).get('state'),
-                                 'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))})
+                                 'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))},
+                    issue=task.get('document_error') or task.get('recovery_block_message') or
+                          ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
 
     class Preview(BaseHTTPRequestHandler):
         def log_message(self, *_):
