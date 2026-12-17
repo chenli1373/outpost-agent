@@ -28,6 +28,12 @@ function button(parent, label, action, style='quiet-button') {
   node.onclick = action;
   return node;
 }
+function shortTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
+}
 function interactive(parent, action, className='') {
   const node = element(parent, 'div', '', className);
   node.tabIndex = 0;
@@ -499,7 +505,7 @@ async function activity(name) {
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
         if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
         const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果');
+        element(copy,'small',task.has_artifacts ? '已有结果可查看' : '正在等待结果'); if (task.updated_at) element(copy,'small',`最近更新 · ${shortTime(task.updated_at)}`);
       }
       if (watches.length) {
         element(list,'h3','项目跟进');
@@ -526,7 +532,7 @@ async function activity(name) {
         if (['pending','scheduled','paused','blocked'].includes(task.status)) dot.classList.add('waiting');
         if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
         const copy=element(item,'span'); element(copy,'strong',task.title); element(copy,'span',states[task.status] || '状态待核实');
-        element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物');
+        element(copy,'small',task.has_artifacts ? '有产物记录' : '尚未生成产物'); if (task.updated_at) element(copy,'small',`发生时间 · ${shortTime(task.updated_at)}`);
       }
       for (const watch of watches) {
         const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');

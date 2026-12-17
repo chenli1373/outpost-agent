@@ -4080,7 +4080,8 @@ class RuntimeStore:
             for task_id in recovery_ids:
                 pending.setdefault(str(task_id), 'recover')
             return [dict(row) for row in db.execute('''
-                SELECT t.id, t.status, coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+                SELECT t.id, t.status, t.created_at, t.updated_at,
+                       coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
                        coalesce(p.value, CASE WHEN t.status='completed' AND EXISTS (
                            SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                                AND json_extract(e.detail, '$.fork')=1

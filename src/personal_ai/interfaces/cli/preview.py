@@ -44,7 +44,7 @@ def preview_server(directory, state, port):
             pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
                               'need_content','side_effect','otherwise','reason','scope','capability',
                               'capabilities','expires_at','artifact_id','channel','state')
-            return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
+            return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'created_at', 'updated_at', 'has_artifacts')}
                               for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
                                 for row in call('/runtime/todo')],
