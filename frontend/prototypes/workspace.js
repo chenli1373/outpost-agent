@@ -417,7 +417,11 @@ async function activity(name) {
       for (const item of pending) {
         const task = tasks.find(t=>t.id===item.id);
         element(list,'h3',task?.title || `任务 ${item.id}`);
-        element(list,'p',item.reason);
+        element(list,'p',item.missing || item.reason);
+        const decision = element(list,'div','','button-row');
+        if (item.type==='runtime_web_approval' && item.request_id) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
+        else if (item.type==='runtime_confirmation' && item.tool_record_id) { button(decision,'成功',()=>decisionAction(item,{kind:'confirmation',resolution:'succeeded'}),'primary'); button(decision,'失败',()=>decisionAction(item,{kind:'confirmation',resolution:'failed'}),'secondary'); }
+        else if (item.type==='runtime_write_approval' && item.tool_record_id) button(decision,'允许覆盖',()=>decisionAction(item,{kind:'write'}),'primary');
         if (task) button(list,'查看任务',()=>detail(task));
       }
       if (pending.length) element(list,'p','此处只显示请求，请在原任务中核对和处理权限。');
@@ -535,4 +539,10 @@ async function memoryAction(id,operation,card) {
   if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
   try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
   catch {element(card,'p','状态待核实，请重新打开长期记忆查看。')}
+}
+
+async function decisionAction(item, extra) {
+  const buttons=panel.querySelectorAll('button'); buttons.forEach(b=>b.disabled=true);
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({...extra,task_id:item.task_id,request_id:item.request_id,tool_record_id:item.tool_record_id})}); if(!r.ok) throw Error(); $('#notice').textContent='已提交，正在重新核对状态。'; show('待我处理'); }
+  catch { $('#notice').textContent='这项处理状态待核实，请重新打开「待我处理」。'; buttons.forEach(b=>b.disabled=false); }
 }

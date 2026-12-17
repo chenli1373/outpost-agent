@@ -34,7 +34,7 @@ def preview_server(directory, state, port):
         if path == '/activity':
             return {'tasks': [{k: row.get(k) for k in ('id', 'title', 'status', 'has_artifacts')}
                               for row in tasks],
-                    'pending': [{'id': row.get('task_id'), 'reason': row['missing']}
+                    'pending': [{k: row.get(k) for k in ('task_id','type','missing','request_id','tool_record_id')}
                                 for row in call('/runtime/todo')]}
         _, _, number, *version = path.split('/')
         if not any(row['id'] == int(number) for row in tasks):
@@ -86,10 +86,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path == '/memory/action':
+            if self.path in ('/memory/action', '/decision'):
                 self.chat(None)
                 return
             try:
@@ -116,15 +116,29 @@ def preview_server(directory, state, port):
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
                 return self.reply(json.dumps(result).encode())
-            if self.path == '/memory/action':
+            if self.path in ('/memory/action', '/decision'):
                 try:
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                    memory_id = int(body['id']); operation = body['operation']
-                    routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
-                              'disable': ('/memories/%d/disable' % memory_id, 'POST'),
-                              'delete': ('/memories/%d/delete' % memory_id, 'POST')}
-                    if operation not in routes: return self.send_error(400)
-                    result = call(routes[operation][0], 'POST', {})
+                    if self.path == '/memory/action':
+                        memory_id = int(body['id']); operation = body['operation']
+                        routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
+                                  'disable': ('/memories/%d/disable' % memory_id, 'POST'),
+                                  'delete': ('/memories/%d/delete' % memory_id, 'POST')}
+                        if operation not in routes: return self.send_error(400)
+                        result = call(routes[operation][0], 'POST', {})
+                    else:
+                        task_id = int(body['task_id']); kind = body['kind']
+                        if kind == 'web':
+                            path = f'/runtime/tasks/{task_id}/web-approval'
+                            payload = {'request_id': body['request_id'], 'approved': bool(body['approved']), 'once': True}
+                        elif kind == 'confirmation':
+                            path = f'/runtime/tasks/{task_id}/resolve'
+                            payload = {'resolution': body['resolution'], 'tool_record_id': body['tool_record_id']}
+                        elif kind == 'write':
+                            path = f'/runtime/tasks/{task_id}/approve-write/{int(body["tool_record_id"])}'
+                            payload = None
+                        else: return self.send_error(400)
+                        result = call(path, 'POST', payload)
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
