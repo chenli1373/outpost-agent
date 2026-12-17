@@ -5156,6 +5156,24 @@ def test_delivery_summary_endpoint(tmp_path):
         assert result.json() == []
 
 
+def test_task_steps_and_resume_plan_endpoints(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, _ = runtime.create_submission('目标', '问题', system_messages=lambda _: ())
+    runtime.register_task_steps(task_id, ['收集材料', '生成结果'])
+    runtime.start_task_step(task_id, '收集材料')
+    service = RuntimeService(runtime, lambda: None)
+    app = create_app(tmp_path, inbox, 'token', runtime_service=service)
+    with TestClient(app, headers={'Authorization': 'Bearer token'}) as client:
+        steps = client.get(f'/runtime/tasks/{task_id}/steps')
+        plan = client.get(f'/runtime/tasks/{task_id}/resume-plan')
+        assert steps.status_code == 200 and len(steps.json()) == 2
+        assert plan.status_code == 200 and plan.json()['next_step']['step_key'] == '收集材料'
+        status = client.get(f'/runtime/tasks/{task_id}')
+        assert status.status_code == 200 and status.json()['resume_plan']['total_count'] == 2
+
+
 def test_delivery_retry_endpoint_only_returns_safe_candidates(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()

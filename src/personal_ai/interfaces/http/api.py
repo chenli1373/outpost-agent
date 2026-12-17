@@ -2376,9 +2376,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'approve_write': '等待确认写入',
                             'authorize_tool': '等待授权工具操作',
                         }.get(action, '需要核对任务状态')
+                        plan = task.get('resume_plan') or {}
+                        next_step = plan.get('next_step') or {}
+                        progress = ''
+                        if plan.get('total_count'):
+                            progress = f"已完成 {plan.get('completed_count', 0)}/{plan.get('total_count')} 步"
+                        step_hint = next_step.get('title') if next_step else ''
+                        detail = ' · '.join(item for item in (progress, f"下一步：{step_hint}" if step_hint else '') if item)
                         items.append({'kind': '后台任务', 'id': task.get('id'), 'status': action or 'recovered',
-                                      'title': title, 'message': hint,
-                                      'suggestion': f"打开任务 #{task.get('id')} 查看详情"})
+                                      'title': title, 'message': '；'.join(filter(None, (hint, detail))),
+                                      'suggestion': f"打开任务 #{task.get('id')} 查看详情，确认后再继续"})
         except Exception:
             items.append({'kind': '后台任务', 'status': 'unknown', 'title': '后台任务',
                           'message': '任务状态暂时无法核对', 'suggestion': '稍后再查'})

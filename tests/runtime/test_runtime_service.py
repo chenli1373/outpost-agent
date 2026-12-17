@@ -3531,3 +3531,62 @@ def test_delivery_retry_candidates_require_ready_artifact_and_permission(tmp_pat
                           status='failed', retry_allowed=True)
     candidates = store.delivery_retry_candidates(task_id)
     assert [item['artifact_id'] for item in candidates] == [ready['id']]
+
+
+def test_task_step_registration_is_idempotent_and_interruption_is_resumable(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, _ = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    first = store.register_task_steps(task_id, [
+        {'step_key': 'collect', 'title': '收集材料'},
+        {'step_key': 'compose', 'title': '生成结果'},
+        {'step_key': 'deliver', 'title': '交付结果'},
+    ], data_version='v1')
+    again = store.register_task_steps(task_id, ['collect', 'compose', 'deliver'], data_version='v1')
+    assert [row['id'] for row in first] == [row['id'] for row in again]
+    store.start_task_step(task_id, 'collect')
+    assert store.recover_interrupted_steps(task_id) == 1
+    plan = store.resume_plan(task_id)
+    assert plan['status'] == 'resume_step'
+    assert plan['next_step']['step_key'] == 'collect'
+    assert plan['next_step']['failure_category'] == 'interrupted'
+
+
+def test_task_step_invalidation_rebuilds_from_changed_input(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    store.register_task_steps(task_id, ['collect', 'compose', 'deliver'], data_version='v1')
+    store.start_task_step(task_id, 'collect', data_version='v1')
+    store.complete_task_step(task_id, 'collect', data_version='v1')
+    store.start_task_step(task_id, 'compose', data_version='v1')
+    store.complete_task_step(task_id, 'compose', data_version='v1')
+    changed = store.invalidate_task_steps(task_id, 'collect', data_version='v2')
+    assert changed == 3
+    plan = store.resume_plan(task_id)
+    assert plan['status'] == 'rebuild_from_step'
+    assert plan['next_step']['step_key'] == 'collect'
+    assert all(row['status'] == 'superseded' for row in store.task_steps(task_id)[0:2])
+
+
+def test_registering_existing_steps_does_not_reset_completed_state(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, _ = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    store.register_task_steps(task_id, ['collect', 'compose'])
+    store.start_task_step(task_id, 'collect')
+    store.complete_task_step(task_id, 'collect')
+    store.register_task_steps(task_id, ['collect', 'compose'])
+    assert store.task_steps(task_id)[0]['status'] == 'completed'
+
+
+def test_runtime_execution_updates_generic_step_progress(tmp_path):
+    async def run():
+        runtime = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+        service = RuntimeService(runtime, ImmediateAdapter)
+        handle = await service.submit('执行一个简单任务')
+        result = await service.wait(handle.task_id)
+        return result, runtime.task_steps(handle.task_id)
+    result, steps = asyncio.run(run())
+    assert result.status == 'completed'
+    assert [(step['step_key'], step['status']) for step in steps] == [
+        ('prepare', 'completed'), ('execute', 'completed'),
+        ('persist', 'completed'), ('deliver', 'completed'),
+    ]

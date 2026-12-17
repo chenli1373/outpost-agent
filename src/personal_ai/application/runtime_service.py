@@ -383,6 +383,7 @@ class RuntimeService:
                              | ({'rules_digest': skill['acceptance_rules']['digest']} if skill.get('acceptance_rules') else {}))
                             if skill_scope == 'installed' and skill_trial is None else None,
         )
+        self._initialize_task_steps(task_id, session_id)
         if (smart_office and render_installed_skill and skill_trial is None and not start_paused
                 and not discovery_submission and not bound_root and resource_root is not None
                 and broker.effective_state == 'authorized' and broker.capabilities == {'document.read'}
@@ -753,6 +754,49 @@ class RuntimeService:
             entries.append((str(path), preview))
         return prompt + '\n'.join(lines), updated, entries
 
+    def _initialize_task_steps(self, task_id, session_id):
+        """为每个 Runtime 任务建立通用阶段，业务可以追加更细的步骤。"""
+        try:
+            attempt_id = self.runtime.latest_session(task_id)['attempt_id']
+            self.runtime.register_task_steps(task_id, [
+                {'step_key': 'prepare', 'title': '准备输入和权限'},
+                {'step_key': 'execute', 'title': '执行任务'},
+                {'step_key': 'persist', 'title': '保存结果'},
+                {'step_key': 'deliver', 'title': '交付结果'},
+            ], attempt_id=attempt_id)
+        except (KeyError, OSError, StateConflict, ValueError):
+            # 步骤账本不能阻断已有任务，缺失时由任务详情明确显示无检查点。
+            return
+
+    def _update_execution_step(self, task_id, session_id, status, *, failure=None):
+        try:
+            attempt_id = self.runtime.latest_session(task_id)['attempt_id']
+            if status == 'running':
+                self.runtime.complete_task_step(task_id, 'prepare', attempt_id=attempt_id)
+                return self.runtime.start_task_step(task_id, 'execute', attempt_id=attempt_id)
+            if status == 'completed':
+                self.runtime.complete_task_step(task_id, 'execute', attempt_id=attempt_id)
+                self.runtime.start_task_step(task_id, 'persist', attempt_id=attempt_id)
+                self.runtime.complete_task_step(task_id, 'persist', attempt_id=attempt_id)
+                deliveries = self.runtime.delivery_summary(task_id)
+                if any(item['status'] in {'pending', 'sending'} for item in deliveries):
+                    self.runtime.start_task_step(task_id, 'deliver', attempt_id=attempt_id)
+                elif any(item['status'] == 'unknown' for item in deliveries):
+                    self.runtime.fail_task_step(task_id, 'deliver', attempt_id=attempt_id,
+                                                failure_category='delivery_unknown',
+                                                failure_detail='暂时无法确认是否送达',
+                                                next_action='wait_for_user_confirmation')
+                else:
+                    self.runtime.start_task_step(task_id, 'deliver', attempt_id=attempt_id)
+                    self.runtime.complete_task_step(task_id, 'deliver', attempt_id=attempt_id)
+                return
+            return self.runtime.fail_task_step(task_id, 'execute', attempt_id=attempt_id,
+                                               failure_category=failure or status,
+                                               failure_detail=failure or status,
+                                               next_action='resume_step')
+        except (KeyError, OSError, StateConflict, ValueError):
+            return
+
     def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False, upload=None):
         if ordered_input:
             self._ordered_input_tasks.add(task_id)
@@ -773,6 +817,11 @@ class RuntimeService:
         self._require_non_calendar(task_id)
         if task_id in self._jobs:
             return False
+        # 服务重启后，把未完成的业务步骤转成可解释的恢复点，避免继续执行时
+        # 把“仍在运行”误认为已完成，也避免从头生成已经保存的产物。
+        session = self.runtime.latest_session(task_id)
+        if session:
+            self.runtime.recover_interrupted_steps(task_id, attempt_id=session.get('attempt_id'))
         plan = self.recovery.prepare(task_id)
         if plan is None:
             return False
@@ -1018,6 +1067,7 @@ class RuntimeService:
             gateway = self.gateway_factory() if self.gateway_factory and not existing_material_only else None
             permission = self._permissions.get(task_id)
             task = self.runtime.task(task_id)
+            self._update_execution_step(task_id, session_id, 'running')
             policy = None if existing_material_only else await self._task_policy(task, permission, session_id=session_id)
             grant = self.runtime.office_grants.get(task_id)
             if grant and (not policy or not policy.office_skill or policy.skill_root.name != grant.digest
@@ -1154,6 +1204,7 @@ class RuntimeService:
             if status in ('running', 'paused'):
                 status = cancel_status
                 self.runtime.finish(task_id, session_id, status, reason=cancel_reason)
+            self._update_execution_step(task_id, session_id, 'failed', failure=cancel_reason)
             await emit_observation(
                 self.hooks, self.runtime, task_id, session_id, 'task_finished',
                 status=status, reason={'awaiting_user': 'tool_result_missing', 'completed': 'model_stop'}.get(status, cancel_reason),
@@ -1166,10 +1217,15 @@ class RuntimeService:
                 self.runtime.finish(task_id, session_id, 'failed', reason=reason)
             else:
                 reason = getattr(error, 'reason', type(error).__name__)
+            self._update_execution_step(task_id, session_id, 'failed', failure=reason)
             await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
                                   status='failed', reason=reason)
             raise
         else:
+            if result.status == 'completed':
+                self._update_execution_step(task_id, session_id, 'completed')
+            elif result.status not in {'awaiting_user', 'blocked'}:
+                self._update_execution_step(task_id, session_id, 'failed', failure=result.reason or result.status)
             if result.status == 'completed' or result.reason == 'unattended_permission_blocked':
                 bound = self.runtime.project_directory(task_id)
                 if bound or self.inbox_archive is not None:
@@ -2321,7 +2377,15 @@ class RuntimeService:
                 if item['task_id'] not in self._jobs]
 
     def background_tasks(self):
-        return self.runtime.background_tasks(recovery_ids=[item['task_id'] for item in self.background_recoveries()])
+        tasks = self.runtime.background_tasks(recovery_ids=[item['task_id'] for item in self.background_recoveries()])
+        for item in tasks:
+            try:
+                plan = self.runtime.resume_plan(item['id'])
+            except (KeyError, OSError, ValueError):
+                plan = None
+            if plan is not None:
+                item['resume_plan'] = plan
+        return tasks
 
     def interactive_sessions(self, *, project_digests=None, name=None, title_contains=None,
                              worktree_digests=(), branch_digest=None, picker=False, archived=False):

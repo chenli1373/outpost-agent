@@ -1827,6 +1827,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         fields.append(('下一步', '网页读取已中断，可输入「继续」'))
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('恢复提示', reason))
+                    plan = snapshot.get('resume_plan') or {}
+                    if plan.get('total_count'):
+                        fields.append(('执行进度', f"{plan.get('completed_count', 0)}/{plan['total_count']} 步"))
+                    if step := plan.get('next_step'):
+                        action = {'resume_step': '继续执行', 'rebuild_from_step': '从这里重建',
+                                  'wait_for_user_confirmation': '等待确认', 'retry_after_review': '核对后重试'}.get(
+                                      plan.get('status'), plan.get('status', '待处理'))
+                        fields.append(('恢复位置', f"{step.get('title', step.get('step_key', '未命名步骤'))} · {action}"))
                     fields.extend((message, None) for message in runtime_status_guidance(snapshot))
                 try:
                     background = call_api('/runtime/background')

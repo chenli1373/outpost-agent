@@ -1745,7 +1745,7 @@ class WeChatConnector:
                     target=row.get('chat_id') or 'legacy',
                     idempotency_key=f"legacy-wechat-report:{row['artifact_id']}", status=status,
                     retry_allowed=status in {'failed', 'unknown'})
-        return len(legacy)
+        return len(records)
 
     def typing_input(self, generation):
         awaiting = {request['task_id'] for request in self.service.pending_web_requests()}
