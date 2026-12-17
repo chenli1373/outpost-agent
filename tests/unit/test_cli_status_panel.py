@@ -95,7 +95,7 @@ def test_storage_tab_from_overview(monkeypatch):
     from personal_ai.interfaces.cli.memory import storage_fields
     composer = Composer()
     frames = []
-    keys = iter(('left','escape'))
+    keys = iter(('right', 'right', 'right', 'right', 'right', 'escape'))
     monkeypatch.setattr(composer,'active',nullcontext)
     monkeypatch.setattr(composer,'size',lambda:terminal_size((86,24)))
     monkeypatch.setattr(composer,'key',lambda _:next(keys))
@@ -107,6 +107,22 @@ def test_storage_tab_from_overview(monkeypatch):
     show_status_panel(composer,load)
     frame=''.join(row.plain for row in frames[-1])
     assert 'Storage' in frame and '磁盘可用' in frame and '暂无成功记录' in frame
+
+
+def test_activity_tab_is_available_without_a_parallel_store(monkeypatch):
+    from personal_ai.interfaces.cli.status_panel import ACTIVITY_TAB
+    composer = Composer()
+    frames = []
+    keys = iter(('right',) * ACTIVITY_TAB + ('escape',))
+    monkeypatch.setattr(composer, 'active', nullcontext)
+    monkeypatch.setattr(composer, 'size', lambda: terminal_size((90, 24)))
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    monkeypatch.setattr(composer, 'draw_bottom', lambda _, lines: frames.append(lines))
+    def load(tab):
+        return [(None, '当前工作', '处理中')] if tab == ACTIVITY_TAB else [(None, '首页', None)]
+    show_status_panel(composer, load)
+    frame = ''.join(row.plain for row in frames[-1])
+    assert 'Activity' in frame and '当前工作' in frame and '处理中' in frame
 
 
 def test_rsi_panel_keeps_selection_after_detail(monkeypatch):

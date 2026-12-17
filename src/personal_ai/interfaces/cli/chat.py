@@ -43,7 +43,7 @@ from .memory import show_project_learning, choose_practice, format_memories, man
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
-from .status_panel import PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
+from .status_panel import ACTIVITY_TAB, PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
@@ -1844,6 +1844,37 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     recovery = call_api('/runtime/background/recovery')
                     if recovery.get('count'):
                         fields.append(('待处理事项', recovery.get('summary', '有事项需要核对')))
+                except _LOOKUP_ERRORS:
+                    fields.append(('后台服务', '暂时无法查询'))
+            elif tab == ACTIVITY_TAB:
+                # Activity is a concise user-facing view over existing runtime evidence.
+                # It deliberately avoids a parallel activity store or business-specific labels.
+                if task is not None:
+                    state = snapshot.get('status')
+                    action = _TASK_ACTIONS.get(snapshot.get('pending_action'))
+                    phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
+                        action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
+                    fields.append(('当前工作', phase))
+                    if action:
+                        fields.append(('下一步', action[1]))
+                    plan = snapshot.get('resume_plan') or {}
+                    if plan.get('total_count'):
+                        fields.append(('执行进度', f"{plan.get('completed_count', 0)}/{plan['total_count']} 步"))
+                    if reason := snapshot.get('recovery_block_message'):
+                        fields.append(('需要核对', reason))
+                    if snapshot.get('interrupted_web_resume_available'):
+                        fields.append(('需要核对', '网页读取已中断，可输入“继续”'))
+                try:
+                    background = call_api('/runtime/background')
+                    fields.append(('后台服务', background.get('summary', '未知')))
+                    attention = background.get('attention') or ()
+                    if attention:
+                        fields.append(('后台变化', '、'.join(row.get('name', '后台任务') for row in attention)))
+                    recovery = call_api('/runtime/background/recovery')
+                    if recovery.get('count'):
+                        fields.append(('待我处理', recovery.get('summary', '有事项需要核对')))
+                    elif not fields:
+                        fields.append(('当前活动', '没有需要处理的变化'))
                 except _LOOKUP_ERRORS:
                     fields.append(('后台服务', '暂时无法查询'))
             elif tab == STORAGE_TAB:
