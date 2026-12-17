@@ -1864,6 +1864,30 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         fields.append(('需要核对', reason))
                     if snapshot.get('interrupted_web_resume_available'):
                         fields.append(('需要核对', '网页读取已中断，可输入“继续”'))
+                    artifacts = snapshot.get('artifacts') or ()
+                    if artifacts:
+                        status_labels = {
+                            'building': '正在生成', 'ready': '已生成', 'accepted': '已接受',
+                            'superseded': '已被新版本替代', 'failed': '生成失败',
+                        }
+                        recent = []
+                        for item in reversed(artifacts[-3:]):
+                            label = item.get('format') or item.get('kind') or '结果'
+                            version = item.get('version')
+                            if version is not None:
+                                label += f' · 第 {version} 版'
+                            label += ' · ' + status_labels.get(item.get('status'), '状态待核实')
+                            if location := (item.get('archive_path') or item.get('file_path')):
+                                label += ' · ' + Path(location).name
+                            recent.append(label)
+                        fields.append(('最近结果', '；'.join(recent)))
+                    deliveries = snapshot.get('delivery_summary') or ()
+                    if deliveries:
+                        delivery_text = []
+                        for item in deliveries[-3:]:
+                            channel = item.get('channel_text') or item.get('channel') or '外部渠道'
+                            delivery_text.append(f"{channel}：{item.get('status_text', '状态待核实')}")
+                        fields.append(('发送状态', '；'.join(delivery_text)))
                 try:
                     background = call_api('/runtime/background')
                     fields.append(('后台服务', background.get('summary', '未知')))
