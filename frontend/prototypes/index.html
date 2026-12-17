@@ -208,9 +208,13 @@
     }));
     document.getElementById('approveButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title" style="color:var(--green)">✓ 已提交授权</div><p>网页读取请求已交给后端核对，完成前不会显示为已读取。</p>'; showToast('授权已提交，等待后端确认'); });
     document.getElementById('rejectButton').addEventListener('click', (event) => { event.currentTarget.closest('.approval').innerHTML = '<div class="approval-title">已暂不允许</div><p>当前任务会保留在本机，网页读取没有发生。</p>'; showToast('已拒绝本次网页读取'); });
-    document.getElementById('sendButton').addEventListener('click', () => { const input = document.querySelector('textarea'); if (input.value.trim()) { showToast('消息已提交，后端状态确认后会更新这里'); input.value = ''; } else { input.focus(); showToast('先输入问题或任务'); } });
+    const submitMessage = () => { const input = document.querySelector('textarea'); if (input.value.trim()) { showToast('消息已提交，后端状态确认后会更新这里'); input.value = ''; } else { input.focus(); showToast('先输入问题或任务'); } };
+    document.getElementById('sendButton').addEventListener('click', submitMessage);
+    document.querySelector('textarea').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submitMessage(); } });
+    document.querySelectorAll('.side-item').forEach(button => button.addEventListener('click', () => { document.querySelectorAll('.side-item').forEach(item => item.classList.toggle('active', item === button)); showToast(`已打开${button.textContent.replace(/[0-9]/g, '').trim()}`); }));
+    document.querySelectorAll('.palette-option').forEach(option => option.addEventListener('click', () => { showToast(`已选择${option.querySelector('span').textContent}`); closePalette(); }));
     document.getElementById('openArtifact').addEventListener('click', () => showToast('产物预览已打开 · 本原型使用合成内容'));
-    const openPalette = () => { palette.classList.remove('hidden'); paletteInput.focus(); };
+    const openPalette = () => { palette.classList.remove('hidden'); paletteInput.value = ''; paletteInput.focus(); };
     const closePalette = () => palette.classList.add('hidden');
     document.getElementById('searchButton').addEventListener('click', openPalette);
     document.getElementById('helpButton').addEventListener('click', () => showToast('可用方向键、Enter 和 Esc 操作'));
