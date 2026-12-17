@@ -58,6 +58,7 @@ let busy = false;
 let model = '';
 let returnTo = null;
 let livePendingCount = 0;
+let proactiveUnread = false;
 let activityFingerprint = null;
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
@@ -76,6 +77,7 @@ function navigate() {
     const item = button($('nav'),name,()=>show(name),'side-item');
     if (opened === name) item.classList.add('active');
     if (name === '待我处理' && ((!live && !decision) || (live && livePendingCount))) element(item,'span',live ? String(livePendingCount) : '1','badge');
+    if (name === '主动消息' && live && proactiveUnread) element(item,'span','新','badge');
   }
   sessions.forEach(session=>{
     const item = button($('#sessions'),session.title,()=>switchSession(session),'project-row');
@@ -433,13 +435,23 @@ async function pollActivity() {
   if (!live || busy) return;
   try {
     const data = await readActivity('');
+    let unreadChanged = false;
+    try {
+      const settings = await fetch('/settings',{headers:{'X-Preview':key}});
+      if (settings.ok) {
+        const state = await settings.json();
+        const unread = Boolean(state.unread);
+        unreadChanged = unread !== proactiveUnread;
+        proactiveUnread = unread;
+      }
+    } catch { /* 主动消息状态失败时保留上一次可信状态 */ }
     const fingerprint = activityFingerprintOf(data);
     const pending = data.pending?.length || 0;
     if (activityFingerprint !== null && fingerprint !== activityFingerprint) {
       $('#notice').textContent = pending ? `有新的后台变化，其中 ${pending} 项需要你处理。` : '后台有新的状态变化，打开「后台任务」查看。';
     }
     activityFingerprint = fingerprint;
-    if (livePendingCount !== pending) {
+    if (livePendingCount !== pending || unreadChanged) {
       livePendingCount = pending;
       navigate();
     }
@@ -747,7 +759,7 @@ async function lifecycle(task,kind) {
 
 async function settingsPage() {
   const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
-  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); box.replaceChildren();
+  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动提醒只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
     const status=element(box,'section','','detail-card'); element(status,'strong',state.enabled?'主动消息已开启':'主动消息已关闭');
     element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
@@ -772,7 +784,7 @@ async function proactivePage() {
     if (!data.messages?.length) element(box,'p','暂无主动消息。');
     for (const message of data.messages || []) { const card=element(box,'article','','detail-card'); element(card,'strong',message.role==='assistant'?'Outpost':'你'); element(card,'p',message.content); element(card,'small',message.created_at || ''); }
     const last=data.messages?.at(-1);
-    if (state.unread && last && state.id) button(box,'标记为已读',async()=>{ const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})}); if(x.ok){livePendingCount=0;navigate();show('主动消息')}},'primary');
+    if (state.unread && last && state.id) button(box,'标记为已读',async()=>{ const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})}); if(x.ok){livePendingCount=0;proactiveUnread=false;navigate();show('主动消息')}},'primary');
     if (state.id) {
       const composer=element(box,'div','','proactive-reply');
       const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复主动消息…'; input.setAttribute('aria-label','回复主动消息');
