@@ -31,6 +31,9 @@ def preview_server(directory, state, port):
         clean = str(value).rstrip('/\\')
         return clean.rsplit('/', 1)[-1].rsplit('\\', 1)[-1] or clean
 
+    def needs_user_attention(row):
+        return row.get('pending_action') in {'confirm_tool', 'approve_write', 'authorize_tool', 'recover'} or bool(row.get('recovery_block_message'))
+
     def delivery_label(row):
         if row['channel'] == 'local' and row['status'] == 'sent':
             return '已保存到本机'
@@ -58,7 +61,7 @@ def preview_server(directory, state, port):
                         'updated_at': row.get('updated_at'),
                         'project_label': project_label(row.get('project_directory')),
                         'has_artifacts': row.get('has_artifacts'),
-                        'needs_attention': bool(row.get('pending_action')),
+                        'needs_attention': needs_user_attention(row),
                         'recovery_message': row.get('recovery_block_message'),
                     } for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
