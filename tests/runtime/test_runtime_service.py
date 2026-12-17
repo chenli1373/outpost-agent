@@ -3440,6 +3440,30 @@ def test_artifact_lifecycle_and_delivery_summary(tmp_path):
     assert summary[0]['artifact_status'] == 'ready'
 
 
+def test_task_steps_resume_from_first_incomplete_checkpoint(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    first = store.start_task_step(task_id, 'collect', '收集材料', step_order=1)
+    store.complete_task_step(task_id, 'collect', checkpoint='sources:v1')
+    store.start_task_step(task_id, 'compose', '生成产物', step_order=2, data_version='v1')
+    plan = store.resume_plan(task_id)
+    assert plan['status'] == 'resume_step'
+    assert plan['next_step']['step_key'] == 'compose'
+    assert plan['next_step']['checkpoint'] is None
+    assert store.task_steps(task_id)[0]['id'] == first['id']
+
+
+def test_failed_task_step_requires_review_before_retry(tmp_path):
+    store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
+    task_id, _ = store.create_submission('目标', '问题', system_messages=lambda _: ())
+    store.start_task_step(task_id, 'send', '发送结果', step_order=1)
+    store.fail_task_step(task_id, 'send', failure_category='delivery_unknown',
+                         next_action='wait_for_user_confirmation')
+    plan = store.resume_plan(task_id)
+    assert plan['status'] == 'wait_for_user_confirmation'
+    assert plan['next_step']['failure_category'] == 'delivery_unknown'
+
+
 def test_accept_artifact_updates_lifecycle_status(tmp_path):
     store = RuntimeStore(Store(tmp_path / 'runtime.sqlite3'))
     task_id, session_id = store.create_submission('目标', '问题', system_messages=lambda _: ())

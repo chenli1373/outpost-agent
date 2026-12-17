@@ -1703,12 +1703,12 @@ class WeChatConnector:
                                          error_category=error_category,
                                          retry_allowed=status in {'failed', 'unknown'})
         except (KeyError, ValueError):
-            # 渠道专用账本仍然是发送事实的后备记录。
+            # 渠道记录仍保留发送事实，统一账本缺少对应产物时不伪造结果。
             return
 
     def reconcile_unified_deliveries(self):
         """将旧微信交付账本幂等补入 Runtime 统一账本，不触发发送。"""
-        legacy = []
+        records = []
         with self.store.session() as db:
             rows = db.execute('''SELECT i.id AS input_id,i.task_id,i.session_id,i.generation,
                     o.status,o.provider_id,a.id AS artifact_id,m.content
@@ -1722,19 +1722,19 @@ class WeChatConnector:
                     WHERE a2.task_id=i.task_id AND a2.session_id=i.session_id
                     AND a2.kind='runtime_response' AND m2.role='assistant' AND m2.id>i.input_id)
                 ORDER BY i.id''').fetchall()
-            legacy.extend(('reply', dict(row)) for row in rows)
+            records.extend(('reply', dict(row)) for row in rows)
             rows = db.execute('''SELECT d.artifact_id,a.task_id,d.generation,d.status,b.chat_id
                 FROM wechat_report_deliveries d JOIN runtime_artifacts a ON a.id=d.artifact_id
                 LEFT JOIN wechat_private_binding b ON b.generation=d.generation
                 WHERE 1=1 ''').fetchall()
-            legacy.extend(('report', dict(row)) for row in rows)
+            records.extend(('report', dict(row)) for row in rows)
         status_map = {'pending': 'pending', 'sending': 'unknown', 'retry': 'pending', 'sent': 'sent',
                       'failed': 'failed', 'unknown': 'unknown'}
-        for kind, row in legacy:
+        for kind, row in records:
             if kind == 'reply':
                 status = status_map.get(row['status'], 'unknown')
                 self.runtime.record_delivery(
-                    row['task_id'], row['artifact_id'], channel='wechat', target='legacy',
+                    row['task_id'], row['artifact_id'], channel='wechat', target='wechat',
                     idempotency_key=f"legacy-wechat:{row['input_id']}", status=status,
                     request_digest=sha256((row['content'] or '').encode()).hexdigest(),
                     retry_allowed=status in {'failed', 'unknown'})

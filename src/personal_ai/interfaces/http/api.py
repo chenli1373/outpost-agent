@@ -2012,7 +2012,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
                 calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs",
-                                               skills=ScheduledSkills(skill_library, sandbox))
+                                               skills=ScheduledSkills(skill_library, sandbox), runtime=runtime_store)
 
                 def create_model_adapter(selected_runner, *, supports_tools=True):
                     return PiModelAdapter(selected_runner, reuse_session=True, authorize_dispatch=authorize_runtime_dispatch,
@@ -2588,6 +2588,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.get('/runtime/tasks/{task_id}/delivery-summary')
         async def runtime_delivery_summary(task_id: int):
             return runtime_service.runtime.delivery_summary(task_id)
+
+        @app.get('/runtime/tasks/{task_id}/artifacts')
+        async def runtime_artifacts(task_id: int):
+            runtime_service.runtime.task(task_id)
+            return runtime_service.runtime.artifacts(task_id)
+
+        @app.get('/runtime/tasks/{task_id}/steps')
+        async def runtime_task_steps(task_id: int, attempt_id: int | None = Query(default=None, gt=0)):
+            runtime_service.runtime.task(task_id)
+            return runtime_service.runtime.task_steps(task_id, attempt_id=attempt_id)
+
+        @app.get('/runtime/tasks/{task_id}/resume-plan')
+        async def runtime_task_resume_plan(task_id: int, attempt_id: int | None = Query(default=None, gt=0)):
+            runtime_service.runtime.task(task_id)
+            return runtime_service.runtime.resume_plan(task_id, attempt_id=attempt_id)
 
         @app.get('/runtime/mcp')
         async def list_runtime_mcp():

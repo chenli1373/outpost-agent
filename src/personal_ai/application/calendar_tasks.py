@@ -85,8 +85,9 @@ class ScheduledNetworkGateway:
 
 
 class CalendarTasks:
-    def __init__(self, store, output_root, *, skills=None, catalog=None):
+    def __init__(self, store, output_root, *, skills=None, catalog=None, runtime=None):
         self.skills = skills
+        self.runtime = runtime
         self.jobs = {}
         self.next_poll = {}
         self.store = store
@@ -409,6 +410,10 @@ class CalendarTasks:
             with self.store.session() as db:
                 self._finish(db, row, 'failed', 'script_failed', started=now, finished=time.time())
             return
+        try:
+            self._record_unified_delivery(row, files, status='completed')
+        except (KeyError, OSError, sqlite3.Error, ValueError):
+            pass
         self._notify(row, notify, spec['title'] + '已保存')
 
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
@@ -442,6 +447,10 @@ class CalendarTasks:
                     task = runtime.runtime.task(row['task_id'])
                 ok = task['status'] == 'completed'
                 reason = None if ok else task['status']
+                try:
+                    self._record_task_step(row, 'running')
+                except (KeyError, OSError, sqlite3.Error, ValueError):
+                    pass
                 status = 'completed' if ok else 'failed'
                 files = results = None
                 if source or (spec.get('skill') and ok):
@@ -469,6 +478,13 @@ class CalendarTasks:
                                          delivery='local' if files else 'not_delivered',
                                          files=files, finished=now)
                 if saved and files:
+                    artifact = None
+                    try:
+                        artifact = self._record_unified_delivery(row, files, status=status)
+                        self._record_task_step(row, 'completed', detail=artifact)
+                    except (KeyError, OSError, sqlite3.Error, ValueError):
+                        # 业务产物已经落盘，账本补写失败不能回滚或伪造交付成功。
+                        pass
                     self._notify(row, notify, spec['title'] + ('已保存' if status == 'completed' else '已部分生成'))
                 continue
             if now >= spec['expires']:
@@ -551,6 +567,10 @@ class CalendarTasks:
                             saved = self._finish(db, row, 'partial', delivery='local', files=files,
                                                  started=now, finished=now, )
                         if saved:
+                            try:
+                                self._record_unified_delivery(row, files, status='partial')
+                            except (KeyError, OSError, sqlite3.Error, ValueError):
+                                pass
                             self._notify(row, notify, spec['title'] + '数据不足')
                     continue
             budget = self.store.automatic_usage()
@@ -620,6 +640,60 @@ class CalendarTasks:
         return sources
 
     _ai_module = staticmethod(verify_articles)
+
+    def _record_task_step(self, row, status, *, detail=None):
+        if self.runtime is None or not row['task_id']:
+            return None
+        session = self.runtime.latest_session(row['task_id'])
+        if not session:
+            return None
+        attempt_id = session.get('attempt_id')
+        key = 'scheduled_report'
+        if status == 'running':
+            return self.runtime.start_task_step(row['task_id'], key, '生成定时任务产物',
+                                                step_order=1, attempt_id=attempt_id,
+                                                data_version=str(row['due']))
+        if status == 'completed':
+            return self.runtime.complete_task_step(row['task_id'], key, attempt_id=attempt_id,
+                                                   artifact_id=(detail or {}).get('artifact_id'),
+                                                   data_version=str(row['due']))
+        return self.runtime.fail_task_step(row['task_id'], key, attempt_id=attempt_id,
+                                           failure_category=detail or 'report_failed',
+                                           next_action='retry_after_review')
+
+    def _record_unified_delivery(self, row, files, *, status, session_id=None):
+        """将定时任务的本地产物和本地交付写入统一账本。
+
+        这是持久化层的补充记录，不能改变 calendar_runs 的业务结果。账本写入失败
+        会保留原有定时任务结果，并由下次查询暴露为未完成的统一交付记录。
+        """
+        if self.runtime is None or not files or not row['task_id']:
+            return None
+        if session_id is None:
+            session = self.runtime.latest_session(row['task_id'])
+            session_id = session['id'] if session else None
+        if session_id is None:
+            return None
+        markdown = files.get('markdown')
+        if not markdown:
+            return None
+        artifact = next((item for item in self.runtime.artifacts(row['task_id'])
+                         if item['kind'] == 'scheduled_report' and item['content_ref'] == markdown
+                         and item['version'] == 1), None)
+        if artifact is None:
+            artifact = self.runtime.record_artifact(
+                row['task_id'], session_id, kind='scheduled_report', format='markdown',
+                content_ref=markdown, version=1, status='ready')
+        key = f"scheduled:{row['plan_id']}:{row['due']:.6f}:local"
+        delivery = self.runtime.record_delivery(
+            row['task_id'], artifact['id'], channel='local', target=markdown,
+            idempotency_key=key, status='pending',
+            request_digest=sha256(markdown.encode()).hexdigest(), retry_allowed=False)
+        if delivery['status'] in {'pending', 'sending'}:
+            self.runtime.finish_delivery(
+                delivery['id'], 'sent', external_receipt=markdown,
+                error_category=None, retry_allowed=False)
+        return artifact
 
     def _task_report(self, row, spec, reply, pages):
         entry = self.catalog[spec['report_source']]

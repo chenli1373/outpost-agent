@@ -251,6 +251,29 @@ class RuntimeStore:
                     status TEXT NOT NULL DEFAULT 'ready',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS runtime_task_steps (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES runtime_tasks(id) ON DELETE CASCADE,
+                    attempt_id INTEGER REFERENCES runtime_attempts(id),
+                    step_key TEXT NOT NULL,
+                    step_order INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    input_version TEXT,
+                    data_version TEXT,
+                    artifact_id INTEGER REFERENCES runtime_artifacts(id),
+                    checkpoint TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    failure_category TEXT,
+                    failure_detail TEXT,
+                    next_action TEXT,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(task_id, attempt_id, step_key)
+                );
+                CREATE INDEX IF NOT EXISTS runtime_task_steps_order
+                    ON runtime_task_steps(task_id, attempt_id, step_order);
                 CREATE TABLE IF NOT EXISTS runtime_delivery_attempts (
                     id INTEGER PRIMARY KEY,
                     task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
@@ -2100,6 +2123,84 @@ class RuntimeStore:
                    LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                    LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
                    WHERE a.task_id=? ORDER BY a.id''', (task_id,))]
+
+    def task_steps(self, task_id, attempt_id=None):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT * FROM runtime_task_steps
+                WHERE task_id=? AND (? IS NULL OR attempt_id=?)
+                ORDER BY step_order,id""", (task_id, attempt_id, attempt_id)).fetchall()
+            return [dict(row) for row in rows]
+
+    def start_task_step(self, task_id, step_key, title, *, step_order=0, attempt_id=None,
+                        input_version=None, data_version=None, checkpoint=None):
+        return self._update_task_step(task_id, step_key, title, 'running', step_order=step_order,
+                                      attempt_id=attempt_id, input_version=input_version,
+                                      data_version=data_version, checkpoint=checkpoint)
+
+    def complete_task_step(self, task_id, step_key, *, attempt_id=None, artifact_id=None,
+                           checkpoint=None, data_version=None):
+        return self._update_task_step(task_id, step_key, None, 'completed', attempt_id=attempt_id,
+                                      artifact_id=artifact_id, checkpoint=checkpoint,
+                                      data_version=data_version)
+
+    def fail_task_step(self, task_id, step_key, *, attempt_id=None, failure_category='unknown',
+                       failure_detail=None, next_action='retry_after_review'):
+        return self._update_task_step(task_id, step_key, None, 'failed', attempt_id=attempt_id,
+                                      failure_category=failure_category, failure_detail=failure_detail,
+                                      next_action=next_action)
+
+    def _update_task_step(self, task_id, step_key, title, status, *, step_order=0, attempt_id=None,
+                          input_version=None, data_version=None, artifact_id=None, checkpoint=None,
+                          failure_category=None, failure_detail=None, next_action=None):
+        valid = {'pending','running','completed','failed','blocked','skipped','superseded'}
+        if status not in valid:
+            raise ValueError(f'未知的步骤状态：{status}')
+        with self.store.session() as db:
+            now = _now()
+            existing = db.execute("""SELECT * FROM runtime_task_steps
+                WHERE task_id=? AND attempt_id IS ? AND step_key=?""",
+                                  (task_id, attempt_id, step_key)).fetchone()
+            if existing is None:
+                if not title:
+                    raise ValueError('首次登记步骤必须提供标题')
+                db.execute("""INSERT INTO runtime_task_steps(
+                    task_id,attempt_id,step_key,step_order,title,status,input_version,data_version,
+                    artifact_id,checkpoint,retry_count,failure_category,failure_detail,next_action,
+                    started_at,finished_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (task_id,attempt_id,step_key,step_order,title,status,input_version,data_version,
+                     artifact_id,checkpoint,0,failure_category,failure_detail,next_action,
+                     now if status == 'running' else None, now if status in {'completed','failed','skipped'} else None, now))
+            else:
+                retry = existing['retry_count'] + (1 if status == 'running' and existing['status'] in {'failed','blocked'} else 0)
+                db.execute("""UPDATE runtime_task_steps SET status=?,title=COALESCE(?,title),
+                    input_version=COALESCE(?,input_version),data_version=COALESCE(?,data_version),
+                    artifact_id=COALESCE(?,artifact_id),checkpoint=COALESCE(?,checkpoint),retry_count=?,
+                    failure_category=?,failure_detail=?,next_action=?,started_at=COALESCE(started_at,?),
+                    finished_at=?,updated_at=? WHERE id=?""",
+                    (status,title,input_version,data_version,artifact_id,checkpoint,retry,
+                     failure_category,failure_detail,next_action,
+                     now if status == 'running' else None,
+                     now if status in {'completed','failed','skipped'} else None, now, existing['id']))
+            row = db.execute("SELECT * FROM runtime_task_steps WHERE task_id=? AND attempt_id IS ? AND step_key=?",
+                             (task_id,attempt_id,step_key)).fetchone()
+            self._event(db, task_id, None, 'task_step_updated', {'step_key': step_key, 'status': status,
+                                                                  'step_id': row['id']})
+            return dict(row)
+
+    def resume_plan(self, task_id, attempt_id=None):
+        steps = self.task_steps(task_id, attempt_id)
+        if not steps:
+            return {'task_id': task_id, 'status': 'no_checkpoints', 'next_step': None, 'steps': []}
+        next_step = next((step for step in steps if step['status'] not in {'completed','skipped','superseded'}), None)
+        if next_step is None:
+            action = 'complete'
+        elif next_step['status'] == 'blocked':
+            action = 'wait_for_authorization'
+        elif next_step['status'] == 'failed':
+            action = next_step['next_action'] or 'retry_after_review'
+        else:
+            action = 'resume_step'
+        return {'task_id': task_id, 'status': action, 'next_step': next_step, 'steps': steps}
 
     def accepted_artifact_ids(self, task_id):
         with self.store.session() as db:

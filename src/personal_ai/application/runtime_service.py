@@ -2549,8 +2549,12 @@ class RuntimeService:
 
     def status(self, task_id, *, after=None):
         task = self.runtime.task(task_id)
+        task['artifacts'] = self.runtime.artifacts(task_id)
+        task['steps'] = self.runtime.task_steps(task_id)
+        task['resume_plan'] = self.runtime.resume_plan(task_id)
         task['delivery_attempts'] = self.runtime.deliveries(task_id)
         task['delivery_summary'] = self.runtime.delivery_summary(task_id)
+        task['delivery_retry_candidates'] = self.runtime.delivery_retry_candidates(task_id)
         if task['status'] == 'failed':
             with self.runtime.store.session() as db:
                 row = db.execute('''SELECT detail FROM runtime_events WHERE task_id=? AND type='document_failed'
