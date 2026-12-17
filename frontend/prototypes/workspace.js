@@ -426,9 +426,9 @@ async function readActivity(path) {
 }
 function activityFingerprintOf(data) {
   return JSON.stringify({
-    tasks: (data.tasks || []).map(item => [item.id, item.status, item.has_artifacts]),
+    tasks: (data.tasks || []).map(item => [item.id, item.status, item.updated_at, item.has_artifacts]),
     pending: (data.pending || []).map(item => [item.task_id, item.type, item.request_id, item.tool_record_id]),
-    watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.created_at])
+    watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.type, item.last_check?.created_at])
   });
 }
 async function pollActivity() {
