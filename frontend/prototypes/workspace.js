@@ -45,7 +45,7 @@ let livePendingCount = 0;
 let activityFingerprint = null;
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const pages = live ? ['对话详情','后台任务','待我处理','产物','长期记忆'] : ['目标与工作','活动','待我处理','产物'];
+const pages = live ? ['对话详情','后台任务','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
 $('#mode').textContent = live ? '开发会话' : '离线演示';
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
@@ -224,7 +224,7 @@ function show(name,focus=true) {
     element(panel,'p','本轮使用独立开发目录。关闭网页不会停止本机服务。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='长期记忆') memoryPage(); else activity(name);
+    if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -623,4 +623,24 @@ async function lifecycle(task,kind) {
   if (!confirm(text)) return;
   try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('后台任务'); }
   catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
+}
+
+async function settingsPage() {
+  const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
+  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); box.replaceChildren();
+    element(box,'p','主动提醒只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
+    const status=element(box,'section','','detail-card'); element(status,'strong',state.enabled?'主动消息已开启':'主动消息已关闭');
+    element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
+    const actions=element(status,'div','','button-row');
+    button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(state.enabled?'off':'on'),'secondary');
+    button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(state.paused?'resume':'pause'),'quiet-button');
+    const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
+    element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
+    element(schedule,'small',state.next_due_at ? `下次检查：${state.next_due_at}` : '下次检查时间待核实');
+    element(box,'p',state.unread?'有未读的主动消息，请打开对话详情查看。':'目前没有未读主动消息。');
+  } catch {box.textContent='暂时无法读取提醒设置。';button(box,'重新读取',()=>show('提醒设置'))}
+}
+async function settingsAction(operation) {
+  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('提醒设置'); }
+  catch {$('#notice').textContent='提醒设置状态待核实，请重新打开设置。'}
 }

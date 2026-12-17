@@ -99,6 +99,8 @@ def preview_server(directory, state, port):
                 self.reply((directory / 'index.html').read_bytes().replace(b'<html ', b'<html data-live="true" ', 1), 'text/html')
             elif self.path == '/workspace.js':
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
+            elif self.path == '/settings':
+                self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
@@ -107,10 +109,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision'):
+            if self.path in ('/memory/action', '/decision', '/settings/action'):
                 self.chat(None)
                 return
             try:
@@ -127,6 +129,17 @@ def preview_server(directory, state, port):
         def chat(self, data):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if self.path == '/settings':
+                try:
+                    result = call('/proactive-chat')
+                    result = {'enabled': bool(result.get('enabled')), 'paused': bool(result.get('paused')),
+                              'pause_reason': result.get('pause_reason'), 'min_hours': result.get('min_hours'),
+                              'max_hours': result.get('max_hours'), 'next_due_at': result.get('next_due_at'),
+                              'generation_status': result.get('generation_status'),
+                              'unread': bool(result.get('unread'))}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
             if self.path == '/memory':
                 try:
                     result = call('/memories?status=confirmed')
@@ -136,6 +149,19 @@ def preview_server(directory, state, port):
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/settings/action':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    operation = body['operation']
+                    if operation == 'on': payload = {'enabled': True}
+                    elif operation == 'off': payload = {'enabled': False}
+                    elif operation == 'pause': payload = {'paused': True}
+                    elif operation == 'resume': payload = {'paused': False}
+                    else: return self.send_error(400)
+                    result = call('/proactive-chat', 'PUT', payload)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
             if self.path in ('/memory/action', '/decision'):
                 try:
