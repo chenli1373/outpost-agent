@@ -537,6 +537,10 @@ async function detail(task) {
           const response=await fetch('/artifact-action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id})});
           if (response.ok) { accepted.textContent='已接受'; render(); } else accepted.textContent='接受状态待核实，请刷新';
         },'secondary');
+        const feedback=element(card,'div','','artifact-feedback');
+        const feedbackInput=element(feedback,'textarea'); feedbackInput.rows=2; feedbackInput.placeholder='告诉 Outpost 这份结果哪里需要改进…'; feedbackInput.setAttribute('aria-label','产物反馈');
+        button(feedback,'提交反馈',async()=>{ const text=feedbackInput.value.trim(); if(!text)return; const response=await fetch('/artifact-feedback',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id,text})}); if(response.ok){feedbackInput.value='';feedbackInput.placeholder='反馈已记录';}else feedbackInput.placeholder='反馈状态待核实，请重试';},'quiet-button');
+        if (file.feedback?.length) element(card,'small',`已有 ${file.feedback.length} 条反馈`);
         const preview = element(card,'div','','message-text');
         const open = button(card,'查看正文',async()=>{
           if (preview.textContent) {

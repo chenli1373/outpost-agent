@@ -58,8 +58,10 @@ def preview_server(directory, state, port):
             if version and str(item['id']) == version[0]:
                 return {'content': call(base + '/artifacts/' + version[0])['content']}
             location = item.get('file_path') if item['kind'] == 'runtime_file' else None
+            feedback = call(base + '/artifacts/' + str(item['id']) + '/feedback')
             files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
                               version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
+                              feedback=feedback.get('items', []) if isinstance(feedback, dict) else [],
                               delivery=[delivery_label(d)
                                         for d in task['delivery_summary'] if d['artifact_id'] == item['id']]))
         if version:
@@ -111,10 +113,10 @@ def preview_server(directory, state, port):
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action') or self.headers.get('Host') != host
+            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback') or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback'):
                 self.chat(None)
                 return
             try:
@@ -161,6 +163,13 @@ def preview_server(directory, state, port):
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/artifact-feedback':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/feedback", 'POST', {'text': body['text']})
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
             if self.path == '/artifact-action':
                 try:
