@@ -18,6 +18,20 @@ def _clean(value):
     return ' '.join(str(value).translate(TERMINAL_CONTROLS).split())
 
 
+def _state_style(value):
+    """Return a semantic style for a human-readable status value."""
+    value = str(value)
+    if any(word in value for word in ('失败', '错误', '受阻', '中断', '不可用')):
+        return 'cli.status.failure'
+    if any(word in value for word in ('等待', '待确认', '待核实', '未知')):
+        return 'cli.status.waiting'
+    if any(word in value for word in ('运行中', '处理中', '恢复中', '生成中')):
+        return 'cli.status.active'
+    if any(word in value for word in ('已完成', '已发送', '正常', '可用', '就绪')):
+        return 'cli.status.success'
+    return 'dim'
+
+
 def _tab_bar(width, active, tabs=STATUS_TABS):
     first, last = active, active + 1
 
@@ -64,7 +78,7 @@ def _report_lines(console, width, rows, *, tasks=False):
             name.truncate(label_width, overflow='ellipsis')
             # Print the colon alongside the label and leave two cells before the value.
             name.append(':' + ' ' * (value_column - name.cell_len - 1), 'dim')
-            value_style = 'dim' if value == '未知' else ''
+            value_style = _state_style(value)
             wrapped = Text(_clean(value), value_style).wrap(console, width - value_column, overflow='fold')
             lines.append(name.append(wrapped[0]) if wrapped else name)
             lines.extend(Text(' ' * value_column).append(line) for line in wrapped[1:])

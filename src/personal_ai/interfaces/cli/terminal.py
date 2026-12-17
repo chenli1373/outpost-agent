@@ -360,6 +360,11 @@ def transcript_theme(light, selection):
         'cli.status.directory': '#337327' if light else green,
         'cli.status.session': mauve,
         'cli.status.secondary': '#666666' if light else '#a6a6a6',
+        # Semantic colors make the first footer field scannable without changing its wording.
+        'cli.status.active': '#1c64c8' if light else '#63a8f8',
+        'cli.status.waiting': '#9a6700' if light else '#f9e2af',
+        'cli.status.success': '#237a3b' if light else '#a6e3a1',
+        'cli.status.failure': '#b30c31' if light else '#f38ba8',
         'cli.accent': '#2357a0' if light else '#a6c8ff',
         'cli.heading': 'bold #2357a0' if light else 'bold #a6c8ff',
         'cli.error': 'bold #b30c31' if light else 'bold #f38ba8',
@@ -1130,11 +1135,26 @@ class Composer:
             offset += 1  # The underlying draft still contains the explicit newline.
         _, _, (background, _) = self.transcript_console(width)
         metrics = Text(style='chat.metrics')
-        for field in filter(None, self.status.split('  ·  ')):
+        status_fields = tuple(filter(None, self.status.split('  ·  ')))
+
+        def status_style(field):
+            # Only the primary state gets semantic color. Usage details stay quiet.
+            if field.startswith(('失败', '受阻', '已中断', '上下文超限', '输出达上限', '回合达上限')):
+                return 'cli.status.failure'
+            if field.startswith(('等待', '待确认', '结果待核实')):
+                return 'cli.status.waiting'
+            if field.startswith(('已完成', '已发送', '就绪')):
+                return 'cli.status.success'
+            if field.startswith(('工作中', '生成中', '处理中', '恢复中')):
+                return 'cli.status.active'
+            return 'chat.metrics'
+
+        for index, field in enumerate(status_fields):
             separator = '  ·  ' if metrics else ''
             if cell_len(separator + field) + metrics.cell_len > width and metrics:
                 break
-            metrics.append(separator, style='dim').append(field)
+            metrics.append(separator, style='dim').append(
+                field, style=status_style(field) if index == 0 else 'dim')
         metrics.truncate(width, overflow='ellipsis')
         if label == '› ' and rows >= 10:
             if self.input_notice or self.matches:

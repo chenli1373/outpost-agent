@@ -4,8 +4,17 @@ from os import terminal_size
 import pytest
 from rich.cells import cell_len
 
-from personal_ai.interfaces.cli.status_panel import _draw, show_status_panel
+from personal_ai.interfaces.cli.status_panel import _draw, show_status_panel, _state_style
 from personal_ai.interfaces.cli.terminal import Composer
+
+
+def test_status_values_use_semantic_colors():
+    assert _state_style('已完成') == 'cli.status.success'
+    assert _state_style('运行中 · 第 2 步') == 'cli.status.active'
+    assert _state_style('等待用户确认') == 'cli.status.waiting'
+    assert _state_style('结果待核实') == 'cli.status.waiting'
+    assert _state_style('失败 · 网络不可用') == 'cli.status.failure'
+    assert _state_style('文件大小 2 MB') == 'dim'
 
 
 def test_panel_keeps_tab_state_and_opens_selected_task(monkeypatch):
