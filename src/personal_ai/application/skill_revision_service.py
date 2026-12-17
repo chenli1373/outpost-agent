@@ -26,14 +26,16 @@ from .repair_service import SKILL_REPAIR_MAX_ROUNDS
 logger = logging.getLogger(__name__)
 
 
-async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runner, context_budget=None):
+async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runner, context_budget=None, policy=None):
+    # Pre-registry callers still use the original validator.
+    validate, contract_digest = policy() if policy else (validate_weekly_revision, validation_contract)
     checkpoint = job['checkpoint']
     checkpoint.pop('context_limit', None)
     checkpoint.pop('failure_kind', None)
     role_models = job['model_plan'].get('roles', {})
 
     def authorize(db):
-        if checkpoint.get('validation_contract') != validation_contract():
+        if checkpoint.get('validation_contract') != contract_digest():
             raise StateConflict(VALIDATION_RULES_CHANGED)
         if auto_revisions.verify(db, skills, job) != packet:
             raise StateConflict('验证材料已变化')
@@ -107,7 +109,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         sample_digest = sha256(packet.encode()).hexdigest()
         if checkpoint.setdefault('sample_digest', sample_digest) != sample_digest:
             raise StateConflict('冻结的验证材料已变化')
-        contract = validation_contract()
+        contract = contract_digest()
         validation_fields = ('validation_plan', 'plan_error', 'reviewed_candidate_digest', 'consistency_review', 'validation_cases', 'samples', 'sample_reviews', 'verified',
                              'sample_review_errors', 'sample_review_requests', 'sample_review_case', 'redraft_case',
                              'consistency_review_error', 'completed_call', 'coverage_review', 'coverage_review_error', 'no_change_proposed')
@@ -145,7 +147,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         while True:
             checkpoint.pop('failure_kind', None)
             try:
-                verdict, findings = await validate_weekly_revision(
+                verdict, findings = await validate(
                     call, baseline, job['feedback'], packet, checkpoint,
                     save_checkpoint,
                     candidate_budget=budgets[runners['candidate'][1]], review_budget=budgets[runners['review'][1]],
@@ -154,7 +156,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
                 checkpoint['failure_kind'] = 'skill' if isinstance(error, SkillConsistencyConflict) else 'candidate'
                 verdict, findings = 'revise', [str(error)]
             if verdict == 'pass':
-                if checkpoint['validation_contract'] != validation_contract():
+                if checkpoint['validation_contract'] != contract_digest():
                     raise StateConflict(VALIDATION_RULES_CHANGED)
                 auto_revisions.publish(skills, job, checkpoint, packet)
                 return

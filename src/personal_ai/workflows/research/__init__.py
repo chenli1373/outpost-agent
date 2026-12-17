@@ -13,6 +13,6 @@ CHECKS = ('回答问题，区分已确认事实、推断和未知项，禁止编
           '省略用户未要求且材料未提供的流程定义。保留材料明确规定的流程。'
           '如果原材料足以回答主问题，删除无依据的补充断言或说明材料未交代该点，继续交付有依据的结论')
 SPEC = WorkflowSpec('research', 'technical-research-v1', CHECKS,
-                    ('research', 'brief'), False, 'markdown')
+                    ('research', 'brief'), False, 'markdown', description='技术研究与证据核对')
 
 __all__ = ['CHECKS', 'SPEC']

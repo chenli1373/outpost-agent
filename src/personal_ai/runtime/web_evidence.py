@@ -80,17 +80,17 @@ def _claims_supported(text, quotes, event_date, window):
     return True
 
 
-def _quotes(evidence, max_length=80):
+def _quotes(evidence, max_length=80, max_count=12):
     quotes = evidence if isinstance(evidence, list) else [evidence]
-    if not 1 <= len(quotes) <= 12 or not all(isinstance(q, str) for q in quotes):
+    if not 1 <= len(quotes) <= max_count or not all(isinstance(q, str) for q in quotes):
         return []
     quotes = [' '.join(q.split()) for q in quotes]
     return quotes if all(12 <= len(q) <= max_length for q in quotes) else []
 
 
-def supported_item(evidence, markdown, pages, *, event_date=None, window=None):
+def supported_item(evidence, markdown, pages, *, event_date=None, window=None, max_count=12):
     # All excerpts must come from the same response, even when a URL changed during a run.
-    quotes = _quotes(evidence)
+    quotes = _quotes(evidence, max_count=max_count)
     if not quotes:
         return False
     return _check_quotes(quotes, markdown, pages, event_date, window)

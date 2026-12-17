@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from ...skills.scheduled.repository_counts import MAX_REQUESTS, PAGES
+from . import legacy_calendar
 from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
 from ...skills.scheduled.profiles import weekly_request, combined, report_title
 from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
@@ -24,7 +24,7 @@ _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 
 _REASONS = {'source_unavailable': '数据源已变更或不可用，请重新确认计划。',
             'source_failed': '读取材料失败，请检查数据源后再试。',
             'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
-            'skill_unavailable': '原 Skill 不再可用，请重新确认版本', 'waiting_for_source': '等待本期数据采集',
+            'skill_unavailable': '原技能已更新或不可用。请确认已安装，再用原来的要求新建计划。旧记录会保留。', 'waiting_for_source': '等待本期数据采集',
             'waiting_for_budget': '自动任务额度不足，等待可用额度。可说“查看定时任务额度”',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
             'window_elapsed': '已过允许补做的时间，本次跳过', 'authorization_expired': '授权已过期',
@@ -126,15 +126,11 @@ def _report_options(text):
 
 def calendar_intent(text):
     text = text.strip().rstrip('。')
-    if re.fullmatch(r'(?:请)?(?:帮我)?(?:创建|订阅|开启)\s*github\s*[与和、&+]\s*ai\s*(?:技术)?周报', text, re.I):
-        return 'weekly'
+    if historical := legacy_calendar.intent(text):
+        return historical
     if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:订阅|创建|开启)\s*((?!每周).{1,60}周报)', text, re.I):
         return '每周一上午九点帮我生成' + match[1]
     text = _normalize_order(_weekly_order(_spoken_time(text)))
-    if match := re.fullmatch(r'(开启|关闭)周报\s*[#＃]?(\d{1,12})\s*的?\s*github\s*采集', text, re.I):
-        return f'github {"on" if match[1] == "开启" else "off"} {match[2]}'
-    if re.fullmatch(r'(?:查看)?github\s*(?:采集状态|增长榜状态)', text, re.I):
-        return 'github'
     if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:把)?(?:每天的?|每日的?)?(?:自动任务|定时任务)(?:的)?额度(?:设为|设置为|改为|改成|调到)\s*([1-9]\d{0,8})\s*次?', text):
         return f'budget {match[1]}'
     if text in ('查看定时任务额度', '查看自动任务额度'):
@@ -159,11 +155,6 @@ def calendar_intent(text):
         return f'{action} {match[2]}'
     if _ORDER.fullmatch(text) or text.rstrip('。') in ('创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
         return text.rstrip('。')
-    if match := re.fullmatch(r'补做(?:技术)?周报\s*[#＃]?([0-9]{1,12})\s+(\d{4}-\d{2}-\d{2})\s+(GitHub 增长榜|AI 动态速览|AI 前沿技术精讲)', text):
-        module = next(key for key, title in REPORT_MODULES.items() if title == match[3])
-        return f'supplement {match[1]} {match[2]} {module}'
-    if match := re.fullmatch(r'补做(?:技术)?周报\s*[#＃]?([0-9]{1,12})\s+(\d{4}-\d{2}-\d{2})', text):
-        return f'run {match[1]} {match[2]}'
     if match := re.fullmatch(r'修改(?:定时任务|计划)\s*[#＃]?([0-9]{1,12})\s*的?\s*(时间|内容)\s*(?:为|成)\s*(.+)', text):
         return f'{"time" if match[2] == "时间" else "text"} {match[1]} {match[3]}'
     return None
@@ -185,15 +176,6 @@ def _due(match, now):
         due += timedelta(days=(target - now.weekday()) % 7)
         return due + timedelta(days=7 if due <= now else 0), 604800
     return datetime.fromisoformat(day).replace(hour=due.hour, minute=due.minute, second=due.second, tzinfo=SHANGHAI), None
-
-
-def _preview(call_api, due, display):
-    info = call_api('/runtime/schedules/weekly-preview?' + urlencode({'due': due.isoformat()}))
-    display(f"统计 {info['first'][:10]} 00:00 至 {info['end'][:10]} 00:00（北京时间，不含结束时刻）")
-    coverage = '；'.join(info['problems']) or f"两端可核对 {info['coverage']} 个仓库"
-    display(f'GitHub 增长榜 · {coverage}')
-    if not info['coverage']:
-        display('生成时仍无可比数据将跳过排名，AI 动态与技术精讲照常检索。')
 
 
 def _budget(call_api, display):
@@ -284,40 +266,7 @@ def _show_plans(plans, display, *, recovery):
 
 def show_calendar(call_api, request, *, display, confirm):
     path = '/runtime/schedules'
-    if match := re.fullmatch(r'github (on|off) (\d{1,12})', request):
-        enabled, number = match[1] == 'on', match[2]
-        label = '开启' if enabled else '关闭'
-        display(f'{label}周报 #{number} 的 GitHub 采集 · 不改动其他周报授权')
-        if enabled:
-            display('在计划有效期内每日最多 60 次查询（优先用 GITHUB_TOKEN，未配置时匿名），保留 8 周快照和长期上榜依据。')
-        if confirm():
-            result = call_api(f'{path}/{number}/github', method='PUT', body={'enabled': enabled, 'confirmed': True})
-            display(f"周报 #{number} · {_STATES[result['state']]} · 已{label}采集授权")
-        return
-    if request == 'github':
-        info = call_api(path + '/github')
-        display('GitHub 采集 · ' + ('启用' if info['active'] else '未启用'))
-        if info.get('auth_failed'):
-            display('认证失败，已停止采集。请更新 .env 中的 GITHUB_TOKEN 并重启。')
-        elif info.get('token_configured'):
-            display('已配置 GITHUB_TOKEN · 仅查询公开仓库')
-        else:
-            display('匿名查询 · 可在 .env 配置 GITHUB_TOKEN 后重启')
-        display(f"候选 {info['pool']:,} 个 · 日快照 {info.get('sample_days', 0)} 份 · 旧版周快照 {info['weeks']} 份 · 数据库 {info['size']/1_000_000:.2f} MB")
-        run = info['sweep']
-        if run:
-            display(f"{_time(run['day'])[:10]} · 进度 {run['page']}/{PAGES} 页 · 缺 {run['skipped']} 页 · "
-                    f"请求 {run['requests']}/{MAX_REQUESTS} 次")
-            if run['error']:
-                display(f"最近请求未成功 · {run['error']}")
-            if run['requests'] >= MAX_REQUESTS and (run['page'] < PAGES or info['deferred']):
-                display('今日请求额度已用完，明天重新采集。')
-            elif info['active'] and not info.get('auth_failed') and (run['page'] < PAGES or info['deferred']) and run['error']:
-                display(f"下一次请求不早于 {_time(run['next_at'])}")
-            if info['active'] and info['deferred'] and run['requests'] < MAX_REQUESTS:
-                display(f"常规分页结束后，剩余额度内尝试补采 {info['deferred']} 页。")
-        display('用「开启周报 1 的 GitHub 采集」或「关闭周报 1 的 GitHub 采集」管理对应计划。')
-        display('独立任务在每天首次启动服务时采集。旧版组合周报仍使用周一零点快照。')
+    if legacy_calendar.handle(call_api, request, display, confirm, _STATES, _time):
         return
     if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
         _budget(call_api, display)
@@ -330,16 +279,6 @@ def show_calendar(call_api, request, *, display, confirm):
     if request in ('', 'recovery'):
         _show_plans(call_api(path), display, recovery=request == 'recovery')
         return
-    if match := re.fullmatch(r'supplement ([0-9]{1,12}) (\d{4}-\d{2}-\d{2}) (github|news|deep_dive)', request):
-        number, date, module = match.groups()
-        due = datetime.fromisoformat(date).replace(hour=9, tzinfo=SHANGHAI)
-        _preview(call_api, due, display)
-        display(f'补做周报 #{number} · {date} · {REPORT_MODULES[module]} · 沿用该期剩余额度')
-        if confirm():
-            result = call_api(f'{path}/{number}/supplement', method='POST', body={
-                'due': due.isoformat(), 'module': module, 'confirmed': True})
-            display(f"{REPORT_MODULES[result['module']]} · {_STATES.get(result['status'], result['status'])}")
-        return
     if match := re.fullmatch(r'(time|text|run)\s+([0-9]{1,12})(?:\s+(.+))?', request):
         action, number, value = match.groups()
         if action == 'run':
@@ -347,7 +286,7 @@ def show_calendar(call_api, request, *, display, confirm):
             plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
             if plan and plan['spec']['kind'] == 'weekly':
                 due = due or datetime.fromtimestamp(next_weekly(datetime.now(SHANGHAI).timestamp()) - 604800, SHANGHAI)
-                _preview(call_api, due, display)
+                legacy_calendar._preview(call_api, due, display)
                 _budget(call_api, display)
             if not plan:
                 display('没有找到这个计划。说“查看定时任务”核对编号。')
@@ -472,20 +411,36 @@ def show_calendar(call_api, request, *, display, confirm):
         extra['after_plan'] = int(match[1])
         text = match[2]
     script = False
+    declared = None
     if kind == 'task' and (match := re.fullmatch(
             r'(?:使用|用|调用)?\s*(?:(脚本|技能|Skill)\s*\$?|\$)([a-z0-9][a-z0-9_-]{0,99})[，, ]+(.+)', text, re.I)):
         script = match[1] == '脚本'
-        extra['skill'] = call_api(path + '/skill?' + urlencode({'alias': match[2], 'script': script}))
+        extra['skill'] = call_api(path + '/skill?' + urlencode({'alias': match[2], 'script': script, 'describe': True}))
+        declared = extra['skill'].pop('schedule', None)
         text = match[3].strip()
     elif kind == 'task' and re.search(r'\$[a-zA-Z_]|^(?:用|使用|调用)(?:技能|脚本|Skill)\s*[a-zA-Z]', text):
         display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
         return
     options = _report_options(text) if kind == 'task' and not script else None
+    provided = options and options['report_source'] == 'provided'
+    request_text = re.split('[：:]', text, 1)[0] if provided else text
+    offline = re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', request_text)
+    if declared:
+        source = declared['source']
+        if source and offline and (SOURCES[source].network or SOURCES[source].collector):
+            display('这个技能需要联网获取资料，和离线要求冲突。未创建计划。')
+            return
+        if (source == 'provided') != bool(provided):
+            display('资料来源与技能要求不符。仅处理文字时，请说“按以下材料整理：”再贴上内容。')
+            return
+        options = {'report_source': source} if source else None
+        if declared['sections']:
+            display('报告栏目 · ' + '、'.join(v['title'] for v in declared['sections'].values()))
     if kind == 'task' and not extra.get('skill'):
-        provided = options and options['report_source'] == 'provided'
-        request_text = re.split('[：:]', text, 1)[0] if provided else text
         choices = call_api(path + '/suggestions?' + urlencode({'text': request_text})).get('choices', [])
-        offline = re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', text)
+        if not provided and choices and all(c['source'] == 'provided' for c in choices):
+            display('请把要整理的内容一起告诉我。例如“十分钟后帮我按以下材料整理' + choices[0]['title'] + '：这里放原文”。')
+            return
         choices = [c for c in choices if (c['source'] == 'provided') == bool(provided)
                    and not (offline and c['source'] and (SOURCES[c['source']].network or SOURCES[c['source']].collector))
                    and (not options or c['source'] == options['report_source'])]
@@ -518,7 +473,12 @@ def show_calendar(call_api, request, *, display, confirm):
         if extra['processor']['version'] != extra['skill']['version']:
             display('技能刚刚更新，请重新确认计划。')
             return
-        options.setdefault('limit', 5)
+        count = re.search(rf'(?:top\s*|前\s*|最快的?\s*|最多的?\s*)({_NUMBER})(?![0-9十])', request_text, re.I)
+        limit = _number(count[1]) if count else 5
+        if not 1 <= limit <= 20:
+            display('请选择 1 至 20 项。未创建计划。')
+            return
+        options.setdefault('limit', limit)
         options.setdefault('wait_seconds', 1200)
     if options:
         options['period_days'] = 1 if '日报' in text or (repeat == 86400 and '周报' not in text) else 7

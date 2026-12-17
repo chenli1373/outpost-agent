@@ -15,6 +15,10 @@ class WorkflowSpec:
     recursive_input: bool
     output_format: str
     review_evidence: str | None = None
+    description: str = ''
+    file_checks: str | None = None
+    revision: Callable | None = None
+    reviewed_materials: bool = False
     artifact_checks: Callable[[str], list[str]] | None = None
 
 

@@ -7,6 +7,7 @@ from ..package import read_package
 from .contracts import Execution
 from .weekly_reader import weekly_reader
 from ...runtime.report_search import passages
+from ...runtime.web_evidence import _dates
 from ...agents.executor import runtime_skill_prompt
 
 
@@ -63,7 +64,9 @@ def web_execution(spec):
 def render_sections(spec, inputs, data, pages, verify):
     if data.get('status') != 'completed' or not isinstance(data.get('items'), list):
         return 'insufficient', '本期没有取得能核对的资料。'
-    return article_sections(inputs, data['items'], pages, verify, spec['delivery_profile']['sections'])
+    return article_sections(inputs, data['items'], pages, verify, spec['delivery_profile']['sections'],
+                            locate_date=bool(spec.get('declaration_version')),
+                            curated=spec['delivery_profile'].get('selection') == 'curated')
 
 
 def render_weekly(spec, inputs, data, pages, verify):
@@ -92,7 +95,7 @@ def weekly_sections(inputs, items, pages, verify):
         'deep_dive': dict(title='技术精讲', min=1, max=2, primary=True)})
 
 
-def article_sections(inputs, items, pages, verify, rules):
+def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, curated=False):
     first, end = inputs['first'], inputs['end']
     sections = [f'统计区间（北京时间）{first[:10]} 至 {end[:10]} 零点前，仅覆盖本次查到并核对的资料。']
     accepted = {key: [] for key in rules}
@@ -113,6 +116,30 @@ def article_sections(inputs, items, pages, verify, rules):
                 item = item | {'url': url}
         if url in seen or len(accepted[kind]) >= rules[kind]['max']:
             continue
+        automatic = locate_date and not item.keys() & {'refs', 'date_ref', 'span', 'evidence'}
+        if automatic:
+            if not isinstance(item.get('date'), str):
+                continue
+            # Multiple different excerpts for the same URL cannot be combined.
+            windows = set()
+            for page in pages.get(url, ()):
+                parts = list(passages(page))
+                hits = [i for i, part in enumerate(parts) if item['date'] in _dates(part)]
+                if hits:
+                    # Repeated date labels are safe only inside a single bounded excerpt.
+                    start = max(0, hits[0] - 1)
+                    if hits[-1] >= start + 32:
+                        windows.clear()
+                        break
+                    windows.add(tuple(parts[start:start + 32]))
+            if len(windows) != 1:
+                continue
+            quotes = windows.pop()
+            if len(quotes) < 2:
+                continue
+            item = item | {'evidence': list(quotes)}
+        elif 'span' in item or ('date_ref' in item and 'refs' not in item):
+            continue
         if 'refs' in item:
             refs = item['refs']
             if (not isinstance(refs, list) or not 2 <= len(refs) <= 12 or
@@ -131,6 +158,18 @@ def article_sections(inputs, items, pages, verify, rules):
             # Drop unresolved editorial questions after a complete assertion.
             text = re.sub(r'；[^；。！？\n]+(?:改名|更名|待确认|待核实)[^；。！？\n]*？', '。', text)
             quotes = list(selections.pop())
+            if 'date_ref' in item:
+                index = item['date_ref']
+                if type(index) is not int or index not in refs:
+                    continue
+                dates = set(_dates(quotes[sorted(refs).index(index)]))
+                if 'date' in item:
+                    if not isinstance(item['date'], str) or item['date'] not in dates:
+                        continue
+                elif len(dates) == 1:
+                    item = item | {'date': dates.pop()}
+                else:
+                    continue
             versions = re.findall(r'\b[A-Z][a-zA-Z]+(?: [A-Z][a-zA-Z]+){0,3} [0-9]+(?:\.[0-9]+)*', text)
             # Only supplement with exact version names from the same receipt.
             missing_version = False
@@ -149,7 +188,7 @@ def article_sections(inputs, items, pages, verify, rules):
             text = re.sub(r'(?m)^输入 *→ *关键处理 *→ *输出 *\n(?=[^\n]+→)', '', text)
             item = item | {'evidence': quotes, 'markdown': text}
         status, body = verify({'status': 'completed', 'items': [item]}, pages, first, end, 1,
-                              label_sources=True, require_date=True)
+                              label_sources=True, require_date=True, **({'indexed_span': True} if automatic else {}))
         if status == 'completed':
             seen.add(url)
             evidence = item.get('evidence', [])
@@ -168,6 +207,6 @@ def article_sections(inputs, items, pages, verify, rules):
         sections.extend(accepted[kind] or ['本次资料不足，无法确认符合要求的内容。'])
     if len(seen) < len(items):
         sections.append('已略去重复、超出数量上限或未通过原文核对的条目。')
-    complete = bool(seen) and len(seen) == len(items) and all(
+    complete = bool(seen) and (curated or len(seen) == len(items)) and all(
         len(accepted[key]) >= rule.get('min', 0) for key, rule in rules.items())
     return ('completed' if complete else 'insufficient'), '\n\n'.join(sections)

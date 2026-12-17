@@ -40,13 +40,16 @@ class TaskLearning:
             return source | {'memory_id': number}
 
     def weekly_source(self, task_id, artifact_id, inbox, project_key):
+        return self.revision_source(task_id, artifact_id, inbox, project_key, 'weekly')
+
+    def revision_source(self, task_id, artifact_id, inbox, project_key, scope):
         """冻结原稿与原执行尝试，修订流程继续独立核对评测和发布条件。"""
         with self.runtime.store.session() as db:
             db.execute('BEGIN')
             task = self.runtime.task(task_id, db=db)
             if (task['status'] != 'completed' or task['project_digest'] != sha256(project_key.encode()).hexdigest()
-                    or task['skill_scope'] != 'weekly' or task.get('session_deleted_at')):
-                raise StateConflict('请选择同一项目下已完成的周报任务')
+                    or task['skill_scope'] != scope or task.get('session_deleted_at')):
+                raise StateConflict('请选择同一项目下已完成的对应任务')
             if task['observation_scope'] not in (None, str(inbox)):
                 raise StateConflict('只能关联当前来源下的任务回复')
             if artifact_id is None:

@@ -400,7 +400,7 @@ async def plan_skill_validation(runner, baseline, feedback, rules, *, budget=Non
                  '将事实、归属和状态要求写入 condition。'
                  '同一份完整周报的多个检查优先共用一个 execution_group，不按章节分别生成样稿。'
                  if weekly_layout else
-                 '未改变整篇结构时省略 sections，保持当前 Skill 与批准规则要求的交付形式，不套用周报模板。'
+                 '未改变整篇结构时省略 sections，保持当前 Skill 与批准规则要求的交付形式，不附加其他业务的格式。'
                  '同一份交付物的多个检查优先共用一个 execution_group，不按章节分别执行任务。')
               +
               '同一材料、交付模式和章节结构下能同时验证的要求使用相同 execution_group，'

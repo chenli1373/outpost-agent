@@ -819,7 +819,7 @@ async def run_queued_review_repair(store, runner, queued, *, model, workflows,
                           expected_verdict='revise', allow_public_evaluation=True)
     checks = workflows[inbox].checks
     repair = await repair_review_format(store, inbox, replay, checks, run, authorize, model, queued=queued,
-                                        require_evidence=workflows[inbox].name == 'weekly', model_environment=model_environment)
+                                        require_evidence=workflows[inbox].review_evidence == 'input', model_environment=model_environment)
     if repair['status'] != 'needs_review' or repair['error'] is not None:
         return
     observation = ReviewReplay(packet='合成验收记录第 1 行：交付验收未通过，需补齐附件。',
@@ -831,7 +831,7 @@ async def run_queued_review_repair(store, runner, queued, *, model, workflows,
     calls_needed = 1 if original.prompt_hint() == proposed.prompt_hint() else 2
     if usage['limit'] - usage['used'] >= calls_needed:
         await verify_review_format(store, inbox, observation, checks, run, authorize, model, repair['id'],
-                                   require_evidence=workflows[inbox].name == 'weekly', model_environment=model_environment)
+                                   require_evidence=workflows[inbox].review_evidence == 'input', model_environment=model_environment)
 
 
 async def repair_review_format(store, scope, replay, checks, run, authorize, model, *, queued=None, require_evidence=False, model_environment=None):

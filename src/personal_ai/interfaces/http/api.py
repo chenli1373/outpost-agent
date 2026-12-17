@@ -97,7 +97,7 @@ from ...adapters.pi.balance import balance_route, query_balance
 from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, authorized_call, measured_call
 from ...workflows import Workflow
 from ...workflows.research import SPEC as RESEARCH_WORKFLOW
-from ...workflows.weekly import FILE_REVIEW_CHECKS as WEEKLY_FILE_REVIEW_CHECKS, SPEC as WEEKLY_WORKFLOW
+from ...workflows.weekly import SPEC as WEEKLY_WORKFLOW
 from ...skills.registry import BASELINE, SkillVersions
 from ...skills.auto_revision import (
     AUTHORIZATION_CHANGED, PARENT_CHANGED, RESUME_CONDITION_REASONS, REVISION_MODEL_CHANGED, SAMPLE_CHANGED,
@@ -1706,7 +1706,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def propose_runtime_workflow(task_id, inbox, retry_guard=None, *, automatic=False):
         return await propose_runtime_classification(
             store, runtime_service.runtime, runner, task_id, inbox,
-            model=model_id, workflows=sources, automatic=automatic, context_budget=context_budget, retry_guard=retry_guard,
+            model=model_id, workflows={name: workflows[path].spec.description for name, path in sources.items()},
+            automatic=automatic, context_budget=context_budget, retry_guard=retry_guard,
         )
 
     async def classify_in_background(task_id, inbox):
@@ -1739,8 +1740,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except Exception:
                 logger.debug('Could not record runtime classification diagnostic')
 
-    async def execute_weekly_revision(job, inbox):
-        await run_skill_revision(store, auto_revisions, skill_sets[inbox], job,
+    async def execute_workflow_revision(job, inbox):
+        await run_skill_revision(store, auto_revisions, skill_sets[inbox], job, policy=workflows[inbox].spec.revision,
                                  resolve_runner=frozen_runner, context_budget=context_budget)
 
     async def execute_installed_revision(job):
@@ -1883,9 +1884,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         extraction = None if evaluation_scheduled else store.claim_observation_trial(model_id, eligible_scopes)
                         if extraction:
                             extraction_job = asyncio.create_task(run_exclusive(extract_observation_skill, extraction))
-                        elif not evaluation_scheduled and sources.get('weekly') in eligible_scopes and (
-                                revision := auto_revisions.claim(str(sources['weekly']), model_id)):
-                            extraction_job = asyncio.create_task(run_exclusive(execute_weekly_revision, revision, sources['weekly']))
+                        elif not evaluation_scheduled and (pending_revision := next((
+                                (job, path) for path in workflows if path in eligible_scopes and workflows[path].spec.revision
+                                and (job := auto_revisions.claim(str(path), model_id))), None)):
+                            extraction_job = asyncio.create_task(run_exclusive(execute_workflow_revision, *pending_revision))
                         elif not evaluation_scheduled and not daily_reply_lock.locked() and (package_job := package_candidates.claim_execution()):
                             extraction_job = asyncio.create_task(run_exclusive(execute_installed_revision, package_job))
                         elif not evaluation_scheduled and isinstance(runtime_service, RuntimeService):
@@ -3027,8 +3029,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'choices': require_calendar().skills.suggestions(text)}
 
         @app.get('/runtime/schedules/skill')
-        def preview_scheduled_skill(alias: str, script: bool = False):
-            return require_calendar().skills.resolve(alias, script)[0]
+        def preview_scheduled_skill(alias: str, script: bool = False, describe: bool = False):
+            binding, document = require_calendar().skills.resolve(alias, script)
+            if describe and not script:
+                try:
+                    profile = declaration(document)
+                except ValueError as error:
+                    raise StateConflict(str(error)) from error
+                if profile:
+                    return binding | {'schedule': profile}
+            return binding
 
         @app.get('/runtime/schedules/github')
         def github_collection_status():
@@ -3166,7 +3176,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('指定模型不可用')
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
-            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
+            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias', 'github_stars'})
             spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
             if not request.processor:
@@ -4221,8 +4231,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                                  compare_saved=request.compare_saved)
                         if file_packet['loaded_skills'] or file_packet['installed']:
                             file_checks = '按冻结 Skill 核对文件及原始材料支持的事实'
-                        elif workflows[inbox].name == 'weekly':
-                            file_checks = WEEKLY_FILE_REVIEW_CHECKS
+                        elif workflows[inbox].spec.file_checks:
+                            file_checks = workflows[inbox].spec.file_checks
                         else:
                             file_checks = reviewer_checks(inbox)
                         runtime.event(task_id, file_packet['session_id'], 'artifact_review_authorized', {
@@ -4555,7 +4565,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def policy(policy: Policy, inbox: Inbox):
         if unified_inbox and inbox == inbox_root and policy.enabled and not policy.model_only:
             raise StateConflict('统一 Inbox 归档后等待明确交办')
-        consent = (policy.reviewed_and_authorized if workflows[inbox].name == 'weekly'
+        consent = (policy.reviewed_and_authorized if workflows[inbox].spec.reviewed_materials
                    else policy.declared_public_or_synthetic)
         if policy.enabled and (runner is None or not consent):
             raise HTTPException(409, 'Configure a model and explicitly authorize the reviewed materials for this inbox')
@@ -6104,7 +6114,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                baseline_version, baseline_digest)
         except ValueError as error:
             raise StateConflict(str(error)) from error
-        if project_key and workflows[inbox].name == 'weekly':
+        if project_key and workflows[inbox].spec.revision:
             project_policy = auto_revisions.configure(str(inbox), project_key, skills.baseline, None)
             configured = project_policy.get('models', {})
             roles = {'project': project_key, 'configured': configured}
@@ -6550,8 +6560,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.put('/skills/auto-revision-policy')
     async def update_auto_revision_policy(inbox: Inbox, project_key: Annotated[str, Query(max_length=512, pattern=r'\S')],
                                           request: AutoRevisionPolicy):
-        if workflows[inbox].name != 'weekly':
-            raise StateConflict('当前仅项目周报接入自动发布')
+        if not workflows[inbox].spec.revision:
+            raise StateConflict('当前工作流未启用自动发布')
         for alias in (request.models or {}).values():
             model_choice(alias)
         result = auto_revisions.configure(str(inbox), project_key, skill_sets[inbox].baseline, request.enabled,
@@ -6771,8 +6781,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/skills/auto-revisions', status_code=202)
     async def submit_auto_revision(inbox: Inbox, project_key: Annotated[str, Query(max_length=512, pattern=r'\S')],
                                    request: AutoRevisionFeedback):
-        if workflows[inbox].name != 'weekly' or runner is None or not store.auto_enabled(inbox, model_id):
-            raise StateConflict('需要已授权的项目周报模型')
+        if not workflows[inbox].spec.revision or runner is None or not store.auto_enabled(inbox, model_id):
+            raise StateConflict('需要已授权的工作流模型')
         skills = skill_sets[inbox]
         policy = auto_revisions.configure(str(inbox), project_key, skills.baseline, None)
         task_model = model_choice(model_catalog.default) if model_catalog else native_selection()
@@ -6780,8 +6790,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if request.task_id is not None:
             if not isinstance(runtime_service, RuntimeService):
                 raise StateConflict('当前服务未启用 Runtime')
-            task_model, origin = TaskLearning(runtime_service.runtime).weekly_source(
-                request.task_id, request.artifact_id, inbox, project_key)
+            task_model, origin = TaskLearning(runtime_service.runtime).revision_source(
+                request.task_id, request.artifact_id, inbox, project_key, workflows[inbox].name)
             frozen_runner(task_model)
         elif request.artifact_id is not None:
             raise StateConflict('关联回复必须同时提供任务编号')

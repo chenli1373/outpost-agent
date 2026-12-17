@@ -10,7 +10,7 @@ SHANGHAI = ZoneInfo('Asia/Shanghai')
 
 
 def match_web(text, *_):
-    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯|技术周报|行业周报|科技周报|技术动态', text, re.I):
+    if re.search(r'联网|搜索|查阅公开|公开资料|新闻|资讯', text, re.I):
         return {}
     return None
 
@@ -30,8 +30,10 @@ class PublicWeb:
         return {'first': first.isoformat(), 'end': end.isoformat(), 'require_date': True}
 
     def prompt(self, spec, inputs):
+        last = datetime.fromisoformat(inputs['end']) - timedelta(days=1)
         return (f"用户的定时任务：{spec['text']}\n"
                 f"统计北京时间 {inputs['first']}（含）到 {inputs['end']}（不含）的公开事件。按用户要求组织中文报告，合并重复事件。\n"
+                f"可用事件日期为 {inputs['first'][:10]} 至 {last:%Y-%m-%d}，含首尾两天。交稿前逐项删除超出此范围的条目。\n"
                 f"最多 {spec['model_calls']} 次模型请求、{spec['tool_calls']} 次工具调用。")
 
     def render(self, spec, inputs, data, pages, verify):

@@ -130,7 +130,7 @@ def passages(body):
 def indexed_body(body):
     from .web_evidence import _dates
     parts = list(passages(body))
-    dates = [f'{date} [{i}]' for i, part in enumerate(parts, 1) for date in _dates(part)]
+    dates = [f'date_ref={i}, date={date}' for i, part in enumerate(parts, 1) for date in _dates(part)]
     hint = '正文日期线索（需核对是否为事件日）' + '、'.join(dates[:6]) if dates else '未在单个片段中找到完整日期'
     return hint + '\n' + ' '.join(f'[{i}] {part}' for i, part in enumerate(parts, 1))
 

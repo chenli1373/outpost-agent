@@ -43,8 +43,16 @@ FILE_REVIEW_CHECKS = (
     + _CHECKS_SUFFIX
 )
 
+
+
+def revision_policy():
+    from .revision import validate_weekly_revision, validation_contract
+    return validate_weekly_revision, validation_contract
+
+
 SPEC = WorkflowSpec('weekly', 'project-weekly-v1', CHECKS,
                     ('weekly', 'report'), True, 'markdown',
-                    review_evidence='input', artifact_checks=format_findings)
+                    review_evidence='input', artifact_checks=format_findings, description='阶段进展与项目周报',
+                    file_checks=FILE_REVIEW_CHECKS, revision=revision_policy, reviewed_materials=True)
 
 __all__ = ['CHECKS', 'FILE_REVIEW_CHECKS', 'SPEC']

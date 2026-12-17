@@ -6,7 +6,7 @@ from markdown_it import MarkdownIt
 from ...runtime.web_evidence import complete_excerpts, supported_item
 
 
-def verify_articles(data, pages, first, end, limit, *, label_sources=False, require_date=False):
+def verify_articles(data, pages, first, end, limit, *, label_sources=False, require_date=False, indexed_span=False):
     if not isinstance(data, dict) or data.get('status') == 'failed':
         return 'failed', '本期未得到有效结果，无法判断。'
     if data.get('status') == 'empty':
@@ -33,7 +33,8 @@ def verify_articles(data, pages, first, end, limit, *, label_sources=False, requ
         bodies = pages.get(url, ())
         window = (first[:10], end[:10])
         supplemented = False
-        if not supported_item(evidence, text, bodies, event_date=date if require_date else None, window=window):
+        if not supported_item(evidence, text, bodies, event_date=date if require_date else None, window=window,
+                              max_count=32 if indexed_span else 12):
             if not require_date or not complete_excerpts(evidence, text, bodies, event_date=date, window=window):
                 continue
             supplemented = True

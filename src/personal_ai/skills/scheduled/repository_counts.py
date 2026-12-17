@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from ...capabilities.network import fetch_bytes
 from .contracts import Source, Execution
+from .snapshots import render_observations, selected, snapshot_inputs
 
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -161,11 +162,7 @@ class GithubStars:
                     s.stars AS finish,s.observed AS last_at FROM samples s JOIN pool p ON p.id=s.id WHERE day=?''', (day,))}
                 baselines = [{str(key): (count, observed) for key, count, observed in db.execute(
                     'SELECT id,stars,observed FROM samples WHERE day=?', (target + offset * 86400,))} for offset in offsets]
-                if not any(current.keys() & previous.keys() for previous in baselines):
-                    return True, None
-                payload = dict(current=[(key, str(row['finish'])) for key, row in current.items()], limit=limit,
-                               baselines=[[(key, str(v[0])) for key, v in items.items()] for items in baselines])
-                return True, dict(current=current, baselines=baselines, payload=payload)
+                return True, snapshot_inputs(current, baselines, limit)
             for offset in offsets:
                 report = self._compare(db, 'samples', target + offset * 86400, day, limit)
                 if report:
@@ -322,19 +319,7 @@ class StarChanges:
                                        sample_authorized=collection.active,
                                        legacy_authorized=collection.legacy)
 
-    @staticmethod
-    def selected(inputs, result, limit):
-        current = inputs['current']
-        index = result['index']
-        if type(index) is not int or not 0 <= index < len(inputs['baselines']):
-            raise ValueError('无效的比较日期')
-        previous = inputs['baselines'][index]
-        coverage = len(previous.keys() & current.keys())
-        ids = result['ids']
-        if not coverage or not isinstance(ids, list) or len(set(ids)) != len(ids) or len(ids) != min(limit, coverage):
-            raise ValueError('无效的脚本选择结果')
-        return dict(coverage=coverage, missing_start=len(current)-coverage, missing_end=len(previous)-coverage,
-                    top=[current[key] | dict(start=previous[key][0], first_at=previous[key][1]) for key in ids])
+    selected = staticmethod(selected)
 
     def transform_result(self, spec, inputs, result):
         return self.selected(inputs, result, spec['limit'])
@@ -358,6 +343,10 @@ class StarChanges:
     def render(self, spec, inputs, data, pages, verify):
         if 'missing' in inputs:
             return 'insufficient', inputs['missing']
+        if spec.get('delivery_profile'):
+            return render_observations(spec, inputs, data, zone=SHANGHAI,
+                                       link=lambda name: f'[{name}](https://github.com/{name})')
+        # Frozen legacy plans keep their former display.
         first = inputs['top'][0]
         start_day, end_day = (datetime.fromtimestamp(first[k], SHANGHAI).date() for k in ('first_at', 'last_at'))
         days = (end_day - start_day).days
@@ -380,19 +369,10 @@ class StarChanges:
         return 'completed' if complete else 'insufficient', '\n\n'.join(lines)
 
 
-def match_counts(text, number_pattern, parse_number):
-    if re.search(r'github', text, re.I) and re.search(r'star|增长|涨星|涨得|新增.*星|增星|github\s*周报', text, re.I):
-        count = re.search(rf'(?:top\s*|前\s*|最快的?\s*|最多的?\s*)({number_pattern})(?![0-9十])', text, re.I)
-        limit = parse_number(count[1]) if count else 5
-        if not 1 <= limit <= 20:
-            raise ValueError('请选择 1 至 20 个仓库。')
-        return {'limit': limit, 'wait_seconds': 1200}
-
-
 def preview_counts(text, options, *, custom):
     yield '按所选技能生成采集范围并在断网沙箱处理快照，凭据仅由连接器使用。'
     yield ("GitHub 公开仓库 · 每日首次运行采集，最多 60 次请求，保留 14 天日快照，优先使用 GITHUB_TOKEN。")
-    yield (f"按已覆盖仓库的 Star 净增长取前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
+    yield (f"由已确认的技能从两期均有记录的仓库中选择前 {options['limit']} 名，和 {options['period_days']} 天前比较，最多等 {options['wait_seconds'] // 60} 分钟。")
     if options['period_days'] == 7:
         yield ('首次采集没有历史数据时，先积累数据。缺七天前的记录时会尝试八天或六天，并注明实际跨度。')
     yield ('将任务要求、入榜仓库名称和公开简介提供给模型，不使用网页工具。')
@@ -400,7 +380,7 @@ def preview_counts(text, options, *, custom):
 
 REPOSITORIES = Source('github_stars', StarChanges.label,
                       lambda directory: StarChanges(GithubStars(directory / 'github-stars.sqlite3')),
-                      match_counts, preview_counts,
+                      lambda *_: None, preview_counts,
                       lambda spec: Execution(title=spec['delivery_profile']['title']) if spec.get('declaration_version')
                       else Execution(writer='github-growth-weekly', sampling=StarChanges.sampling_template,
                                              transform=StarChanges.template), collector=True)

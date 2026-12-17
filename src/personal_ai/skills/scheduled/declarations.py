@@ -13,7 +13,7 @@ def declaration(document):
     raw = document['metadata'].get('schedule')
     if raw is None:
         return None
-    if not isinstance(raw, dict) or raw.keys() - {'phrases', 'source', 'title', 'sections'}:
+    if not isinstance(raw, dict) or raw.keys() - {'phrases', 'source', 'title', 'sections', 'unit', 'selection'}:
         raise ValueError('定时技能声明格式有误')
     title = raw.get('title')
     phrases = raw.get('phrases', [])
@@ -35,4 +35,13 @@ def declaration(document):
                 or type(section.get('min', 0)) is not int or type(section.get('max')) is not int
                 or not 0 <= section.get('min', 0) <= section['max'] <= 20 or not section['max']):
             raise ValueError('请检查栏目名称、来源要求和篇数范围')
-    return dict(title=title, phrases=phrases, source=source, sections=sections)
+    profile = dict(title=title, phrases=phrases, source=source, sections=sections)
+    if 'selection' in raw:
+        if raw['selection'] != 'curated' or not sections or not any(r.get('min') for r in sections.values()):
+            raise ValueError('精选模式至少需要一个设有最低篇数的栏目')
+        profile['selection'] = 'curated'
+    if 'unit' in raw:
+        if not source or not SOURCES[source].collector or not label(raw['unit']):
+            raise ValueError('请检查采集指标的单位')
+        profile['unit'] = raw['unit']
+    return profile
