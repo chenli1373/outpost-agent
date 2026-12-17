@@ -41,6 +41,8 @@ let opened = '';
 let busy = false;
 let model = '';
 let returnTo = null;
+let livePendingCount = 0;
+let activityFingerprint = null;
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const pages = live ? ['对话详情','后台任务','待我处理','产物','长期记忆'] : ['目标与工作','活动','待我处理','产物'];
@@ -57,7 +59,7 @@ function navigate() {
   for (const name of pages) {
     const item = button($('nav'),name,()=>show(name),'side-item');
     if (opened === name) item.classList.add('active');
-    if (name === '待我处理' && !live && !decision) element(item,'span','1','badge');
+    if (name === '待我处理' && ((!live && !decision) || (live && livePendingCount))) element(item,'span',live ? String(livePendingCount) : '1','badge');
   }
   sessions.forEach(session=>{
     const item = button($('#sessions'),session.title,()=>switchSession(session),'project-row');
@@ -404,6 +406,29 @@ async function readActivity(path) {
   if (!response.ok) throw Error();
   return response.json();
 }
+function activityFingerprintOf(data) {
+  return JSON.stringify({
+    tasks: (data.tasks || []).map(item => [item.id, item.status, item.has_artifacts]),
+    pending: (data.pending || []).map(item => [item.task_id, item.type, item.request_id, item.tool_record_id]),
+    watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.created_at])
+  });
+}
+async function pollActivity() {
+  if (!live || busy) return;
+  try {
+    const data = await readActivity('');
+    const fingerprint = activityFingerprintOf(data);
+    const pending = data.pending?.length || 0;
+    if (activityFingerprint !== null && fingerprint !== activityFingerprint) {
+      $('#notice').textContent = pending ? `有新的后台变化，其中 ${pending} 项需要你处理。` : '后台有新的状态变化，打开「后台任务」查看。';
+    }
+    activityFingerprint = fingerprint;
+    if (livePendingCount !== pending) {
+      livePendingCount = pending;
+      navigate();
+    }
+  } catch { /* 页面仍可使用，下一轮继续核对 */ }
+}
 async function activity(name) {
   const list = element(panel,'section');
   element(list,'p','正在核对记录…');
@@ -557,6 +582,7 @@ if (live) {
   $('#delegate').onclick = delegate;
   $('#delegate').title = '作为独立文字任务执行，不带聊天记录或附件';
   sync();
+  setInterval(pollActivity, 12000);
 }
 
 async function memoryPage() {
