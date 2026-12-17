@@ -468,6 +468,172 @@ def test_separate_document_question_stays_local_until_approved(tmp_path):
     asyncio.run(run())
 
 
+def test_document_refusal_consumed_once_and_next_request_runs(tmp_path):
+    class Documents:
+        def document_bytes(self, generation, name):
+            return b'local document'
+
+    async def run():
+        transport = Transport()
+        connector, service = make_connector(tmp_path, transport)
+        connector.documents = Documents()
+        connector.bind('owner', 'owner')
+        for n in (1,3):
+            connector.receive(WeChatInbound(str(n), 'owner', 'owner', '', context_token='ctx',
+                              intake_notice='已保存到 Inbox · 合同.pdf', attachment=('document','合同.pdf')))
+            connector.receive(event(n+1, '读这份文档（图文）：检查条款'))
+            request, = connector.document_requests()
+            connector.decide_document(request['input_id'],approved=False)
+            await connector.process_document()
+            await connector.sync_replies()
+            await connector.process_document()
+            await connector.sync_replies()
+        assert len([t for _,t,*_ in transport.calls if '拒绝上传' in t])==2
+        assert not await connector.process_pending()
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_daily_late_reply_does_not_revive_on_reshare(tmp_path):
+    async def run():
+        transport = Transport()
+        connector, service = make_connector(tmp_path, transport)
+        started, release = asyncio.Event(), asyncio.Event()
+        prompts = []
+        async def answer(text, generation, session_id):
+            prompts.append(text)
+            started.set()
+            await release.wait()
+            return '回复' + text
+        connector.daily_reply = answer
+        connector.bind('owner','owner')
+        await connector.share_daily_session(1)
+        connector.receive(event(1, '旧请求'))
+        connector.receive(event(2, '旧排队'))
+        job = asyncio.create_task(connector.process_proactive())
+        await asyncio.wait_for(started.wait(), 1)
+        await connector.share_daily_session(None)
+        await connector.share_daily_session(1)
+        release.set()
+        await job
+        connector.receive(event(3, '新请求'))
+        await connector.process_proactive()
+        await connector.sync_replies()
+        assert prompts == ['旧请求','新请求']
+        replies = [call[1] for call in transport.calls]
+        assert '回复新请求' in replies and '回复旧请求' not in replies
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_progress_query_does_not_dispatch_or_read_other_sessions(tmp_path):
+    async def run():
+        connector, service = make_connector(tmp_path, Transport())
+        connector.bind('owner', 'owner')
+        assert connector.receive(event(1,'你最近都学会了啥？')).status == 'notice'
+        assert connector.receive(event(2,'哪些改进要我确认？')).status == 'notice'
+        assert connector.receive(event(3,'最近审核情况怎么样？')).status == 'notice'
+        assert await connector.process_pending() == []
+        with connector.store.session() as db:
+            replies = [row[0] for row in db.execute('SELECT text FROM wechat_private_inputs ORDER BY id')]
+        assert '切换' in replies[0] and '切换' in replies[1] and '电脑' in replies[2]
+        assert connector.receive(event(4,'帮我优化这段介绍')).status == 'queued'
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_task_status_query_and_title_hide_internal_directory():
+    from personal_ai.interfaces.wechat import _session_title
+    from personal_ai.rsi.queries import task_version_query
+    assert _session_title('查看进度\n\n本轮项目目录：/private/abc。',70)=='查看进度'
+    assert task_version_query('这个任务的新方法生效了吗？')
+    assert not task_version_query('这个任务的新方法生效了吗？帮我修改')
+
+
+def test_wechat_current_revision_queries_use_selected_session_only(tmp_path):
+    async def run():
+        connector, service = make_connector(tmp_path, Transport())
+        connector.bind('owner', 'owner')
+        task = await service.submit('当前任务')
+        await service.wait(task.task_id)
+        connector.share_session(task.task_id)
+        for number, text in enumerate(('这次改进怎么样了？', '当前任务的优化进度'), 1):
+            assert connector.receive(event(number, text)).status == 'notice'
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_wechat_revision_actions_require_local_confirmation(tmp_path):
+    async def run():
+        connector, service = make_connector(tmp_path, Transport())
+        connector.bind('owner', 'owner')
+        for n, text in enumerate(('继续技能修订793','审核技能修订 #793','启用技能优化793'),1):
+            assert connector.receive(event(n,text)).status == 'notice'
+        assert await connector.process_pending() == []
+        with connector.store.session() as db:
+            replies = [row[0] for row in db.execute('SELECT text FROM wechat_private_inputs ORDER BY id')]
+        assert len(replies)==3 and all('电脑' in x and '793' not in x for x in replies)
+        assert connector.receive(event(4,'继续优化这段介绍')).status == 'queued'
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_wechat_contextual_resume_is_not_a_new_task(tmp_path):
+    async def run():
+        connector, service = make_connector(tmp_path, Transport())
+        connector.bind('owner', 'owner')
+        assert connector.receive(event(1,'继续刚才的优化')).status == 'queued'
+        assert connector.receive(event(2,'继续优化这段介绍')).status == 'queued'
+        with connector.store.session() as db:
+            rows = db.execute('SELECT status,text FROM wechat_private_inputs ORDER BY id').fetchall()
+        assert rows[0][0] == 'queued' and rows[1][0] == 'queued'
+        await service.shutdown()
+    asyncio.run(run())
+
+
+def test_wechat_resume_requires_sent_recent_progress(tmp_path, monkeypatch):
+    async def run():
+        transport = Transport()
+        connector, service = make_connector(tmp_path, transport)
+        connector.bind('owner', 'owner')
+        task = await service.submit('当前任务')
+        await service.wait(task.task_id)
+        connector.share_session(task.task_id)
+        connector.receive(event(1, f'切换到 {task.session_id}'))
+        await connector.sync_replies()
+        with connector.store.session() as db:
+            db.executescript("""CREATE TABLE skill_package_candidates(id INTEGER, inputs TEXT);
+                CREATE TABLE skill_package_revision_lineage(candidate INTEGER, superseded_by INTEGER);
+                INSERT INTO skill_package_revision_lineage VALUES (1,2),(2,NULL);""")
+            db.execute("INSERT INTO skill_package_candidates VALUES (2,json_object('origin',json_object('task_id',?)))", (task.task_id,))
+        def progress(db, task_id, query, *, displayed):
+            assert task_id == task.task_id
+            displayed.append(2)
+            return '进度'
+        monkeypatch.setattr('personal_ai.interfaces.wechat.task_progress_text', progress)
+        now = 1000
+        monkeypatch.setattr('personal_ai.interfaces.wechat.time', lambda: now)
+        for n, case in enumerate(('sent','expired','failed','intervening','switch','superseded'), 1):
+            if case == 'superseded':
+                connector.receive(event(99, f'切换到 {task.session_id}'))
+            assert connector.receive(event(n*10,'你最近优化了什么？')).status == 'notice'
+            now += 400
+            transport.error = TimeoutError() if case == 'failed' else None
+            await connector.sync_replies()
+            if case == 'expired':
+                now += 301
+            if case == 'intervening':
+                connector.receive(event(n*10+1, '有哪些会话'))
+            if case == 'switch':
+                connector.receive(event(n*10+1, '回到总会话'))
+            if case == 'superseded':
+                with connector.store.session() as db:
+                    db.execute('UPDATE skill_package_revision_lineage SET superseded_by=3 WHERE candidate=2')
+            assert connector.receive(event(n*10+2,'继续刚才的优化')).status == ('notice' if case == 'sent' else 'queued'), case
+        await service.shutdown()
+    asyncio.run(run())
+
+
 def test_delivery_query_releases_reserved_input_for_followup(tmp_path):
     async def run():
         connector, service = make_connector(tmp_path, Transport())

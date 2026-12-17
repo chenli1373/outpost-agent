@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from http.client import IncompleteRead
 from hashlib import sha256
 from json import JSONDecodeError
@@ -1208,9 +1209,9 @@ def test_ctrl_g_detaches_and_tasks_opens_result_without_cancelling(monkeypatch, 
 
     def read(_self, _label, _draft, candidates):
         if not skill_queries:
-            assert candidates('/nested') == []
+            assert candidates('$nested') == []
             return '/tasks 7'
-        assert candidates('/nested') == [('/nested-reader ', 15)]
+        assert candidates('$nested') == [('$nested-reader ', 15, '项目技能 · 待导入')]
         return '/exit'
 
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: 10)
@@ -1930,16 +1931,18 @@ def test_skill_completion_refreshes_after_install_and_uninstall_in_same_chat(mon
     def read(self, _label, _draft, candidates):
         nonlocal now, alias
         if now == 0:
-            assert candidates('$') == [('$old ', 5, '<文件> [格式]')]
-            assert candidates('/ol') == [('/old ', 5, '<文件> [格式]')]
+            assert candidates('$') == [('$old ', 5, '说明 <入口> 和用途 · <文件> [格式]')]
+            assert candidates('/ol') == []
+            slash_options = {option[0].strip() for option in candidates('/')}
+            assert '/skills' in slash_options and '/old' not in slash_options
             alias = 'new'
             now = 4
-            assert candidates('$') == [('$old ', 5, '<文件> [格式]')]
+            assert candidates('$') == [('$old ', 5, '说明 <入口> 和用途 · <文件> [格式]')]
             now = 5
-            assert candidates('$') == [('$new ', 5, '<文件> [格式]')]
+            assert candidates('$') == [('$new ', 5, '说明 <入口> 和用途 · <文件> [格式]')]
             alias = 'latest'
             return refresh
-        assert candidates('$') == [('$latest ', 8, '<文件> [格式]')]
+        assert candidates('$') == [('$latest ', 8, '说明 <入口> 和用途 · <文件> [格式]')]
         return '/exit'
 
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: now)
@@ -1969,10 +1972,10 @@ def test_skill_completion_refreshes_immediately_after_first_import_conflict(monk
 
     def read(_self, _label, draft, candidates):
         if not draft:
-            assert candidates('$') == [('$before ', 8)]
+            assert candidates('$') == [('$before ', 8, '外部技能 · 待导入')]
             return command
         assert draft == command
-        assert candidates('$') == [('$after ', 7)]
+        assert candidates('$') == [('$after ', 7, '外部技能 · 待导入')]
         return '/exit'
 
     monkeypatch.setattr('builtins.input', lambda _: 'y')
@@ -2004,9 +2007,9 @@ def test_skill_completion_refreshes_after_a_followup_in_the_same_task(monkeypatc
         nonlocal reads
         reads += 1
         if reads == 1:
-            assert candidates('/nested') == []
+            assert candidates('$nested') == []
             return '核对子目录材料'
-        assert candidates('/nested') == [('/nested-reader ', 15)]
+        assert candidates('$nested') == [('$nested-reader ', 15, '项目技能 · 待导入')]
         return '/exit'
 
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.monotonic', lambda: 10)
@@ -2028,7 +2031,7 @@ def test_skill_list_uses_the_same_resolved_names_as_completion(monkeypatch, caps
     commands = iter([command, '/exit'])
 
     def read(_self, _label, _draft, candidates):
-        assert candidates('$reader') == [('$reader ', 8), ('$reader-folder ', 15)]
+        assert candidates('$reader') == [('$reader ', 8), ('$reader-folder ', 15, '外部技能 · 待导入')]
         return next(commands)
 
     monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
@@ -2070,14 +2073,14 @@ def test_personal_skill_has_priority_over_project_source(monkeypatch, capsys, wi
     skills = [
         {'alias': 'reader', 'scope': 'project-source', 'directory': '/repo/.claude/skills/reader'},
         {'alias': 'reader', 'scope': 'local-source', 'directory': '/user/.personal-ai/skills/reader',
-         'personal_source': True},
+         'personal_source': True, 'category': 'personal'},
     ]
     if with_state_source:
         skills.append({'alias': 'reader', 'scope': 'local-source', 'directory': '/state/skill-sources/reader'})
     commands = iter(['/skills', '/exit'])
 
     def read(_self, _label, _draft, candidates):
-        assert candidates('/reader') == ([] if with_state_source else [('/reader ', 8)])
+        assert candidates('$reader') == ([] if with_state_source else [('$reader ', 8, '个人技能 · 待导入')])
         return next(commands)
 
     monkeypatch.setattr('personal_ai.interfaces.cli.terminal.Composer.read', read)
@@ -2686,6 +2689,8 @@ def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_a
     inputs = iter(['/status', '/model kimi', '/status', '/exit'])
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.available', True)
     monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', lambda *_: next(inputs))
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.active', lambda _: nullcontext())
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.key', lambda *_: 'escape')
     calls = []
 
     def call_api(path):
@@ -2705,9 +2710,14 @@ def test_status_uses_empty_session_model_override(monkeypatch, capsys, initial_a
     startup_calls = ['/runtime/models'] if term == 'xterm-256color' else []
     assert calls == [*startup_calls, initial_path, '/runtime/models', '/runtime/model-balance?alias=kimi']
     output = capsys.readouterr().out
-    assert '账户余额：0 CNY' in output
-    assert 'API Key 额度：不限额' in output
-    assert '余额查询时间：2026-11-30T00:00:00+00:00' in output
+    if term == 'dumb':
+        assert '账户余额：0 CNY' in output
+        assert 'API Key 额度：不限额' in output
+        assert '余额查询时间：2026-11-30T00:00:00+00:00' in output
+    else:
+        assert '账户余额: 0 CNY' in ' '.join(output.split())
+        assert 'API Key 额度: 不限额' in ' '.join(output.split())
+        assert '余额查询时间: 2026-11-30T00:00:00+00:00' in ' '.join(output.split())
 
 
 def test_status_uses_resumed_task_instead_of_startup_model(monkeypatch, capsys):
@@ -3364,21 +3374,22 @@ def test_resume_fullscreen_groups_directories_and_opens_highlighted_session(monk
     monkeypatch.setattr(Composer, 'active', lambda _: nullcontext())
     monkeypatch.setattr(Composer, 'size', staticmethod(lambda: os.terminal_size((80, 8))))
     commands = iter(['/resume', '/exit'])
-    keys = iter(['down', 'down', 'enter'])
+    keys = iter(['down', 'down', 'down', 'enter'])
     monkeypatch.setattr(Composer, 'read', lambda *_: next(commands))
     monkeypatch.setattr(Composer, 'key', lambda *_: next(keys))
     paths = []
 
-    def call_api(path):
-        if path == '/runtime/models':
+    def call_api(path, **_):
+        if path in {'/runtime/models', '/integrations/wechat', '/daily-chat?limit=1'}:
             return {}
         paths.append(path)
         if path.startswith('/runtime/skills/diagnostics'):
             return {'skill_directories_with_invalid_names': []}
-        if path == '/runtime/sessions?picker=true':
-            return [{'session_id': number, 'task_id': number, 'directory': directory,
+        if path == '/runtime/sessions?picker=true&include_daily_chat=true':
+            work_sessions = [{'session_id': number, 'task_id': number, 'directory': directory,
                      'title': '同名会话', 'status': 'completed', 'updated_at': f'2026-12-09T15:0{hour}:00+08:00'}
                     for number, directory, hour in ((8, '/repo/a', 4), (7, '/repo/b', 3), (6, '/repo/a', 2))]
+            return [*work_sessions, {'session_id': 'daily-chat:1', 'title': '闲聊记录', 'status': '闲聊'}]
         if path == '/runtime/sessions/7':
             return {'session_id': 7, 'task_id': 7, 'messages': [{'role': 'user', 'content': '选中的聊天'}]}
         if path == '/runtime/tasks/7':
@@ -3386,11 +3397,12 @@ def test_resume_fullscreen_groups_directories_and_opens_highlighted_session(monk
         assert path.startswith('/runtime/model-balance')
         return {}
 
-    runtime_chat(call_api, directory_project='/repo/a')
+    runtime_chat(call_api, directory_project='/repo/a', workspace_chat=True)
 
     output = capsys.readouterr().out
     page = output.split('\x1b[?1049h')[1].split('\x1b[?1049l')[0]
     assert '/repo/a' in page and '/repo/b' in page
+    assert page.index('日常聊天') < page.index('闲聊记录') < page.index('/repo/a')
     assert page.index('#8') < page.index('#6') < page.index('#7')
     assert any('› 同名会话' in row and '#7' in row and '12-09' in row for row in page.splitlines())
     assert '选中的聊天' in output.split('\x1b[?1049l')[1]
@@ -3411,10 +3423,13 @@ def test_command_and_skill_picker_prefill_without_submitting(monkeypatch, comman
     def choose(_self, label, options, _selected):
         assert '回车填入' in label
         assert options[chosen].startswith(expected_draft)
-        if command == '/skills':
-            assert options == ['$reader  v1  阅读材料']
         return chosen
 
+    def choose_skill(_self, skills):
+        assert skills == [('reader', '阅读材料')]
+        return '$reader '
+
+    monkeypatch.setattr(Composer, 'choose_skill', choose_skill)
     monkeypatch.setattr(Composer, 'read', read)
     monkeypatch.setattr(Composer, 'choose', choose)
 
@@ -3439,13 +3454,15 @@ def test_task_picker_prioritizes_pending_and_cancel_avoids_opening(monkeypatch):
     commands = iter(['/tasks', '/exit'])
     monkeypatch.setattr(Composer, 'read', lambda *_: next(commands))
 
-    def choose(_self, label, options, selected):
-        assert '回车打开' in label and selected == 0
-        assert options[0].startswith('需要处理  #4  授权工具')
-        assert options[1].startswith('已结束  #3')
+    def panel(_composer, load_page, *, start):
+        assert start == 3
+        assert load_page(start) == [
+            (None, '需要处理', None), (4, '#4  授权工具  待授权任务', '/authorize 查看授权'),
+            (None, '已结束', None), (3, '#3  已完成  已结束任务', ''),
+        ]
         return None
 
-    monkeypatch.setattr(Composer, 'choose', choose)
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.show_status_panel', panel)
 
     def api(path):
         if path == '/runtime/models':
@@ -3811,6 +3828,44 @@ def test_workspace_model_routes_work_with_directory_and_session_checks(monkeypat
         assert not any(path.startswith('/runtime/project-sessions?') for path, _, _ in requests)
 
 
+@pytest.mark.parametrize(('action', 'target', 'prompt', 'accepted'), [
+    ('web', 'https://github.com/gkd-kit/gkd', 'https://github.com/gkd-kit/gkd 帮我分析一下这个项目是干什么的', True),
+    ('project', 'https://github.com/gkd-kit/gkd', 'https://github.com/gkd-kit/gkd 帮我分析一下这个项目是干什么的', True),
+    ('web', 'https://example.com/guide', '能用大白话讲讲这篇指南吗？（https://example.com/guide）', True),
+    ('web', 'https://example.com/other', '总结一下 https://example.com/guide', False),
+    ('web', 'http://127.0.0.1/guide', '总结一下 http://127.0.0.1/guide', False),
+])
+def test_workspace_routes_public_link_without_binding_a_project(monkeypatch, capsys, action, target, prompt, accepted):
+    commands = iter([prompt, '/exit'])
+    drafts = []
+    submissions = []
+
+    def read(_self, _label, draft, _candidates):
+        drafts.append(draft)
+        return next(commands)
+
+    def api(path, *, method='GET', body=None, timeout=None):
+        if path == '/daily-chat' and method == 'POST':
+            assert body == {'prompt': prompt, 'workspace_routing': True}
+            return {'work_route': {'action': action, 'target': target}}
+        if path == '/runtime/tasks' and method == 'POST':
+            submissions.append(body)
+            return {'task_id': 7}
+        assert path == '/runtime/tasks/7' and method == 'GET'
+        return {'id': 7, 'status': 'completed', 'result': '网页分析结果', 'artifacts': []}
+
+    monkeypatch.setattr('personal_ai.interfaces.cli.chat.Composer.read', read)
+    runtime_chat(api, workspace_chat=True)
+
+    captured = capsys.readouterr()
+    assert submissions == ([{'prompt': prompt}] if accepted else [])
+    if accepted:
+        assert '网页分析结果' in captured.out
+    else:
+        assert drafts[-1] == prompt
+        assert '请在消息里附上要读取的公开网页链接' in captured.out + captured.err
+
+
 def test_workspace_model_routes_current_directory_into_runtime(monkeypatch, capsys):
     prompt = '麻烦把 README 过一遍，顺手理顺结构。'
     commands = iter([prompt, '/exit'])
@@ -3965,6 +4020,7 @@ def test_web_fetch_authorization_is_confirmed_and_scoped_to_one_task(monkeypatch
     ([('text', '1')], True),
     ([('text', '2')], False),
     (['up', 'escape'], False),
+    ([('text', 'o')], 'once'),
     (['paste_start', ('text', 'y'), 'paste_end', 'escape'], False),
 ])
 def test_chat_prompts_when_web_fetch_is_proposed(monkeypatch, capsys, keys, approved):
@@ -4007,7 +4063,10 @@ def test_chat_prompts_when_web_fetch_is_proposed(monkeypatch, capsys, keys, appr
         raise AssertionError(target)
 
     runtime_chat(call_api, 7)
-    assert writes == [(f'{path}/web-approval', {'request_id': request['id'], 'approved': approved})]
+    payload = {'request_id': request['id'], 'approved': bool(approved)}
+    if approved == 'once':
+        payload['once'] = True
+    assert writes == [(f'{path}/web-approval', payload)]
     assert request['url'] not in capsys.readouterr().out
 
 
@@ -4027,6 +4086,20 @@ def test_chat_can_continue_legacy_web_interrupt_in_same_task(monkeypatch, capsys
     runtime_chat(call_api, 7)
     assert mutations == [('/runtime/tasks/7/followup', {'prompt': '继续'})]
     assert '网页读取已中断。输入「继续」可以接着做。' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('conflict', [True, False])
+def test_delivery_failure_points_to_the_relevant_next_step(monkeypatch, capsys, conflict):
+    task = {'id': 7, 'mode': 'interactive', 'status': 'completed', 'result': '回复',
+            'delivery_failures': [{'artifact_id': 3, 'conflict': conflict, 'reason': '保存未完成'}]}
+    inputs = iter(['/artifacts', '/exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(inputs))
+    runtime_chat(lambda path: task, 7)
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert ('原文件和草稿都已保留' in output) is conflict
+    assert ('用 /artifacts 查看差异' in output) is conflict
+    assert ('/artifacts retry' in output) is not conflict
 
 
 def test_wechat_bind_cli_renders_qr_and_completes_poll(monkeypatch, capsys):
@@ -4082,3 +4155,66 @@ def test_wechat_status_explains_recovery_and_issue_type(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert '自动重连' in output and '微信排队 2 条' in output
     assert '任务 #5 · 审批提醒 · 发送结果待核对' in output
+
+
+@pytest.mark.parametrize('prompt,extra,save', [
+    ('刚才的方法很好，以后也这样。',['先写结论','2'],True),
+    ('以后这类概览都先写结论。',['2'],True),
+    ('以后这类概览都先写结论。',['1'],False),
+    ('以后也这样做。',[''],False)])
+def test_learn_natural_language_freezes_only_after_selection(monkeypatch, capsys, prompt, extra, save):
+    inputs=iter([prompt,*extra,'/exit'])
+    monkeypatch.setattr('builtins.input',lambda _:next(inputs))
+    calls=[]
+    def api(path,*,method='GET',body=None):
+        if method=='POST':
+            calls.append((path,body));return {'id':12,'status':'prepared'}
+        return {'id':7,'status':'completed','mode':'interactive','skill_scope':'installed','result':'回复',
+                'artifacts':[{'id':9,'kind':'runtime_response'}]}
+    runtime_chat(api,7,project_key='项目甲')
+    assert len(calls)==int(save)
+    if save:
+        path,body=calls[0]
+        assert path=='/runtime/tasks/7/skill-revisions' and body['artifact_id']==9
+        assert body['feedback']==('先写结论' if len(extra)>1 else prompt)
+        assert '当前做法未改变' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('matched',[True,False])
+def test_scoped_rsi_project_chat(monkeypatch,capsys,matched):
+    from urllib.parse import parse_qs,urlsplit
+    commands=iter(['这个项目积累了什么经验？','这周哪些问题反复出现？','/exit'])
+    monkeypatch.setattr('builtins.input',lambda _:next(commands))
+    queries=[]
+    def api(path,**kwargs):
+        if path=='/runtime/tasks/7':
+            return dict(id=7,mode='interactive',status='completed',result='好',project_directory='/work/B',
+                        project_digest=sha256(b'/work/B' if matched else b'/work/A').hexdigest())
+        if path.startswith('/skills/learning-status?'):
+            assert parse_qs(urlsplit(path).query)['project_key']==['/work/B']
+            queries.append(urlsplit(path).path)
+            return dict(sources=[],classification_stop='authorization_changed')
+        if path.startswith('/rsi/'):
+            assert parse_qs(urlsplit(path).query)['project_key']==['/work/B']
+            queries.append(urlsplit(path).path)
+            return [] if 'experience' in path else dict(start='2026-12-14',end='2026-12-16',total=0,groups=0,releases=0,repeats=0,items=[])
+        raise AssertionError(path)
+    runtime_chat(api,7,directory_project='/work/A',workspace_chat=True)
+    assert queries==(['/rsi/experience','/skills/learning-status','/rsi/week'] if matched else [])
+    if matched:assert '分类时授权发生了变化' in capsys.readouterr().out
+    if not matched:assert '无法核对' in capsys.readouterr().out
+
+
+def test_active_experience_only_lists_bound_versions(monkeypatch,capsys):
+    commands=iter(['哪些改进还在用？','/exit'])
+    monkeypatch.setattr('builtins.input',lambda _:next(commands))
+    def api(path,**kwargs):
+        if path=='/runtime/tasks/7':
+            return dict(id=7,mode='interactive',status='completed',result='好',project_directory='/work/B',
+                        project_digest=sha256(b'/work/B').hexdigest())
+        assert path.startswith('/rsi/experience?')
+        return [dict(version=dict(state=state,completed_tasks=1),revision=n,previous=[],superseded=False,
+                    evaluation=None,published_at='a') for n,state in enumerate(['active','trial','rolled_back'],1)]
+    runtime_chat(api,7,directory_project='/work/B',workspace_chat=True)
+    text=capsys.readouterr().out
+    assert '技能修订 #1' in text and '技能修订 #2' not in text and '技能修订 #3' not in text

@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { registerReviewedBash } from '../../src/pi/reviewed-bash.mts';
 
-function tool(approved) {
+function tool(approved, runInDocker) {
   let registered;
-  registerReviewedBash({ registerTool(value) { registered = value; } }, approved);
+  registerReviewedBash({ registerTool(value) { registered = value; } }, approved, runInDocker);
   return registered;
 }
 
@@ -27,4 +27,21 @@ test('approved exec argv is quoted literally and model command is not run', asyn
     { command: 'exit 99', timeout: 2 }, undefined, undefined, { cwd: process.cwd() });
   assert.equal(result.isError, undefined);
   assert.equal(result.content[0].text, literal);
+});
+
+
+test('approved Docker execution receives only the reviewed call id and the cancellation signal', async () => {
+  const approvals = new Map([['sandbox', 'docker']]);
+  const controller = new AbortController();
+  const bash = tool(approvals, async (id, signal) => {
+    assert.equal(id, 'sandbox');
+    assert.equal(signal, controller.signal);
+    return { allowed: true, status: 'ok', text: '/work' };
+  });
+  const args = { command: 'exit 99', timeout: 1 };
+  const ctx = { cwd: process.cwd() };
+  const result = await bash.execute('sandbox', args, controller.signal, undefined, ctx);
+  assert.equal(result.isError, false);
+  assert.equal(result.content[0].text, '/work');
+  assert.equal((await bash.execute('sandbox', args, controller.signal, undefined, ctx)).isError, true);
 });

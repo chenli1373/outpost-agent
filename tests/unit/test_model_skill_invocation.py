@@ -574,3 +574,21 @@ def test_review_recovers_complete_skill_pages_and_rejects_tampered_body():
         frozen_skill_invocations([beginning], [identity])
     with pytest.raises(StateConflict, match='摘要不匹配'):
         frozen_skill_invocations([beginning, page(len(first), '被改写')], [identity])
+
+
+def test_frozen_catalog_only_rebuilds_on_activation(tmp_path):
+    from unittest.mock import Mock
+    runtime = Mock()
+    runtime.store.path = tmp_path / 'test.db'
+    runtime.activated_skill_names.side_effect = [set(), {'reports'}]
+    catalog = {'a': {'description': '整理', 'version': 'v1'},
+               'reports': {'description': '报告', 'version': 'v2', 'paths': ['*.md']}}
+    gateway = SkillInvocation(None, {'model_selection': None}, 1, catalog, None, runtime=runtime)
+    first = gateway.binding()
+    assert gateway.refresh_catalog() == first.description and '报告' not in first.description
+    assert gateway.binding() is first
+    assert '报告' in gateway.refresh_catalog()
+    second = gateway.binding()
+    assert second is not first
+    assert all(gateway.refresh_catalog() == second.description for _ in range(10))
+    assert runtime.activated_skill_names.call_count == 2

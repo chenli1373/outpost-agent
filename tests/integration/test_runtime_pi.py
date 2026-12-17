@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from personal_ai.artifacts import export_runtime_artifact
 from personal_ai.policy import PermissionBroker, PolicyReview
 from personal_ai.runtime import AgentLoop, Message, ModelTurn, PiModelAdapter, RuntimeHooks, RuntimeService
 from personal_ai.runtime.context import ContextLimit
+from personal_ai.runtime.docker_sandbox import DockerSandbox, SandboxResult
 from personal_ai.runtime.context.summary import SUMMARY_PREFIX
 from personal_ai.adapters.pi.runner import PiRunner, WorkerError, WorkerResult
 from personal_ai.domain.calls import ModelProviderError, ToolCall
@@ -549,7 +551,10 @@ def test_pi_model_adapter_denies_tool_before_native_execution(tmp_path, state, r
         assert result.stop_reason == 'permission_not_authorized' and result.text is None
     else:
         assert result.text == '未调用工具'
-    assert [event['type'] for event in events] == ['task_created', 'session_started', 'tool_denied', 'tool_finished']
+    assert [event['type'] for event in events] == ['task_created', 'session_started', 'approval_decision', 'tool_denied', 'tool_finished']
+    assert events[2]['detail']['layer'] == (2 if state == 'declared' else 1)
+    assert events[2]['detail']['outcome'] == 'deny'
+    assert 'fixture-private-content' not in str(events[2])
     assert events[-1]['detail']['status'] == 'denied'
     assert events[-1]['detail']['side_effect'] == 'none'
 
@@ -949,6 +954,8 @@ def test_real_pi_worker_compacts_tool_results_but_keeps_original(
     ('write', True, None, False, None, 'disconnect_before_review'),
     pytest.param('write', True, None, True, None, 'policy_timeout', id='tool-policy-timeout'),
     pytest.param('bash', True, None, True, None, 'bash_timeout', id='native-bash-timeout'),
+    pytest.param('bash', True, None, False, None, 'docker_sandbox', id='docker-sandbox'),
+    pytest.param('bash', False, None, False, None, 'docker_sandbox', id='docker-sandbox-denied'),
     ('write', True, None, True, None, 'disconnect_after_review'),
     ('write', False, None, True, None, 'disconnect_after_denial'),
     pytest.param('read', True, None, True, '未授权的首稿正文', None, id='scoped-read-denial'),
@@ -987,6 +994,22 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
     unadvertised = disconnect == 'unadvertised'
     if unadvertised:
         disconnect = None
+    docker_sandbox = disconnect == 'docker_sandbox'
+    docker_calls = []
+    if docker_sandbox:
+        disconnect = None
+        image = os.environ.get('OUTPOST_TEST_SANDBOX_IMAGE_ID')
+        sandbox = DockerSandbox(image or 'sha256:' + '0' * 64, state=tmp_path)
+
+        async def docker(*args, timeout):
+            docker_calls.append(args)
+            return SandboxResult(0, 'gvisor-fixture' if args[1] == 'exec' else '', False)
+
+        if image is None:
+            monkeypatch.setattr(sandbox, '_docker', docker)
+            monkeypatch.setattr('personal_ai.runtime.docker_sandbox.os.getuid', lambda: 1000)
+    else:
+        sandbox = None
     bash_timeout = disconnect == 'bash_timeout'
     if bash_timeout:
         disconnect = None
@@ -1014,6 +1037,8 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
         capability = 'artifact.write'
     else:
         arguments = {'command': 'sleep 10', 'timeout': 1} if bash_timeout else {'command': 'printf native-bash'}
+        if docker_sandbox:
+            arguments = {'command': 'pwd'}
         capability = 'shell.command'
     requests = []
 
@@ -1029,6 +1054,12 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
                 delta = {'role': 'assistant', 'tool_calls': [{
                     'index': 0, 'id': 'call-replay-read-after', 'type': 'function',
                     'function': {'name': 'read', 'arguments': json.dumps({'path': str(target)})},
+                }]}
+                finish_reason = 'tool_calls'
+            elif docker_sandbox and authorized and len(requests) == 2:
+                delta = {'role': 'assistant', 'tool_calls': [{
+                    'index': 0, 'id': 'call-docker-next', 'type': 'function',
+                    'function': {'name': 'bash', 'arguments': json.dumps({'command': 'printf docker-next'})},
                 }]}
                 finish_reason = 'tool_calls'
             elif has_tool_result:
@@ -1112,7 +1143,8 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
                                                   replay_edits={target: (b'before', sha256(b'before').hexdigest(),
                                                                         sha256(b'wrong' if replay_edit_changed else b'after').hexdigest())}
                                                   if replay_edit else {},
-                                                  allowed_commands=frozenset({'sleep'} if bash_timeout else {'printf'})),
+                                                  allowed_commands=frozenset({'sleep'} if bash_timeout else {'pwd', 'printf'}),
+                                                  docker_sandbox=sandbox),
                              permission=permission)
         target_created_after_review = disconnect == 'target_created_after_review'
         if target_created_after_review:
@@ -1324,6 +1356,19 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
         assert result.stop_reason == 'permission_not_authorized' and result.text is None
     else:
         assert result.text == f'{tool_name} 完成'
+    if docker_sandbox and authorized:
+        assert len(requests) == 3
+        traces = runtime.tool_calls(task_id)
+        assert [trace['status'] for trace in traces] == ['ok', 'ok']
+        expected = ['gvisor-fixture', 'gvisor-fixture'] if docker_calls else ['/work', 'docker-next']
+        tool_messages = [message['content'].strip() for message in requests[-1]['messages'] if message.get('role') == 'tool']
+        assert tool_messages == expected
+        if docker_calls:
+            assert [args[1] for args in docker_calls] == ['ls', 'create', 'start', 'exec', 'exec', 'rm']
+            assert docker_calls[3][2] == docker_calls[4][2]
+        assert len([event for event in runtime.events(task_id) if event['type'] == 'docker_sandbox_command']) == 2
+        assert not list(state.glob('sandbox-*'))
+        return
     if replay_read_after_edit:
         assert len(requests) == 3
         mutation, read = runtime.tool_calls(task_id)
@@ -1416,13 +1461,17 @@ def test_real_pi_worker_applies_policy_before_running_native_tools(tmp_path, too
             'denied', 'permission_not_authorized', 'none',
         )
         assert not target.exists()
+        assert not docker_calls
+        assert not any(event['type'] == 'docker_sandbox_command' for event in runtime.events(task_id))
         return
     observations = [event for event in runtime.events(task_id) if event['type'] == 'pi_context_view']
     assert len(observations) == 2
     assert all(set(event['detail']) == {'json_chars', 'utf8_bytes', 'model_call_id', 'components'} for event in observations)
     events = [event['type'] for event in runtime.events(task_id) if event['type'] not in {'pi_context_view', 'pi_context_compacted'}]
     assert events[:2] == ['task_created', 'session_started']
-    expected_events = ['tool_reviewed', 'tool_started']
+    expected_events = ['tool_reviewed', 'tool_started', 'approval_decision']
+    decision, = [event['detail'] for event in runtime.events(task_id) if event['type'] == 'approval_decision']
+    assert decision['outcome'] == 'allow'
     if tool_name in ('write', 'edit'):
         expected_events.append('artifact_written')
         artifact, = [item for item in runtime.artifacts(task_id) if item['kind'] == 'runtime_file']
@@ -1622,6 +1671,7 @@ def test_runtime_persists_partial_usage_after_provider_retry(
 @pytest.mark.parametrize(('protocol', 'resource', 'http_failure', 'reasoning_tokens'), [
     ('openai-responses', 'responses', None, None), ('anthropic-messages', 'messages', None, None),
     ('openai-responses', 'responses', 429, None),
+    ('openai-responses', 'responses', 'dev_model_budget', None),
     ('openai-responses', 'responses', 400, None),
     ('anthropic-messages', 'messages', 'overloaded_event', None),
     ('openai-responses', 'responses', None, 'omitted'),
@@ -1655,7 +1705,7 @@ def test_provider_http_sends_tool_output_with_original_call_id(tmp_path, protoco
                 self.end_headers()
                 self.wfile.write(b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"private fixture"}}\n\n')
                 return
-            if http_failure and len(requests) == 2:
+            if http_failure in (400, 429) and len(requests) == 2:
                 message = ('fixture rate limit' if http_failure == 429
                            else 'function_call_output requires call_id on HTTP requests')
                 self.send_response(http_failure)
@@ -1723,6 +1773,10 @@ def test_provider_http_sends_tool_output_with_original_call_id(tmp_path, protoco
             'baseUrl': f"http://127.0.0.1:{server.server_port}{'/v1' if resource == 'responses' else ''}",
             'apiKey': 'fixture', 'models': [{'id': 'fixture', 'contextWindow': 8192, 'maxTokens': 1024}],
         }}}))
+        if http_failure == 'dev_model_budget':
+            budget = state / 'dev-model-budget'
+            budget.mkdir()
+            (budget / 'limit').write_text('1')
         runtime = RuntimeStore(Store(state / 'tickets.sqlite3'))
         runner = PiRunner(state, 'fixture', 'fixture', None, session_cwd=workspace)
         service = RuntimeService(runtime, lambda: PiModelAdapter(runner, reuse_session=True, retry_transient=True),
@@ -1753,6 +1807,14 @@ def test_provider_http_sends_tool_output_with_original_call_id(tmp_path, protoco
         finally:
             server.shutdown()
 
+    if http_failure == 'dev_model_budget':
+        assert (result.status, result.reason) == ('failed', 'dev_model_budget')
+        call, = runtime.model_calls(task_id)
+        assert (call['stop_reason'], call['tokens']) == ('dev_model_budget', 15)
+        tool, = runtime.tool_calls(task_id)
+        assert (tool['tool'], tool['status']) == ('read', 'ok')
+        assert len(requests) == 1
+        return
     if http_failure:
         reason = {429: 'provider_http_429', 400: 'provider_protocol',
                   'overloaded_event': 'provider_overloaded'}[http_failure]

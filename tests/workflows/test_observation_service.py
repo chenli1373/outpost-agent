@@ -276,3 +276,173 @@ def test_one_shot_review_rechecks_boundary_after_budget_probe(review_case, monke
     assert runtime.observation_review_packet(task, artifact, scope)['status'] == 'unreviewed'
     with store.session() as db:
         assert db.execute('SELECT COUNT(*) FROM model_calls').fetchone()[0] == 0
+
+
+def test_advice_survives_reload(review_case):
+    store, runtime, task, artifact, scope, options = review_case
+    expected = {'verdict':'pass', 'findings':[], 'suggestions':['可以把结论放在开头。']}
+    async def runner(prompt):
+        return json.dumps(expected)
+    asyncio.run(review_runtime_artifact(store, runtime, runner, task, artifact, scope, **options))
+    assert RuntimeStore(store).saved_observation_review(task, artifact, scope) == expected
+
+
+@pytest.mark.parametrize('phase', ['before_dispatch', 'before_parse', 'before_save'])
+def test_classification_rechecks_grant_in_transaction(classification_case, monkeypatch, phase):
+    store, runtime, task, _, scope, digest, options = classification_case
+    original = store.start_call if phase == 'before_dispatch' else runtime.propose_workflow
+
+    def withdraw():
+        for value in (False, True):
+            store.set_skill_observation_policy(scope, project_digest=digest, extract_enabled=value)
+
+    def change_grant(*args, **kwargs):
+        withdraw()
+        return original(*args, **kwargs)
+
+    if phase == 'before_dispatch':
+        monkeypatch.setattr(store, 'start_call', change_grant)
+    elif phase == 'before_save':
+        monkeypatch.setattr(runtime, 'propose_workflow', change_grant)
+
+    async def runner(prompt):
+        assert phase != 'before_dispatch'
+        if phase == 'before_parse':
+            withdraw()
+            return '无效结果，已经撤权'
+        return '{"workflow":"research"}'
+
+    with pytest.raises(StateConflict, match='任务分类授权已变化'):
+        asyncio.run(propose_runtime_classification(store, runtime, runner, task, scope, automatic=True, **options))
+    assert store.automatic_usage()['used'] == int(phase != 'before_dispatch')
+    with store.session() as db:
+        assert not db.execute('SELECT 1 FROM runtime_task_classifications').fetchone()
+        assert db.execute('SELECT count(*) FROM model_calls').fetchone()[0] == int(phase != 'before_dispatch')
+
+
+@pytest.mark.parametrize('change', ["session_deleted_at='now'", 'session_archived=1', "observation_scope='other'"])
+@pytest.mark.parametrize('phase', ['before', 'during', 'after'])
+def test_hidden_or_unrelated_task_classification(classification_case, change, phase):
+    store, runtime, task, _, scope, digest, options = classification_case
+    def hide():
+        with store.session() as db:
+            db.execute(f'UPDATE runtime_tasks SET {change} WHERE id=?', (task,))
+    async def runner(prompt):
+        assert phase != 'before'
+        if phase == 'during':
+            hide()
+        return '{"workflow":"research"}'
+    if phase == 'before':
+        hide()
+        assert runtime.claim_classification([scope]) is None
+    proposal = propose_runtime_classification(store, runtime, runner, task, scope, **options)
+    if phase == 'after':
+        assert asyncio.run(proposal)['status']=='awaiting_confirmation'
+        hide()
+    else:
+        with pytest.raises(StateConflict, match='归档或删除|来源与分类'):
+            asyncio.run(proposal)
+        with store.session() as db:
+            assert not db.execute('SELECT 1 FROM runtime_task_classifications').fetchone()
+    assert not runtime.pending_classifications()
+    with pytest.raises(StateConflict):
+        runtime.confirm_workflow(task,scope,'research')
+
+
+def test_migration_missing_classified_parent(classification_case):
+    store, runtime, _, _, scope, digest, options = classification_case
+    parent, session = runtime.create_submission('项目', '输入', project_key='项目甲', preference_ids=[5],
+        observation_scope=str(scope), system_messages=lambda _: ())
+    runtime.complete_reply(parent, session, '回复', turn_detail={})
+    runtime.propose_workflow(parent,scope,'research')
+    runtime.confirm_workflow(parent,scope,'research')
+    branch, branch_session, _ = runtime.fork_interactive(parent,None,model_call_limit=2,tool_call_limit=2,
+                                            tool_proposal_limit=3,context_chars_limit=10000)
+    runtime.complete_reply(branch, branch_session, '继续', turn_detail={})
+    child, _, _ = runtime.fork_interactive(branch,None,model_call_limit=2,tool_call_limit=2,
+                                            tool_proposal_limit=3,context_chars_limit=10000)
+    runtime.delete_interactive(parent,session)
+    with store.session() as db:
+        db.execute('UPDATE runtime_tasks SET project_preference_source=NULL WHERE id=?',(branch,))
+        db.execute("DELETE FROM runtime_schema_migrations WHERE name LIKE 'project_preference_source%'")
+    assert RuntimeStore(store).task(branch)['project_preference_source']==''
+    assert runtime.task(child)['project_preference_source']==str(scope)
+
+
+@pytest.mark.parametrize('reply,valid', [('```json\n{"workflow":"research"}\n```',True),
+    ('{"workflow":"research","workflow":"research"}',False),('{"workflow":"research","note":1}',False),
+    ('说明\n```json\n{"workflow":"research"}\n```',False),('{"workflow":"research"}\n{"workflow":"research"}',False)])
+def test_classification_single_result(classification_case,reply,valid):
+    store,runtime,task,_,scope,_,options=classification_case
+    async def runner(prompt):
+        assert '{"workflow":"research"}' in prompt and 'weekly' not in prompt
+        return reply
+    proposal=propose_runtime_classification(store,runtime,runner,task,scope,**options)
+    if valid:
+        assert asyncio.run(proposal)['candidate']=='research'
+    else:
+        with pytest.raises(ValidationError):
+            asyncio.run(proposal)
+        assert not runtime.pending_classifications()
+
+
+def test_classification_reset_keeps_history_out_of_next_decision(classification_case):
+    store, runtime, first, _, scope, digest, _ = classification_case
+    def new(project='项目甲'):
+        task, session=runtime.create_submission('任务','材料', project_key=project,system_messages=lambda _: ())
+        runtime.complete_reply(task,session,'成果',turn_detail={})
+        return task
+    def propose(task):
+        return runtime.propose_workflow(task,scope,'research',automatic=True)['status']
+    assert propose(first)=='observing'
+    second=new()
+    assert propose(second)=='awaiting_confirmation'
+    runtime.confirm_workflow(second,scope,'research')
+    old=new()
+    other=new('乙')
+    other_digest=runtime.task(other)['project_digest']
+    runtime.propose_workflow(other,scope,'research')
+    runtime.confirm_workflow(other,scope,'research')
+    revision=runtime.workflow_revision(digest,*runtime.workflow_state(digest))
+    with pytest.raises(StateConflict):
+        runtime.reset_workflow(other_digest,'research',revision)
+    runtime.reset_workflow(digest,'research',revision)
+    runtime=RuntimeStore(store)
+    assert runtime.proposed_workflow(other_digest)=='research'
+    assert runtime.proposed_workflow(digest) is None
+    assert runtime.claim_classification([scope]) is None
+    with pytest.raises(StateConflict):
+        runtime.classification_input(old,scope)
+    assert propose(new())=='observing'
+    latest=new()
+    assert propose(latest)=='awaiting_confirmation'
+    runtime.confirm_workflow(latest,scope,'research')
+    with pytest.raises(StateConflict):
+        runtime.reset_workflow(digest,'research',revision)
+    assert runtime.proposed_workflow(digest)=='research'
+
+
+def test_explicit_retry_after_reset_and_stale_classification(classification_case):
+    store, runtime, failed, _, scope, digest, options=classification_case
+    def change_workflow():
+        task, session=runtime.create_submission('任务','材料',project_key='项目甲',system_messages=lambda _: ())
+        runtime.complete_reply(task,session,'成果',turn_detail={})
+        runtime.propose_workflow(task,scope,'research')
+        runtime.confirm_workflow(task,scope,'research')
+        revision=runtime.workflow_revision(digest,*runtime.workflow_state(digest))
+        runtime.reset_workflow(digest,'research',revision)
+    async def stale(prompt):
+        change_workflow()
+        return '{"workflow":"research"}'
+    async def retry(prompt):
+        return '{"workflow":"research"}'
+    with pytest.raises(StateConflict,match='撤销'):
+        asyncio.run(propose_runtime_classification(store,runtime,stale,failed,scope,**options))
+    assert runtime.claim_classification([scope]) is None
+    assert not runtime.pending_classifications()
+    proposal=asyncio.run(propose_runtime_classification(store,runtime,retry,failed,scope,**options))
+    assert proposal['status']=='awaiting_confirmation'
+    runtime.confirm_workflow(failed,scope,'research')
+    revision=runtime.workflow_revision(digest,*runtime.workflow_state(digest))
+    runtime.reset_workflow(digest,'research',revision)
+    assert not runtime.pending_classifications()

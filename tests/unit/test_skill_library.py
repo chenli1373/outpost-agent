@@ -42,7 +42,7 @@ def test_original_snapshot_identity_and_restart(setup):
     assert reopened.detail(first['version'])['digest'] == first['digest']
 
 
-def test_personal_install_freezes_updated_rules_and_carries_last_snapshot(tmp_path):
+def test_personal_install_updates_linked_rules_and_keeps_old_snapshot(tmp_path):
     library = SkillLibrary(Store(tmp_path / 'state.sqlite3'))
     root = tmp_path / 'reader'
     root.mkdir()
@@ -53,8 +53,10 @@ def test_personal_install_freezes_updated_rules_and_carries_last_snapshot(tmp_pa
     first = library.install_local(root, personal=True, rules_path=rules)
     library.bind('项目甲', first['version'])
     rules.write_text('核对调用和返回值')
-    with pytest.raises(StateConflict, match='不可覆盖'):
-        library.install_local(root, personal=True, rules_path=rules)
+    rules_only = library.install_local(root, personal=True)
+    assert rules_only['version'] != first['version'] and rules_only['digest'] == first['digest']
+    assert library.install_local(root, personal=True, rules_path=rules)['version'] == rules_only['version']
+    assert library.trial_document(rules_only['version'])['acceptance_rules']['text'] == '核对调用和返回值'
     entry.write_text('# 新导读')
     updated = library.install_local(root, personal=True, rules_path=rules)
     assert updated['version'] != first['version'] and updated['status'] == 'pending'
@@ -66,9 +68,9 @@ def test_personal_install_freezes_updated_rules_and_carries_last_snapshot(tmp_pa
     entry.write_text('# 第三版导读')
     with pytest.raises(StateConflict, match='非空 UTF-8'):
         library.install_local(root, personal=True, rules_path=rules)
-    assert {item['version'] for item in library.list()} == {first['version'], updated['version']}
-    inherited = library.install_local(root, personal=True)
-    assert inherited['acceptance_rules']['digest'] == updated['acceptance_rules']['digest']
+    with pytest.raises(StateConflict, match='原验收规则'):
+        library.install_local(root, personal=True)
+    assert {item['version'] for item in library.list()} == {first['version'], rules_only['version'], updated['version']}
 
 
 def test_install_with_rules_is_limited_to_personal_skills(tmp_path):

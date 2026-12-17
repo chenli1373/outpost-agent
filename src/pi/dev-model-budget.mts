@@ -17,10 +17,10 @@ export default function devModelBudget(pi: ExtensionAPI) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         }
       }
-      throw new Error(`本轮开发验收已达到模型请求上限（${limit} 次）`);
-    } catch (error) {
+      throw new Error('开发模型请求额度已用完');
+    } catch {
       ctx.abort();
-      throw error;
+      throw new Error('dev_model_budget');
     }
   });
 }

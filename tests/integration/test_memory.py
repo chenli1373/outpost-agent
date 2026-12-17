@@ -333,3 +333,21 @@ def test_logical_delete_of_distinct_proposals_from_one_ticket_after_index_upgrad
 
 
 pytestmark = pytest.mark.usefixtures("legacy_personal_skills")
+
+
+def test_task_diagnostics_skip_other_projects_and_recheck_evidence(tmp_path,monkeypatch):
+    from personal_ai.application.project_memory import ProjectMemory
+    store=Store(tmp_path/'db');mem=Memory(store);ctx=ProjectMemory(mem)
+    store.set_auto('test',True);mem.set_sharing('test','test',True)
+    ticket=store.ingest('x','hash','demo','v1');store.change(ticket,'observed','accepted')
+    scope=mem.project_scope('test','here')
+    first=mem.propose(MemoryValue(key='tone',text='示例',kind='feedback',scope=scope),ticket);mem.confirm(first)
+    mem.remember(MemoryValue(key='tone',text='其他项目',kind='user',scope='other'))
+    monkeypatch.setattr(mem,'list',lambda:pytest.fail('must not enumerate unrelated memories'))
+    task=dict(observation_scope='test',project_digest='here',preference_ids=f'[{first}]')
+    assert ctx.diagnostics(task,'test','test')['currently_eligible_ids']==[first]
+    with store.session() as db:db.execute("update tickets set status='failed' where id=?",(ticket,))
+    report=ctx.diagnostics(task,'test','test')
+    assert not report['currently_eligible_ids'] and not ctx.context('test','here','test')
+    assert report['filtered']==[{'id':first,'reason':'来源或适用条件已变化，暂不使用'}]
+    assert '示例' not in str(report)

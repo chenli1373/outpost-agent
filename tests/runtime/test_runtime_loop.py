@@ -251,7 +251,7 @@ def test_agent_loop_persists_messages_events_and_tool_roundtrip(tmp_path):
     assert runtime.tool_calls(task_id)[0]['argument_keys'] == ['path']
     assert [event['type'] for event in runtime.events(task_id)] == [
         'task_created', 'session_started', 'user_message', 'model_turn',
-        'tool_reviewed', 'tool_finished', 'model_turn', 'artifact_written', 'session_finished',
+        'tool_reviewed', 'approval_decision', 'tool_finished', 'model_turn', 'artifact_written', 'session_finished',
     ]
     assert runtime.artifacts(task_id)[0]['content_ref'].startswith('runtime-message://')
 

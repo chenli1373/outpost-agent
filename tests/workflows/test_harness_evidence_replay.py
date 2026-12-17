@@ -81,6 +81,7 @@ def test_valid_baseline_keeps_evidence_metadata_without_spending_repair_round(tm
     assert baseline['stage'] == 'baseline'
     assert baseline['verdict'] == 'revise'
     assert baseline['expected_verdict'] == 'revise'
+    assert baseline['outcome'] == 'no_change_needed' and '无需修复' in baseline['explanation']
     assert baseline['verdict_matches_expected'] is True
     assert baseline['findings_count'] == baseline['evidence_count'] == 1
     assert baseline['evidence_required'] is True
@@ -98,6 +99,7 @@ def test_valid_format_does_not_hide_wrong_baseline_verdict(tmp_path):
     assert result['attempts'] == 0
     assert result['error'] == 'review_format_failure_not_reproduced'
     baseline, = result['history']
+    assert baseline['outcome'] == 'verdict_mismatch' and '放行' in baseline['explanation']
     assert baseline['verdict_matches_expected'] is False
     assert baseline['verdict'] == 'pass'
     assert baseline['evidence_count'] == 0

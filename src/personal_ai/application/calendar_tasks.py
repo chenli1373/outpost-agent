@@ -14,7 +14,9 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 
-from .legacy_reports import ExistingReports, SHANGHAI, next_weekly, weekly_bounds
+from zoneinfo import ZoneInfo
+
+SHANGHAI = ZoneInfo('Asia/Shanghai')
 from .scheduled_reports import model_request, render_result, report_sources
 from ..skills.scheduled.catalog import SOURCES
 from ..skills.artifact_rules import checker
@@ -82,7 +84,7 @@ class ScheduledNetworkGateway:
         return result
 
 
-class CalendarTasks(ExistingReports):
+class CalendarTasks:
     def __init__(self, store, output_root, *, skills=None, catalog=None):
         self.skills = skills
         self.jobs = {}
@@ -103,23 +105,13 @@ class CalendarTasks(ExistingReports):
                 CREATE TABLE IF NOT EXISTS calendar_runs (
                     plan_id INTEGER NOT NULL REFERENCES calendar_plans(id), due REAL NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending', task_id INTEGER UNIQUE,
-                    started REAL, reason TEXT, delivery TEXT NOT NULL DEFAULT 'pending', files TEXT,
-                    spec TEXT, queued_at REAL, request_key TEXT, notice TEXT NOT NULL DEFAULT 'not_requested',
+                    started REAL, finished REAL, extra_calls INTEGER NOT NULL DEFAULT 0, reason TEXT, delivery TEXT NOT NULL DEFAULT 'pending', files TEXT,
+                    spec TEXT NOT NULL, queued_at REAL, request_key TEXT, notice TEXT NOT NULL DEFAULT 'not_requested',
                     PRIMARY KEY (plan_id, due)
                 );
             ''')
 
-            if 'creation_digest' not in {item['name'] for item in db.execute('PRAGMA table_info(calendar_plans)')}:
-                db.execute('ALTER TABLE calendar_plans ADD COLUMN creation_digest TEXT')
-            for column, kind in (('spec', 'TEXT'), ('queued_at', 'REAL'), ('request_key', 'TEXT'),
-                                 ('notice', "TEXT NOT NULL DEFAULT 'not_requested'"), ('parent_due', 'REAL'),
-                                 ('module', 'TEXT'), ('report_data', 'TEXT'), ('finished', 'REAL'),
-                                 ('extra_calls', 'INTEGER NOT NULL DEFAULT 0')):
-                if column not in {item['name'] for item in db.execute('PRAGMA table_info(calendar_runs)')}:
-                    db.execute(f'ALTER TABLE calendar_runs ADD COLUMN {column} {kind}')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
-            db.execute("""UPDATE calendar_runs SET spec=(SELECT spec FROM calendar_plans WHERE id=calendar_runs.plan_id)
-                          WHERE spec IS NULL""")
             db.execute("UPDATE calendar_runs SET notice='unknown' WHERE notice='queued'")
 
     @staticmethod
@@ -172,13 +164,12 @@ class CalendarTasks(ExistingReports):
 
     def history(self, plan_id):
         with self.store.session() as db:
-            return [{key: row[key] for key in row.keys() if key != 'report_data'}
-                    | {'files': json.loads(row['files']) if row['files'] else None,
-                       'modules': {key: value[0] for key, value in json.loads(row['report_data'] or '{}').items()}}
-                    for row in db.execute('''SELECT r.plan_id,r.due,r.status,r.task_id,r.started,r.finished,r.reason,r.delivery,r.files,r.queued_at,r.notice,r.parent_due,r.module,r.report_data,
-                        (SELECT COUNT(*) FROM runtime_model_calls c WHERE c.task_id=r.task_id) + r.extra_calls AS model_calls,
-                        COALESCE((SELECT t.tool_calls FROM runtime_tasks t WHERE t.id=r.task_id),0) AS tool_calls
-                    FROM calendar_runs r WHERE plan_id=? ORDER BY due DESC''', (plan_id,))]
+            rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.task_id,r.started,r.finished,r.reason,
+                                      r.delivery,r.files,r.queued_at,r.notice,
+                                      (SELECT COUNT(*) FROM runtime_model_calls c WHERE c.task_id=r.task_id) + r.extra_calls AS model_calls,
+                                      COALESCE((SELECT t.tool_calls FROM runtime_tasks t WHERE t.id=r.task_id),0) AS tool_calls
+                               FROM calendar_runs r WHERE plan_id=? ORDER BY due DESC""", (plan_id,)).fetchall()
+            return [dict(row) | {'files': json.loads(row['files']) if row['files'] else None} for row in rows]
 
     def control(self, plan_id, action):
         target = {'pause': 'paused', 'resume': 'active', 'cancel': 'cancelled'}[action]
@@ -221,8 +212,7 @@ class CalendarTasks(ExistingReports):
                               plan_id)).fetchone()
             return self._plan(row)
 
-    def run_now(self, plan_id, now, request_key, *, weekly_due=None):
-        # Bring currently due normal occurrences into the queue before deduplicating.
+    def run_now(self, plan_id, now, request_key):
         self._enqueue(now)
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -237,30 +227,13 @@ class CalendarTasks(ExistingReports):
                 if existing['plan_id'] != plan_id:
                     raise StateConflict('此请求已用于另一项计划')
                 return dict(existing)
-            if weekly_due is not None and plan['spec']['kind'] != 'weekly':
-                raise StateConflict('只有技术周报可以指定周一期次')
-            if plan['spec']['kind'] == 'weekly':
-                due = weekly_due if weekly_due is not None else next_weekly(now) - 7 * 86400
-                local = datetime.fromtimestamp(due, SHANGHAI)
-                if due > now or (local.weekday(), local.hour, local.minute, local.second, local.microsecond) != (0, 9, 0, 0, 0):
-                    raise StateConflict('请选择已开始的北京时间周一 09:00 期次')
-                existing = db.execute('SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=? AND due=?',
-                                      (plan_id, due)).fetchone()
-                if existing is not None and existing['status'] == 'missed':
-                    db.execute("""UPDATE calendar_runs SET status='pending',delivery='pending',queued_at=?,request_key=?,
-                                 reason='manual_makeup_after_miss' WHERE plan_id=? AND due=? AND queued_at IS NULL""",
-                               (now, request_key, plan_id, due))
-                elif existing is None:
-                    db.execute('INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key) VALUES(?,?,?,?,?)',
-                               (plan_id, due, row['spec'], now, request_key))
-            else:
-                existing = db.execute("""SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=?
-                                      AND status IN ('pending','running') ORDER BY due LIMIT 1""", (plan_id,)).fetchone()
-                if existing is not None:
-                    return dict(existing)
-                due = now
-                db.execute('INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key) VALUES(?,?,?,?,?)',
-                           (plan_id, due, row['spec'], now, request_key))
+            existing = db.execute("""SELECT plan_id,due,status FROM calendar_runs
+                                      WHERE plan_id=? AND status IN ('pending','running') ORDER BY due LIMIT 1""", (plan_id,)).fetchone()
+            if existing is not None:
+                return dict(existing)
+            due = now
+            db.execute('INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key) VALUES(?,?,?,?,?)',
+                       (plan_id, due, row['spec'], now, request_key))
             return dict(db.execute('SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=? AND due=?',
                                    (plan_id, due)).fetchone())
 
@@ -295,12 +268,11 @@ class CalendarTasks(ExistingReports):
 
     @staticmethod
     def _finish(db, row, status, reason=None, *, delivery='not_delivered', files=None, started=None,
-                finished=None, report_data=None):
+                finished=None):
         return db.execute('''UPDATE calendar_runs SET status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
-            finished=?,report_data=?
-            WHERE plan_id=? AND due=? AND status=?''',
+            finished=? WHERE plan_id=? AND due=? AND status=?''',
             (status, reason, delivery, json.dumps(files) if files else None, started, finished,
-             json.dumps(report_data, ensure_ascii=False) if report_data else None, row['plan_id'], row['due'], row['status'])).rowcount
+             row['plan_id'], row['due'], row['status'])).rowcount
 
     def _notify(self, row, notify, title):
         def record(status):
@@ -342,7 +314,7 @@ class CalendarTasks(ExistingReports):
             if (key not in self.catalog or not self.catalog[key].collector or key in self.jobs
                     or now < self.next_poll.get(key, 0)):
                 continue
-            if self.source_authorized(key, now) or self._legacy_source_authorized(key, now):
+            if self.source_authorized(key, now):
                 self._start_job(key, self._poll(key, source, now))
 
     async def _poll(self, key, source, now):
@@ -362,8 +334,7 @@ class CalendarTasks(ExistingReports):
                     raise StateConflict('采集授权已失效')
                 return await self.skills.execute(grant, payload, valid)
 
-            collection = Collection(lambda at: self.source_authorized(key, at),
-                                    lambda at: self._legacy_source_authorized(key, at), binding, execute)
+            collection = Collection(lambda at: self.source_authorized(key, at), binding, execute)
             delay = await source.poll(collection, now)
             if not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay < 0:
                 raise ValueError('无效采集间隔')
@@ -473,7 +444,7 @@ class CalendarTasks(ExistingReports):
                 reason = None if ok else task['status']
                 status = 'completed' if ok else 'failed'
                 files = results = None
-                if spec['kind'] == 'weekly' or source or (spec.get('skill') and ok):
+                if source or (spec.get('skill') and ok):
                     session = runtime.runtime.latest_session(row['task_id'])
                     reply = runtime.runtime.last_reply(session['id']) if ok else ''
                     try:
@@ -485,7 +456,8 @@ class CalendarTasks(ExistingReports):
                         elif source:
                             files, partial, results = self._task_report(row, spec, reply, pages)
                         else:
-                            files, partial, results = self._report(row, reply, pages)
+                            files = None
+                            partial = False
                     except (ValueError, TypeError, KeyError, RecursionError):
                         status, reason = 'failed', 'source_failed'
                     except OSError:
@@ -494,8 +466,8 @@ class CalendarTasks(ExistingReports):
                         status = 'partial' if partial else 'completed'
                 with self.store.session() as db:
                     saved = self._finish(db, row, status, reason,
-                                         delivery='local' if files or (ok and not source and spec['kind'] != 'weekly') else 'not_delivered',
-                                         files=files, report_data=results, finished=now)
+                                         delivery='local' if files else 'not_delivered',
+                                         files=files, finished=now)
                 if saved and files:
                     self._notify(row, notify, spec['title'] + ('已保存' if status == 'completed' else '已部分生成'))
                 continue
@@ -542,8 +514,6 @@ class CalendarTasks(ExistingReports):
                 if saved:
                     self._notify(row, notify, '定时提醒（已延迟）' if now - row['due'] >= 60 else '定时提醒')
                 continue
-            if self._legacy_local_delivery(row, now, notify):
-                continue
             if source:
                 if row['plan_id'] in self.jobs:
                     continue
@@ -579,7 +549,7 @@ class CalendarTasks(ExistingReports):
                     else:
                         with self.store.session() as db:
                             saved = self._finish(db, row, 'partial', delivery='local', files=files,
-                                                 started=now, finished=now, report_data=results)
+                                                 started=now, finished=now, )
                         if saved:
                             self._notify(row, notify, spec['title'] + '数据不足')
                     continue
@@ -600,11 +570,8 @@ class CalendarTasks(ExistingReports):
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
             try:
-                if spec['kind'] == 'weekly':
-                    prompt = self._legacy_prompt(spec, row)
-                else:
-                    prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
-                                                     spec.get('inputs'))
+                prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
+                                                 spec.get('inputs'))
             except (StateConflict, ValueError, OSError, KeyError):
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
@@ -652,7 +619,7 @@ class CalendarTasks(ExistingReports):
                     sources.setdefault(url, []).append(' '.join(body.split()))
         return sources
 
-    _ai_module = staticmethod(verify_articles)  # old combined report contract
+    _ai_module = staticmethod(verify_articles)
 
     def _task_report(self, row, spec, reply, pages):
         entry = self.catalog[spec['report_source']]

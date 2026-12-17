@@ -43,7 +43,6 @@ from .memory import show_project_learning, choose_practice, format_memories, man
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
-from .legacy_inbox import handle_legacy_inbox
 from .status_panel import PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
 from .terminal import Composer, print_terminal_block, session_picker_lines
@@ -4699,13 +4698,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 if inbox_next_page and prompt in {'下一页', '还有吗', '还有吗？', '看看下一页'} and menu and menu[0] == task_id and menu[1] > monotonic():
                     command, args = '/inbox', ['next']
                 inbox_lookup = command == '/inbox'
-                if unified_inbox and not input_images:
-                    try:
-                        if handle_legacy_inbox(prompt, call_api, print):
-                            continue
-                    except _LOOKUP_ERRORS:
-                        print_error('无法读取旧资料或清单已变化，请核对工单编号或再说“看看旧收件箱”。')
-                        continue
                 explicit_inbox = inbox_dialogue.lookup(prompt)
                 chosen_rows = None
                 if unified_inbox and menu and not input_images and menu[0] == task_id and menu[1] > monotonic():
@@ -4848,13 +4840,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 stamp = item['received_at'][:16].replace('T', ' ')
                                 print(f"{index}. {item['name']} · {item['source']} · {stamp}\n   {item['path']}"
                                       .translate(_TERMINAL_CONTROLS))
-                                if item.get('legacy_ticket'):
-                                    print(f"  来自旧收件箱，可说“查看旧工单 {item['legacy_ticket']}”。")
-                                if upload := item.get('upload_request'):
-                                    print('  ' + inbox_dialogue.upload_label(upload))
-                                    if upload['status'] == 'waiting':
-                                        print('  说“查看微信文件申请”核对文件和用途。')
-                                elif not item['tasks']:
+                                if not item['tasks']:
                                     print('  已留存，随时可以继续处理。' if item.get('deferred') else '  已收到，还未交办。')
                                 for linked in item['tasks']:
                                     files = '\n'.join(linked['files'])

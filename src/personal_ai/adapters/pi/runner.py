@@ -41,6 +41,7 @@ def _provider_failure(record):
     if code == 'provider_authentication':
         return WorkerError(PI_AUTH_ERROR, reason=code, **usage)
     messages = {
+        'dev_model_budget': '本轮开发验收已达到模型请求上限或额度记录不可用',
         'provider_error': '模型请求失败，Pi 未提供 HTTP 状态码',
         'provider_connection': '模型服务连接失败或响应流中断',
         'provider_timeout': '模型服务客户端请求超时',
@@ -280,7 +281,7 @@ class PiRunner:
         records = [line for line in stdout.splitlines() if line.strip()]
         last = records[-1] if records else b''
         if process.returncode:
-            if last.startswith(b'{"error":"provider_'):
+            if last.startswith((b'{"error":"provider_', b'{"error":"dev_model_budget"')):
                 if failure := _provider_failure(json.loads(last)):
                     raise failure
             if last == b'{"error":"thinking_level_changed"}':

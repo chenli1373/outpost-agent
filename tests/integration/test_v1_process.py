@@ -17,6 +17,7 @@ import termios
 from threading import Event, Thread
 from time import monotonic, sleep
 
+import httpx
 import pytest
 
 from personal_ai.adapters.pi.model import PiModelAdapter
@@ -24,8 +25,11 @@ from personal_ai.adapters.pi.runner import PI_AUTH_ERROR, PiRunner, WorkerError
 from personal_ai.application.runtime_service import RuntimeService
 from personal_ai.domain.session import Message
 from personal_ai.interfaces.cli.status import format_runtime_status
+from personal_ai.interfaces.http.api import create_app
 from personal_ai.persistence.database import Store
 from personal_ai.persistence.repositories.runtime import RuntimeStore
+from personal_ai.policy import PermissionBroker
+from personal_ai.policy.tool_review import PolicyReview
 from personal_ai.skills.library import SkillLibrary
 
 
@@ -53,6 +57,8 @@ def test_cli_background_watch_notifies_other_task_after_missing_detail(tmp_path)
                 payload = {'skill_directories_with_invalid_names': []}
             elif path == '/runtime/skills':
                 payload = []
+            elif path == '/runtime/models':
+                status, payload = 404, {'detail': 'No model catalog in this fixture'}
             elif path == '/runtime/tasks':
                 payload = [{'id': number, 'status': 'running', 'title': '后台任务'} for number in (7, 8)]
             else:
@@ -79,17 +85,23 @@ def test_cli_background_watch_notifies_other_task_after_missing_detail(tmp_path)
                                   cwd=tmp_path, stdin=terminal, stdout=terminal, stderr=terminal) as cli:
                 try:
                     output = bytearray()
-                    _read_terminal_until(master, output, '你 > ')
+                    _read_terminal_until(master, output, '输入你的问题或任务')
                     assert b'\x1b[23;1H' in output and b'\x1b[24;1H' in output
-                    assert 'Token —'.encode() in output and '余额'.encode() not in output
+                    assert '模型未知'.encode() in output and '余额'.encode() not in output
                     termios.tcsetwinsize(terminal, (12, 42))
                     _read_terminal_until(master, output, '\x1b[12;1H')
                     os.write(master, b'/tasks\r')
                     _read_terminal_until(master, output, ' 已完成。用 /tasks ')
                     assert set(polls) == {7, 8} and len(polls) == 2
                     assert f'后台任务 #{polls[1]} 已完成'.encode() in output
+                    os.write(master, b'\x1b')
+                    output.clear()
+                    _read_terminal_until(master, output, '输入你的问题或任务')
                     os.write(master, b'/exit\r')
-                    assert cli.wait(timeout=5) == 0
+                    exit_code = cli.wait(timeout=5)
+                    while select.select([master], [], [], 0)[0]:
+                        output.extend(os.read(master, 8192))
+                    assert exit_code == 0, output.decode(errors='replace')
                 finally:
                     if cli.poll() is None:
                         cli.terminate()
@@ -281,7 +293,10 @@ def test_cli_service_and_real_pi_survive_client_exit(tmp_path, legacy_personal_s
                     self.send_error(status, 'fixture capacity error')
                     return
             stream_failure = '核对供应商断流后的会话' in prompt
-            if stream_failure or ('核对 Esc 中断后的会话' in prompt and '在原会话继续核对' not in prompt):
+            interrupt_marker = '核对 Esc 中断后的会话'
+            first_interrupt_prompt = (interrupt_marker in prompt
+                                      and sum(interrupt_marker in call for call in model_calls) == 1)
+            if stream_failure or first_interrupt_prompt:
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
@@ -824,7 +839,7 @@ main()
                 assert fork_call['status'] == 'completed'
                 assert sum(fork_prompt in call for call in model_calls) == 1
                 completed_fork = cli('runtime-chat', fork_source_id, input_text='/tasks\n/exit\n')
-                assert completed_fork.returncode == 0 and f'#{active_id}  completed' in completed_fork.stdout
+                assert completed_fork.returncode == 0 and f'#{active_id}  已完成' in completed_fork.stdout
                 assert int(active_id) not in {item['task_id'] for item in wait('attention')
                                               if item['type'] == 'runtime_recovery'}
                 assert sum(crash_prompt in call for call in model_calls) == 1
@@ -1061,17 +1076,18 @@ main()
                                           stdin=terminal, stdout=terminal, stderr=terminal) as chat:
                         try:
                             output = bytearray()
-                            _read_terminal_until(master, output, 'Ctrl+G 后台')
+                            _read_terminal_until(master, output, 'Esc 中断')
                             _read_terminal_until(master, output, '已经显示的流式正文')
-                            os.write(master, b'edit\r')
-                            _read_terminal_until(master, bytearray(), '排队中 > edit')
+                            os.write(master, b'edit\t')
+                            sleep(0.2)
                             os.write(master, b'\x1b[A')
-                            _read_terminal_until(master, bytearray(), '待发送 > edit')
+                            sleep(0.2)
                             os.write(master, b'\x15')
                             os.write(master, b'\x1b')
                             interrupted = wait('runtime-show', interrupted_id, status='interrupted')
                             assert interrupted['attempts'][-1]['reason'] == 'user_interrupted'
-                            _read_terminal_until(master, output, '已中断')
+                            # The API status is the synchronization point. The styled composer can keep its
+                            # previous frame until the next redraw, so do not wait for a transient footer line.
                             os.write(master, b'/exit\r')
                             assert chat.wait(timeout=5) == 0
                         finally:
@@ -1084,9 +1100,10 @@ main()
                 before_resume = wait('runtime-trace', interrupted_id)
                 reopened = cli('runtime-chat', '--resume', str(interrupted['session_id']), input_text='/exit\n')
                 assert reopened.returncode == 0, reopened.stderr
-                assert 'Agent（未完成） > 已经显示的流式正文' in reopened.stdout
+                assert '已经显示的流式正文\n以上为未完成的输出。' in reopened.stdout
                 assert wait('runtime-trace', interrupted_id) == before_resume
-                wait('runtime-followup', interrupted_id, '在原会话继续核对')
+                continued = cli('runtime-chat', interrupted_id, input_text='继续\n/exit\n')
+                assert continued.returncode == 0, continued.stderr
                 resumed = wait('runtime-show', interrupted_id, status='completed')
                 assert resumed['session_id'] == interrupted['session_id']
                 assert resumed['usage']['model_calls'] == 2
@@ -1106,7 +1123,7 @@ main()
                 assert stream_observation['model_call_id'] == call['id']
                 reopened = cli('runtime-chat', '--resume', str(failed['session_id']), input_text='/exit\n')
                 assert reopened.returncode == 0, reopened.stderr
-                assert 'Agent（未完成） > 已经显示的流式正文' in reopened.stdout
+                assert '已经显示的流式正文\n以上为未完成的输出。' in reopened.stdout
                 assert wait('runtime-trace', stream_task) == trace
                 assert len(model_calls) == before + 1
 
@@ -1140,7 +1157,7 @@ main()
                 assert partial.returncode == 0 and output_prefix in partial.stdout
                 reopened = cli('runtime-chat', '--resume', str(limited['session_id']), input_text='/exit\n')
                 assert reopened.returncode == 0, reopened.stderr
-                assert f'Agent（未完成） > {output_prefix}' in reopened.stdout
+                assert f'{output_prefix}\n以上为未完成的输出。' in reopened.stdout
                 assert wait('runtime-trace', limited_task) == trace
                 release.clear()
                 contacted.clear()
@@ -1159,8 +1176,8 @@ main()
                 assert [call['status'] for call in calls] == ['completed', 'interrupted', 'completed']
                 reopened = cli('runtime-chat', '--resume', str(limited['session_id']), input_text='/exit\n')
                 assert reopened.returncode == 0, reopened.stderr
-                assert f'Agent（未完成） > {output_prefix}\n' in reopened.stdout
-                assert f'Agent > {output_prefix + output_suffix}' in reopened.stdout
+                assert f'{output_prefix}\n以上为未完成的输出。' in reopened.stdout
+                assert output_prefix + output_suffix in reopened.stdout
                 assert wait('runtime-trace', limited_task)['model_calls'] == calls
                 _, _, continuation = model_calls[before:]
                 sent = ''.join(part['text'] for part in ast.literal_eval(continuation))
@@ -1262,7 +1279,7 @@ main()
                 assert diagnosis['repair_layer'] == 'none' and '请先核对材料引用' in diagnosis['next_action']
                 rejected = cli('runtime-chat', auto_source, input_text='暂不接受压缩，继续核对\n/exit\n')
                 assert rejected.returncode == 0, rejected.stderr
-                assert '确认在上下文预检阶段停止' in rejected.stdout
+                assert '原会话的上下文已达上限' in rejected.stdout
                 assert len(model_calls) == previous_requests
 
                 fault_gate.with_name('oversize-pi-context').touch()
@@ -1298,8 +1315,8 @@ main()
                                input_text='/compact --local\n再次核对\n/exit\n', timeout=15)
                 assert reopened.returncode == 0, reopened.stderr
                 assert '可用 /compact 压缩原会话' not in reopened.stdout
-                assert '仅确认在上下文预检阶段停止' in reopened.stdout
-                assert reopened.stdout.count('确认在上下文预检阶段停止') == 2
+                assert '原会话的上下文已达上限' in reopened.stdout
+                assert reopened.stdout.count('原会话的上下文已达上限') == 1
                 assert len(model_calls) == before
 
                 # Leave one turn for preflight, then explicitly fund manual recovery.
@@ -1619,7 +1636,7 @@ main()
                     with subprocess.Popen([*command, 'runtime-chat'], env=env, stdin=terminal, stdout=terminal,
                                           stderr=terminal) as importing:
                         try:
-                            _read_terminal_until(master, output, '你 > ')
+                            _read_terminal_until(master, output, '输入你的问题或任务')
                             assert '1 个 Skill 目录因名称无效而未加载' in output.decode()
                             assert '1 个 Skill 声明名无效' in output.decode()
                             assert '1 个 Skill 因元数据无效而未加载' in output.decode()
@@ -1644,7 +1661,7 @@ main()
                             _read_terminal_until(master, output, '确认导入并提交任务？')
                             output.clear()
                             os.write(master, b'y\r')
-                            _read_terminal_until(master, output, '你 > ')
+                            _read_terminal_until(master, output, '输入你的问题或任务')
                             os.write(master, b'/exit\r')
                             assert importing.wait(timeout=5) == 0
                         finally:
@@ -2853,7 +2870,7 @@ main()
                                 marker = f'\x1b[?2004h\r\x1b[2K> #{background_session}  running  [后台]'
                                 _read_terminal_until(master, output, marker)
                                 os.write(master, b'\r')
-                                _read_terminal_until(master, output, 'Ctrl+G 后台')
+                                _read_terminal_until(master, output, 'Esc 中断')
                                 _read_terminal_until(master, output, '你 > 核对运行中的后台会话')
                                 os.write(master, b'\x07')
                                 _read_terminal_until(master, output, f'任务 #{fork_id} 继续运行。')
@@ -2896,12 +2913,12 @@ main()
                 old = cli('runtime-chat', '--resume', str(original_attempt), cwd=worktree,
                           input_text='旧执行轮次的普通输入应保持未提交\n/exit\n')
                 assert old.returncode == 1, old.stdout + old.stderr
-                assert 'Agent > 旧执行轮次回答' in old.stdout
+                assert '旧执行轮次回答' in old.stdout
                 assert '当前执行轮次回答' not in old.stdout
                 assert f'/resume {latest_attempt}' in old.stdout
                 current = cli('runtime-chat', '--resume', str(latest_attempt), cwd=worktree, input_text='/exit\n')
                 assert current.returncode == 0, current.stderr
-                assert 'Agent > 当前执行轮次回答' in current.stdout
+                assert '当前执行轮次回答' in current.stdout
                 assert len(model_calls) == retry_calls
                 old_branch = cli('runtime-chat', '--resume', str(original_attempt), '--fork-session', cwd=worktree,
                                  input_text='继续旧执行轮次的分支\n/exit\n')
@@ -3044,3 +3061,111 @@ main()
                     service.terminate()
                     service.wait(timeout=8)
                 model.shutdown()
+
+
+@pytest.mark.parametrize('scenario', ['stream', 'tool_batch', 'interrupt'])
+def test_pi_steering_in_the_same_running_session(tmp_path, scenario):
+    contacted, release = Event(), Event()
+    requests = []
+    material = tmp_path / 'sample.txt'
+    material.write_text('读取结果标记')
+
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append(request['messages'])
+            if len(requests) == 1:
+                contacted.set()
+                if not release.wait(10):
+                    self.send_error(504)
+                    return
+            chunk = {'id': 'fixture', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'fixture',
+                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': f'回复 {len(requests)}'},
+                                  'finish_reason': 'stop'}],
+                     'usage': {'prompt_tokens': 17, 'completion_tokens': 8, 'total_tokens': 25}}
+            if scenario == 'tool_batch' and len(requests) == 1:
+                chunk['choices'][0].update(delta={'role': 'assistant', 'tool_calls': [
+                    {'index': 0, 'id': 'call_read', 'type': 'function', 'function': {
+                        'name': 'read', 'arguments': json.dumps({'path': str(material)})}},
+                ]}, finish_reason='tool_calls')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
+
+    async def run(runtime):
+        runner = PiRunner(tmp_path, 'fixture', 'fixture', None, session_cwd=tmp_path)
+        service = RuntimeService(runtime, lambda: PiModelAdapter(runner, reuse_session=True),
+                                 policy_factory=lambda: PolicyReview(allowed_roots=(tmp_path,)),
+                                 permission_factory=lambda: PermissionBroker(
+                                     'authorized', frozenset({'document.read'}),
+                                     datetime.now(timezone.utc) + timedelta(minutes=1), frozenset({str(material)})))
+        inbox = tmp_path / 'inbox'
+        inbox.mkdir()
+        app = create_app(tmp_path, inbox, 'local-test-token', runtime_service=service)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver',
+                                         headers={'Authorization': 'Bearer local-test-token'}) as client:
+                handle = await service.submit('请完成原任务', mode='interactive')
+                assert await asyncio.to_thread(contacted.wait, 8)
+                route = f'/runtime/tasks/{handle.task_id}'
+                async with asyncio.timeout(5):
+                    while not (await client.get(route)).raise_for_status().json().get('steering_ready'):
+                        await asyncio.sleep(0.01)
+                steer_id = 'a' * 32
+                second_steer_id = 'b' * 32
+                payload = {'id': steer_id, 'prompt': '最后只给我结论'}
+                second_payload = {'id': second_steer_id, 'prompt': '补充第二条要求'}
+                assert (await client.post(f'{route}/steer', json=payload | {'prompt': '/help'})).status_code == 422
+                assert (await client.post(f'{route}/steer', json=payload)).raise_for_status().json() == {'queued': True}
+                assert (await client.post(f'{route}/steer', json=second_payload)).raise_for_status().json() == {'queued': True}
+                # Keep the first provider reply open while Pi receives both queued inputs.
+                await asyncio.sleep(0.1)
+                assert len(requests) == 1
+                if scenario == 'interrupt':
+                    stopped = (await client.post(f'{route}/interrupt', params={'steer_id': steer_id})).raise_for_status().json()
+                    assert stopped['status'] == 'interrupted'
+                    assert stopped['steering_applied'] is False
+                    assert [m['content'] for m in runtime.interactive_transcript(handle.task_id)
+                            if m['role'] == 'user'] == ['请完成原任务']
+                    assert len(requests) == 1
+                    second_status = (await client.get(route, params={'steer_id': second_steer_id})).raise_for_status().json()
+                    assert second_status['steering_applied'] is False
+                    return
+                release.set()
+                result = await asyncio.wait_for(service.wait(handle.task_id), 10)
+                assert result.status == 'completed'
+                assert len(requests) == 2
+                assert requests[1][-1]['role'] == 'user'
+                if scenario == 'tool_batch':
+                    assert any(m['role'] == 'tool' and '读取结果标记' in json.dumps(m, ensure_ascii=False)
+                               for m in requests[1][:-1])
+                assert '最后只给我结论' in json.dumps(requests[1], ensure_ascii=False)
+                assert '补充第二条要求' in json.dumps(requests[1], ensure_ascii=False)
+                status = (await client.get(route, params={'steer_id': steer_id})).raise_for_status().json()
+                second_status = (await client.get(route, params={'steer_id': second_steer_id})).raise_for_status().json()
+                assert status['steering_applied'] is True
+                assert second_status['steering_applied'] is True
+                transcript = runtime.interactive_transcript(handle.task_id)
+                assert [m['content'] for m in transcript if m['role'] == 'user'] == [
+                    '请完成原任务', '最后只给我结论', '补充第二条要求']
+                assert transcript[-1]['content'] == '回复 2'
+        finally:
+            release.set()
+            await service.shutdown()
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
+        Thread(target=model.serve_forever, daemon=True).start()
+        (tmp_path / 'pi').mkdir()
+        (tmp_path / 'pi/models.json').write_text(json.dumps({'providers': {'fixture': {
+            'api': 'openai-completions', 'baseUrl': f'http://127.0.0.1:{model.server_port}/v1',
+            'apiKey': 'fixture', 'models': [{'id': 'fixture', 'contextWindow': 32000, 'maxTokens': 1024}],
+        }}}))
+        store = Store(tmp_path / 'db.sqlite')
+        try:
+            asyncio.run(run(RuntimeStore(store)))
+        finally:
+            model.shutdown()

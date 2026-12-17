@@ -2193,3 +2193,29 @@ def test_read_error_observation_requires_review_acceptance_and_snapshots(tmp_pat
     assert runtime.regression_inputs(SCOPE, project, [number], read_snapshots=[number]) == [
         (number, ['核对材料'], frozenset({'read'}))]
     assert [record['status'] for record in runtime.tool_calls(task)] == ['failed', 'ok']
+
+
+def test_confirmed_preference_requires_live_observation(tmp_path):
+    from personal_ai.personalization.memory import Memory
+
+    store = Store(tmp_path / 'state.sqlite3')
+    memory = Memory(store)
+    store.set_auto(SCOPE, True, daily_limit=10)
+    store.set_skill_observation_policy(SCOPE, extract_enabled=True)
+    plan = {'baseline_version': 'weekly-v1', 'model': 'test'}
+
+    for number in range(1, 4):
+        ready(store, number, str(number))
+        feedback(store, number)
+    first, = store.skill_observation_batches(SCOPE)
+    store.freeze_observation_trial(SCOPE, first['id'], '', first['observation_ids'], plan, {})
+    assert store.claim_observation_trial('test', [SCOPE])['id'] == first['id']
+    memory.propose_observation_preference(first['id'], 'concise', '默认简洁表达')
+    row, = memory.list()
+    memory.confirm(row['id'])
+    assert memory.active_for(row['scope'])
+    store.remove_skill_observation(SCOPE, '', first['observation_ids'][0])
+    assert memory.list()[0]['status'] == 'disabled'
+    with store.session() as db:
+        db.execute("UPDATE memories SET status='confirmed' WHERE id=?", (row['id'],))
+    assert not memory.active_for(row['scope'])

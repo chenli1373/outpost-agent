@@ -19,6 +19,12 @@ from personal_ai.skills.registry import BASELINE, WEEKLY, SkillVersions, initial
 AUTH = {'Authorization': 'Bearer test-token'}
 
 
+@pytest.fixture(autouse=True)
+def clean_office_sources(tmp_path, monkeypatch):
+    # This suite models a fresh checkout without locally provisioned office packages.
+    monkeypatch.setattr('personal_ai.skills.library._OFFICE_SOURCES', tmp_path / 'office/.skills')
+
+
 def test_fresh_service_only_registers_product_skills_and_allows_plain_tasks(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()
@@ -160,7 +166,7 @@ def test_local_directory_discovery_requires_explicit_install(tmp_path, monkeypat
         entry.write_text('# 更新后的源文件\n')
         choices = client.get('/runtime/skills').raise_for_status().json()
         assert [row for row in choices if row['alias'] == 'reader'] == [
-            {'alias': 'reader', 'scope': 'installed', 'version': installed['version'], 'description': expected_description,
+            {'alias': 'reader', 'scope': 'installed', 'category': 'external', 'version': installed['version'], 'description': expected_description,
              'argument-hint': '[文件]'} | ({'personal_source': True} if scope == 'user' else {}),
         ]
         assert '# 原始正文' in Path(installed['skill_path']).read_text()

@@ -206,3 +206,43 @@ def test_artifact_review_prompt_only_blocks_substantive_defects(compact):
     assert '文档模型审查只拦截实质问题' in prompt
     assert '把待定行动写成承诺' in prompt
     assert '不影响使用的格式细节直接接受' in prompt
+
+
+def test_advice_only_does_not_trigger_revision_or_override_a_required_check():
+    import asyncio
+    from personal_ai.agents.reviewer import assess_artifact
+    from personal_ai.rsi.review import review_decision
+    stages = []
+    async def send(stage, render):
+        stages.append(stage)
+        prompt = render('{}')
+        if stage == 'Execution':
+            return '原稿'
+        if stage == 'Revision':
+            assert '可换字体' not in prompt
+            return '修正稿'
+        assert 'suggestions' in prompt
+        return '{"verdict":"pass","findings":[],"suggestions":["可换字体"]}'
+    draft, review = asyncio.run(assess_artifact(send, '技能'))
+    assert draft == '原稿' and stages == ['Execution','Review']
+    assert review_decision(review.verdict, suggestions=review.suggestions) == 'SUGGESTION'
+    assert review_decision('pass', suggestions=review.suggestions, blocked=True) == 'BLOCKED'
+    stages.clear()
+    draft, review = asyncio.run(assess_artifact(send, '技能', artifact_checks=lambda text: ['格式缺失'] if text=='原稿' else []))
+    assert draft == '修正稿' and stages == ['Execution','Review','Revision','Re-review']
+
+
+def test_advice_does_not_replace_findings_or_evidence():
+    from personal_ai.agents.experience import SkillConsistencyReview
+    from personal_ai.agents.skill_package import PackageConsistencyReview
+    from personal_ai.agents.reviewer import Review
+    for cls in (Review, SkillConsistencyReview, PackageConsistencyReview):
+        with pytest.raises(ValidationError):cls(verdict='revise',findings=[],suggestions=['补材料'])
+        with pytest.raises(ValidationError):cls(verdict='pass',findings=['错误'],suggestions=['可换字体'])
+        with pytest.raises(ValidationError):cls(verdict='pass',findings=[],suggestions=['   '])
+        assert 'suggestions' not in cls(verdict='pass',findings=[]).model_dump()
+    docs=evidence_documents('草稿','材料','规则')
+    result=FileReview.parse('{"verdict":"pass","findings":[],"suggestions":["改为列表"]}',documents=docs)
+    assert result.suggestions==['改为列表']
+    with pytest.raises(ValidationError):
+        ReviewFormat().parse('{"verdict":"revise","findings":["错"],"suggestions":["改为列表"]}', documents=docs)

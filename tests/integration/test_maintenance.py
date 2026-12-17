@@ -277,8 +277,8 @@ def test_cli_offline_backup_restore_and_read_only_diagnostics(tmp_path):
     ]
     assert calls[1]['stop_reason'] == 'interrupted' and calls[1]['finished_at'] is not None
     assert runtime.model_calls(runtime_task)[1]['status'] == 'started'
-    assert [event['type'] for event in recovered_runtime.events(runtime_task)][-3:] == [
-        'permission_authorized', 'permission_revoked', 'model_calls_interrupted',
+    assert [event['type'] for event in recovered_runtime.events(runtime_task)][-4:] == [
+        'permission_authorized', 'approval_decision', 'permission_revoked', 'model_calls_interrupted',
     ]
     assert recovered_runtime.tool_calls(runtime_task)[0]['status'] == 'dispatched'
     assert RuntimeRecovery(recovered_runtime).prepare(runtime_task).status == 'awaiting_user'

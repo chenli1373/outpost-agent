@@ -244,15 +244,15 @@ def test_saved_candidate_integrity_is_checked_after_restart(setup, change):
         restarted.candidate(number)
 
 
-@pytest.mark.parametrize('guidance_version', [0, 1, 2, 3, 4])
+@pytest.mark.parametrize('guidance_version', list(range(10)))
 def test_model_generation_is_metered_and_completed_reply_reused_after_interruption(setup, monkeypatch, guidance_version):
     import asyncio
     from personal_ai.application.package_revision_service import generate_package_candidate
 
     library, runtime, candidates, _, args = setup
     number = candidates.prepare(runtime, **args)
-    assert candidates.baseline(number)['inputs']['revision_guidance_version'] == 4
-    if guidance_version < 4:
+    assert candidates.baseline(number)['inputs']['revision_guidance_version'] == 9
+    if guidance_version < 9:
         with library.store.session() as db:
             inputs = candidates.baseline(number)['inputs']
             if guidance_version:
@@ -267,7 +267,11 @@ def test_model_generation_is_metered_and_completed_reply_reused_after_interrupti
 
     async def runner(prompt):
         assert ('定位缺失、冲突或不明确的适用条件' in prompt) == (guidance_version >= 1)
+        assert ('限制词的原文依据' in prompt) == (guidance_version >= 9)
+        assert ('不添加省略条件' in prompt) == (guidance_version >= 8)
+        assert ('示范固定部分的准确写法' in prompt) == (guidance_version >= 7)
         assert ('逐一对照冻结验收场景' in prompt) == (guidance_version >= 2)
+        assert ('reflection' in prompt) == (guidance_version >= 5)
         assert ('写明识别条件及转换步骤' in prompt) == (guidance_version >= 4)
         assert '逐项处理最新退回的具体缺口' not in prompt
         assert '输出范围和停止条件' not in prompt
@@ -538,7 +542,7 @@ def test_structured_package_review_archives_candidate_and_preserves_raw_findings
     assert library.store.automatic_usage()['used'] == 2
 
 
-@pytest.mark.parametrize('review_prompt_version', [1, 2, 3])
+@pytest.mark.parametrize('review_prompt_version', list(range(1, 7)))
 def test_review_format_retry_reuses_original_budget_and_keeps_frozen_plan(setup, review_prompt_version):
     import asyncio
     from personal_ai.application.package_revision_service import generate_package_candidate, review_package_candidate
@@ -546,9 +550,9 @@ def test_review_format_retry_reuses_original_budget_and_keeps_frozen_plan(setup,
     library, runtime, candidates, _, args = setup
     number = candidates.prepare(runtime, **args)
     inputs = candidates.baseline(number)['inputs']
-    assert inputs['review_prompt_version'] == 3
-    assert inputs['plan_prompt_version'] == 8
-    if review_prompt_version < 3:
+    assert inputs['review_prompt_version'] == 6
+    assert inputs['plan_prompt_version'] == 9
+    if review_prompt_version < 6:
         inputs['review_prompt_version'] = review_prompt_version
         with library.store.session() as db:
             db.execute('UPDATE skill_package_candidates SET inputs=? WHERE id=?', (json.dumps(inputs), number))
@@ -558,6 +562,8 @@ def test_review_format_retry_reuses_original_budget_and_keeps_frozen_plan(setup,
         return proposal()
 
     async def reviewer(prompt):
+        assert ('不自行转换' in prompt) == (review_prompt_version >= 6)
+        assert ('检查覆盖三项' in prompt) is (review_prompt_version >= 5)
         assert ('把样本结论当成默认值' in prompt) is (review_prompt_version >= 2)
         assert ('包括已经填写部分机械断言的场景' in prompt) is (review_prompt_version >= 3)
         prompts.append(prompt)
@@ -859,7 +865,10 @@ def test_rejected_candidate_is_archived_then_repaired_with_same_plan_and_budget(
         if '独立的经验 Agent' in prompt:
             stages.append('candidate')
             candidate_prompts.append(prompt)
-            return proposal('按主题分点。' if len(candidate_prompts) == 1 else '按工作主题分点，逐项解释源码。')
+            data = json.loads(proposal('按主题分点。' if len(candidate_prompts) == 1 else '按工作主题分点，逐项解释源码。'))
+            data['reflection'] = dict(problem='缺少引用', evidence='本轮用户要求', hypothesis='没有区分分组依据',
+                                      change='先分组', scope='仅本项目', benefit='减少遗漏', risk='忽略例外', check='人工核对')
+            return json.dumps(data, ensure_ascii=False)
         stages.append('review')
         if len(candidate_prompts) == 1:
             return '{"verdict":"revise","findings":["references/example.md 还需说明分点如何对应源码"],"validation_cases":[]}'
@@ -874,6 +883,9 @@ def test_rejected_candidate_is_archived_then_repaired_with_same_plan_and_budget(
     assert stages == ['candidate', 'review', 'candidate', 'review']
     assert '还需说明分点如何对应源码' in candidate_prompts[1]
     assert 'candidate_diff' in candidate_prompts[1]
+    assert '没有区分分组依据' in candidate_prompts[1]
+    assert 'prior_hypothesis' in candidate_prompts[1]
+    assert '仅本项目' not in candidate_prompts[1]
     assert library.store.automatic_usage()['used'] == 4
     assert candidates.baseline(number)['inputs']['validation_plan']['validation_cases'][0]['name'] == '清晰导读'
     with library.store.session() as db:
@@ -932,12 +944,17 @@ def test_same_rejected_package_cannot_be_reused_as_new_candidate(setup):
 
     asyncio.run(execute_package_revision(candidates, job, resolve_runner=lambda _: (runner, 'fixture')))
     status = candidates.status(number)
-    assert status['execution']['state'] == 'failed'
+    assert status['execution']['state'] == 'waiting'
     assert '已被退回' in status['execution']['error']
-    assert len(calls) == 4  # 一次候选及审查，之后两轮重复候选均拒绝。
+    assert len(calls) == 3
+    assert status['candidate_rounds_used'] == 2
+    restarted = PackageCandidates(SkillLibrary(Store(library.store.path)))
+    with pytest.raises(StateConflict, match='已被退回'):
+        restarted.authorize_execution(number, None, 8)
+    assert restarted.claim_execution() is None
     assert len(status['history']) == 1
     assert status['candidate_digest'] is None
-    assert library.store.automatic_usage()['used'] == 4
+    assert library.store.automatic_usage()['used'] == 3
 
 
 def test_restart_after_rejection_archive_continues_next_round_without_replaying(setup, monkeypatch):
@@ -1586,6 +1603,8 @@ def comparison_ready(setup, replay_sources, request, tmp_path):
                 else:
                     permission = replace(permission, read_files=frozenset({str(path)}))
                 return ('用中文解释项目。', instructions + hint), packet, permission, digest
+            if option.get('internal_only'):
+                permission = replace(permission, read_roots=frozenset(), read_files=frozenset({str(resource_root / 'SKILL.md')}))
             instructions = runtime_skill_prompt(item['version'], INLINE_SKILL_INSTRUCTIONS)
             return ('用中文解释项目。', instructions + hint), packet + SKILL_INVOCATION_SEPARATOR + rendered.body, permission, None
 
@@ -1685,7 +1704,7 @@ def comparison_ready(setup, replay_sources, request, tmp_path):
     if dynamic and sources and option:
         with pytest.raises(StateConflict, match='须明确指定 1 至 8 个文件'):
             candidates.freeze_replay_materials(number, {}, adjacent_cases=option, scenario_bindings=bindings)
-    if not dynamic or sources or option:
+    if (not dynamic or sources or option) and not (isinstance(getattr(request, 'param', None), dict) and request.param.get('no_snapshot')):
         candidates.freeze_replay_materials(number, sources, adjacent_cases=option, scenario_bindings=bindings)
     candidates.authorize_execution(number, selection, 4)
 
@@ -2375,6 +2394,17 @@ def test_package_blind_comparison_isolates_holdouts_and_binds_queue(setup, compa
     assert 'versions' not in result and 'package_digests' not in result
     assert files_seen[-4:] == [{'only-holdout.md': '独立材料正文。'}] * 2 + [{}, {}]
     assert comparisons.assessments(number)[str(evaluation)]['status'] == 'formal_blind_evaluation'
+    from personal_ai.interfaces.cli.blind_scoring import score_next
+    def lookup(path):
+        if path == f'/skill-library/revisions/{number}':
+            return candidates.status(number) | dict(comparison_assessments=comparisons.assessments(number))
+        assert path == f'/evaluations/{evaluation}?include_case_files=true'
+        return evaluations.get(evaluation) | dict(case_files=comparisons.review_files(evaluation))
+    assert comparisons.assessments(number)[str(evaluation)]['blind'] == dict(total=4, done=4, scored=0, blocked=False)
+    shown = []
+    assert '没有提交' in score_next('项目甲', [number], lookup, lambda *args: 0, None, shown.append)
+    assert 'A · 最终结果' in str(shown) and 'B · 最终结果' in str(shown)
+    assert not evaluations.get(evaluation)['scored']
     assert not comparisons.queue_sample_repair(number, evaluation)
     arm = dict(professional_errors=0, substantive_rework=0, preference_edits=0,
                critical_error=False, missing_required_check=False, extra_interruption=False,
@@ -2389,6 +2419,8 @@ def test_package_blind_comparison_isolates_holdouts_and_binds_queue(setup, compa
                 for label, version in case['mapping'].items()}
         scores = PairScores.model_validate(pair)
         evaluations.score(evaluation, index, scores)
+        assert comparisons.assessments(number)[str(evaluation)]['blind']['scored'] == index
+    assert '已评分 4/4' in score_next('项目甲', [number], lookup, None, None, None)
     with pytest.raises(StateConflict, match='cannot be changed'):
         evaluations.score(evaluation, 4, scores)
     # 普通 Skill 发布入口继续拒绝整包证据。
@@ -2445,6 +2477,28 @@ def test_package_blind_comparison_isolates_holdouts_and_binds_queue(setup, compa
     with pytest.raises(StateConflict, match='批准已失效'):
         comparisons.publish(number, evaluation, approval_digest=approval)
     approval = comparisons.approval(number, evaluation)['approval_digest']
+    from personal_ai.interfaces.cli.revision_approval import review_skill_revision
+    path = f'/skill-library/revisions/{number}'
+    published = []
+    def request(route, method='GET', body=None):
+        if route == path:
+            return candidates.status(number)
+        if route == path + '/release-check':
+            return comparisons.release_check(number)
+        if route == path + f'/publication-approval/{evaluation}':
+            return comparisons.approval(number, evaluation)
+        assert method == 'POST' and route == path + '/publish'
+        assert body == {'evaluation_id': evaluation, 'approval_digest': approval}
+        published.append(comparisons.publish(number, evaluation, approval_digest=approval))
+        return published[-1]
+    def decide(answer, confirm=0):
+        return review_skill_revision([str(number)], '项目甲', request, lambda *a, **k: confirm,
+                                     lambda *args: answer, None)
+    assert '没有更改' in decide((2, ''))
+    assert '没有保存' in decide((2, '另有新要求'))
+    assert not published
+    assert '已启用' in decide((2, ''), 1)
+    assert len(published) == 1
     release = comparisons.publish(number, evaluation, approval_digest=approval)
     assert library.bindings('项目甲')[0]['version'] == release['version']
     assert comparisons.publish(number, evaluation, approval_digest=approval) == release
@@ -2882,6 +2936,8 @@ def test_package_publication_is_atomic_idempotent_and_reversible(setup, publicat
     library, runtime, candidates, item, args = setup
     comparisons, number, evaluation, version = publication_ready
     original_artifact = runtime.read_artifact(args['task_id'], args['artifact_id'])
+    assert comparisons.release_check(number)['state'] == 'checked'
+    assert not candidates.status(number)['published']
     release = comparisons.publish(number, evaluation, expected_policy_revision=1)
     assert library.require_binding('项目甲', version)['id'] == version
     assert library.detail(version)['review'] is None
@@ -2932,6 +2988,7 @@ def test_package_publication_rechecks_gates_without_changing_binding(setup, publ
                     payload['package_digests']['candidate'] = 'changed'
                 db.execute('UPDATE evaluations SET payload=? WHERE id=?', (json.dumps(payload), evaluation))
     before = library.bindings('项目甲')
+    assert comparisons.release_check(number)['state'] == 'blocked'
     if blocker == 'request':
         assert comparisons.assessments(number)[str(evaluation)]['status'] == 'evidence_mismatch'
     with pytest.raises(StateConflict):
@@ -2972,6 +3029,16 @@ def test_package_holdouts_freeze_before_extraction_and_query_only_receipt(setup,
         assert status['holdouts'] == receipt
         assert holdouts[0]['packet'] not in json.dumps(status, ensure_ascii=False)
         assert not status['published']
+
+
+def test_package_holdouts_check_each_feedback_history_item():
+    from personal_ai.skills.package_revision import check_package_holdout_overlap
+    from personal_ai.evaluation.runner import PackageReplayCase
+    inputs = {'feedback': '合并反馈', 'feedback_history': ['第一次要求保留编号', '第二次要求说明状态']}
+    with pytest.raises(StateConflict, match='真实留出'):
+        check_package_holdout_overlap(inputs, [PackageReplayCase(name='独立', packet='第一次要求保留编号')], [], {})
+    with pytest.raises(StateConflict, match='真实留出'):
+        check_package_holdout_overlap(inputs, [PackageReplayCase(name='独立', packet='第二次要求说明状态')], [], {})
 
 
 def test_package_holdouts_reject_freeze_after_first_planning_dispatch(setup):
@@ -3092,6 +3159,7 @@ def test_publication_artifact_export_preserves_original_text_and_reports_rollbac
     with pytest.raises(StateConflict, match='尚无发布记录'):
         comparisons.publication_artifacts(number)
     comparisons.publish(number, evaluation, expected_policy_revision=1)
+    assert setup[2].status(number)['version_state']['state'] == 'active'
     publication = comparisons.publication_artifacts(number)
     assert publication['samples'][0]['content'] == '## 技术栈\n- Python'
     output = export_skill_publication(publication, tmp_path / 'output')
@@ -3101,6 +3169,7 @@ def test_publication_artifact_export_preserves_original_text_and_reports_rollbac
         export_skill_publication(publication, tmp_path / 'output')
     assert (output / 'case-1.md').read_text() == publication['samples'][0]['content']
     library.rollback_binding('项目甲', item['version'], expected_version=version)
+    assert setup[2].status(number)['version_state']['state'] == 'rolled_back'
     restored = comparisons.publication_artifacts(number)
     assert restored['active_version'] == item['version']
     assert restored['version'] == version
@@ -5396,3 +5465,575 @@ def test_original_comparison_passes_frozen_script_options_to_evaluation(setup, c
     with pytest.raises(StateConflict, match='无法复用原脚本运行环境'):
         asyncio.run(comparisons.execute(evaluation, request, resolve_runner=lambda _: pytest.fail('挂载变化不得探测模型')))
     assert len(seen) == 1
+
+
+def test_experience_is_project_bound_and_uses_actual_version(setup,publication_ready):
+    from personal_ai.rsi.experience import project_experience
+    library, _, _, item, _ = setup
+    comparisons, number, evaluation, version = publication_ready
+    comparisons.publish(number, evaluation, expected_policy_revision=1)
+    assert project_experience(library.store,'项目乙') == []
+    record, = project_experience(library.store,'项目甲')
+    assert record['revision']==number and record['evaluation']==evaluation
+    assert record['version']['state']=='active'
+    assert '项目使用的技能版本已变化' not in record['recheck']
+    library.rollback_binding('项目甲',item['version'],expected_version=version)
+    assert project_experience(library.store,'项目甲')[0]['version']['state']=='rolled_back'
+    assert '项目使用的技能版本已变化' in project_experience(library.store,'项目甲')[0]['recheck']
+
+
+@pytest.mark.parametrize('revoked',[True,False])
+def test_focused_task_preempts_revision_after_save(setup,revoked):
+    import asyncio
+    from personal_ai.application.package_revision_service import execute_package_revision
+    library,runtime,candidates,_,args=setup
+    number=candidates.prepare(runtime,**args)
+    candidates.authorize_execution(number,None,4)
+    steps=[]
+    async def runner(prompt):
+        if '独立的经验 Agent' in prompt:
+            steps.append('candidate')
+            return proposal()
+        steps.append('review')
+        return passing_review(prompt)
+    resolver=lambda _: (runner,'fixture')
+    asyncio.run(execute_package_revision(candidates,candidates.claim_execution(),resolve_runner=resolver,should_yield=lambda:bool(steps)))
+    status=candidates.status(number)
+    assert status['execution']['state']=='queued' and status['candidate_digest']
+    assert status['execution']['error']=='foreground_pending' and steps==['candidate']
+    resumed=PackageCandidates(SkillLibrary(Store(library.store.path)))
+    if revoked:
+        resumed.revoke_execution(number)
+        assert resumed.claim_execution() is None
+    else:
+        asyncio.run(execute_package_revision(resumed,resumed.claim_execution(),resolve_runner=resolver))
+        assert steps==['candidate','review'] and resumed.status(number)['review']['verdict']=='pass'
+
+
+def test_pause_after_new_authorization_is_rejected(setup):
+    from personal_ai.rsi.experience import revision_targets
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    candidates.authorize_execution(number, None, 3)
+    epoch = candidates.status(number)['execution']['epoch']
+    assert revision_targets(library.store,'项目乙','stop') == []
+    assert revision_targets(library.store,'项目甲','stop')[0]['id'] == number
+    candidates.revoke_execution(number, expected_epoch=epoch)
+    assert revision_targets(library.store,'项目甲','stop') == []
+    candidates.authorize_execution(number, None, 3)
+    with pytest.raises(StateConflict):
+        candidates.revoke_execution(number, expected_epoch=epoch)
+    assert candidates.status(number)['execution']['authorized']
+
+
+def test_restore_project_revision_from_natural_language(setup,publication_ready):
+    from personal_ai.rsi.experience import revision_targets
+    from personal_ai.interfaces.cli.rsi import manage_revision
+    from personal_ai.rsi.queries import change_request
+    library, _, candidates, item, _ = setup
+    comparisons, number, evaluation, version = publication_ready
+    comparisons.publish(number, evaluation, expected_policy_revision=1)
+    def api(path, **kwargs):
+        if path.startswith('/rsi/targets?'):
+            return revision_targets(library.store,'项目甲','rollback')
+        if path.startswith('/skill-library/revisions/'):
+            return candidates.status(number)
+        assert path=='/installed-skill-bindings/rollback' and kwargs['method']=='POST'
+        return library.rollback_binding(**kwargs['body'])
+    request=change_request('撤销上次优化。')
+    assert '没有更改' in manage_revision(request,'项目甲',[],api,lambda *a,**kw:0)
+    assert '已恢复' in manage_revision(request,'项目甲',[],api,lambda *a,**kw:1)
+    assert not revision_targets(library.store,'项目甲','rollback')
+    assert candidates.status(number)['version_state']['state']=='rolled_back'
+
+
+@pytest.mark.parametrize('comparison_ready', [
+    {'inline':'整理成一句话','internal_only':True,'no_snapshot':True},
+    {'inline':'整理成一句话','internal_only':False,'no_snapshot':True}], indirect=True)
+def test_plain_text_comparison_needs_no_external_files(setup, comparison_ready):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations
+    library, _, candidates, _, _ = setup
+    number, _ = comparison_ready
+    comparisons=PackageComparisons(candidates, Evaluations(library.store))
+    if candidates.replay_conditions(number)['tool_scope']['read_roots']:
+        with pytest.raises(StateConflict):
+            comparisons.snapshot(number)
+    else:
+        snapshot=comparisons.snapshot(number)
+        assert snapshot['case'].read_files=={}
+        assert not snapshot['invocation_files']
+
+
+@pytest.mark.parametrize('comparison_ready', [
+    {'inline':'整理成一句话','internal_only':True,
+     'bindings':{'原任务对照':'清晰导读','相近任务':'边界说明'},
+     'adjacent':[{'name':'相近任务','packet':'说明限制。','skill_arguments':'说明限制。'}]}], indirect=True)
+def test_plain_text_comparison_with_frozen_adjacent_case(setup, comparison_ready):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations
+    library, _, candidates, _, _ = setup
+    number, _ = comparison_ready
+    comparisons=PackageComparisons(candidates, Evaluations(library.store))
+    snapshot=comparisons.snapshot(number,include_adjacent=True)
+    assert len(snapshot['cases'])==2 and all(not c.read_files for c in snapshot['cases'])
+    assert snapshot['scenario_bindings']['相近任务']=='边界说明'
+    with pytest.raises(StateConflict):
+        comparisons.snapshot(number)
+
+
+def test_saved_feedback_visible_before_dispatch(setup):
+    from personal_ai.rsi.engine import task_progress_text
+    from personal_ai.interfaces.cli.rsi import explanation_text
+    library, runtime, candidates, _, args=setup
+    number=candidates.prepare(runtime,**(args|{'validation_plan':None}))
+    with library.store.session() as db:
+        message=task_progress_text(db,args['task_id'],'all')
+        assert '已记录改进建议' in message and args['feedback'] not in message
+        assert '没有等你确认' in task_progress_text(db,args['task_id'],'pending')
+    assert args['feedback'] in explanation_text(candidates.status(number))
+
+
+def test_first_run_cannot_restart_a_revoked_revision(setup):
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    candidates.authorize_execution(number, None, 6, first_run_only=True)
+    candidates.revoke_execution(number)
+    with pytest.raises(StateConflict,match='没有重新启动'):
+        candidates.authorize_execution(number, None, 6, first_run_only=True)
+    assert candidates.claim_execution() is None
+    assert candidates.status(number)['execution']['state']=='revoked'
+
+
+def test_rsi_sample_excludes_unlinked_or_unreviewed_version(publication_ready):
+    comparisons, number, evaluation, _ = publication_ready
+    with comparisons.store.session() as db:
+        data=json.loads(db.execute('SELECT payload FROM evaluations WHERE id=?',(evaluation,)).fetchone()[0])
+        data['manifest']={'real_holdouts':False}
+        data['cases'][0].update(split='regression',name='原任务对照')
+        db.execute('UPDATE evaluations SET payload=? WHERE id=?',(json.dumps(data),evaluation))
+        db.execute("UPDATE skill_package_candidate_reviews SET rules_digest='wrong' WHERE candidate=?",(number,))
+    result=comparisons.assessments(number,include_metrics=True)[str(evaluation)]
+    assert result['sample_choice']=='unverified_review'
+    with comparisons.store.session() as db:
+        db.execute("UPDATE skill_package_comparisons SET digest='wrong' WHERE candidate=?",(number,))
+    result=comparisons.assessments(number,include_metrics=True)[str(evaluation)]
+    assert result['status']=='evidence_mismatch' and 'sample_choice' not in result
+
+@pytest.mark.parametrize('publication_ready, comparison_ready', [
+    ('explicit', {'deferred': '原案入口', 'internal_only': True,
+                  'adjacent': [{'name': '关联案', 'packet': '核对边界。', 'skill_arguments': '关联入口'}]}),
+], indirect=True)
+def test_alternative_confirmation_is_atomic(publication_ready, comparison_ready, monkeypatch):
+    comparisons, number, evaluation, _ = publication_ready
+    store = comparisons.store
+    store.set_automatic_daily_limit(100)
+    with store.session() as db:
+        request = json.loads(db.execute('SELECT payload FROM evaluations WHERE id=?',(evaluation,)).fetchone()[0])['package_comparison_request']
+    result = {'current_candidate':True, 'sample_choice':'improved', 'case_count':2, 'metrics':{'candidate':{'tokens':100}}}
+    monkeypatch.setattr(comparisons,'assessments',lambda *a, **kw: {str(evaluation):result})
+    def attempt(stamp=None):
+        return comparisons.alternative(number,evaluation,request['scope'],request['model'],objective='tokens',confirmation=stamp)
+    before = comparisons.candidates.candidate(number).digest
+    stamp = attempt()['confirmation']
+    store.set_automatic_daily_limit(1)
+    with pytest.raises(StateConflict,match='额度不足'):
+        attempt(stamp)
+    store.set_automatic_daily_limit(100)
+    with store.session() as db:
+        db.execute('UPDATE skill_package_revision_controls SET epoch=epoch+1 WHERE candidate=?',(number,))
+    with pytest.raises(StateConflict,match='已变化'):
+        attempt(stamp)
+    assert comparisons.candidates.candidate(number).digest == before
+    stamp = attempt()['confirmation']
+    assert attempt(stamp)['state']=='queued'
+    with pytest.raises(StateConflict,match='授权'):
+        attempt(stamp)
+    assert comparisons.candidates.repair_history(number)[0]['alternative']['objective']=='tokens'
+    with store.session() as db:
+        assert db.execute('SELECT digest FROM skill_package_candidate_history WHERE candidate=?',(number,)).fetchone()[0]==before
+        assert db.execute('SELECT count(*) FROM skill_package_alternatives').fetchone()[0]==1
+
+
+def test_holdout_preview_consistency(setup):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations, PackageReplayCase
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    comparisons = PackageComparisons(candidates, Evaluations(library.store))
+    cases = [PackageReplayCase(name='独立甲', packet='全新核验甲'), PackageReplayCase(name='独立乙', packet='全新核验乙')]
+    for change in ({'name':'独立甲'}, {'packet':'全新核验甲'}, {'packet':'　全新核验甲。  '}, {'skill_arguments':'不匹配的调用'}):
+        bad = [cases[0], cases[1].model_copy(update=change)]
+        result = comparisons.check_holdouts(number, bad)
+        assert not result['ready'] and [r['index'] for r in result['issues']] == [2]
+        assert '全新核验' not in str(result)
+        with pytest.raises(StateConflict, match='第 2 份材料'):
+            comparisons.freeze_holdouts(number, bad)
+    assert comparisons.check_holdouts(number, cases)['ready']
+    with library.store.session() as db:
+        assert candidates.frozen_holdouts(db, number) is None
+    receipt = comparisons.freeze_holdouts(number, cases)
+    assert not comparisons.check_holdouts(number, cases)['ready']
+    assert comparisons.freeze_holdouts(number, cases) == receipt
+
+
+@pytest.mark.parametrize('invalid,reason', [({'shell':True},'命令'), ({'mcp_tools':['mcp:a:b']},'外部工具'),
+    ({'output_files':['new.md']},'写入文件'), ({'followups':['再确认']},'单轮'),
+    ({'read_files':{'../bad.md':'私有数据'}},'读取')])
+def test_holdout_unsupported_before_lock(setup, invalid, reason):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations, PackageReplayCase
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    comparisons = PackageComparisons(candidates, Evaluations(library.store))
+    cases = [PackageReplayCase(name='独立任务甲', packet='任务甲的新要求'),
+             PackageReplayCase(name='独立任务乙', packet='任务乙的新要求', **invalid)]
+    result = comparisons.check_holdouts(number, cases)
+    assert not result['ready'] and [r['index'] for r in result['issues']] == [2]
+    assert reason in result['issues'][0]['reason'] and '私有数据' not in str(result)
+    with pytest.raises(StateConflict, match=reason):
+        comparisons.freeze_holdouts(number, cases)
+    with library.store.session() as db:
+        assert candidates.frozen_holdouts(db, number) is None
+
+
+@pytest.mark.parametrize('comparison_ready', [{'prepare_only': True}], indirect=True)
+def test_holdout_excludes_earlier_revision_regression_and_output(setup, comparison_ready, replay_sources):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations, PackageReplayCase
+    library, runtime, candidates, _, args = setup
+    old, _ = comparison_ready
+    source, sources = replay_sources
+    candidates.freeze_replay_materials(old, sources, adjacent_cases=[{'name':'原回归','packet':'先前用于测试的任务'}])
+    detail = candidates.status(old)
+    new = candidates.prepare(runtime, **(args | dict(task_id=detail['task_id'],artifact_id=detail['artifact_id'],
+                              feedback='同时概述限制',validation_plan=None)))
+    comparisons = PackageComparisons(candidates, Evaluations(library.store))
+    cases = [PackageReplayCase(name='甲',packet='全新的独立材料'), PackageReplayCase(name='乙',packet='另一份独立材料')]
+    assert comparisons.check_holdouts(new, cases)['ready']
+    for text in ['先前用于测试的任务', source.read_text(), '入口说明。']:
+        pair = [cases[0], cases[1].model_copy(update={'packet':text})]
+        checked = comparisons.check_holdouts(new, pair)
+        assert not checked['ready'] and [i['index'] for i in checked['issues']] == [2]
+        with pytest.raises(StateConflict, match='重复'):
+            comparisons.freeze_holdouts(new, pair)
+
+
+def test_project_experience_keeps_older_active_version(setup, publication_ready):
+    from personal_ai.rsi.experience import project_experience
+    library, _, _, item, _ = setup
+    comparisons, number, evaluation, version = publication_ready
+    comparisons.publish(number, evaluation, expected_policy_revision=1)
+    with library.store.session() as db:
+        for index in range(10):
+            newer = db.execute('''INSERT INTO skill_package_candidates(request_digest,parent,inputs,candidate_digest)
+                SELECT ?,parent,inputs,? FROM skill_package_candidates WHERE id=?''',
+                (f'newer-{index}', f'proposal-{index}', number)).lastrowid
+            db.execute('INSERT INTO skill_package_revision_lineage(candidate,root) VALUES (?,?)',(newer,newer))
+    entries = project_experience(library.store,'项目甲')
+    assert [entry['revision'] for entry in entries if entry['version']['state']=='active'] == [number]
+    assert len(entries) == 11
+    assert not project_experience(library.store,'项目乙')
+    library.rollback_binding('项目甲',item['version'],expected_version=version)
+    assert len(project_experience(library.store,'项目甲')) == 10
+
+
+@pytest.mark.parametrize('before_first', [True, False])
+def test_preempt_planning_before_dispatch_and_resume(setup, before_first):
+    import asyncio
+    from personal_ai.application.package_revision_service import execute_package_revision
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **(args | {'validation_plan': None}))
+    candidates.authorize_execution(number, None, 2, plan_only=True)
+    seen = []
+    async def planner(prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            return '{}'
+        assert '上一轮计划响应无效' in prompt
+        return json.dumps({'verdict': 'pass', 'findings': [], 'validation_cases': [
+            {'name': '清晰导读', 'condition': '分点讲解', 'delivery': '正式稿', 'sources': ['R1']}]})
+    def execute(service, busy=None):
+        return asyncio.run(execute_package_revision(service, service.claim_execution(),
+            resolve_runner=lambda _: (planner, 'fixture'), should_yield=busy))
+
+    assert execute(candidates, lambda: before_first or bool(seen)) == 'yielded'
+    assert candidates.status(number)['execution']['error'] == 'foreground_pending'
+    with library.store.session() as db:
+        assert db.execute('SELECT count(*) FROM model_calls').fetchone()[0] == len(seen) == int(not before_first)
+    resumed = PackageCandidates(SkillLibrary(Store(library.store.path)))
+    execute(resumed)
+    assert len(seen) == 2 and resumed.status(number)['execution']['state'] == 'planned'
+
+
+
+def test_interrupted_resume_checks_epoch_budget_and_mode(setup):
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    candidates.authorize_execution(number, None, 6, plan_only=True)
+    candidates.claim_execution()
+    candidates.recover_executions()
+    digest = candidates.status(number)['execution']['resume_digest']
+    with pytest.raises(StateConflict):
+        candidates.authorize_execution(number, None, 6, resume_digest=digest)
+    with pytest.raises(StateConflict, match='尚未用完'):
+        candidates.extend_budget(number, expected_total=6, total_limit=7)
+    with library.store.session() as db:
+        library.store.add_dispatch_budget(db, 'skill_package_revision', number, 1)
+    with pytest.raises(StateConflict):
+        candidates.authorize_execution(number, None, 6, resume_digest=digest, plan_only=True)
+    fresh = candidates.status(number)['execution']['resume_digest']
+    candidates.authorize_execution(number, None, 6, resume_digest=fresh, plan_only=True)
+    with pytest.raises(StateConflict):
+        candidates.authorize_execution(number, None, 6, resume_digest=fresh, plan_only=True)
+    assert candidates.claim_execution()['plan_only']
+    candidates.recover_executions()
+    with library.store.session() as db:
+        db.execute("INSERT INTO skill_package_candidate_calls VALUES (?, 'plan', 1, 'digest', NULL)", (number,))
+    assert 'resume_digest' not in candidates.status(number)['execution']
+
+
+def test_cancelled_execution_drops_authorization_and_rejects_late_results(setup):
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    candidates.authorize_execution(number, None, 6, plan_only=True)
+    job = candidates.claim_execution()
+    candidates.finish_execution(job, 'waiting', 'service_interrupted')
+    state = candidates.status(number)['execution']
+    assert not state['authorized'] and state['epoch'] > job['epoch']
+    candidates.authorize_execution(number, None, 6, plan_only=True, resume_digest=state['resume_digest'])
+    next_job = candidates.claim_execution()
+    candidates.finish_execution(job, 'waiting', 'service_interrupted')
+    assert candidates.status(number)['execution']['state'] == 'running'
+    candidates.revoke_execution(number)
+    candidates.finish_execution(next_job, 'waiting', 'service_interrupted')
+    candidates.recover_executions()
+    stopped = candidates.status(number)['execution']
+    assert stopped['state'] == 'revoked' and 'resume_digest' not in stopped
+
+
+def test_legacy_interrupted_execution_is_recovered_once(setup):
+    library, runtime, candidates, _, args = setup
+    number = candidates.prepare(runtime, **args)
+    candidates.authorize_execution(number, None, 6, plan_only=True)
+    job = candidates.claim_execution()
+    candidates.finish_execution(job, 'waiting', 'dispatch_budget_exhausted')
+    candidates.recover_executions()
+    assert candidates.status(number)['execution']['authorized']
+    with library.store.session() as db:
+        db.execute("UPDATE skill_package_revision_controls SET error='service_interrupted' WHERE candidate=?", (number,))
+    candidates.recover_executions()
+    control = candidates.status(number)['execution']
+    assert not control['authorized'] and control['epoch'] == job['epoch'] + 1
+    assert control['resume_digest']
+    candidates.recover_executions()
+    assert candidates.status(number)['execution'] == control
+
+
+@pytest.mark.parametrize('comparison_ready', [{'prepare_only': True, 'inline': '原案入口'}], indirect=True)
+@pytest.mark.parametrize('independent_first', [False, True])
+def test_formal_holdouts_require_adjacent_before_irreversible_freeze(setup, comparison_ready, replay_sources, independent_first):
+    from personal_ai.application.package_evaluation import PackageComparisons
+    from personal_ai.evaluation.runner import Evaluations, PackageReplayCase
+    library, _, candidates, _, _ = setup
+    number, _ = comparison_ready
+    _, sources = replay_sources
+    comparisons = PackageComparisons(candidates, Evaluations(library.store))
+    cases = [PackageReplayCase(name=name, packet=name+'的新任务', skill_arguments=name+'的要求') for name in ('甲', '乙')]
+    if independent_first:
+        comparisons.freeze_holdouts(number, cases)
+        with pytest.raises(StateConflict, match='相近任务'):
+            candidates.freeze_replay_materials(number, sources)
+        assert candidates.status(number)['replay_materials_digest'] is None
+        candidates.freeze_replay_materials(number, sources, adjacent_cases=[
+            {'name':'回归题', 'packet':'一份相近的任务', 'skill_arguments':'按要求核对'}])
+        assert candidates.candidate_readiness(number)['state'] == 'ready'
+    else:
+        candidates.freeze_replay_materials(number, sources)
+        preview = comparisons.check_holdouts(number, cases)
+        assert not preview['ready'] and '相近任务' in preview['notice']
+        with pytest.raises(StateConflict, match='相近任务'):
+            comparisons.freeze_holdouts(number, cases)
+        with library.store.session() as db:
+            assert candidates.frozen_holdouts(db, number) is None
+
+
+@pytest.mark.parametrize('comparison_ready', [{'prepare_only': True, 'inline': '原案入口'}], indirect=True)
+@pytest.mark.parametrize('change', ['revoke', 'budget', 'reuse', 'material'])
+def test_planned_generation_confirmation_is_current(setup, comparison_ready, replay_sources, change):
+    library, _, candidates, _, _ = setup
+    number, selection = comparison_ready
+    _, sources = replay_sources
+    candidates.authorize_execution(number, selection, 6, plan_only=True)
+    job = candidates.claim_execution()
+    candidates.finish_execution(job, 'planned')
+    if change != 'material':
+        candidates.freeze_replay_materials(number, sources)
+    control = candidates.status(number)['execution']
+    if change == 'material':
+        assert 'generation_digest' not in control
+        return
+    digest = control['generation_digest']
+    if change == 'revoke':
+        candidates.revoke_execution(number)
+    elif change == 'budget':
+        with library.store.session() as db:
+            library.store.add_dispatch_budget(db,'skill_package_revision',number,1)
+    else:
+        candidates.authorize_execution(number, selection, 6, resume_digest=digest)
+    with pytest.raises(StateConflict):
+        candidates.authorize_execution(number, selection, 6, resume_digest=digest)
+
+
+@pytest.mark.parametrize('comparison_ready', [{
+    'adjacent': [{'name':'关联问题','packet':'核对读取边界。'}],
+    'holdouts': [{'name':'留出一','packet':'检查另一项目交付条件。'},
+                 {'name':'留出二','packet':'解释另一项目发布条件。'}],
+}], indirect=True)
+def test_chat_blind_queue_preview_and_confirmation(setup, comparison_ready, tmp_path):
+    from fastapi.testclient import TestClient
+    from personal_ai.adapters.pi.runner import PiRunner
+    from personal_ai.interfaces.http.api import create_app
+    from personal_ai.interfaces.cli.rsi import manage_revision
+    from personal_ai.rsi.queries import change_request
+    from personal_ai.runtime import RuntimeService
+    from personal_ai.runtime.context import ContextBudget
+    library,runtime,candidates,_,_=setup
+    number,_=comparison_ready
+    library.store.set_automatic_daily_limit(40)
+    class Runner(PiRunner):
+        async def budget(self, **kwargs):
+            return ContextBudget(32000,4096)
+    inbox=tmp_path/'inbox';inbox.mkdir(exist_ok=True)
+    app=create_app(tmp_path,inbox,'test-token',Runner(tmp_path,'fixture','fixture',None),
+        model_id='fixture',runtime_service=RuntimeService(runtime,lambda:None))
+    with TestClient(app,headers={'Authorization':'Bearer test-token'}) as client:
+        base=f'/skill-library/revisions/{number}'
+        path=base+'/blind-comparison'
+        assert client.get(path,params={'project_key':'项目乙'}).status_code==409
+        def api(route,method='GET',body=None):
+            response=client.request(method,route,json=body)
+            assert response.is_success,response.text
+            return response.json()
+        def run(yes):
+            def choose(title,choices,details):
+                assert '暂不' in choices[0] and '16 次' in str(details) and '不会自动发布' in str(details)
+                return yes
+            return manage_revision(change_request('开始正式盲评'),'项目甲',[str(number)],api,choose)
+        preview=api(path+'?project_key=项目甲')
+        assert preview['call_limit']==16 and '另一项目' not in str(preview)
+        assert '没有启动' in run(0) and '没有启动' in run(None)
+        payload=dict(project_key='项目甲',confirmation=preview['confirmation'],allow_model_evaluation=True)
+        library.store.set_automatic_daily_limit(42)
+        assert client.post(path,json=payload).status_code==409
+        with library.store.session() as db:
+            assert not db.execute('SELECT 1 FROM evaluations').fetchone()
+            assert not db.execute('SELECT 1 FROM skill_package_trial_versions').fetchone()
+        saved=api(path+'?project_key=项目甲')
+        payload['confirmation']=saved['confirmation']
+        with library.store.session() as db:
+            db.execute('update skill_package_revision_controls set authorized=0,epoch=epoch+1 where candidate=?',(number,))
+        assert client.post(path,json=payload).status_code==409
+        with library.store.session() as db:
+            db.execute('update skill_package_revision_controls set authorized=1,epoch=epoch+1 where candidate=?',(number,))
+        assert client.post(path,json=payload).status_code==409
+        assert '已提交盲评' in run(1)
+        assert '重复提交' in run(1)
+        with library.store.session() as db:
+            row,=db.execute('select request from evaluations').fetchall()
+            request=json.loads(row[0])
+            assert request['call_limit']==16 and request['include_holdouts'] and request['include_adjacent']
+            assert request['stop_on_review_failure'] and not db.execute('select 1 from skill_package_releases').fetchone()
+
+
+def test_package_preference_rechecked_before_save_and_after_restart(setup):
+    import asyncio
+    from personal_ai.application.package_revision_service import generate_package_candidate
+    library, runtime, candidates, _, args = setup
+    with library.store.session() as db:
+        db.execute("UPDATE runtime_tasks SET preference_ids='[1]',memory_chars_used=10 WHERE id=?", (args['task_id'],))
+    with pytest.raises(StateConflict, match='项目偏好'):
+        candidates.prepare(runtime, **args)
+    permitted = True
+    def verify(task, selection, *, replay_context):
+        assert task['preference_ids']=='[1]' and replay_context
+        return permitted
+    candidates = PackageCandidates(library, preferences_authorized=verify)
+    number = candidates.prepare(runtime, **args)
+    async def runner(prompt):
+        nonlocal permitted
+        permitted = False
+        return proposal()
+    with pytest.raises(StateConflict, match='项目偏好'):
+        asyncio.run(generate_package_candidate(candidates, number, runner=runner, model_id='fixture',
+                                              call_limit=3, authorize=lambda db: None))
+    reopened = PackageCandidates(library, preferences_authorized=verify)
+    assert reopened.status(number)['status']=='planned'
+    with pytest.raises(StateConflict, match='项目偏好'):
+        reopened.baseline(number)
+    with library.store.session() as db:
+        assert db.execute('SELECT count(*) FROM skill_package_candidate_files').fetchone()[0]==0
+    permitted = True
+    assert reopened.baseline(number)['id']==number
+
+
+def test_one_off_revision_rejected_before_creating_request(setup):
+    library, runtime, candidates, _, args = setup
+    with pytest.raises(StateConflict, match='临时限制'):
+        candidates.prepare(runtime, **(args | dict(feedback='先列清单。只限这次，不要记住。')))
+    with library.store.session() as db:
+        assert not db.execute('SELECT * FROM skill_package_candidates').fetchall()
+
+
+def test_updated_rules_pause_stale_publication(setup,publication_ready,tmp_path):
+    lib,runtime,candidates,item,args=setup
+    comparisons,number,evaluation,version=publication_ready
+    (tmp_path/'rules.md').write_text('新标准')
+    assert '验收规则已更新' in candidates.status(number)['rules_notice']
+    with pytest.raises(StateConflict,match='验收规则已更新'):comparisons.publish(number,evaluation,expected_policy_revision=1)
+    assert not lib.detail(version)['publication']
+    with pytest.raises(StateConflict,match='验收规则已更新'):candidates.prepare(runtime,**args)
+
+
+def test_rule_version_restart_keeps_budget(setup,tmp_path):
+    lib,runtime,candidates,item,args=setup
+    n=candidates.prepare(runtime,**args)
+    (tmp_path/'rules.md').write_text('新标准')
+    new=lib.install_local(tmp_path/'skill',personal=True)
+    task,session=runtime.create_submission('再试','再试',system_messages=lambda _: (),mode='interactive',skill_scope='installed',skill_version=new['version'],project_key='项目甲',skill_trial={'version':new['version'],'digest':new['digest'],'rules_digest':new['acceptance_rules']['digest'],'criteria':'核对'})
+    call=runtime.start_model_call(task,session,1)
+    artifact=runtime.finish_model_call(call,status='completed',final_text='新说明')
+    current=candidates.prepare(runtime,**(args|dict(task_id=task,artifact_id=artifact['id'],feedback='添加小标题',validation_plan=None)))
+    assert candidates.revision_cycle(current)['root']==n
+    assert candidates.baseline(current)['inputs']['feedback_history']==['添加小标题']
+    assert candidates.baseline(current)['inputs']['rules']=='新标准'
+
+
+def test_confirm_checks_follow_next_revision(setup,publication_ready):
+    lib,runtime,candidates,item,args=setup
+    comparisons,n,evaluation,version=publication_ready
+    before=candidates.baseline(n)['inputs']; stamp=candidates.status(n)['checks_confirmation']
+    with pytest.raises(StateConflict):candidates.confirm_checks(n,'项目乙',stamp)
+    with pytest.raises(StateConflict):candidates.confirm_checks(n,'项目甲','0'*64)
+    assert candidates.confirm_checks(n,'项目甲',stamp)['saved']
+    with pytest.raises(StateConflict):candidates.confirm_checks(n,'项目甲',stamp)
+    assert candidates.baseline(n)['inputs']==before
+    comparisons.publish(n,evaluation,expected_policy_revision=1)
+    new=lib.detail(version)
+    task,session=runtime.create_submission('再试','再试',system_messages=lambda _: (),mode='interactive',skill_scope='installed',skill_version=version,project_key='项目甲',skill_trial={'version':version,'digest':new['digest'],'rules_digest':new['acceptance_rules']['digest'],'criteria':'核对'})
+    call=runtime.start_model_call(task,session,1)
+    artifact=runtime.finish_model_call(call,status='completed',final_text='新说明')
+    current=candidates.prepare(runtime,**(args|dict(task_id=task,artifact_id=artifact['id'],feedback='添加小标题',validation_plan=None)))
+    after=candidates.baseline(current)['inputs']
+    assert '用户确认的本项目补充验收要求' in after['rules']
+    assert after['replay_conditions']['project_checks']
+    with lib.store.session() as db:assert not candidates._project_checks(db,sha256('项目乙'.encode()).hexdigest(),item['skill_id'],after['rules_digest'])
+
+
+def test_save_project_checks_after_release(setup,publication_ready):
+    lib,runtime,candidates,item,args=setup
+    comparisons,n,evaluation,version=publication_ready
+    comparisons.publish(n,evaluation,expected_policy_revision=1)
+    stamp=candidates.status(n)['checks_confirmation']
+    assert candidates.confirm_checks(n,'项目甲',stamp)['saved']
+    assert lib.bindings('项目甲')[0]['version']==version

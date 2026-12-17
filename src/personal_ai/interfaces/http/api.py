@@ -27,7 +27,6 @@ from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
 from ...skills.package_revision import PackageCandidates
-from ...application import legacy_inbox
 from ...application.inbox_archive import InboxArchive
 from ..wechat import WeChatConnector
 from ...adapters.wechat import ClawBot
@@ -660,6 +659,7 @@ class CalendarSkill(BaseModel):
 
 
 class CalendarRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
     daily_available: bool = Field(default=False, strict=True)
     skill: CalendarSkill | None = None
     processor: CalendarSkill | None = None
@@ -668,8 +668,7 @@ class CalendarRequest(BaseModel):
     period_days: Literal[1, 7] = 7
     limit: int = Field(default=5, strict=True, ge=1, le=20)
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
-    github_stars: bool = Field(default=False, strict=True)
-    kind: Literal['reminder', 'task', 'weekly']
+    kind: Literal['reminder', 'task']
     text: str = Field(default='', max_length=4000)
     due: datetime | None = None
     expires: datetime
@@ -684,11 +683,6 @@ class CalendarRequest(BaseModel):
     confirmed: Literal[True]
 
 
-class GithubCollectionChange(BaseModel):
-    enabled: bool = Field(strict=True)
-    confirmed: Literal[True]
-
-
 class CalendarChange(BaseModel):
     due: datetime | None = None
     text: str | None = Field(default=None, max_length=4000)
@@ -696,14 +690,8 @@ class CalendarChange(BaseModel):
 
 
 class CalendarRunNow(BaseModel):
-    weekly_due: datetime | None = None
+    model_config = {'extra': 'forbid'}
     request_key: str = Field(min_length=20, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
-    confirmed: Literal[True]
-
-
-class CalendarSupplement(BaseModel):
-    due: datetime
-    module: Literal['github', 'news', 'deep_dive']
     confirmed: Literal[True]
 
 
@@ -3040,21 +3028,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return binding | {'schedule': profile}
             return binding
 
-        @app.get('/runtime/schedules/github')
-        def github_collection_status():
-            calendar = require_calendar()
-            return calendar.stars.status() | {
-                'active': calendar.github_authorized(datetime.now(timezone.utc).timestamp()),
-                'token_configured': bool(os.environ.get('GITHUB_TOKEN', '').strip()),
-                'auth_failed': calendar.stars.auth_failed,
-            }
-
-        @app.get('/runtime/schedules/weekly-preview')
-        def preview_calendar(due: datetime):
-            if due.utcoffset() is None or due.weekday() != 0 or due.year < 1970:
-                raise HTTPException(422, '请指定带时区的周一期次')
-            return require_calendar().weekly_preview(due.timestamp())
-
         @app.get('/runtime/schedules/{plan_id}')
         def calendar_history(plan_id: int):
             return require_calendar().history(plan_id)
@@ -3069,26 +3042,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             wake.set()
             return result
 
-        @app.put('/runtime/schedules/{plan_id}/github')
-        def change_github_collection(plan_id: int, request: GithubCollectionChange):
-            return require_calendar().set_github(plan_id, request.enabled, datetime.now(timezone.utc).timestamp())
-
         @app.post('/runtime/schedules/{plan_id}/run')
         async def run_calendar(plan_id: int, request: CalendarRunNow):
-            due = request.weekly_due
-            if due is not None and due.utcoffset() is None:
-                raise HTTPException(422, '请提供带时区的周报期次')
-            result = require_calendar().run_now(plan_id, datetime.now(timezone.utc).timestamp(), request.request_key,
-                                                weekly_due=due.timestamp() if due else None)
-            wake.set()
-            return result
-
-        @app.post('/runtime/schedules/{plan_id}/supplement')
-        async def supplement_calendar(plan_id: int, request: CalendarSupplement):
-            if request.due.utcoffset() is None:
-                raise HTTPException(422, '请提供带时区的周报期次')
-            result = require_calendar().supplement(plan_id, request.due.timestamp(), request.module,
-                                                   datetime.now(timezone.utc).timestamp())
+            result = require_calendar().run_now(plan_id, datetime.now(timezone.utc).timestamp(), request.request_key)
             wake.set()
             return result
 
@@ -3132,7 +3088,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.report_source:
                 if entry is None:
                     raise HTTPException(422, '这个数据源不可用，请重新选择。')
-                if request.kind != 'task' or request.github_stars:
+                if request.kind != 'task':
                     raise HTTPException(422, '报告数据源只适用于独立定时任务')
                 try:
                     entry.check(request.network, request.tool_calls, request.skill)
@@ -3140,8 +3096,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(422, str(error)) from error
                 if request.wait_seconds >= request.window:
                     raise HTTPException(422, '资料等待时间须短于补跑窗口')
-            if request.kind == 'weekly' or request.github_stars:
-                raise HTTPException(422, '组合周报已停止新建，请分别创建普通计划。')
             if not request.text.strip() or due_at is None:
                 raise HTTPException(422, '请提供任务内容和明确时间')
             profile = None
@@ -3176,7 +3130,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('指定模型不可用')
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
-            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias', 'github_stars'})
+            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
             spec.update(skill=binding, title=request.text.strip()[:80],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
             if not request.processor:
@@ -4500,22 +4454,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         runtime = runtime_service.runtime if isinstance(runtime_service, RuntimeService) else None
         return material_inbox.list(runtime, query=query, source=source, before=before,
                                    start=start.isoformat() if start else None, end=end.isoformat() if end else None)
-
-    @app.get('/runtime/inbox/legacy')
-    def legacy_preview():
-        if material_inbox is None:
-            raise HTTPException(404, '收件箱未启用')
-        return legacy_inbox.preview(material_inbox)
-
-    @app.post('/runtime/inbox/legacy')
-    def legacy_import(token: Annotated[str, Body(embed=True, min_length=64, max_length=64)],
-                      confirmed: Annotated[bool, Body()]):
-        if material_inbox is None or not confirmed:
-            raise HTTPException(409, '需要先确认迁入清单')
-        try:
-            return legacy_inbox.migrate(material_inbox, token)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from error
 
     @app.post('/runtime/inbox/mentions')
     def runtime_inbox_mentions(text: Annotated[str, Body(embed=True, max_length=32000)],

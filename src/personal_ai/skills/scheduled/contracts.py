@@ -17,12 +17,11 @@ class DataSource(Protocol):
 class Collection:
     """Per-source capabilities, scoped to the current calendar and grant."""
     active: Callable[[float], bool]
-    legacy: Callable[[float], bool]
     binding: Callable[[float], dict | None]
     execute: Callable
 
     def authorized(self, now):
-        return self.active(now) or self.legacy(now)
+        return self.active(now)
 
 
 @dataclass(frozen=True)

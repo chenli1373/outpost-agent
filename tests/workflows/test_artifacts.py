@@ -378,6 +378,8 @@ def test_report_lists_anonymous_independent_review_verdicts_without_source_text(
         {'case': 1, 'a': 'revise', 'b': 'pass'}, {'case': 2, 'a': None, 'b': 'missing_evidence'},
         {'case': 3, 'a': 'revise', 'b': 'missing_evidence'},
     ]
+    assert json.loads(report)['comparison']['blocked_cases'] == [3]
+    assert '无需为发布补评分' in markdown
     assert '案例 3 的 A、B 两侧均未通过独立审查。' in markdown
     assert '| 1 | 需修订 | 通过 |' in markdown and '| 2 | 未记录 | 材料不足 |' in markdown
     assert '尚未完成全部人工评分' in markdown

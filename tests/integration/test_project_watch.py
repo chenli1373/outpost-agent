@@ -20,7 +20,7 @@ def project(tmp_path):
     class Adapter:
         async def send(self, messages, tools):
             calls.append(messages[-1].content)
-            return ModelTurn(text='跟进简报')
+            return ModelTurn(text='【结案简报】留档' if '指定记录明确收口' in calls[-1] else '跟进简报')
 
     def reopen():
         return RuntimeService(RuntimeStore(Store(state / 'state.sqlite3')), Adapter, max_turns=20,
@@ -200,3 +200,135 @@ def test_cli_watch_requires_confirmation_and_preserves_filename(monkeypatch, cap
     assert requests == [{'method': 'PUT', 'body': {'interval_seconds': 1800, 'repetitions': 6,
                          'confirmed': True, 'watch_files': ['验收 日志.md', 'plan.md']}}]
     assert '按变化跟进' in capsys.readouterr().out
+
+
+def test_natural_plan_lifecycle(project):
+    from personal_ai.application.project_followup import ProjectFollowup
+    from personal_ai.persistence.repositories.project_watch import watches, control, claim_notices
+    root, calls, reopen = project
+
+    async def run():
+        service = reopen()
+        runtime = service.runtime
+        f = root / '验收.md'
+        f.write_text('待验收')
+        args = (root, '验收', [f.name], 30, 12, 'important', None, service.directory_identity(root))
+        handle = await ProjectFollowup(service).start(*args)
+        task = handle['task_id']
+        await service.wait(task)
+        assert (await ProjectFollowup(service).start(*args))['existing']
+        assert len(calls) == 1 and '首次检查' in calls[0]
+        first, = watches(runtime)
+        now = first['due_at']
+        await tick(service, task, now)
+        assert len(calls) == 1
+        control(runtime, task, first['version'], 'pause', now)
+        with pytest.raises(StateConflict):
+            control(runtime, task, first['version'], 'cancel', now)
+        f.write_text('已提交')
+        await service.shutdown()
+        service = reopen()
+        runtime = service.runtime
+        await tick(service, task, now + 90)
+        assert len(calls) == 1
+        def update(action, **kwargs):
+            control(runtime, task, watches(runtime)[0]['version'], action, now + 91, **kwargs)
+        update('resume')
+        await tick(service, task, now + 91)
+        assert len(calls) == 2 and '对比上次' in calls[-1]
+        assert not claim_notices(runtime)
+        update('interval', interval=120)
+        update('correct', correction='尚未验收')
+        await tick(service, task, now + 92)
+        assert len(calls) == 3 and '尚未验收' in calls[-1]
+        update('close')
+        await tick(service, task, now + 93)
+        assert len(calls) == 4 and '结案' in calls[-1]
+        assert watches(runtime)[0]['remaining'] == 0
+        assert claim_notices(runtime)[0]['summary'] == '已结案'
+        update('cancel')
+        assert watches(runtime) == []
+    asyncio.run(run())
+
+
+def test_watch_ignores_idle_and_offline_limits_and_revoke(project):
+    from personal_ai.application.project_followup import ProjectFollowup
+    from personal_ai.persistence.repositories.project_watch import watches, claim_notices
+    root, calls, reopen = project
+
+    async def run():
+        service = reopen()
+        identity = service.directory_trust(root, 'always')['identity']
+        file = root / '验收.md'
+        file.write_text('待验收')
+        handle = await ProjectFollowup(service).start(root, '验收', [file.name], 30, 3, 'important', None, identity, count_checks=False)
+        task = handle['task_id']
+        await service.wait(task)
+        plan = lambda: watches(service.runtime)[0]
+        now = plan()['due_at'] + 86400
+        file.write_text('  待验收\n\n')
+        await tick(service, task, now)
+        assert len(calls) == 1 and plan()['remaining'] == 2 and plan()['due_at'] > now
+        file.write_text('通过')
+        await tick(service, task, now + 86400)
+        assert len(calls) == 2 and plan()['remaining'] == 1 and plan()['due_at'] > now + 86400
+        service.directory_trust(root, 'revoke')
+        file.write_text('变化')
+        await tick(service, task, plan()['due_at'])
+        assert len(calls) == 2 and plan()['remaining'] == 1 and plan()['reason']
+        assert claim_notices(service.runtime)[0]['status'] == 'project_watch_blocked'
+        await tick(service, task, plan()['due_at'])
+        assert not claim_notices(service.runtime)
+    asyncio.run(run())
+
+
+def test_progress_only_offers_once(project):
+    from personal_ai.persistence.repositories.project_watch import claim_notices
+    root, calls, reopen = project
+    async def run():
+        service = reopen()
+        for i in range(3):
+            handle = await service.submit('跟进当前目录的项目进度', project_path=root, project_progress=True)
+            await service.wait(handle.task_id)
+            assert not claim_notices(service.runtime)
+            notices = claim_notices(service.runtime, foreground=True)
+            assert [n['status'] for n in notices] == (['watch_suggested'] if i == 1 else [])
+        assert not service.runtime.due_project_schedules(1e12)
+    asyncio.run(run())
+
+
+def test_watch_tasks_only(project):
+    from personal_ai.application.project_followup import ProjectFollowup
+    from personal_ai.persistence.repositories.project_watch import watches
+    root, calls, reopen = project
+    async def run():
+        service = reopen()
+        handle = await ProjectFollowup(service).start(root, '整个项目', [], 30, 3, 'important', None, service.directory_identity(root), count_checks=False)
+        await service.wait(handle['task_id'])
+        assert len(calls) == 1
+        plan, = watches(service.runtime)
+        await tick(service, handle['task_id'], plan['due_at'])
+        assert len(calls) == 1 and watches(service.runtime)[0]['remaining'] == 2
+    asyncio.run(run())
+
+
+def test_watch_exact_close_record(project):
+    from personal_ai.application.project_followup import ProjectFollowup
+    from personal_ai.persistence.repositories.project_watch import watches, claim_notices
+    root, calls, reopen = project
+    async def run():
+        service = reopen()
+        record = root / '记录.md'
+        record.write_text('上一期已收口')
+        handle = await ProjectFollowup(service).start(root, '本期', [record.name], 30, 6, 'important', None, service.directory_identity(root), count_checks=False)
+        await service.wait(handle['task_id'])
+        plan, = watches(service.runtime)
+        assert plan['remaining'] == 5
+        record.write_text('验收凭据 A-18\n本期已收口。')
+        await tick(service, handle['task_id'], plan['due_at'])
+        assert watches(service.runtime)[0]['remaining'] == 0
+        assert claim_notices(service.runtime)[0]['summary'] == '已结案'
+        assert not claim_notices(service.runtime)
+        await tick(service, handle['task_id'], plan['due_at']+90)
+        assert len(calls)==2
+    asyncio.run(run())

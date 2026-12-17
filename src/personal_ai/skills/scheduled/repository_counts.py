@@ -174,13 +174,13 @@ class GithubStars:
         cls._archive(db, day)
         db.execute('DELETE FROM counts WHERE day<?', (day - 7 * WEEK,))
 
-    def step(self, authorized, *, clock=time.time, fetch=github_page, sample_authorized=None, legacy_authorized=None):
+    def step(self, authorized, *, clock=time.time, fetch=github_page, sample_authorized=None, ):
         now = int(clock())
         if self.auth_failed or not authorized(now):
             return 5
         local = datetime.fromtimestamp(now, SHANGHAI)
         day = int(local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        monday = local.weekday() == 0 and (legacy_authorized is None or legacy_authorized(now))
+        monday = local.weekday() == 0
         with self.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('INSERT OR IGNORE INTO sweep(day) VALUES(?)', (day,)).rowcount:
@@ -243,7 +243,7 @@ class GithubStars:
                 if sample_authorized and sample_authorized(observed):
                     db.executemany('INSERT OR IGNORE INTO samples VALUES(?,?,?,?)',
                                    ((day, key, stars, observed) for key, _, stars, _ in rows))
-                if monday and observed < day + WINDOW and (legacy_authorized is None or legacy_authorized(observed)):
+                if monday and observed < day + WINDOW:
                     db.executemany('INSERT OR IGNORE INTO counts VALUES(?,?,?,?)',
                                    ((day, key, stars, observed) for key, _, stars, _ in rows))
             # After one retry, move on. Spend remaining requests on failed pages only once.
@@ -316,8 +316,7 @@ class StarChanges:
                 return fetch_page(*pages[index])
 
         return await asyncio.to_thread(self.stars.step, collection.authorized, fetch=fetch,
-                                       sample_authorized=collection.active,
-                                       legacy_authorized=collection.legacy)
+                                       sample_authorized=collection.active)
 
     selected = staticmethod(selected)
 

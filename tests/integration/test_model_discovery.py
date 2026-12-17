@@ -121,3 +121,79 @@ def test_model_directory_preserves_local_config_and_frozen_versions_across_resta
     changed, _ = app(base | {'models': base['models'] | {'relay': base['models']['relay'] | {'base_url': 'https://new.example/v1'}}})
     with TestClient(changed, headers=AUTH) as client:
         assert [x['alias'] for x in client.get('/runtime/models').raise_for_status().json()['models']] == ['relay', 'other']
+
+
+def test_outpost_dev_bootstraps_and_selects_discovered_model(tmp_path):
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    received = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            received.append((self.command, self.path))
+            body = json.dumps({'data': [{'id': 'first-model', 'context_window': 96000},
+                                        {'id': 'second-model', 'context_window': 96000}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            received.append((self.command, self.path, request['model'], request.get('max_tokens', request.get('max_completion_tokens'))))
+            chunk = {'id': 'fixture', 'object': 'chat.completion.chunk', 'created': 0, 'model': request['model'],
+                     'choices': [{'index': 0, 'finish_reason': 'stop',
+                                  'delta': {'role': 'assistant', 'content': '候选模型调用成功'}}]}
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Provider) as provider:
+        Thread(target=provider.serve_forever, daemon=True).start()
+        repo = Path(__file__).resolve().parents[2]
+        for name in ('outpost.sh', 'outpost-dev.sh'):
+            if (repo / name).is_file():
+                shutil.copy2(repo / name, tmp_path)
+        for name in ('src', 'node_modules'):
+            (tmp_path / name).symlink_to(repo / name, target_is_directory=True)
+        (tmp_path / '.venv').symlink_to(Path(sys.prefix), target_is_directory=True)
+        (tmp_path / '.env').write_text(
+            f'RELAY_API_KEY=fixture\nRELAY_BASE_URL=http://127.0.0.1:{provider.server_port}/v1\n'
+            'RELAY_PROTOCOL=openai-completions\nPERSONAL_AI_DEFAULT_MODEL=relay\n')
+        env = {k: v for k, v in os.environ.items() if not (k.endswith('_API_KEY') or k.startswith(('RELAY_', 'PERSONAL_AI_')))}
+        env.update(UV_CACHE_DIR=str(tmp_path / 'uv-cache'), OUTPOST_LAUNCH_MODE='dev')
+        launcher = tmp_path / 'outpost-dev.sh'
+        if not launcher.is_file():
+            launcher = tmp_path / 'outpost.sh'
+        try:
+            proc = subprocess.run([launcher, '--max-model-calls', '1'], cwd=tmp_path, env=env,
+                                  input='/model\n2\n1\n你好\n/exit\n', text=True, capture_output=True, timeout=30)
+        finally:
+            provider.shutdown()
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == 0, log
+    assert '查看全部候选' in log and 'second-model' in log
+    assert '你已切换到 second-model' in log and '候选模型调用成功' in log
+    assert 'Token（临时值）' not in log
+    assert received == [('GET', '/v1/models'), ('GET', '/v1/models'),
+                        ('POST', '/v1/chat/completions', 'second-model', 32000)]
+
+
+def test_relay_keeps_web_key_out_of_model_catalog(monkeypatch):
+    monkeypatch.setenv('PERSONAL_AI_DEFAULT_MODEL','relay')
+    monkeypatch.setenv('RELAY_API_KEY', 'fixture')
+    monkeypatch.setenv('RELAY_MODEL', 'example')
+    monkeypatch.setenv('RELAY_BASE_URL', 'https://relay.example/v1')
+    monkeypatch.setenv('DEEPSEEK_API_KEY','web-only')
+    catalog = ModelCatalog.from_environment(discover_default=lambda *args: (_ for _ in ()).throw(AssertionError()))
+    assert catalog.default == 'relay' and 'deepseek' not in catalog.models

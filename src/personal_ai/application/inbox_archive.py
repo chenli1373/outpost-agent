@@ -27,9 +27,6 @@ class InboxArchive:
                 db.execute('ALTER TABLE inbox_materials ADD COLUMN wechat_source TEXT')
             if 'wechat_identity' not in {row['name'] for row in db.execute('PRAGMA table_info(inbox_materials)')}:
                 db.execute('ALTER TABLE inbox_materials ADD COLUMN wechat_identity TEXT')
-            if 'legacy_ticket' not in {row['name'] for row in db.execute('PRAGMA table_info(inbox_materials)')}:
-                db.execute('ALTER TABLE inbox_materials ADD COLUMN legacy_ticket INTEGER')
-            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS inbox_legacy_ticket ON inbox_materials(legacy_ticket)')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS inbox_wechat_source ON inbox_materials(wechat_source)')
 
     def receive_wechat(self, name, data, source_id):
@@ -46,8 +43,7 @@ class InboxArchive:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def receive(self, path, *, source='电脑', now=None, original_name=None, wechat_source=None, wechat_digest=None,
-                legacy_ticket=None):
+    def receive(self, path, *, source='电脑', now=None, original_name=None, wechat_source=None, wechat_digest=None):
         path = Path(path)
         if source not in {'电脑', '微信'} or path.parent != self.root:
             raise ValueError('入箱来源或路径无效')
@@ -61,9 +57,6 @@ class InboxArchive:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            if legacy_ticket is not None and db.execute(
-                    'SELECT 1 FROM inbox_materials WHERE legacy_ticket=?', (legacy_ticket,)).fetchone():
-                return None
             previous = db.execute('SELECT path FROM inbox_materials WHERE wechat_source=?', (wechat_source,)).fetchone() if wechat_source else None
             if previous is not None:
                 return Path(previous['path']).name
@@ -91,8 +84,8 @@ class InboxArchive:
                     target.unlink()
                     return
                 identity = f'{before.st_dev}:{before.st_ino}:{wechat_digest}' if wechat_source else None
-                db.execute('''INSERT OR IGNORE INTO inbox_materials(name,source,received_at,path,wechat_source,wechat_identity,legacy_ticket)
-                    VALUES (?,?,?,?,?,?,?)''', (display_name, source, now.isoformat(), str(target), wechat_source, identity, legacy_ticket))
+                db.execute('''INSERT OR IGNORE INTO inbox_materials(name,source,received_at,path,wechat_source,wechat_identity)
+                    VALUES (?,?,?,?,?,?)''', (display_name, source, now.isoformat(), str(target), wechat_source, identity))
                 break
             else:
                 raise FileExistsError('Inbox 同名文件过多')

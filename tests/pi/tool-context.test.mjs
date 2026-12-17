@@ -282,3 +282,34 @@ test('a Skill batch stays readable after a Hook reminder crowds out the historic
   assert.deepEqual(messages, original);
   fits(result.messages, Infinity, maxBytes);
 });
+
+test('repeat read keeps original evidence, result IDs, batch hooks and session history', () => {
+  const text = '12345\n'.repeat(100);
+  const source = [...read('one', text), ...read('two', text)];
+  const view = projectToolContext(source, 5000, 10000).messages;
+  assert.match(view[1].content[0].text, /100\t12345/);
+  assert.equal(view[3].toolCallId, 'two');
+  assert.match(view[3].content[0].text, /已重新读取/);
+  assert.equal(source[3].content[0].text, text);
+  assert.equal(projectToolContext(source, 5000, 10000, new Set(['two'])).messages[3].content[0].text, text);
+  assert.doesNotMatch(projectToolContext(source, 800, 1600).messages[3].content[0].text, /已重新读取/);
+});
+
+test('different files, ranges, revisions, errors and images never reuse read text', () => {
+  const text = '中文内容'.repeat(100);
+  for (const args of [{ path: 'another' }, { offset: 2 }, { limit: 12 }]) {
+    const source = [...read('one', text), ...read('two', text, args)];
+    assert.equal(projectToolContext(source, 5000, 10000).messages[3].content[0].text, text);
+  }
+  for (const change of [{isError:true}, {details:{truncation:true}}, {content:[{type:'image',data:'x'}]},
+    {content:[{type:'text',text:text+'!'}]}]) {
+    const source = [...read('one', text), ...read('two', text), ...read('three', text)];
+    Object.assign(source[3], change);
+    assert.equal(projectToolContext(source, 5000, 10000).messages[5].content[0].text, text);
+  }
+});
+
+test('short read receipts stay intact rather than expanding', () => {
+  const source = [...read('one', 'x'.repeat(191)), ...read('two', 'x'.repeat(191))];
+  assert.equal(projectToolContext(source, 5000, 10000).messages, source);
+});

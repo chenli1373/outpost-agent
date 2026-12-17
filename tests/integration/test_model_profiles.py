@@ -578,7 +578,7 @@ def test_runtime_memory_selection_and_frozen_memory_recheck(tmp_path, monkeypatc
             memory.set_sharing(inbox, identity, True)
             return identity
 
-        def unavailable(*_args):
+        def unavailable(*_args, **_kwargs):
             raise OperationalError('private database failure detail')
 
         authorize('first')

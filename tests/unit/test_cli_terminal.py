@@ -248,12 +248,12 @@ def test_idle_completion_refresh_redraws_before_tab_can_select_changed_skill(mon
     def key(_timeout):
         event = next(keys)
         if event is None:
-            assert '/read-old 旧说明' in capsys.readouterr().out
+            assert re.search(r'/read-old +旧说明', capsys.readouterr().out)
             options[:] = [('/read-new ', 10, '新说明')]
         if event == 'tab':
             refreshed = capsys.readouterr().out
             assert '\r\x1b[2K\x1b[J' in refreshed
-            assert '/read-new 新说明' in refreshed
+            assert re.search(r'/read-new +新说明', refreshed)
         return event
 
     monkeypatch.setattr(composer, 'key', key)
@@ -298,67 +298,31 @@ def test_session_status_is_below_input_and_commands_are_not_echoed(monkeypatch, 
 
 
 @pytest.mark.parametrize('height', [12, 8])
-def test_mouse_scroll_history_and_back_to_bottom(monkeypatch, height):
+def test_chat_leaves_scrollback_and_mouse_selection_to_terminal(monkeypatch, height):
     stdout = StringIO()
-    size = os.terminal_size((64, height))
     monkeypatch.setattr(terminal.sys, 'stdout', stdout)
-    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: size))
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((64, height))))
     monkeypatch.setattr(terminal.Composer, 'available', True)
     monkeypatch.setenv('TERM', 'xterm-256color')
     master, slave = pty.openpty()
-    with os.fdopen(master, 'rb', buffering=0) as mouse, os.fdopen(slave, 'rb', buffering=0) as keyboard:
+    with os.fdopen(master, 'rb', buffering=0) as host, os.fdopen(slave, 'rb', buffering=0) as keyboard:
         monkeypatch.setattr(terminal.sys, 'stdin', keyboard)
         composer = terminal.Composer()
         composer.status = '工作中 · Esc 中断'
         composer.palette_checked = True
         composer.reset('保留草稿')
-        composer.render('› ')
         with composer.active():
-            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
-            assert composer.key(0.2) is None and not composer.scroll_visible
-            composer.clear()
-            for index in range(12):
+            for index in range(24):
+                composer.clear()
                 composer.message('', f'历史消息 {index}', markdown=True)
-            composer.render('› ')
-            stdout.truncate(0)
-            stdout.seek(0)
-
-            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
-            assert composer.key(0.2) is None and composer.scroll_visible
-            output = stdout.getvalue()
-            assert '\x1b[?1049h' in output and '历史消息 11' not in output
-            row, left, _ = composer.scroll_button
-            assert f'\x1b[{row};{left}H ↓ Back to bottom · esc ' in output
-            assert '保留草稿' in output
-            assert left == (size.columns - 1 - terminal.cell_len(terminal._BACK_TO_BOTTOM)) // 2 + 1
-
-            os.write(mouse.fileno(), b'\x1b[<65;8;3M')
-            assert composer.key(0.2) is None and not composer.scroll_visible
-            os.write(mouse.fileno(), b'\x1b[<64;8;3M')
-            assert composer.key(0.2) is None and composer.scroll_visible
-
-            # A redraw during streaming preserves the history position.
-            anchor = composer.scroll_end
-            composer.clear()
-            composer.message('', '后台收到新消息', markdown=True)
-            composer.render('› ')
-            assert composer.scroll_visible and composer.scroll_end == anchor
-            os.write(mouse.fileno(), f'\x1b[<0;{left};{row}M'.encode())
-            assert composer.key(0.2) is None and not composer.scroll_visible
-
-            os.write(mouse.fileno(), b'\x1b[<64;8;3M\x1b')
-            assert composer.key(0.2) is None and composer.scroll_visible
-            assert composer.key(0.2) is None and not composer.scroll_visible
-            assert composer.text == '保留草稿'
-            os.write(mouse.fileno(), b'\x1b')
+                composer.render('› ')
+            os.write(host.fileno(), b'\x1b')
             assert composer.key(0.2) == 'escape'
-
-            composer.approval_url = 'https://example.com'
-            composer.render('› ')
-            os.write(mouse.fileno(), b'\x1b[<64;8;3M\x1b')
-            assert composer.key(0.2) is None and not composer.scroll_visible
-            assert composer.key(0.2) == 'escape'
-        assert '\x1b[?1000l' in stdout.getvalue()
+        assert composer.text == '保留草稿'
+    output = stdout.getvalue()
+    assert '历史消息 0' in output and '历史消息 23' in output
+    assert '\x1b[?1049h' not in output and '\x1b[3J' not in output
+    assert not re.search(r'\x1b\[\?(?:9|100[02356]|1015|1016)h', output)
 
 
 def test_footer_renders_multiline_draft_as_real_lines(monkeypatch):
@@ -389,6 +353,20 @@ def test_footer_renders_multiline_draft_as_real_lines(monkeypatch):
     assert '最后一行' in output
     assert output.endswith('\x1b[11;14H')
     assert composer.text == draft
+
+
+def test_search_panel_explains_task_wide_approval(monkeypatch):
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((80, 24))))
+    composer = terminal.Composer()
+    composer.approval_url = 'Python asyncio examples'
+    composer.approval_search = True
+    composer.render('› ')
+    output = stdout.getvalue()
+    assert '允许搜索以下关键词' in output and 'Python asyncio examples' in output
+    assert '允许读取 1 个' not in output and '搜索和读取公开网页' in output
+    assert '30 分钟' in output and '› 2. 拒绝' in output
 
 
 def test_approval_panel_replaces_footer_until_closed(monkeypatch):
@@ -688,7 +666,7 @@ def test_session_picker_keeps_selection_and_footer_at_different_sizes():
             assert '#9 · 已完成 · 2026-12-09' in lines[selected + 1].plain
 
 
-def test_approval_and_session_selection_use_the_same_full_row_background(monkeypatch):
+def test_resume_and_slash_menu_share_full_row_background(monkeypatch):
     monkeypatch.setenv('TERM', 'xterm-256color')
     monkeypatch.setenv('COLORTERM', 'truecolor')
     monkeypatch.delenv('NO_COLOR', raising=False)
@@ -706,15 +684,21 @@ def test_approval_and_session_selection_use_the_same_full_row_background(monkeyp
         rows, _ = terminal.session_picker_lines(sessions, 0, 0, size.columns, size.lines,
                                                  directory_label=lambda _: '/workspace',
                                                  title='恢复会话', scope='所有项目')
-        console.print(*rows, sep='\n', end='', crop=False)
+        console.print(*rows, sep='\n', crop=False)
+        composer.reset('/')
+        composer.matches = [('/resume ', 8, '恢复会话')]
+        console.print(*composer.completion_lines(size.columns, 1), crop=False)
         composer.render_choices(size, '是否信任此项目目录？', ['始终信任', '取消'], 1, numbered=True)
         output = stdout.getvalue()
         lines = [terminal.Text.from_ansi(line) for line in re.split(r'\n|\x1b\[\d+;1H\x1b\[2K', output)]
-        for label, width in [('› 中文会话', size.columns), ('› 2. 取消', size.columns - 1)]:
+        command_selection = console.get_style('cli.command.selection')
+        for label, width, expected in [('› 中文会话', size.columns, command_selection),
+                                       ('› /resume', size.columns, command_selection),
+                                       ('› 2. 取消', size.columns - 1, selection)]:
             row = next(line for line in lines if label in line.plain)
             assert row.cell_len == width
             assert row.spans[-1].end == len(row.plain)
-            assert row.spans[-1].style.bgcolor == selection.bgcolor
+            assert all(span.style.bgcolor == expected.bgcolor for span in row.spans)
             assert all(not span.style.reverse for span in row.spans)
         stdout.seek(0)
         stdout.truncate(0)
@@ -783,11 +767,53 @@ def test_slash_menu_scrolls_and_selects_beyond_eight(monkeypatch):
         assert len({line.plain.index('说明') for line in lines}) == 1
         chosen, = (line for line in lines if line.plain.startswith('›'))
         assert chosen.plain.startswith(f'› /test{composer.index} ')
-        assert chosen.cell_len == 28 and 'reverse' in chosen.style
+        assert chosen.cell_len == 28 and chosen.style == 'cli.command.selection'
         return next(keys)
 
     monkeypatch.setattr(composer, 'key', key)
     assert composer.read_prompt('› ', '/test', lambda _: options) == '/test10'
+
+
+@pytest.mark.parametrize(('background', 'selection_color'), [
+    ((30, 30, 30), '#63a8f8'), ((255, 255, 255), '#a4cdfb'),
+])
+@pytest.mark.parametrize('no_color', [False, True])
+def test_slash_menu_and_session_status_follow_terminal_palette(monkeypatch, background, selection_color, no_color):
+    monkeypatch.setenv('TERM', 'xterm-256color')
+    monkeypatch.setenv('COLORTERM', 'truecolor')
+    monkeypatch.delenv('NO_COLOR', raising=False)
+    if no_color:
+        monkeypatch.setenv('NO_COLOR', '1')
+    stdout = StringIO()
+    monkeypatch.setattr(terminal.sys, 'stdout', stdout)
+    monkeypatch.setattr(stdout, 'isatty', lambda: True)
+    monkeypatch.setattr(terminal.Composer, 'size', staticmethod(lambda: os.terminal_size((44, 14))))
+    composer = terminal.Composer()
+    composer.background = background
+    composer.command_input = True
+    composer.status = ''
+    composer.session_status = 'model high · /home/user/long/path/project · 中文会话'
+    composer.reset('/')
+    composer.matches = [('/help ', 6, '帮助'), ('/model ', 7, '切换模型')]
+    composer.render('› ')
+
+    lines = [terminal.Text.from_ansi(line) for line in re.split(r'\x1b\[\d+;1H\x1b\[2K', stdout.getvalue())]
+    selected = next(line for line in lines if line.plain.startswith('› /help'))
+    other = next(line for line in lines if line.plain.startswith('  /model'))
+    status = next(line for line in lines if '中文会话' in line.plain)
+    assert 'model high · …/project · 中文会话' in status.plain
+    assert selected.cell_len == 43 and selected.spans[-1].end == len(selected.plain)
+    assert all(not span.style.bgcolor for span in other.spans)
+    assert all(not span.style.reverse for span in selected.spans)
+    if no_color:
+        assert all(not (span.style.color or span.style.bgcolor) for line in (selected, status) for span in line.spans)
+        return
+    assert all(span.style.bgcolor == terminal.Style(bgcolor=selection_color).bgcolor for span in selected.spans)
+    assert [status.plain[span.start:span.end] for span in status.spans] == [
+        'model high', ' · ', '…/project', ' · ', '中文会话',
+    ]
+    colors = [span.style.color for span in status.spans]
+    assert None not in colors and len(set(colors)) == 4 and colors[1] == colors[3]
 
 
 def test_mixed_clipboard_and_pending_reply_keep_image_order(monkeypatch, tmp_path):
@@ -826,3 +852,45 @@ def test_chunked_native_paste_only_commits_text_at_end():
     composer.edit(('text', '\n第二行\x16'))
     composer.edit('paste_end')
     assert composer.text == '第一行\n第二行' and not composer.pasted_images
+
+
+@pytest.mark.parametrize('accept', ['enter', 'tab', 'escape'])
+def test_skill_list_filters_and_fills_composer_without_submitting(monkeypatch, accept):
+    composer = terminal.Composer()
+    composer.status = ''
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(composer, 'active', nullcontext)
+    frames = []
+    monkeypatch.setattr(composer, 'draw_bottom', lambda _size, lines, **_: frames.append(lines))
+    keys = iter([('text', 'reader'), 'down', accept])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    assert composer.choose_skill([('alpha-reader', '阅读'), ('beta-reader', '查阅'), ('writer', '写作')]) == (
+        None if accept == 'escape' else '$beta-reader ')
+    assert not composer.skill_picker
+    frame = frames[-1]
+    rows = [row for row in frame if '[Skill]' in row.plain]
+    assert len(rows) == 2 and rows[1].plain.startswith('› beta-reader')
+    assert rows[0].plain.index('[Skill]') == rows[1].plain.index('[Skill]')
+    assert rows[1].style == 'cli.command.selection'
+    assert next(i for i, row in enumerate(frame) if 'enter insert' in row.plain) < next(
+        i for i, row in enumerate(frame) if '$reader' in row.plain)
+
+
+def test_skill_list_shows_eight_rows_and_scroll_indicators():
+    composer = terminal.Composer()
+    composer.matches = [(f'$skill-{i:02} ', 10, 'A description') for i in range(10)]
+    composer.index = 8
+    rows = composer.skill_popup_lines(72, 11)
+    assert len(rows) == 11
+    assert rows[0].plain == '↑' and rows[-2].plain == '↓'
+    assert rows[1].plain.startswith('  skill-01') and rows[-3].plain.startswith('› skill-08')
+
+
+@pytest.mark.parametrize('prefix', ['/', '$'])
+def test_command_and_skill_completion_share_highlight_and_description_column(prefix):
+    composer = terminal.Composer()
+    composer.reset(prefix)
+    composer.matches = [(prefix + 'short ', 7, '简介甲'), (prefix + 'longer ', 8, '简介乙')]
+    chosen, other = composer.completion_lines(40, 8)
+    assert chosen.style == 'cli.command.selection' and chosen.cell_len == 40
+    assert chosen.plain.index('简介甲') == other.plain.index('简介乙')

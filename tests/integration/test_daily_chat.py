@@ -331,8 +331,8 @@ def test_due_proactive_chat_with_missing_credential_waits_for_next_interval(tmp_
         assert status['generated_count'] == status['usage']['attempted_dispatches'] == 0
 
 
-@pytest.mark.parametrize('reply', [False, True])
-def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, reply):
+@pytest.mark.parametrize('action', [None, 'project', 'web'])
+def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
     import asyncio
     from datetime import datetime, timedelta, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -344,6 +344,9 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, reply):
     from personal_ai.persistence.database import Store
     from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
 
+    reply = action is not None
+    target = 'https://example.com/guide' if action == 'web' else '~/fixture'
+    prompt = f'读一下 {target} 并解释要点' if action == 'web' else f'去 {target} 看一下进度'
     state = tmp_path / 'state'
     agent = state / 'pi'
     agent.mkdir(parents=True)
@@ -374,7 +377,7 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, reply):
             if reply:
                 chunk['choices'][0].update(delta={'role': 'assistant', 'tool_calls': [
                     {'index': 0, 'id': 'route-1', 'type': 'function', 'function': {
-                        'name': 'route_work', 'arguments': json.dumps({'action': 'project', 'target': '~/fixture'})}}]},
+                        'name': 'route_work', 'arguments': json.dumps({'action': action, 'target': target})}}]},
                     finish_reason='tool_calls')
             self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
     with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint:
@@ -392,9 +395,9 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, reply):
                 app = create_app(state, inbox, 'token', runner=runner, interval=60, launch_directory=workspace)
                 with TestClient(app, headers=AUTH) as client:
                     result = client.post('/daily-chat', json={
-                        'prompt': '去 ~/fixture 看一下进度', 'workspace_routing': True,
+                        'prompt': prompt, 'workspace_routing': True,
                     }).raise_for_status().json()
-                    assert result['work_route'] == {'action': 'project', 'target': '~/fixture'}
+                    assert result['work_route'] == {'action': action, 'target': target}
                     assert result['usage']['reported_tokens'] == 15
                     assert client.get('/runtime/tasks').raise_for_status().json() == []
                 message = result['message_id']
@@ -1350,3 +1353,34 @@ def test_proactive_session_unread_context_disable_and_delete(tmp_path):
         entry = client.get('/proactive-chat/session').json()
         assert entry['id'] != session_id and not entry['unread']
         assert client.get(f"/proactive-chat/session/{entry['id']}").json()['messages'] == []
+
+
+@pytest.mark.parametrize('outcome',['cancel','error','success'])
+def test_background_scheduler_wakes_after_reply(tmp_path,monkeypatch,outcome):
+    import asyncio
+    from threading import Event
+    from personal_ai.adapters.pi.runner import WorkerError
+    from personal_ai.persistence.database import Store
+    wake_seen = Event()
+    started = Event()
+    original = Store.claim_review_format_repair
+    def claim(self):
+        if started.is_set():
+            wake_seen.set()
+        return original(self)
+    monkeypatch.setattr(Store,'claim_review_format_repair',claim)
+    async def runner(prompt):
+        started.set()
+        if outcome=='cancel':
+            raise asyncio.CancelledError()
+        if outcome=='error':
+            raise WorkerError('test',reason='timeout')
+        return '收到'
+    inbox=tmp_path/'inbox'
+    inbox.mkdir()
+    app=create_app(tmp_path,inbox,'token',runner=runner,context_budget=ContextBudget(20000,1000),interval=60)
+    with TestClient(app,headers=AUTH,raise_server_exceptions=False) as client:
+        result=client.post('/daily-chat',json={'prompt':'请回复收到'})
+        assert started.is_set()
+        assert result.status_code=={'success':200,'error':504,'cancel':500}[outcome]
+        assert wake_seen.wait(3)

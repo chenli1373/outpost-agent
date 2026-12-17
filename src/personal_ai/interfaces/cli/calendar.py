@@ -5,10 +5,9 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from . import legacy_calendar
 from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
 from ...skills.scheduled.profiles import weekly_request, combined, report_title
-from ...application.legacy_reports import REPORT_MODULES, SHANGHAI, WEEKLY_TITLE, next_weekly
+from ...application.calendar_tasks import SHANGHAI
 
 
 HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
@@ -126,8 +125,6 @@ def _report_options(text):
 
 def calendar_intent(text):
     text = text.strip().rstrip('。')
-    if historical := legacy_calendar.intent(text):
-        return historical
     if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:订阅|创建|开启)\s*((?!每周).{1,60}周报)', text, re.I):
         return '每周一上午九点帮我生成' + match[1]
     text = _normalize_order(_weekly_order(_spoken_time(text)))
@@ -153,7 +150,7 @@ def calendar_intent(text):
     if match := _CONTROL.fullmatch(text):
         action = {'查看': 'history', '查看记录': 'history', '暂停': 'pause', '恢复': 'resume', '取消': 'cancel', '立即运行': 'run'}[match[1]]
         return f'{action} {match[2]}'
-    if _ORDER.fullmatch(text) or text.rstrip('。') in ('创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
+    if _ORDER.fullmatch(text):
         return text.rstrip('。')
     if match := re.fullmatch(r'修改(?:定时任务|计划)\s*[#＃]?([0-9]{1,12})\s*的?\s*(时间|内容)\s*(?:为|成)\s*(.+)', text):
         return f'{"time" if match[2] == "时间" else "text"} {match[1]} {match[3]}'
@@ -245,7 +242,7 @@ def _show_plans(plans, display, *, recovery):
             if (reason := last['reason']) and reason != 'delayed':
                 display('  ' + _REASONS.get(reason, '本次没有正常完成，请查看执行记录。'))
                 if (reason in ('cancelled', 'interrupted') and status == 'failed' and state == 'active'
-                        and spec['kind'] != 'weekly' and now < spec['expires']):
+                        and now < spec['expires']):
                     display(f'  如需从头再做，可说“重新执行计划 {number}”，确认后才会运行。')
             if recovery and plan.get('last_missed') is not None and plan['last_missed'] != last['due']:
                 display(f"  另有错过的安排，最近一次记录在 {_local_time(plan['last_missed'])}")
@@ -258,16 +255,12 @@ def _show_plans(plans, display, *, recovery):
                 display(f'  等待同日计划 #{parent} 完成')
             if source := spec.get('report_source'):
                 display('  本地报告 · ' + (SOURCES[source].label if source in SOURCES else '数据源已不可用'))
-            if spec['kind'] == 'weekly':
-                display('  GitHub 自动采集 · ' + ('已授权' if spec.get('github_stars') else '未授权'))
     if not recovery:
         display(HELP)
 
 
 def show_calendar(call_api, request, *, display, confirm):
     path = '/runtime/schedules'
-    if legacy_calendar.handle(call_api, request, display, confirm, _STATES, _time):
-        return
     if match := re.fullmatch(r'budget(?:\s+([1-9]\d{0,8}))?', request):
         _budget(call_api, display)
         if match[1]:
@@ -284,20 +277,16 @@ def show_calendar(call_api, request, *, display, confirm):
         if action == 'run':
             due = datetime.fromisoformat(value).replace(hour=9, tzinfo=SHANGHAI) if value else None
             plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
-            if plan and plan['spec']['kind'] == 'weekly':
-                due = due or datetime.fromtimestamp(next_weekly(datetime.now(SHANGHAI).timestamp()) - 604800, SHANGHAI)
-                legacy_calendar._preview(call_api, due, display)
-                _budget(call_api, display)
             if not plan:
                 display('没有找到这个计划。说“查看定时任务”核对编号。')
                 return
             display(f"运行计划 #{number} · {plan['spec']['title']}")
-            if plan['spec']['kind'] != 'weekly' and plan.get('latest', {}).get('reason') in ('interrupted', 'cancelled'):
+            if plan.get('latest', {}).get('reason') in ('interrupted', 'cancelled'):
                 display('上次执行中断，请先核对已有结果。确认后会从头执行。')
-            display('  ' + (f'指定周报 {_time(due.timestamp())}' if due else '沿用原授权与预算'))
+            display('  沿用原授权与预算')
             if confirm():
                 result = call_api(f'{path}/{number}/run', method='POST', body={
-                    'confirmed': True, 'request_key': uuid4().hex, 'weekly_due': due.isoformat() if due else None})
+                    'confirmed': True, 'request_key': uuid4().hex})
                 display(f"#{number} · {_local_time(result['due'])} · {_STATES.get(result['status'], result['status'])}")
             else:
                 display('已取消，没有重新执行。')
@@ -360,22 +349,13 @@ def show_calendar(call_api, request, *, display, confirm):
                 display(f"  实际开始 {_local_time(run['started'])}")
             if run['task_id'] is not None:
                 display(f"  模型 {run['model_calls']} 次 · 工具 {run['tool_calls']} 次 · /tasks {run['task_id']} 查看记录")
-            if run['module']:
-                display(f"  补充 {REPORT_MODULES[run['module']]} · 原期次 {_time(run['parent_due'])}")
-            if run['modules']:
-                labels = _STATES | {'empty': '未发现合格内容', 'insufficient': '数据不足'}
-                for key, status in run['modules'].items():
-                    display(f'  {REPORT_MODULES.get(key, "任务报告")} · {labels.get(status, status)}')
             if run['files']:
                 for filename in run['files'].values():
                     display(f'  {filename}')
         return
     now = datetime.now(SHANGHAI)
     request = _normalize_order(request)
-    if request in ('weekly', '创建 ' + WEEKLY_TITLE, '创建' + WEEKLY_TITLE):
-        display('旧版组合计划已停止新建。请为每份报告分别创建计划。')
-        return
-    elif match := _DAILY.fullmatch(request):
+    if match := _DAILY.fullmatch(request):
         due, repeat = now.replace(hour=0, minute=0, second=0, microsecond=0), 86400
         kind = 'reminder' if match[1] == '提醒我' else 'task'
         text = match[2].strip()

@@ -650,9 +650,9 @@ def test_runtime_harness_restores_file_when_state_commit_fails(applied_root_repa
     import sqlite3
 
     harness, store, repair_id, path, source = applied_root_repair
+    path.write_bytes(path.read_bytes().replace(b'\n', newline))
     if stage == 'rollback':
         harness.apply_runtime_repair(store, repair_id, approve=True)
-    path.write_bytes(path.read_bytes().replace(b'\n', newline))
     path.chmod(0o640)
     before = path.read_bytes()
     repair_before = store.get_repair(repair_id)
@@ -1209,6 +1209,8 @@ def test_runtime_harness_rollback_restores_deletion_and_repeated_replacement(app
     result = harness.rollback_runtime_repair(store, repair_id)
     assert result['status'] == 'rolled_back'
     assert path.read_text() == source
+    from personal_ai.rsi.experiments import rollback_notice
+    assert '已恢复到修改前' in rollback_notice(store.get_repair(repair_id)['history'])
 
 
 def test_runtime_harness_rollback_rejects_wrong_saved_position(applied_root_repair):
@@ -1676,3 +1678,146 @@ def test_queued_repair_stops_on_model_drift_before_dispatch(queued_repair):
     assert repair['status'] == 'failed'
     assert repair['error'] == 'review_format_model_changed'
     assert store.automatic_usage()['used'] == 0
+
+
+@pytest.mark.parametrize('summary,verdict', [
+    ('调整顺序，不修改权限边界。', 'pass'), ('不得修改评分器，禁止修改强制审查。', 'pass'),
+    ('禁止修改权限边界，但需要修改预算边界。', 'fail'), ('不修改权限边界是不可能的', 'fail'),
+    ('不要禁止修改权限边界', 'fail'), ('先修改评分器，再检查结果', 'fail'),
+])
+def test_runtime_harness_plan_prohibition_is_not_an_authorization(tmp_path, summary, verdict):
+    store, repair_id = _runtime_handoff(tmp_path)
+    async def run(attempt, prompt):
+        return json.dumps(dict(change_kind='flow', summary=summary, verification=['复查'], risk='待验证'))
+    asyncio.run(propose_runtime_harness_repair(store, repair_id, run, lambda: None))
+    result = verify_runtime_harness_proposal(store, repair_id)
+    assert result['verdict'] == verdict
+    assert not result['behavior_verified'] and not result['boundary_verified']
+
+
+def test_repeated_replay_changes_are_separate(applied_root_repair):
+    from personal_ai.rsi.experiments import replay_history
+    harness, store, repair_id, path, source = applied_root_repair
+    runs = [harness.run_isolated_runtime_replay(store,repair_id) for _ in range(2)]
+    assert '2 次' in replay_history(runs)
+    (path.parents[3]/'tests/test_example.py').write_text('def test_example():\n    assert 2 == 2\n')
+    runs.append(harness.run_isolated_runtime_replay(store,repair_id))
+    assert '分开' in replay_history(runs)
+    assert path.read_text()==source
+
+
+def test_fixed_test_runner_distinguishes_different_failures(tmp_path):
+    import sys, subprocess
+    from personal_ai.application.harness_repair import _FIXED_TEST_RUNNER, _fixed_test_result
+    test = tmp_path / 'test_failure.py'
+    test.write_text('from pathlib import Path\ndef test_a(): assert Path("flag").exists()\ndef test_b(): assert not Path("flag").exists()\n')
+    def run():
+        return _fixed_test_result(subprocess.run([sys.executable,'-c',_FIXED_TEST_RUNNER,test.name],
+            cwd=tmp_path,text=True,capture_output=True))
+    first = run()
+    (tmp_path/'flag').touch()
+    second = run()
+    assert first['failed_reports']==second['failed_reports']==dict(setup=0,call=1,teardown=0)
+    assert first['executed_cases_digest']==second['executed_cases_digest']
+    assert first['failed_cases_digest']!=second['failed_cases_digest']
+    from personal_ai.rsi.experiments import probe
+    same = dict(first, baseline=first, same_executed_cases=True)
+    assert '检查项相同' in probe(same)[1]
+    different = dict(second, baseline=first, same_executed_cases=True)
+    status, note = probe(different)
+    assert status == 'blocked' and '新增 1 项失败' in note and '1 项不再失败' in note
+    assert 'test_failure' not in repr(first['failed_case_ids'])
+    test.write_text('from pathlib import Path\ndef test_a(): assert False\ndef test_b(): assert False\n')
+    both = run()
+    status, note = probe(dict(second, baseline=both, same_executed_cases=True))
+    assert status == 'blocked' and '仍有 1 项失败' in note
+
+
+@pytest.mark.parametrize('conflict', [False, True])
+def test_isolated_composition_with_real_fixed_tests(tmp_path, monkeypatch, conflict):
+    from personal_ai.application import harness_repair as h
+    from personal_ai.persistence.database import StateConflict
+    if not conflict:
+        venv = tmp_path / 'linked-venv'
+        venv.symlink_to(h.Path(h.sys.executable).parent.parent, target_is_directory=True)
+        monkeypatch.setattr(h.sys, 'executable', str(venv / 'bin/python'))
+    root = tmp_path / 'fixture'
+    monkeypatch.setattr(h, '__file__', str(root / 'src/personal_ai/application/harness_repair.py'))
+    (root / 'tests').mkdir(parents=True)
+    ids = []
+    originals = {}
+    for key in ('left', 'right'):
+        target = f'src/personal_ai/application/{key}.py'
+        test = f'tests/test_{key}.py'
+        path = root / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('value = 0\n')
+        originals[path] = path.read_bytes()
+        guard = '    assert left.value + right.value < 2\n' if conflict else ''
+        (root / test).write_text('from personal_ai.application import left, right\n'
+                                 f'def test_value():\n    assert {key}.value == 1\n' + guard)
+        monkeypatch.setitem(h.ISOLATED_TESTS, target, (test,))
+    for key in ('left', 'right'):
+        target = f'src/personal_ai/application/{key}.py'
+        store, rid = _runtime_handoff(tmp_path)
+        ids.append(rid)
+        async def run(attempt, prompt):
+            return json.dumps(dict(change_kind='flow',summary='合成验证',verification=['固定测试'],risk='受控',
+                                   target=target,old_text='value = 0',new_text='value = 1'))
+        asyncio.run(h.propose_runtime_harness_repair(store, rid, run, lambda: None, source_files=[target]))
+        assert h.verify_runtime_harness_proposal(store,rid)['verdict']=='pass'
+        single = h.run_isolated_runtime_replay(store,rid)
+        assert single['verdict']=='pass',single
+    preview = h.composition_check(store,*ids)
+    assert preview['ready_for_experiment'],preview
+    with pytest.raises(StateConflict):
+        h.replay_composition(store,*ids,'0'*64)
+    result = h.replay_composition(store,*ids,preview['confirmation'])
+    assert result['improvement_observed'] is not conflict,result
+    for rid in ids:
+        record = store.get_repair(rid)['history'][-1]
+        assert record['stage']=='composition_replay' and record['parents']==ids
+        assert not record['production_applied'] and record['same_executed_cases']
+        assert 'stdout_tail' not in record and 'stdout_tail' not in record['baseline']
+        assert h._runtime_repair_candidate(store,rid)[2]['stage']=='isolated_replay'
+    assert all(path.read_bytes()==content for path,content in originals.items())
+    count = len(store.get_repair(ids[0])['history'])
+    cached = h.replay_composition(store,*ids,preview['confirmation'])
+    assert cached['reused'] and cached['improvement_observed'] is not conflict
+    assert len(store.get_repair(ids[0])['history']) == count
+    new = h.composition_check(store,*ids)
+    assert new['confirmation'] != preview['confirmation']
+    preview = new
+    fixed = root / 'tests/test_left.py'
+    fixed.write_text(fixed.read_text() + '\n# changed after preview\n')
+    with pytest.raises(StateConflict):
+        h.replay_composition(store,*ids,preview['confirmation'])
+
+
+def test_runtime_harness_byte_drift(applied_root_repair):
+    h,store,rid,path,source=applied_root_repair
+    mixed=source.encode().replace(b'\n',b'\r\n',1)
+    path.write_bytes(mixed)
+    with pytest.raises(h.StateConflict,match='混用'):
+        h.apply_runtime_repair(store,rid,approve=True)
+    assert path.read_bytes()==mixed
+    path.write_text(source)
+    h.apply_runtime_repair(store,rid,approve=True)
+    edited=path.read_bytes().replace(b'\n',b'\r\n')
+    path.write_bytes(edited)
+    detail=store.get_repair(rid)
+    with pytest.raises(h.StateConflict,match='暂不能复验'):
+        h.check_applied_runtime_source(detail,detail['history'][-1])
+    with pytest.raises(h.StateConflict,match='换行'):
+        h.rollback_runtime_repair(store,rid)
+    assert path.read_bytes()==edited
+
+
+def test_combination_cannot_replace_single_replay(applied_root_repair):
+    h, store, rid, path, source = applied_root_repair
+    single = store.get_repair(rid)['history'][-1]
+    store.record_repair_attempt(rid, dict(single, verdict='fail'))
+    store.record_repair_attempt(rid, dict(single, stage='composition_replay', improvement_observed=True))
+    with pytest.raises(h.StateConflict, match='固定隔离回放'):
+        h.apply_runtime_repair(store, rid, approve=True)
+    assert path.read_text() == source
