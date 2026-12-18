@@ -2588,6 +2588,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_todo():
             return TaskDecisions(runtime_service).pending()
 
+        @app.get('/navigation-summary')
+        async def navigation_summary():
+            """Return the stable top-level split between daily chat and work tasks."""
+            daily = proactive.proactive_session() if proactive is not None else {'id': None, 'unread': False}
+            tasks = runtime_service.background_tasks()
+            pending = TaskDecisions(runtime_service).pending()
+            running_statuses = {'running', 'pending', 'scheduled', 'paused', 'blocked'}
+            attention_statuses = {'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
+            return {
+                'daily_chat': {
+                    'unread': bool(daily.get('unread')),
+                    'unread_count': 1 if daily.get('unread') else 0,
+                    'active_session_id': daily.get('id'),
+                    'read_only': True,
+                    'write_enabled': False,
+                    'capabilities': ['conversation'],
+                },
+                'work_tasks': {
+                    'running': sum(item.get('status') in running_statuses for item in tasks),
+                    'pending_approval': len(pending),
+                    'needs_attention': sum(item.get('status') in attention_statuses for item in tasks),
+                    'total': len(tasks),
+                },
+            }
+
         @app.get('/runtime/deliveries')
         def runtime_deliveries(before: int | None = Query(default=None, gt=0, lt=2**63)):
             return TaskDecisions(runtime_service).history(before=before)
@@ -5067,8 +5092,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
-            work_routes = [] if (not is_proactive and request.workspace_routing and managed_runtime and launch_directory is not None
-                                 and (model_catalog is None or choice.get('supports_tools') is not False)) else None
+            # 日常聊天与工作任务严格分区。工作任务必须从正式任务入口创建，
+            # 日常聊天不再让模型决定是否切换到工作任务。
+            work_routes = None
             hints = {}
             try:
                 message_id, persona_name, selection = await run_daily_chat(hints=hints,
