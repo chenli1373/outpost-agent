@@ -53,6 +53,20 @@ class ProactiveChatRecords(WorkContext):
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS daily_handoff_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_session_id INTEGER NOT NULL REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+                    target_task_id INTEGER,
+                    handoff_type TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    confirmed_requirements TEXT NOT NULL DEFAULT '[]',
+                    open_questions TEXT NOT NULL DEFAULT '[]',
+                    context_refs TEXT NOT NULL DEFAULT '[]',
+                    excluded_content TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'draft',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
             ''')
             if 'diagnostics' not in {row['name'] for row in db.execute('PRAGMA table_info(daily_memory_recall)')}:
                 db.execute('ALTER TABLE daily_memory_recall ADD COLUMN diagnostics TEXT')
@@ -109,6 +123,66 @@ class ProactiveChatRecords(WorkContext):
                 PRIMARY KEY(owner,number,version,evidence),
                 FOREIGN KEY(owner,number,version) REFERENCES daily_dream_versions(owner,number,version) ON DELETE CASCADE
             )""")
+
+    def create_handoff(self, *, goal, confirmed_requirements=(), open_questions=(), context_refs=(),
+                       excluded_content=(), handoff_type='explicit_user_request', session_id=None):
+        now = self.clock().isoformat()
+        with self.store.session() as db:
+            source = session_id or self._current(db)
+            if source is None or db.execute('SELECT 1 FROM daily_chat_sessions WHERE id=? AND archived=0', (source,)).fetchone() is None:
+                raise StateConflict('日常聊天会话不存在或已归档。')
+            cursor = db.execute('''INSERT INTO daily_handoff_records(
+                source_session_id,handoff_type,goal,confirmed_requirements,open_questions,
+                context_refs,excluded_content,status,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                (source, handoff_type, goal, json.dumps(list(confirmed_requirements), ensure_ascii=False),
+                 json.dumps(list(open_questions), ensure_ascii=False), json.dumps(list(context_refs), ensure_ascii=False),
+                 json.dumps(list(excluded_content), ensure_ascii=False), 'draft', now, now))
+            return self.handoff(cursor.lastrowid, db=db)
+
+    @staticmethod
+    def _handoff_row(row):
+        if row is None:
+            return None
+        item = dict(row)
+        for key in ('confirmed_requirements', 'open_questions', 'context_refs', 'excluded_content'):
+            item[key] = json.loads(item[key])
+        return item
+
+    def handoff(self, handoff_id, *, db=None):
+        context = nullcontext(db) if db is not None else self.store.session()
+        with context as connection:
+            row = connection.execute('SELECT * FROM daily_handoff_records WHERE id=?', (handoff_id,)).fetchone()
+            if row is None:
+                raise KeyError(handoff_id)
+            return self._handoff_row(row)
+
+    def handoffs(self, *, session_id=None, status=None):
+        with self.store.session() as db:
+            clauses, params = [], []
+            if session_id is not None:
+                clauses.append('source_session_id=?'); params.append(session_id)
+            if status is not None:
+                clauses.append('status=?'); params.append(status)
+            where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+            rows = db.execute('SELECT * FROM daily_handoff_records' + where + ' ORDER BY id DESC', params)
+            return [self._handoff_row(row) for row in rows]
+
+    def update_handoff(self, handoff_id, *, status=None, target_task_id=None):
+        now = self.clock().isoformat()
+        with self.store.session() as db:
+            current = db.execute('SELECT * FROM daily_handoff_records WHERE id=?', (handoff_id,)).fetchone()
+            if current is None:
+                raise KeyError(handoff_id)
+            next_status = status or current['status']
+            if next_status not in {'draft', 'confirmed', 'declined', 'linked'}:
+                raise StateConflict('交接状态无效。')
+            target = target_task_id if target_task_id is not None else current['target_task_id']
+            if target is not None and next_status == 'confirmed':
+                next_status = 'linked'
+            db.execute('UPDATE daily_handoff_records SET status=?,target_task_id=?,updated_at=? WHERE id=?',
+                       (next_status, target, now, handoff_id))
+            return self.handoff(handoff_id, db=db)
 
     def get(self):
         with self.store.session() as db:

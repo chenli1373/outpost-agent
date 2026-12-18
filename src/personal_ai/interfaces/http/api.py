@@ -547,6 +547,24 @@ class DreamChange(BaseModel):
     confirmation: str = Field(default='', max_length=64)
 
 
+class DailyHandoffCreate(BaseModel):
+    handoff_type: Literal['explicit_user_request', 'confirmed_candidate'] = 'explicit_user_request'
+    goal: str = Field(min_length=1, max_length=4000, pattern=r'\S')
+    confirmed_requirements: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
+    open_questions: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
+    context_refs: list[Annotated[str, Field(min_length=1, max_length=200, pattern=r'\S')]] = Field(default_factory=list, max_length=40)
+    excluded_content: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
+    session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
+class DailyHandoffChange(BaseModel):
+    status: Literal['confirmed', 'declined']
+
+
+class DailyHandoffLink(BaseModel):
+    task_id: int = Field(gt=0, le=2**63 - 1)
+
+
 class DailyWorkChange(BaseModel):
     action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
                     'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
@@ -4846,6 +4864,34 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def delete_daily_chat():
         await switch_daily_chat('delete')
         return {'deleted': True}
+
+    @app.get('/daily-chat/handoffs')
+    def daily_handoffs(session_id: int | None = Query(default=None, gt=0), status: str | None = None):
+        if session_id is not None:
+            proactive.require_daily_session(session_id)
+        return {'items': proactive.handoffs(session_id=session_id, status=status)}
+
+    @app.post('/daily-chat/handoffs', status_code=201)
+    def create_daily_handoff(request: DailyHandoffCreate):
+        if request.session_id is not None:
+            proactive.require_daily_session(request.session_id)
+        return proactive.create_handoff(**request.model_dump())
+
+    @app.post('/daily-chat/handoffs/{handoff_id}', status_code=200)
+    def change_daily_handoff(handoff_id: int, request: DailyHandoffChange):
+        try:
+            item = proactive.update_handoff(handoff_id, status=request.status)
+        except KeyError as error:
+            raise HTTPException(404, '交接记录不存在') from error
+        return item
+
+    @app.post('/daily-chat/handoffs/{handoff_id}/link', status_code=200)
+    def link_daily_handoff(handoff_id: int, request: DailyHandoffLink):
+        try:
+            runtime_service.runtime.task(request.task_id)
+            return proactive.update_handoff(handoff_id, status='confirmed', target_task_id=request.task_id)
+        except KeyError as error:
+            raise HTTPException(404, '交接记录或任务不存在') from error
 
     @app.get('/daily-chat/work-patterns')
     def daily_work_patterns(inbox: Inbox):
