@@ -1361,10 +1361,7 @@ async function detail(task) {
             else { accepted.textContent='接受状态待核实，请刷新'; acceptAction.disabled=false; }
           },'secondary');
         }
-        const feedback=element(card,'div','','artifact-feedback');
-        const feedbackInput=element(feedback,'textarea'); feedbackInput.rows=2; feedbackInput.placeholder='告诉 Outpost 这份结果哪里需要改进…'; feedbackInput.setAttribute('aria-label','产物反馈');
-        button(feedback,'提交反馈',async()=>{ const text=feedbackInput.value.trim(); if(!text)return; const response=await fetch('/artifact-feedback',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id,text})}); if(response.ok){feedbackInput.value='';feedbackInput.placeholder='反馈已记录';}else feedbackInput.placeholder='反馈状态待核实，请重试';},'quiet-button');
-        button(feedback,'基于此结果修改',async()=>{ const text=feedbackInput.value.trim(); if(!text){feedbackInput.focus();return} const response=await fetch('/artifact-revise',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id,text})}); if(response.ok){feedbackInput.value='';feedbackInput.placeholder='已创建修改轮次，请在后台任务查看';}else feedbackInput.placeholder='修改状态待核实，请刷新任务';},'secondary');
+        artifactFeedback(card,task,file);
         if (file.feedback?.length) {
           const notes=element(card,'details');
           element(notes,'summary',`查看 ${file.feedback.length} 条反馈`);
@@ -1409,6 +1406,82 @@ if (live) {
   setInterval(pollActivity, 12000);
 }
 
+function artifactFeedback(card, task, file) {
+  const box = element(card,'div','','artifact-feedback');
+  const input = element(box,'textarea');
+  input.rows = 2;
+  input.placeholder = '说说哪里需要调整…';
+  input.setAttribute('aria-label','产物反馈');
+  const actions = element(box,'div','','button-row');
+  const record = button(actions,'提交反馈',()=>save(false));
+  const revise = button(actions,'基于此结果修改',()=>save(true),'secondary');
+  revise.hidden = !!file.file_url;
+  const options = element(box,'details');
+  element(options,'summary','想调整详略？');
+  const choices = ['先说结论，保留必要依据','展开说明，补充推导过程'];
+  let selected = false;
+  for (const choice of choices) button(options,choice,()=>{
+    if (input.value.trim() && !selected) { note.textContent='已保留你的文字。清空后可以改选其他做法。'; input.focus(); return; }
+    input.value=choice; selected=true; input.focus();
+  });
+  button(options,'都不是，我自己写',()=>{if (selected) input.value=''; selected=false; input.focus()});
+  input.oninput=()=>{selected=false};
+  const note=element(box,'p',file.file_url?'反馈只记录意见。':'反馈只记录意见。修改会保留原稿。','memory-note');
+  note.setAttribute('role','status');
+  async function save(edit) {
+    const text=input.value.trim();
+    if (!text) {note.textContent='先写下你的想法。'; input.focus(); return;}
+    if (input.disabled) return;
+    input.disabled=record.disabled=revise.disabled=true;
+    options.hidden=true;
+    note.textContent=edit?'正在提交修改要求…':'正在记录…';
+    try {
+      const payload={task_id:task.id,artifact_id:file.id,text};
+      if (!edit && selected) payload.choices=choices;
+      const response=await fetch(edit?'/artifact-revise':'/artifact-feedback',{
+        method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify(payload)});
+      if (!response.ok) throw Error();
+      const receipt=await response.json();
+      input.value=''; selected=false; options.open=false;
+      if (edit) note.textContent='已开始修改，原稿会保留。可在后台任务查看进度。';
+      else if (receipt.improvement?.route==='memory' && receipt.project_available)
+        note.textContent='已记录。多项工作有相同反馈时，可到长期记忆确认是否沿用。';
+      else if (receipt.improvement?.category==='investigate') note.textContent='已记录反复出现的问题，当前做法未变。';
+      else note.textContent='已记录在这份结果下，长期偏好保持不变。';
+    } catch {note.textContent='未能确认提交结果。请先重新查看任务，输入已保留。'}
+    finally {options.hidden=false; input.disabled=record.disabled=revise.disabled=false;}
+  }
+}
+
+function learningSummary(box, data) {
+  if (data.suggestions?.length) {
+    element(box,'h3','要沿用这些做法吗？');
+    for (const item of data.suggestions) {
+      const card=element(box,'section','','detail-card memory-card suggestion');
+      element(card,'small',item.project || '当前项目');
+      element(card,'strong',item.text);
+      const source=element(card,'details');
+      element(source,'summary',`来自 ${item.tasks.length} 项已接受的工作`);
+      for (const id of item.tasks) {
+        const task=lastActivityTasks.find(t=>t.id===id);
+        if (task) button(source,`#${id} · ${task.title}`,()=>openTask(task));
+        else element(source,'p',`任务 #${id}`);
+      }
+      element(card,'p','确认后只在这个项目使用。不会改变共享权限。','memory-note');
+      const actions=element(card,'div','','button-row');
+      button(actions,'仅此项目记住',()=>memoryAction(item.id,'confirm',card),'primary');
+      button(actions,'不采用',()=>memoryAction(item.id,'dismiss',card));
+    }
+  }
+  if (data.improvements?.length) {
+    const timeline=element(box,'details','','improvements');
+    element(timeline,'summary','最近的改进');
+    for (const item of data.improvements) {
+      const row=element(timeline,'p');element(row,'strong',item.label);element(row,'span',item.message);
+    }
+  }
+}
+
 const memoryKinds = {
   user: '用户信息', feedback: '反馈偏好', project: '项目决定', reference: '参考信息',
   preference: '稳定偏好', project_fact: '项目事实', temporary_constraint: '临时约束'
@@ -1416,9 +1489,6 @@ const memoryKinds = {
 function memoryScope(scope) {
   if (!scope) return '范围待核实';
   return scope === 'global' ? '全局使用' : '限定范围';
-}
-function memoryDate(value) {
-  return value ? shortTime(value) : '时间待核实';
 }
 function memoryExpiry(value) {
   return value ? shortTime(value) : '长期有效';
@@ -1428,16 +1498,19 @@ async function memoryPage() {
   try {
     const response=await fetch('/memory',{headers:{'X-Preview':key}}); if(!response.ok) throw Error();
     const data=await response.json(); box.replaceChildren();
-    element(box,'p','这里只显示已确认的长期信息。删除记忆不会删除原会话或任务证据。');
+    learningSummary(box,data);
+    element(box,'h3','已记住的内容');
     if(!data.items.length) stateCard(box,'还没有已确认的长期记忆','当你明确确认一项长期信息后，它会出现在这里。');
     for (const item of data.items) {
       const card=element(box,'section','','detail-card memory-card');
       element(card,'strong',item.text);
       const status=element(card,'div','','memory-status');
       element(status,'span',item.status==='confirmed'?'已确认':'状态待核实');
+      if(item.tasks?.length) element(status,'span',`来自任务 #${item.tasks.join('、#')}`);
       element(status,'span',memoryKinds[item.kind] || item.kind || '类型待核实');
       const facts=element(card,'div','','memory-facts');
-      for (const [label,value] of [['适用范围',memoryScope(item.scope)],['建立时间',memoryDate(item.created_at)],['最近修改',memoryDate(item.updated_at)],['有效期',memoryExpiry(item.expires_at)]]) {
+      for (const [label,value] of [['适用范围',item.project || memoryScope(item.scope)],['记录时间',item.created_at && shortTime(item.created_at)],['最近修改',item.updated_at && shortTime(item.updated_at)],['有效期',memoryExpiry(item.expires_at)]]) {
+        if (!value) continue;
         const fact=element(facts,'div','','memory-fact'); element(fact,'small',label); element(fact,'span',value);
       }
       element(card,'p','修改会产生新的确认版本，历史会话和任务证据仍会保留。','memory-note');
@@ -1457,8 +1530,10 @@ async function memoryPage() {
 }
 async function memoryAction(id,operation,card,extra={}) {
   if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
+  if (card.getAttribute('aria-busy')==='true') return;
+  card.setAttribute('aria-busy','true');
   try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation,...extra})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
-  catch {element(card,'p','状态待核实，请重新打开长期记忆查看。')}
+  catch {card.removeAttribute('aria-busy');element(card,'p','这条记录可能已变化，请重新打开长期记忆核对。').setAttribute('role','alert')}
 }
 
 async function decisionAction(item, extra) {

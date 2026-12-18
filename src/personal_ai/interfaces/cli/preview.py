@@ -379,9 +379,12 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             if self.path == '/memory':
                 try:
                     result = call('/memories?status=confirmed')
-                    result = {'items': [{'id': item['id'], 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
+                    learning = call('/learning/preferences')
+                    result = {'suggestions': learning.get('items', []), 'improvements': learning.get('improvements', []),
+                              'items': [{'id': item['id'], 'project': item.get('project'), 'tasks': item.get('tasks', []), 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
                                          'scope': item['scope'], 'status': item['status'],
-                                         'created_at': item.get('created_at'), 'updated_at': item.get('updated_at'),
+                                         'created_at': item.get('created_at') or memory_expiry(item.get('recorded_at')),
+                                         'updated_at': item.get('updated_at'),
                                          'expires_at': memory_expiry(item.get('expires_at'))}
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
@@ -398,7 +401,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             if self.path == '/artifact-feedback':
                 try:
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/feedback", 'POST', {'text': body['text']})
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/feedback", 'POST', {'text': body['text'], **({'choices': body['choices']} if 'choices' in body else {})})
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
@@ -445,6 +448,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     if self.path == '/memory/action':
                         memory_id = int(body['id']); operation = body['operation']
                         routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
+                                  'dismiss': ('/memories/%d/dismiss' % memory_id, 'POST'),
                                   'disable': ('/memories/%d/disable' % memory_id, 'POST'),
                                   'delete': ('/memories/%d/delete' % memory_id, 'POST')}
                         if operation == 'correct':
