@@ -83,7 +83,7 @@ let lastActivityTasks = [];
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const dailyPages = live ? ['对话详情','主动消息','提醒设置'] : ['对话详情'];
+const dailyPages = live ? ['对话详情','交接记录','主动消息','提醒设置'] : ['对话详情'];
 const workPages = live ? ['工作总览','后台任务','活动','待我处理','产物','长期记忆'] : ['目标与工作','活动','待我处理','产物'];
 const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
@@ -358,11 +358,32 @@ function renderHandoffCard(parent, item) {
     button(actions, '确认交给工作区', () => changeHandoff(item, 'confirmed'), 'primary');
     button(actions, '继续讨论', () => changeHandoff(item, 'declined'), 'secondary');
   } else if (item.status === 'confirmed') {
-    element(card, 'p', '摘要已确认。请在工作任务中选择或创建对应任务后再执行。', 'handoff-note');
+    element(card, 'p', '摘要已确认。选择一个已有工作任务后，交接才会进入工作区。', 'handoff-note');
+    const candidates = lastActivityTasks.filter(task => !['completed','cancelled','failed'].includes(task.status));
+    if (candidates.length) {
+      const actions = element(card, 'div', '', 'handoff-task-list');
+      for (const task of candidates.slice(0, 5)) {
+        button(actions, `${task.title || `工作任务 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
+      }
+    } else element(card, 'p', '当前还没有可关联的工作任务。你可以先进入“工作任务”创建一个。', 'handoff-note');
   } else if (item.status === 'linked') {
     element(card, 'p', `已关联工作任务 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
   }
   return card;
+}
+async function linkHandoff(item, taskId) {
+  if (!live || busy) return;
+  try {
+    const response = await fetch(`/daily-chat/handoffs/${item.id}/link`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({task_id:taskId})});
+    if (!response.ok) {
+      let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || '关联失败');
+    }
+    const updated = await response.json();
+    handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
+    $('#notice').textContent = '已关联工作任务。交接摘要不会替代任务权限确认。';
+    render();
+  } catch (error) { $('#notice').textContent = error.message || '关联状态暂时没有保存，请重试。'; }
 }
 async function changeHandoff(item, status) {
   if (!live || busy) return;
@@ -446,6 +467,12 @@ function render() {
   $('#hint').textContent = live ? '使用真实模型' : '仅演示，不会外发';
   navigate();
 }
+function handoffPage() {
+  element(panel, 'p', '日常聊天里明确交给工作区的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
+  const visible = handoffs.filter(item => item.source_session_id === current.id);
+  if (!visible.length) { element(panel, 'p', '还没有交接记录。', 'empty-note'); return; }
+  for (const item of visible) renderHandoffCard(panel, item);
+}
 function show(name,focus=true) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
@@ -469,7 +496,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
+    if (name==='交接记录') handoffPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
