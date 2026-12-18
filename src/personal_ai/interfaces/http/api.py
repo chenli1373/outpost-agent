@@ -6,6 +6,7 @@ from hashlib import sha256
 from itertools import count
 import json
 import logging
+import re
 from pathlib import Path
 import mimetypes
 import tempfile
@@ -559,9 +560,20 @@ class DailyHandoffCreate(BaseModel):
 
 class DailyHandoffChange(BaseModel):
     status: Literal['confirmed', 'declined']
+    revision: str | None = None
+
+
+class DailyHandoffEdit(DailyHandoffCreate):
+    revision: str = Field(min_length=1)
+    status: Literal['draft']
+
+
+class HandoffStart(BaseModel):
+    revision: str = Field(min_length=1)
 
 
 class DailyHandoffLink(BaseModel):
+    revision: str | None = None
     task_id: int = Field(gt=0, le=2**63 - 1)
 
 
@@ -2606,33 +2618,59 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_todo():
             return TaskDecisions(runtime_service).pending()
 
+        def work_sessions():
+            with runtime_service.runtime.store.session() as db:
+                rows = db.execute("""SELECT t.id,t.status,t.mode,t.updated_at,t.created_at,
+                    coalesce(t.session_name,substr(t.goal,1,100)) AS title,p.directory,
+                    (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
+                     ORDER BY attempt DESC,id DESC LIMIT 1) AS session_id,
+                    EXISTS(SELECT 1 FROM runtime_artifacts WHERE task_id=t.id) AS has_artifacts
+                    FROM runtime_tasks t LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
+                    WHERE t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY t.updated_at DESC,t.id DESC""")
+                return [dict(row, space='work', session_role='task',
+                             project_label=Path(row['directory']).name if row['directory'] else None) for row in rows]
+
+        @app.get('/runtime/work-hub')
+        def work_hub():
+            items = work_sessions()
+            projects = {}
+            for item in items:
+                directory = item.pop('directory')
+                if directory:
+                    group = projects.setdefault(directory, dict(space='work', session_role='project',
+                        title=item['project_label'], task_ids=[]))
+                    group['task_ids'].append(item['id'])
+            return dict(space='work', session_role='work_hub', tasks=items, projects=list(projects.values()),
+                        handoffs=proactive.handoffs(status='confirmed'))
+
         @app.get('/navigation-summary')
         async def navigation_summary():
             """Return the stable top-level split between daily chat and work tasks."""
             daily = proactive.proactive_session() if proactive is not None else {'id': None, 'unread': False}
-            background = runtime_service.background_tasks()
-            interactive = runtime_service.interactive_sessions()
-            tasks = [*background, *interactive]
+            tasks = work_sessions()
             pending = TaskDecisions(runtime_service).pending()
-            running_statuses = {'running', 'pending', 'scheduled', 'paused', 'blocked'}
-            attention_statuses = {'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
+            approvals = {item['task_id'] for item in pending if item.get('task_id') and
+                         item['type'] not in {'runtime_watch', 'runtime_recovery'}}
+            running_statuses = {'running', 'pending'}
+            attention_statuses = {'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
             return {
                 'daily_chat': {
                     'space': 'daily',
                     'session_role': 'daily_chat',
                     'unread': bool(daily.get('unread')),
                     'unread_count': 1 if daily.get('unread') else 0,
-                    'active_session_id': daily.get('id'),
+                    'active_session_id': proactive.active_session_id(),
+                    'proactive_session_id': daily.get('id'),
                     'read_only': True,
                     'write_enabled': False,
-                    'capabilities': ['conversation'],
+                    'capabilities': ['conversation', 'web.read', 'runtime.status.read'],
                 },
                 'work_tasks': {
                     'space': 'work',
                     'session_role': 'work_hub',
                     'running': sum(item.get('status') in running_statuses for item in tasks),
-                    'pending_approval': len(pending),
-                    'needs_attention': sum(item.get('status') in attention_statuses for item in tasks),
+                    'pending_approval': len(approvals),
+                    'needs_attention': sum(item['id'] not in approvals and item['status'] in attention_statuses for item in tasks),
                     'total': len(tasks),
                 },
             }
@@ -3378,6 +3416,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return None
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
+
+        @app.post('/runtime/work-hub/{handoff_id}/start', status_code=202)
+        async def start_handoff(handoff_id: int, request: HandoffStart, inbox: Inbox):
+            if not managed_runtime:
+                raise StateConflict('当前服务无法创建工作任务。')
+            try:
+                item = proactive.handoff(handoff_id)
+            except KeyError as error:
+                raise HTTPException(404, '交接不存在') from error
+            if item['status'] != 'confirmed' or request.revision != item['updated_at']:
+                raise StateConflict('请先核对并确认最新交接摘要。')
+            prompt = item['goal']
+            if item['confirmed_requirements']:
+                prompt += '\n已确认要求：\n' + '\n'.join(item['confirmed_requirements'])
+            if item['open_questions']:
+                prompt += '\n以下问题未决定，涉及这些问题先询问，不自行执行：\n' + '\n'.join(item['open_questions'])
+
+            def link(db, task_id, session_id, message_id):
+                result = db.execute("""UPDATE daily_handoff_records SET target_task_id=?, status='linked',updated_at=?
+                    WHERE id=? AND status='confirmed' AND updated_at=?""",
+                    (task_id, proactive.clock().isoformat(), handoff_id, request.revision))
+                if not result.rowcount:
+                    raise StateConflict('交接已处理或内容已变更，请刷新。')
+
+            return await submit_runtime_task(RuntimeTaskRequest(prompt=prompt, mode='background'), inbox, record_trial=link)
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
@@ -4866,6 +4929,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         await switch_daily_chat('delete')
         return {'deleted': True}
 
+    @app.get('/daily-chat/web-reads')
+    def daily_web_reads():
+        return {'items': proactive.lookups()}
+
     @app.get('/daily-chat/handoffs')
     def daily_handoffs(session_id: int | None = Query(default=None, gt=0), status: str | None = None):
         if session_id is not None:
@@ -4886,9 +4953,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(404, '交接记录不存在') from error
 
     @app.post('/daily-chat/handoffs/{handoff_id}', status_code=200)
-    def change_daily_handoff(handoff_id: int, request: DailyHandoffChange):
+    def change_daily_handoff(handoff_id: int, request: DailyHandoffChange | DailyHandoffEdit):
         try:
-            item = proactive.update_handoff(handoff_id, status=request.status)
+            item = proactive.update_handoff(handoff_id, status=request.status, revision=request.revision,
+                changes=request.model_dump() if isinstance(request, DailyHandoffEdit) else None)
         except KeyError as error:
             raise HTTPException(404, '交接记录不存在') from error
         return item
@@ -4902,7 +4970,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             current = proactive.handoff(handoff_id)
             if current['status'] != 'confirmed':
                 raise StateConflict('请先确认交接摘要，再关联工作任务。')
-            return proactive.update_handoff(handoff_id, status='linked', target_task_id=request.task_id)
+            return proactive.update_handoff(handoff_id, status='linked', target_task_id=request.task_id, revision=request.revision)
         except KeyError as error:
             raise HTTPException(404, '交接记录或任务不存在') from error
 
@@ -5060,7 +5128,53 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return await reply_wechat_chat(text, generation, answer_to=answer_to)
 
     async def reply_wechat_main(text, generation, session_id, *, selection=None, answer_to=None):
+        binding = clawbot.connector.binding()
+        if not binding or binding['generation'] != generation or binding['daily_session_id'] != session_id:
+            raise StateConflict('微信共享会话已变化。')
+        proactive.require_daily_session(session_id)
+        if not selection and answer_to is None:
+            notice = handoff_dialogue(text, session_id)
+            if notice:
+                return notice['text']
         return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to)
+
+    def handoff_dialogue(text, session_id):
+        action = re.fullmatch(r'(?:请|帮我|麻烦)?(?:把(?:刚才|上面|这个|这件事)(?:的)?(?:内容|要求|方案)?)?(?:交给工作区|转到工作任务|转交工作区|交给工作任务)[：: ]*(.*)', text.strip(), re.S)
+        choice = re.fullmatch(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?', text.strip())
+        if action:
+            goal = action[1].strip(' 。！')
+            refs = []
+            if not goal:
+                original = next((m for m in reversed(proactive.messages(session_id=session_id, limit=32))
+                                 if m['role'] == 'user'), None)
+                if not original:
+                    return {'text': '想交给工作区做什么？请说“交给工作区”并附上要求。'}
+                goal = original['content']
+                refs = [f"daily_message:{original['id']}"]
+            if len(goal) > 4000:
+                return {'text': '这段内容较长，请只发需要执行的要求。'}
+            item = proactive.create_handoff(goal=goal, context_refs=refs, session_id=session_id)
+            number = item['id']
+            return {'item': item, 'text': f'交接摘要 #{number}\n{goal}\n回复“确认交接 {number}”或“继续讨论 {number}”。确认只送到工作区，不会执行。'}
+        if choice:
+            status = 'confirmed' if choice[1] == '确认交接' else 'declined'
+            try:
+                item = proactive.handoff(int(choice[2]))
+                if item['source_session_id'] != session_id or item['status'] != 'draft':
+                    raise KeyError
+                if item['updated_at'] != item['created_at']:
+                    return {'text': '摘要已在其他地方修改，请在工作台核对后确认。'}
+                item = proactive.update_handoff(item['id'], status=status, revision=item['updated_at'])
+            except (KeyError, StateConflict):
+                return {'text': '这条交接不在当前聊天中或已处理，请核对编号。'}
+            return {'item': item, 'text': '已放入工作总览，尚未执行。' if status == 'confirmed' else '已暂缓，我们继续聊。'}
+
+    @app.post('/daily-chat/handoff-dialogue')
+    def daily_handoff_dialogue(request: DailyChatPrompt):
+        result = handoff_dialogue(request.prompt, proactive.active_session_id())
+        if not result:
+            raise HTTPException(422, '请说明要交给工作区的要求。')
+        return result
 
     async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None):
         try:
@@ -5119,27 +5233,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             batch = None
             if request.batch_selection is not None or request.workspace_routing:
                 raise StateConflict('请切换到“工作任务”后提交，日常聊天不会创建或接管工作任务。')
-            if selection or request.answer_to is not None:
+            if selection:
                 raise StateConflict('请切换到“工作任务”后处理工作选择。')
             if request.draft_base is not None:
                 raise StateConflict('请切换到“工作任务”后处理工作稿件。')
             content = request.prompt
-            if selection and (note := selection.get('note', '').strip()):
-                content += '\n补充要求：' + note
-                selection['original'] = request.prompt
-                if len(content) > 100000:
-                    raise StateConflict('补充后的消息过长，请缩短后重试。')
-            if request.draft_base:
-                if is_proactive or wechat_generation is not None or selection or request.answer_to:
-                    raise StateConflict('请在当前总会话中单独选择稿件。')
-                proactive.work_draft(request.draft_base)
-                required = proactive.recall_dependencies([request.draft_base]).get(request.draft_base, set())
-                if required is None or required:
-                    identity = daily_chat_memory_identity(choice if model_catalog is not None else native_selection())
-                    try:
-                        require_draft_access(required, {row['id'] for row in memory.daily_context(identity)})
-                    except DraftMemoryRestricted as error:
-                        raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
@@ -5148,6 +5246,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 日常聊天不再让模型决定是否切换到工作任务。
             work_routes = None
             hints = {}
+            if (managed_runtime and not is_proactive and wechat_generation is None
+                    and re.fullmatch(r'(?:帮我|请)?(?:看看|查看|查一下|现在)?(?:工作任务|后台任务|任务进度|工作进度|工作区)(?:现在|最近)?(?:怎么样了|怎么样|进度如何|有什么|有多少|有哪些|的状态|的进度)?[？?。！ ]*', content.strip())):
+                summary = await navigation_summary()
+                hints['work_status'] = summary['work_tasks']
             try:
                 message_id, persona_name, selection = await run_daily_chat(hints=hints,
                     source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,

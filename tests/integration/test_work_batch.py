@@ -21,19 +21,12 @@ def test_select_and_cancel(tmp_path):
         def ask(text,**extra):
             return client.post('/daily-chat',json=dict(prompt=text,**extra))
         text='帮我做两件事：写一段介绍，另外列一份学习清单'
-        group=ask(text).json()['work_question']
-        assert not prompts and not client.get('/daily-chat').json()['messages']
-        choice={'stamp':group['stamp'],'number':2,'note':'只要三条'}
-        assert ask(text+'。',batch_selection=choice).status_code==409
-        reply=ask(text,batch_selection=choice).raise_for_status().json()
-        assert [r['state'] for r in reply['work_changes']]==['搁置','当前']
-        assert len(prompts)==1 and '只要三条' in prompts[0]
-        assert ask(text,batch_selection=choice).status_code==409
-        group=ask(text).json()['work_question']
-        ask('请回复收到').raise_for_status()
-        assert ask(text,batch_selection={'stamp':group['stamp'],'number':1}).status_code==409
-        group=ask(text).json()['work_question']
-        assert ask(text,batch_selection={'stamp':group['stamp'],'number':3}).raise_for_status().json()['messages'][-2]['content']==text
+        reply = ask(text).raise_for_status().json()
+        assert 'work_question' not in reply and 'work_changes' not in reply
+        assert len(prompts) == 1 and text in prompts[0]
+        assert ask(text, workspace_routing=True).status_code == 409
+        assert ask(text, batch_selection={'stamp':'a'*64,'number':1}).status_code == 409
+        assert len(client.get('/daily-chat').json()['messages']) == 2
 
 
 @pytest.mark.parametrize('text,expected', [('只在这里回复',True),('不发送只写正文',True),('只要文字，不要生成文件',True),('不要只写正文',False),('不能只讨论',False),('联网查，只在这里回复',False),('读取 @draft.txt，只写正文',False)])

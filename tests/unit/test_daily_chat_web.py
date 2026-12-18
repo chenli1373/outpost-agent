@@ -24,7 +24,7 @@ def test_daily_web_context_searches_only_when_user_expresses_lookup_intent():
     gateway = Gateway()
     result = asyncio.run(_daily_web_context('帮我查一下最近的 AI 发布动态', gateway))
     assert '只读联网资料' in result
-    assert gateway.calls == [('web_search', {'query': '帮我查一下最近的 AI 发布动态', 'need_content': False}, 'web_search')]
+    assert gateway.calls == [('web_search', {'query': '最近的 AI 发布动态', 'need_content': False}, 'web_search')]
 
 
 def test_daily_web_context_does_not_network_for_plain_conversation():

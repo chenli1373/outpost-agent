@@ -1314,7 +1314,7 @@ def test_proactive_session_unread_context_disable_and_delete(tmp_path):
         assert '主动聊天第一条' in prompts[-1]
         assert '只允许留在总会话的测试标记' not in prompts[-1]
         assert 'route_work' not in prompts[-1]
-        assert '回总会话重新发送' in prompts[-1]
+        assert '回工作任务重新发送' in prompts[-1]
         client.put('/proactive-chat', json={'enabled': True}).raise_for_status()
         assert client.get('/proactive-chat/session').json() == {'id': session_id, 'unread': False}
         client.delete(path).raise_for_status()

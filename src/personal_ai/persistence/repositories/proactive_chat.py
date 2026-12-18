@@ -53,6 +53,10 @@ class ProactiveChatRecords(WorkContext):
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS daily_web_reads (
+                    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+                    generation INTEGER NOT NULL, created_at TEXT NOT NULL, detail TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS daily_handoff_records (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source_session_id INTEGER NOT NULL REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
@@ -124,11 +128,38 @@ class ProactiveChatRecords(WorkContext):
                 FOREIGN KEY(owner,number,version) REFERENCES daily_dream_versions(owner,number,version) ON DELETE CASCADE
             )""")
 
+    def record_lookup(self, message, generation, detail):
+        with self.store.session() as db:
+            db.execute('INSERT INTO daily_web_reads VALUES (?,?,?,?)',
+                       (message, generation, self.clock().isoformat(), json.dumps(detail, ensure_ascii=False)))
+
+    def lookups(self):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT m.session_id, m.id, m.content, r.created_at, r.detail, g.message_id,
+                EXISTS(SELECT 1 FROM daily_handoff_records h, json_each(h.context_refs) j
+                       WHERE h.source_session_id=m.session_id AND j.value='daily_message:'||m.id) AS candidate
+                FROM daily_web_reads r JOIN daily_chat_messages m ON m.id=r.message
+                LEFT JOIN daily_chat_generations g ON g.id=r.generation
+                WHERE m.session_id=? ORDER BY m.id DESC LIMIT 50""", (self._current(db),))
+            return [dict(json.loads(row['detail']), session_id=row['session_id'], question=row['content'],
+                         message_id=row['id'], reply_id=row['message_id'], created_at=row['created_at'],
+                         handoff_candidate=bool(row['candidate'])) for row in rows]
+
+    @staticmethod
+    def _check_refs(db, source, refs):
+        for ref in refs:
+            if not re.fullmatch(r'daily_message:[1-9][0-9]{0,18}', ref) or not db.execute(
+                    "SELECT 1 FROM daily_chat_messages WHERE session_id=? AND 'daily_message:'||id=?",
+                    (source, ref)).fetchone():
+                raise StateConflict('只能引用这段聊天里的消息。')
+
     def create_handoff(self, *, goal, confirmed_requirements=(), open_questions=(), context_refs=(),
                        excluded_content=(), handoff_type='explicit_user_request', session_id=None):
         now = self.clock().isoformat()
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
             source = session_id or self._current(db)
+            self._check_refs(db, source, context_refs)
             if source is None or db.execute('SELECT 1 FROM daily_chat_sessions WHERE id=? AND archived=0', (source,)).fetchone() is None:
                 raise StateConflict('日常聊天会话不存在或已归档。')
             cursor = db.execute('''INSERT INTO daily_handoff_records(
@@ -144,7 +175,7 @@ class ProactiveChatRecords(WorkContext):
     def _handoff_row(row):
         if row is None:
             return None
-        item = dict(row)
+        item = dict(row, source_space='daily', target_space='work', target_session_role='work_hub')
         for key in ('confirmed_requirements', 'open_questions', 'context_refs', 'excluded_content'):
             item[key] = json.loads(item[key])
         return item
@@ -168,13 +199,25 @@ class ProactiveChatRecords(WorkContext):
             rows = db.execute('SELECT * FROM daily_handoff_records' + where + ' ORDER BY id DESC', params)
             return [self._handoff_row(row) for row in rows]
 
-    def update_handoff(self, handoff_id, *, status=None, target_task_id=None):
+    def update_handoff(self, handoff_id, *, status=None, target_task_id=None, revision=None, changes=None):
         now = self.clock().isoformat()
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
             current = db.execute('SELECT * FROM daily_handoff_records WHERE id=?', (handoff_id,)).fetchone()
             if current is None:
                 raise KeyError(handoff_id)
             current_status = current['status']
+            if revision and revision != current['updated_at']:
+                raise StateConflict('交接内容有更新，请重新核对。')
+            if current_status in {'declined', 'linked'}:
+                raise StateConflict('这条交接已经结束。')
+            if changes:
+                self._check_refs(db, current['source_session_id'], changes['context_refs'])
+                db.execute('''UPDATE daily_handoff_records SET status='draft',goal=?,confirmed_requirements=?,
+                    open_questions=?,context_refs=?,excluded_content=?,updated_at=? WHERE id=?''',
+                    (changes['goal'], *(json.dumps(changes[key], ensure_ascii=False) for key in
+                      ('confirmed_requirements','open_questions','context_refs','excluded_content')), now, handoff_id))
+                return self.handoff(handoff_id, db=db)
             next_status = status or current_status
             if next_status not in {'draft', 'confirmed', 'declined', 'linked'}:
                 raise StateConflict('交接状态无效。')
