@@ -346,6 +346,7 @@ function handoffStatusLabel(status) {
 }
 function renderHandoffCard(parent, item) {
   const card = element(parent, 'section', '', `handoff-card ${item.status}`);
+  card.setAttribute('aria-label', `工作交接摘要，${handoffStatusLabel(item.status)}`);
   const head = element(card, 'div', '', 'handoff-head');
   element(head, 'strong', '工作交接摘要');
   element(head, 'span', handoffStatusLabel(item.status), 'handoff-status');
@@ -358,7 +359,7 @@ function renderHandoffCard(parent, item) {
     button(actions, '确认交给工作区', () => changeHandoff(item, 'confirmed'), 'primary');
     button(actions, '继续讨论', () => changeHandoff(item, 'declined'), 'secondary');
   } else if (item.status === 'confirmed') {
-    element(card, 'p', '摘要已确认。选择一个已有工作任务后，交接才会进入工作区。', 'handoff-note');
+    element(card, 'p', '摘要已确认。选择一个已有工作任务后，交接才会进入工作区。确认交接不会代替任务授权。', 'handoff-note');
     const candidates = lastActivityTasks.filter(task => !['completed','cancelled','failed'].includes(task.status));
     if (candidates.length) {
       const actions = element(card, 'div', '', 'handoff-task-list');
@@ -394,7 +395,7 @@ async function changeHandoff(item, status) {
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
     $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : '已保留在日常聊天，继续讨论即可。';
     render();
-  } catch { $('#notice').textContent = '交接状态暂时没有保存，请重试。'; }
+  } catch (error) { $('#notice').textContent = error.message || '交接状态暂时没有保存，请重试。'; }
 }
 async function refreshHandoffs() {
   if (!live || !stamp) return;
@@ -470,7 +471,11 @@ function render() {
 function handoffPage() {
   element(panel, 'p', '日常聊天里明确交给工作区的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
   const visible = handoffs.filter(item => item.source_session_id === current.id);
-  if (!visible.length) { element(panel, 'p', '还没有交接记录。', 'empty-note'); return; }
+  if (!visible.length) {
+    element(panel, 'p', '还没有交接记录。', 'empty-note');
+    element(panel, 'p', '在日常聊天中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建任务。', 'empty-note');
+    return;
+  }
   for (const item of visible) renderHandoffCard(panel, item);
 }
 function show(name,focus=true) {
