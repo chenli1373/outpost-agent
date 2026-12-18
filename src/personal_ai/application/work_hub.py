@@ -58,7 +58,12 @@ def preview(text, tasks, runtime, *, suggestion=None):
                 break
     elif intent == 'route':
         rows = [t for t in rows if t['status'] not in TERMINAL]
-    if rows and not ids:
+    # 先定位指代对象再检查状态，避免误把更早的可操作任务当成刚才那项。
+    recent = re.fullmatch(r'(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|查看|看看)*'
+                          r'(?:最近|上次|刚才|上一项|上一个|最新)(?:的|那项|那个|一项|一个|工作|任务|结果|进度|一下|吧|[ ，。！？?])*', text)
+    if rows and not ids and recent:
+        rows = rows[:1]
+    elif rows and not ids:
         target = re.sub(r'^(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|昨天的?|这个|那个|这项|那项|刚才的?|上次的?)+', '', text)
         target = re.sub(r'(?:工作|任务|一下|[了吧。！？? ])+$', '', target)
         terms = runtime._reference_terms(target)

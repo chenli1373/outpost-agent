@@ -2699,7 +2699,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             tasks = work_sessions()
             for task in tasks:
                 task.pop('directory')
-            if request.task_id is not None:
+            if request.task_id is not None and not isinstance(request, WorkHubAction):
                 tasks = [t for t in tasks if t['id'] == request.task_id]
                 if not tasks:
                     raise HTTPException(404, '找不到这项工作')
@@ -2717,8 +2717,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/work-hub/confirm')
         async def confirm_work_action(request: WorkHubAction):
             plan = await asyncio.to_thread(hub_plan, request)
-            if (plan['intent'] != request.action or not plan['candidates'] or
-                    plan['candidates'][0]['updated_at'] != request.revision):
+            selected = next((row for row in plan['candidates'] if row['id'] == request.task_id), None)
+            if plan['intent'] != request.action or not selected or selected['updated_at'] != request.revision:
                 raise StateConflict('工作已变化，请重新查看进度后再操作。')
             task_id = request.task_id
             if request.action == 'retry':

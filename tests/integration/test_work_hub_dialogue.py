@@ -51,6 +51,10 @@ def test_control_only_after_confirmation(tmp_path):
         assert ask('有哪些需要我确认')['intent'] == 'approve'
         assert len(ask('继续')['candidates']) == 2
         assert not ask('继续 #999')['candidates']
+        recent = '取消最近的工作'
+        assert [row['id'] for row in ask(recent)['candidates']] == [2]
+        wrong = dict(prompt=recent, task_id=1, action='cancel', confirmed=True, revision=service.status(1)['updated_at'])
+        assert c.post('/runtime/work-hub/confirm', json=wrong).status_code == 409
         assert not ask('取消不存在的任务')['candidates']
         rows = ask('取消植物档案')['candidates']
         assert len(rows) == 1 and rows[0]['id'] == 2
@@ -62,6 +66,7 @@ def test_control_only_after_confirmation(tmp_path):
         assert c.post(path, json=data).raise_for_status().json()['status'] == 'cancelled'
         assert c.post(path, json=data).status_code == 409
         assert service.status(1)['status'] == 'paused'
+        assert not ask('继续最近的工作')['candidates']
 
 
 def test_hub_amends_existing_result_without_new_tools(tmp_path):
