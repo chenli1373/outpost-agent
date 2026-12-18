@@ -5,12 +5,16 @@ const desktop = live && document.documentElement.dataset.desktop === 'true';
 const key = location.hash.slice(1);
 const initialTask = new URLSearchParams(location.search).get('task');
 const editor = $('textarea');
+const attachmentTray = $('#attachmentTray');
+const imagePicker = $('#imagePicker');
 const feed = $('.main-content');
 const thread = $('.conversation');
 const panel = $('#details');
 const dialog = $('dialog');
 const search = $('dialog input');
 const system = matchMedia('(prefers-color-scheme: dark)');
+let attachments = [];
+let attachmentBusy = 0;
 function theme() {
   const value = $('#theme').value;
   document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
@@ -78,6 +82,52 @@ const chapters = ['受访者希望缩短查找资料的时间。下一步需要�
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
 $('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
+function attachmentLabel(index) { return `[Image #${index + 1}]`; }
+function renderAttachments() {
+  attachmentTray.replaceChildren();
+  attachments.forEach((item, index) => {
+    const chip = element(attachmentTray, 'div', '', 'attachment-chip');
+    const image = element(chip, 'img'); image.src = item.preview; image.alt = attachmentLabel(index);
+    element(chip, 'span', attachmentLabel(index));
+    const remove = button(chip, '×', () => { URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
+    remove.setAttribute('aria-label', `删除${attachmentLabel(index)}`);
+    remove.title = `删除${attachmentLabel(index)}`;
+  });
+  $('#sendButton').disabled = !stamp || busy || attachmentBusy > 0;
+}
+async function addImage(file) {
+  if (!file?.type?.startsWith('image/')) { $('#notice').textContent = '这里只能添加 PNG、JPEG、WebP 或 BMP 图片。'; return; }
+  if (file.size > 10 * 1024 * 1024) { $('#notice').textContent = '图片不能超过 10 MB。'; return; }
+  attachmentBusy++;
+  renderAttachments();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await fetch('/clipboard-image', {method:'POST', headers:{'X-Preview':key,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({mime_type:file.type, data:btoa(binary)})});
+    if (!response.ok) throw Error();
+    const stored = await response.json();
+    attachments.push({path:stored.path, mime_type:stored.mime_type, preview:URL.createObjectURL(file)});
+    $('#notice').textContent = `已附加图片（${attachments.length} 张）`;
+    renderAttachments();
+  } catch { $('#notice').textContent = '图片暂时无法添加，请重新复制或选择。'; }
+  finally { attachmentBusy--; renderAttachments(); }
+}
+function handleImageDrop(event) {
+  event.preventDefault();
+  for (const file of event.dataTransfer?.files || []) addImage(file);
+}
+editor.addEventListener('paste', event => {
+  const images = [...(event.clipboardData?.items || [])].filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+  if (!images.length) return;
+  event.preventDefault();
+  images.forEach(item => addImage(item.getAsFile()));
+});
+editor.addEventListener('dragover', event => event.preventDefault());
+editor.addEventListener('drop', handleImageDrop);
+$('#attachImage').onclick = () => imagePicker.click();
+imagePicker.onchange = () => { [...imagePicker.files].forEach(addImage); imagePicker.value = ''; };
+
 function setConnectionState(state) {
   connectionState = state;
   const status = $('#connectionStatus');
@@ -235,8 +285,13 @@ function render() {
     if (!user) element(article,'span','O','avatar');
     const content = element(article,'div','','message-body');
     if (!user) element(content,'strong','Outpost','message-meta');
-    if (user) element(content,'div',message.content,'message-text');
-    else {
+    if (user) {
+      element(content,'div',message.content,'message-text');
+      if (message.image_count) {
+        const images = element(content,'div','','message-images');
+        for (let i=0; i<message.image_count; i++) element(images,'span',attachmentLabel(i),'message-image');
+      }
+    } else {
       readReply(element(content,'div','','message-text'),message.content);
       copyText(content,message.content,'复制回复');
     }
@@ -402,7 +457,7 @@ function desktopCloseWarning(event) {
   return event.returnValue;
 }
 window.addEventListener('beforeunload', desktopCloseWarning);
-async function sync(text, target) {
+async function sync(text, target, sentImages=[]) {
   if (busy) return;
   busy = true;
   if (!stamp) setConnectionState('connecting');
@@ -412,7 +467,9 @@ async function sync(text, target) {
   $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
   try {
     const response = await fetch(target ? '/switch' : '/chat', {
-      method:target || text ? 'POST' : 'GET',headers:{'X-Preview':key,'X-Session':stamp},body:target || text
+      method:target || text ? 'POST' : 'GET',
+      headers:{'X-Preview':key,'X-Session':stamp,...(!target && text ? {'Content-Type':'application/json'} : {})},
+      body:target || (text ? JSON.stringify({prompt:text, images:sentImages}) : undefined)
     });
     stale = response.status === 409;
     if (!response.ok) throw Error();
@@ -441,6 +498,8 @@ async function sync(text, target) {
     if (text) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
       editor.value = [text,editor.value].filter(Boolean).join('\n');
+      attachments = [...sentImages.map(item => ({...item})), ...attachments];
+      renderAttachments();
     }
     requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
   } finally {
@@ -459,13 +518,15 @@ async function sync(text, target) {
 }
 function send() {
   const text = editor.value.trim();
-  if (!text || busy || $('#sendButton').disabled) return;
-  current.messages.push({role:'user',content:text,pending:live});
+  if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
+  const sentImages = attachments.splice(0).map(item => ({...item}));
+  current.messages.push({role:'user',content:text || '请看看这些图片。',image_count:sentImages.length,pending:live});
   editor.value = '';
+  renderAttachments();
   render();
   feed.scrollTop = feed.scrollHeight;
   editor.focus();
-  if (live) sync(text);
+  if (live) sync(text || '请看看这些图片。', null, sentImages);
 }
 $('#sendButton').onclick = send;
 layout('c');

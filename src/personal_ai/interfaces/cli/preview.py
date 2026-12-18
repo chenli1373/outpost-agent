@@ -1,7 +1,10 @@
 """Development-only loopback bridge. Never expose the Runtime credential to the page."""
+import base64
+import binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import tempfile
 from datetime import datetime, timezone
 import re
 from secrets import token_urlsafe, compare_digest
@@ -148,22 +151,64 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.send_error(404)
 
         def do_POST(self):
-            if (self.path not in ('/chat', '/switch', '/task', '/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise') or self.headers.get('Host') != host
+            allowed = ('/chat', '/switch', '/task', '/clipboard-image', '/memory/action', '/decision',
+                       '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
+                       '/artifact-feedback', '/artifact-revise')
+            if (self.path not in allowed or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read',
+                             '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)
                 return
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= 65536:
+                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 65536):
                     return self.send_error(413)
-                prompt = self.rfile.read(size).decode().strip()
-                if not prompt:
-                    return self.send_error(400)
-            except ValueError:
+                raw = self.rfile.read(size)
+                if self.path == '/clipboard-image':
+                    self.store_clipboard_image(raw)
+                    return
+                if self.headers.get('Content-Type', '').split(';', 1)[0].lower() == 'application/json':
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict) or not str(payload.get('prompt', '')).strip():
+                        return self.send_error(400)
+                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', [])})
+                else:
+                    prompt = raw.decode().strip()
+                    if not prompt:
+                        return self.send_error(400)
+                    self.chat(prompt)
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 return self.send_error(400)
-            self.chat(prompt)
+
+        def store_clipboard_image(self, raw):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            try:
+                payload = json.loads(raw)
+                mime = payload.get('mime_type')
+                encoded = payload.get('data')
+                if mime not in {'image/png', 'image/jpeg', 'image/webp', 'image/bmp'} or not isinstance(encoded, str):
+                    raise ValueError
+                data = base64.b64decode(encoded, validate=True)
+                if not 1 <= len(data) <= 10 * 1024 * 1024:
+                    raise ValueError
+                signatures = {'image/png': data.startswith(b'\x89PNG\r\n\x1a\n'),
+                              'image/jpeg': data.startswith(b'\xff\xd8\xff'),
+                              'image/webp': len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP',
+                              'image/bmp': data.startswith(b'BM')}
+                if not signatures[mime]:
+                    raise ValueError
+                directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
+                directory.chmod(0o700)
+                suffix = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/bmp': '.bmp'}[mime]
+                path = directory / ('image' + suffix)
+                path.write_bytes(data)
+                path.chmod(0o600)
+                self.reply(json.dumps({'path': str(path), 'mime_type': mime}).encode())
+            except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
+                self.send_error(400, '图片格式或内容无效')
 
         def chat(self, data):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
@@ -301,21 +346,25 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     last = call('/daily-chat?limit=1')['messages']
                     if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
                         return self.reply(b'{}', status=409)
+                    prompt = data.get('prompt') if isinstance(data, dict) else data
+                    images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':
-                        result = call('/runtime/tasks', 'POST', dict(prompt=data, mode='background',
+                        result = call('/runtime/tasks', 'POST', dict(prompt=prompt, mode='background',
                                       tool_call_limit=0, notify_completion=False))
                         return self.reply(json.dumps({'id': result['task_id']}).encode(), status=202)
                     if self.path == '/switch':
-                        if data == 'new':
+                        if prompt == 'new':
                             change = {'action': 'new'}
-                        elif data.isascii() and data.isdecimal() and 0 < int(data) < 2**63:
-                            change = {'action': 'open', 'session_id': int(data)}
+                        elif prompt.isascii() and prompt.isdecimal() and 0 < int(prompt) < 2**63:
+                            change = {'action': 'open', 'session_id': int(prompt)}
                         else:
                             return self.send_error(400)
                         call('/daily-chat/session', 'PUT', change)
                         data = None
-                result = call('/daily-chat', 'POST', {'prompt': data}) if data else call('/daily-chat')
-                messages = [{'role': m['role'], 'content': m['content'], 'id': m['id']}
+                request = {'prompt': prompt, 'images': images} if data else None
+                result = call('/daily-chat', 'POST', request) if request else call('/daily-chat')
+                messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
+                             **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
                 rows = call('/runtime/sessions?picker=true&include_daily_chat=true')
                 sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}

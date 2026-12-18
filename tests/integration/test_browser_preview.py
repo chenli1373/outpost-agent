@@ -118,3 +118,61 @@ def test_preview_marks_daily_runtime_mode(tmp_path, monkeypatch):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_preview_accepts_controlled_image_and_forwards_it_to_daily_chat(tmp_path, monkeypatch):
+    from base64 import b64encode
+    from io import BytesIO
+
+    (tmp_path / 'api.token').write_text('token')
+    calls = []
+
+    def respond(self, request, **options):
+        path = request.selector
+        if path == '/daily-chat?limit=1':
+            return BytesIO(json.dumps({'messages': [{'id': 2}]}).encode())
+        if path == '/daily-chat/work-link':
+            return BytesIO(json.dumps({'work_link': {'owner': 4}}).encode())
+        if path == '/runtime/sessions?picker=true&include_daily_chat=true':
+            return BytesIO(b'[]')
+        if path == '/daily-chat':
+            body = json.loads(request.data)
+            calls.append(body)
+            return BytesIO(json.dumps({'messages': [{'id': 3, 'role': 'user', 'content': body['prompt'], 'image_count': 1},
+                                                     {'id': 4, 'role': 'assistant', 'content': '已收到'}],
+                                      'message_id': 4}).encode())
+        raise AssertionError(path)
+
+    monkeypatch.setattr('urllib.request.OpenerDirector.open', respond)
+    server, url = preview_server(tmp_path, tmp_path, 12345)
+    origin, key = url.split('/#')
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(path, method='POST', body=b'', content_type='application/json'):
+                conn = HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    conn.request(method, path, body, {'Host': origin.split('//', 1)[1], 'Origin': origin,
+                                                       'X-Preview': key, 'X-Session': '4:2',
+                                                       'Content-Type': content_type})
+                    response = conn.getresponse()
+                    return response.status, response.read()
+                finally:
+                    conn.close()
+
+            encoded = b64encode(b'\x89PNG\r\n\x1a\n' + b'fixture-image').decode()
+            status, body = request('/clipboard-image', body=json.dumps({'mime_type': 'image/png', 'data': encoded}).encode())
+            assert status == 200
+            image = json.loads(body)
+            image_path = Path(image['path'])
+            assert image_path.is_file() and image_path.parent.name.startswith('outpost-clipboard-')
+            payload = {'prompt': '看看这张图', 'images': [image]}
+            status, body = request('/chat', body=json.dumps(payload).encode())
+            assert status == 200
+            assert calls[0]['prompt'] == '看看这张图'
+            assert calls[0]['images'] == [image]
+            assert json.loads(body)['messages'][-1]['content'] == '已收到'
+        finally:
+            server.shutdown()
+            thread.join()

@@ -241,6 +241,16 @@
     .proactive-message .message-meta small { color: var(--subtle); font-weight: 400; }
     .proactive-message p { white-space: pre-wrap; overflow-wrap: anywhere; }
     @media(max-width:600px){ .memory-card .memory-facts { grid-template-columns: 1fr; } }
+    .attachment-tray {display:flex;gap:8px;flex-wrap:wrap;padding:0 12px 10px}
+    .attachment-tray:empty {display:none}
+    .attachment-chip {display:inline-flex;align-items:center;gap:7px;max-width:240px;padding:5px 7px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft);color:var(--text)}
+    .attachment-chip img {width:28px;height:28px;object-fit:cover;border-radius:6px}
+    .attachment-chip span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .attachment-chip button {width:24px;height:24px;padding:0;border-radius:6px;background:transparent;color:var(--muted)}
+    .attachment-chip button:hover {background:var(--red-soft);color:var(--red)}
+    .attach-button {color:var(--blue)}
+    .message-images {display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+    .message-image {display:inline-flex;align-items:center;gap:6px;padding:5px 8px;border-radius:8px;background:var(--blue-soft);color:var(--blue);font-size:13px}
     .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
     .composer textarea {outline:none;font-size:16px;line-height:1.6}
     .composer textarea::placeholder {color:var(--muted)}
@@ -366,8 +376,10 @@
       <div class="main-content"><div class="conversation"></div></div>
       <div class="composer">
         <p id="notice" role="status"></p>
+        <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
-        <div class="composer-footer"><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
+        <input id="imagePicker" type="file" accept="image/png,image/jpeg,image/webp,image/bmp" multiple hidden>
+        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button">添加图片</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
     <aside class="inspector" id="details" aria-label="详情" hidden></aside>
