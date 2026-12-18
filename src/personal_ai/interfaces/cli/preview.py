@@ -386,8 +386,14 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':
-                        result = call('/runtime/tasks', 'POST', dict(prompt=prompt, mode='background',
-                                      tool_call_limit=0, notify_completion=False))
+                        task_payload = dict(prompt=prompt, mode='background',
+                                            tool_call_limit=0, notify_completion=False)
+                        if isinstance(data, dict):
+                            task_payload['images'] = data.get('images', [])
+                            task_payload['references'] = data.get('references', [])
+                            if task_payload['images'] or task_payload['references']:
+                                task_payload['tool_call_limit'] = 8
+                        result = call('/runtime/tasks', 'POST', task_payload)
                         return self.reply(json.dumps({'id': result['task_id']}).encode(), status=202)
                     if self.path == '/switch':
                         if prompt == 'new':

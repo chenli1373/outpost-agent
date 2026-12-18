@@ -184,3 +184,41 @@ def test_preview_accepts_controlled_image_and_forwards_it_to_daily_chat(tmp_path
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_preview_routes_material_task_with_references_and_images(tmp_path, monkeypatch):
+    from io import BytesIO
+    (tmp_path / 'api.token').write_text('token')
+    submitted = []
+
+    def respond(self, request, **options):
+        if request.selector == '/daily-chat/work-link':
+            return BytesIO(b'{"work_link":{"owner":4}}')
+        if request.selector == '/daily-chat?limit=1':
+            return BytesIO(b'{"messages":[{"id":2}]}')
+        if request.selector == '/runtime/tasks':
+            submitted.append(json.loads(request.data))
+            return BytesIO(b'{"task_id":9}')
+        raise AssertionError(request.selector)
+
+    monkeypatch.setattr('urllib.request.OpenerDirector.open', respond)
+    server, url = preview_server(tmp_path, tmp_path, 12345)
+    origin, key = url.split('/#')
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection(*server.server_address, timeout=5)
+            body = json.dumps({'prompt':'处理这个文件', 'references':['/tmp/outpost-clipboard-a/report.pdf'],
+                               'images':[{'path':'/tmp/outpost-clipboard-a/image.png','mime_type':'image/png'}]}).encode()
+            conn.request('POST', '/task', body, {'Host': origin.split('//', 1)[1], 'Origin': origin,
+                                                  'X-Preview': key, 'X-Session': '4:2', 'Content-Type':'application/json'})
+            response = conn.getresponse()
+            assert response.status == 202 and json.loads(response.read()) == {'id':9}
+            assert submitted == [{'prompt':'处理这个文件', 'mode':'background', 'tool_call_limit':8,
+                                  'notify_completion':False, 'images':[{'path':'/tmp/outpost-clipboard-a/image.png','mime_type':'image/png'}],
+                                  'references':['/tmp/outpost-clipboard-a/report.pdf']}]
+        finally:
+            conn.close()
+            server.shutdown()
+            thread.join()

@@ -552,6 +552,33 @@ async function sync(text, target, sentImages=[]) {
     }
   }
 }
+async function submitMaterialTask(text, sentImages) {
+  busy = true;
+  editor.readOnly = $('#sendButton').disabled = $('#delegate').disabled = true;
+  $('#notice').textContent = '正在提交材料任务…';
+  try {
+    const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})),
+        references:sentImages.filter(item => item.kind === 'file').map(item => item.path)})});
+    if (!response.ok) {
+      let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+    }
+    const task = await response.json();
+    current.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「后台任务」中。'});
+    $('#notice').textContent = '已交给后台，可以继续聊天。';
+    await pollActivity();
+    show('后台任务', false);
+    detail({id:task.id,title:text.slice(0,100)});
+  } catch (error) {
+    attachments = [...sentImages, ...attachments];
+    $('#notice').textContent = error.message || '材料任务提交失败，附件已保留。';
+    renderAttachments();
+  } finally {
+    busy = editor.readOnly = false;
+    $('#sendButton').disabled = $('#delegate').disabled = !stamp || attachments.length > 0;
+  }
+}
 function send() {
   const text = editor.value.trim();
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
@@ -564,7 +591,10 @@ function send() {
   render();
   feed.scrollTop = feed.scrollHeight;
   editor.focus();
-  if (live) sync(text || '请看看这些材料。', null, sentImages);
+  if (live) {
+    if (referenceCount) submitMaterialTask(text || '请处理这些材料。', sentImages);
+    else sync(text || '请看看这些图片。', null, sentImages);
+  }
 }
 $('#sendButton').onclick = send;
 layout('c');
