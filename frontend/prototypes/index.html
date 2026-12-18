@@ -212,6 +212,12 @@
     .artifact-list-card .artifact-title span { flex: 0 0 auto; color: var(--muted); font-size: 12px; }
     .artifact-list-card .artifact-project { margin-top: 4px; color: var(--subtle); font-size: 12px; }
     .artifact-list-card .artifact-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 9px; color: var(--muted); font-size: 12px; }
+    .memory-card .memory-status { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; color: var(--muted); font-size: 12px; }
+    .memory-card .memory-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; margin: 12px 0; padding-top: 10px; border-top: 1px solid var(--line); }
+    .memory-card .memory-fact small { display: block; color: var(--subtle); font-size: 11px; }
+    .memory-card .memory-fact span { display: block; margin-top: 2px; overflow-wrap: anywhere; }
+    .memory-card .memory-note { color: var(--muted); font-size: 12px; }
+    @media(max-width:600px){ .memory-card .memory-facts { grid-template-columns: 1fr; } }
     .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
     .composer textarea {outline:none;font-size:16px;line-height:1.6}
     .composer textarea::placeholder {color:var(--muted)}

@@ -821,6 +821,17 @@ if (live) {
   setInterval(pollActivity, 12000);
 }
 
+const memoryKinds = {
+  user: '用户信息', feedback: '反馈偏好', project: '项目决定', reference: '参考信息',
+  preference: '稳定偏好', project_fact: '项目事实', temporary_constraint: '临时约束'
+};
+function memoryScope(scope) {
+  if (!scope) return '范围待核实';
+  return scope === 'global' ? '全局使用' : '限定范围';
+}
+function memoryDate(value) {
+  return value ? shortTime(value) : '时间待核实';
+}
 async function memoryPage() {
   const box=element(panel,'section'); element(box,'p','正在读取已确认的记忆…');
   try {
@@ -829,8 +840,16 @@ async function memoryPage() {
     element(box,'p','这里只显示已确认的长期信息。删除记忆不会删除原会话或任务证据。');
     if(!data.items.length) element(box,'p','还没有已确认的长期记忆。');
     for (const item of data.items) {
-      const card=element(box,'section','','detail-card');
-      const title=element(card,'strong',item.text); element(card,'small',`${item.kind} · ${item.scope==='global'?'全局':'限定范围'}`);
+      const card=element(box,'section','','detail-card memory-card');
+      element(card,'strong',item.text);
+      const status=element(card,'div','','memory-status');
+      element(status,'span',item.status==='confirmed'?'已确认':'状态待核实');
+      element(status,'span',memoryKinds[item.kind] || item.kind || '类型待核实');
+      const facts=element(card,'div','','memory-facts');
+      for (const [label,value] of [['适用范围',memoryScope(item.scope)],['建立时间',memoryDate(item.created_at)],['最近修改',memoryDate(item.updated_at)]]) {
+        const fact=element(facts,'div','','memory-fact'); element(fact,'small',label); element(fact,'span',value);
+      }
+      element(card,'p','修改会产生新的确认版本，历史会话和任务证据仍会保留。','memory-note');
       const editor=element(card,'div','','memory-editor'); editor.hidden=true;
       const input=element(editor,'input'); input.value=item.text; input.setAttribute('aria-label','修改记忆内容');
       button(editor,'保存修改',()=>memoryAction(item.id,'correct',card,{...item,text:input.value}),'primary');
