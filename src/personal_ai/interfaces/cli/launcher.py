@@ -8,6 +8,8 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import shutil
 from tempfile import mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
@@ -54,6 +56,7 @@ def stop_service(service):
 def main(root, argv=(), *, development=False):
     parser = argparse.ArgumentParser(prog='outpost-dev' if development else 'outpost', allow_abbrev=False, description='启动 Outpost 对话和本地服务')
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
+    parser.add_argument('--desktop', action='store_true', help='在 Linux 独立应用窗口中打开 Outpost')
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
         parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
@@ -131,12 +134,29 @@ def main(root, argv=(), *, development=False):
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )
         wait_for_runtime(service, state, port)
-        if development and args.preview:
+        if args.desktop or (development and args.preview):
             from .preview import preview_server
+            browser = shutil.which('firefox') if args.desktop else None
+            if args.desktop and browser is None:
+                sys.exit('Linux 桌面入口需要安装 Firefox。请安装后重新启动 Outpost。')
             server, url = preview_server(root / 'frontend' / 'prototypes', state, port)
-            with server:
-                print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)
-                server.serve_forever()
+            if not args.desktop:
+                with server:
+                    print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)
+                    server.serve_forever()
+                return
+            preview_thread = threading.Thread(target=server.serve_forever, name='outpost-preview', daemon=True)
+            preview_thread.start()
+            profile = Path(mkdtemp(prefix='outpost-firefox-'))
+            try:
+                print('Outpost Linux 窗口已启动，关闭窗口后本地服务会自动退出。', flush=True)
+                window = subprocess.Popen([browser, '--no-remote', '--new-instance', '--profile', str(profile),
+                                           '--new-window', url], start_new_session=True)
+                window.wait()
+            finally:
+                server.shutdown()
+                preview_thread.join(timeout=5)
+                shutil.rmtree(profile, ignore_errors=True)
             return
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:

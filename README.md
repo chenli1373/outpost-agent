@@ -8,6 +8,18 @@ Outpost 是运行在本机的终端 AI 助手。你可以跟它聊天、让它�
 
 在仓库目录运行以下命令安装并设置启动入口。
 
+Linux 桌面入口可以安装到当前用户的应用菜单。它会启动独立窗口、自动管理本地 Runtime，关闭窗口后结束本轮本地服务。当前桌面入口依赖系统 Firefox。
+
+```bash
+./scripts/install-linux-desktop.sh
+```
+
+也可以直接启动，不安装应用菜单入口。
+
+```bash
+./outpost.sh --desktop
+```
+
 ```bash
 uv sync --locked
 npm ci
