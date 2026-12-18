@@ -2024,8 +2024,11 @@ class RuntimeStore:
             message_id = db.execute('''INSERT INTO runtime_messages(session_id,role,content,created_at)
                                        VALUES (?,'assistant',?,?) RETURNING id''',
                                     (session_id, text, now)).fetchone()[0]
+            # Number text results inside the same write transaction, independently of files.
+            version = db.execute("""SELECT coalesce(max(version),0)+1 FROM runtime_artifacts
+                                  WHERE task_id=? AND kind='runtime_response'""", (task_id,)).fetchone()[0]
             artifact = self._record_artifact(db, task_id, session_id, 'runtime_response', 'text/plain',
-                                             f'runtime-message://{message_id}', 1, now)
+                                             f'runtime-message://{message_id}', version, now)
             db.execute('''INSERT INTO runtime_delivery_attempts(
                     task_id,artifact_id,channel,target,idempotency_key,status,request_digest,
                     retry_allowed,started_at,finished_at)

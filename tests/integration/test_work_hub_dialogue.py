@@ -159,7 +159,11 @@ def test_named_project_groups_work_without_directory_access_and_pins_artifact(tm
         assert c.post(f'/runtime/tasks/2/artifacts/{artifact}/revise',json=data).status_code == 404
         assert c.post(f'/runtime/tasks/1/artifacts/{artifact}/revise',json=data).status_code == 202
         c.portal.call(service.wait, 1)
-        assert len(service.runtime.artifacts(1)) == 2 and len(service.runtime.artifacts(2)) == 1
+        assert sorted(a['version'] for a in service.runtime.artifacts(1)) == [1, 2]
+        assert [a['version'] for a in service.runtime.artifacts(2)] == [1]
+        assert c.post(f'/runtime/tasks/1/artifacts/{artifact}/revise',json=data).status_code == 202
+        c.portal.call(service.wait, 1)
+        assert sorted(a['version'] for a in service.runtime.artifacts(1)) == [1, 2, 3]
 
 
 def test_text_in_place_and_follow_up(tmp_path):
