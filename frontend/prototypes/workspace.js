@@ -357,6 +357,7 @@ function renderHandoffCard(parent, item) {
   if (item.status === 'draft') {
     const actions = element(card, 'div', '', 'button-row');
     button(actions, '确认交给工作区', () => changeHandoff(item, 'confirmed'), 'primary');
+    button(actions, '修改摘要', () => editHandoff(card, item), 'secondary');
     button(actions, '继续讨论', () => changeHandoff(item, 'declined'), 'secondary');
   } else if (item.status === 'confirmed') {
     element(card, 'p', '摘要已确认。选择一个已有工作任务后，交接才会进入工作区。确认交接不会代替任务授权。', 'handoff-note');
@@ -372,6 +373,29 @@ function renderHandoffCard(parent, item) {
   }
   return card;
 }
+function editHandoff(card, item) {
+  if (card.querySelector('.handoff-editor')) return;
+  const form = element(card, 'form', '', 'handoff-editor');
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = [...form.querySelectorAll('input, textarea')].map(field => field.value.trim());
+    changeHandoff(item, 'draft', {goal: values[0], confirmed_requirements: values[1] ? values[1].split('\n').filter(Boolean) : [],
+      open_questions: values[2] ? values[2].split('\n').filter(Boolean) : [], excluded_content: item.excluded_content || [],
+      context_refs: item.context_refs || []});
+  });
+  const fields = [['目标', item.goal, 'input'], ['已确认要求（每行一条）', (item.confirmed_requirements || []).join('\n'), 'textarea'],
+                  ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea']];
+  for (const [label, value, tag] of fields) {
+    const labelNode = element(form, 'label', '', 'handoff-edit-field');
+    element(labelNode, 'span', label);
+    const field = document.createElement(tag); field.value = value; field.required = label === '目标'; field.rows = tag === 'textarea' ? 3 : undefined;
+    labelNode.append(field);
+  }
+  const actions = element(form, 'div', '', 'button-row');
+  button(actions, '保存修改', () => {}, 'primary').type = 'submit';
+  button(actions, '取消', () => form.remove(), 'secondary').type = 'button';
+}
+
 async function linkHandoff(item, taskId) {
   if (!live || busy) return;
   try {
@@ -386,10 +410,10 @@ async function linkHandoff(item, taskId) {
     render();
   } catch (error) { $('#notice').textContent = error.message || '关联状态暂时没有保存，请重试。'; }
 }
-async function changeHandoff(item, status) {
+async function changeHandoff(item, status, changes = null) {
   if (!live || busy) return;
   try {
-    const response = await fetch(`/daily-chat/handoffs/${item.id}`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({status})});
+    const response = await fetch(`/daily-chat/handoffs/${item.id}`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify(changes ? {status, revision:item.updated_at, ...changes} : {status, revision:item.updated_at})});
     if (!response.ok) throw Error();
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
