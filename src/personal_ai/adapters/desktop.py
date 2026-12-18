@@ -25,10 +25,11 @@ _TITLES = {
 
 
 class DesktopNotifications:
-    def __init__(self, state, port, *, enabled=True):
+    def __init__(self, state, port, *, enabled=True, ui_url_file=None):
         self.state = state
         self.port = port
         self.enabled = enabled
+        self.ui_url_file = Path(ui_url_file) if ui_url_file else None
         self.jobs = set()
         self.proactive_jobs = set()
 
@@ -88,10 +89,14 @@ class DesktopNotifications:
 
     async def _send(self, number, title, command):
         process = None
-        startup = asyncio.create_task(asyncio.create_subprocess_exec(
+        worker_args = [
             '/usr/bin/python3', str(Path(__file__).with_name('desktop_worker.py')), title, str(number),
             sys.executable, str(self.state), str(self.port), command,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        ]
+        if self.ui_url_file:
+            worker_args.append(str(self.ui_url_file))
+        startup = asyncio.create_task(asyncio.create_subprocess_exec(
+            *worker_args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         ))
         try:
             try:

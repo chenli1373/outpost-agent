@@ -123,6 +123,8 @@ def main(root, argv=(), *, development=False):
                     print(banner, flush=True)
             else:
                 service_flags = ['--persona-file', str(root / 'persona.json')]
+            if args.desktop:
+                service_flags.extend(('--desktop-ui-url-file', str(state / 'desktop-url')))
             model_config = root / 'models.json'
             if model_config.exists() or model_config.is_symlink():
                 service_flags.extend(('--model-config', str(model_config)))
@@ -145,6 +147,9 @@ def main(root, argv=(), *, development=False):
                     print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)
                     server.serve_forever()
                 return
+            desktop_url_file = state / 'desktop-url'
+            desktop_url_file.write_text(url + '\n', encoding='utf-8')
+            desktop_url_file.chmod(0o600)
             preview_thread = threading.Thread(target=server.serve_forever, name='outpost-preview', daemon=True)
             preview_thread.start()
             profile = Path(mkdtemp(prefix='outpost-firefox-'))
@@ -156,6 +161,7 @@ def main(root, argv=(), *, development=False):
             finally:
                 server.shutdown()
                 preview_thread.join(timeout=5)
+                desktop_url_file.unlink(missing_ok=True)
                 shutil.rmtree(profile, ignore_errors=True)
             return
         cli_main([*options, 'runtime-chat', *chat_options])

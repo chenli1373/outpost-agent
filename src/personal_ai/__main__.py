@@ -56,6 +56,7 @@ def main(argv=None):
     serve.add_argument('--inbox', type=Path, required=True)
     serve.add_argument('--weekly-inbox', type=Path)
     serve.add_argument('--quiet-desktop', action='store_true', help='关闭本地桌面通知')
+    serve.add_argument('--desktop-ui-url-file', type=Path, help=argparse.SUPPRESS)
     serve.add_argument('--launcher-fds', type=int, nargs=2, help=argparse.SUPPRESS)
     serve.add_argument('--work-rules-root', type=Path, help=argparse.SUPPRESS)
     serve.add_argument('--skill-install-root', type=Path, help='共享外部 Skill 安装目录')
@@ -635,7 +636,8 @@ def main(argv=None):
                          project_archive_root=output_root, persona_file=args.persona_file,
                          skill_install_root=args.skill_install_root or os.environ.get('PERSONAL_AI_SKILL_INSTALL_ROOT')
                          or Path.home() / '.personal-ai' / 'skills',
-                         desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop))
+                         desktop_notifications=DesktopNotifications(state, args.port, enabled=not args.quiet_desktop,
+                                                               ui_url_file=args.desktop_ui_url_file))
         if runner is None:
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
                   file=sys.stderr)

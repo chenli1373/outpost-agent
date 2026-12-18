@@ -94,15 +94,31 @@ def show_corner_card(title, body, open_item, timeout):
 def main():
     from gi.repository import Gio, GLib
 
-    title, number, python, state, port, command = sys.argv[1:]
+    title, number, python, state, port, command, *url_file = sys.argv[1:]
+    ui_url_file = Path(url_file[0]) if url_file and url_file[0] else None
     item = '建议' if command == 'discovery-show' else '会话' if command == 'daily-chat' else '任务'
     if command == 'schedule-notice':
         item = '计划'
     terminal = None if command == 'schedule-notice' else shutil.which('gnome-terminal')
+    firefox = shutil.which('firefox') if ui_url_file else None
     proactive = command == 'proactive-chat-open'
     detail = '' if proactive else f'{item} #{number}'
 
     def open_item():
+        if firefox and ui_url_file:
+            try:
+                base = ui_url_file.read_text(encoding='utf-8').strip()
+            except OSError:
+                base = ''
+            if base and command in {'runtime-show', 'runtime-chat', 'discovery-show'}:
+                path, separator, fragment = base.partition('#')
+                query_separator = '&' if '?' in path else '?'
+                target = f'{path}{query_separator}task={number}' + (f'#{fragment}' if separator else '')
+                subprocess.Popen([firefox, '--new-window', target],
+                                 start_new_session=True)
+                return
+        if not terminal:
+            return
         arguments = ['runtime-chat', '--workspace-chat', '--resume', f'proactive-chat:{number}'] if proactive else [command, number]
         subprocess.Popen([
             terminal, '--', 'bash', '-c', '"$@"\nread -r -p "按回车关闭"', 'personal-ai',
@@ -112,7 +128,7 @@ def main():
 
     if os.getenv('XDG_SESSION_TYPE') == 'x11' and os.getenv('DISPLAY'):
         try:
-            if show_corner_card(title, detail, open_item if terminal else None,
+            if show_corner_card(title, detail, open_item if (terminal or firefox) else None,
                                 6 if title == '任务已完成' else 10):
                 return
         except (ImportError, ValueError):
@@ -125,7 +141,7 @@ def main():
     )
     loop = GLib.MainLoop()
     capabilities = proxy.call_sync('GetCapabilities', None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
-    actions = ['default', f'查看{item}'] if terminal and 'actions' in capabilities else []
+    actions = ['default', f'查看{item}'] if (terminal or firefox) and 'actions' in capabilities else []
     withdraw = False
 
     def close_from_worker():

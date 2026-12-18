@@ -2,6 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const live = document.documentElement.dataset.live === 'true' && location.hostname === '127.0.0.1';
 const key = location.hash.slice(1);
+const initialTask = new URLSearchParams(location.search).get('task');
 const editor = $('textarea');
 const feed = $('.main-content');
 const thread = $('.conversation');
@@ -847,7 +848,7 @@ if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
   $('#delegate').title = '作为独立文字任务执行，不带聊天记录或附件';
-  sync().finally(()=>pollActivity());
+  sync().finally(async()=>{ await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
 }
 

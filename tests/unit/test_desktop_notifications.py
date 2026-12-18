@@ -292,3 +292,36 @@ def test_startup_withdrawal_reaps_a_real_child_process(monkeypatch):
                     child.kill()
                 await child.wait()
     asyncio.run(check())
+
+
+def test_x11_worker_opens_desktop_workbench_task(monkeypatch, tmp_path):
+    import sys
+    from personal_ai.adapters import desktop_worker
+    from types import SimpleNamespace
+
+    cards = []
+    launched = []
+    url_file = tmp_path / 'desktop-url'
+    url_file.write_text('http://127.0.0.1:4567/#secret\n')
+
+    def show_card(title, body, open_item, timeout):
+        cards.append((title, body, timeout))
+        open_item()
+        return True
+
+    monkeypatch.setenv('XDG_SESSION_TYPE', 'x11')
+    monkeypatch.setenv('DISPLAY', ':99')
+    monkeypatch.setitem(sys.modules, 'gi.repository', SimpleNamespace(Gio=object(), GLib=object()))
+    monkeypatch.setattr(sys, 'argv', [
+        'worker', '任务已完成', '19', '/python', '/state', '8765', 'runtime-show', str(url_file),
+    ])
+    monkeypatch.setattr(desktop_worker, 'show_corner_card', show_card)
+    monkeypatch.setattr(desktop_worker.shutil, 'which', lambda name: '/usr/bin/firefox' if name == 'firefox' else None)
+    monkeypatch.setattr(desktop_worker.subprocess, 'Popen', lambda command, **kwargs: launched.append(command))
+
+    desktop_worker.main()
+
+    assert cards == [('任务已完成', '任务 #19', 6)]
+    assert launched == [[
+        '/usr/bin/firefox', '--new-window', 'http://127.0.0.1:4567/?task=19#secret',
+    ]]
