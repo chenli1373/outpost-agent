@@ -736,6 +736,31 @@ async function sync(text, target, sentImages=[]) {
     }
   }
 }
+async function submitWorkTask(text) {
+  busy = true;
+  editor.readOnly = $('#sendButton').disabled = $('#delegate').disabled = true;
+  $('#notice').textContent = '正在提交工作任务…';
+  try {
+    const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'text/plain'}, body:text});
+    if (!response.ok) {
+      let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+    }
+    const task = await response.json();
+    editor.value = '';
+    $('#notice').textContent = `已创建工作任务 #${task.id}，可以在工作任务中查看进度。`;
+    await pollActivity();
+    show('工作总览', false);
+  } catch (error) {
+    editor.value = text;
+    $('#notice').textContent = error.message || '工作任务提交失败，原要求已保留。';
+  } finally {
+    busy = editor.readOnly = false;
+    $('#sendButton').disabled = $('#delegate').disabled = !stamp || attachments.length > 0;
+    render();
+  }
+}
+
 async function submitMaterialTask(text, sentImages) {
   busy = true;
   editor.readOnly = $('#sendButton').disabled = $('#delegate').disabled = true;
@@ -766,6 +791,10 @@ async function submitMaterialTask(text, sentImages) {
 function send() {
   const text = editor.value.trim();
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
+  if (live && area === 'work' && !attachments.length) {
+    submitWorkTask(text);
+    return;
+  }
   const sentImages = attachments.splice(0).map(item => ({...item}));
   const imageCount = sentImages.filter(item => item.kind === 'image').length;
   const referenceCount = sentImages.filter(item => item.kind === 'file').length;
