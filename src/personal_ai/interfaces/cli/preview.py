@@ -161,6 +161,8 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
         def do_GET(self):
             if self.headers.get('Host') != host:
                 return self.send_error(403)
+            if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
             if self.path.startswith('/artifact-file/'):
                 if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                     return self.send_error(403)
@@ -214,17 +216,34 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.send_error(404)
 
         def do_POST(self):
-            allowed = ('/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            allowed = ('/runtime/work-hub/dialogue', '/runtime/work-hub/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs')
             handoff_match = re.fullmatch(r'/daily-chat/handoffs/([1-9][0-9]*)(/link)?', self.path)
-            if ((self.path not in allowed and not handoff_match)
+            start = re.fullmatch(r'/runtime/work-hub/[1-9][0-9]{0,18}/start', self.path)
+            if ((self.path not in allowed and not handoff_match and not start)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if self.path.startswith('/runtime/work-hub/'):
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        return self.send_error(400)
+                    self.chat(payload)
+                except ValueError:
+                    return self.send_error(400)
+                return
             if self.path == '/daily-chat/handoffs' or handoff_match:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
                     payload = json.loads(self.rfile.read(size))
                     if handoff_match:
                         handoff_id, suffix = handoff_match.groups()
@@ -457,6 +476,11 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 return self.reply(b'{}', status=409)
             try:
                 if data is not None:
+                    if self.path.startswith('/runtime/work-hub/'):
+                        result = call(self.path, 'POST', data)
+                        if self.path.endswith('/start'):
+                            result = {'task_id': result['task_id']}
+                        return self.reply(json.dumps(result).encode())
                     active = owner()
                     last = call('/daily-chat?limit=1')['messages']
                     if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":

@@ -3,6 +3,7 @@
  * Linux UI smoke test without Playwright.
  * Uses Firefox's built-in WebDriver BiDi and Node's built-in WebSocket.
  */
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -149,12 +150,14 @@ async function offlineSmoke(browser) {
   console.log('offline UI smoke passed');
 }
 async function liveSmoke(browser) {
-  const child = spawn('./outpost.sh', ['--preview', '--max-model-calls', '1'], { cwd: root, env: { ...process.env, OUTPOST_LAUNCH_MODE: 'dev' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const launcher = process.env.OUTPOST_SMOKE_LAUNCHER || (existsSync(join(root, 'outpost-dev.sh')) ? './outpost-dev.sh' : './outpost.sh');
+  const child = spawn(launcher, ['--preview', '--max-model-calls', '1'], { cwd: root, env: { ...process.env, OUTPOST_LAUNCH_MODE: 'dev' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let url = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', data => { const found = data.match(/https?:\/\/127\.0\.0\.1:\d+\/#[^\s]+/); if (found) url = found[0]; });
   try {
     await waitFor(() => url, 'Outpost 预览地址', 30_000);
+    await resize(browser,1200);
     await navigate(browser, url);
     const connected = () => text(browser,'#connectionStatus').then(value=>value==='已连接');
     await waitFor(connected,'工作台连接');
@@ -163,6 +166,17 @@ async function liveSmoke(browser) {
     const response = await fetch(url.replace(/#.*$/, '') + 'chat');
     if (response.status !== 403) throw new Error(`无口令请求应被拒绝，得到 ${response.status}`);
     await fill(browser,'textarea','未发送的草稿');
+    await click(browser,'nav .area-item:nth-child(2)');
+    await assertPage(browser,`document.querySelector('h1').textContent==='工作总会话' && !document.querySelector('textarea').value`, '工作区混入日常草稿');
+    await fill(browser,'textarea','当前工作有哪些？');
+    await click(browser,'#sendButton');
+    await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('找到 0 项工作')), '工作总览');
+    await fill(browser,'textarea','帮我写一份社区读书会邀请，限三十字，不调用工具，直接回复。');
+    await click(browser,'#sendButton');
+    await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('确认新建工作')), '提交前确认');
+    await screenshot(browser,'hub-firefox.png');
+    await click(browser,'nav .area-item:first-child');
+    await assertPage(browser,`document.querySelector('textarea').value==='未发送的草稿' && !document.querySelector('.conversation').textContent.includes('读书会')`, '切回日常聊天时工作消息串入');
     // Simulate transport loss locally. Never forward a write during this test.
     await browser.bidi.evaluate(browser.context, `(() => {
       const read = window.fetch.bind(window);
