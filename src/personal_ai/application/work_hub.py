@@ -172,4 +172,4 @@ def inline_prompt(text, previous=None):
     if follow:
         content.update(上一稿=previous['draft'], 本次修改=text)
     return original, ('仅在当前对话内回答或修改文字，保留原始要求中的字数、格式和范围限制。只输出答复正文。'
-                      '没有工具，不得声称已执行外部操作。\n' + json.dumps(content, ensure_ascii=False))
+                      '未提供的时间、地点、人物和数字请省略，不自行补全。没有工具，不得声称已执行外部操作。\n' + json.dumps(content, ensure_ascii=False))
