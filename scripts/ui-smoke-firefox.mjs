@@ -185,6 +185,11 @@ async function liveSmoke(browser) {
     await click(browser,'#sendButton');
     await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('确认新建工作')), '提交前确认');
     await screenshot(browser,'hub-firefox.png');
+    await fill(browser,'textarea','工作区草稿');
+    await click(browser,'#sessions .quiet-button');
+    await assertPage(browser,`!document.querySelector('textarea').value && !document.querySelector('.message.user')`, '新工作对话混入原稿');
+    await click(browser,'#sessions .project-row:nth-child(2)');
+    await assertPage(browser,`document.querySelector('textarea').value==='工作区草稿' && !document.querySelector('.conversation .primary') && document.querySelector('.message.user')`, '工作对话未恢复或旧确认重新生效');
     await click(browser,'nav .area-item:first-child');
     await assertPage(browser,`document.querySelector('textarea').value==='未发送的草稿' && !document.querySelector('.conversation').textContent.includes('读书会')`, '切回日常聊天时工作消息串入');
     // Simulate transport loss locally. Never forward a write during this test.

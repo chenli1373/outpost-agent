@@ -66,7 +66,13 @@ const sessions = live ? [{id:0,title:'日常对话', work:false, messages:[]}] :
   {title:'下周安排', work:true, messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
   {title:'日常聊天', work:false, messages:[]}
 ];
-const hub = {id:'work',title:'工作总会话',work:true,messages:[]};
+const workThreads = [];
+function newThread() {
+  const thread = {id:`work-${workThreads.length+1}`, title:'工作总会话', work:true, messages:[]};
+  workThreads.unshift(thread);
+  return thread;
+}
+let hub = newThread();
 let current = sessions[0];
 let dailySession = current;
 let decision = '';
@@ -252,18 +258,21 @@ function navigate() {
     if (name === '待我处理' && ((!live && !decision) || (live && (livePendingCount || navigationSummary.work_tasks.pending_approval)))) element(item, 'span', live ? String(livePendingCount || navigationSummary.work_tasks.pending_approval) : '1', 'badge');
     if (name === '主动消息' && live && proactiveUnread) element(item, 'span', '新', 'badge');
   }
-  const visible = sessions.filter(session => nextSessionArea(session) === area);
-  $('#sessionTitle').hidden = live && area === 'work';
+  const work = live && area === 'work';
+  const visible = work ? workThreads : sessions.filter(session => nextSessionArea(session) === area);
+  $('#sessionTitle').textContent = work ? '本窗口的工作对话' : '最近会话';
   const more = visible.length > 5 ? element($('#sessions'),'details') : null;
   if (more) element(more,'summary','查看全部会话');
   for (const [index, session] of visible.entries()) {
-    const item = button(index >= 5 ? more : $('#sessions'), session.title, () => switchSession(session), 'project-row');
-    item.title = session.title;
+    const label = work ? session.messages.find(m=>m.role==='user')?.content || '新工作对话' : session.title;
+    const item = button(index >= 5 ? more : $('#sessions'), label, () => switchSession(session), 'project-row');
+    item.title = label;
     item.setAttribute('aria-current', String(session === current));
   }
   if (more) $('#sessions').append(more);
   if (area === 'daily' && live) button($('#sessions'), '＋ 新建日常聊天', () => switchSession({id:0, title:'日常对话'})).disabled = busy;
 
+  if (work) button($('#sessions'),'＋ 新建工作对话',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
   if (!live && area === 'work') button($('#sessions'), '＋ 新建工作会话', () => {
     sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
     switchSession(sessions.at(-1));
@@ -276,6 +285,19 @@ function nextSessionArea(session) {
 }
 
 function switchSession(session) {
+  if (live && area === 'work' && (!session || session.work)) {
+    if (busy || attachmentBusy || session===hub) return;
+    if (!session && !hub.messages.length && !editor.value && !attachments.length) {editor.focus(); return;}
+    Object.assign(hub,{draft:editor.value,scroll:feed.scrollTop,attachments});
+    for (const message of hub.messages) if (message.plan) message.plan.closed=true;
+    hub = current = session || newThread();
+    editor.value = hub.draft || '';
+    attachments = hub.attachments || [];
+    $('#notice').textContent = '各段对话共用当前工作。对话只在本窗口保留。';
+    show('',false); renderAttachments(); render();
+    feed.scrollTop = hub.scroll ?? feed.scrollHeight;
+    editor.focus(); return;
+  }
   if (live && area === 'work') { setArea('daily'); if (area !== 'daily') return; }
   current.scroll = feed.scrollTop;
   current.draft = editor.value;
@@ -723,6 +745,7 @@ document.onkeydown = event=>{
 };
 let stamp = '';
 const drafts = new Map();
+const dailyPositions = new Map();
 const activeTaskStatuses = new Set(['running', 'pending', 'scheduled', 'paused', 'blocked']);
 function desktopCloseWarning(event) {
   if (!desktop || !lastActivityTasks.some(task => activeTaskStatuses.has(task.status))) return;
@@ -764,8 +787,12 @@ async function sync(text, target, sentImages=[]) {
     const data = await response.json();
     const previous = current.id;
     if (previous !== data.owner && (previous || target)) {
-      drafts.set(previous,editor.value);
-      editor.value = drafts.get(data.owner) || '';
+      drafts.set(previous,{text:editor.value,attachments});
+      dailyPositions.set(previous,feed.scrollTop);
+      const saved = drafts.get(data.owner);
+      editor.value = saved?.text || '';
+      attachments = saved?.attachments || [];
+      renderAttachments();
     }
     if (text && sentImages.length) {
       const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
@@ -807,7 +834,8 @@ async function sync(text, target, sentImages=[]) {
     render();
     if (target) show('');
     else if (opened) show(opened,false);
-    if (follow) {
+    if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
+    else if (follow) {
       if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
       else feed.scrollTop = feed.scrollHeight;
     }
