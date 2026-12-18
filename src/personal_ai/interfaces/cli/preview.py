@@ -193,7 +193,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 name = Path(str(payload.get('name', ''))).name
                 mime = str(payload.get('mime_type') or 'application/octet-stream')
                 encoded = payload.get('data')
-                if not name or name in {'.env', '.git-credentials', '.netrc'} or name.startswith('.env.') or not isinstance(encoded, str):
+                if not name or name in {'.', '..', '.env', '.git-credentials', '.netrc'} or name.startswith('.env.') or not isinstance(encoded, str):
                     raise ValueError
                 data = base64.b64decode(encoded, validate=True)
                 if not 1 <= len(data) <= 64 * 1024 * 1024:
@@ -204,7 +204,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 path.write_bytes(data)
                 path.chmod(0o600)
                 self.reply(json.dumps({'path': str(path), 'name': name, 'mime_type': mime}).encode())
-            except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
+            except (OSError, ValueError, KeyError, binascii.Error, json.JSONDecodeError):
                 self.send_error(400, '文件格式或内容无效')
 
         def store_clipboard_image(self, raw):
