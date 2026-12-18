@@ -61,7 +61,7 @@
     .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
     .connection-status { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 0 9px; border-radius: 999px; color: var(--muted); font-size: 12px; white-space: nowrap; }
     .connection-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex: 0 0 auto; }
-    .connection-status.connecting::before { background: var(--amber); }
+    .connection-status.stale::before, .connection-status.connecting::before { background: var(--amber); }
     .connection-status.offline { color: var(--red); background: var(--red-soft); }
     .connection-status.offline::before { background: var(--red); }
     .connection-status.connecting { color: var(--amber); background: var(--amber-soft); }
@@ -301,9 +301,6 @@
     .state-card.error strong { color: var(--red); }
     .state-card .button-row { margin-top: 12px; }
     .state-card.empty { background: var(--surface); }
-    .connection-card { margin: 0 auto 10px; width: min(680px, 100%); padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--muted); }
-    .connection-card strong { color: var(--text); }
-    .connection-card .button-row { margin-top: 8px; }
     #empty {padding:12vh 0;text-align:center;color:var(--muted)}
     #empty h2 {font-size:26px;color:var(--text);margin-bottom:12px}
     #empty svg {margin-bottom:20px;color:var(--blue)}
@@ -329,6 +326,10 @@
       .topbar-actions {gap:0}
       .brand-mark,.wide {display:none}
       .brand {gap:4px;flex-wrap:wrap}
+      .connection-status {padding:0 4px;gap:4px}
+      #connectionRetry {white-space:nowrap}
+      .topbar:has(#connectionRetry:not([hidden])) #connectionStatus {display:none}
+      @media(max-width:440px){.brand #mode {display:none}}
       .quiet-button,.icon-button {padding:0 7px}
       .main-header {padding-top:12px}
       .message {gap:6px;margin:12px 0}
@@ -349,7 +350,7 @@
     <button class="quiet-button" id="menu" aria-label="工作空间导航" aria-expanded="false">☰</button>
     <div class="brand"><div class="brand-mark">O</div><strong>Outpost</strong><span id="mode"></span></div>
     <div class="topbar-actions">
-      <span id="connectionStatus" class="connection-status" role="status" aria-live="polite">已连接</span>
+      <span id="connectionStatus" class="connection-status" role="status" hidden>正在连接…</span>
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
       <button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
       <select class="theme-button icon-button" aria-label="外观" id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>

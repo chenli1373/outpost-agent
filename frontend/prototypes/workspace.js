@@ -81,25 +81,17 @@ function setConnectionState(state) {
   connectionState = state;
   const status = $('#connectionStatus');
   const retry = $('#connectionRetry');
-  if (!status || !retry) return;
-  status.className = `connection-status ${state === 'connected' ? '' : state}`.trim();
-  status.textContent = state === 'connected' ? '已连接' : state === 'connecting' ? '正在连接…' : '暂时断开';
-  retry.hidden = state !== 'offline';
-  retry.disabled = state === 'connecting' || busy;
+  status.hidden = !live;
+  status.className = `connection-status ${state}`;
+  status.textContent = {connected:'已连接', connecting:'正在连接…', offline:'暂时断开', stale:'待核对'}[state];
+  retry.hidden = state !== 'offline' && state !== 'stale';
+  retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
 }
-function showConnectionCard() {
-  const existing = $('.connection-card');
-  if (existing) return;
-  const card = document.createElement('div');
-  card.className = 'connection-card';
-  element(card, 'strong', '暂时无法连接本地服务');
-  element(card, 'p', '你刚才输入的内容已经保留。连接恢复后可以重新读取，避免重复发送。');
-  const actions = element(card, 'div', '', 'button-row');
-  button(actions, '重新连接', () => sync(), 'secondary');
-  thread.before(card);
-}
-function clearConnectionCard() {
-  $('.connection-card')?.remove();
+function requireRefresh(stale, message) {
+  stamp = '';
+  $('#delegate').disabled = $('#sendButton').disabled = true;
+  setConnectionState(stale ? 'stale' : 'offline');
+  $('#notice').textContent = message;
 }
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
@@ -132,7 +124,7 @@ function switchSession(session) {
   current.scroll = feed.scrollTop;
   current.draft = editor.value;
   if (live) {
-    if (!busy && current.id !== session.id) sync(null, session.id || 'new');
+    if (!busy && stamp && current.id !== session.id) sync(null, session.id || 'new');
     return;
   }
   current = session;
@@ -234,7 +226,7 @@ function render() {
     const empty = element(thread,'div');
     empty.id = 'empty';
     element(empty,'h2','今天想聊什么？');
-    element(empty,'p',live ? '直接提问，回复会保留在本轮开发会话。' : '试着输入一句话，或在左侧切换会话。');
+    element(empty,'p',live ? '直接提问，或写下任务要求，交给后台处理。' : '试着输入一句话，或在左侧切换会话。');
   }
   for (const message of current.messages) {
     const user = message.role === 'user';
@@ -277,7 +269,7 @@ function show(name,focus=true) {
   if (name === '对话详情') {
     element(panel,'p',model || '模型信息待核实');
     element(panel,'p',`会话记录 ${current.messages.length} 条`);
-    element(panel,'p','本轮使用独立开发目录。关闭网页不会停止本机服务。');
+    element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
     if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
@@ -404,8 +396,8 @@ const drafts = new Map();
 async function sync(text, target) {
   if (busy) return;
   busy = true;
-  setConnectionState('connecting');
-  clearConnectionCard();
+  if (!stamp) setConnectionState('connecting');
+  let stale = false;
   $('#delegate').disabled = $('#sendButton').disabled = true;
   if (target) editor.readOnly = true;
   $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
@@ -413,10 +405,11 @@ async function sync(text, target) {
     const response = await fetch(target ? '/switch' : '/chat', {
       method:target || text ? 'POST' : 'GET',headers:{'X-Preview':key,'X-Session':stamp},body:target || text
     });
+    stale = response.status === 409;
     if (!response.ok) throw Error();
     const data = await response.json();
     const previous = current.id;
-    if (previous !== data.owner && !(text && !previous)) {
+    if (previous !== data.owner && (previous || target)) {
       drafts.set(previous,editor.value);
       editor.value = drafts.get(data.owner) || '';
     }
@@ -440,14 +433,11 @@ async function sync(text, target) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
       editor.value = [text,editor.value].filter(Boolean).join('\n');
     }
-    setConnectionState('offline');
-    showConnectionCard();
-    $('#notice').textContent = '会话状态待核实。输入已保留，请重新连接后再继续。';
+    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
   } finally {
     busy = false;
     editor.readOnly = false;
     $('#delegate').disabled = $('#sendButton').disabled = !stamp;
-    $('#connectionRetry').disabled = false;
     const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     render();
     if (target) show('');
@@ -617,7 +607,8 @@ function activityFingerprintOf(data) {
   });
 }
 async function pollActivity() {
-  if (!live || busy) return;
+  if (!live || busy || !stamp) return;
+  const previousStamp = stamp;
   try {
     const data = await readActivity('');
     lastActivityTasks = data.tasks || [];
@@ -641,7 +632,14 @@ async function pollActivity() {
       livePendingCount = pending;
       navigate();
     }
-  } catch { /* 页面仍可使用，下一轮继续核对 */ }
+  } catch {
+    if (busy || previousStamp !== stamp) return;
+    try {
+      const check = await fetch('/chat',{headers:{'X-Preview':key},signal:AbortSignal.timeout(5000)});
+      if (check.ok || check.status === 409) return;
+    } catch { /* 两个独立读取均失败 */ }
+    if (!busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
+  }
 }
 async function activity(name) {
   const list = element(panel,'section');
@@ -861,8 +859,10 @@ async function delegate() {
   busy = true;
   editor.readOnly = $('#delegate').disabled = $('#sendButton').disabled = true;
   $('#notice').textContent = '正在交办…';
+  let stale = false;
   try {
     const response = await fetch('/task',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp},body:text});
+    stale = response.status === 409;
     if (response.status!==202) throw Error();
     const task = await response.json();
     editor.value = '';
@@ -870,8 +870,7 @@ async function delegate() {
     show('后台任务',false);
     detail({id:task.id,title:text.slice(0,100)});
   } catch {
-    stamp='';
-    $('#notice').textContent = '交办状态待核实，输入已保留。先查看后台任务，再从对话详情重新读取记录。';
+    requireRefresh(stale,'交办状态待核实。草稿已保留，请先查看后台任务，避免重复交办。');
   } finally {
     busy = editor.readOnly = false;
     $('#delegate').disabled = $('#sendButton').disabled = !stamp;
