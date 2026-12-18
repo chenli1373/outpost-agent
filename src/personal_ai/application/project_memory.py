@@ -9,6 +9,7 @@ from sqlite3 import OperationalError
 
 from ..persistence.database import StateConflict
 from ..personalization.retrieval import search_terms
+from ..personalization.profile import context_subject
 
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,10 @@ class ProjectMemory:
             else:
                 logger.warning('项目记忆读取失败，新任务使用空记忆快照')
             return []
+        if packet is not None:
+            query = packet.casefold()
+            rows = [row for row in rows if not (subject := context_subject(row['value'])[1])
+                    or subject.casefold() in query]
         if preferences_only or presentation_only:
             return [row for row in rows if row['kind'] in {'user', 'feedback', 'preference'}]
         if packet is None:

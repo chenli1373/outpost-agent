@@ -5414,7 +5414,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if selection:
                 raise StateConflict('请切换到“工作任务”后处理工作选择。')
             if request.draft_base is not None:
-                raise StateConflict('请切换到“工作任务”后处理工作稿件。')
+                raise StateConflict('未读取原稿。请切换到“工作任务”后再修改。')
             content = request.prompt
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
@@ -6717,11 +6717,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/learning/preferences')
     def learning_preferences():
-        from ...personalization.learning import pending
+        from ...personalization.learning import pending, repeated_feedback
         if not runtime_service or runtime_service.runtime.store.path != memory.store.path:
             return {'items': []}
         from ...rsi.engine import snapshot
-        return {'items': pending(memory), 'improvements': snapshot(memory.store, limit=3)['items']}
+        return {'items': pending(memory), 'improvements': repeated_feedback(memory.store) +
+                snapshot(memory.store, limit=3)['items']}
 
     @app.get('/memories')
     async def memories(inbox: Inbox, q: str = Query(default='', max_length=500),

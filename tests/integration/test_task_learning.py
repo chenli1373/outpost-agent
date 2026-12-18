@@ -181,6 +181,10 @@ def test_incremental_learning_requires_independent_accepted_sources(runtime):
     assert not memory.active_for('global') and not pending(memory)
     runtime.delete_interactive(task, session)
     assert not memory.active_for(scope)
+    new_task, _, new_artifact = completed(runtime)
+    learning.comment(new_task, new_artifact, "标题格式用短句")
+    runtime.accept_artifact(new_task, new_artifact)
+    assert not memory.active_for(scope)
 
 
 def test_choice_counterexample_blocks_stale_confirmation(runtime):
@@ -209,3 +213,32 @@ def test_declining_learning_cools_suggestions(runtime):
             item, = pending(memory)
             memory.dismiss_suggestion(item['id'])
     assert not pending(memory)
+
+
+def test_repeated_feedback_requires_distinct_visible_tasks_in_one_project(runtime):
+    from personal_ai.personalization.learning import repeated_feedback
+    from personal_ai.interfaces.cli.memory import manage_personal_memory
+    for project in ['甲', '乙', '甲']:
+        task, session, artifact = completed(runtime, project=project)
+        result = TaskLearning(runtime).comment(task, artifact, '每次都漏掉说明')
+        assert result['improvement']['route'] == 'check_evidence'
+        if task < 3:
+            assert not repeated_feedback(runtime.store)
+    item, = repeated_feedback(runtime.store)
+    messages = []
+    assert manage_personal_memory('最近有哪些做法值得改进？', lambda _: {'improvements': [item]}, None, messages.append)
+    assert '#1' in messages[0] and '#3' in messages[0] and '#2' not in messages[0]
+    runtime.delete_interactive(task, session)
+    assert not repeated_feedback(runtime.store)
+
+
+def test_project_preference_matches_recipient(runtime):
+    task, _, artifact = completed(runtime)
+    memory = Memory(runtime.store)
+    TaskLearning(runtime).prefer(memory, task, artifact, 'tone', '给小周写信时语气要正式')
+    runtime.store.set_auto('weekly', True)
+    memory.set_sharing('weekly', 'test', True)
+    args = ('weekly', runtime.task(task)['project_digest'], 'test')
+    context = ProjectMemory(memory).context
+    assert context(*args, '给小周写信') and not context(*args, '给小王写信')
+    assert context(*args, None)

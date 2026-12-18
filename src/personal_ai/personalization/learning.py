@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS learned_preferences (
     setting TEXT NOT NULL, evidence TEXT NOT NULL, decided INTEGER, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS learned_slot ON learned_preferences(scope,slot,memory_id);
+CREATE TRIGGER IF NOT EXISTS forget_feedback_source AFTER DELETE ON feedback_evidence BEGIN
+    UPDATE learned_preferences SET reason='source_removed', evidence='[]'
+        WHERE scope=OLD.scope AND slot=OLD.slot AND OLD.note IN (SELECT value FROM json_each(evidence));
+END;
 CREATE TRIGGER IF NOT EXISTS feedback_accepted AFTER UPDATE OF status ON runtime_artifacts
 WHEN NEW.status='accepted' AND OLD.status!='accepted' BEGIN
     UPDATE feedback_evidence SET pending=1 WHERE note IN
@@ -38,7 +42,7 @@ def digest(value):
 
 
 def record(db, scope, note, text, choices):
-    kind = feedback_kind(text)
+    kind = feedback_kind(text, choice=bool(choices))
     if choices:
         if (any(not x.strip() or len(x) > 240 for x in choices) or len(set(choices)) != len(choices)
                 or len(choices) < 2 or text not in choices):
@@ -46,16 +50,14 @@ def record(db, scope, note, text, choices):
         for item in choices:
             ensure_memory_safe('choice', item)
     slot, value = practice_key(text)
-    if choices and kind == 'task':
-        kind = 'preference' if feedback_kind('我偏好' + text) == 'preference' else 'task'
-    group = slot or (json.dumps(sorted(choices), ensure_ascii=False) if choices else value)
+    group = json.dumps(sorted(choices), ensure_ascii=False) if choices else slot or value
     db.execute('''INSERT INTO feedback_evidence(note,scope,slot,setting,kind,choices,recorded)
         VALUES (?,?,?,?,?,?,?) ON CONFLICT(note) DO NOTHING''',
         (note, scope, digest(group), digest(value), kind, json.dumps(choices), int(time.time())))
     saved = db.execute('SELECT kind,choices FROM feedback_evidence WHERE note=?', (note,)).fetchone()
     if json.loads(saved['choices']) != list(choices):
         raise StateConflict('这条意见已记录，原来的选项不同。')
-    return decision(f'note:{note}', saved['kind'])
+    return decision(f'note:{note}', saved['kind'] if scope or saved['kind'] != 'preference' else 'task')
 
 
 def sources(db, scope, slot):
@@ -74,12 +76,13 @@ def evidence(db, number):
 
 def valid(db, row):
     link = evidence(db, row['id'])
-    if not link or link['scope'] != row['scope']:
+    if not link or link['scope'] != row['scope'] or link['reason'] == 'source_removed':
         return False
     current = sources(db, link['scope'], link['slot'])
     if row['status'] == 'candidate' and any(x['setting'] != link['setting'] for x in current):
         return False
-    return set(json.loads(link['evidence'])).issubset({x['note'] for x in current if x['setting'] == link['setting']})
+    required = set(json.loads(link['evidence']))
+    return bool(required) and required.issubset({x['note'] for x in current if x['setting'] == link['setting']})
 
 
 def conflict(db, scope, text):
@@ -147,3 +150,28 @@ def pending(memory):
             if valid(db, row):
                 items.append(dict(id=row['id'], text=row['value'], expires_at=row['expires_at'], **origin(db, row)))
         return items
+
+
+def repeated_feedback(store, limit=3):
+    """只列可回查的独立工作。相同短评不证明故障，也不启动修订。"""
+    with store.session() as db:
+        db.execute('BEGIN')
+        exclude = ''
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='skill_package_candidates'").fetchone():
+            exclude = """
+            AND NOT EXISTS (SELECT 1 FROM skill_package_candidates c
+                WHERE json_extract(c.inputs,'$.origin.task_id')=t.id
+                AND json_extract(c.inputs,'$.origin.artifact_id')=a.id)
+            """
+        groups = db.execute('''SELECT min(t.id) first_task, max(t.id) last_task,
+                count(DISTINCT t.id) total, max(e.note) latest
+            FROM feedback_evidence e JOIN runtime_artifact_notes n ON n.id=e.note
+            JOIN runtime_artifacts a ON a.id=n.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
+            WHERE e.kind='investigate' AND e.scope!='' AND t.session_deleted_at IS NULL
+            AND t.session_archived=0 AND t.status='completed'
+            ''' + exclude + '''
+            GROUP BY e.scope,e.slot,e.setting HAVING count(DISTINCT t.id)>=2
+            ORDER BY latest DESC LIMIT ?''', (limit,)).fetchall()
+    return [dict(id=f"note:{row['latest']}", label='重复反馈', state='attention',
+                 message=f"同一项目的 {row['total']} 项工作收到相同意见。请核对任务 #{row['first_task']} 和 "
+                         f"#{row['last_task']} 的原稿与反馈，尚未自动修改。") for row in groups]

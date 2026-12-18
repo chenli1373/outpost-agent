@@ -37,6 +37,8 @@ def decision(origin, category, layer=None, *, exhausted=False, unchanged=False):
         route = 'wait'
     elif layer in ('harness', 'skill'):
         route = layer
+    elif category == 'investigate':
+        route = 'check_evidence'
     elif category == 'preference':
         route = 'memory'
     elif category in ('in_progress', 'execution_failure', 'candidate_failure', 'protocol_failure'):
@@ -46,12 +48,13 @@ def decision(origin, category, layer=None, *, exhausted=False, unchanged=False):
     return dict(origin=origin, route=route, category=category)
 
 
-def feedback_kind(text):
+def feedback_kind(text, *, choice=False):
     """短评只做分流，不从用户描述推定程序故障或授权修改。"""
     import re
     from ..domain.preference import one_off_feedback, practice_key
     text = text.strip().rstrip('。！!')
-    if one_off_feedback(text) or re.search(r'本稿|仅此|这一次|临时|这次|这回|这份|先不记', text):
+    if one_off_feedback(text) or (not re.search(r'以后|今后|长期|下次也', text) and
+                                  re.search(r'本稿|仅此|这一次|临时|这次|这回|这份|先不记', text)):
         return 'temporary'
     if re.search(r'反复|总是|每次都|又一次', text) and re.search(r'漏|错误|丢失|失败|重复|没按|忘了', text):
         return 'investigate'
@@ -59,7 +62,7 @@ def feedback_kind(text):
         return 'task'
     if re.fullmatch(r'(?:很好|挺好|不错|满意|可以了|没问题|谢谢|好评)', text):
         return 'accepted_feedback'
-    if practice_key(text)[0] or re.match(r'^(?:请)?(?:以后|今后|往后|记住|默认|我喜欢|我偏好|我习惯)', text):
+    if choice or practice_key(text)[0] or re.match(r'^(?:请)?(?:以后|今后|往后|记住|默认|我喜欢|我偏好|我习惯)', text):
         return 'preference'
     return 'task'
 

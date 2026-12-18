@@ -67,6 +67,8 @@ def format_memories(data):
                   'observation': f"观察批次 #{row['source_batch']}"}[row['source']]
         lines.append(f"\n#{row['id']} · {row['category']} · {state}{' · 已过期' if expired else ''}")
         lines.append(f"  {row['key']}：{row['value']}")
+        if row.get('tasks'):
+            source = '已接受的工作 ' + '、'.join(f'#{n}' for n in row['tasks'])
         lines.append(f'  来源：{source}')
         if row['expires_at'] is not None:
             lines.append('  有效至：' + datetime.fromtimestamp(row['expires_at'], timezone.utc).isoformat())
@@ -423,6 +425,16 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
     from .terminal import TERMINAL_CONTROLS
 
     from ...domain.work_events import event_request
+
+    if re.fullmatch(r'(?:帮我|请)?(?:看看|查看|说说)?(?:最近)?(?:有哪些做法值得改进|从反馈里学到了什么|改进建议|改进进展)[？?。]?', prompt.strip()):
+        report = call('/learning/preferences')
+        for item in report.get('items', []):
+            display(f"待确认 · {item['project']} · {item['text']}".translate(TERMINAL_CONTROLS))
+        for item in report.get('improvements', []):
+            display(f"{item['label']} · {item['message']}".translate(TERMINAL_CONTROLS))
+        if not report.get('items') and not report.get('improvements'):
+            display('暂时没有需要确认的建议或改进记录。')
+        return True
 
     if request := event_request(prompt):
         if request == 'patterns':

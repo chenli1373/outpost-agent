@@ -3796,7 +3796,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     target = f'{path}/artifacts/{parts[0]}'
                     try:
                         if command == '/prefer':
-                            print('保存到此成果所属的周报或研究项目。后续任务可按已有共享授权使用，删除会话不会删除偏好。')
+                            print('保存到这份成果所属的项目。后续任务可按已有共享授权使用，删除会话不会删除偏好。')
                             if composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() != 'y':
                                 continue
                             receipt = call_api(f'{target}/preference', method='POST', body={

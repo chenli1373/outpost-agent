@@ -648,3 +648,22 @@ def test_status_reads_generation_and_usage_from_the_same_snapshot(chat, monkeypa
     assert after['generation_status'] == 'idle'
     assert after['generations'][0]['status'] == 'interrupted'
     assert after['usage']['attempted_dispatches'] == 1
+
+
+def test_proactive_interests_rotate_without_mutating_preferences(chat):
+    from personal_ai.personalization.memory import Memory, MemoryValue
+    records = due(chat)
+    records.store.set_auto('/source', True, 'test', daily_limit=4)
+    memory = Memory(records.store)
+    number = memory.remember(MemoryValue(key='natural_interest', text='我喜欢观星', scope='global', kind='user'))
+    memory.set_sharing('daily-chat', 'test', True)
+    prompts = []
+    async def runner(prompt):
+        prompts.append(prompt)
+        return f'第{len(prompts)}次问候'
+    for _ in range(2):
+        asyncio.run(generate_proactive_chat(records, runner, model='test', budget=ContextBudget(20000,1000),
+                                            memory=memory, memory_model='test'))
+        chat[1][0] += timedelta(hours=2)
+    assert '我喜欢观星' in prompts[0] and '我喜欢观星' not in prompts[1]
+    assert memory.active_for('global')[0]['id'] == number
