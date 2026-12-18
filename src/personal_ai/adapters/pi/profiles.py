@@ -130,6 +130,32 @@ class ModelCatalog(BaseModel):
     default: Alias
     models: Annotated[dict[Alias, ModelProfile], Field(min_length=1)]
 
+    def with_launcher_overrides(self) -> Self:
+        """启动脚本自动发现的目录保留连接参数，允许环境变量更新模型 ID。"""
+        models = self.models.copy()
+        for alias, profile in self.models.items():
+            match = re.fullmatch(r'(relay(?:-messages)?)(?:-([2-9]|[1-9][0-9]+))?', alias)
+            if not match or profile.endpoint != match[1]:
+                continue
+            prefix = match[1].upper().replace('-', '_')
+            if profile.credential_env != f'{prefix}_API_KEY':
+                continue
+            variable = f'{prefix}_MODEL' + (f'_{match[2]}' if match[2] else '')
+            model_id = os.getenv(variable, '').strip()
+            if not model_id or model_id == profile.model:
+                continue
+            try:
+                models[alias] = ModelProfile.model_validate(profile.model_dump() | {'model': model_id})
+            except ValueError:
+                raise ValueError(f'请检查 {variable} 的模型 ID 和对应的推理设置') from None
+        default = os.getenv('PERSONAL_AI_DEFAULT_MODEL', '').strip() or self.default
+        if default not in models:
+            raise ValueError('PERSONAL_AI_DEFAULT_MODEL 须填写 models.json 中已有的模型别名')
+        try:
+            return ModelCatalog(default=default, models=models)
+        except ValueError:
+            raise ValueError('同一中转站的模型 ID 重复。请清空重复的模型变量，用 PERSONAL_AI_DEFAULT_MODEL 选择已有别名') from None
+
     @classmethod
     def from_environment(cls, discover_default=None) -> Self | None:
         models = {}

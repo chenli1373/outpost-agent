@@ -573,6 +573,11 @@ def main(argv=None):
                 model_catalog = ModelCatalog.model_validate_json(args.model_config.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 parser.error('模型配置无法读取或格式不正确，请核对 README 中的字段')
+            if args.launcher_fds:
+                try:
+                    model_catalog = model_catalog.with_launcher_overrides()
+                except ValueError as error:
+                    parser.error(str(error))
         if bool(args.provider) != bool(args.model) or (args.key_env and not args.model):
             parser.error('Specify both --provider and --model to run Pi')
         if not args.model_config and not args.model:

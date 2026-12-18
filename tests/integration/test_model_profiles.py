@@ -400,8 +400,12 @@ def test_basic_profile_keeps_legacy_fingerprint_and_effective_options_change_it(
                            protocol='openai-completions', credential_env='FIXTURE_API_KEY', model='fixture',
                            context_window=64000, max_output_tokens=2048)
     legacy = sha256(profile.model_dump_json(exclude_defaults=True).encode()).hexdigest()
-    assert profile.fingerprint == legacy
     definition = profile.pi_model()
+    # 当前模型声明了图片输入，能力变化应进入指纹。仅基础字段沿用原指纹。
+    assert definition['input'] == ['text', 'image']
+    assert profile.fingerprint != legacy
+    monkeypatch.setattr(ModelProfile, 'pi_model', lambda _: {k: v for k, v in definition.items() if k != 'input'})
+    assert profile.fingerprint == legacy
     monkeypatch.setattr(ModelProfile, 'pi_model', lambda _: definition | {
         'reasoning': True, 'compat': {'thinkingFormat': 'deepseek', 'supportsStore': False},
     })
@@ -861,3 +865,30 @@ def test_responses_thinking_control_reaches_real_pi_http_request(tmp_path, enabl
         assert 'reasoning' not in request
     else:
         assert request['reasoning']['effort'] == expected
+
+
+def test_launcher_relay_ids_override_file_without_rewriting_profiles(tmp_path, monkeypatch, empty_model_environment):
+    profile = dict(endpoint='relay', base_url='https://relay.example/v1', protocol='openai-responses',
+                   credential_env='RELAY_API_KEY', model='original', context_window=64000, max_output_tokens=4096)
+    catalog = ModelCatalog(default='relay-2', models={'relay': profile, 'relay-2': profile | {'model': 'backup'}})
+    monkeypatch.setenv('RELAY_MODEL', '   ')
+    assert catalog.with_launcher_overrides() == catalog
+    monkeypatch.setenv('RELAY_MODEL', 'new-id')
+    monkeypatch.setenv('PERSONAL_AI_DEFAULT_MODEL', 'relay')
+    effective = catalog.with_launcher_overrides()
+    assert effective.default == 'relay'
+    assert effective.models['relay'].model_dump() == catalog.models['relay'].model_dump() | {'model': 'new-id'}
+    assert effective.models['relay-2'] == catalog.models['relay-2']
+    assert catalog.models['relay'].model == 'original'
+    assert effective.models['relay'].fingerprint != catalog.models['relay'].fingerprint
+    runner = effective.runner(tmp_path, 'relay', workspace=tmp_path, require_credential=False)
+    provider = json.loads((runner.agent_dir / 'models.json').read_text())['providers']['personal-relay']
+    assert {item['id'] for item in provider['models']} == {'new-id', 'backup'}
+    monkeypatch.setenv('RELAY_MODEL_2', 'new-id')
+    with pytest.raises(ValueError, match='重复'):
+        catalog.with_launcher_overrides()
+    monkeypatch.setenv('RELAY_MODEL_2', 'other')
+    assert catalog.with_launcher_overrides().models['relay-2'].model == 'other'
+    monkeypatch.setenv('PERSONAL_AI_DEFAULT_MODEL', 'missing')
+    with pytest.raises(ValueError, match='PERSONAL_AI_DEFAULT_MODEL'):
+        catalog.with_launcher_overrides()
