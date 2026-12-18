@@ -3,6 +3,10 @@ set -eu
 
 root=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/..
 root=$(readlink -f -- "$root")
+if ! command -v firefox >/dev/null 2>&1; then
+    printf '未找到 Firefox。请先安装 Firefox，再运行此脚本。\n' >&2
+    exit 1
+fi
 applications_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$applications_dir"
 

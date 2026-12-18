@@ -8,6 +8,14 @@ Outpost 是运行在本机的终端 AI 助手。你可以跟它聊天、让它�
 
 在仓库目录运行以下命令安装并设置启动入口。
 
+```bash
+uv sync --locked
+npm ci
+test -e .env || cp .env.example .env
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
+```
+
 Linux 桌面入口可以安装到当前用户的应用菜单。它会启动独立窗口、自动管理本地 Runtime，关闭窗口后结束本轮本地服务。当前桌面入口依赖系统 Firefox。
 
 ```bash
@@ -18,14 +26,6 @@ Linux 桌面入口可以安装到当前用户的应用菜单。它会启动独�
 
 ```bash
 ./outpost.sh --desktop
-```
-
-```bash
-uv sync --locked
-npm ci
-test -e .env || cp .env.example .env
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 ```
 
 在 `.env` 填写 API Key。使用 DeepSeek 官方 API 时，填 `DEEPSEEK_API_KEY` 即可。使用中转站时，填 `RELAY_BASE_URL` 和 `RELAY_API_KEY`，按中转站要求设置 `RELAY_PROTOCOL`。如果中转站不提供模型目录，再填写 `RELAY_MODEL`。网页搜索和网页读取统一使用 DeepSeek 官方接口，需要另外配置 `DEEPSEEK_API_KEY`。完整配置项见 [`.env.example`](.env.example)。
