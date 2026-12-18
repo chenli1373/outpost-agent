@@ -15,4 +15,4 @@ def test_preview_artifact_revision_creates_followup(tmp_path, monkeypatch):
         try:
             c=HTTPConnection(*server.server_address);c.request('POST','/artifact-revise',body,{'X-Preview':key,'Origin':origin,'Content-Length':str(len(body))});r=c.getresponse();assert r.status==202
         finally:server.shutdown();t.join()
-    assert calls[0][0]=='/runtime/tasks/4/followup' and json.loads(calls[0][2])['existing_material_only'] is True
+    assert calls[0][0]=='/runtime/tasks/4/artifacts/9/revise' and json.loads(calls[0][2]) == {'text':'把结论提前'}

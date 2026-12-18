@@ -64,7 +64,7 @@ def test_preview_limits_access_and_rejects_stale_windows(tmp_path, monkeypatch):
                 finally:
                     release.set()
                 assert first.result() == (202, b'{"id": 3}')
-            assert submitted == [dict(prompt='work', mode='background', tool_call_limit=0, notify_completion=False)]
+            assert submitted == [dict(prompt='work', mode='background', from_work_hub=True, tool_call_limit=0, notify_completion=False)]
         finally:
             server.shutdown()
             thread.join()
@@ -215,7 +215,7 @@ def test_preview_routes_material_task_with_references_and_images(tmp_path, monke
                                                   'X-Preview': key, 'X-Session': '4:2', 'Content-Type':'application/json'})
             response = conn.getresponse()
             assert response.status == 202 and json.loads(response.read()) == {'id':9}
-            assert submitted == [{'prompt':'处理这个文件', 'mode':'background', 'tool_call_limit':8,
+            assert submitted == [{'prompt':'处理这个文件', 'mode':'background', 'from_work_hub':True, 'tool_call_limit':8,
                                   'notify_completion':False, 'images':[{'path':'/tmp/outpost-clipboard-a/image.png','mime_type':'image/png'}],
                                   'references':['/tmp/outpost-clipboard-a/report.pdf']}]
         finally:

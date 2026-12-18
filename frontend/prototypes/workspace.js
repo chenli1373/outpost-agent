@@ -386,6 +386,7 @@ function renderHandoffCard(parent, item) {
     }
     element(card,'p','开始后按这份摘要新建工作。也可以只关联已有工作。','handoff-note');
     button(card,'按摘要开始工作',()=>startHandoff(item),'primary').disabled = busy;
+    button(card,'修改交接摘要',()=>editHandoff(card,item),'secondary');
     const candidates = lastActivityTasks.filter(task => !['completed','cancelled','failed'].includes(task.status));
     if (candidates.length) {
       const actions = element(card, 'div', '', 'handoff-task-list');
@@ -405,11 +406,12 @@ function editHandoff(card, item) {
     event.preventDefault();
     const values = [...form.querySelectorAll('input, textarea')].map(field => field.value.trim());
     changeHandoff(item, 'draft', {goal: values[0], confirmed_requirements: values[1] ? values[1].split('\n').filter(Boolean) : [],
-      open_questions: values[2] ? values[2].split('\n').filter(Boolean) : [], excluded_content: item.excluded_content || [],
+      open_questions: values[2] ? values[2].split('\n').filter(Boolean) : [], excluded_content: values[3] ? values[3].split('\n').filter(Boolean) : [],
       context_refs: item.context_refs || []});
   });
   const fields = [['目标', item.goal, 'input'], ['已确认要求（每行一条）', (item.confirmed_requirements || []).join('\n'), 'textarea'],
-                  ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea']];
+                  ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea'],
+                  ['不交给工作任务的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
   for (const [label, value, tag] of fields) {
     const labelNode = element(form, 'label', '', 'handoff-edit-field');
     element(labelNode, 'span', label);
@@ -458,7 +460,7 @@ async function changeHandoff(item, status, changes = null) {
     if (!response.ok) throw Error();
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
-    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : '已保留在日常聊天，继续讨论即可。';
+    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在日常聊天，继续讨论即可。';
     render();
   } catch (error) { $('#notice').textContent = error.message || '交接状态暂时没有保存，请重试。'; }
 }
@@ -504,6 +506,12 @@ function render() {
     empty.id = 'empty';
     element(empty,'h2',current === hub ? '想先处理哪件事？' : '今天想聊什么？');
     element(empty,'p',current === hub ? '直接交代新工作，或问问“有哪些工作等我确认？”' : live ? '聊聊想法，需要执行时再交给工作区。' : '试着输入一句话，或在左侧切换会话。');
+    if (current === hub) {
+      const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
+      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');
+      button(actions,'查看最近结果',()=>submitWorkHubDialogue('查看最近的结果'),'secondary');
+      button(actions,'待我处理',()=>show('待我处理'));
+    }
   }
   for (const message of current.messages) {
     const user = message.role === 'user';
@@ -539,7 +547,7 @@ function render() {
     for (const item of handoffs.filter(value => value.source_session_id === current.id)) renderHandoffCard(thread, item);
   }
   if (current === hub) {
-    for (const item of handoffs.filter(h=>h.status==='confirmed')) renderHandoffCard(thread, item);
+    for (const item of handoffs.filter(h=>['draft','confirmed'].includes(h.status))) renderHandoffCard(thread, item);
   }
   $('#hint').textContent = live ? '使用真实模型' : '仅演示，不会外发';
   navigate();
@@ -795,7 +803,7 @@ async function hubRequest(path, data) {
   return response.json();
 }
 function hubChoices(content, plan) {
-  const labels = {pause:'暂停',resume:'继续',retry:'重试',cancel:'取消工作',update:'补充要求'};
+  const labels = {pause:'暂停',resume:'继续',retry:'重试',cancel:'取消工作',update:'补充要求',focus:'设为当前工作'};
   const label = labels[plan.intent];
   const active = !plan.closed && !busy;
   if (active && ['create','route'].includes(plan.intent)) {
@@ -803,51 +811,78 @@ function hubChoices(content, plan) {
     button(content,'暂不创建',()=>{plan.closed=true;render();editor.focus();});
   }
   for (const row of plan.candidates) {
-    const card = element(content,'section','','handoff-card');
+    const card = element(content,'section','',`hub-work${row.focused ? ' focused' : ''}`);
+    card.setAttribute('aria-label', row.title);
+    const status = [row.focused ? '当前工作' : '', row.project_label, states[row.status] || '待处理', shortTime(row.updated_at)];
+    element(card,'div',status.filter(Boolean).join(' · '),'hub-status');
     element(card,'strong',row.title);
-    const lines = [row.project_label, states[row.status] || '状态待核实', shortTime(row.updated_at)];
-    element(card,'p',lines.filter(Boolean).join(' · '),'meta');
     if (row.result_summary) element(card,'p',row.result_summary,'message-text');
-    if (row.blocker) element(card,'p','这一步遇到了问题，请查看任务详情。');
-    if (row.next_step) element(card,'p',`已完成 ${row.steps_done} 步，下一步${row.next_step}`);
-    for (const d of row.deliveries) element(card,'p',`产物 #${d.artifact_id} · 第 ${d.version} 版 · ${d.channel} · ${d.status}`);
-    for (const source of row.sources || []) {
-      element(card,'p',`来自日常聊天 ${source.session_id} · ${source.goal}`);
-      if (source.excluded_content.length) element(card,'small','不包含 '+source.excluded_content.join('、'));
+    if (row.needs_decision?.length) {
+      element(card,'p',row.needs_decision.join('。'));
+      button(card,'核对待处理事项',()=>show('待我处理'),'secondary');
+    } else if (row.blocker) element(card,'p','这一步遇到了问题，请查看任务详情。');
+    if (row.next_step) element(card,'p',`已完成 ${row.steps_done} 步，下一步是${row.next_step}`);
+    if (row.artifacts?.length || row.deliveries.length || row.sources?.length || row.completed_steps?.length) {
+      const details = element(card,'details');
+      element(details,'summary','查看步骤、成果和来源');
+      for (const step of row.completed_steps || []) element(details,'p',`已完成 · ${step}`);
+      for (const artifact of row.artifacts || []) {
+        element(details,'p',`成果 #${artifact.id} · 第 ${artifact.version} 版 · ${shortTime(artifact.created_at)}`);
+        for (const d of row.deliveries.filter(d=>d.artifact_id===artifact.id)) {
+          element(details,'div',`${d.channel} · ${d.status}`,'hub-status');
+          if (d.target && d.target!==d.channel && d.target!=='runtime-message') {
+            const location = element(details,'details');
+            element(location,'summary','查看保存位置');
+            element(location,'small',d.target);
+          }
+        }
+      }
+      for (const source of row.sources || []) {
+        element(details,'p',`来自日常聊天 · ${source.goal}`);
+        if (source.confirmed_requirements?.length) element(details,'p','已确认 · '+source.confirmed_requirements.join('、'));
+        if (source.open_questions?.length) element(details,'p','待确认 · '+source.open_questions.join('、'));
+        if (source.excluded_content.length) element(details,'small','不包含 · '+source.excluded_content.join('、'));
+      }
     }
+    const actions = element(card,'div','','button-row');
     if (label && active) {
-      button(card,`确认${label}`,()=>runHub(plan,row),'secondary');
+      button(actions,`确认${label}`,()=>runHub(plan,row),'secondary');
+      button(actions,'暂不操作',()=>{plan.closed=true;render();editor.focus();});
+    } else if (active && !row.focused && ['paused','running','pending','blocked','failed','interrupted'].includes(row.status)) {
+      button(actions,'设为当前工作',()=>runHub(plan,row,'focus'),'secondary');
     }
-    button(card,'查看详情',()=>openTask(row));
+    button(actions,'查看详情',()=>openTask(row));
   }
   if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
   if (plan.intent === 'handoff' && !plan.handoffs?.length) element(content,'p','没有等待开始的交接。');
 }
-async function runHub(plan, row) {
+async function runHub(plan, row, action=plan.intent) {
   if (busy || plan.closed || area !== 'work') return;
   plan.closed = true;
   busy = editor.readOnly = true;
   renderAttachments(); render();
   try {
-    const result = row ? await hubRequest('/runtime/work-hub/confirm', {prompt:plan.prompt, task_id:row.id, action:plan.intent, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt});
+    const result = row ? await hubRequest('/runtime/work-hub/confirm', {prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt});
     hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
   } catch (error) {
-    hub.messages.push({role:'assistant',content:'操作结果待核实，请先查看工作总览，避免重复提交。'});
+    hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看工作总览，避免重复提交。'});
   } finally {
     busy = editor.readOnly = false;
     renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
   }
 }
 async function submitWorkHubDialogue(text) {
+  if (busy || current !== hub) return;
   busy = editor.readOnly = true;
   renderAttachments();
   $('#notice').textContent = '正在核对工作…';
   try {
     const plan = await hubRequest('/runtime/work-hub/dialogue',{prompt:text});
+    await refreshNavigationSummary();
     if (plan.intent === 'handoff') await refreshHandoffs();
     for (const m of hub.messages) if (m.plan) m.plan.closed = true;
     hub.messages.push({role:'user',content:text},{role:'assistant',content:plan.message,plan});
-    editor.value = '';
+    if (editor.value.trim() === text.trim()) editor.value = '';
     $('#notice').textContent = '';
   } catch (error) {
     $('#notice').textContent = error.message + ' 原要求已保留。';
@@ -1123,9 +1158,24 @@ async function activity(name) {
           item.otherwise ? `如果暂不处理：${item.otherwise}` : '';
         if (impact) element(card,'small',impact);
         const decision = element(card,'div','','button-row');
-        if (item.type==='runtime_web_approval' && item.request_id) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
+        if (item.type==='runtime_web_approval' && item.request_id && (item.url || item.query) && !item.urls && !item.need_content) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
+        else if (item.type==='runtime_local_approval' && item.request_id && item.title) {
+          element(card,'p',item.title);
+          button(decision,'仅允许这次',()=>decisionAction(item,{kind:'local',approved:true}),'primary');
+          button(decision,'拒绝',()=>decisionAction(item,{kind:'local',approved:false}),'secondary');
+        } else if (item.type==='runtime_recovery') button(decision,'重新接管工作',()=>decisionAction(item,{kind:'recover'}),'secondary');
         else if (item.type==='runtime_confirmation' && item.tool_record_id) { button(decision,'成功',()=>decisionAction(item,{kind:'confirmation',resolution:'succeeded'}),'primary'); button(decision,'失败',()=>decisionAction(item,{kind:'confirmation',resolution:'failed'}),'secondary'); }
-        else if (item.type==='runtime_write_approval' && item.tool_record_id) button(decision,'允许覆盖',()=>decisionAction(item,{kind:'write'}),'primary');
+        else if (item.type==='runtime_write_approval' && item.tool_record_id) {
+          button(decision,'保留原文件',()=>decisionAction(item,{kind:'reject-write'}),'secondary');
+          button(decision,'核对覆盖内容',async()=>{
+            const response=await fetch(`/activity/${item.task_id}`,{headers:{'X-Preview':key}});
+            const detail=response.ok ? await response.json() : {};
+            const proposal=detail.pending_write_approval;
+            if (!proposal || proposal.tool_record_id!==item.tool_record_id) { $('#notice').textContent='覆盖内容已变化，请重新打开待我处理。'; return; }
+            element(card,'p',proposal.path); element(card,'pre',proposal.diff);
+            button(card,'确认覆盖这个文件',()=>decisionAction(item,{kind:'write'}),'secondary');
+          });
+        }
         if (task) button(card,'查看任务',()=>detail(task));
       }
       if (pending.length) element(list,'p','每项决定都会交给 Runtime 重新核对，页面不会扩大授权范围。');

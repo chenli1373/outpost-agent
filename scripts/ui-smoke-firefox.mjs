@@ -168,8 +168,8 @@ async function liveSmoke(browser) {
     await fill(browser,'textarea','未发送的草稿');
     await click(browser,'nav .area-item:nth-child(2)');
     await assertPage(browser,`document.querySelector('h1').textContent==='工作总会话' && !document.querySelector('textarea').value`, '工作区混入日常草稿');
-    await fill(browser,'textarea','当前工作有哪些？');
-    await click(browser,'#sendButton');
+    await assertPage(browser, `document.querySelector('.hub-shortcuts button')?.textContent==='查看未完成的工作'`, '工作台缺少继续入口');
+    await click(browser,'.hub-shortcuts button');
     await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('找到 0 项工作')), '工作总览');
     await fill(browser,'textarea','帮我写一份社区读书会邀请，限三十字，不调用工具，直接回复。');
     await click(browser,'#sendButton');

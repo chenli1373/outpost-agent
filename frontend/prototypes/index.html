@@ -368,6 +368,18 @@
 .handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}
 .handoff-head{display:flex;justify-content:space-between;gap:12px;align-items:center}.handoff-status{color:var(--blue);font-size:12px}.handoff-goal{margin:8px 0;color:var(--text);font-weight:600}.handoff-facts{display:grid;gap:4px;color:var(--muted);font-size:13px}.handoff-note{margin:10px 0 0;color:var(--muted);font-size:13px}.handoff-card.declined{border-color:var(--line);background:var(--surface-soft)}.handoff-card.declined .handoff-status{color:var(--muted)}
 .handoff-editor{display:grid;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.handoff-edit-field{display:grid;gap:5px;color:var(--muted);font-size:12px}.handoff-edit-field input,.handoff-edit-field textarea{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--surface-solid);color:var(--text);font:inherit;resize:vertical}.handoff-task-list{display:grid;gap:7px;margin-top:10px}.handoff-task-list button{text-align:left;white-space:normal;min-height:36px}.inspector-intro{color:var(--muted);line-height:1.7}.empty-note{color:var(--muted);padding:24px 0}
+.hub-work { margin: 12px 0; padding: 16px; background: var(--surface-solid); border: 1px solid var(--line); border-radius: 15px; overflow-wrap: anywhere; }
+.hub-work.focused { border-inline-start: 3px solid var(--blue); }
+.hub-work strong { display:block; margin-top:4px; font-size:1.08em; }
+.hub-work .hub-status,.hub-work small { color:var(--muted);font-size:13px; }
+.hub-work.focused > .hub-status {color:var(--blue);font-weight:600;}
+.hub-work details { margin:10px 0; border-top:1px solid var(--line); padding-top:6px; }
+.hub-work summary {color:var(--blue);cursor:pointer;min-height:32px;line-height:32px;}
+.hub-work .button-row,.approval .button-row,.hub-shortcuts {flex-wrap:wrap;margin-top:12px;}
+.hub-shortcuts {justify-content:center;}
+.hub-work button,.hub-shortcuts button { min-height:36px; }
+.approval pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+[data-theme="dark"] .primary,[data-theme="dark"] .send-button {background:var(--blue);color:#1d1d1f;}
 </style>
 </head>
 <body data-layout="c">

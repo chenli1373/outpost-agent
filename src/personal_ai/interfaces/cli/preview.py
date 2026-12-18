@@ -65,7 +65,13 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 watches = []
             pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
                               'need_content','side_effect','otherwise','reason','scope','capability',
-                              'capabilities','expires_at','artifact_id','channel','state')
+                              'capabilities','expires_at','artifact_id','channel','state','title')
+            pending = call('/runtime/todo')
+            for row in pending:
+                if row.get('type') == 'runtime_web_approval' and not row.get('tool'):
+                    detail = call(f"/runtime/tasks/{int(row['task_id'])}").get('pending_web_approval')
+                    if detail and detail['id'] == row.get('request_id'):
+                        row.update({k: detail[k] for k in ('tool','query','url','urls','need_content') if k in detail})
             return {'tasks': [{
                         'id': row.get('id'),
                         'title': row.get('title'),
@@ -78,7 +84,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                         'recovery_message': row.get('recovery_block_message'),
                     } for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
-                                for row in call('/runtime/todo')],
+                                for row in pending],
                     'watches': watches}
         _, _, number, *version = path.split('/')
         if not any(row['id'] == int(number) for row in tasks):
@@ -96,7 +102,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
                               file_url=(f'/artifact-file/{number}/{item["id"]}' if location else None),
                               version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
-                              feedback=feedback.get('items', []) if isinstance(feedback, dict) else [],
+                              feedback=feedback.get('notes', feedback.get('items', [])) if isinstance(feedback, dict) else [],
                               delivery=[dict({'channel': d.get('channel'), 'channel_text': d.get('channel_text'),
                                                   'status': d.get('status'), 'status_text': d.get('status_text'),
                                                   'target': d.get('target')}, **(
@@ -109,6 +115,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
         model = task.get('model_selection') or {}
         return dict(status=task['status'], files=files, tokens=task.get('usage', {}).get('reported_tokens'),
                     steps=[{'title': row.get('title'), 'status': row.get('status')} for row in task['steps']],
+                    pending_write_approval=task.get('pending_write_approval'),
                     activity=task.get('activity', []),
                     service={'name': model.get('model') or model.get('alias') or '当前模型',
                              'version': model.get('model') or model.get('alias')},
@@ -383,8 +390,8 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             if self.path == '/artifact-revise':
                 try:
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                    prompt = f"请基于任务产物 #{int(body['artifact_id'])} 的当前内容进行修改。修改要求：{body['text']}"
-                    result = call(f"/runtime/tasks/{int(body['task_id'])}/followup", 'POST', {'prompt': prompt, 'existing_material_only': True})
+                    path = f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/revise"
+                    result = call(path, 'POST', {'text': body['text']})
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode(), status=202)
@@ -449,16 +456,19 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                             result = call(routes[operation][0], 'POST', {})
                     else:
                         task_id = int(body['task_id']); kind = body['kind']
-                        if kind == 'web':
-                            path = f'/runtime/tasks/{task_id}/web-approval'
-                            payload = {'request_id': body['request_id'], 'approved': bool(body['approved']), 'once': True}
+                        if kind in ('web', 'local'):
+                            if type(body.get('approved')) is not bool:
+                                return self.send_error(400)
+                            path = f'/runtime/tasks/{task_id}/{kind}-approval'
+                            payload = {'request_id': body['request_id'], 'approved': body['approved'], 'once': True}
                         elif kind == 'confirmation':
                             path = f'/runtime/tasks/{task_id}/resolve'
                             payload = {'resolution': body['resolution'], 'tool_record_id': body['tool_record_id']}
-                        elif kind == 'write':
-                            path = f'/runtime/tasks/{task_id}/approve-write/{int(body["tool_record_id"])}'
+                        elif kind in ('write', 'reject-write'):
+                            action = 'approve-write' if kind == 'write' else 'reject-write'
+                            path = f'/runtime/tasks/{task_id}/{action}/{int(body["tool_record_id"])}'
                             payload = None
-                        elif kind in ('pause', 'resume', 'cancel', 'retry'):
+                        elif kind in ('pause', 'resume', 'cancel', 'retry', 'recover'):
                             path = f'/runtime/tasks/{task_id}/{kind}'
                             payload = None
                         else: return self.send_error(400)
@@ -488,7 +498,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':
-                        task_payload = dict(prompt=prompt, mode='background',
+                        task_payload = dict(prompt=prompt, mode='background', from_work_hub=True,
                                             tool_call_limit=0, notify_completion=False)
                         if isinstance(data, dict):
                             task_payload['images'] = data.get('images', [])
