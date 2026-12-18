@@ -2572,6 +2572,35 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 previous_feedback, viewed_feedback = viewed_feedback, []
                 previous_repairs, viewed_repairs = viewed_repairs, []
                 previous_review, viewed_review = viewed_review, None
+                if (workspace_chat and task is None and not input_images and not queued_prompt and
+                        re.match(r'^(?:请|帮我|麻烦)?(?:把(?:刚才|上面|这个|这件事)(?:的)?(?:内容|要求|方案)?)?(?:交给工作区|转到工作任务|转交工作区|交给工作任务|(?:确认交接|继续讨论|取消交接)\s*#?\d)', prompt)):
+                    try:
+                        result = call_api('/daily-chat/handoff-dialogue', method='POST', body={'prompt': prompt})
+                        item = result.get('item')
+                        if not item or item['status'] != 'draft':
+                            print(result['text'].translate(_TERMINAL_CONTROLS))
+                            continue
+                        choice = permission_menu('交给工作区？', ['确认摘要，放到工作总览', '继续讨论'], selected=1,
+                            details=[item['goal'].translate(_TERMINAL_CONTROLS), '只交接这段要求，不会自动执行。'])
+                        path_handoff = f"/daily-chat/handoffs/{item['id']}"
+                        item = call_api(path_handoff, method='POST', body={
+                            'status': 'confirmed' if choice == 0 else 'declined', 'revision': item['updated_at']})
+                        if choice != 0:
+                            print('已暂缓，我们继续聊。')
+                            continue
+                        tasks = [row for row in call_api('/runtime/work-hub')['tasks']
+                                 if row['status'] not in {'failed','completed','cancelled'}]
+                        options = ['稍后处理', '新建任务并开始'] + [f"关联 #{row['id']} · {row['title']}".translate(_TERMINAL_CONTROLS) for row in tasks]
+                        target = permission_menu('摘要已确认，接下来怎么做？', options)
+                        if target == 1:
+                            created = call_api(f"/runtime/work-hub/{item['id']}/start", method='POST', body={'revision':item['updated_at']})
+                            print(f"已提交工作任务 #{created['task_id']}。")
+                        elif target and target >= 2:
+                            call_api(path_handoff+'/link', method='POST', body={'task_id':tasks[target-2]['id'], 'revision':item['updated_at']})
+                            print('已关联，原任务不会自动改变。')
+                    except _LOOKUP_ERRORS:
+                        print_error('交接状态待核对，请先查看工作总览。')
+                    continue
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
                         viewed_revisions = show_rsi_panel(composer, scoped_revision, repairs=viewed_repairs, project=active_project)
@@ -5008,7 +5037,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             'model_selection': {'alias': result.get('model_alias'),
                                                 'context_window': result.get('context_window')},
                         }
-                        work_route = result.get('work_route')
+                        work_route = None
                         if work_route is None and not inbox_paths:
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
