@@ -457,6 +457,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
     def print(text='', *, end='\n', flush=False):
         if styled_chat and text and end == '\n':
+            if (in_work_hub and composer.location == '工作任务 · 总会话' and composer.recent
+                    and composer.recent[-1][0] == '你' and not composer.command_input):
+                composer.remember_line('Outpost', text)
             print_terminal_block(text, flush=flush)
         else:
             plain_print(text, end=end, flush=flush)
@@ -2558,10 +2561,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if in_work_hub and task is None:
                             title = '总会话'
                         composer.location = space if title == space else f'{space} · {title}'
-                        header_key = (composer.location, model, (task or {}).get('session_id'),
-                                      summary_state.get('daily_chat', {}).get('active_session_id') if not work else None)
+                        header_key = (space, (task or {}).get('session_id') if work else
+                                      summary_state.get('daily_chat', {}).get('active_session_id'))
                         if composer.header_key != header_key:
-                            composer.recent.clear()
+                            if composer.header_key and (work or composer.header_key[0] != space or composer.header_key[1]):
+                                composer.recent.clear()
                             composer.welcome(folder if (task or {}).get('project_directory') else '')
                             composer.header_key = header_key
                     name = task.get('session_name') if task else pending_session_name

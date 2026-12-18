@@ -830,9 +830,12 @@ class Composer:
             segments.extend((prefix, *line, Segment.line()))
         console.print(Segments(segments), crop=False, end='')
 
+    def remember_line(self, speaker, text):
+        self.recent = self.recent[-3:] + [(speaker, navigation.clean(text[:500]))]
+
     def message(self, speaker, text, *, markdown=False, image_count=0):
         console, code, (_, background) = self.transcript_console(self.size().columns)
-        self.recent = self.recent[-3:] + [(navigation.clean(speaker), navigation.clean(text[:500]))]
+        self.remember_line('Outpost' if markdown else '你', text)
         if markdown:
             self.markdown(console, code, text)
         else:
