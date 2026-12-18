@@ -28,6 +28,16 @@ function button(parent, label, action, style='quiet-button') {
   node.onclick = action;
   return node;
 }
+function stateCard(parent, title, detail, actionLabel='', action, kind='empty') {
+  const card = element(parent, 'section', '', `state-card ${kind}`);
+  element(card, 'strong', title);
+  if (detail) element(card, 'p', detail);
+  if (actionLabel && action) {
+    const actions = element(card, 'div', '', 'button-row');
+    button(actions, actionLabel, action, kind === 'error' ? 'secondary' : 'quiet-button');
+  }
+  return card;
+}
 function shortTime(value) {
   if (!value) return '';
   const date = new Date(value);
@@ -609,7 +619,7 @@ async function activity(name) {
     list.replaceChildren();
     button(list,'刷新',()=>show(name));
     if (name==='待我处理') {
-      if (!pending.length) element(list,'p','暂时没有需要你处理的事。');
+      if (!pending.length) stateCard(list,'现在没有需要你处理的事','新的授权、恢复或核对请求会出现在这里。');
       for (const item of pending) {
         const task = tasks.find(t=>t.id===item.task_id);
         const card = element(list,'section','','detail-card approval');
@@ -663,12 +673,15 @@ async function activity(name) {
       element(list,'p','这里显示后台工作的当前状态和项目跟进，不会把模型内部思考展示出来。');
       const activityList=element(list,'div','','overview-list');
       const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
-      if (!items.length && !watches.length) element(activityList,'p','暂时没有可查看的活动。');
+      if (!items.length && !watches.length) stateCard(activityList,'暂时没有新的活动','后台任务或项目跟进有变化后，会显示在这里。');
       for (const task of items) activityCard(activityList, task, ()=>detail(task));
       for (const watch of watches) watchItem(activityList, watch);
       return;
     }
-    if (!rows.length && !(name==='后台任务' && watches.length)) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
+    if (!rows.length && !(name==='后台任务' && watches.length)) {
+      stateCard(list, name==='产物' ? '还没有后台任务产物' : '这里还没有后台任务',
+        name==='产物' ? '任务完成并生成结果后，产物会保存在这里。' : '在输入框写下完整要求，再点「交给后台」即可单独执行。');
+    }
     for (const task of rows) {
       if (name === '产物') artifactListCard(list, task, ()=>detail(task));
       else {
@@ -677,7 +690,10 @@ async function activity(name) {
         element(card,'span',states[task.status] || '状态待核实','meta');
       }
     }
-  } catch {list.textContent='暂时无法读取任务。';button(list,'重新读取',()=>show(name))}
+  } catch {
+    list.replaceChildren();
+    stateCard(list,'暂时无法读取任务','本地服务或连接可能暂时不可用，已有记录不会因此丢失。','重新读取',()=>show(name),'error');
+  }
 }
 async function detail(task) {
   const back = opened;
@@ -855,7 +871,7 @@ async function memoryPage() {
     const response=await fetch('/memory',{headers:{'X-Preview':key}}); if(!response.ok) throw Error();
     const data=await response.json(); box.replaceChildren();
     element(box,'p','这里只显示已确认的长期信息。删除记忆不会删除原会话或任务证据。');
-    if(!data.items.length) element(box,'p','还没有已确认的长期记忆。');
+    if(!data.items.length) stateCard(box,'还没有已确认的长期记忆','当你明确确认一项长期信息后，它会出现在这里。');
     for (const item of data.items) {
       const card=element(box,'section','','detail-card memory-card');
       element(card,'strong',item.text);
@@ -876,7 +892,10 @@ async function memoryPage() {
       button(actions,'暂停使用',()=>memoryAction(item.id,'disable',card),'secondary');
       button(actions,'删除',()=>memoryAction(item.id,'delete',card),'quiet-button');
     }
-  } catch {box.textContent='暂时无法读取记忆。';button(box,'重新读取',()=>show('长期记忆'))}
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取长期记忆','本地服务或连接可能暂时不可用，原有记忆不会因此被删除。','重新读取',()=>show('长期记忆'),'error');
+  }
 }
 async function memoryAction(id,operation,card,extra={}) {
   if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
@@ -912,7 +931,10 @@ async function settingsPage() {
     element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
     if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
     element(box,'p',state.unread?'有未读主动消息，请打开「主动消息」查看。':'目前没有未读主动消息。');
-  } catch {box.textContent='暂时无法读取提醒设置。';button(box,'重新读取',()=>show('提醒设置'))}
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取提醒设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('提醒设置'),'error');
+  }
 }
 async function settingsAction(operation) {
   try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('提醒设置'); }
@@ -949,5 +971,8 @@ async function proactivePage() {
       const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复这条主动提醒…'; input.setAttribute('aria-label','回复主动消息');
       button(composer,'发送回复',async()=>{ const prompt=input.value.trim(); if(!prompt){input.focus();return} const send=await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})}); if(send.ok){input.value='';show('主动消息')} else {element(composer,'small','回复状态待核实，请重新读取。')} },'primary');
     }
-  } catch {box.textContent='暂时无法读取主动消息。';button(box,'重新读取',()=>show('主动消息'))}
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取主动消息','本地服务或连接可能暂时不可用，稍后可以重新读取。','重新读取',()=>show('主动消息'),'error');
+  }
 }

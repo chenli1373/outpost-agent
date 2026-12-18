@@ -287,6 +287,13 @@
     #menu {display:none}
     #notice {color:var(--muted);max-width:680px;margin:auto}
     #notice:empty {display:none}
+    .state-card { padding: 18px; margin: 10px 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-solid); }
+    .state-card strong { display: block; color: var(--text); font-weight: 650; }
+    .state-card p { margin: 6px 0 0; color: var(--muted); }
+    .state-card.error { border-color: color-mix(in srgb, var(--red) 28%, var(--line)); background: color-mix(in srgb, var(--red-soft) 42%, var(--surface-solid)); }
+    .state-card.error strong { color: var(--red); }
+    .state-card .button-row { margin-top: 12px; }
+    .state-card.empty { background: var(--surface); }
     #empty {padding:12vh 0;text-align:center;color:var(--muted)}
     #empty h2 {font-size:26px;color:var(--text);margin-bottom:12px}
     #empty svg {margin-bottom:20px;color:var(--blue)}
