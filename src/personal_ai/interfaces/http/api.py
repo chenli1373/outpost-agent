@@ -572,6 +572,11 @@ class HandoffStart(BaseModel):
     revision: str = Field(min_length=1)
 
 
+class WorkHubDialogue(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000, pattern=r'\S')
+    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
 class DailyHandoffLink(BaseModel):
     revision: str | None = None
     task_id: int = Field(gt=0, le=2**63 - 1)
@@ -2642,6 +2647,49 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     group['task_ids'].append(item['id'])
             return dict(space='work', session_role='work_hub', tasks=items, projects=list(projects.values()),
                         handoffs=proactive.handoffs(status='confirmed'))
+
+        @app.post('/runtime/work-hub/dialogue')
+        def work_hub_dialogue(request: WorkHubDialogue):
+            """Classify a natural-language request before the work hub performs side effects."""
+            text = request.prompt.strip()
+            lowered = text.casefold()
+            items = work_sessions()
+            by_id = {item['id']: item for item in items}
+            selected = by_id.get(request.task_id) if request.task_id else None
+            if selected is None and request.task_id:
+                raise HTTPException(404, '找不到这项工作')
+
+            def candidates(statuses=None):
+                rows = items
+                if statuses:
+                    rows = [item for item in rows if item['status'] in statuses]
+                return [{key: item.get(key) for key in ('id', 'title', 'status', 'project_label', 'updated_at', 'has_artifacts')}
+                        for item in rows[:8]]
+
+            if any(word in lowered for word in ('有哪些', '什么工作', '当前工作', '工作状态', '进度', '待我处理', '等我确认')):
+                intent, message, rows = 'inspect', '这是当前工作总览。', candidates()
+            elif any(word in lowered for word in ('汇总', '总结所有', '合并结果', '整体结果')):
+                intent, message, rows = 'summarize', '我会汇总当前工作任务的结果。', candidates({'completed', 'succeeded'})
+            elif any(word in lowered for word in ('暂停', '先停', '暂时不要继续')):
+                intent, message, rows = 'pause', '请确认要暂停哪项工作。', candidates({'running', 'pending', 'scheduled'})
+            elif any(word in lowered for word in ('恢复', '继续', '接着做', '重新开始')):
+                intent, message, rows = 'resume', '请确认要继续哪项工作。', candidates({'paused', 'blocked', 'interrupted', 'failed'})
+            elif any(word in lowered for word in ('取消', '删除这个任务', '停止这项工作')):
+                intent, message, rows = 'cancel', '请确认要取消哪项工作，已有产物会保留。', candidates({'running', 'pending', 'scheduled', 'paused', 'blocked'})
+            elif any(word in lowered for word in ('批准', '同意', '允许', '审批')):
+                intent, message, rows = 'approve', '我会打开待审批事项，审批前仍会显示具体影响。', candidates()
+            elif any(word in lowered for word in ('创建', '新建', '开始做', '帮我做', '请做', '整理', '写一份', '开发')):
+                intent, message, rows = 'create', '这看起来是一项新的工作。我会在确认范围后创建任务。', []
+            else:
+                intent, message, rows = 'route', '我需要先判断这句话对应现有工作还是新工作。', candidates({'running', 'pending', 'paused', 'blocked', 'awaiting_user'})
+
+            if selected:
+                rows = [selected]
+                message = f"已锁定工作 #{selected['id']}，可以继续处理。"
+            return {'space': 'work', 'session_role': 'work_hub', 'intent': intent,
+                    'requires_confirmation': intent in {'pause', 'resume', 'cancel', 'create', 'route'},
+                    'prompt': text, 'message': message, 'selected_task': selected,
+                    'candidates': rows}
 
         @app.get('/navigation-summary')
         async def navigation_summary():
