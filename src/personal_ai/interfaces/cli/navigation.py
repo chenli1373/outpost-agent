@@ -36,20 +36,27 @@ def heading(width, height, version, session, model, directory, badge):
     return lines
 
 
-def destinations(sessions, summary, current, work):
-    daily, projects = [], []
+def space_sessions(sessions):
+    daily, projects = [], {}
     for item in sessions:
-        key = str(item['session_id'])
-        group = daily if key.startswith(('daily-chat:', 'proactive-chat:')) else projects
-        group.append((key, clean(item['title']), item.get('status') == '未读'))
-    if not daily or all(row[0].startswith('proactive-chat:') for row in daily):
-        daily.append(('daily', '日常聊天', False))
-    rows = daily + [('hub', '总会话', False)] + projects
+        if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
+            daily.append(item)
+        else:
+            projects.setdefault(item.get('directory'), []).append(item)
+    if not any(str(item['session_id']).startswith('daily-chat:') for item in daily):
+        daily.insert(0, dict(session_id='daily', title='当前对话', status='', directory='日常聊天'))
+    hub = dict(session_id='hub', title='总会话', status='', directory='工作任务')
+    return daily + [hub] + [item for group in projects.values() for item in group], len(daily)
+
+
+def destinations(sessions, summary, current, work):
+    items, split = space_sessions(sessions)
+    rows = [(str(item['session_id']), clean(item['title']), item.get('status') == '未读') for item in items]
     if not current:
         owner = summary.get('daily_chat', {}).get('active_session_id')
         current = 'hub' if work else f'daily-chat:{owner}'
-    index = next((i for i, row in enumerate(rows) if row[0] == current), len(daily) if work else 0)
-    return rows, len(daily), index
+    index = next((i for i, row in enumerate(rows) if row[0] == current), split if work else 0)
+    return rows, split, index
 
 
 def sidebar(size, rows, split, selected, summary, session, recent):

@@ -403,7 +403,7 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                       'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断',
                       'blocked': '受阻', 'context_limit': '上下文超限', 'output_limit': '输出达上限',
                       'iteration_limit': '回合达上限', 'completed_chat': ''}.get(item['status'], item['status'])
-            if identifier.startswith(('daily-chat:', 'proactive-chat:')):
+            if identifier in ('daily', 'hub') or identifier.startswith(('daily-chat:', 'proactive-chat:')):
                 identifier, status = '', ''
             else:
                 identifier = '#' + identifier

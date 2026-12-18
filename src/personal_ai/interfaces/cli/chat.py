@@ -45,7 +45,7 @@ from .status import (format_account_balance, format_chat_activity, format_chat_f
                      format_turn_duration, runtime_status_guidance)
 from .status_panel import ACTIVITY_TAB, PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
-from .navigation import counts
+from .navigation import counts, space_sessions
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
 
@@ -1475,7 +1475,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if quick_picker and full_screen:
             return composer.navigate_spaces(sessions, refresh_navigation, str((task or {}).get('session_id') or ''),
                                             in_work_hub or task is not None)
-        sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
+        if full_screen and workspace_chat and navigation_summary and not archived and not filter_term and scope == '所有项目':
+            sessions, _ = space_sessions(sessions)
+        else:
+            sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
         if not full_screen:
             for item in sessions:
                 print(label(item))
@@ -1504,7 +1507,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def directory_label(item):
             if str(item['session_id']).startswith('proactive-chat:'):
-                return '主动聊天'
+                return '日常聊天'
             return '日常聊天' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
 
         if full_screen:
@@ -1615,8 +1618,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('搜索词最多 200 个字符。')
                 continue
             item = sessions[index]
+            if item['session_id'] in ('daily', 'hub'):
+                notice = '按回车进入该空间。'
+                continue
             if key in ('preview', ('text', ' ')):
-                preview_session(item['session_id'], styled=full_screen)
+                recent = composer.recent
+                try:
+                    preview_session(item['session_id'], styled=full_screen)
+                finally:
+                    composer.recent = recent
                 continue
             if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
                 notice = '总会话使用固定名称。'
@@ -4529,7 +4539,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             print_error('工作服务暂时不可用，请稍后重试。')
                             draft = previous_draft
                             continue
-                        if quick_picker and choice in ('hub', 'daily'):
+                        if full_screen and workspace_chat and choice in ('hub', 'daily'):
                             in_work_hub = choice == 'hub'
                             task_id, opened_history, pending_session_name = None, False, None
                             last_daily_reply = None
