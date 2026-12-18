@@ -5049,28 +5049,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('请在电脑总会话中选择工作。')
             if selection and request.answer_to is not None:
                 raise StateConflict('请分别提交工作选择和问题回答。')
-            batch = request.batch_selection.model_dump() if request.batch_selection else None
-            can_split = (request.workspace_routing and not is_proactive and session_id is None and not request.images
-                         and not selection and not request.draft_base and not request.answer_to and wechat_generation is None)
-            if batch and not can_split:
-                raise StateConflict('请在总会话中重新选择要处理的工作。')
-            if can_split and not batch:
-                with store.session() as db:
-                    group = work_items.batch_plan(db, proactive._current(db), request.prompt)
-                if group:
-                    return {'work_question': group}
-            if not batch and not selection and not is_proactive and request.answer_to is None:
-                with store.session() as db:
-                    plan = work_items.recall_plan(db, session_id or proactive._current(db), request.prompt,
-                                                  shared=session_id is not None)
-                if plan and plan['automatic']:
-                    selection = {'number': plan['works'][0]['number'], 'stamp': plan['stamp']}
-                elif plan:
-                    suggested = None
-                    if session_id is None:
-                        async with auxiliary:
-                            suggested = await recommend(proactive, plan, request.prompt, resolve_daily_model, context_budget)
-                    return {'work_question': {'works': plan['works'], 'stamp': plan['stamp'], 'suggested': suggested}}
+            # 日常聊天与工作任务严格隔离。工作任务不会从聊天内容中自动召回、拆分或接管，
+            # 用户需要通过正式工作入口提交，避免模型替用户改变会话边界。
+            batch = None
+            if request.batch_selection is not None or request.workspace_routing:
+                raise StateConflict('请切换到“工作任务”后提交，日常聊天不会创建或接管工作任务。')
+            if selection or request.answer_to is not None:
+                raise StateConflict('请切换到“工作任务”后处理工作选择。')
+            if request.draft_base is not None:
+                raise StateConflict('请切换到“工作任务”后处理工作稿件。')
             content = request.prompt
             if selection and (note := selection.get('note', '').strip()):
                 content += '\n补充要求：' + note
