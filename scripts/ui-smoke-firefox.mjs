@@ -169,9 +169,19 @@ async function liveSmoke(browser) {
     await click(browser,'nav .area-item:nth-child(2)');
     await assertPage(browser,`document.querySelector('h1').textContent==='工作总会话' && !document.querySelector('textarea').value`, '工作区混入日常草稿');
     await assertPage(browser, `document.querySelector('.hub-shortcuts button')?.textContent==='查看未完成的工作'`, '工作台缺少继续入口');
+    await browser.bidi.evaluate(browser.context, `(() => {
+      const input=document.querySelector('textarea');
+      input.value='中文选词';
+      input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}));
+    })()`);
+    await assertPage(browser,`document.querySelector('textarea').value==='中文选词' && !document.querySelector('.message.user')`, '选词时误发送');
+    await fill(browser,'textarea','');
+    await click(browser,'#menu');
+    await assertPage(browser,`!document.querySelector('.sidebar').offsetWidth && document.querySelector('h1').textContent==='工作总会话'`,'收起侧栏');
+    await click(browser,'#menu');
     await click(browser,'.hub-shortcuts button');
-    await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('找到 0 项工作')), '工作总览');
-    await fill(browser,'textarea','帮我写一份社区读书会邀请，限三十字，不调用工具，直接回复。');
+    await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('目前还没有工作')), '工作总览');
+    await fill(browser,'textarea','给读书会项目写一份邀请，限三十字。');
     await click(browser,'#sendButton');
     await waitFor(()=>text(browser,'.conversation').then(t=>t.includes('确认新建工作')), '提交前确认');
     await screenshot(browser,'hub-firefox.png');

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Outpost · 工作空间原型</title>
+  <title>Outpost · 工作空间</title>
   <style>
     :root {
       color-scheme: light;
@@ -372,7 +372,7 @@
     }
     @media(prefers-reduced-motion:no-preference){button {transition:background-color .15s}}
     @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:root,[data-theme]{--surface:var(--surface-solid)}}
-  </style>
+</style>
 <style>
 .handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}
 .handoff-head{display:flex;justify-content:space-between;gap:12px;align-items:center}.handoff-status{color:var(--blue);font-size:12px}.handoff-goal{margin:8px 0;color:var(--text);font-weight:600}.handoff-facts{display:grid;gap:4px;color:var(--muted);font-size:13px}.handoff-note{margin:10px 0 0;color:var(--muted);font-size:13px}.handoff-card.declined{border-color:var(--line);background:var(--surface-soft)}.handoff-card.declined .handoff-status{color:var(--muted)}
@@ -389,6 +389,50 @@
 .hub-work button,.hub-shortcuts button { min-height:36px; }
 .approval pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 [data-theme="dark"] .primary,[data-theme="dark"] .send-button {background:var(--blue);color:#1d1d1f;}
+/* Conversation is the reading surface. Reserve elevation for transient controls. */
+    :root { --radius:12px; --selected:#e4e5e9; --paper:#fff; --edge:#d7d8de; }
+    [data-theme=dark] { --selected:#39393f; --paper:#202023; --edge:#515158; }
+    [hidden], [data-live=true] :is(.prototype-switcher,#mode) {display:none!important}
+    .main,.main-header,.inspector {background:var(--paper)}
+    .sidebar {background:var(--bg);padding:16px 12px;backdrop-filter:none}
+    .brand-mark {background:var(--text);color:var(--paper);box-shadow:none;border-radius:50%;font-size:16px}
+    .topbar {background:var(--paper);backdrop-filter:none;gap:10px}
+    .sidebar .section-label {padding-top:22px;font-size:12px;font-weight:550;letter-spacing:0}
+    .area-item,.side-item,.project-row {border-radius:8px;padding:9px 12px}
+    .area-item.active,.side-item.active,.project-row[aria-current=true],.work-filters [aria-pressed=true] {background:var(--selected);color:var(--text)}
+    .area-item.active .area-detail {color:var(--muted)}
+    #sessions summary {cursor:pointer;color:var(--muted);padding:8px 12px}
+    .main-header {border-bottom:none;min-height:76px}
+    .main-header h1 {font-size:19px;line-height:1.5}
+    .message {margin:20px 0}
+    .message.user .message-text {width:fit-content;max-width:min(88%,60ch);background:var(--surface-soft);color:var(--text);padding:9px 15px;border-radius:15px}
+    .message.assistant .avatar {display:none}
+    .message-meta {color:var(--muted);font-size:13px}
+    .message-text {font-size:1rem;line-height:1.8}
+    .message-text pre {overflow:auto;max-width:100%;white-space:pre}
+    .message-text table {display:block;overflow:auto}
+    .message-body>.copy {font-size:12px;padding:0 4px;min-height:28px}
+    @media(hover:hover){.message:not(:hover):not(:focus-within) .message-body>.copy {opacity:0}}
+    .composer {background:var(--paper);box-shadow:none;border:1px solid var(--edge);padding:8px 12px 10px;border-radius:16px}
+    .composer:focus-within {border-color:var(--subtle)}
+    .composer textarea {padding:5px 3px;min-height:45px;line-height:1.5;font-size:1rem}
+    #attachImage {font-size:22px;padding:0;width:34px;border-radius:50%;background:var(--surface-soft);color:var(--text)}
+    .send-button {border-radius:20px;min-height:34px;padding:0 17px}
+    #outbox {max-height:15vh;overflow:auto}
+    #outbox>div,.work-filters {display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+    #outbox span {flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+    .work-filters {margin:8px 0 18px}
+    .work-filters button {padding:0 9px;font-size:13px}
+    .inspector .detail-card:not(.approval):not(.suggestion) {border:none;border-radius:0;box-shadow:none;background:transparent;border-top:1px solid var(--line);padding:16px 2px}
+    .inspector .message-text {overflow-wrap:anywhere;min-width:0;margin:10px 0}
+    @media(min-width:1021px){
+      [data-live=true] #menu {display:block}
+      body.hide-nav .sidebar {display:none}
+      body.hide-nav .workspace {grid-template-columns:minmax(0,1fr)}
+      .workspace.expanded,body.hide-nav .workspace.expanded {grid-template-columns:224px minmax(0,1fr) clamp(360px,36vw,640px)}
+      body.hide-nav .workspace.expanded {grid-template-columns:minmax(0,1fr) minmax(380px,44vw)}
+    }
+    @media(max-width:600px){.main-header{min-height:62px}.composer-footer{gap:3px}.message-text{font-size:.95rem}}
 </style>
 </head>
 <body data-layout="c">
@@ -405,18 +449,19 @@
   </header>
   <div class="workspace">
     <aside class="sidebar" aria-label="导航">
-      <nav></nav><div class="section-label">会话</div><div id="sessions"></div>
+      <nav></nav><div id="sessionTitle" class="section-label">最近会话</div><div id="sessions"></div>
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
     <main class="main">
       <header class="main-header"><div><div id="context" class="eyebrow"></div><h1></h1></div><button id="panelButton" class="quiet-button" aria-controls="details">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <div class="composer">
+        <div id="outbox" aria-live="polite"></div>
         <p id="notice" role="status"></p>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
         <input id="imagePicker" type="file" multiple hidden>
-        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button">添加材料</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
+        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
     <aside class="inspector" id="details" aria-label="详情" hidden></aside>
