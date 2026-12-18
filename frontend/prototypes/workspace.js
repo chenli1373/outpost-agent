@@ -489,6 +489,33 @@ function approvalFacts(parent, item) {
     element(row, 'span', value);
   }
 }
+function watchState(watch) {
+  if (watch.reason) return {label:'检查受阻', detail:watch.reason, failed:true};
+  if (!watch.last_check) return {label:'尚未检查', detail:'已安排跟进，等待第一次检查。', waiting:true};
+  if (watch.last_check.type === 'project_schedule_skipped') return {label:'检查已跳过', detail:'这一轮没有执行，后续会按计划继续。', waiting:true};
+  if (watch.last_check.type === 'project_watch_started') return {label:'最近检查完成', detail:'已完成最近一次项目检查。'};
+  return {label:'状态待核实', detail:'最近一次检查记录需要进一步核对。', waiting:true};
+}
+function watchCard(parent, watch) {
+  const state=watchState(watch);
+  const card=element(parent,'section','','detail-card watch-card');
+  const title=element(card,'div','','watch-state');
+  element(title,'strong',watch.topic || `任务 ${watch.task_id}`); element(title,'span',state.label);
+  element(card,'p',state.detail,'watch-detail');
+  const meta=element(card,'div','','watch-meta');
+  if (watch.last_check?.created_at) element(meta,'span',`最近检查 · ${shortTime(watch.last_check.created_at)}`);
+  if (watch.due_at) element(meta,'span',`下次检查 · ${shortTime(watch.due_at)}`);
+  return card;
+}
+function watchItem(parent, watch) {
+  const state=watchState(watch);
+  const item=element(parent,'div','','overview-item');
+  element(item,'span','','status-dot'+(state.failed?' failed':state.waiting?' waiting':''));
+  const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',state.label);
+  element(copy,'small',state.detail);
+  if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
+  return item;
+}
 function activityCard(parent, task, action) {
   const item = interactive(parent, action, 'overview-item activity-card');
   const dot = element(item, 'span', '', 'status-dot');
@@ -608,12 +635,7 @@ async function activity(name) {
     const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
     if (name==='后台任务' && watches.length) {
       element(list,'h3','项目跟进');
-      for (const watch of watches) {
-        const card=element(list,'section','','detail-card');
-        element(card,'strong',watch.topic || `任务 ${watch.task_id}`);
-        element(card,'p',watch.reason || (watch.last_check?.type==='project_watch_started' ? '最近一次跟进已完成' : '等待下一次跟进'));
-        if (watch.last_check?.created_at) element(card,'small',`最近检查 · ${watch.last_check.created_at}`);
-      }
+      for (const watch of watches) watchCard(list, watch);
     }
     if (name==='工作总览') {
       const active = tasks.filter(task=>['running','pending','scheduled','paused','blocked'].includes(task.status));
@@ -631,12 +653,8 @@ async function activity(name) {
       if (watches.length) {
         element(list,'h3','项目跟进');
         const followups=element(list,'div','','overview-list');
-        for (const watch of watches) {
-          const item=element(followups,'div','','overview-item');
-          element(item,'span','','status-dot waiting');
-          const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '等待下一次检查');
-          if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${shortTime(watch.last_check.created_at)}`); if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
-        }
+        for (const watch of watches) watchItem(followups, watch);
+
       }
       if (pending.length) button(list,`打开待我处理（${pending.length}）`,()=>show('待我处理'),'primary');
       return;
@@ -647,11 +665,7 @@ async function activity(name) {
       const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
       if (!items.length && !watches.length) element(activityList,'p','暂时没有可查看的活动。');
       for (const task of items) activityCard(activityList, task, ()=>detail(task));
-      for (const watch of watches) {
-        const item=element(activityList,'div','','overview-item'); element(item,'span','','status-dot waiting');
-        const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',watch.reason || '项目跟进等待下一次检查');
-        if (watch.last_check?.created_at) element(copy,'small',`最近检查 · ${shortTime(watch.last_check.created_at)}`); if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
-      }
+      for (const watch of watches) watchItem(activityList, watch);
       return;
     }
     if (!rows.length && !(name==='后台任务' && watches.length)) element(list,'p',name==='产物' ? '还没有后台任务产物。' : '在输入框写下完整要求，点「交给后台」。任务独立执行，不带对话历史。');
