@@ -193,6 +193,16 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
+            elif self.path == '/daily-chat/handoffs':
+                try:
+                    self.reply(json.dumps(call('/daily-chat/handoffs')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{"items":[]}', status=502)
+            elif re.fullmatch(r'/daily-chat/handoffs(?:/[1-9][0-9]*)?', self.path):
+                try:
+                    self.reply(json.dumps(call(self.path)).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{"items":[]}', status=502)
             elif self.path == '/navigation-summary':
                 try:
                     self.reply(json.dumps(call('/navigation-summary')).encode())
@@ -206,17 +216,25 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
         def do_POST(self):
             allowed = ('/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
-                       '/artifact-feedback', '/artifact-revise')
-            if (self.path not in allowed or self.headers.get('Host') != host
+                       '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs')
+            handoff_match = re.fullmatch(r'/daily-chat/handoffs/([1-9][0-9]*)(/link)?', self.path)
+            if ((self.path not in allowed and not handoff_match)
+                    or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path == '/daily-chat/handoffs':
+            if self.path == '/daily-chat/handoffs' or handoff_match:
                 try:
-                    payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
-                    result = call('/daily-chat/handoffs', 'POST', payload)
+                    size = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(size))
+                    if handoff_match:
+                        handoff_id, suffix = handoff_match.groups()
+                        path = f'/daily-chat/handoffs/{handoff_id}' + ('/link' if suffix else '')
+                    else:
+                        path = '/daily-chat/handoffs'
+                    result = call(path, 'POST', payload)
                 except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(b'{}', status=409)
-                return self.reply(json.dumps(result).encode(), status=201)
+                return self.reply(json.dumps(result).encode(), status=200 if handoff_match else 201)
             if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read',
                              '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)

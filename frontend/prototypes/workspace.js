@@ -80,6 +80,7 @@ let area = live ? 'daily' : 'work';
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
+let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const dailyPages = live ? ['对话详情','主动消息','提醒设置'] : ['对话详情'];
@@ -340,6 +341,48 @@ function readReply(node,text) {
     } else inlineText(element(node,'p'),line);
   }
 }
+function handoffStatusLabel(status) {
+  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作任务', declined:'已暂缓'})[status] || status;
+}
+function renderHandoffCard(parent, item) {
+  const card = element(parent, 'section', '', `handoff-card ${item.status}`);
+  const head = element(card, 'div', '', 'handoff-head');
+  element(head, 'strong', '工作交接摘要');
+  element(head, 'span', handoffStatusLabel(item.status), 'handoff-status');
+  element(card, 'p', item.goal, 'handoff-goal');
+  const facts = element(card, 'div', '', 'handoff-facts');
+  if (item.confirmed_requirements?.length) element(facts, 'div', `已确认：${item.confirmed_requirements.join('；')}`);
+  if (item.open_questions?.length) element(facts, 'div', `待确认：${item.open_questions.join('；')}`);
+  if (item.status === 'draft') {
+    const actions = element(card, 'div', '', 'button-row');
+    button(actions, '确认交给工作区', () => changeHandoff(item, 'confirmed'), 'primary');
+    button(actions, '继续讨论', () => changeHandoff(item, 'declined'), 'secondary');
+  } else if (item.status === 'confirmed') {
+    element(card, 'p', '摘要已确认。请在工作任务中选择或创建对应任务后再执行。', 'handoff-note');
+  } else if (item.status === 'linked') {
+    element(card, 'p', `已关联工作任务 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
+  }
+  return card;
+}
+async function changeHandoff(item, status) {
+  if (!live || busy) return;
+  try {
+    const response = await fetch(`/daily-chat/handoffs/${item.id}`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({status})});
+    if (!response.ok) throw Error();
+    const updated = await response.json();
+    handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
+    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : '已保留在日常聊天，继续讨论即可。';
+    render();
+  } catch { $('#notice').textContent = '交接状态暂时没有保存，请重试。'; }
+}
+async function refreshHandoffs() {
+  if (!live || !stamp) return;
+  try {
+    const response = await fetch('/daily-chat/handoffs', {headers:{'X-Preview':key,'X-Session':stamp}});
+    if (!response.ok) return;
+    handoffs = (await response.json()).items || [];
+  } catch {}
+}
 async function createHandoff(message) {
   if (!live || !message?.content || busy || !stamp) return;
   const button = [...thread.querySelectorAll('button')].find(item => item.dataset.handoffMessage === String(message.id));
@@ -349,8 +392,10 @@ async function createHandoff(message) {
       body:JSON.stringify({handoff_type:'explicit_user_request', goal:message.content, context_refs:[`daily_message:${message.id}`], excluded_content:['未确认的讨论和无关闲聊']})});
     if (!response.ok) throw Error();
     const item = await response.json();
+    handoffs = [item, ...handoffs.filter(value => value.id !== item.id)];
     $('#notice').textContent = `已准备交接 · ${item.goal}`;
     if (button) { button.textContent = '已交给工作区'; button.classList.add('handoff-done'); }
+    render();
   } catch {
     if (button) { button.disabled = false; button.textContent = '交给工作区'; }
     $('#notice').textContent = '交接未保存，请重试。';
@@ -394,6 +439,9 @@ function render() {
       element(file,'span','第 2 版 · 已保存 · 未接受 · 尚未发送','meta');
       approval(content);
     }
+  }
+  if (live && area === 'daily') {
+    for (const item of handoffs.filter(value => value.source_session_id === current.id)) renderHandoffCard(thread, item);
   }
   $('#hint').textContent = live ? '使用真实模型' : '仅演示，不会外发';
   navigate();
@@ -606,6 +654,7 @@ async function sync(text, target, sentImages=[]) {
     model = data.model || model;
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
     setConnectionState('connected');
+    await refreshHandoffs();
     $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
     await refreshNavigationSummary();
   } catch (error) {
