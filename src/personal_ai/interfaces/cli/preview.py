@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from threading import Lock
 
 
-def preview_server(directory, state, port):
+def preview_server(directory, state, port, *, mode='development'):
     key = token_urlsafe(32)
     runtime = f'http://127.0.0.1:{port}'
     lock = Lock()
@@ -132,7 +132,8 @@ def preview_server(directory, state, port):
             if self.headers.get('Host') != host:
                 return self.send_error(403)
             if self.path == '/':
-                self.reply((directory / 'index.html').read_bytes().replace(b'<html ', b'<html data-live="true" ', 1), 'text/html')
+                self.reply((directory / 'index.html').read_bytes().replace(
+                    b'<html ', f'<html data-live="true" data-mode="{mode}" '.encode(), 1), 'text/html')
             elif self.path == '/workspace.js':
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
             elif self.path == '/settings':

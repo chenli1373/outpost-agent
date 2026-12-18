@@ -74,7 +74,7 @@ let lastActivityTasks = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
-$('#mode').textContent = live ? '开发会话' : '离线演示';
+$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
   $('#menu').setAttribute('aria-expanded',String(show));
