@@ -141,7 +141,7 @@ def main(root, argv=(), *, development=False):
             browser = shutil.which('firefox') if args.desktop else None
             if args.desktop and browser is None:
                 sys.exit('Linux 桌面入口需要安装 Firefox。请安装后重新启动 Outpost。')
-            server, url = preview_server(root / 'frontend' / 'prototypes', state, port, mode='development' if development else 'daily')
+            server, url = preview_server(root / 'frontend' / 'prototypes', state, port, mode='development' if development else 'daily', desktop=args.desktop)
             if not args.desktop:
                 with server:
                     print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)

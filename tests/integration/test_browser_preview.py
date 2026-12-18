@@ -70,6 +70,31 @@ def test_preview_limits_access_and_rejects_stale_windows(tmp_path, monkeypatch):
             thread.join()
 
 
+def test_preview_marks_desktop_runtime_mode(tmp_path, monkeypatch):
+    (tmp_path / 'api.token').write_text('token')
+
+    def respond(self, request, **options):
+        from io import BytesIO
+        return BytesIO(b'{}')
+
+    monkeypatch.setattr('urllib.request.OpenerDirector.open', respond)
+    directory = Path(__file__).resolve().parents[2] / 'frontend' / 'prototypes'
+    server, url = preview_server(directory, tmp_path, 12345, mode='daily', desktop=True)
+    origin, key = url.split('/#')
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = HTTPConnection(*server.server_address)
+            connection.request('GET', '/', headers={'X-Preview': key, 'Origin': origin})
+            response = connection.getresponse()
+            body = response.read()
+            assert response.status == 200 and b'data-mode="daily"' in body and b'data-desktop="true"' in body
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_preview_marks_daily_runtime_mode(tmp_path, monkeypatch):
     (tmp_path / 'api.token').write_text('token')
 

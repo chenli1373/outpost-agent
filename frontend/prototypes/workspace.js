@@ -1,6 +1,7 @@
 'use strict';
 const $ = selector => document.querySelector(selector);
 const live = document.documentElement.dataset.live === 'true' && location.hostname === '127.0.0.1';
+const desktop = live && document.documentElement.dataset.desktop === 'true';
 const key = location.hash.slice(1);
 const initialTask = new URLSearchParams(location.search).get('task');
 const editor = $('textarea');
@@ -393,6 +394,14 @@ document.onkeydown = event=>{
 };
 let stamp = '';
 const drafts = new Map();
+const activeTaskStatuses = new Set(['running', 'pending', 'scheduled', 'paused', 'blocked']);
+function desktopCloseWarning(event) {
+  if (!desktop || !lastActivityTasks.some(task => activeTaskStatuses.has(task.status))) return;
+  event.preventDefault();
+  event.returnValue = 'Outpost 还有后台工作，关闭窗口会停止本轮本地服务。';
+  return event.returnValue;
+}
+window.addEventListener('beforeunload', desktopCloseWarning);
 async function sync(text, target) {
   if (busy) return;
   busy = true;
