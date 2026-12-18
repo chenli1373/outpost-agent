@@ -266,6 +266,14 @@
     .project-row,h1,#context {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .palette-option {overflow-wrap:anywhere}
     .project-row[aria-current=true],.side-item.active {color:var(--blue);background:var(--blue-soft)}
+    .area-item { position:relative; display:block; width:100%; padding:11px 12px; margin:2px 0; border-radius:12px; background:transparent; color:var(--text); text-align:left; }
+    .area-item:hover { background:var(--surface-soft); }
+    .area-item.active { background:var(--blue-soft); color:var(--blue); }
+    .area-item strong, .area-item span { display:block; }
+    .area-item strong { font-size:14px; font-weight:650; }
+    .area-detail { margin-top:2px; color:var(--muted); font-size:12px; }
+    .area-item.active .area-detail { color:color-mix(in srgb, var(--blue) 78%, var(--muted)); }
+
     .brand {min-width:0}
     .sidebar {display:flex;flex-direction:column;gap:3px}
     .prototype-switcher {margin-top:auto;padding:4px}

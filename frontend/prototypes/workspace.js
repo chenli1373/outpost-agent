@@ -60,11 +60,11 @@ function interactive(parent, action, className='') {
   };
   return node;
 }
-const sessions = live ? [{id:0,title:'日常对话', messages:[]}] : [
-  {title:'整理调研报告', messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
+const sessions = live ? [{id:0,title:'日常对话', work:false, messages:[]}] : [
+  {title:'整理调研报告', work:true, messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
     {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
-  {title:'下周安排', messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
-  {title:'日常聊天', messages:[]}
+  {title:'下周安排', work:true, messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
+  {title:'日常聊天', work:false, messages:[]}
 ];
 let current = sessions[0];
 let decision = '';
@@ -75,12 +75,17 @@ let model = '';
 let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
+let navigationSummary = {daily_chat:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
+let area = live ? 'daily' : 'work';
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
+const dailyPages = live ? ['对话详情','主动消息','提醒设置'] : ['对话详情'];
+const workPages = live ? ['工作总览','后台任务','活动','待我处理','产物','长期记忆'] : ['目标与工作','活动','待我处理','产物'];
+const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
+const pages = live ? [...dailyPages, ...workPages] : workPages;
 $('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
 function renderAttachments() {
@@ -175,26 +180,68 @@ function drawer(show) {
 }
 $('#menu').onclick = () => drawer(!document.body.classList.contains('drawer'));
 $('#connectionRetry').onclick = () => sync();
-function navigate() {
-  $('nav').replaceChildren();
-  $('#sessions').replaceChildren();
-  for (const name of pages) {
-    const item = button($('nav'),name,()=>show(name),'side-item');
-    if (opened === name) item.classList.add('active');
-    if (name === '待我处理' && ((!live && !decision) || (live && livePendingCount))) element(item,'span',live ? String(livePendingCount) : '1','badge');
-    if (name === '主动消息' && live && proactiveUnread) element(item,'span','新','badge');
+function navigationLabel(kind) {
+  const summary = navigationSummary[kind] || {};
+  if (kind === 'daily_chat') {
+    const count = Number(summary.unread_count || 0);
+    return count ? `${count} 条新消息` : '没有新消息';
   }
-  sessions.forEach(session=>{
-    const item = button($('#sessions'),session.title,()=>switchSession(session),'project-row');
+  const parts = [];
+  if (summary.running) parts.push(`${summary.running} 个运行中`);
+  if (summary.pending_approval) parts.push(`${summary.pending_approval} 个待审批`);
+  if (summary.needs_attention) parts.push(`${summary.needs_attention} 个待处理`);
+  return parts.join(' · ') || '暂无待处理事项';
+}
+function setArea(next) {
+  area = next;
+  const available = sessions.filter(session => next === 'daily' ? !session.work : session.work);
+  if (available.length && !available.includes(current)) current = available[0];
+  const target = pagesForArea()[0];
+  show(target, false);
+}
+function navigate() {
+  const nav = $('nav');
+  nav.replaceChildren();
+  $('#sessions').replaceChildren();
+  const groups = [
+    ['daily_chat', '日常聊天', navigationLabel('daily_chat'), 'daily'],
+    ['work_tasks', '工作任务', navigationLabel('work_tasks'), 'work'],
+  ];
+  for (const [kind, title, detail, value] of groups) {
+    const item = button(nav, '', () => setArea(value), 'area-item');
+    item.classList.toggle('active', area === value);
+    item.setAttribute('aria-current', String(area === value));
+    item.setAttribute('aria-label', `${title}，${detail}`);
+    element(item, 'strong', title);
+    element(item, 'span', detail, 'area-detail');
+    if (kind === 'daily' && navigationSummary.daily_chat.unread) element(item, 'span', '新', 'badge');
+  }
+  element(nav, 'div', '当前区域', 'section-label');
+  for (const name of pagesForArea()) {
+    const item = button(nav, name, () => show(name), 'side-item');
+    if (opened === name) item.classList.add('active');
+    if (name === '待我处理' && ((!live && !decision) || (live && (livePendingCount || navigationSummary.work_tasks.pending_approval)))) element(item, 'span', live ? String(livePendingCount || navigationSummary.work_tasks.pending_approval) : '1', 'badge');
+    if (name === '主动消息' && live && proactiveUnread) element(item, 'span', '新', 'badge');
+  }
+  const visible = sessions.filter(session => nextSessionArea(session) === area);
+  for (const session of visible) {
+    const item = button($('#sessions'), session.title, () => switchSession(session), 'project-row');
     item.title = session.title;
-    item.setAttribute('aria-current',String(session === current));
-  });
-  if (live) button($('#sessions'),'＋ 新建会话',()=>switchSession({id:0})).disabled = busy || !current.id;
-  else button($('#sessions'),'＋ 新建会话',()=>{
-    sessions.push({title:`新会话 ${sessions.length+1}`,messages:[]});
+    item.setAttribute('aria-current', String(session === current));
+  }
+  if (area === 'daily' && live) button($('#sessions'), '＋ 新建日常聊天', () => switchSession({id:0, title:'日常对话'})).disabled = busy;
+  if (area === 'work' && live) button($('#sessions'), '＋ 新建工作任务', () => show('后台任务'), 'quiet-button').disabled = busy;
+  if (!live && area === 'work') button($('#sessions'), '＋ 新建工作会话', () => {
+    sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
     switchSession(sessions.at(-1));
   });
 }
+function nextSessionArea(session) {
+  if (session.work === true) return 'work';
+  if (session.work === false) return 'daily';
+  return area === 'work' && session !== sessions[0] ? 'work' : 'daily';
+}
+
 function switchSession(session) {
   current.scroll = feed.scrollTop;
   current.draft = editor.value;
@@ -205,7 +252,7 @@ function switchSession(session) {
   current = session;
   editor.value = current.draft || '';
   drawer(false);
-  show(document.body.dataset.layout === 'a' ? pages[0] : '',false);
+  show(document.body.dataset.layout === 'a' ? pagesForArea()[0] : '',false);
   render();
   feed.scrollTop = current.scroll || 0;
   editor.focus();
@@ -387,7 +434,7 @@ function show(name,focus=true) {
   panel.scrollTop = current.positions?.[name] || 0;
   if (focus) close.focus({preventScroll:true});
 }
-$('#panelButton').onclick = ()=>show(opened ? '' : pages[0]);
+$('#panelButton').onclick = ()=>show(opened ? '' : pagesForArea()[0]);
 function openTask(task) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
@@ -407,9 +454,9 @@ function layout(mode) {
     item.setAttribute('aria-pressed',String(selected));
     item.onclick = ()=>layout(item.dataset.layout);
   }
-  show(mode==='a' ? pages[0] : '');
+  show(mode==='a' ? pagesForArea()[0] : '');
 }
-const actions = () => [...pages.map(name=>[name,()=>show(name)]),
+const actions = () => [...pages.map(name=>[name,()=>{ area = (dailyPages.includes(name) ? 'daily' : 'work'); show(name); }]),
   ...sessions.map(session=>[session.title,()=>switchSession(session)]),
   ...lastActivityTasks.map(task=>[`任务 · ${task.title}`,()=>openTask(task)])];
 let filtered = [], index = 0;
@@ -482,6 +529,16 @@ function desktopCloseWarning(event) {
   return event.returnValue;
 }
 window.addEventListener('beforeunload', desktopCloseWarning);
+async function refreshNavigationSummary() {
+  if (!live || !stamp) return;
+  try {
+    const response = await fetch('/navigation-summary', {headers:{'X-Preview':key,'X-Session':stamp}});
+    if (!response.ok) return;
+    navigationSummary = await response.json();
+    proactiveUnread = Boolean(navigationSummary.daily_chat?.unread);
+    navigate();
+  } catch {}
+}
 async function sync(text, target, sentImages=[]) {
   if (busy) return;
   busy = true;
@@ -529,6 +586,7 @@ async function sync(text, target, sentImages=[]) {
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
     setConnectionState('connected');
     $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+    await refreshNavigationSummary();
   } catch (error) {
     stamp = '';
     if (text) {
