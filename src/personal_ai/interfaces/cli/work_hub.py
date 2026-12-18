@@ -2,10 +2,12 @@
 from .status import _chat_phase
 
 
-def handle_work_hub(call, prompt, *, choose, display, clean):
-    result = call('/runtime/work-hub/dialogue', method='POST', body={'prompt': prompt})
+def handle_work_hub(call, prompt, *, choose, display, clean, previous=None):
+    result = call('/runtime/work-hub/dialogue', method='POST', body={'prompt': prompt, **({'previous': previous} if previous else {})})
     intent = result['intent']
     display(clean(result['message']))
+    if intent == 'reply':
+        return dict(original=result['original'], draft=result['message']) if len(result['message']) <= 8000 else None
     if intent == 'approve':
         items = call('/runtime/todo')
         for item in items:

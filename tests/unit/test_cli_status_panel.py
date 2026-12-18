@@ -118,3 +118,30 @@ def test_rsi_panel_keeps_selection_after_detail(monkeypatch):
     assert show_rsi_panel(composer, api)==['2']
     assert '独立审查通过' in frames[3] and '返回' in frames[3]
     assert '› 技能 #2' in frames[4] and '本机全部' in frames[-1]
+
+
+def test_refresh_reuse_switch_and_timeout():
+    from threading import Event
+    from personal_ai.interfaces.cli.status_panel import BalanceRefresh
+    refresh = BalanceRefresh()
+    release = Event()
+    old = refresh.start('a', lambda: release.wait(2))
+    assert refresh.start('a', lambda: None) is old
+    assert refresh.read(old) == (None, None, True)
+    new = refresh.start('b', lambda: 23)
+    assert new.result(1) == 23
+    release.set()
+    old.result(1)
+    assert refresh.read(old)[0] is None
+    assert refresh.read(new) == (23, None, False)
+    def offline():
+        raise TimeoutError()
+    failed = refresh.start('b', offline)
+    assert isinstance(failed.exception(1), TimeoutError)
+    assert refresh.read(failed)[0] == 23
+
+
+def test_quick_commands_and_help_catalog():
+    from personal_ai.interfaces.cli.chat import _COMMANDS, _QUICK_COMMANDS, command_help
+    assert list(_QUICK_COMMANDS) == '/new /resume /model /status /skills /help /exit'.split()
+    assert {name: hint for name, _, hint in command_help()} == _COMMANDS

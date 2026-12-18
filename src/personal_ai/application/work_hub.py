@@ -1,4 +1,5 @@
 """工作总会话只路由和展示摘要，执行及权限留给 Runtime。"""
+import json
 import re
 
 from datetime import datetime, timedelta
@@ -140,6 +141,10 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
                 'discuss': '没有更改任何工作。可以在日常聊天中讨论方案。',
                 'route': '这是新工作吗？也可以补充要继续或查看的工作名称。', 'handoff': '请核对从日常聊天交来的要求。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
+    if intent == 'inspect' and not count:
+        messages[intent] = ('没有符合这次查询的工作。' if tasks else '目前还没有工作。直接告诉我想做什么，我会在这里跟进。')
+        if any(t['status'] == 'completed' for t in tasks):
+            messages[intent] += ' 可以到「工作成果」查看已完成的内容。'
     if intent == 'create' and (name := project_name(text)):
         messages[intent] = f'将归入「{name}」项目。只按名称归类，不会获得项目文件权限。'
     if intent in ACTIONS:
@@ -149,3 +154,22 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
     return dict(space='work', session_role='work_hub', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'route', 'approve', 'handoff'))
+
+
+def inline_prompt(text, previous=None):
+    """纯文本请求仅接续上一份可见草稿，不访问任务、项目或工具。"""
+    text = text.strip()
+    if (len(text) > 2000 or project_name(text) or re.search(
+            r'密码|密钥|令牌|凭据|https?://|@|[/\\]|token|secret|api.key|#\d|文件|附件|授权|审批|发给|发送|上传|下载|保存|删除|执行|定时|联网|搜索|查找|工作目录|项目|任务|后台|提醒|发布|交接|取消|暂停|继续工作', text, re.I)):
+        return None
+    follow = previous and re.match(r'^(?:请|帮我)?(?:再|更|换个|改成|改为|改短|缩短|精简|润色一下|活泼|简短|换一种|语气|把它|把上面)', text)
+    if not follow and not re.search(r'直接(?:回复|回答|给我)|只(?:需|要)?(?:回复|回答|给出|输出)|^(?:请|帮我|麻烦你|请帮我)?(?:翻译|解释|润色|改写|写一[段句首条封]|起草一[段封]|什么是)', text):
+        return None
+    if re.search('使用工具|调用工具', re.sub('(?:不用|不|不要|无需)(?:使用|调用)工具', '', text)):
+        return None
+    original = previous['original'] if follow else text
+    content = dict(原始要求=original)
+    if follow:
+        content.update(上一稿=previous['draft'], 本次修改=text)
+    return original, ('仅在当前对话内回答或修改文字，保留原始要求中的字数、格式和范围限制。只输出答复正文。'
+                      '没有工具，不得声称已执行外部操作。\n' + json.dumps(content, ensure_ascii=False))

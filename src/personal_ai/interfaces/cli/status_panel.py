@@ -1,5 +1,8 @@
 """Inline, keyboard-driven status panel. Keep terminal scrollback and selection native."""
 
+from concurrent.futures import Future
+from threading import Thread
+
 from rich.cells import cell_len
 from rich.text import Text
 
@@ -12,6 +15,40 @@ TASKS_TAB = STATUS_TABS.index('Tasks')
 PERMISSIONS_TAB = STATUS_TABS.index('Permissions')
 # The same column is used on every page, even when the pages are loaded lazily.
 _LABEL_WIDTH = cell_len('已记住的只读范围')
+
+
+class BalanceRefresh:
+    """Keep one connection's last result. Workers never write to the terminal or shared cache."""
+    def __init__(self):
+        self.identity = self.request = self.cached = None
+
+    def start(self, identity, fetch):
+        if identity != self.identity:
+            self.identity, self.cached = identity, None
+        elif self.request is not None:
+            if not self.request.done():
+                return self.request
+            self.read(self.request)
+        request = self.request = Future()
+
+        def run():
+            try:
+                request.set_result(fetch())
+            except Exception as error:
+                request.set_exception(error)
+
+        Thread(target=run, daemon=True, name='balance-refresh').start()
+        return request
+
+    def read(self, request):
+        if request is not self.request:
+            return None, ValueError('连接已改变'), False
+        if not request.done():
+            return self.cached, None, True
+        error = request.exception()
+        if error is None:
+            self.cached = request.result()
+        return self.cached, error, False
 
 
 def _clean(value):
@@ -184,7 +221,13 @@ def show_status_panel(composer, load_page, *, start=0, tabs=STATUS_TABS, heading
                                                           version, tabs=('详情',), heading=heading)
                     detail_offset = offset
                 while True:
-                    key = composer.key(0.25)
+                    refreshing = tab == 0 and getattr(load_page, 'waiting', False)
+                    key = composer.key(0.05 if refreshing else 0.25)
+                    if key is None and refreshing:
+                        updated = load_page(tab)
+                        if updated != pages[tab]:
+                            pages[tab] = updated
+                            break
                     if key == 'paste_start':
                         # Drain bracketed paste without applying it to the hidden composer draft.
                         composer.pasting = True

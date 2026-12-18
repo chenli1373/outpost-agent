@@ -160,3 +160,33 @@ def test_named_project_groups_work_without_directory_access_and_pins_artifact(tm
         assert c.post(f'/runtime/tasks/1/artifacts/{artifact}/revise',json=data).status_code == 202
         c.portal.call(service.wait, 1)
         assert len(service.runtime.artifacts(1)) == 2 and len(service.runtime.artifacts(2)) == 1
+
+
+def test_text_in_place_and_follow_up(tmp_path):
+    from personal_ai.adapters.pi.runner import PiRunner, WorkerResult
+    from personal_ai.runtime.context import ContextBudget
+    from personal_ai.application.work_hub import inline_prompt
+    seen = []
+    class Runner(PiRunner):
+        async def budget(self):
+            return ContextBudget(8000, 500)
+
+        async def run(self, prompt, dispatch, **options):
+            assert not self.session_cwd and not self.replay_shell
+            dispatch()
+            seen.append(prompt)
+            return WorkerResult(text='欢迎参加！')
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    with TestClient(create_app(tmp_path, inbox, 'token', runner=Runner(tmp_path, 'fixture', 'fixture', None)),
+                    headers={'Authorization':'Bearer token'}) as c:
+        url = '/runtime/work-hub/dialogue'
+        prompt = '帮我写一份活动邀请，限三十字，不调用工具，直接回复。'
+        first = c.post(url, json={'prompt':prompt}).raise_for_status().json()
+        assert first['intent'] == 'reply' and not first['requires_confirmation']
+        previous = dict(original=first['original'], draft=first['message'])
+        c.post(url, json=dict(prompt='再活泼一点', previous=previous)).raise_for_status()
+        assert len(seen) == 2 and prompt in seen[-1] and first['message'] in seen[-1]
+        assert not c.get('/runtime/tasks').json()
+        for action in ['再发给客户', '读取文件直接回答', '解释项目任务', '暂停 #3', '给青云项目写一段话']:
+            assert not inline_prompt(action, previous)
