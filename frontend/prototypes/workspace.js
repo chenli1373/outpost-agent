@@ -887,15 +887,17 @@ async function settingsPage() {
   const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动提醒只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
-    const status=element(box,'section','','detail-card'); element(status,'strong',state.enabled?'主动消息已开启':'主动消息已关闭');
+    const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
     element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
     const actions=element(status,'div','','button-row');
     button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(state.enabled?'off':'on'),'secondary');
     button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(state.paused?'resume':'pause'),'quiet-button');
     const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
     element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
-    element(schedule,'small',state.next_due_at ? `下次检查：${state.next_due_at}` : '下次检查时间待核实');
-    element(box,'p',state.unread?'有未读的主动消息，请打开对话详情查看。':'目前没有未读主动消息。');
+    element(schedule,'small',state.paused ? '暂停期间不会自动检查或发送提醒' : state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
+    element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
+    if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
+    element(box,'p',state.unread?'有未读主动消息，请打开「主动消息」查看。':'目前没有未读主动消息。');
   } catch {box.textContent='暂时无法读取提醒设置。';button(box,'重新读取',()=>show('提醒设置'))}
 }
 async function settingsAction(operation) {
