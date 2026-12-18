@@ -832,6 +832,9 @@ function memoryScope(scope) {
 function memoryDate(value) {
   return value ? shortTime(value) : '时间待核实';
 }
+function memoryExpiry(value) {
+  return value ? shortTime(value) : '长期有效';
+}
 async function memoryPage() {
   const box=element(panel,'section'); element(box,'p','正在读取已确认的记忆…');
   try {
@@ -846,13 +849,13 @@ async function memoryPage() {
       element(status,'span',item.status==='confirmed'?'已确认':'状态待核实');
       element(status,'span',memoryKinds[item.kind] || item.kind || '类型待核实');
       const facts=element(card,'div','','memory-facts');
-      for (const [label,value] of [['适用范围',memoryScope(item.scope)],['建立时间',memoryDate(item.created_at)],['最近修改',memoryDate(item.updated_at)]]) {
+      for (const [label,value] of [['适用范围',memoryScope(item.scope)],['建立时间',memoryDate(item.created_at)],['最近修改',memoryDate(item.updated_at)],['有效期',memoryExpiry(item.expires_at)]]) {
         const fact=element(facts,'div','','memory-fact'); element(fact,'small',label); element(fact,'span',value);
       }
       element(card,'p','修改会产生新的确认版本，历史会话和任务证据仍会保留。','memory-note');
       const editor=element(card,'div','','memory-editor'); editor.hidden=true;
       const input=element(editor,'input'); input.value=item.text; input.setAttribute('aria-label','修改记忆内容');
-      button(editor,'保存修改',()=>memoryAction(item.id,'correct',card,{...item,text:input.value}),'primary');
+      button(editor,'保存修改',()=>memoryAction(item.id,'correct',card,{...item,text:input.value,expires_at:item.expires_at || null}),'primary');
       button(editor,'取消',()=>editor.hidden=true,'quiet-button');
       const actions=element(card,'div','','button-row');
       button(actions,'修改',()=>{editor.hidden=false;input.focus();input.select()},'secondary');

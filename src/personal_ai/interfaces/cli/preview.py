@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 import re
 from secrets import token_urlsafe, compare_digest
 from urllib.request import build_opener, ProxyHandler, Request
@@ -24,6 +25,13 @@ def preview_server(directory, state, port):
 
     def owner():
         return call('/daily-chat/work-link')['work_link']['owner']
+
+    def memory_expiry(value):
+        if value is None or value == '':
+            return None
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value, timezone.utc).isoformat().replace('+00:00', 'Z')
+        return value
 
     def project_label(value):
         if not value:
@@ -185,7 +193,8 @@ def preview_server(directory, state, port):
                     result = call('/memories?status=confirmed')
                     result = {'items': [{'id': item['id'], 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
                                          'scope': item['scope'], 'status': item['status'],
-                                         'created_at': item.get('created_at'), 'updated_at': item.get('updated_at')}
+                                         'created_at': item.get('created_at'), 'updated_at': item.get('updated_at'),
+                                         'expires_at': memory_expiry(item.get('expires_at'))}
                                         for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
@@ -252,7 +261,8 @@ def preview_server(directory, state, port):
                                   'delete': ('/memories/%d/delete' % memory_id, 'POST')}
                         if operation == 'correct':
                             result = call('/memories/%d' % memory_id, 'PUT', {
-                                'key': body['key'], 'text': body['text'], 'scope': body['scope'], 'kind': body['kind']})
+                                'key': body['key'], 'text': body['text'], 'scope': body['scope'], 'kind': body['kind'],
+                                'expires_at': body.get('expires_at')})
                         else:
                             if operation not in routes: return self.send_error(400)
                             result = call(routes[operation][0], 'POST', {})

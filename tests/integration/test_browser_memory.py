@@ -10,7 +10,7 @@ def test_preview_memory_is_limited_and_mutations_are_explicit(tmp_path, monkeypa
         from io import BytesIO
         calls.append((request.selector, request.method, request.data))
         if request.selector.startswith('/memories?'):
-            data={'items':[{'id':2,'value':'偏好先给结论','kind':'preference','scope':'global','status':'confirmed'}]}
+            data={'items':[{'id':2,'value':'偏好先给结论','kind':'preference','scope':'global','status':'confirmed','expires_at':1700000000}]}
         else: data={'id':2,'status':'disabled'}
         return BytesIO(json.dumps(data).encode())
     monkeypatch.setattr('urllib.request.OpenerDirector.open',respond)
@@ -20,7 +20,7 @@ def test_preview_memory_is_limited_and_mutations_are_explicit(tmp_path, monkeypa
     with server:
         t=Thread(target=server.serve_forever,daemon=True);t.start()
         try:
-            assert request('GET','/memory')[0]==200
+            status, memory_body = request('GET','/memory'); assert status==200 and b'2023-11-14T22:13:20Z' in memory_body
             status,body=request('POST','/memory/action',json.dumps({'id':2,'operation':'disable'}).encode())
             assert status==200 and b'disabled' in body and calls[-1][0]=='/memories/2/disable'
         finally:server.shutdown();t.join()
