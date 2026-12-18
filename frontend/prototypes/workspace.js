@@ -497,7 +497,11 @@ async function sync(text, target, sentImages=[]) {
       body:target || (text ? JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
     stale = response.status === 409;
-    if (!response.ok) throw Error();
+    if (!response.ok) {
+      let detail = '';
+      try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+    }
     const data = await response.json();
     const previous = current.id;
     if (previous !== data.owner && (previous || target)) {
@@ -525,7 +529,7 @@ async function sync(text, target, sentImages=[]) {
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
     setConnectionState('connected');
     $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
-  } catch {
+  } catch (error) {
     stamp = '';
     if (text) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
@@ -533,7 +537,7 @@ async function sync(text, target, sentImages=[]) {
       attachments = [...sentImages.map(item => ({...item})), ...attachments];
       renderAttachments();
     }
-    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
+    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
   } finally {
     busy = false;
     editor.readOnly = false;

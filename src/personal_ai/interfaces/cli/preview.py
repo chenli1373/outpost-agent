@@ -235,6 +235,18 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
                 self.send_error(400, '图片格式或内容无效')
 
+        @staticmethod
+        def upstream_error(error):
+            try:
+                raw = error.read(4096).decode('utf-8', errors='replace')
+                body = json.loads(raw) if raw else {}
+                detail = body.get('detail') if isinstance(body, dict) else None
+                if isinstance(detail, str) and detail.strip():
+                    return detail.strip()[:500]
+            except (OSError, ValueError, TypeError):
+                pass
+            return f'本机服务返回 HTTP {error.code}'
+
         def chat(self, data):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
@@ -398,8 +410,11 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
                                model=result.get('model_alias') or (result.get('session_model') or {}).get('model'))
+            except HTTPError as error:
+                status = error.code if 400 <= error.code <= 599 else 502
+                return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=status)
             except (OSError, KeyError, TypeError, ValueError):
-                return self.reply(b'{}', status=502)
+                return self.reply(json.dumps({'error': '暂时无法读取本机服务结果'}, ensure_ascii=False).encode(), status=502)
             finally:
                 lock.release()
             self.reply(json.dumps(payload).encode())
