@@ -174,7 +174,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             try:
                 query = previous['content'] if previous and source == 'reply' else ''
                 available = read_memories()
-                memories = select_memories(available, query, proactive=source == 'proactive', diagnostics=diagnostics,
+                candidates = available
+                if source == 'proactive' and available:
+                    recent = records.last_proactive_interests()
+                    candidates = [row for row in available if row['id'] not in recent]
+                    diagnostics['recent_interest_skipped'] = len(available) - len(candidates)
+                memories = select_memories(candidates, query, proactive=source == 'proactive', diagnostics=diagnostics,
                                            reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
             except OperationalError:
                 diagnostics['read_failed'] = True

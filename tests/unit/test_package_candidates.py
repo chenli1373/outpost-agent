@@ -420,7 +420,8 @@ def test_concurrent_generators_do_not_dispatch_same_round_twice(setup):
     asyncio.run(exercise())
 
 
-def test_three_failed_rounds_remain_exhausted_after_resume(setup):
+@pytest.mark.parametrize('identical, expected', [(True, 2), (False, 3)])
+def test_failed_rounds_remain_exhausted_after_resume(setup, identical, expected):
     import asyncio
     from personal_ai.application.package_revision_service import generate_package_candidate
     from personal_ai.agents.experience import SkillPatchError
@@ -431,14 +432,14 @@ def test_three_failed_rounds_remain_exhausted_after_resume(setup):
 
     async def runner(prompt):
         calls.append(prompt)
-        return '{}'
+        return '{}' if identical else json.dumps({'bad':len(calls)})
 
     kwargs = dict(runner=runner, model_id='fixture', call_limit=8, authorize=lambda db: None)
     for _ in range(2):
         with pytest.raises(SkillPatchError):
             asyncio.run(generate_package_candidate(candidates, number, **kwargs))
-    assert len(calls) == 3
-    assert library.store.automatic_usage()['used'] == 3
+    assert len(calls) == expected
+    assert library.store.automatic_usage()['used'] == expected
 
 
 def test_daily_budget_rejection_does_not_leave_unknown_dispatch_record(setup):

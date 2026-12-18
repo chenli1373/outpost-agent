@@ -544,6 +544,19 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
 
+    def last_proactive_interests(self):
+        with self.store.session() as db:
+            owner = self._proactive_session(db)
+            if not owner or work_dreams.excluded(db, owner):
+                return set()
+            row = db.execute("""SELECT r.memory_ids, r.diagnostics FROM daily_chat_messages m
+                LEFT JOIN daily_memory_recall r ON r.message=m.id WHERE m.session_id=?
+                AND m.source='proactive' ORDER BY m.id DESC LIMIT 1""", (owner,)).fetchone()
+            if not row or not row['memory_ids']:
+                return set()
+            reasons = json.loads(row['diagnostics'] or '{}').get('sent_reasons', [])
+            return {n for n, reason in zip(json.loads(row['memory_ids']), reasons) if reason == 'interest'}
+
     def recent_matches(self, cutoff, session_id=None, *, proactive=False):
         """只看同会话同渠道最近的直接匹配，不让自动附带的条目自我强化。"""
         with self.store.session() as db:

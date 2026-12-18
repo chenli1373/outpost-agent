@@ -142,10 +142,19 @@ class Memory:
                 params.append(value)
         where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
         with self.store.session() as db:
-            return [dict(row) | {'category': canonical_memory_kind(row['kind']),
-                                'source': ('observation' if row['source_batch'] is not None else
-                                             'user' if row['source_ticket'] is None else 'ticket')}
-                    for row in db.execute('SELECT * FROM memories' + where + ' ORDER BY id', params)]
+            db.execute('BEGIN')
+            items = []
+            for row in db.execute('SELECT * FROM memories' + where + ' ORDER BY id', params):
+                item = dict(row, category=canonical_memory_kind(row['kind']),
+                            source='observation' if row['source_batch'] is not None else
+                            'user' if row['source_ticket'] is None else 'ticket')
+                if row['key'].startswith('learned_') and row['status'] in ('candidate', 'confirmed'):
+                    from .learning import valid, origin, evidence
+                    if not valid(db, row):
+                        continue
+                    item.update(origin(db, evidence(db, row['id'])), source='observation')
+                items.append(item)
+            return items
 
     def search(self, query='', *, scope=None, kind=None, status=None):
         """Search management history, including expired and disabled entries."""
@@ -500,9 +509,8 @@ class Memory:
                     return {'items': items, 'next_before': items[-1]['id']}
                 item = {key: row[key] for key in ('id', 'value', 'source_ticket', 'source_batch', 'expires_at')}
                 if row['key'].startswith('learned_'):
-                    from .learning import evidence, sources
-                    link = evidence(db, row['id'])
-                    item['tasks'] = sorted({r['task_id'] for r in sources(db, row['scope'], link['slot'])})
+                    from .learning import evidence, origin
+                    item.update(origin(db, evidence(db, row['id'])))
                 if labels[row['scope']]:
                     item['label'] = labels[row['scope']]
                 items.append(item)

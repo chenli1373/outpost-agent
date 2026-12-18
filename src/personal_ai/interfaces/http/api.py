@@ -6720,7 +6720,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         from ...personalization.learning import pending
         if not runtime_service or runtime_service.runtime.store.path != memory.store.path:
             return {'items': []}
-        return {'items': pending(memory)}
+        from ...rsi.engine import snapshot
+        return {'items': pending(memory), 'improvements': snapshot(memory.store, limit=3)['items']}
 
     @app.get('/memories')
     async def memories(inbox: Inbox, q: str = Query(default='', max_length=500),

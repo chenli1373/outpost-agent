@@ -1,5 +1,6 @@
 """Incremental local learning from project feedback. Never dispatch a model or grant sharing."""
 from hashlib import sha256
+from pathlib import Path
 import json
 import time
 
@@ -39,7 +40,8 @@ def digest(value):
 def record(db, scope, note, text, choices):
     kind = feedback_kind(text)
     if choices:
-        if any(not x.strip() or len(x)>240 for x in choices) or len(set(choices)) != len(choices) or len(choices) < 2 or text not in choices:
+        if (any(not x.strip() or len(x) > 240 for x in choices) or len(set(choices)) != len(choices)
+                or len(choices) < 2 or text not in choices):
             raise StateConflict('请核对可选项与实际选择。')
         for item in choices:
             ensure_memory_safe('choice', item)
@@ -50,7 +52,10 @@ def record(db, scope, note, text, choices):
     db.execute('''INSERT INTO feedback_evidence(note,scope,slot,setting,kind,choices,recorded)
         VALUES (?,?,?,?,?,?,?) ON CONFLICT(note) DO NOTHING''',
         (note, scope, digest(group), digest(value), kind, json.dumps(choices), int(time.time())))
-    return decision(f'note:{note}', kind)
+    saved = db.execute('SELECT kind,choices FROM feedback_evidence WHERE note=?', (note,)).fetchone()
+    if json.loads(saved['choices']) != list(choices):
+        raise StateConflict('这条意见已记录，原来的选项不同。')
+    return decision(f'note:{note}', saved['kind'])
 
 
 def sources(db, scope, slot):
@@ -62,6 +67,8 @@ def sources(db, scope, slot):
 
 
 def evidence(db, number):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='learned_preferences'").fetchone():
+        return None
     return db.execute('SELECT * FROM learned_preferences WHERE memory_id=?', (number,)).fetchone()
 
 
@@ -118,14 +125,25 @@ def consolidate(memory, limit=16):
                        (number, scope, slot, first['setting'], json.dumps([r['note'] for r in rows])))
 
 
+def origin(db, link):
+    notes = set(json.loads(link['evidence']))
+    tasks = sorted({r['task_id'] for r in sources(db, link['scope'], link['slot']) if r['note'] in notes})
+    if not tasks:
+        return dict(project='原项目', tasks=[])
+    label = db.execute("""SELECT json_extract(detail,'$.label') FROM runtime_events
+                       WHERE task_id=? AND type='work_hub_project' ORDER BY id DESC LIMIT 1""", (tasks[0],)).fetchone()
+    directory = db.execute('SELECT directory FROM runtime_project_sessions WHERE task_id=?', (tasks[0],)).fetchone()
+    name = label[0] if label else Path(directory[0]).name if directory else f'任务 #{tasks[0]} 所在的项目'
+    return dict(project=name, tasks=tasks)
+
+
 def pending(memory):
     consolidate(memory)
     with memory.store.session() as db:
         db.execute('BEGIN')
         items = []
-        for row in db.execute('''SELECT m.*,l.slot FROM memories m JOIN learned_preferences l ON m.id=l.memory_id
+        for row in db.execute('''SELECT m.*,l.slot,l.evidence FROM memories m JOIN learned_preferences l ON m.id=l.memory_id
                 WHERE m.status='candidate' AND m.expires_at>? ORDER BY m.id DESC''', (int(time.time()),)):
             if valid(db, row):
-                tasks = sorted({r['task_id'] for r in sources(db, row['scope'], row['slot'])})
-                items.append(dict(id=row['id'], text=row['value'], tasks=tasks, expires_at=row['expires_at']))
+                items.append(dict(id=row['id'], text=row['value'], expires_at=row['expires_at'], **origin(db, row)))
         return items
