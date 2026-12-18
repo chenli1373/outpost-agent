@@ -260,7 +260,7 @@ function navigate() {
   }
   const work = live && area === 'work';
   const visible = work ? workThreads : sessions.filter(session => nextSessionArea(session) === area);
-  $('#sessionTitle').textContent = work ? '本窗口的工作对话' : '最近会话';
+  $('#sessionTitle').textContent = work ? (desktop ? '最近工作对话' : '本窗口的工作对话') : '最近会话';
   const more = visible.length > 5 ? element($('#sessions'),'details') : null;
   if (more) element(more,'summary','查看全部会话');
   for (const [index, session] of visible.entries()) {
@@ -293,7 +293,7 @@ function switchSession(session) {
     hub = current = session || newThread();
     editor.value = hub.draft || '';
     attachments = hub.attachments || [];
-    $('#notice').textContent = '各段对话共用当前工作。对话只在本窗口保留。';
+    $('#notice').textContent = desktop ? '可在左侧找回工作对话。' : '各段对话共用当前工作。对话只在本窗口保留。';
     show('',false); renderAttachments(); render();
     feed.scrollTop = hub.scroll ?? feed.scrollHeight;
     editor.focus(); return;
@@ -529,6 +529,7 @@ async function createHandoff(message) {
   }
 }
 function render() {
+  saveDesktop();
   if (live) {
     editor.placeholder = current === hub ? '交代工作、查进度或继续上次的任务' : '和 Outpost 聊聊';
     $('#delegate').hidden = current === hub;
@@ -746,14 +747,38 @@ document.onkeydown = event=>{
 let stamp = '';
 const drafts = new Map();
 const dailyPositions = new Map();
-const activeTaskStatuses = new Set(['running', 'pending', 'scheduled', 'paused', 'blocked']);
-function desktopCloseWarning(event) {
-  if (!desktop || !lastActivityTasks.some(task => activeTaskStatuses.has(task.status))) return;
-  event.preventDefault();
-  event.returnValue = 'Outpost 还有后台工作，关闭窗口会停止本轮本地服务。';
-  return event.returnValue;
+// Only persist display text. Never replay a pending operation or reattach a file.
+let desktopReady = false, saveTimer;
+function saveDesktop(immediate=false) {
+  if (!desktopReady || !stamp) return;
+  clearTimeout(saveTimer);
+  if (!immediate) {saveTimer = setTimeout(()=>saveDesktop(true), 160); return;}
+  const daily = new Map([...drafts].map(([id,item])=>[id,item.text]));
+  const owner = area==='daily' ? current : dailySession;
+  daily.set(owner.id, owner===current ? editor.value : owner.draft || '');
+  const threads = workThreads.map(t=>({id:t.id, title:t.title,
+    draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
+    messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
+  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
+    selected:hub.id,threads,daily:[...daily],theme:$('#theme').value}));
 }
-window.addEventListener('beforeunload', desktopCloseWarning);
+function restoreDesktop(saved) {
+  if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
+  if (desktopReady) return;
+  if (saved?.schema === 1 && saved.threads?.length) {
+    workThreads.splice(0,workThreads.length,...saved.threads.map(t=>({...t,work:true})));
+    hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
+    for (const [id,text] of saved.daily) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
+    if (!editor.value) editor.value = drafts.get(current.id)?.text || '';
+    $('#theme').value = saved.theme; theme();
+    if (saved.area==='work') setArea('work');
+    render();
+  }
+  desktopReady = true;
+  editor.addEventListener('input',()=>saveDesktop());
+  feed.addEventListener('scroll',()=>saveDesktop(),{passive:true});
+  window.addEventListener('pagehide',()=>saveDesktop(true));
+}
 async function refreshNavigationSummary() {
   if (!live || !stamp) return;
   try {
@@ -1415,8 +1440,8 @@ async function detail(task) {
               $('#notice').textContent = '文件暂时无法打开，请重新查看任务。';
             }
           };
-          button(fileActions,'打开文件',()=>openFile(false),'secondary');
-          button(fileActions,'下载副本',()=>openFile(true),'quiet-button');
+          if (!desktop) button(fileActions,'打开文件',()=>openFile(false),'secondary');
+          button(fileActions,desktop ? '另存为…' : '下载副本',()=>openFile(true),'quiet-button');
           element(card,'small','文件通过本机受控入口打开，不会暴露原始路径。');
         }
         const delivery = element(card,'div','','delivery-state');
@@ -1486,7 +1511,7 @@ function delegate() {
 if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
-  sync().finally(async()=>{ await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
+  sync().finally(async()=>{ window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
 }
 

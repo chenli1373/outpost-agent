@@ -1,6 +1,7 @@
 """Run one terminal session with its own local service lifetime."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import socket
 import subprocess
 import sys
 import threading
-import shutil
 from tempfile import mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
@@ -56,13 +56,23 @@ def stop_service(service):
 def main(root, argv=(), *, development=False):
     parser = argparse.ArgumentParser(prog='outpost-dev' if development else 'outpost', allow_abbrev=False, description='启动 Outpost 对话和本地服务')
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
-    parser.add_argument('--desktop', action='store_true', help='在 Linux 独立应用窗口中打开 Outpost')
+    parser.add_argument('--desktop', action='store_true', help='启动 Outpost 桌面应用')
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
         parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.desktop:
+        identity = 'org.outpost.' + ('Development' if development else 'Desktop')
+        identity += '.r' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+        try:
+            wake = subprocess.run(['gapplication', 'launch', identity], capture_output=True, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            sys.exit('无法连接 Linux 桌面会话，请检查图形环境和 gapplication。')
+        if wake.returncode == 0:
+            print('已唤醒 Outpost。')
+            return
     launch_directory = Path.cwd()
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
     if args.continue_latest:
@@ -138,9 +148,6 @@ def main(root, argv=(), *, development=False):
         wait_for_runtime(service, state, port)
         if args.desktop or (development and args.preview):
             from .preview import preview_server
-            browser = shutil.which('firefox') if args.desktop else None
-            if args.desktop and browser is None:
-                sys.exit('Linux 桌面入口需要安装 Firefox。请安装后重新启动 Outpost。')
             server, url = preview_server(root / 'frontend' / 'prototypes', state, port, mode='development' if development else 'daily', desktop=args.desktop)
             if not args.desktop:
                 with server:
@@ -148,21 +155,31 @@ def main(root, argv=(), *, development=False):
                     server.serve_forever()
                 return
             desktop_url_file = state / 'desktop-url'
-            desktop_url_file.write_text(url + '\n', encoding='utf-8')
-            desktop_url_file.chmod(0o600)
+            desktop_url_file.write_text(identity, encoding='utf-8')
             preview_thread = threading.Thread(target=server.serve_forever, name='outpost-preview', daemon=True)
             preview_thread.start()
-            profile = Path(mkdtemp(prefix='outpost-firefox-'))
             try:
-                print('Outpost Linux 窗口已启动，关闭窗口后本地服务会自动退出。', flush=True)
-                window = subprocess.Popen([browser, '--no-remote', '--new-instance', '--profile', str(profile),
-                                           '--new-window', url], start_new_session=True)
-                window.wait()
+                host = Path(__file__).resolve().with_name('linux_window.py')
+                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state)],
+                                      stdin=subprocess.PIPE, start_new_session=True) as window:
+                    try:
+                        window.stdin.write((url + '\n').encode())
+                        window.stdin.flush()
+                        print('关闭窗口后继续后台工作。再次启动可唤醒，Ctrl+Q 完全退出。', flush=True)
+                        if window.wait():
+                            sys.exit('桌面窗口启动失败，请检查 GTK 3 和 WebKitGTK 4.0。')
+                    finally:
+                        if window.poll() is None:
+                            window.terminate()
+                            try:
+                                window.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                window.kill()
             finally:
                 server.shutdown()
+                server.server_close()
                 preview_thread.join(timeout=5)
                 desktop_url_file.unlink(missing_ok=True)
-                shutil.rmtree(profile, ignore_errors=True)
             return
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:

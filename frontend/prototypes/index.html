@@ -433,6 +433,12 @@
       body.hide-nav .workspace.expanded {grid-template-columns:minmax(0,1fr) minmax(380px,44vw)}
     }
     @media(max-width:600px){.main-header{min-height:62px}.composer-footer{gap:3px}.message-text{font-size:.95rem}}
+    [data-desktop=true] .app {grid-template-rows:minmax(0,1fr)}
+    [data-desktop=true] .topbar {display:none}
+    [data-desktop=true] .topbar:has(#connectionRetry:not([hidden])) {display:flex;position:absolute;top:0;right:0;z-index:9}
+    [data-desktop=true] .topbar :is(.brand,#menu,#searchButton,#theme) {display:none}
+    [data-desktop=true] .main-header {min-height:68px}
+    [data-desktop=true] .sidebar {padding-top:20px}
 </style>
 </head>
 <body data-layout="c">

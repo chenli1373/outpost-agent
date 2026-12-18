@@ -29,7 +29,9 @@ from rich.text import Text
 from rich.theme import Theme
 
 
-_ESCAPE_KEYS = {b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
+from . import navigation
+
+_ESCAPE_KEYS = {b'\x1b[5~': 'page_up', b'\x1b[6~': 'page_down', b'\x1b[200~': 'paste_start', b'\x1b[201~': 'paste_end', b'\x1b[A': 'up',
                 b'\x1b[B': 'down', b'\x1b[C': 'right', b'\x1b[D': 'left', b'\x1b[3~': 'delete',
                 b'\x1b[1;3A': 'edit_queued', b'\x1b[1;2D': 'edit_queued',
                 b'\x1b[I': 'focus_in', b'\x1b[O': 'focus_out',
@@ -46,8 +48,9 @@ for code in (86, 118):
                 _ESCAPE_KEYS[f'\x1b[{code};{modifier + locks}{event}u'.encode()] = action
 _ESCAPE_KEYS.update({b'\x1b[27u': 'escape', b'\x1b[13;2u': 'newline',
                      b'\x1b[13;3u': 'alt_enter', b'\x1b[106;5u': 'newline'})
-_PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
+
+_PASTE_ESCAPE_KEYS = {b'\x1b[201~': 'paste_end'}
 
 _BACKGROUND_REPLY = re.compile(rb'\x1b\]11;rgb:([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})/([0-9a-fA-F]{2,4})(?:\x07|\x1b\\)')
 # Codex selects Catppuccin Mocha or Latte based on the terminal background.
@@ -351,11 +354,10 @@ def transcript_theme(light, selection):
         'markdown.table.border': 'dim', 'markdown.table.header': f'bold {lavender}',
         'chat.metrics': '#4f647e' if light else '#a8b9d1',
         'cli.selection': selection,
-        # Codex 0.177.3 uses blue 100/200 for the slash menu and a dark foreground.
         'cli.report.tab': 'bold #000000 on #dcdcdc' if light else 'bold #ffffff on #4c4c4c',
         'cli.report.mark': '#1c64c8' if light else '#63a8f8',
         'cli.report.key': 'bold #262626' if light else 'bold',
-        'cli.command.selection': 'bold #00002e on #a4cdfb' if light else 'bold #00002e on #63a8f8',
+        'cli.command.selection': 'bold #183d66 on #e1edf9' if light else 'bold #e7f2ff on #294565',
         'cli.status.model': '#08777d' if light else teal,
         'cli.status.directory': '#337327' if light else green,
         'cli.status.session': mauve,
@@ -499,7 +501,11 @@ class Composer:
         self.open_proactive_draft = None
         self.status = None
         self.session_status = ''
-        self.welcomed = False
+        self.quick_navigation = False
+        self.location = ''
+        self.recent = []
+        self.badge = ''
+        self.header_key = None
         self.activity = ''
         self.queued_messages = ()
         self.pending_steers = ()
@@ -826,6 +832,7 @@ class Composer:
 
     def message(self, speaker, text, *, markdown=False, image_count=0):
         console, code, (_, background) = self.transcript_console(self.size().columns)
+        self.recent = self.recent[-3:] + [(navigation.clean(speaker), navigation.clean(text[:500]))]
         if markdown:
             self.markdown(console, code, text)
         else:
@@ -908,13 +915,12 @@ class Composer:
 
     def welcome(self, directory):
         width = self.size().columns - 1
-        if not sys.stdout.isatty() or width < 24 or self.size().lines < 12:
+        if not sys.stdout.isatty() or width < 16 or self.size().lines < 6:
             return
         console, _, _ = self.transcript_console(width)
-        title = Text('  >_ ').append('Outpost', style='bold')
-        if version := outpost_version():
-            title.append(f' (v{version})', style='dim')
-        console.print(title, Text('     ' + directory, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
+        model = self.session_status.split(' · ', 1)[0].removesuffix(' 思考未知')
+        lines = navigation.heading(width, self.size().lines, outpost_version(), self.location, model, directory, self.badge)
+        console.print(*lines, Text('─' * width, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
 
     def skill_popup_lines(self, width, height):
         if height < 1:
@@ -984,7 +990,9 @@ class Composer:
     def completion_lines(self, width, height):
         if self.skill_picker:
             return self.skill_popup_lines(width, height)
-        count = min(8, height, len(self.matches))
+        limit = min(10, height)
+        hint = limit >= 4 and len(self.matches) > limit
+        count = min(limit - hint, len(self.matches))
         if count < 1:
             return []
         start = max(0, self.index - count + 1)
@@ -1004,6 +1012,10 @@ class Composer:
                 row.append(' '.join(details), style='not bold' if chosen else 'dim')
             row.truncate(width, overflow='ellipsis', pad=chosen)
             lines.append(row)
+        if hint:
+            arrows = ('↑' if start else '') + ('↓' if start + count < len(self.matches) else '')
+            lines.append(Text(f'  {arrows}  {self.index + 1} / {len(self.matches)}    Tab 补全  Esc 收起',
+                              style='dim', no_wrap=True, overflow='ellipsis'))
         return lines
 
     def render(self, label):
@@ -1149,6 +1161,9 @@ class Composer:
                 return 'cli.status.active'
             return 'chat.metrics'
 
+        if self.location:
+            status_fields = tuple(field for field in status_fields if not field.startswith(('Token ', '回合 ', '工具 '))
+                                  and not re.match(r'字符上下文剩 (?:100|[2-9]\d)%', field))
         for index, field in enumerate(status_fields):
             separator = '  ·  ' if metrics else ''
             if cell_len(separator + field) + metrics.cell_len > width and metrics:
@@ -1203,30 +1218,19 @@ class Composer:
         if self.session_status:
             margin = '  ' if label == '› ' and width >= 32 else ''
             width -= len(margin)
-            session_status = self.session_status
-            fields = session_status.split(' · ', 2)
-            if len(fields) == 3 and width >= 24 and cell_len(session_status) > width:
-                model, directory, title = fields
-                budget = width - 6  # Two separators, three columns each.
-                title = Text(title, overflow='ellipsis')
-                title.truncate(max(6, budget // 3))
-                project = Text(directory, overflow='ellipsis')
-                project.truncate(max(6, budget // 3))
-                if project.plain != directory:
-                    name = directory.rstrip('/').rsplit('/', 1)[-1]
-                    project = Text('…/' + name, overflow='ellipsis')
-                    project.truncate(max(6, budget // 3))
-                model = Text(model, overflow='ellipsis')
-                model.truncate(budget - title.cell_len - project.cell_len)
-                fields = (model.plain, project.plain, title.plain)
-            status = Text(margin, overflow='ellipsis')
-            if len(fields) == 3:
-                for index, (field, style) in enumerate(zip(fields, ('model', 'directory', 'session'))):
-                    if index:
-                        status.append(' · ', style='cli.status.secondary')
-                    status.append(field, style=f'cli.status.{style}')
-            else:
-                status.append(session_status, style='cli.status.secondary')
+            caption = self.location or self.session_status
+            if not self.location and cell_len(caption) > width and caption.count(' · ') == 2:
+                model, directory, title = caption.split(' · ')
+                path_title = f'…/{directory.split("/")[-1]} · {title}'
+                caption = f'{model} · {path_title}'
+                if cell_len(caption) > width:
+                    caption = path_title
+            status = Text(margin + caption, style='dim')
+            if self.command_input and not draft and self.location:
+                hint = '← 会话    / 命令    $ 技能' if width >= 56 else '← 会话'
+                if self.badge:
+                    hint = self.badge + ('    ← 会话' if width >= 56 else '')
+                status = navigation.pair(status, Text(hint, style='cli.status.waiting' if '待' in hint else 'dim'), width)
             footer.append(status)
         top = rows - len(footer) + 1
         cursor = top + input_offset + cursor_row - first_line, cursor_column
@@ -1580,6 +1584,32 @@ class Composer:
             finally:
                 self.clear()
 
+    def navigate_spaces(self, sessions, refresh, current, work):
+        summary = refresh() or {}
+        rows, split, index = navigation.destinations(sessions, summary, current, work)
+        with self.active():
+            previous = None
+            while True:
+                size = self.size()
+                summary = refresh() or {}
+                if previous != (size, index, summary):
+                    console, _, _ = self.transcript_console(size.columns)
+                    lines = navigation.sidebar(size, rows, split, index, summary, self.location, self.recent)
+                    print('\x1b[H', end='')
+                    console.print(*lines, sep='\n', end='', no_wrap=True)
+                    sys.stdout.flush()
+                    previous = (size, index, summary)
+                key = self.key(.25)
+                if key in ('escape', 'left', 'eof'):
+                    return None
+                if key in ('enter', 'right'):
+                    return rows[index][0]
+                if key in ('up', 'down'):
+                    index = (index + (1 if key == 'down' else -1)) % len(rows)
+                if key in ('page_up', 'page_down'):
+                    step = max(1, size.lines - 9)
+                    index = max(0, min(len(rows) - 1, index + (step if key == 'page_down' else -step)))
+
     def read_prompt(self, label, draft, candidates):
         self.command_input = True
         try:
@@ -1613,6 +1643,10 @@ class Composer:
                         self.input_notice = ''
                     if self.command_input and self.status is not None and self.handle_keymap(key):
                         continue
+                    if (key == 'left' and self.command_input and self.track_focus and not self._draft
+                            and not self.matches and not self.pasting and self.keymap_offset is None):
+                        self.quick_navigation = True
+                        return '/resume'
                     if key == 'open_proactive' and self.command_input and self.track_focus:
                         self.open_proactive_draft = self.snapshot()
                         return '/proactive'
@@ -1639,7 +1673,7 @@ class Composer:
                                 # A partial command must never grant access or disconnect an account.
                                 self.edit('tab')
                                 continue
-                            if choice.startswith('/') and choice.startswith(text) and not any(c.isspace() for c in text):
+                            if choice.startswith('/') and (choice.startswith(text) or not text.isascii()) and not any(c.isspace() for c in text):
                                 text = choice
                         token = text.lstrip().split(maxsplit=1)[0] if text.strip() else ''
                         if (self.command_input and self.pasted_images and token.startswith('/')

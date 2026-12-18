@@ -45,6 +45,7 @@ from .status import (format_account_balance, format_chat_activity, format_chat_f
                      format_turn_duration, runtime_status_guidance)
 from .status_panel import ACTIVITY_TAB, PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
+from .navigation import counts
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
 
@@ -439,6 +440,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
+    in_work_hub = False
     daily_title_loaded = False
     footer_models = None
     shown_briefings = set()
@@ -958,7 +960,28 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             title = new[0]['name'] if len(inbox_question) == 1 else f'{len(inbox_question)} 份材料'
             print(f'收到 {title}。想怎么处理？可以说“总结一下”“先留着”或“看看收件箱”。'.translate(_TERMINAL_CONTROLS), flush=True)
 
+    navigation_summary = {}
+    next_navigation = 0
+
+    def refresh_navigation(force=False):
+        nonlocal navigation_summary, next_navigation
+        if not workspace_chat or not styled_chat or (not force and monotonic() < next_navigation):
+            return navigation_summary
+        next_navigation = monotonic() + 5
+        try:
+            navigation_summary = call_api('/navigation-summary', timeout=0.5)
+        except _LOOKUP_ERRORS:
+            navigation_summary = None
+        unread, approval, attention, running = counts(navigation_summary or {})
+        values = (approval, attention, running, unread) if task is not None or in_work_hub else (approval, attention)
+        badge = ' · '.join(filter(None, values)) if navigation_summary is not None else '状态暂不可用'
+        if badge != composer.badge:
+            composer.badge = badge
+            composer.draft_dirty = True
+        return navigation_summary or {}
+
     def on_chat_idle():
+        refresh_navigation()
         refresh_inbox()
         check_watched_tasks()
         refresh_activity(task)
@@ -1156,6 +1179,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if alias == choice.get('alternate_alias') and skills.get(choice['alias']) is not choice:
             return alias
         return choice['alias']
+
+    def command_candidates(text):
+        if text.startswith('/') and not any(c.isspace() for c in text):
+            first = ('/new', '/resume', '/model', '/status', '/skills', '/help')
+            names = dict.fromkeys((*first, *_COMMANDS))
+            return [(name + ' ', len(name) + 1, _COMMANDS[name]) for name in names
+                    if name.startswith(text) or (not text.isascii() and text[1:] in _COMMANDS[name])]
+        return candidates(text)
 
     def candidates(text):
         if text.startswith('/wechat '):
@@ -1409,7 +1440,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 raise
             print_error('暂时无法预览会话。')
             return
-        title = '主动聊天预览' if proactive_chat else '总会话预览' if daily else f'会话 #{session_id} 预览'
+        title = '主动聊天预览' if proactive_chat else '日常聊天预览' if daily else f'会话 #{session_id} 预览'
         print(f'  {title}\n' if styled else title)
         if 'resume_messages' in history:
             print('对话已压缩。')
@@ -1438,6 +1469,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             badge = '  [后台]' if interactive and item.get('chat_detached') else ''
             return f"#{item['session_id']}  {item['status']}{badge}  {item['title']}".translate(_TERMINAL_CONTROLS)
 
+        if quick_picker and full_screen:
+            return composer.navigate_spaces(sessions, refresh_navigation, str((task or {}).get('session_id') or ''),
+                                            in_work_hub or task is not None)
         sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
         if not full_screen:
             for item in sessions:
@@ -2517,14 +2551,24 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if watch_proactive and watch_badge:
                             composer.status = watch_badge + composer.status
                         update_session_status(task, active_project)
-                        if not composer.welcomed and task is None:
-                            composer.welcome(composer.session_status.split(' · ', 2)[1])
-                            composer.welcomed = True
+                        summary_state = refresh_navigation(force=True)
+                        work = task is not None or in_work_hub
+                        model, folder, title = composer.session_status.split(' · ', 2)
+                        space = '工作任务' if work else '日常聊天'
+                        if in_work_hub and task is None:
+                            title = '总会话'
+                        composer.location = space if title == space else f'{space} · {title}'
+                        header_key = (composer.location, model, (task or {}).get('session_id'),
+                                      summary_state.get('daily_chat', {}).get('active_session_id') if not work else None)
+                        if composer.header_key != header_key:
+                            composer.recent.clear()
+                            composer.welcome(folder if (task or {}).get('project_directory') else '')
+                            composer.header_key = header_key
                     name = task.get('session_name') if task else pending_session_name
                     label = '› ' if styled_chat else (f'[{name}] 你 > ' if name else '你 > ')
                     if queue:
                         draft = merge_drafts(*queue, draft)
-                    raw_prompt = composer.read_prompt(label, draft, candidates)
+                    raw_prompt = composer.read_prompt(label, draft, command_candidates)
                     input_images = tuple(composer.pasted_images)
                     if raw_prompt.lstrip().startswith('/') and isinstance(draft, str) and draft.lstrip().startswith('/'):
                         draft = ''
@@ -3525,6 +3569,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         and task.get('attempts')):
                     command, args = '/retry', []
                 if command in ('/delete', '/archive'):
+                    if in_work_hub and task is None:
+                        print('当前是工作总会话。请先切换到要管理的日常聊天或具体工作。')
+                        continue
                     deleting = command == '/delete'
                     verb = '删除' if deleting else '归档'
                     if args:
@@ -3535,7 +3582,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         label = f"项目会话 #{task['session_id']}"
                     elif task is None and workspace_chat:
                         target = '/daily-chat'
-                        label = '总会话的聊天记录'
+                        label = '当前日常聊天记录'
                     else:
                         print(f'当前没有可{verb}的会话。')
                         continue
@@ -4390,6 +4437,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('无需压缩。')
                     continue
                 if command == '/resume':
+                    quick_picker, composer.quick_navigation = composer.quick_navigation, False
                     choice = args[0] if args else None
                     explicit_startup_target = startup_resume and choice not in (None, '--all', '--worktrees', '--archived')
                     branch = None
@@ -4434,7 +4482,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             rows = call_api('/runtime/sessions?picker=true&include_daily_chat=true')
                             choice = next((row['session_id'] for row in rows if str(row['session_id']).startswith('daily-chat:')), None)
                             if choice is None:
-                                print('总会话暂无聊天记录。')
+                                print('日常聊天暂无记录。')
                                 continue
                         elif not (choice.isascii() and choice.isdecimal()):
                             if len(choice) > 200:
@@ -4473,6 +4521,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             if not choice:
                                 draft = previous_draft
                                 continue
+                        if quick_picker and choice == 'hub' and not navigation_summary:
+                            print_error('工作服务暂时不可用，请稍后重试。')
+                            draft = previous_draft
+                            continue
+                        if quick_picker and choice in ('hub', 'daily'):
+                            in_work_hub = choice == 'hub'
+                            task_id, opened_history, pending_session_name = None, False, None
+                            last_daily_reply = None
+                            break
                         selected_startup_session = startup_resume
                         if choice.startswith('proactive-chat:'):
                             draft = previous_draft
@@ -4491,11 +4548,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             history = call_api('/daily-chat')
                             daily_title, daily_title_loaded = history.get('session_title'), True
                             messages = history['messages']
-                            if not messages:
-                                print('总会话暂无聊天记录。')
-                                draft = previous_draft
-                                continue
-                            print('已打开总会话。')
+                            in_work_hub = False
+                            print('已打开日常聊天。')
                             selection = opened.get('model_selection') or history.get('session_model') or {}
                             model_alias, footer_models = selection.get('alias'), None
                             if opened.get('api_changed'):
