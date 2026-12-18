@@ -2448,7 +2448,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         detail = ' · '.join(item for item in (progress, f"下一步：{step_hint}" if step_hint else '') if item)
                         items.append({'kind': '后台任务', 'id': task.get('id'), 'status': action or 'recovered',
                                       'title': title, 'message': '；'.join(filter(None, (hint, detail))),
-                                      'suggestion': f"打开任务 #{task.get('id')} 查看详情，确认后再继续"})
+                                      'suggestion': f"打开任务 #{task.get('id')} 查看详情"})
         except Exception:
             items.append({'kind': '后台任务', 'status': 'unknown', 'title': '后台任务',
                           'message': '任务状态暂时无法核对', 'suggestion': '稍后再查'})
