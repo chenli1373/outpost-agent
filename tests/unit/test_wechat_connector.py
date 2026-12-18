@@ -652,3 +652,24 @@ def test_delivery_query_releases_reserved_input_for_followup(tmp_path):
         await service.shutdown()
 
     asyncio.run(run())
+
+
+def test_hub_only_lists_wechat_shared_work(tmp_path):
+    async def run():
+        transport = Transport()
+        connector, service = make_connector(tmp_path, transport)
+        connector.bind('owner', 'owner')
+        for goal in ['电脑未共享资料', '准备读书清单']:
+            task = await service.submit(goal)
+            await service.wait(task.task_id)
+        connector.share_session(task.task_id)
+        for i, text in enumerate(['进入工作总会话', '查看工作进度', '回到日常聊天'], 1):
+            connector.receive(event(i, text))
+            await connector.sync_replies()
+        replies = [r[1] for r in transport.calls]
+        assert '工作总会话' in replies[0]
+        assert '读书清单' in replies[1] and '电脑未共享' not in replies[1]
+        assert '共享日常聊天' in replies[2]
+        assert connector.binding()['selection'] == 'main'
+        await service.shutdown()
+    asyncio.run(run())

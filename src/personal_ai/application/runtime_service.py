@@ -542,7 +542,7 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
-                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None):
+                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None, hub_revision=None):
         if upload:
             upload.check(references, prompt)
             if start_paused or include_git or scheduled_due or harness_replay or existing_material_only:
@@ -556,7 +556,8 @@ class RuntimeService:
             self._require_discovery_authorization(task_id)
             session_id = self.runtime.append_followup(
                 task_id, prompt + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
-                input_text=prompt, images=images, max_turns=self.max_turns, existing_material_only=True, record_input=record_input)
+                input_text=prompt, images=images, max_turns=self.max_turns, existing_material_only=True,
+                record_input=record_input, hub_revision=hub_revision)
             if session_id is None:
                 return None
             self._schedule(task_id, session_id, permission=self.runtime.permission_broker(task_id))

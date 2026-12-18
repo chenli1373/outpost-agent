@@ -899,7 +899,7 @@ class RuntimeStore:
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None, images=(),
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
-                        existing_material_only=False, record_input=None):
+                        existing_material_only=False, record_input=None, hub_revision=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -907,11 +907,15 @@ class RuntimeStore:
                 raise StateConflict('当前追问由原任务逐轮复验管理')
             if record_input is None and not harness_replay and self.inputs.first(db, task_id):
                 raise StateConflict('已有消息排队，请用 /queue 查看，或等它处理完再提交')
-            task = db.execute('''SELECT mode,status,model_call_limit FROM runtime_tasks
+            task = db.execute('''SELECT mode,status,model_call_limit,updated_at,session_archived FROM runtime_tasks
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
-            if task['mode'] != 'interactive':
+            if hub_revision is not None:
+                if (not existing_material_only or task['status'] != 'completed' or task['session_archived']
+                        or task['updated_at'] != hub_revision):
+                    raise StateConflict('任务已变化，请核对最新结果再修改。')
+            elif task['mode'] != 'interactive':
                 return None
             eligible = task['status'] in ('completed', 'interrupted', 'context_limit')
             web_declined = False

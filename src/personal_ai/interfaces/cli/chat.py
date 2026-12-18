@@ -34,6 +34,7 @@ from ...rsi.queries import approval_query, change_request, long_term_feedback, t
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
 from .rsi import progress_path, revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
+from .work_hub import handle_work_hub
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -436,6 +437,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     viewed_feedback = []
     viewed_repairs = []
     viewed_review = None
+    in_work_hub = False
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
@@ -498,7 +500,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if directory == home or directory.startswith(home + '/'):
             directory = '~' + directory[len(home):]
         if task is None:
-            title = pending_session_name or daily_title
+            title = '工作总会话' if in_work_hub else pending_session_name or daily_title
         else:
             title = task.get('session_name') or task.get('goal')
         fields = (f'{model} {thinking or "思考未知"}', directory, title or '新会话')
@@ -2454,6 +2456,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             composer.welcome(composer.session_status.split(' · ', 2)[1])
                             composer.welcomed = True
                     name = task.get('session_name') if task else pending_session_name
+                    if in_work_hub and task is None:
+                        name = '工作总会话'
                     label = '› ' if styled_chat else (f'[{name}] 你 > ' if name else '你 > ')
                     if queue:
                         draft = merge_drafts(*queue, draft)
@@ -2475,6 +2479,26 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
+                if workspace_chat and task is None and not queued_prompt and not command.startswith(('/', '$')):
+                    if not input_images and re.fullmatch(r'(?:打开|进入|切换到|切到|回到|去)?工作(?:总会话|任务|区)[。！]?', prompt):
+                        in_work_hub = True
+                        print('已进入工作总会话。可以直接交代工作、查看进度，或说“回到日常聊天”。')
+                        continue
+                    if in_work_hub:
+                        if not input_images and re.fullmatch(r'(?:回到|切到|切换到|返回|进入)?日常(?:聊天|对话)[。！]?', prompt):
+                            in_work_hub = False
+                            print('已回到日常聊天，后台工作会继续。')
+                            continue
+                        if input_images:
+                            draft = submitted_draft
+                            print_error('请在工作台核对图片后交办。图片未发送。')
+                            continue
+                        try:
+                            handle_work_hub(call_api, prompt, choose=permission_menu, display=print,
+                                            clean=lambda text: text.translate(_TERMINAL_CONTROLS))
+                        except _LOOKUP_ERRORS:
+                            print_error('请重新查看进度，核对工作是否已提交。')
+                        continue
                 shared_intent = parse_intent(prompt)
                 delivery_query = workspace_chat and not input_images and shared_intent.delivery_query
                 artifact_query = workspace_chat and not input_images and shared_intent.artifact_query

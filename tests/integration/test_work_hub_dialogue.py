@@ -36,3 +36,74 @@ def test_work_hub_dialogue_rejects_unknown_task(tmp_path: Path):
         response = client.post('/runtime/work-hub/dialogue', headers={'Authorization': 'Bearer token'},
                                json={'prompt': '继续', 'task_id': 999})
         assert response.status_code == 404
+
+
+def test_control_only_after_confirmation(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    service = RuntimeService(RuntimeStore(Store(tmp_path / 'runtime.sqlite3')), Adapter)
+    with TestClient(create_app(tmp_path, inbox, 'token', runtime_service=service), headers={'Authorization':'Bearer token'}) as c:
+        def ask(text):
+            return c.post('/runtime/work-hub/dialogue', json={'prompt':text}).raise_for_status().json()
+        for title in ('整理旧照片', '整理植物档案'):
+            c.post('/runtime/tasks', json=dict(prompt=title, mode='background', start_paused=True)).raise_for_status()
+        assert ask('先别创建任务')['intent'] == 'discuss'
+        assert ask('有哪些需要我确认')['intent'] == 'approve'
+        assert len(ask('继续')['candidates']) == 2
+        assert not ask('继续 #999')['candidates']
+        assert not ask('取消不存在的任务')['candidates']
+        rows = ask('取消植物档案')['candidates']
+        assert len(rows) == 1 and rows[0]['id'] == 2
+        data = dict(prompt='取消植物档案', task_id=2, action='cancel', confirmed=True, revision='outdated')
+        path = '/runtime/work-hub/confirm'
+        assert c.post(path, json=data).status_code == 409
+        assert service.status(2)['status'] == 'paused'
+        data.update(revision=rows[0]['updated_at'])
+        assert c.post(path, json=data).raise_for_status().json()['status'] == 'cancelled'
+        assert c.post(path, json=data).status_code == 409
+        assert service.status(1)['status'] == 'paused'
+
+
+def test_hub_amends_existing_result_without_new_tools(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    import time
+    service = RuntimeService(RuntimeStore(Store(tmp_path / 'db')), Adapter)
+    with TestClient(create_app(tmp_path, inbox, 'token', runtime_service=service), headers={'Authorization':'Bearer token'}) as c:
+        c.post('/runtime/tasks', json={'mode':'background', 'prompt':'草稿一'}).raise_for_status()
+        for _ in range(100):
+            if service.status(1)['status'] == 'completed':
+                break
+            time.sleep(.02)
+        assert not c.post('/runtime/work-hub/dialogue', json={'prompt':'查看进度'}).json()['candidates']
+        prompt = '把刚才的结果改短一点'
+        row = c.post('/runtime/work-hub/dialogue',json={'prompt':prompt}).json()['candidates'][0]
+        payload = dict(prompt=prompt, task_id=1, revision=row['updated_at'], action='update', confirmed=True)
+        assert c.post('/runtime/work-hub/confirm',json=payload).raise_for_status().json()['task_id'] == 1
+        assert c.post('/runtime/work-hub/confirm',json=payload).status_code == 409
+
+
+def test_navigation_is_read_only_and_model_cannot_cancel(tmp_path):
+    from personal_ai.adapters.pi.runner import PiRunner, WorkerResult
+    from personal_ai.runtime.context import ContextBudget
+    seen = []
+
+    class Runner(PiRunner):
+        async def budget(self):
+            return ContextBudget(8000, 500)
+
+        async def run(self, prompt, dispatch, **options):
+            dispatch()
+            seen.append(prompt)
+            return WorkerResult(text='cancel')
+
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    runner = Runner(tmp_path, 'fixture', 'fixture', None)
+    with TestClient(create_app(tmp_path, inbox, 'token', runner=runner),
+                    headers={'Authorization':'Bearer token'}) as c:
+        before = c.get('/daily-chat/work-link').json()
+        c.get('/navigation-summary').raise_for_status()
+        assert c.get('/daily-chat/work-link').json() == before
+        result = c.post('/runtime/work-hub/dialogue', json={'prompt':'手头的事情呢'}).raise_for_status().json()
+        assert result['intent'] == 'route' and len(seen) == 1

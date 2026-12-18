@@ -17,6 +17,7 @@ from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
 from ..application.intent import parse as parse_intent
+from ..application.work_hub import classify as classify_work
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
 from ..rsi.queries import approval_request, change_request, progress_query, task_version_query
@@ -791,6 +792,10 @@ class WeChatConnector:
             return 'list', None
         if command_text in {'/new', '新建会话', '新建一个会话', '新开会话', '开启新会话', '创建新会话', '开一个新会话'}:
             return 'new', None
+        if re.fullmatch(prefixes + r'(?:回到|切换到|切到|进入|返回|打开)?日常(?:聊天|对话)', command_text):
+            return 'daily', None
+        if re.fullmatch(prefixes + r'(?:回到|切换到|切到|进入|返回|打开)?工作(?:区|总会话|任务)', command_text):
+            return 'task_main', None
         if command_text in {'回总会话', '回到总会话', '切回总会话', '返回总会话', '回主会话', '回到主会话',
                     '让微信回总会话', '让微信回到总会话'}:
             return 'main', None
@@ -928,6 +933,23 @@ class WeChatConnector:
     def _control(self, db, item):
         text = item['text'].strip()
         command = normalize('NFKC', text).rstrip('。.!！？?').strip()
+        if (item['selection'] == 'main' and re.fullmatch(r'(?:请|帮我)?(?:查看|看看|汇总|查询)?(?:当前|所有|已完成的|已共享的)?(?:工作|任务)(?:总览|进度|有哪些|状态|结果|清单)?', command)
+                and classify_work(command) in ('inspect', 'summarize')):
+            visible = self._sessions(db, item['generation'])
+            lines = []
+            for row in visible:
+                if not row['task_id']:
+                    continue
+                task = db.execute('SELECT status FROM runtime_tasks WHERE id=?', (row['task_id'],)).fetchone()
+                status = task['status']
+                if ('已完成' in command or '结果' in command) and status != 'completed':
+                    continue
+                label = {'completed':'已完成', 'paused':'已暂停', 'running':'进行中', 'failed':'失败',
+                         'cancelled':'已取消', 'interrupted':'已中断', 'pending':'等待开始'}.get(status,'待处理')
+                lines.append(f"{row['title']} · {label}")
+            message = '微信可见的工作\n' + '\n'.join(lines[:12]) if lines else '微信里暂时没有符合条件的工作。'
+            db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
+            return True
         if command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}:
             binding = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
             message = self._status_text(db, binding, exclude=item['id'])
@@ -1060,6 +1082,12 @@ class WeChatConnector:
         matches = []
         if action == 'new':
             matches = [{'selection': uuid4().hex, 'task_id': None, 'title': '新会话'}]
+        elif action == 'daily':
+            matches = [row for row in sessions if row['selection'].startswith('daily:')]
+            if not matches:
+                db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
+                           ('请先在电脑上共享日常聊天。当前会话没有改变。', item['id']))
+                return True
         elif action == 'main':
             matches = [row for row in sessions if row['selection'].startswith('daily:')]
             if not matches:
@@ -1079,6 +1107,10 @@ class WeChatConnector:
                     return False
         if len(matches) == 1:
             result = self._select_session(db, item['generation'], matches[0])
+            if action == 'daily':
+                result = '已回到日常聊天，后台工作会继续。'
+            elif action == 'task_main' and '工作' in command:
+                result = '已进入工作总会话。可以交代新工作，或说“查看工作进度”。'
             if matches[0]['selection'] == 'proactive' and self.proactive_latest is not None:
                 latest = self.proactive_latest()
                 if latest:
