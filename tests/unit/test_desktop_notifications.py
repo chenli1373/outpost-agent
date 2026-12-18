@@ -302,7 +302,7 @@ def test_x11_worker_opens_desktop_workbench_task(monkeypatch, tmp_path):
     cards = []
     launched = []
     url_file = tmp_path / 'desktop-url'
-    url_file.write_text('org.outpost.Development.test\n')
+    url_file.write_text('http://127.0.0.1:4567/#secret\n')
 
     def show_card(title, body, open_item, timeout):
         cards.append((title, body, timeout))
@@ -316,12 +316,12 @@ def test_x11_worker_opens_desktop_workbench_task(monkeypatch, tmp_path):
         'worker', '任务已完成', '19', '/python', '/state', '8765', 'runtime-show', str(url_file),
     ])
     monkeypatch.setattr(desktop_worker, 'show_corner_card', show_card)
-    monkeypatch.setattr(desktop_worker.shutil, 'which', lambda name: '/usr/bin/gapplication' if name == 'gapplication' else None)
+    monkeypatch.setattr(desktop_worker.shutil, 'which', lambda name: '/usr/bin/firefox' if name == 'firefox' else None)
     monkeypatch.setattr(desktop_worker.subprocess, 'Popen', lambda command, **kwargs: launched.append(command))
 
     desktop_worker.main()
 
     assert cards == [('任务已完成', '任务 #19', 6)]
     assert launched == [[
-        '/usr/bin/gapplication', 'action', 'org.outpost.Development.test', 'task', "'19'",
+        '/usr/bin/firefox', '--new-window', 'http://127.0.0.1:4567/?task=19#secret',
     ]]

@@ -3360,7 +3360,7 @@ def test_delete_current_workspace_chat_requires_confirmation(monkeypatch, capsys
         return {'skill_directories_with_invalid_names': []}
 
     runtime_chat(call_api, workspace_chat=True)
-    assert '当前日常聊天记录' in labels[1]
+    assert '总会话' in labels[1]
     assert calls == (['/daily-chat'] if answer == 'y' else [])
     assert ('已打开空白对话' in capsys.readouterr().out) is (answer == 'y')
 
@@ -3381,7 +3381,7 @@ def test_resume_fullscreen_groups_directories_and_opens_highlighted_session(monk
     paths = []
 
     def call_api(path, **_):
-        if path in {'/navigation-summary', '/runtime/models', '/integrations/wechat', '/daily-chat?limit=1'}:
+        if path in {'/runtime/models', '/integrations/wechat', '/daily-chat?limit=1'}:
             return {}
         paths.append(path)
         if path.startswith('/runtime/skills/diagnostics'):
