@@ -2782,7 +2782,8 @@ class RuntimeStore:
     @staticmethod
     def feedback_scope(db, task_id):
         row = db.execute("""SELECT observation_scope, project_digest FROM runtime_tasks
-            WHERE id=? AND (skill_scope IN ('weekly','research') OR EXISTS (SELECT 1 FROM runtime_project_sessions p WHERE p.task_id=runtime_tasks.id))""", (task_id,)).fetchone()
+            WHERE id=? AND (skill_scope IN ('weekly','research') OR EXISTS (SELECT 1 FROM runtime_project_sessions p WHERE p.task_id=runtime_tasks.id)
+                OR EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=runtime_tasks.id AND e.type='work_hub_project'))""", (task_id,)).fetchone()
         return tuple(row) if row and all(row) else None
 
     @staticmethod

@@ -17,6 +17,14 @@ ACTIONS = {
 TERMINAL = {'completed', 'cancelled', 'succeeded'}
 
 
+def project_name(text):
+    # 仅识别明确项目称呼，不从文件路径或普通讨论推断目录权限。
+    found = re.match(r'^(?:请|帮我|麻烦)?(?:给|为|在|把它放到|放到|归到)?[「“《]?([\w -]{1,36}?)[」”》]?项目(?:里|中|下|的|[，,：: ]|写|做|创建|新建|整理|准备|生成|起草)', text.strip())
+    if found and found[1].strip() not in ('这个', '那个', '当前', '上个', '其他', '本', '新建', '创建', '一个'):
+        return found[1].strip() or None
+    return None
+
+
 def classify(text):
     shared = parse(text)
     if re.search('先别|不想|别再|暂不|假如|如果|要不要|怎么做|如何|只讨论|是否应该|(?:不|别|不要|不用|先不)(?:再)?(?:创建|新建|继续|取消|暂停|执行|恢复|开始|重试|批准)', text) or shared.action == 'hold':
@@ -25,6 +33,8 @@ def classify(text):
         return 'pause'
     if re.search('回到之前|切回|设为当前|作为当前|回到刚才|先看另一项', text):
         return 'focus'
+    if project_name(text) and re.search('写|创建|新建|整理|准备|生成|起草|制作', text) and not re.search('查看|进度|有哪些|暂停|取消|修改', text):
+        return 'create'
     if re.search('审批|批准|同意|等我确认|待我处理|待处理事项|待确认|需要我确认', text):
         return 'approve'
     if re.search('改成|改为|补充一下|补充要求|追加要求|再加上|新增要求|加一条|还要加|改一下要求|修改目标|调整范围|改一下|改短|再短|缩短|精简一下|改长|换个说法', text) and not re.search('怎么|如何|是否|能否', text):
@@ -68,6 +78,8 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
                           r'(?:最近|上次|刚才|上一项|上一个|最新)(?:的|那项|那个|一项|一个|工作|任务|结果|进度|一下|吧|[ ，。！？?])*', text)
     focused = next((row for row in rows if row.get('focused')), None)
     implicit = re.fullmatch(r'(?:请|帮我|先|再|把|给我)*(?:继续|接着做|接着干|暂停|恢复|取消|重试|先放一下|先放一放|先搁置|先停一下)(?:当前的?|这个|这项|工作|任务|一下|吧|[ ，。！？?])*', text)
+    if intent == 'focus':
+        rows = [row for row in rows if row['status'] not in TERMINAL]
     if rows and not ids and intent == 'focus' and re.fullmatch(r'(?:回到之前|先看另一项|切回之前)(?:的|那项|工作|任务|吧|[。！])*', text):
         rows = [t for t in rows if not t.get('focused')]
         prior = [t for t in rows if t.get('focus_order')]
@@ -128,6 +140,8 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
                 'discuss': '没有更改任何工作。可以在日常聊天中讨论方案。',
                 'route': '这是新工作吗？也可以补充要继续或查看的工作名称。', 'handoff': '请核对从日常聊天交来的要求。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
+    if intent == 'create' and (name := project_name(text)):
+        messages[intent] = f'将归入「{name}」项目。只按名称归类，不会获得项目文件权限。'
     if intent in ACTIONS:
         messages[intent] = f'请选择要{ACTIONS[intent][0]}的工作。' if rows else '没有找到当前能这样操作的工作。请查看进度或待处理事项。'
     if intent == 'update' and rows:

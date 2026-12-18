@@ -139,3 +139,24 @@ def test_focus_persists_across_restart_and_ignores_unrelated_activity(tmp_path):
         assert ask('继续')[0]['id'] == 1
         assert [r['focused'] for r in ask('当前工作有哪些')] == [True,False]
         assert not ask('继续 #999')
+
+
+def test_named_project_groups_work_without_directory_access_and_pins_artifact(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    service = RuntimeService(RuntimeStore(Store(tmp_path / 'db')), Adapter)
+    with TestClient(create_app(tmp_path, inbox, 'token', runtime_service=service), headers={'Authorization':'Bearer token'}) as c:
+        for prompt in ['给新芽项目写一份说明', '为新芽项目准备一份邀请']:
+            plan = c.post('/runtime/work-hub/dialogue', json={'prompt':prompt}).raise_for_status().json()
+            assert plan['intent'] == 'create' and '新芽' in plan['message']
+            task = c.post('/runtime/tasks', json=dict(prompt=prompt, mode='background', from_work_hub=True)).raise_for_status().json()
+            c.portal.call(service.wait, task['task_id'])
+        project, = c.get('/runtime/work-hub').raise_for_status().json()['projects']
+        assert project['title'] == '新芽' and sorted(project['task_ids']) == [1,2]
+        assert not service.runtime.project_directory(1)
+        artifact = service.runtime.artifacts(1)[0]['id']
+        data = dict(text='缩短一半')
+        assert c.post(f'/runtime/tasks/2/artifacts/{artifact}/revise',json=data).status_code == 404
+        assert c.post(f'/runtime/tasks/1/artifacts/{artifact}/revise',json=data).status_code == 202
+        c.portal.call(service.wait, 1)
+        assert len(service.runtime.artifacts(1)) == 2 and len(service.runtime.artifacts(2)) == 1

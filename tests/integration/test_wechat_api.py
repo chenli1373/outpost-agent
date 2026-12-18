@@ -935,3 +935,38 @@ def test_wechat_invalid_text_ack_is_never_success_or_automatically_retried(tmp_p
         await service.shutdown()
 
     asyncio.run(run())
+
+
+def test_work_hub_shared_task_confirmation_runs_only_selected_task(tmp_path, monkeypatch):
+    from personal_ai.interfaces.wechat import WeChatInbound
+    async def run():
+        state, inbox = tmp_path / 'state', tmp_path / 'inbox'
+        state.mkdir()
+        inbox.mkdir()
+        service = RuntimeService(RuntimeStore(Store(state / 'runtime.sqlite3')), LocalModel)
+        connectors = []
+        original = WeChatConnector.__init__
+        def capture(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            connectors.append(self)
+        monkeypatch.setattr(WeChatConnector, '__init__', capture)
+        app = create_app(state, inbox, 'local-test', runtime_service=service, wechat_client=TencentReplay())
+        async with app.router.lifespan_context(app):
+            connector, = connectors
+            connector.bind('owner', 'owner')
+            hidden = await service.submit('电脑私有材料', start_paused=True)
+            shared = await service.submit('已共享的任务', start_paused=True)
+            connector.share_session(shared.task_id)
+            def receive(n, text):
+                return connector.receive(WeChatInbound(str(n),'owner','owner',text,context_token='ctx'))
+            receive(1, '继续工作')
+            assert service.status(shared.task_id)['status'] == 'paused'
+            receive(2, '确认操作 1-1')
+            await connector.process_pending()
+            async with asyncio.timeout(3):
+                await service.wait(shared.task_id)
+            assert service.status(shared.task_id)['status'] == 'completed'
+            assert service.status(hidden.task_id)['status'] == 'paused'
+            assert receive(2, '确认操作 1-1').status == 'duplicate'
+            await service.shutdown()
+    asyncio.run(run())
