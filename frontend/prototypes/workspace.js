@@ -87,13 +87,18 @@ function renderAttachments() {
   attachmentTray.replaceChildren();
   attachments.forEach((item, index) => {
     const chip = element(attachmentTray, 'div', '', 'attachment-chip');
-    const image = element(chip, 'img'); image.src = item.preview; image.alt = attachmentLabel(index);
-    element(chip, 'span', attachmentLabel(index));
-    const remove = button(chip, '×', () => { URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
-    remove.setAttribute('aria-label', `删除${attachmentLabel(index)}`);
-    remove.title = `删除${attachmentLabel(index)}`;
+    if (item.kind === 'image') {
+      const image = element(chip, 'img'); image.src = item.preview; image.alt = attachmentLabel(index);
+    } else element(chip, 'span', '文', 'file-icon');
+    element(chip, 'span', item.kind === 'image' ? attachmentLabel(index) : item.name);
+    const label = item.kind === 'image' ? attachmentLabel(index) : item.name;
+    const remove = button(chip, '×', () => { if (item.preview) URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
+    remove.setAttribute('aria-label', `删除${label}`);
+    remove.title = `删除${label}`;
   });
   $('#sendButton').disabled = !stamp || busy || attachmentBusy > 0;
+  $('#delegate').disabled = !stamp || busy || attachmentBusy > 0 || attachments.length > 0;
+  $('#delegate').title = attachments.length ? '后台任务暂不携带待发送材料，请直接发送' : '作为独立文字任务执行，不带聊天记录或附件';
 }
 async function addImage(file) {
   if (!file?.type?.startsWith('image/')) { $('#notice').textContent = '这里只能添加 PNG、JPEG、WebP 或 BMP 图片。'; return; }
@@ -107,15 +112,34 @@ async function addImage(file) {
       body:JSON.stringify({mime_type:file.type, data:btoa(binary)})});
     if (!response.ok) throw Error();
     const stored = await response.json();
-    attachments.push({path:stored.path, mime_type:stored.mime_type, preview:URL.createObjectURL(file)});
+    attachments.push({kind:'image', path:stored.path, mime_type:stored.mime_type, preview:URL.createObjectURL(file)});
     $('#notice').textContent = `已附加图片（${attachments.length} 张）`;
     renderAttachments();
   } catch { $('#notice').textContent = '图片暂时无法添加，请重新复制或选择。'; }
   finally { attachmentBusy--; renderAttachments(); }
 }
+async function addFile(file) {
+  if (file?.type?.startsWith('image/')) return addImage(file);
+  if (!file) return;
+  if (file.size > 64 * 1024 * 1024) { $('#notice').textContent = '材料不能超过 64 MB。'; return; }
+  attachmentBusy++;
+  renderAttachments();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await fetch('/clipboard-file', {method:'POST', headers:{'X-Preview':key,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({name:file.name, mime_type:file.type || 'application/octet-stream', data:btoa(binary)})});
+    if (!response.ok) throw Error();
+    const stored = await response.json();
+    attachments.push({kind:'file', path:stored.path, name:stored.name, mime_type:stored.mime_type});
+    $('#notice').textContent = `已附加材料（${attachments.length} 项）`;
+    renderAttachments();
+  } catch { $('#notice').textContent = '材料暂时无法添加，请重新选择。'; }
+  finally { attachmentBusy--; renderAttachments(); }
+}
 function handleImageDrop(event) {
   event.preventDefault();
-  for (const file of event.dataTransfer?.files || []) addImage(file);
+  for (const file of event.dataTransfer?.files || []) addFile(file);
 }
 editor.addEventListener('paste', event => {
   const images = [...(event.clipboardData?.items || [])].filter(item => item.kind === 'file' && item.type.startsWith('image/'));
@@ -126,7 +150,7 @@ editor.addEventListener('paste', event => {
 editor.addEventListener('dragover', event => event.preventDefault());
 editor.addEventListener('drop', handleImageDrop);
 $('#attachImage').onclick = () => imagePicker.click();
-imagePicker.onchange = () => { [...imagePicker.files].forEach(addImage); imagePicker.value = ''; };
+imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
 
 function setConnectionState(state) {
   connectionState = state;
@@ -287,9 +311,10 @@ function render() {
     if (!user) element(content,'strong','Outpost','message-meta');
     if (user) {
       element(content,'div',message.content,'message-text');
-      if (message.image_count) {
+      if (message.image_count || message.reference_count) {
         const images = element(content,'div','','message-images');
-        for (let i=0; i<message.image_count; i++) element(images,'span',attachmentLabel(i),'message-image');
+        for (let i=0; i<(message.image_count || 0); i++) element(images,'span',attachmentLabel(i),'message-image');
+        for (let i=0; i<(message.reference_count || 0); i++) element(images,'span',`附件 #${i + 1}`,'message-image');
       }
     } else {
       readReply(element(content,'div','','message-text'),message.content);
@@ -469,7 +494,7 @@ async function sync(text, target, sentImages=[]) {
     const response = await fetch(target ? '/switch' : '/chat', {
       method:target || text ? 'POST' : 'GET',
       headers:{'X-Preview':key,'X-Session':stamp,...(!target && text ? {'Content-Type':'application/json'} : {})},
-      body:target || (text ? JSON.stringify({prompt:text, images:sentImages}) : undefined)
+      body:target || (text ? JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
     stale = response.status === 409;
     if (!response.ok) throw Error();
@@ -478,6 +503,13 @@ async function sync(text, target, sentImages=[]) {
     if (previous !== data.owner && (previous || target)) {
       drafts.set(previous,editor.value);
       editor.value = drafts.get(data.owner) || '';
+    }
+    if (text && sentImages.length) {
+      const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
+      if (latestUser) {
+        latestUser.image_count = sentImages.filter(item => item.kind === 'image').length || undefined;
+        latestUser.reference_count = sentImages.filter(item => item.kind === 'file').length || undefined;
+      }
     }
     sessions.length = 0;
     sessions.push(...data.sessions);
@@ -520,13 +552,15 @@ function send() {
   const text = editor.value.trim();
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
   const sentImages = attachments.splice(0).map(item => ({...item}));
-  current.messages.push({role:'user',content:text || '请看看这些图片。',image_count:sentImages.length,pending:live});
+  const imageCount = sentImages.filter(item => item.kind === 'image').length;
+  const referenceCount = sentImages.filter(item => item.kind === 'file').length;
+  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live});
   editor.value = '';
   renderAttachments();
   render();
   feed.scrollTop = feed.scrollHeight;
   editor.focus();
-  if (live) sync(text || '请看看这些图片。', null, sentImages);
+  if (live) sync(text || '请看看这些材料。', null, sentImages);
 }
 $('#sendButton').onclick = send;
 layout('c');

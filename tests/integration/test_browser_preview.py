@@ -167,11 +167,19 @@ def test_preview_accepts_controlled_image_and_forwards_it_to_daily_chat(tmp_path
             image = json.loads(body)
             image_path = Path(image['path'])
             assert image_path.is_file() and image_path.parent.name.startswith('outpost-clipboard-')
-            payload = {'prompt': '看看这张图', 'images': [image]}
+            file_data = b'fake-pdf-content'
+            status, body = request('/clipboard-file', body=json.dumps({'name': '报告.pdf', 'mime_type': 'application/pdf',
+                                                                        'data': b64encode(file_data).decode()}).encode())
+            assert status == 200
+            material = json.loads(body)
+            material_path = Path(material['path'])
+            assert material['name'] == '报告.pdf' and material_path.read_bytes() == file_data
+            payload = {'prompt': '看看这些材料', 'images': [image], 'references': [material['path']]}
             status, body = request('/chat', body=json.dumps(payload).encode())
             assert status == 200
-            assert calls[0]['prompt'] == '看看这张图'
+            assert calls[0]['prompt'] == '看看这些材料'
             assert calls[0]['images'] == [image]
+            assert calls[0]['references'] == [material['path']]
             assert json.loads(body)['messages'][-1]['content'] == '已收到'
         finally:
             server.shutdown()

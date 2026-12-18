@@ -151,7 +151,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.send_error(404)
 
         def do_POST(self):
-            allowed = ('/chat', '/switch', '/task', '/clipboard-image', '/memory/action', '/decision',
+            allowed = ('/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise')
             if (self.path not in allowed or self.headers.get('Host') != host
@@ -163,17 +163,20 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 return
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 65536):
+                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 90 * 1024 * 1024 if self.path == '/clipboard-file' else 65536):
                     return self.send_error(413)
                 raw = self.rfile.read(size)
                 if self.path == '/clipboard-image':
                     self.store_clipboard_image(raw)
                     return
+                if self.path == '/clipboard-file':
+                    self.store_clipboard_file(raw)
+                    return
                 if self.headers.get('Content-Type', '').split(';', 1)[0].lower() == 'application/json':
                     payload = json.loads(raw)
                     if not isinstance(payload, dict) or not str(payload.get('prompt', '')).strip():
                         return self.send_error(400)
-                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', [])})
+                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', []), 'references': payload.get('references', [])})
                 else:
                     prompt = raw.decode().strip()
                     if not prompt:
@@ -181,6 +184,28 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     self.chat(prompt)
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 return self.send_error(400)
+
+        def store_clipboard_file(self, raw):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            try:
+                payload = json.loads(raw)
+                name = Path(str(payload.get('name', ''))).name
+                mime = str(payload.get('mime_type') or 'application/octet-stream')
+                encoded = payload.get('data')
+                if not name or name in {'.env', '.git-credentials', '.netrc'} or name.startswith('.env.') or not isinstance(encoded, str):
+                    raise ValueError
+                data = base64.b64decode(encoded, validate=True)
+                if not 1 <= len(data) <= 64 * 1024 * 1024:
+                    raise ValueError
+                directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
+                directory.chmod(0o700)
+                path = directory / name
+                path.write_bytes(data)
+                path.chmod(0o600)
+                self.reply(json.dumps({'path': str(path), 'name': name, 'mime_type': mime}).encode())
+            except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
+                self.send_error(400, '文件格式或内容无效')
 
         def store_clipboard_image(self, raw):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
@@ -361,7 +386,8 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                             return self.send_error(400)
                         call('/daily-chat/session', 'PUT', change)
                         data = None
-                request = {'prompt': prompt, 'images': images} if data else None
+                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', [])}
+                           if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
                 result = call('/daily-chat', 'POST', request) if request else call('/daily-chat')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
