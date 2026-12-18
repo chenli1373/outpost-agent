@@ -1951,23 +1951,38 @@ class RuntimeStore:
             raise ValueError(f'未知的交付状态：{status}')
         if not channel or not idempotency_key:
             raise ValueError('交付渠道和幂等键不能为空')
+        columns = ("id,task_id,artifact_id,channel,target,idempotency_key,status,"
+                   "request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at")
         with self.store.session() as db:
-            row = db.execute('''SELECT id,task_id,artifact_id,channel,target,idempotency_key,status,
-                                       request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at
-                                FROM runtime_delivery_attempts WHERE channel=? AND idempotency_key=?''',
-                             (channel, idempotency_key)).fetchone()
+            # The idempotency key is a request identity, not merely a lookup hint.
+            # Validate an existing receipt before returning it, otherwise a caller
+            # could accidentally reuse a key for another artifact or target.
+            query = f"""SELECT {columns} FROM runtime_delivery_attempts
+                         WHERE channel=? AND idempotency_key=?"""
+            row = db.execute(query, (channel, idempotency_key)).fetchone()
             if row is not None:
+                if (row['task_id'], row['artifact_id'], row['target'], row['request_digest']) != \
+                        (task_id, artifact_id, target, request_digest):
+                    raise StateConflict('交付幂等键已绑定到其他任务、产物、目标或请求')
                 return dict(row)
             if not db.execute('SELECT 1 FROM runtime_artifacts WHERE id=? AND task_id=?',
                               (artifact_id, task_id)).fetchone():
                 raise KeyError((task_id, artifact_id))
             now = _now()
-            row = db.execute('''INSERT INTO runtime_delivery_attempts(
+            # INSERT OR IGNORE closes the check-then-insert race between two
+            # callers sharing a channel/key. The row is read back and validated
+            # through the same contract as the fast path above.
+            db.execute('''INSERT OR IGNORE INTO runtime_delivery_attempts(
                     task_id,artifact_id,channel,target,idempotency_key,status,request_digest,retry_allowed,started_at)
-                    VALUES (?,?,?,?,?,?,?,?,?) RETURNING id,task_id,artifact_id,channel,target,idempotency_key,status,
-                    request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at''',
-                             (task_id, artifact_id, channel, target, idempotency_key, status, request_digest,
-                              int(retry_allowed), now)).fetchone()
+                    VALUES (?,?,?,?,?,?,?,?,?)''',
+                       (task_id, artifact_id, channel, target, idempotency_key, status, request_digest,
+                        int(retry_allowed), now))
+            row = db.execute(query, (channel, idempotency_key)).fetchone()
+            if row is None:
+                raise StateConflict('交付幂等记录创建失败')
+            if (row['task_id'], row['artifact_id'], row['target'], row['request_digest']) != \
+                    (task_id, artifact_id, target, request_digest):
+                raise StateConflict('交付幂等键已绑定到其他任务、产物、目标或请求')
             return dict(row)
 
     def finish_delivery(self, delivery_id, status, *, external_receipt=None, error_category=None,
@@ -1975,13 +1990,24 @@ class RuntimeStore:
         if status not in {'sent', 'failed', 'unknown', 'not_delivered', 'cancelled'}:
             raise ValueError(f'交付完成状态无效：{status}')
         with self.store.session() as db:
+            current = db.execute('''SELECT id,task_id,artifact_id,channel,target,idempotency_key,status,
+                    request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at
+                FROM runtime_delivery_attempts WHERE id=?''', (delivery_id,)).fetchone()
+            if current is None:
+                raise KeyError(delivery_id)
+            if current['status'] == status:
+                # Finishing the same terminal state is idempotent and must not
+                # rewrite its receipt or completion timestamp.
+                return dict(current)
+            if current['status'] not in {'pending', 'sending'}:
+                raise StateConflict(f"交付已处于「{current['status']}」，不能改为「{status}」")
             row = db.execute('''UPDATE runtime_delivery_attempts
                 SET status=?,external_receipt=?,error_category=?,retry_allowed=?,finished_at=?
-                WHERE id=? RETURNING id,task_id,artifact_id,channel,target,idempotency_key,status,
+                WHERE id=? AND status IN ('pending','sending') RETURNING id,task_id,artifact_id,channel,target,idempotency_key,status,
                 request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at''',
                              (status, external_receipt, error_category, int(retry_allowed), _now(), delivery_id)).fetchone()
             if row is None:
-                raise KeyError(delivery_id)
+                raise StateConflict('交付状态在更新前发生变化，请重新查询')
             return dict(row)
 
     def deliveries(self, task_id, *, artifact_id=None):
@@ -2015,7 +2041,14 @@ class RuntimeStore:
 
     @staticmethod
     def _artifact_row(row):
-        return dict(row) | {'loaded_skills': json.loads(row['loaded_skills'])}
+        # Optional storage locations are deliberately omitted when absent.  This keeps
+        # the artifact contract stable for logical/runtime-message artifacts while
+        # retaining file_path for file-backed artifacts.
+        result = dict(row)
+        if result.get('file_path') is None:
+            result.pop('file_path', None)
+        result['loaded_skills'] = json.loads(result['loaded_skills'])
+        return result
 
 
     def complete_reply(self, task_id, session_id, text, *, turn_detail, db=None):
