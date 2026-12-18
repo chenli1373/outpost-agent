@@ -4952,7 +4952,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                       and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
                       and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
-                        body = {'prompt': prompt, 'workspace_routing': True}
+                        # 日常聊天与工作任务严格隔离。这里保留自然语言聊天入口，
+                        # 不再把项目词、路径词或文件名自动升级为工作任务。
+                        body = {'prompt': prompt}
                         if draft_base:
                             body['draft_base'] = draft_base
                         if answer_to is not None:

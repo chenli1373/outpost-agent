@@ -19,7 +19,7 @@ def test_select_and_cancel(tmp_path):
     app=create_app(tmp_path,tmp_path/'inbox','token',runner=runner,context_budget=ContextBudget(20000,1000))
     with TestClient(app,headers={'Authorization':'Bearer token'}) as client:
         def ask(text,**extra):
-            return client.post('/daily-chat',json=dict(prompt=text,workspace_routing=True,**extra))
+            return client.post('/daily-chat',json=dict(prompt=text,**extra))
         text='帮我做两件事：写一段介绍，另外列一份学习清单'
         group=ask(text).json()['work_question']
         assert not prompts and not client.get('/daily-chat').json()['messages']

@@ -4709,7 +4709,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 budget=context_budget, source=source, memory=memory if validate_share is None or shared_binding else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
-                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding)
+                notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding,
+                network_gateway=NetworkGateway.from_environment() if source == 'reply' and not proactive_session else None)
             return message_id, profile.name, selection
 
     @app.get('/daily-chat/memories/last-recall')

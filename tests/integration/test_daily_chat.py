@@ -331,8 +331,7 @@ def test_due_proactive_chat_with_missing_credential_waits_for_next_interval(tmp_
         assert status['generated_count'] == status['usage']['attempted_dispatches'] == 0
 
 
-@pytest.mark.parametrize('action', [None, 'project', 'web'])
-def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
+def test_daily_chat_has_no_work_tools_and_keeps_project_requests_in_daily_space(tmp_path):
     import asyncio
     from datetime import datetime, timedelta, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -344,9 +343,6 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
     from personal_ai.persistence.database import Store
     from personal_ai.persistence.repositories.proactive_chat import ProactiveChatRecords
 
-    reply = action is not None
-    target = 'https://example.com/guide' if action == 'web' else '~/fixture'
-    prompt = f'读一下 {target} 并解释要点' if action == 'web' else f'去 {target} 看一下进度'
     state = tmp_path / 'state'
     agent = state / 'pi'
     agent.mkdir(parents=True)
@@ -362,6 +358,7 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
     records.configure(enabled=True)
     now[0] += timedelta(hours=2)
     requests = []
+
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -371,15 +368,11 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
             chunk = {'id': 'fixture', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'fixture',
-                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': '要不要聊聊模块边界？'},
+                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': '日常聊天可以讨论方法，但不会读取或修改项目。'},
                                   'finish_reason': 'stop'}],
                      'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}
-            if reply:
-                chunk['choices'][0].update(delta={'role': 'assistant', 'tool_calls': [
-                    {'index': 0, 'id': 'route-1', 'type': 'function', 'function': {
-                        'name': 'route_work', 'arguments': json.dumps({'action': action, 'target': target})}}]},
-                    finish_reason='tool_calls')
             self.wfile.write(f'data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n'.encode())
+
     with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint:
         thread = Thread(target=endpoint.serve_forever, daemon=True)
         thread.start()
@@ -389,35 +382,14 @@ def test_pi_chat_limits_tools_and_retains_model_usage(tmp_path, action):
         }}}))
         runner = PiRunner(state, 'fixture', 'fixture', None, session_cwd=workspace, replay_shell=True)
         try:
-            if reply:
-                inbox = tmp_path / 'inbox'
-                inbox.mkdir()
-                app = create_app(state, inbox, 'token', runner=runner, interval=60, launch_directory=workspace)
-                with TestClient(app, headers=AUTH) as client:
-                    result = client.post('/daily-chat', json={
-                        'prompt': prompt, 'workspace_routing': True,
-                    }).raise_for_status().json()
-                    assert result['work_route'] == {'action': action, 'target': target}
-                    assert result['usage']['reported_tokens'] == 15
-                    assert client.get('/runtime/tasks').raise_for_status().json() == []
-                message = result['message_id']
-            else:
-                routes = []
-                message = asyncio.run(generate_proactive_chat(records, runner, model='fixture', work_routes=routes))
+            message = asyncio.run(generate_proactive_chat(records, runner, model='fixture'))
         finally:
             endpoint.shutdown()
             thread.join()
     assert message is not None
     request, = requests
-    if reply:
-        assert [tool['function']['name'] for tool in request['tools']] == ['route_work']
-    else:
-        assert not request.get('tools')
-        assert routes == []
-        assert records.get()['usage']['reported_tokens'] == 15
-        assert records.get()['usage']['attempted_dispatches'] == 1
-    assert request['max_completion_tokens'] == 512
-    assert records.messages(proactive_session=not reply)[-1]['source'] == ('work_route' if reply else 'proactive')
+    assert not request.get('tools')
+    assert records.messages(proactive_session=True)[-1]['source'] == 'proactive'
     assert runner.session_cwd == workspace and runner.replay_shell
     assert sentinel.read_text() == '不应读取或修改'
 
@@ -1337,7 +1309,7 @@ def test_proactive_session_unread_context_disable_and_delete(tmp_path):
         assert not client.get('/proactive-chat/session').json()['unread']
         assert client.get('/proactive-chat').json()['pause_reason'] == 'unanswered'
         client.put('/proactive-chat', json={'enabled': False}).raise_for_status()
-        client.post(path, json={'prompt': '帮我修改这个文件', 'workspace_routing': True}).raise_for_status()
+        client.post(path, json={'prompt': '帮我修改这个文件'}).raise_for_status()
         assert client.get('/proactive-chat').json()['pause_reason'] == 'none'
         assert '主动聊天第一条' in prompts[-1]
         assert '只允许留在总会话的测试标记' not in prompts[-1]
