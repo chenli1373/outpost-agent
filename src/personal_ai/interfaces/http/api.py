@@ -4877,6 +4877,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             proactive.require_daily_session(request.session_id)
         return proactive.create_handoff(**request.model_dump())
 
+    @app.get('/daily-chat/handoffs/{handoff_id}')
+    def get_daily_handoff(handoff_id: int):
+        try:
+            return proactive.handoff(handoff_id)
+        except KeyError as error:
+            raise HTTPException(404, '交接记录不存在') from error
+
     @app.post('/daily-chat/handoffs/{handoff_id}', status_code=200)
     def change_daily_handoff(handoff_id: int, request: DailyHandoffChange):
         try:
@@ -4888,8 +4895,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/daily-chat/handoffs/{handoff_id}/link', status_code=200)
     def link_daily_handoff(handoff_id: int, request: DailyHandoffLink):
         try:
+            if runtime_service is None or runtime_service.runtime is None:
+                raise KeyError(request.task_id)
             runtime_service.runtime.task(request.task_id)
-            return proactive.update_handoff(handoff_id, status='confirmed', target_task_id=request.task_id)
+            current = proactive.handoff(handoff_id)
+            if current['status'] != 'confirmed':
+                raise StateConflict('请先确认交接摘要，再关联工作任务。')
+            return proactive.update_handoff(handoff_id, status='linked', target_task_id=request.task_id)
         except KeyError as error:
             raise HTTPException(404, '交接记录或任务不存在') from error
 

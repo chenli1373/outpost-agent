@@ -174,12 +174,25 @@ class ProactiveChatRecords(WorkContext):
             current = db.execute('SELECT * FROM daily_handoff_records WHERE id=?', (handoff_id,)).fetchone()
             if current is None:
                 raise KeyError(handoff_id)
-            next_status = status or current['status']
+            current_status = current['status']
+            next_status = status or current_status
             if next_status not in {'draft', 'confirmed', 'declined', 'linked'}:
                 raise StateConflict('交接状态无效。')
+            if current_status in {'declined', 'linked'} and next_status != current_status:
+                raise StateConflict('这条交接已经结束，不能再改变状态。')
+            allowed = {
+                'draft': {'draft', 'confirmed', 'declined'},
+                'confirmed': {'confirmed', 'linked'},
+                'declined': {'declined'},
+                'linked': {'linked'},
+            }
+            if next_status not in allowed[current_status]:
+                raise StateConflict('交接还没有确认，不能关联工作任务。')
             target = target_task_id if target_task_id is not None else current['target_task_id']
-            if target is not None and next_status == 'confirmed':
-                next_status = 'linked'
+            if next_status == 'linked' and target is None:
+                raise StateConflict('关联工作任务前必须提供任务编号。')
+            if next_status != 'linked' and target_task_id is not None:
+                raise StateConflict('只有已确认的交接才能关联工作任务。')
             db.execute('UPDATE daily_handoff_records SET status=?,target_task_id=?,updated_at=? WHERE id=?',
                        (next_status, target, now, handoff_id))
             return self.handoff(handoff_id, db=db)

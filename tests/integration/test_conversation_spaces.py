@@ -40,3 +40,31 @@ def test_daily_handoff_is_structured_and_requires_explicit_confirmation(tmp_path
                                 json={'status': 'confirmed'})
         assert confirmed.status_code == 200
         assert confirmed.json()['status'] == 'confirmed'
+
+
+def test_handoff_lifecycle_cannot_execute_or_link_before_confirmation(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+
+    async def runner(prompt):
+        return '收到'
+
+    app = create_app(tmp_path, inbox, 'token', runner=runner,
+                     context_budget=ContextBudget(4000, 500))
+    with TestClient(app, headers={'Authorization': 'Bearer token'}) as client:
+        client.post('/daily-chat', json={'prompt': '先讨论一下 README，不执行。'})
+        created_response = client.post('/daily-chat/handoffs', json={'goal': '整理 README'})
+        assert created_response.status_code == 201, created_response.text
+        created = created_response.json()
+        handoff_id = created['id']
+        assert client.get(f'/daily-chat/handoffs/{handoff_id}').json()['status'] == 'draft'
+
+        rejected = client.post(f'/daily-chat/handoffs/{handoff_id}/link', json={'task_id': 999999})
+        assert rejected.status_code == 404
+
+        confirmed = client.post(f'/daily-chat/handoffs/{handoff_id}', json={'status': 'confirmed'})
+        assert confirmed.status_code == 200
+        assert confirmed.json()['status'] == 'confirmed'
+
+        declined = client.post(f'/daily-chat/handoffs/{handoff_id}', json={'status': 'declined'})
+        assert declined.status_code == 409
