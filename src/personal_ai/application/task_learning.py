@@ -23,6 +23,12 @@ class TaskLearning:
             db.execute('BEGIN IMMEDIATE')
             source = self.runtime.feedback_source(db, task_id, artifact_id)
             number = self.runtime.add_artifact_note(db, artifact_id, text)
+            if not db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='artifact_feedback'
+                        AND json_extract(detail,'$.note_id')=?""", (task_id, number)).fetchone():
+                task = self.runtime.task(task_id, db=db)
+                self.runtime._event(db, task_id, source['session_id'], 'artifact_feedback', {
+                    'space': 'work', 'scope': 'task', 'project_id': task['project_digest'],
+                    'artifact_id': artifact_id, 'version': source['artifact_version'], 'note_id': number})
             return source | {'note_id': number}
 
     def prefer(self, memory, task_id, artifact_id, key, text):
@@ -33,7 +39,7 @@ class TaskLearning:
             source = self.runtime.feedback_source(db, task_id, artifact_id)
             scope = self.runtime.feedback_scope(db, task_id)
             if not scope:
-                raise StateConflict('此任务没有可用的周报或研究项目记忆范围，未写入全局记忆')
+                raise StateConflict('此任务没有可用的项目记忆范围，未写入全局记忆')
             value = MemoryValue(scope=Memory.project_scope(*scope), key=key, text=text, kind='preference')
             number = memory.remember(value, db=db)
             self.runtime.link_preference(db, source, number)

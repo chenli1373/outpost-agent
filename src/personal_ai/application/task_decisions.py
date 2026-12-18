@@ -22,6 +22,8 @@ class TaskDecisions:
                 }[item['reason']]
                 result.append({**item, 'type': 'runtime_watch', 'missing': missing,
                                'action': f"打开 /tasks {item['task_id']}，用 /periodic 查看跟进计划"})
+            for item in service.pending_local_requests():
+                result.append({**item, 'type': 'runtime_local_approval', 'missing': '本次项目操作需要你核对'})
             for item in service.pending_web_requests():
                 result.append({**item, 'type': 'runtime_web_approval', 'missing': '联网请求等待确认',
                                'action': f"打开 /tasks {item['task_id']} 核对本次联网请求"})

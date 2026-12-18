@@ -582,7 +582,7 @@ class WorkHubDialogue(BaseModel):
 class WorkHubAction(WorkHubDialogue):
     task_id: int = Field(strict=True, gt=0, le=2**63-1)
     revision: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'retry', 'cancel', 'update']
+    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus']
     confirmed: Literal[True]
 
 
@@ -793,6 +793,7 @@ class OfficeReceipt(BaseModel):
 
 
 class RuntimeTaskRequest(RuntimePrompt):
+    from_work_hub: bool = False
     upload: Upload | None = None
     wechat_office: OfficeReceipt | None = None
     work_link: WorkLink | None = None
@@ -2262,7 +2263,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return clawbot.prepare_image(generation, name)
 
                 clawbot.connector = WeChatConnector(
-                    runtime_service, clawbot,
+                    runtime_service, clawbot, work_control=wechat_work_control,
                     select_model=lambda: model_choice(model_catalog.default) if model_catalog else native_selection(),
                     validate_model=require_task_model,
                     proactive_reply=reply_wechat_proactive,
@@ -2635,7 +2636,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def work_sessions():
             with runtime_service.runtime.store.session() as db:
                 rows = db.execute("""SELECT t.id,t.status,t.mode,t.updated_at,t.created_at,t.project_digest AS project_id,
-                    t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,
+                    t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name,substr(t.goal,1,100)) AS title,p.directory,
@@ -2695,9 +2696,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result['routing'] = 'model' if suggestion else 'rules'
             return result
 
-        def hub_plan(request, suggestion=None):
-            tasks = work_sessions()
+        def hub_plan(request, suggestion=None, visible=None):
+            tasks = [t for t in work_sessions() if visible is None or t['id'] in visible]
+            with runtime_service.runtime.store.session() as db:
+                order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_hub_focus' GROUP BY task_id"))
+            current = max((t for t in tasks if t['status'] not in ('completed','cancelled','succeeded') and t['id'] in order),
+                          key=lambda t: order[t['id']], default=None)
             for task in tasks:
+                task['focused'] = task is current
+                task['focus_order'] = order.get(task['id'])
                 task.pop('directory')
             if request.task_id is not None and not isinstance(request, WorkHubAction):
                 tasks = [t for t in tasks if t['id'] == request.task_id]
@@ -2711,20 +2718,51 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     links = proactive.handoffs(status='linked')
                     for task in result['candidates']:
                         task['sources'] = [dict(id=h['id'], session_id=h['source_session_id'], goal=h['goal'],
-                            excluded_content=h['excluded_content']) for h in links if h['target_task_id'] == task['id']]
+                            excluded_content=h['excluded_content'], confirmed_requirements=h['confirmed_requirements'],
+                            open_questions=h['open_questions']) for h in links if h['target_task_id'] == task['id']]
+            if result['candidates']:
+                pending = TaskDecisions(runtime_service).pending()
+                for task in result['candidates']:
+                    task['needs_decision'] = [item['missing'] for item in pending if item['task_id'] == task['id']]
             return result
+
+        async def wechat_work_control(generation, payload):
+            connector = require_clawbot().connector
+            with connector.store.session() as db:
+                visible = {t['task_id'] for t in connector._sessions(db, generation) if t['task_id']}
+            request = WorkHubAction.model_validate(payload)
+            plan = await asyncio.to_thread(hub_plan, request, visible=visible)
+            binding = connector.binding()
+            if (not binding or binding['generation'] != generation or binding['selection'] != 'main'
+                    or not connector.is_shared(request.task_id)):
+                raise StateConflict('微信共享范围发生了变化。')
+            return await apply_work_action(request, plan)
 
         @app.post('/runtime/work-hub/confirm')
         async def confirm_work_action(request: WorkHubAction):
-            plan = await asyncio.to_thread(hub_plan, request)
+            return await apply_work_action(request, await asyncio.to_thread(hub_plan, request))
+
+        async def apply_work_action(request, plan):
             selected = next((row for row in plan['candidates'] if row['id'] == request.task_id), None)
             if plan['intent'] != request.action or not selected or selected['updated_at'] != request.revision:
                 raise StateConflict('工作已变化，请重新查看进度后再操作。')
             task_id = request.task_id
-            if request.action == 'retry':
+            runtime = runtime_service.runtime
+            if request.action == 'focus':
+                result = selected
+            elif request.action == 'retry':
                 result = await retry_runtime_task(task_id, expected_attempt_id=None)
             elif request.action == 'update':
                 require_task_model(task_id)
+                if selected['status'] == 'running':
+                    if request.prompt.lstrip().startswith(('/', '$')):
+                        raise StateConflict('追加要求仅接受普通文字。')
+                    token = sha256(f'{task_id}:{request.revision}:{request.prompt}'.encode()).hexdigest()[:32]
+                    if not runtime_service.steer(task_id, token, request.prompt):
+                        raise StateConflict('这一步暂时无法插入新要求，请在本轮结束后重新提交。')
+                    runtime.event(task_id, selected['session_id'], 'work_hub_focus', {'action': 'steer', 'id': token})
+                    return dict(task_id=task_id, action='update', status='running', steer_id=token,
+                                message='补充要求已送入当前轮，尚待确认是否采用。')
                 handle = await runtime_service.followup(task_id, request.prompt, existing_material_only=True,
                                                         hub_revision=request.revision)
                 if not handle:
@@ -2732,7 +2770,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = {'status': 'running'}
             else:
                 control = lifecycle()
+                if request.action == 'resume' and any(t['task_id'] == task_id for t in runtime_service.background_recoveries()):
+                    await control.recover(task_id)
                 result = await {'pause': control.pause, 'resume': control.resume, 'cancel': control.cancel}[request.action](task_id)
+            if request.action not in ('pause', 'cancel'):
+                runtime.event(task_id, selected['session_id'], 'work_hub_focus', {'action': request.action})
             return dict(task_id=task_id, action=request.action, status=result.get('status'),
                         message=f'已提交{HUB_ACTIONS[request.action][0]}请求。')
 
@@ -3527,6 +3569,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 prompt += '\n以下问题未决定，涉及这些问题先询问，不自行执行：\n' + '\n'.join(item['open_questions'])
 
             def link(db, task_id, session_id, message_id):
+                runtime_service.runtime._event(db, task_id, session_id, 'work_hub_focus', {'action': 'handoff', 'source': handoff_id})
                 result = db.execute("""UPDATE daily_handoff_records SET target_task_id=?, status='linked',updated_at=?
                     WHERE id=? AND status='confirmed' AND updated_at=?""",
                     (task_id, proactive.clock().isoformat(), handoff_id, request.revision))
@@ -3537,6 +3580,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
+            if request.from_work_hub:
+                def focus(db, task_id, session_id, message_id):
+                    runtime_service.runtime._event(db, task_id, session_id, 'work_hub_focus', {'action': 'create'})
+                if request.mode != 'background':
+                    raise StateConflict('工作总会话仅接受后台交办。')
+                return await submit_runtime_task(request, inbox, record_trial=focus)
             return await submit_runtime_task(request, inbox)
 
         async def submit_runtime_task(request, inbox, *, record_trial=None):
@@ -3671,8 +3720,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     preferences = ProjectMemory(memory).context(
                         inbox, digest, selected_model_id(selection), request.prompt, presentation_only=True,
                         configuration=(selection or {}).get('configuration'))
-                    if preferences:
-                        submit_kwargs.update(observation_scope=str(inbox), preferences=preferences)
+                    submit_kwargs.update(observation_scope=str(inbox), preferences=preferences)
             if request.model_call_limit is not None:
                 submit_kwargs['model_call_limit'] = request.model_call_limit
             if request.tool_call_limit is not None:

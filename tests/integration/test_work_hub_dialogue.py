@@ -112,3 +112,30 @@ def test_navigation_is_read_only_and_model_cannot_cancel(tmp_path):
         assert c.get('/daily-chat/work-link').json() == before
         result = c.post('/runtime/work-hub/dialogue', json={'prompt':'手头的事情呢'}).raise_for_status().json()
         assert result['intent'] == 'route' and len(seen) == 1
+
+
+def test_focus_persists_across_restart_and_ignores_unrelated_activity(tmp_path):
+    inbox = tmp_path / 'inbox'
+    inbox.mkdir()
+    services = []
+    def connect():
+        service = RuntimeService(RuntimeStore(Store(tmp_path / 'db')), Adapter)
+        services.append(service)
+        return TestClient(create_app(tmp_path, inbox, 'token', runtime_service=service), headers={'Authorization':'Bearer token'})
+    path = '/runtime/work-hub/'
+    with connect() as c:
+        for title in ('整理照片', '设计海报'):
+            c.post('/runtime/tasks', json=dict(prompt=title, mode='background', start_paused=True, from_work_hub=True)).raise_for_status()
+        def ask(text):
+            return c.post(path+'dialogue',json={'prompt':text}).raise_for_status().json()['candidates']
+        assert [r['id'] for r in ask('继续')] == [2]
+        first, = ask('回到之前的工作')
+        assert first['id'] == 1
+        c.post(path+'confirm',json=dict(prompt='回到之前的工作', task_id=1, revision=first['updated_at'],
+                                      action='focus', confirmed=True)).raise_for_status()
+        assert ask('继续')[0]['id'] == 1
+        c.portal.call(services[-1].shutdown)
+    with connect() as c:
+        assert ask('继续')[0]['id'] == 1
+        assert [r['focused'] for r in ask('当前工作有哪些')] == [True,False]
+        assert not ask('继续 #999')

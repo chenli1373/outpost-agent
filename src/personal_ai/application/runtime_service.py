@@ -1176,6 +1176,7 @@ class RuntimeService:
                     if self.approval_reviewer.delegated and proposal and proposal.session == session_id:
                         adapter.review_local = partial(self.approval_reviewer.local, task_id, proposal)
                     adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
+            if isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 self._steering_adapters[task_id] = adapter
             loop = AgentLoop(
                 adapter, self.runtime, registry=management_registry,
@@ -2362,6 +2363,11 @@ class RuntimeService:
             return {'content': delivery_text(Path(path))}
         except (OSError, ValueError) as error:
             raise StateConflict('无法预览已保存的文件，仍可查看交付记录') from error
+
+    def pending_local_requests(self):
+        return [dict(task_id=task, request_id=request['id'], title=request['title'])
+                for task, (request, decision) in self._local_approvals.items()
+                if not decision.done() and self.runtime.task(task)['status'] == 'running']
 
     def pending_web_requests(self):
         """仅列出仍在等待决定的请求编号。网址与查询内容留在原任务内。"""

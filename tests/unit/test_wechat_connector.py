@@ -673,3 +673,33 @@ def test_hub_only_lists_wechat_shared_work(tmp_path):
         assert connector.binding()['selection'] == 'main'
         await service.shutdown()
     asyncio.run(run())
+
+
+def test_work_control_requires_fresh_explicit_reply_and_visible_target(tmp_path):
+    async def run():
+        transport = Transport()
+        connector, service = make_connector(tmp_path, transport)
+        connector.bind('owner', 'owner')
+        calls = []
+        async def apply(generation, payload):
+            calls.append(payload)
+            return {'message': '处理完成'}
+        connector.work_control = apply
+        private = await service.submit('不共享的材料', start_paused=True)
+        shared = await service.submit('共享的海报', start_paused=True)
+        connector.share_session(shared.task_id)
+        connector.receive(event(1, '继续工作'))
+        await connector.sync_replies()
+        assert '共享的海报' in transport.calls[-1][1] and '不共享' not in transport.calls[-1][1]
+        assert not calls
+        connector.receive(event(2, '确认操作 1-1'))
+        await connector.process_pending()
+        assert len(calls) == 1 and calls[0]['task_id'] == shared.task_id
+        connector.receive(event(3, '确认操作 1-1'))
+        connector.receive(event(4, '继续工作'))
+        await connector.unshare_session(shared.task_id)
+        connector.receive(event(5, '确认操作 4-1'))
+        await connector.process_pending()
+        assert len(calls) == 1 and service.status(private.task_id)['status'] == 'paused'
+        await service.shutdown()
+    asyncio.run(run())

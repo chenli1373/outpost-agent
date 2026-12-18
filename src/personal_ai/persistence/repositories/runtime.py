@@ -204,6 +204,7 @@ class RuntimeStore:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS runtime_hub_focus ON runtime_events(task_id,id) WHERE type='work_hub_focus';
                 CREATE TABLE IF NOT EXISTS runtime_model_calls (
                     id INTEGER PRIMARY KEY,
                     task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
@@ -2781,7 +2782,7 @@ class RuntimeStore:
     @staticmethod
     def feedback_scope(db, task_id):
         row = db.execute("""SELECT observation_scope, project_digest FROM runtime_tasks
-            WHERE id=? AND skill_scope IN ('weekly','research')""", (task_id,)).fetchone()
+            WHERE id=? AND (skill_scope IN ('weekly','research') OR EXISTS (SELECT 1 FROM runtime_project_sessions p WHERE p.task_id=runtime_tasks.id))""", (task_id,)).fetchone()
         return tuple(row) if row and all(row) else None
 
     @staticmethod
