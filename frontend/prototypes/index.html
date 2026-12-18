@@ -217,6 +217,17 @@
     .memory-card .memory-fact small { display: block; color: var(--subtle); font-size: 11px; }
     .memory-card .memory-fact span { display: block; margin-top: 2px; overflow-wrap: anywhere; }
     .memory-card .memory-note { color: var(--muted); font-size: 12px; }
+    .proactive-summary { display: flex; align-items: flex-start; gap: 10px; }
+    .proactive-summary .status-dot { flex: 0 0 auto; width: 9px; height: 9px; margin-top: 7px; border-radius: 50%; background: var(--blue); }
+    .proactive-summary .status-dot.unread { background: var(--amber); }
+    .proactive-summary strong { display: block; }
+    .proactive-summary small { display: block; margin-top: 4px; color: var(--muted); }
+    .proactive-message { position: relative; }
+    .proactive-message.assistant { border-left: 3px solid var(--blue); }
+    .proactive-message.user { background: var(--surface-soft); }
+    .proactive-message .message-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .proactive-message .message-meta small { color: var(--subtle); font-weight: 400; }
+    .proactive-message p { white-space: pre-wrap; overflow-wrap: anywhere; }
     @media(max-width:600px){ .memory-card .memory-facts { grid-template-columns: 1fr; } }
     .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
     .composer textarea {outline:none;font-size:16px;line-height:1.6}
