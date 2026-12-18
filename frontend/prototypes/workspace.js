@@ -340,6 +340,22 @@ function readReply(node,text) {
     } else inlineText(element(node,'p'),line);
   }
 }
+async function createHandoff(message) {
+  if (!live || !message?.content || busy || !stamp) return;
+  const button = [...thread.querySelectorAll('button')].find(item => item.dataset.handoffMessage === String(message.id));
+  if (button) button.disabled = true;
+  try {
+    const response = await fetch('/daily-chat/handoffs', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({handoff_type:'explicit_user_request', goal:message.content, context_refs:[`daily_message:${message.id}`], excluded_content:['未确认的讨论和无关闲聊']})});
+    if (!response.ok) throw Error();
+    const item = await response.json();
+    $('#notice').textContent = `已准备交接 · ${item.goal}`;
+    if (button) { button.textContent = '已交给工作区'; button.classList.add('handoff-done'); }
+  } catch {
+    if (button) { button.disabled = false; button.textContent = '交给工作区'; }
+    $('#notice').textContent = '交接未保存，请重试。';
+  }
+}
 function render() {
   $('h1').title = $('h1').textContent = current.title;
   $('#context').textContent = live ? model : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
@@ -358,6 +374,11 @@ function render() {
     if (!user) element(content,'strong','Outpost','message-meta');
     if (user) {
       element(content,'div',message.content,'message-text');
+      if (live && area === 'daily' && message.id) {
+        const handoff = button(content,'交给工作区',()=>createHandoff(message),'handoff-button');
+        handoff.dataset.handoffMessage = String(message.id);
+        handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
+      }
       if (message.image_count || message.reference_count) {
         const images = element(content,'div','','message-images');
         for (let i=0; i<(message.image_count || 0); i++) element(images,'span',attachmentLabel(i),'message-image');

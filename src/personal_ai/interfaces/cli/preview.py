@@ -193,6 +193,11 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
+            elif self.path == '/navigation-summary':
+                try:
+                    self.reply(json.dumps(call('/navigation-summary')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{}', status=502)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
@@ -205,6 +210,13 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             if (self.path not in allowed or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if self.path == '/daily-chat/handoffs':
+                try:
+                    payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                    result = call('/daily-chat/handoffs', 'POST', payload)
+                except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode(), status=201)
             if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read',
                              '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)
