@@ -22,6 +22,9 @@ show_error() {
 if ! command -v firefox >/dev/null 2>&1; then
     show_error '没有找到 Firefox。请安装 Firefox 后再从应用菜单启动。'
 fi
+if ! command -v uv >/dev/null 2>&1; then
+    show_error '没有找到 uv。请先安装 uv，再从应用菜单启动 Outpost。'
+fi
 if [[ ! -x "$root/.venv/bin/python" || ! -x "$root/node_modules/.bin/node" ]]; then
     show_error 'Outpost 的本地运行环境还没有安装。请在项目目录运行 uv sync --locked 和 npm ci。'
 fi
