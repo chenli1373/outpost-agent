@@ -222,3 +222,52 @@ def test_preview_routes_material_task_with_references_and_images(tmp_path, monke
             conn.close()
             server.shutdown()
             thread.join()
+
+
+def test_preview_serves_only_runtime_registered_artifacts(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    (tmp_path / 'api.token').write_text('token')
+    artifact = tmp_path / '报告.pdf'
+    artifact.write_bytes(b'%PDF-1.7 fixture')
+
+    def respond(self, request, **options):
+        if request.selector == '/runtime/tasks/3':
+            return BytesIO(json.dumps({'id': 3, 'artifacts': [
+                {'id': 7, 'kind': 'runtime_file', 'file_path': str(artifact)},
+            ]}).encode())
+        raise AssertionError(request.selector)
+
+    monkeypatch.setattr('urllib.request.OpenerDirector.open', respond)
+    server, url = preview_server(tmp_path, tmp_path, 12345)
+    origin, key = url.split('/#')
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(path, preview=key):
+                connection = HTTPConnection(*server.server_address, timeout=5)
+                try:
+                    connection.request('GET', path, headers={
+                        'Host': origin.split('//', 1)[1],
+                        'Origin': origin,
+                        'X-Preview': preview,
+                    })
+                    response = connection.getresponse()
+                    return response.status, dict(response.getheaders()), response.read()
+                finally:
+                    connection.close()
+
+            status, headers, body = request('/artifact-file/3/7')
+            assert status == 200 and body == b'%PDF-1.7 fixture'
+            assert headers['Content-Type'] == 'application/pdf'
+            assert headers['Content-Disposition'].startswith('inline;')
+            status, headers, body = request('/artifact-file/3/7?download=1')
+            assert status == 200 and body == b'%PDF-1.7 fixture'
+            assert headers['Content-Disposition'].startswith('attachment;')
+            assert request('/artifact-file/3/8')[0] == 404
+            assert request('/artifact-file/3/7', preview='wrong')[0] == 403
+            assert request('/artifact-file/3/../7')[0] == 404
+        finally:
+            server.shutdown()
+            thread.join()

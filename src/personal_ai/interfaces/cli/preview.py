@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import re
 from secrets import token_urlsafe, compare_digest
 from urllib.request import build_opener, ProxyHandler, Request
+from urllib.parse import quote, urlsplit
+import mimetypes
 from urllib.error import HTTPError
 from threading import Lock
 
@@ -92,6 +94,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             location = item.get('file_path') if item['kind'] == 'runtime_file' else None
             feedback = call(base + '/artifacts/' + str(item['id']) + '/feedback')
             files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
+                              file_url=(f'/artifact-file/{number}/{item["id"]}' if location else None),
                               version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
                               feedback=feedback.get('items', []) if isinstance(feedback, dict) else [],
                               delivery=[dict({'channel': d.get('channel'), 'channel_text': d.get('channel_text'),
@@ -131,9 +134,54 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             self.end_headers()
             self.wfile.write(body)
 
+        def send_artifact_file(self, path, *, name, download):
+            try:
+                size = path.stat().st_size
+                if not path.is_file() or size > 128 * 1024 * 1024:
+                    return self.send_error(404)
+                content = path.read_bytes()
+            except (OSError, ValueError):
+                return self.send_error(404)
+            mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+            disposition = 'attachment' if download else 'inline'
+            clean_name = name.replace('\\', '_').replace('"', '_').replace('\r', '_').replace('\n', '_')
+            suffix = Path(clean_name).suffix
+            safe_name = ''.join(character for character in clean_name if ord(character) < 128) or ('artifact' + suffix)
+            encoded_name = quote(clean_name, safe='')
+            self.send_response(200)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Disposition', f'{disposition}; filename="{safe_name}"; filename*=UTF-8\'\'{encoded_name}')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
         def do_GET(self):
             if self.headers.get('Host') != host:
                 return self.send_error(403)
+            if self.path.startswith('/artifact-file/'):
+                if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                    return self.send_error(403)
+                parsed = urlsplit(self.path)
+                match = re.fullmatch(r'/artifact-file/([1-9][0-9]{0,18})/([1-9][0-9]{0,18})', parsed.path)
+                if not match:
+                    return self.send_error(404)
+                try:
+                    task_id, artifact_id = (int(value) for value in match.groups())
+                    task = call(f'/runtime/tasks/{task_id}')
+                    item = next((row for row in task.get('artifacts', [])
+                                 if row.get('id') == artifact_id and row.get('kind') == 'runtime_file'), None)
+                    location = item.get('file_path') if item else None
+                    if not location:
+                        return self.send_error(404)
+                    path = Path(location).resolve(strict=True)
+                    if not path.is_file():
+                        return self.send_error(404)
+                    return self.send_artifact_file(path, name=path.name, download=parsed.query == 'download=1')
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.send_error(404)
             if self.path == '/':
                 self.reply((directory / 'index.html').read_bytes().replace(
                     b'<html ', f'<html data-live="true" data-mode="{mode}" data-desktop="{str(desktop).lower()}" '.encode(), 1), 'text/html')

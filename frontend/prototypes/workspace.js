@@ -941,6 +941,38 @@ async function detail(task) {
         const card = element(body,'section','','detail-card');
         element(card,'strong',`${file.name} · 第 ${file.version} 版`);
         const accepted=element(card,'p',file.accepted?'已接受':'未接受');
+        if (file.file_url) {
+          const fileActions = element(card,'div','','button-row artifact-file-actions');
+          const openFile = async (download=false) => {
+            const popup = download ? null : window.open('', '_blank');
+            try {
+              const response = await fetch(file.file_url + (download ? '?download=1' : ''), {
+                headers:{'X-Preview':key,'X-Session':stamp}
+              });
+              if (!response.ok) throw Error();
+              const objectUrl = URL.createObjectURL(await response.blob());
+              if (download) {
+                const link = document.createElement('a');
+                link.href = objectUrl; link.download = file.name || 'Outpost产物';
+                document.body.append(link); link.click(); link.remove();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+              } else if (popup) {
+                popup.location = objectUrl;
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+              } else {
+                const link = document.createElement('a');
+                link.href = objectUrl; link.target = '_blank'; link.rel = 'noopener'; link.click();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+              }
+            } catch {
+              if (popup) popup.close();
+              $('#notice').textContent = '文件暂时无法打开，请重新查看任务。';
+            }
+          };
+          button(fileActions,'打开文件',()=>openFile(false),'secondary');
+          button(fileActions,'下载副本',()=>openFile(true),'quiet-button');
+          element(card,'small','文件通过本机受控入口打开，不会暴露原始路径。');
+        }
         const delivery = element(card,'div','','delivery-state');
         element(delivery,'strong','发送状态');
         if (!file.delivery?.length) element(delivery,'small','尚未发送');
