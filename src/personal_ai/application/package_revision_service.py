@@ -8,6 +8,7 @@ from ..adapters.pi.runner import WorkerError, measured_call
 from ..agents.experience import SkillPatchError, SkillEvidenceInsufficient
 from ..agents.reviewer import fenced_json
 from ..agents.skill_package import draft_package
+from ..rsi.diagnosis import RevisionLoop
 from ..rsi.reflection import patch_body
 from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -39,6 +40,7 @@ async def generate_package_candidate(candidates, number, *, runner, model_id, ca
     first_attempt = history[-1]['attempt'] + 1 if history else 1
     if first_attempt > SKILL_REPAIR_MAX_ROUNDS:
         raise SkillPatchError('同一修订已用完三轮候选提议，保留原 Skill 和全部审查记录。')
+    cycle = RevisionLoop(f'package:{number}', 'candidate_failure')
     for attempt in range(first_attempt, SKILL_REPAIR_MAX_ROUNDS + 1):
         response = None
 
@@ -57,7 +59,8 @@ async def generate_package_candidate(candidates, number, *, runner, model_id, ca
             candidates.save(number, patch, authorize=authorize, attempt=attempt)
         except SkillPatchError as error:
             history.append({'attempt': attempt, 'error': str(error)})
-            if attempt == SKILL_REPAIR_MAX_ROUNDS:
+            outcome = cycle.after_failure(response or '', str(error), exhausted=attempt == SKILL_REPAIR_MAX_ROUNDS)
+            if outcome['route'] == 'keep_original':
                 raise
             continue
         return candidates.candidate(number)

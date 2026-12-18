@@ -30,7 +30,7 @@ from ..domain.session import FILE_REFERENCE_HEADER, ImageAttachment, Message, di
 from ..persistence.database import StateConflict
 from ..runtime.context import ContextLimit, compact_messages, runtime_context_bytes
 from ..runtime.engine import AgentLoop, RunResult
-from ..rsi.diagnosis import delivery_issue
+from ..rsi.diagnosis import delivery_issue, decision as improvement_decision
 from ..runtime.context.compactor import EXCERPT_PREFIX
 from ..runtime.context.summary import summary_request
 from ..persistence.repositories.runtime import RuntimeStore
@@ -2292,6 +2292,8 @@ class RuntimeService:
                 'tool_call_ids': [item['id'] for item in trace['tool_calls']],
                 'event_ids': [item['id'] for item in events],
             } | diagnostic_events,
+            'improvement': improvement_decision(f'runtime:{task_id}',
+                diagnostic_events.get('delivery_issue', {}).get('category', category), repair_layer),
             'rsi_ready': False,
         }
 
@@ -2300,7 +2302,7 @@ class RuntimeService:
         if diagnosis['category'] != 'runtime_failure':
             raise StateConflict(f'只有运行时失败可以提交 Harness 修复交接。当前任务状态为 {diagnosis["status"]}。'
                                 f'请用 runtime-diagnose {task_id} 核对停止原因和处理建议。')
-        if diagnosis['repair_layer'] != 'harness':
+        if diagnosis['improvement']['route'] != 'harness':
             raise StateConflict(f'本次失败不适用 Harness 修复交接。请用 runtime-diagnose {task_id} 核对处理建议。')
         store = self.runtime.store
         repair_id = store.handoff_runtime_repair(task_id, diagnosis)

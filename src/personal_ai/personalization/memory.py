@@ -385,6 +385,9 @@ class Memory:
     @classmethod
     def source_current(cls, db, row, reports, invalid_batches):
         """在同一读取事务内检查记忆及其衍生技能的原始依据。"""
+        if row['key'].startswith('learned_'):
+            from .learning import valid
+            return valid(db, row)
         if row['key'].startswith('work_method_') and not cls._method_current(db, row, reports):
             return False
         if row['source_ticket'] is not None and not cls._ticket_valid(db, row['source_ticket']):
@@ -452,6 +455,10 @@ class Memory:
         ensure_memory_safe(row['key'], row['value'])
         if row['expires_at'] is not None and row['expires_at'] <= datetime.now(timezone.utc).timestamp():
             raise StateConflict('这条建议已经过期。')
+        if row['key'].startswith('learned_'):
+            if not self.source_current(db, row, {}, set()):
+                raise StateConflict('依据已变化，请重新查看记忆建议。')
+            return
         if row['source_batch'] is not None:
             self.store.require_observation_sources(row['source_batch'], db=db)
         if row['source_ticket'] is not None:
@@ -492,6 +499,10 @@ class Memory:
                 if len(items) == 20:
                     return {'items': items, 'next_before': items[-1]['id']}
                 item = {key: row[key] for key in ('id', 'value', 'source_ticket', 'source_batch', 'expires_at')}
+                if row['key'].startswith('learned_'):
+                    from .learning import evidence, sources
+                    link = evidence(db, row['id'])
+                    item['tasks'] = sorted({r['task_id'] for r in sources(db, row['scope'], link['slot'])})
                 if labels[row['scope']]:
                     item['label'] = labels[row['scope']]
                 items.append(item)
@@ -512,6 +523,12 @@ class Memory:
             if db.execute("SELECT 1 FROM memories WHERE status='confirmed' AND scope=? AND key=?",
                           (row['scope'], row['key'])).fetchone():
                 raise StateConflict('A confirmed value exists; correct or disable it explicitly')
+            if row['key'].startswith('learned_'):
+                from .learning import conflict
+                if conflict(db, row['scope'], row['value']):
+                    raise StateConflict('已有相关偏好，请先核对后再修改。')
+                db.execute("UPDATE memories SET expires_at=NULL WHERE id=?", (memory_id,))
+                db.execute("UPDATE learned_preferences SET decided=strftime('%s','now'),reason='confirm' WHERE memory_id=?", (memory_id,))
             db.execute("UPDATE memories SET status='confirmed' WHERE id=?", (memory_id,))
 
     def correct(self, memory_id: int, value: MemoryValue):
@@ -522,8 +539,12 @@ class Memory:
                 raise StateConflict('Only a confirmed memory can be corrected')
             if (value.key, value.scope) != (row['key'], row['scope']):
                 raise StateConflict('A correction must preserve the key and scope')
-            return self.insert(db, value, 'confirmed', row['source_ticket'], replaced_id=memory_id,
-                               source_batch=row['source_batch'])
+            updated = self.insert(db, value, 'confirmed', row['source_ticket'], replaced_id=memory_id,
+                                  source_batch=row['source_batch'])
+            if value.key.startswith('learned_'):
+                db.execute('''INSERT INTO learned_preferences SELECT ?,scope,slot,setting,evidence,decided,'correct'
+                              FROM learned_preferences WHERE memory_id=?''', (updated, memory_id))
+            return updated
 
     def delete(self, memory_id: int):
         with self.store.session() as db:
@@ -567,6 +588,9 @@ class Memory:
             if not db.execute("UPDATE memories SET status='disabled' WHERE id=? AND status='candidate'",
                               (memory_id,)).rowcount:
                 raise StateConflict('这条建议已经处理过了。没有修改记忆，可以说“查看个人记忆”核对最新状态。')
+
+            if db.execute("SELECT 1 FROM memories WHERE id=? AND key GLOB 'learned_*'", (memory_id,)).fetchone():
+                db.execute("UPDATE learned_preferences SET decided=strftime('%s','now'),reason='dismiss' WHERE memory_id=?", (memory_id,))
 
     def disable(self, memory_id: int):
         with self.store.session() as db:

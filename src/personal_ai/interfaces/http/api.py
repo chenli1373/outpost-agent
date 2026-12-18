@@ -166,6 +166,10 @@ class ArtifactComment(BaseModel):
     text: str = Field(min_length=1, max_length=2000, pattern=r'\S')
 
 
+class LearningFeedback(ArtifactComment):
+    choices: list[str] = Field(default_factory=list, max_length=5)
+
+
 class ProjectPreference(ArtifactComment):
     key: str = Field(min_length=1, max_length=80, pattern=r'^[a-z][a-z0-9_-]*$')
     confirmed: bool = Field(strict=True)
@@ -4445,8 +4449,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return TaskLearning(runtime_service.runtime).notes(task_id, artifact_id)
 
         @app.post('/runtime/tasks/{task_id}/artifacts/{artifact_id}/feedback')
-        def comment_on_artifact(task_id: int, artifact_id: int, request: ArtifactComment):
-            return TaskLearning(runtime_service.runtime).comment(task_id, artifact_id, request.text.strip())
+        def comment_on_artifact(task_id: int, artifact_id: int, request: LearningFeedback):
+            return TaskLearning(runtime_service.runtime).comment(task_id, artifact_id, request.text.strip(), request.choices)
 
         @app.post('/runtime/tasks/{task_id}/artifacts/{artifact_id}/preference')
         def prefer_for_project(task_id: int, artifact_id: int, request: ProjectPreference):
@@ -6679,6 +6683,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 labels[memory.project_scope(path, project_digest)] = label
         else:
             labels[str(inbox)] = '当前工作区'
+        if project_key:
+            from ...personalization.learning import consolidate
+            consolidate(memory)
         result = memory.suggestion_page(labels, before=before)
         if source is not None or before is not None:
             return result
@@ -6707,6 +6714,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if methods:
                 result['methods'] = methods
         return result
+
+    @app.get('/learning/preferences')
+    def learning_preferences():
+        from ...personalization.learning import pending
+        if not runtime_service or runtime_service.runtime.store.path != memory.store.path:
+            return {'items': []}
+        return {'items': pending(memory)}
 
     @app.get('/memories')
     async def memories(inbox: Inbox, q: str = Query(default='', max_length=500),

@@ -163,7 +163,7 @@ def test_runtime_harness_proposal_is_structured_and_unpublished(tmp_path):
     assert '不要输出代码' not in prompts[0][1]
 
 
-def test_runtime_harness_proposal_keeps_three_schema_failures_for_review(tmp_path):
+def test_runtime_harness_proposal_stops_duplicate_schema_failures_for_review(tmp_path):
     store, repair_id = _runtime_handoff(tmp_path)
     calls = []
 
@@ -178,9 +178,9 @@ def test_runtime_harness_proposal_keeps_three_schema_failures_for_review(tmp_pat
         return '{"change_kind":"flow","private_extra":"private_value"}'
 
     result = asyncio.run(propose_runtime_harness_repair(store, repair_id, run, lambda: None))
-    assert calls == [1, 2, 3]
+    assert calls == [1, 2]
     assert result['status'] == 'needs_review'
-    assert result['error'] == 'proposal_schema_invalid'
+    assert result['error'] == 'repeated_invalid_proposal'
     assert result['history'][-1]['history'][-1]['error'] == 'proposal_schema_invalid'
 
 

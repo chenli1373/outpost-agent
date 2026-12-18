@@ -158,3 +158,54 @@ def test_cli_does_not_forward_local_notes_to_learn(monkeypatch, capsys):
     assert posted == [('/runtime/tasks/7/artifacts/8/feedback', {'text': '这次删一段'}),
                       ('/runtime/tasks/7/artifacts/8/preference', {'key': 'tone', 'text': '简短', 'confirmed': True})]
     assert '这次删一段' in capsys.readouterr().out
+
+
+def test_incremental_learning_requires_independent_accepted_sources(runtime):
+    from personal_ai.personalization.learning import pending
+    learning = TaskLearning(runtime)
+    memory = Memory(runtime.store)
+    for project in ['甲', '乙', '甲']:
+        task, session, artifact = completed(runtime, project=project)
+        for _ in range(2):
+            learning.comment(task, artifact, '标题格式用短句')
+            learning.comment(task, artifact, '这次标题格式用长句')
+        assert not pending(memory)
+        runtime.accept_artifact(task, artifact)
+    item, = pending(memory)
+    assert item['tasks'] == [1, 3] and item['text'] == '标题格式用短句'
+    assert pending(memory) == [item]
+    scope = Memory.project_scope('weekly', runtime.task(task)['project_digest'])
+    assert not memory.active_for(scope)
+    memory.confirm(item['id'])
+    assert memory.active_for(scope)[0]['value'] == item['text']
+    assert not memory.active_for('global') and not pending(memory)
+    runtime.delete_interactive(task, session)
+    assert not memory.active_for(scope)
+
+
+def test_choice_counterexample_blocks_stale_confirmation(runtime):
+    from personal_ai.personalization.learning import pending
+    memory = Memory(runtime.store)
+    choices = ['简要说明', '详细推导']
+    for choice in [0, 0, 1]:
+        task, _, artifact = completed(runtime)
+        runtime.accept_artifact(task, artifact)
+        TaskLearning(runtime).comment(task, artifact, choices[choice], choices)
+        if task == 2:
+            item, = pending(memory)
+    assert not pending(memory)
+    with pytest.raises(StateConflict):
+        memory.confirm(item['id'])
+
+
+def test_declining_learning_cools_suggestions(runtime):
+    from personal_ai.personalization.learning import pending
+    memory = Memory(runtime.store)
+    for i in range(3):
+        task, _, artifact = completed(runtime)
+        runtime.accept_artifact(task, artifact)
+        TaskLearning(runtime).comment(task, artifact, '以后先写结论')
+        if i == 1:
+            item, = pending(memory)
+            memory.dismiss_suggestion(item['id'])
+    assert not pending(memory)

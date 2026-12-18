@@ -2655,7 +2655,7 @@ def test_installed_trial_freezes_criteria_and_does_not_publish(tmp_path):
         assert (await service.wait(handle.task_id)).status == 'completed'
         with store.session() as db:
             event = db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='skill_trial_authorized'", (handle.task_id,)).fetchone()
-        assert json.loads(event[0]) == grant
+        assert json.loads(event[0]) == grant | {'rules_digest': library.detail(installed['version'])['acceptance_rules']['digest']}
         assert any('解释入口与调用链' in message.content for message in runtime.messages(handle.session_id))
         assert library.detail(installed['version'])['status'] == 'pending'
         (source / 'SKILL.md').write_text('# 已修改原文件')

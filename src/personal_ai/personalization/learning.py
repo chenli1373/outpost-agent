@@ -1,0 +1,131 @@
+"""Incremental local learning from project feedback. Never dispatch a model or grant sharing."""
+from hashlib import sha256
+import json
+import time
+
+from ..domain.preference import practice_key
+from ..persistence.database import StateConflict
+from ..rsi.diagnosis import feedback_kind, decision
+from .memory import MemoryValue
+from .privacy import ensure_memory_safe
+
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS feedback_evidence (
+    note INTEGER PRIMARY KEY REFERENCES runtime_artifact_notes(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL, slot TEXT NOT NULL, setting TEXT NOT NULL,
+    kind TEXT NOT NULL, choices TEXT NOT NULL, recorded INTEGER NOT NULL,
+    pending INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS feedback_pending ON feedback_evidence(pending,note);
+CREATE INDEX IF NOT EXISTS feedback_group ON feedback_evidence(scope,slot);
+CREATE TABLE IF NOT EXISTS learned_preferences (
+    memory_id INTEGER PRIMARY KEY, scope TEXT NOT NULL, slot TEXT NOT NULL,
+    setting TEXT NOT NULL, evidence TEXT NOT NULL, decided INTEGER, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS learned_slot ON learned_preferences(scope,slot,memory_id);
+CREATE TRIGGER IF NOT EXISTS feedback_accepted AFTER UPDATE OF status ON runtime_artifacts
+WHEN NEW.status='accepted' AND OLD.status!='accepted' BEGIN
+    UPDATE feedback_evidence SET pending=1 WHERE note IN
+        (SELECT id FROM runtime_artifact_notes WHERE artifact_id=NEW.id);
+END;
+'''
+
+
+def digest(value):
+    return sha256(value.encode()).hexdigest()
+
+
+def record(db, scope, note, text, choices):
+    kind = feedback_kind(text)
+    if choices:
+        if any(not x.strip() or len(x)>240 for x in choices) or len(set(choices)) != len(choices) or len(choices) < 2 or text not in choices:
+            raise StateConflict('请核对可选项与实际选择。')
+        for item in choices:
+            ensure_memory_safe('choice', item)
+    slot, value = practice_key(text)
+    if choices and kind == 'task':
+        kind = 'preference' if feedback_kind('我偏好' + text) == 'preference' else 'task'
+    group = slot or (json.dumps(sorted(choices), ensure_ascii=False) if choices else value)
+    db.execute('''INSERT INTO feedback_evidence(note,scope,slot,setting,kind,choices,recorded)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(note) DO NOTHING''',
+        (note, scope, digest(group), digest(value), kind, json.dumps(choices), int(time.time())))
+    return decision(f'note:{note}', kind)
+
+
+def sources(db, scope, slot):
+    return db.execute('''SELECT e.note,e.setting,e.recorded,n.text,t.id task_id,a.id artifact_id
+        FROM feedback_evidence e JOIN runtime_artifact_notes n ON n.id=e.note
+        JOIN runtime_artifacts a ON a.id=n.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
+        WHERE e.scope=? AND e.slot=? AND e.kind='preference' AND a.status='accepted'
+        AND t.status='completed' AND t.session_deleted_at IS NULL ORDER BY e.note DESC''', (scope, slot)).fetchall()
+
+
+def evidence(db, number):
+    return db.execute('SELECT * FROM learned_preferences WHERE memory_id=?', (number,)).fetchone()
+
+
+def valid(db, row):
+    link = evidence(db, row['id'])
+    if not link or link['scope'] != row['scope']:
+        return False
+    current = sources(db, link['scope'], link['slot'])
+    if row['status'] == 'candidate' and any(x['setting'] != link['setting'] for x in current):
+        return False
+    return set(json.loads(link['evidence'])).issubset({x['note'] for x in current if x['setting'] == link['setting']})
+
+
+def conflict(db, scope, text):
+    slot, value = practice_key(text)
+    for row in db.execute("SELECT value FROM memories WHERE scope=? AND status='confirmed'", (scope,)):
+        key, previous = practice_key(row[0])
+        if slot == key and (slot or previous == value):
+            return True
+    return False
+
+
+def consolidate(memory, limit=16):
+    """Checkpoint one dirty group per transaction. Expiration uses the existing read-time filter."""
+    for _ in range(limit):
+        with memory.store.session() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='feedback_evidence'").fetchone():
+                return
+            db.execute('BEGIN IMMEDIATE')
+            entry = db.execute('SELECT * FROM feedback_evidence WHERE pending=1 ORDER BY note LIMIT 1').fetchone()
+            if not entry:
+                return
+            scope, slot = entry['scope'], entry['slot']
+            db.execute('UPDATE feedback_evidence SET pending=0 WHERE scope=? AND slot=?', (scope, slot))
+            if not scope:
+                continue
+            rows = sources(db, scope, slot)
+            previous = db.execute('''SELECT l.*,m.status FROM learned_preferences l LEFT JOIN memories m ON m.id=l.memory_id
+                WHERE l.scope=? AND l.slot=? ORDER BY l.memory_id DESC LIMIT 1''', (scope, slot)).fetchone()
+            now = int(time.time())
+            if previous:
+                if previous['status'] != 'disabled' or previous['reason'] != 'dismiss' or now < previous['decided'] + 30*86400:
+                    continue
+                rows = [r for r in rows if r['recorded'] > previous['decided']]
+            if len({r['task_id'] for r in rows}) < 2 or len({r['setting'] for r in rows}) != 1:
+                continue
+            first = rows[0]
+            if conflict(db, scope, first['text']):
+                continue
+            value = MemoryValue(scope=scope, key='learned_' + slot, text=first['text'], kind='feedback')
+            number = memory.insert(db, value, 'candidate', None)
+            db.execute('UPDATE memories SET expires_at=? WHERE id=?', (now+30*86400, number))
+            db.execute('INSERT INTO learned_preferences VALUES (?,?,?,?,?,NULL,NULL)',
+                       (number, scope, slot, first['setting'], json.dumps([r['note'] for r in rows])))
+
+
+def pending(memory):
+    consolidate(memory)
+    with memory.store.session() as db:
+        db.execute('BEGIN')
+        items = []
+        for row in db.execute('''SELECT m.*,l.slot FROM memories m JOIN learned_preferences l ON m.id=l.memory_id
+                WHERE m.status='candidate' AND m.expires_at>? ORDER BY m.id DESC''', (int(time.time()),)):
+            if valid(db, row):
+                tasks = sorted({r['task_id'] for r in sources(db, row['scope'], row['slot'])})
+                items.append(dict(id=row['id'], text=row['value'], tasks=tasks, expires_at=row['expires_at']))
+        return items

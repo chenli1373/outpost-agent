@@ -3,6 +3,7 @@
 from hashlib import sha256
 
 from ..persistence.database import StateConflict
+from ..personalization.learning import record
 from ..personalization.memory import Memory, MemoryValue
 from ..personalization.privacy import ensure_memory_safe
 
@@ -17,7 +18,7 @@ class TaskLearning:
             source = self.runtime.feedback_source(db, task_id, artifact_id)
             return source | {'notes': self.runtime.artifact_notes(db, artifact_id)}
 
-    def comment(self, task_id, artifact_id, text):
+    def comment(self, task_id, artifact_id, text, choices=()):
         ensure_memory_safe('comment', text)
         with self.runtime.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -29,7 +30,10 @@ class TaskLearning:
                 self.runtime._event(db, task_id, source['session_id'], 'artifact_feedback', {
                     'space': 'work', 'scope': 'task', 'project_id': task['project_digest'],
                     'artifact_id': artifact_id, 'version': source['artifact_version'], 'note_id': number})
-            return source | {'note_id': number}
+            location = self.runtime.feedback_scope(db, task_id)
+            scope = Memory.project_scope(*location) if location else ''
+            outcome = record(db, scope, number, text, choices)
+            return source | {'note_id': number, 'improvement': outcome, 'project_available': bool(scope)}
 
     def prefer(self, memory, task_id, artifact_id, key, text):
         if memory.store.path != self.runtime.store.path:

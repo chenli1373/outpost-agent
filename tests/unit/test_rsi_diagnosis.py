@@ -24,3 +24,16 @@ def test_subsequent_success_suppresses_blanket_warning():
     calls=[dict(tool='read',status='denied',reason='path_outside_authorized_files')]
     for tool in ('write','read'):
         assert delivery_issue(calls+[dict(tool=tool,status='ok')]) is None
+
+
+def test_diagnosis_retries_only_with_a_changed_proposal_or_new_evidence():
+    from personal_ai.rsi.diagnosis import RevisionLoop, decision, feedback_kind
+    cycle = RevisionLoop('package:1', 'candidate_failure')
+    assert cycle.after_failure('a', 'x')['route'] == 'continue'
+    assert cycle.after_failure('b', 'x')['route'] == 'continue'
+    assert cycle.after_failure('a', 'x')['route'] == 'keep_original'
+    assert cycle.after_failure('a', 'y')['route'] == 'continue'
+    assert decision('runtime:1', 'external_condition', 'skill')['route'] == 'wait'
+    assert feedback_kind('这次只列结论') == 'temporary'
+    assert feedback_kind('以后先写结论') == 'preference'
+    assert feedback_kind('每次都漏掉附件') == 'investigate'

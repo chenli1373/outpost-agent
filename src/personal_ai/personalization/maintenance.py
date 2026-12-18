@@ -48,6 +48,9 @@ async def monitor(memory, busy, stop, heartbeat=None):
             delay = 60
             if not busy():
                 await asyncio.to_thread(inspect, memory, automatic=True)
+                if not busy():
+                    from .learning import consolidate
+                    await asyncio.to_thread(consolidate, memory)
                 delay = 900
         except Exception:
             logging.getLogger(__name__).warning('本机记忆检查未完成，稍后重试。')

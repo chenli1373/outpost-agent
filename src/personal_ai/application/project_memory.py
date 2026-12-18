@@ -140,10 +140,10 @@ class ProjectMemory:
                 reason = '类别不属于任务上下文'
             elif row['id'] not in frozen:
                 reason = '不在任务启动快照中'
-            elif not shared:
-                reason = '当前模型未获共享授权'
             elif not authorized:
                 reason = '当前来源模型未获执行授权'
+            elif not shared:
+                reason = '当前模型未获共享授权'
             elif row['id'] not in current:
                 reason = '来源或适用条件已变化，暂不使用'
             else:

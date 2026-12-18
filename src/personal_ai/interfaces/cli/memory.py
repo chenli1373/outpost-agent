@@ -619,7 +619,11 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             options = []
             for item in items:
                 source = f"任务 #{item['source_ticket']}" if item['source_ticket'] else f"经验批次 #{item['source_batch']}"
+                if item.get('tasks'):
+                    source = '已采纳的任务 ' + '、'.join(f'#{n}' for n in item['tasks'])
                 expiry = datetime.fromtimestamp(item['expires_at']).strftime(' · 有效至 %Y-%m-%d %H:%M') if item['expires_at'] else ''
+                if item.get('tasks'):
+                    expiry = ' · 确认后仅在该项目长期使用'
                 options.append(f"{item['label']} · {source}{expiry} · {item['value']}".translate(TERMINAL_CONTROLS))
             for group in methods:
                 extra = '，也有反例' if group['exceptions'] else ''

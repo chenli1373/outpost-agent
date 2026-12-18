@@ -133,7 +133,7 @@ def test_harness_repair_rejects_fence_operation_when_inner_schema_is_invalid(tmp
         assert original not in str(repair)
 
 
-def test_harness_repair_stops_after_three_invalid_proposals(tmp_path):
+def test_harness_repair_stops_after_repeated_invalid_proposals(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()
     calls = []
@@ -145,9 +145,9 @@ def test_harness_repair_stops_after_three_invalid_proposals(tmp_path):
     with TestClient(create_app(tmp_path, inbox, 'test-token', runner), headers=AUTH) as client:
         client.put('/inbox/policy', json=ENABLE).raise_for_status()
         repair = client.post('/repairs/review-format', json=FIXTURE).raise_for_status().json()
-        assert repair['status'] == 'needs_review' and repair['error'] == 'review_format_repair_exhausted'
-        assert len(calls) == 4
-        assert [row['error'] for row in repair['history']] == ['invalid_format_proposal'] * 3
+        assert repair['status'] == 'needs_review' and repair['error'] == 'repeated_invalid_proposal'
+        assert len(calls) == 3
+        assert [row['error'] for row in repair['history']] == ['invalid_format_proposal'] * 2
         assert all(row['proposal_issues'] == ['json_invalid'] for row in repair['history'])
         assert '"proposal_issues": ["json_invalid"]' in calls[-1]
         assert all('candidate' not in row for row in repair['history'])

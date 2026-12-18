@@ -358,6 +358,8 @@ class RuntimeStore:
                 CREATE INDEX IF NOT EXISTS runtime_artifact_task ON runtime_artifacts(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_delivery_task ON runtime_delivery_attempts(task_id, id);
             ''')
+            from ...personalization.learning import SCHEMA
+            db.executescript(SCHEMA)
             db.execute('BEGIN IMMEDIATE')
             reply_review_columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_reply_reviews)')}
             if 'suggestions' not in reply_review_columns:
@@ -2808,7 +2810,7 @@ class RuntimeStore:
             artifact = db.execute("""SELECT a.id,a.version,a.session_id,s.attempt_id,t.mode,t.status,s.status AS session_status
                 FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
                 JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
-                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_response'""", (task_id, artifact_id)).fetchone()
+                WHERE a.task_id=? AND a.id=? AND a.kind='runtime_response' AND t.session_deleted_at IS NULL""", (task_id, artifact_id)).fetchone()
             if artifact is None:
                 raise KeyError((task_id, artifact_id))
             decision = {'artifact_id': artifact_id, 'artifact_version': artifact['version'],
@@ -2816,9 +2818,9 @@ class RuntimeStore:
             accepted = db.execute("""SELECT 1 FROM runtime_events WHERE task_id=? AND type='artifact_accepted'
                 AND json_extract(detail,'$.artifact_id')=?""", (task_id, artifact_id)).fetchone()
             if accepted is None:
-                if (artifact['mode'] != 'interactive' or artifact['status'] != 'completed'
+                if (artifact['mode'] not in ('interactive', 'background') or artifact['status'] != 'completed'
                         or artifact['session_status'] != 'completed'):
-                    raise StateConflict('仅可接受已完成交互任务的回复产物')
+                    raise StateConflict('仅可接受已完成任务的回复产物')
                 self._event(db, task_id, artifact['session_id'], 'artifact_accepted', decision)
                 db.execute("UPDATE runtime_artifacts SET status='accepted' WHERE id=? AND task_id=?",
                            (artifact_id, task_id))

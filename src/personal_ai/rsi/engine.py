@@ -17,6 +17,8 @@ _LABELS = {
 
 def progress(row):
     status, reason = row['status'], row['error']
+    if reason == 'repeated_invalid_proposal' and not row['acknowledged']:
+        return 'attention', '两次方案和失败原因相同，已停止重试并保留原版。请核对材料或补充新依据。'
     if row['kind'] == 'runtime_harness':
         result = harness_progress(status, json.loads(row['history']), row['acknowledged'])
         if result:

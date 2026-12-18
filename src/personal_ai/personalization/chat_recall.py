@@ -5,6 +5,7 @@ import time
 import unicodedata
 
 from ..domain.preference import FILE_FORMAT
+from .profile import context_subject
 from .retrieval import search_terms
 
 _CORE = re.compile(r'叫我|称呼|昵称|喊我|叫法|回复|回答|语气|简短|简洁|分点|先给结论|措辞|(?:交流|沟通|默认|对话)语言|(?:用|使用)(?:中文|英文|汉语|英语)|不得|禁止|不要|必须|不能|只允许|不接受')
@@ -147,12 +148,18 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     strongest = 0
     for row in rows:
         text = _normalize(row['value'])
+        _, subject = context_subject(row['value'])
+        if subject and _normalize(subject) not in query:
+            stats['unrelated'] += 1
+            continue
         condition = _condition(text)
         if condition and not (condition in query or terms & (search_terms(condition) - _NOISE)
                               or any(re.search(pattern, condition) for pattern in topics)):
             stats['unrelated'] += 1
             continue
         core = bool(_CORE.search(text)) and not condition
+        if proactive and re.search(r'提醒我|别打扰|主动联系|打扰我', text):
+            core = True
         if general and condition and text.startswith('我') and not _CORE.search(text):
             stats['unrelated'] += 1
             continue

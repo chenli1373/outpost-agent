@@ -48,6 +48,8 @@ def remember_request(text, *, project_key=None, now=None):
     text = text.strip().rstrip('。！!')
     if re.fullmatch(r'(?:以后|今后)(?:只在|仅在|在)?微信(?:里|上|端|中)(?:都|请|只).+', text):
         text = '记住' + text
+    if re.fullmatch(r'(?:以后|今后|从现在开始)(?:请你?|麻烦你?)?(?:给我)?(?:回答|回复|解释|称呼我|叫我|跟我交流|和我说话)(?:时|问题时)?(?:尽量|请|都|先|要|用|叫|直接|简短).+', text) and not re.search(r'[？?]|能不能|可以吗|不要记|不用记', text):
+        text = '记住' + text
     if suffix := re.fullmatch(r'(.+?)[，,。](?:请你?|麻烦你?)?帮我记住', text):
         text = '记住' + suffix[1]
     match = _EXPLICIT.fullmatch(text)
@@ -116,7 +118,7 @@ def intent(text):
         return 'recall', '', ''
     if re.fullmatch(r'(?:检查一下|检查|整理一下|核对一下)(?:我的|个人|我的个人)?记忆(?:有没有问题)?|(?:我的|个人)?记忆(?:里)?(?:有没有|有)(?:重复|冲突|过期|矛盾|问题)(?:的|吗)?|哪些记忆过期了|看看我的记忆有没有问题', text):
         return 'check', '', ''
-    if re.fullmatch(r'(?:查看|看看|显示|说说)?(?:我的|个人|我的个人|用户)?画像|你(?:现在|目前)?对我(?:有哪?些了解|了解多少|知道些什么)|你都了解我什么', text):
+    if re.fullmatch(r'(?:你)?(?:都)?记得我哪些习惯|你为什么觉得我喜欢这样|(?:查看|看看|显示|说说)?(?:我的|个人|我的个人|用户)?画像|你(?:现在|目前)?对我(?:有哪?些了解|了解多少|知道些什么)|你都了解我什么', text):
         return 'profile', 'local', ''
     if re.fullmatch(r'(微信|微信端|当前模型|聊天模型|模型|现在的模型)(?:现在|目前)?(?:能|可以)(?:看到|读取|使用)(?:我的|我)?(?:哪些|什么|哪些个人)(?:记忆|偏好|信息)?', text):
         return 'profile', 'wechat' if text.startswith('微信') else 'model', ''

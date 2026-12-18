@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS, NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
+from ..rsi.diagnosis import decision, require_revision
 from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS, VALIDATION_RULES_CHANGED, SKILL_FAILURE_ROUTES, INCOMPATIBLE_VALIDATION_GROUP
 from ..domain.usage import aggregate_token_usage
 from ..persistence.database import StateConflict
@@ -103,6 +104,7 @@ class AutoRevisions:
                             'runtime_origin': json.loads(row['runtime_origin'])}
 
     def enqueue(self, skills, scope, project, model, feedback, ticket, *, model_plan=None, runtime_origin=None):
+        require_revision(feedback)
         digest = sha256(project.encode()).hexdigest()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -591,6 +593,8 @@ class AutoRevisions:
                 category, action = 'unclassified', '证据不足以确定修复层级，先检查原失败阶段与已有记录。'
             return {
                 'revision_id': number, 'generation': job['generation'], 'status': job['status'],
+                'improvement': decision(f'revision:{number}', category, suggested_layer,
+                                        exhausted=repairs['used'] >= repairs['limit']),
                 'stage': checkpoint.get('stage'),
                 'reason': reason if reason in external_reasons | NON_PATCHABLE_RUNTIME_REASONS else category,
                 'category': category,

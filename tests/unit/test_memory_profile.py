@@ -101,3 +101,16 @@ def test_local_check_receipt_is_private_and_refreshed(tmp_path):
         m.disable(2)
         assert not client.get('/daily-chat/memories/check').json()['items']
         assert client.get(profile).json()['last_check']['issues']==0
+
+
+def test_scoped_subjects_dont_leak_into_other_people_or_domains():
+    from personal_ai.personalization.chat_recall import select_memories
+    from personal_ai.personalization.profile import profile_items
+    rows = [dict(id=i, key=f'natural_{i}', scope='global', value=text, kind='user',
+                 source_batch=None, source_ticket=None, replaced_id=None, expires_at=None)
+            for i, text in enumerate(('给小周写信时语气要正式', '我对摄影是新手，回答请简短'), 1)]
+    assert [r['subject'] for r in profile_items(rows)] == ['小周', '摄影']
+    assert not select_memories(rows, '帮我给小陈写信')
+    assert not select_memories(rows, '', proactive=True)
+    assert select_memories(rows, '帮我给小周写信')[0]['id'] == 1
+    assert select_memories(rows, '我想学摄影')[0]['id'] == 2

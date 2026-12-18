@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pydantic_core import PydanticCustomError
 
 from .repair_service import SKILL_REPAIR_MAX_ROUNDS
+from ..rsi.diagnosis import RevisionLoop
 from ..rsi.experiments import composition_outcome, probe
 from ..rsi.review import review_decision
 from ..adapters.pi.runner import WorkerError, measured_call
@@ -145,6 +146,7 @@ async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, so
                 'stage': 'source_context',
                 'sources': [{key: source[key] for key in ('target', 'sha256')} for source in sources],
             })
+        cycle = RevisionLoop(f'repair:{repair_id}', 'protocol_failure')
         for _ in range(repair['max_rounds']):
             authorize()
             store.check_runtime_repair_origin(trigger)
@@ -194,6 +196,9 @@ async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, so
                 record = {'status': 'invalid', 'error': error, 'diagnosis': diagnosis}
                 store.finish_runtime_repair_round(repair_id, attempt, record)
                 history.append({'attempt': attempt, **record})
+                if cycle.after_failure(raw, diagnosis)['route'] == 'keep_original':
+                    error = 'repeated_invalid_proposal'
+                    break
                 continue
             candidate_committed = True
             break
@@ -880,6 +885,7 @@ async def repair_review_format(store, scope, replay, checks, run, authorize, mod
                     store.finish_repair(repair_id, 'failed', error='review_format_failure_not_reproduced', db=db)
                 return store.get_repair(repair_id)
         previous = []
+        cycle = RevisionLoop(f'repair:{repair_id}', 'protocol_failure')
         for attempt in range(1, SKILL_REPAIR_MAX_ROUNDS + 1):
             record = {'attempt': attempt, 'diagnosis': diagnosis, 'fixture_digest': fixture_digest,
                       'input_digest': replay.input_digest(),
@@ -940,6 +946,9 @@ async def repair_review_format(store, scope, replay, checks, run, authorize, mod
                              'review_issues': record.get('review_issues', []),
                              'evidence_issues': record.get('evidence_issues', [])})
             record = None
+            if cycle.after_failure(raw, json.dumps(previous[-1], sort_keys=True))['route'] == 'keep_original':
+                store.finish_repair(repair_id, 'needs_review', error='repeated_invalid_proposal')
+                return store.get_repair(repair_id)
         store.finish_repair(repair_id, 'needs_review', error='review_format_repair_exhausted')
     except (asyncio.CancelledError, Exception) as error:
         handled = isinstance(error, (ContextLimit, StateConflict, WorkerError))
