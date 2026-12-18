@@ -791,8 +791,10 @@ async function submitMaterialTask(text, sentImages) {
 function send() {
   const text = editor.value.trim();
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
-  if (live && area === 'work' && !attachments.length) {
-    submitWorkTask(text);
+  if (live && area === 'work') {
+    const workImages = attachments.splice(0).map(item => ({...item}));
+    if (workImages.length) submitMaterialTask(text || '请处理这些材料。', workImages);
+    else submitWorkTask(text);
     return;
   }
   const sentImages = attachments.splice(0).map(item => ({...item}));
