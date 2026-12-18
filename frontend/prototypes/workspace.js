@@ -71,17 +71,43 @@ let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
 let activityFingerprint = null;
+let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const pages = live ? ['对话详情','工作总览','主动消息','后台任务','活动','待我处理','产物','长期记忆','提醒设置'] : ['目标与工作','活动','待我处理','产物'];
 $('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
+function setConnectionState(state) {
+  connectionState = state;
+  const status = $('#connectionStatus');
+  const retry = $('#connectionRetry');
+  if (!status || !retry) return;
+  status.className = `connection-status ${state === 'connected' ? '' : state}`.trim();
+  status.textContent = state === 'connected' ? '已连接' : state === 'connecting' ? '正在连接…' : '暂时断开';
+  retry.hidden = state !== 'offline';
+  retry.disabled = state === 'connecting' || busy;
+}
+function showConnectionCard() {
+  const existing = $('.connection-card');
+  if (existing) return;
+  const card = document.createElement('div');
+  card.className = 'connection-card';
+  element(card, 'strong', '暂时无法连接本地服务');
+  element(card, 'p', '你刚才输入的内容已经保留。连接恢复后可以重新读取，避免重复发送。');
+  const actions = element(card, 'div', '', 'button-row');
+  button(actions, '重新连接', () => sync(), 'secondary');
+  thread.before(card);
+}
+function clearConnectionCard() {
+  $('.connection-card')?.remove();
+}
 function drawer(show) {
   document.body.classList.toggle('drawer',show);
   $('#menu').setAttribute('aria-expanded',String(show));
   if (show) $('nav button').focus();
 }
 $('#menu').onclick = () => drawer(!document.body.classList.contains('drawer'));
+$('#connectionRetry').onclick = () => sync();
 function navigate() {
   $('nav').replaceChildren();
   $('#sessions').replaceChildren();
@@ -378,6 +404,8 @@ const drafts = new Map();
 async function sync(text, target) {
   if (busy) return;
   busy = true;
+  setConnectionState('connecting');
+  clearConnectionCard();
   $('#delegate').disabled = $('#sendButton').disabled = true;
   if (target) editor.readOnly = true;
   $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
@@ -404,6 +432,7 @@ async function sync(text, target) {
     drawer(false);
     model = data.model || model;
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
+    setConnectionState('connected');
     $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
   } catch {
     stamp = '';
@@ -411,11 +440,14 @@ async function sync(text, target) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
       editor.value = [text,editor.value].filter(Boolean).join('\n');
     }
-    $('#notice').textContent = '会话状态待核实。请打开详情重新读取记录，避免重复发送。';
+    setConnectionState('offline');
+    showConnectionCard();
+    $('#notice').textContent = '会话状态待核实。输入已保留，请重新连接后再继续。';
   } finally {
     busy = false;
     editor.readOnly = false;
     $('#delegate').disabled = $('#sendButton').disabled = !stamp;
+    $('#connectionRetry').disabled = false;
     const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     render();
     if (target) show('');
@@ -438,6 +470,7 @@ function send() {
 }
 $('#sendButton').onclick = send;
 layout('c');
+setConnectionState(connectionState);
 render();
 
 const states = {running:'进行中',completed:'已完成',pending:'等待开始',scheduled:'等待开始',
