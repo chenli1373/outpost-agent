@@ -2592,12 +2592,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def navigation_summary():
             """Return the stable top-level split between daily chat and work tasks."""
             daily = proactive.proactive_session() if proactive is not None else {'id': None, 'unread': False}
-            tasks = runtime_service.background_tasks()
+            background = runtime_service.background_tasks()
+            interactive = runtime_service.interactive_sessions()
+            tasks = [*background, *interactive]
             pending = TaskDecisions(runtime_service).pending()
             running_statuses = {'running', 'pending', 'scheduled', 'paused', 'blocked'}
             attention_statuses = {'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
             return {
                 'daily_chat': {
+                    'space': 'daily',
+                    'session_role': 'daily_chat',
                     'unread': bool(daily.get('unread')),
                     'unread_count': 1 if daily.get('unread') else 0,
                     'active_session_id': daily.get('id'),
@@ -2606,6 +2610,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'capabilities': ['conversation'],
                 },
                 'work_tasks': {
+                    'space': 'work',
+                    'session_role': 'work_hub',
                     'running': sum(item.get('status') in running_statuses for item in tasks),
                     'pending_approval': len(pending),
                     'needs_attention': sum(item.get('status') in attention_statuses for item in tasks),
