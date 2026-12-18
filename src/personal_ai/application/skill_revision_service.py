@@ -8,6 +8,7 @@ import logging
 
 from pydantic import ValidationError
 
+from ..rsi.diagnosis import decision
 from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
 from ..agents.experience import (
     SkillClarificationRequired,
@@ -177,6 +178,15 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
             elif checkpoint.get('stage') == 'Weekly validation review' and 'sample_review_case' in checkpoint:
                 mode = checkpoint['sample_review_case']
                 diagnostic.update(case=mode, repair_target=checkpoint['sample_reviews'][mode].get('repair_target'))
+            if verdict != 'redraft' and checkpoint.get('candidate'):
+                diagnostic['candidate_digest'] = sha256(checkpoint['candidate'].strip().encode()).hexdigest()
+                diagnostic['sample_digest'] = checkpoint['sample_digest']
+                outcome = decision(f"revision:{job['id']}", 'candidate_failure',
+                                   unchanged=diagnostic in checkpoint.get('history', []))
+                if outcome['route'] == 'keep_original':
+                    checkpoint['history'].append(diagnostic)
+                    auto_revisions.save(job, checkpoint, status='failed', diagnostic='repeated_invalid_proposal')
+                    return
             history = [*checkpoint.get('history', []), diagnostic]
             repair = {'repairs': checkpoint.get('repairs', 0) + 1, 'history': history,
                       'sample_digest': checkpoint['sample_digest'], 'model_budgets': frozen_budgets,
@@ -206,7 +216,6 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
                         key: checkpoint[key] for key in (
                             'candidate', 'reviewed_candidate_digest', 'consistency_review', 'validation_plan', 'validation_cases',
                             'samples', 'sample_reviews', 'sample_review_requests', 'verified', 'repairs', 'stage') if key in checkpoint}}]
-                if 'candidate' in checkpoint:
                     repair['rejected_candidate_diff'] = '\n'.join(unified_diff(
                         baseline.splitlines(), checkpoint['candidate'].splitlines(),
                         fromfile='基线', tofile='退回的候选', n=0, lineterm=''))

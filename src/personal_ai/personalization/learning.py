@@ -169,6 +169,8 @@ def repeated_feedback(store, limit=3):
             JOIN runtime_artifacts a ON a.id=n.artifact_id JOIN runtime_tasks t ON t.id=a.task_id
             WHERE e.kind='investigate' AND e.scope!='' AND t.session_deleted_at IS NULL
             AND t.session_archived=0 AND t.status='completed'
+            AND NOT EXISTS (SELECT 1 FROM repair_runs r WHERE r.kind='runtime_harness'
+                AND json_extract(r.trigger,'$.task_id')=t.id)
             ''' + exclude + '''
             GROUP BY e.scope,e.slot,e.setting HAVING count(DISTINCT t.id)>=2
             ORDER BY latest DESC LIMIT ?''', (limit,)).fetchall()

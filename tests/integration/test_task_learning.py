@@ -228,6 +228,13 @@ def test_repeated_feedback_requires_distinct_visible_tasks_in_one_project(runtim
     messages = []
     assert manage_personal_memory('最近有哪些做法值得改进？', lambda _: {'improvements': [item]}, None, messages.append)
     assert '#1' in messages[0] and '#3' in messages[0] and '#2' not in messages[0]
+    with runtime.store.session() as db:
+        db.execute("""INSERT INTO repair_runs(kind,scope,status,max_rounds,trigger)
+            VALUES ('runtime_harness','runtime:3','needs_review',3,json_object('task_id',?))""", (task,))
+    assert not repeated_feedback(runtime.store)
+    with runtime.store.session() as db:
+        db.execute("DELETE FROM repair_runs WHERE scope='runtime:3'")
+    assert repeated_feedback(runtime.store)
     runtime.delete_interactive(task, session)
     assert not repeated_feedback(runtime.store)
 

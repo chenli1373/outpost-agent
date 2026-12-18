@@ -115,3 +115,24 @@ def test_recorded_harness_fault_does_not_override_existing_gates(weekly_revision
     result = revisions.diagnose(skills, scope, job['id'])
     assert result['category'] == category and result['suggested_layer'] is None
     assert result['automatic_repairs_exhausted'] == (rounds == 3)
+
+
+def test_same_rejected_candidate_and_findings_stop_early(weekly_revision_context, monkeypatch):
+    store, skills, revisions, scope, project = weekly_revision_context
+    revisions.enqueue(skills, scope, project, 'test', '摘要分点。', 1)
+    job = revisions.claim(scope, 'test')
+    attempts = []
+
+    async def validate(call, baseline, feedback, packet, state, save, **kwargs):
+        state.update(stage='Skill candidate', candidate='same proposal')
+        attempts.append(state.get('repairs', 0))
+        raise SkillPatchError('same finding')
+
+    async def runner(_):
+        pytest.fail('unexpected model call')
+
+    monkeypatch.setattr('personal_ai.application.skill_revision_service.validate_weekly_revision', validate)
+    asyncio.run(run_skill_revision(store, revisions, skills, job, resolve_runner=lambda _: (runner, 'test')))
+    saved = revisions.status(skills, scope, job['id'], include_artifacts=True)
+    assert attempts == [0, 1]
+    assert saved['status'] == 'failed' and saved['diagnostic'] == 'repeated_invalid_proposal'
