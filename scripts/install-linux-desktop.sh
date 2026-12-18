@@ -16,7 +16,8 @@ cat > "$entry" <<DESKTOP
 Type=Application
 Name=Outpost
 Comment=本机个人 AI 工作台
-Exec=$root/outpost.sh --desktop
+Exec=$root/scripts/launch-linux-desktop.sh
+TryExec=firefox
 Path=$root
 Terminal=false
 Categories=Utility;Office;
