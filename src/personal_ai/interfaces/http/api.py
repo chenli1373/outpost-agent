@@ -5489,7 +5489,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
             # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
-            work_routes = None
+            # 普通聊天仍可走同一个接口，只有调用方明确打开 workspace_routing
+            # 时才给模型 route_work，避免没有 task_id 就阻断普通交流。
+            work_routes = ([] if (request.workspace_routing and managed_runtime and not is_proactive
+                                  and wechat_generation is None and launch_directory is not None) else None)
             hints = {}
             if (managed_runtime and not is_proactive and wechat_generation is None
                     and re.fullmatch(r'(?:帮我|请)?(?:看看|查看|查一下|现在)?(?:工作任务|后台任务|任务进度|工作进度|工作区)(?:现在|最近)?(?:怎么样了|怎么样|进度如何|有什么|有多少|有哪些|的状态|的进度)?[？?。！ ]*', content.strip())):
