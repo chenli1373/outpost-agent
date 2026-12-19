@@ -562,7 +562,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def print(text='', *, end='\n', flush=False):
         if styled_chat and text and end == '\n':
-            if (in_work_hub and composer.location == '工作任务 · 总会话' and composer.recent
+            if (in_work_hub and composer.location == '工作进展 · 总会话' and composer.recent
                     and composer.recent[-1][0] == '你' and not composer.command_input):
                 composer.remember_line('Outpost', text)
             print_terminal_block(text, flush=flush)
@@ -1620,8 +1620,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
         def directory_label(item):
             if str(item['session_id']).startswith('proactive-chat:'):
-                return '日常聊天'
-            return '日常聊天' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
+                return '主动消息'
+            return '主会话' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
 
         if full_screen:
             groups = {}
@@ -1977,7 +1977,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
                     action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
                 fields = [('会话名称', title or '新会话'),
-                          ('会话类型', '日常聊天' if daily else '项目会话' if directory else '任务会话'),
+                          ('会话类型', '主会话' if daily else '项目会话' if directory else '任务会话'),
                           ('执行状态', phase)]
                 if task is not None:
                     fields.insert(2, ('任务编号', f"#{task['id']}"))
@@ -2103,7 +2103,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     def show_status(task):
         daily = task is None and workspace_chat and not in_work_hub
         if daily:
-            print('当前会话：日常聊天')
+            print('当前会话：主会话')
             choices = footer_models or {}
             if not choices:
                 try:
@@ -2129,7 +2129,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             else:
                 print('上一轮用量：未知')
         elif in_work_hub:
-            print('当前会话：工作任务 · 总会话')
+            print('当前会话：工作进展 · 总会话')
         status_path = status_endpoint(task, selected if daily else model_alias)
         try:
             current = call_api(status_path)
@@ -2693,7 +2693,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         summary_state = refresh_navigation(force=True)
                         work = task is not None or in_work_hub
                         model, folder, title = composer.session_status.split(' · ', 2)
-                        space = '工作任务' if work else '日常聊天'
+                        space = '工作进展' if work else '主会话'
                         if in_work_hub and task is None:
                             title = '总会话'
                         composer.location = space if title == space else f'{space} · {title}'
