@@ -1609,6 +1609,16 @@ class Composer:
             finally:
                 self.clear()
 
+    def _close_navigation_overlay(self):
+        """Remove the navigation rail before returning control to the chat view."""
+        # The rail is painted directly at the top-left and therefore is not tracked
+        # by ``drawn``. Clear it explicitly so Enter/Esc never leaves a stale rail
+        # over the restored conversation. The next render repaints the chat/input.
+        print('\x1b[2J\x1b[H', end='', flush=True)
+        self.header_key = None
+        self.footer = False
+        self.drawn = False
+
     def navigate_spaces(self, sessions, refresh, current, work):
         summary = refresh() or {}
         rows, split, index = navigation.destinations(sessions, summary, current, work)
@@ -1626,9 +1636,12 @@ class Composer:
                     previous = (size, index, summary)
                 key = self.key(.25)
                 if key in ('escape', 'left', 'eof'):
+                    self._close_navigation_overlay()
                     return None
                 if key in ('enter', 'right'):
-                    return rows[index][0]
+                    selected = rows[index][0]
+                    self._close_navigation_overlay()
+                    return selected
                 if key in ('up', 'down'):
                     index = (index + (1 if key == 'down' else -1)) % len(rows)
                 if key in ('page_up', 'page_down'):
