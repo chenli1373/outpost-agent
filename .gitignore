@@ -59,3 +59,7 @@ node_modules/
 !/src/personal_ai/skills/builtins/skill-installer/
 
 /src/personal_ai/skills/scheduled/legacy-combined/
+
+# 本地文档与测试材料，不随主程序发布
+/docs/
+/tests/
