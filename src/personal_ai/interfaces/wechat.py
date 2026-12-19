@@ -734,7 +734,7 @@ class WeChatConnector:
                            (generation,)).fetchone()
         if daily and daily[0] is not None:
             next(row for row in sessions if row['selection'] == 'main')['title'] = '工作任务 · 总会话'
-            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '日常聊天', 'session_id': None})
+            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '主会话', 'session_id': None})
         if self.proactive_reply is not None:
             sessions.append({'selection': 'proactive', 'task_id': None, 'title': '主动聊天', 'session_id': None})
         return sessions
@@ -1183,7 +1183,7 @@ class WeChatConnector:
             matches = [row for row in sessions if row['selection'].startswith('daily:')]
             if not matches:
                 db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
-                           ('请先在电脑上共享日常聊天。当前会话没有改变。', item['id']))
+                           ('请先在电脑上共享主会话。当前会话没有改变。', item['id']))
                 return True
         elif action == 'main':
             matches = [row for row in sessions if row['selection'] == 'main']
@@ -1205,9 +1205,9 @@ class WeChatConnector:
         if len(matches) == 1:
             result = self._select_session(db, item['generation'], matches[0])
             if action == 'daily':
-                result = '已回到日常聊天，后台工作会继续。'
+                result = '已回到主会话，后台工作会继续。'
             elif action == 'task_main' and '工作' in command:
-                result = '已进入工作总会话。可以交代新工作，或说“查看工作进度”。'
+                result = '已进入工作进展。可以直接交代新工作，或说“查看工作进度”。'
             if matches[0]['selection'] == 'proactive' and self.proactive_latest is not None:
                 latest = self.proactive_latest()
                 if latest:
