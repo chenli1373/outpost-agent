@@ -5385,15 +5385,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if private:
             session_id = proactive.wechat_main(generation, create=True)
         proactive.require_daily_session(session_id)
-        if not selection and answer_to is None:
+        if not selection and answer_to is None and not handoff_choice.fullmatch(text.strip()):
             notice = handoff_dialogue(text, session_id)
             if notice:
                 return notice['text']
         return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to, private=private)
 
+    handoff_choice = re.compile(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?')
+
     def handoff_dialogue(text, session_id):
         action = re.fullmatch(r'(?:请|帮我|麻烦)?(?:把(?:刚才|上面|这个|这件事)(?:的)?(?:内容|要求|方案)?)?(?:交给工作区|转到工作任务|转交工作区|交给工作任务)[：: ]*(.*)', text.strip(), re.S)
-        choice = re.fullmatch(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?', text.strip())
+        choice = handoff_choice.fullmatch(text.strip())
         if action:
             goal = action[1].strip(' 。！')
             refs = []
@@ -5471,6 +5473,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 validate_share()
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
+            if (not request.images and not request.work_selection and not request.batch_selection
+                    and request.answer_to is None and handoff_choice.fullmatch(request.prompt.strip())):
+                owner = (proactive.proactive_session()['id'] if is_proactive else
+                         session_id or proactive.active_session_id())
+                if not owner:
+                    raise StateConflict('主动消息会话已变化。')
+                notice = handoff_dialogue(request.prompt, owner)
+                receipt = proactive.record_control_history(request.prompt, notice['text'],
+                    session_id=owner, proactive_session=is_proactive)
+                return {'message_id': receipt['reply_message_id'],
+                        'messages': proactive.messages(proactive_session=is_proactive, session_id=owner),
+                        'conversation_space': 'proactive' if is_proactive else 'main',
+                        'session_kind': 'proactive_message' if is_proactive else 'main_conversation'}
             if model_catalog is not None or request.model_alias is not None:
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
                 if not is_proactive and session_id is None and proactive.session_model() != choice:

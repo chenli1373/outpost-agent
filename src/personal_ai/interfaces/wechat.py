@@ -1768,7 +1768,7 @@ class WeChatConnector:
                     if 'works' not in menu and (row['reply'] or row['status'] == 'daily_reply'
                             or row['selection'] == 'proactive' and text.startswith('[主动聊天]\n')):
                         question = model_question(row['reply'] or text.removeprefix('[主动聊天]\n'))
-                        if question:
+                        if question and (question.choices or row['reply']):
                             hint = '回复编号或选项名称，也可以直接说新的要求' if question.choices else '直接回复你的回答'
                             text += f'\n\n{hint}。5 分钟内回复“取消”可退出。'
                     if not text and row['finish_status']:

@@ -554,8 +554,8 @@ class ProactiveChatRecords(WorkContext):
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def record_control_history(self, prompt, result, *, session_id=None, now=None):
-        """将自然语言控制操作作为一轮不可执行的对话写入当前总会话。"""
+    def record_control_history(self, prompt, result, *, session_id=None, proactive_session=False, now=None):
+        """将控制回执写入原会话，不为主动消息建立工作索引。"""
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -571,8 +571,11 @@ class ProactiveChatRecords(WorkContext):
                         self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0)),
                         now.isoformat()))
             owner = session_id or self._active_session(db)
-            user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), session_id=owner)
-            reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), session_id=owner)
+            if proactive_session and owner != self._proactive_session(db):
+                raise StateConflict('主动消息会话已变化。')
+            destination = {'proactive_session': True} if proactive_session else {'session_id': owner}
+            user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), **destination)
+            reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
             return {'user_message_id': user_id, 'reply_message_id': reply_id, 'session_id': owner}
 
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
@@ -805,7 +808,7 @@ class ProactiveChatRecords(WorkContext):
                 handoff.update(item)
                 text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
                         f"交办摘要 #{item['id']} 已确认，尚未执行。")
-                if session_id and item['status'] == 'draft':
+                if item['status'] == 'draft':
                     text += f"回复“确认交接 {item['id']}”提交给工作进展，或回复“继续讨论 {item['id']}”暂缓。"
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
