@@ -577,8 +577,8 @@ function render() {
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
-    element(empty,'h2',current === hub ? '想先处理哪件事？' : '今天想聊什么？');
-    element(empty,'p',current === hub ? '直接交代新工作，或问问“有哪些工作等我确认？”' : live ? '聊聊想法，需要执行时再交给工作区。' : '试着输入一句话，或在左侧切换会话。');
+    element(empty,'h2',current === hub ? '接下来处理什么？' : '有什么想聊的？');
+    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作任务。' : '输入一句话开始，也可以从左侧切换会话。');
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');

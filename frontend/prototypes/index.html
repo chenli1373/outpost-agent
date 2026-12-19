@@ -446,6 +446,43 @@
     [data-desktop=true] .conversation {width:min(900px,100%); margin:0 auto;}
     [data-desktop=true] .composer {width:min(900px,calc(100% - 68px)); margin:0 auto 20px; border-radius:14px; box-shadow:0 1px 3px rgba(0,0,0,.04);}
     [data-desktop=true] .inspector {background:var(--surface-solid);}
+
+    /* Product polish: a quiet, semantic system instead of equal-weight cards. */
+    :root {
+      --radius: 12px;
+      --selected: #e5e5ea;
+      --paper: #ffffff;
+      --edge: #d1d1d6;
+      --blue: #0063ba;
+      --blue-soft: #edf5ff;
+    }
+    [data-theme=dark] {
+      --selected: #3a3a3f;
+      --paper: #1c1c1e;
+      --edge: #4a4a50;
+      --blue: #64b5f6;
+      --blue-soft: #20394c;
+    }
+    .sidebar { background:var(--bg); }
+    .section-label { color:var(--subtle); font-size:12px; font-weight:600; letter-spacing:0; text-transform:none; }
+    .area-item, .side-item, .project-row { border-radius:10px; }
+    .area-item.active, .side-item.active, .project-row[aria-current=true], .work-filters [aria-pressed=true] {
+      background:var(--selected); color:var(--text);
+    }
+    .area-item.active .area-detail { color:var(--muted); }
+    .area-item:hover, .side-item:hover, .project-row:hover { background:color-mix(in srgb, var(--selected) 62%, transparent); }
+    .message.user .message-text { background:var(--surface-soft); border-radius:14px 14px 5px; }
+    .message.assistant .message-meta { color:var(--muted); font-weight:600; }
+    .composer { background:var(--paper); border-color:var(--edge); box-shadow:none; border-radius:14px; }
+    .composer:focus-within { border-color:color-mix(in srgb, var(--blue) 65%, var(--edge)); box-shadow:0 0 0 3px color-mix(in srgb, var(--blue) 12%, transparent); }
+    .composer-footer .wide { display:none; }
+    .composer:focus-within .wide { display:inline; }
+    .send-button { background:var(--blue); border-radius:9px; }
+    #empty { padding:clamp(64px, 14vh, 132px) 0 80px; }
+    #empty h2 { font-size:24px; font-weight:650; letter-spacing:-.02em; margin-bottom:8px; }
+    #empty p { max-width:42ch; margin:0 auto; line-height:1.7; }
+    .hub-shortcuts { margin-top:20px; }
+    .hub-shortcuts button { border-radius:10px; }
     [data-desktop=true] .topbar {display:none}
     [data-desktop=true] .topbar:has(#connectionRetry:not([hidden])) {display:flex;position:absolute;top:0;right:0;z-index:9}
     [data-desktop=true] .topbar :is(.brand,#menu,#searchButton,#theme) {display:none}
