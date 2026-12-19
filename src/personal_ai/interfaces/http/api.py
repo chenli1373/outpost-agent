@@ -86,6 +86,7 @@ from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.semantic_intent import classify as classify_semantic_intent
+from ...application.intent_policy import evaluate as evaluate_intent
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_hub import inline_prompt, ACTIONS as HUB_ACTIONS, preview as hub_preview, classify as hub_classify, project_name as hub_project_name
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
@@ -2732,7 +2733,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             allowed={'conversation': ('inspect', 'summarize', 'create', 'discuss', 'route')},
                             context={'surface': 'work_hub', 'has_previous': bool(request.previous)},
                             candidates=prepared_prompt.candidates, budget=budget, authorize=validate, timeout=12)
-                        if decision.domain == 'conversation' and decision.action in {'inspect', 'summarize', 'create', 'discuss'}:
+                        policy = evaluate_intent(
+                            decision, allowed_actions={'inspect', 'summarize', 'create', 'discuss', 'route'})
+                        if (decision.domain == 'conversation' and policy.executable
+                                and decision.action in {'inspect', 'summarize', 'create', 'discuss'}):
                             suggestion = decision.action
                 except (WorkerError, DispatchBudgetReached, TimeoutError, StateConflict, OSError, ContextLimit):
                     if inline:
