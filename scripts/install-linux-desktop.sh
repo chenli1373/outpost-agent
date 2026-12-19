@@ -19,7 +19,7 @@ Terminal=false
 Categories=Utility;Office;
 StartupNotify=true
 Icon=$root/frontend/prototypes/outpost.svg
-StartupWMClass=org.outpost.Desktop
+StartupWMClass=org.outpost.desktop
 X-GNOME-UsesNotifications=true
 Keywords=AI;对话;任务;工作台;
 DESKTOP

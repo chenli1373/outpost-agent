@@ -302,7 +302,7 @@ def test_x11_worker_opens_desktop_workbench_task(monkeypatch, tmp_path):
     cards = []
     launched = []
     url_file = tmp_path / 'desktop-url'
-    url_file.write_text('org.outpost.Development.test\n')
+    url_file.write_text('org.outpost.development.apptest\n')
 
     def show_card(title, body, open_item, timeout):
         cards.append((title, body, timeout))
@@ -323,5 +323,5 @@ def test_x11_worker_opens_desktop_workbench_task(monkeypatch, tmp_path):
 
     assert cards == [('任务已完成', '任务 #19', 6)]
     assert launched == [[
-        '/usr/bin/gapplication', 'action', 'org.outpost.Development.test', 'task', "'19'",
+        '/usr/bin/gapplication', 'action', 'org.outpost.development.apptest', 'task', "'19'",
     ]]
