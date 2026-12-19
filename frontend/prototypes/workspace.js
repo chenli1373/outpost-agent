@@ -14,6 +14,7 @@ const dialog = $('dialog');
 const search = $('dialog input');
 const system = matchMedia('(prefers-color-scheme: dark)');
 let attachments = [];
+let drawerReturnFocus = null;
 let attachmentBusy = 0;
 function theme() {
   const value = $('#theme').value;
@@ -21,6 +22,9 @@ function theme() {
 }
 system.onchange = theme;
 $('#theme').onchange = theme;
+// Linux desktop opens in a calm dark workbench by default. The user can still
+// choose Light or System, and a saved desktop preference is restored below.
+if (desktop) $('#theme').value = 'dark';
 theme();
 function element(parent, tag, text='', className='') {
   const node = document.createElement(tag);
@@ -96,6 +100,12 @@ const workPages = live ? ['工作总览','待我处理','产物','长期记忆',
 const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
 const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
+function syncDesktopWindowState() {
+  if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
+  window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
+    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天', theme: document.documentElement.dataset.theme, area
+  }));
+}
 function updateDesktopChrome() {
   if (!desktop) return;
   const space = $('#desktopSpace');
@@ -103,6 +113,7 @@ function updateDesktopChrome() {
   if (!space || !state) return;
   space.textContent = area === 'work' ? '工作任务' : '日常聊天';
   state.removeAttribute('data-tone');
+  syncDesktopWindowState();
   if (connectionState === 'offline') {
     state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; return;
   }
@@ -210,9 +221,15 @@ function requireRefresh(stale, message) {
   $('#notice').textContent = message;
 }
 function drawer(show) {
+  const wasOpen = document.body.classList.contains('drawer');
+  if (show && !wasOpen) drawerReturnFocus = document.activeElement;
   document.body.classList.toggle('drawer',show);
   $('#menu').setAttribute('aria-expanded',String(show || (live && innerWidth>1020 && !document.body.classList.contains('hide-nav'))));
-  if (show) $('nav button').focus();
+  if (show) $('nav button')?.focus();
+  if (!show && wasOpen && drawerReturnFocus?.isConnected) {
+    drawerReturnFocus.focus();
+    drawerReturnFocus = null;
+  }
 }
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
@@ -570,8 +587,9 @@ function render() {
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
-    element(empty,'h2',current === hub ? '想先处理哪件事？' : '今天想聊什么？');
-    element(empty,'p',current === hub ? '直接交代新工作，或问问“有哪些工作等我确认？”' : live ? '聊聊想法，需要执行时再交给工作区。' : '试着输入一句话，或在左侧切换会话。');
+    element(empty,'span',current === hub ? '工作任务' : '日常聊天','empty-kicker');
+    element(empty,'h2',current === hub ? '接下来处理什么？' : '有什么想聊的？');
+    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作任务。' : '输入一句话开始，也可以从左侧切换会话。');
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');

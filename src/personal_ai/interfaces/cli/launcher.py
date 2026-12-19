@@ -64,8 +64,19 @@ def main(root, argv=(), *, development=False):
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.desktop:
-        identity = 'org.outpost.' + ('Development' if development else 'Desktop')
-        identity += '.r' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+        # The installed Linux app needs one stable identity so clicking its icon
+        # wakes the existing window instead of creating a second application.
+        if development:
+            # Development windows must not silently reuse a stale WebKit page after
+            # a frontend change. Keep the ID valid and include the current shell
+            # fingerprint so the next launch creates the new workbench instance.
+            desktop_shell = root / 'frontend' / 'prototypes' / 'index.html'
+            fingerprint = hashlib.sha256(
+                str(root.resolve()).encode() + desktop_shell.read_bytes()
+            ).hexdigest()[:12]
+            identity = 'org.outpost.development.app' + fingerprint
+        else:
+            identity = 'org.outpost.desktop'
         try:
             wake = subprocess.run(['gapplication', 'launch', identity], capture_output=True, timeout=4)
         except (OSError, subprocess.TimeoutExpired):

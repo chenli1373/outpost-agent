@@ -22,6 +22,7 @@ def save(path, data):
 def main():
     identity, state, *icon_args = sys.argv[1:]
     GLib.set_application_name('Outpost')
+    settings = Gtk.Settings.get_default()
     app = Gtk.Application(application_id=identity)
     app.register(None)
     if app.get_is_remote():
@@ -36,6 +37,7 @@ def main():
     except (OSError, ValueError):
         geometry = {}
     window = Gtk.ApplicationWindow(application=app, title='Outpost')
+    window.get_style_context().add_class('outpost-window')
     icon = Path(icon_args[0]) if icon_args else None
     if icon and icon.is_file():
         window.set_icon_from_file(str(icon))
@@ -88,7 +90,45 @@ def main():
     manager.register_script_message_handler('loadSession')
     manager.connect('script-message-received::loadSession', bootstrap)
     bar = Gtk.HeaderBar(title='Outpost', show_close_button=True)
+    bar.get_style_context().add_class('outpost-titlebar')
     window.set_titlebar(bar)
+
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(b"""
+        /* Use the user's GTK theme for the window shell. Outpost only owns
+           the feedback of its own toolbar buttons. */
+        .outpost-titlebar, .outpost-titlebar.titlebar {
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+            border-bottom: 1px solid @borders;
+            box-shadow: none;
+        }
+        .outpost-titlebar:backdrop {
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+        }
+        .outpost-titlebar button, .outpost-titlebar button.flat {
+            min-width: 32px;
+            min-height: 32px;
+            padding: 5px;
+            border: 0;
+            border-radius: 8px;
+            background-color: transparent;
+            color: @theme_fg_color;
+            box-shadow: none;
+        }
+        .outpost-titlebar button:hover, .outpost-titlebar button.flat:hover {
+            background-color: alpha(@theme_fg_color, 0.08);
+        }
+        .outpost-titlebar button:active, .outpost-titlebar button:checked,
+        .outpost-titlebar button:focus, .outpost-titlebar button.flat:active,
+        .outpost-titlebar button.flat:checked, .outpost-titlebar button.flat:focus {
+            background-color: alpha(@theme_fg_color, 0.14);
+        }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(window.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    bar.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     menu = Gio.Menu()
     for icon, label, selector in [('sidebar-show-symbolic', '会话导航', '#menu'),
                                   ('system-search-symbolic', '查找对话与工作', '#searchButton')]:
@@ -102,6 +142,27 @@ def main():
     menu_button.set_tooltip_text('应用菜单')
     menu_button.set_menu_model(menu)
     bar.pack_end(menu_button)
+
+    def window_state(_, message):
+        try:
+            data = json.loads(message.get_js_value().to_string())
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        title = str(data.get('title') or 'Outpost')[:80]
+        subtitle = str(data.get('subtitle') or '')[:80]
+        bar.set_title(title)
+        bar.set_subtitle(subtitle or None)
+        theme = data.get('theme')
+        if theme in {'light', 'dark'}:
+            # This is an application-local preference; it does not change the
+            # user's global GTK theme. It keeps the native titlebar aligned
+            # with the WebKit workbench when the user explicitly selects a mode.
+            settings.set_property('gtk-application-prefer-dark-theme', theme == 'dark')
+
+    manager.register_script_message_handler('windowState')
+    manager.connect('script-message-received::windowState', window_state)
 
     def action(name, text, callback, shortcut):
         item = Gio.SimpleAction.new(name, None)
