@@ -580,7 +580,9 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                             for row in rows if str(row['session_id']).startswith('daily-chat:')]
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
-                               model=result.get('model_alias') or (result.get('session_model') or {}).get('model'))
+                               model=result.get('model_alias') or (result.get('session_model') or {}).get('model'),
+                               conversation_space=result.get('conversation_space', 'main'),
+                               session_kind=result.get('session_kind', 'main_conversation'))
             except HTTPError as error:
                 status = error.code if 400 <= error.code <= 599 else 502
                 return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=status)
