@@ -200,12 +200,15 @@ def _wechat_intent(prompt):
     for candidate in conversation_candidates(text):
         if candidate.domain != 'wechat' or candidate.has_negation or candidate.is_how_to_question:
             continue
-        if candidate.action == 'connection_status' and candidate.confidence >= .80:
-            return 'status'
-        if candidate.action == 'unbind' and candidate.confidence >= .80:
-            return 'unbind'
-        if candidate.action == 'bind' and candidate.confidence >= .80:
-            return 'bind'
+        if candidate.confidence < .80:
+            continue
+        shared_actions = {'connection_status': 'status', 'unbind': 'unbind', 'bind': 'bind',
+                          'reports_on': 'reports-on', 'reports_off': 'reports-off',
+                          'reports': 'reports', 'share_main': 'share-main',
+                          'unshare_main': 'unshare-main', 'share': 'share', 'unshare': 'unshare',
+                          'sessions': 'sessions', 'main': 'main'}
+        if candidate.action in shared_actions:
+            return shared_actions[candidate.action]
     if _looks_like_wechat_status(text):
         return 'status'
     if loose := _wechat_loose_intent(text):

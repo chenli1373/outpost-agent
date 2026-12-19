@@ -26,7 +26,28 @@ class IntentCandidate:
 
 _NEGATION = re.compile(r"不要|别|不用|无需|不必|不准|禁止|不想|先不|暂不|不要再")
 _HOW_TO = re.compile(r"怎么|如何|怎样|能不能教|方法|步骤|是什么意思|会怎样")
-_QUERY = re.compile(r"吗|么|呢|是否|是不是|有没有|还在|能否|能不能|可以吗|情况|状态|怎么样|什么情况")
+_QUERY = re.compile(r"吗|么|呢|是否|是不是|有没有|还在|能否|能不能|可以吗|情况|状态|怎么样|什么情况|正常不正常|好不好")
+
+# Shared control vocabulary. It deliberately describes concepts rather than
+# complete sentences; callers still apply the policy gate before execution.
+_WECHAT_ACTIONS = {
+    'unbind': (r'解绑|解除绑定|取消绑定|断开(?:微信)?(?:连接)?|关掉微信连接|不用微信',),
+    'bind': (r'绑定|接入|连上|接上|连接(?:到)?微信|重新连接|扫码(?:登录|连接|绑定)',),
+    'connection_status': (r'连接状态|绑定状态|接入状态|微信状态|微信情况|是否连|有没有连|是不是连|还连着|连着没|能否收消息|能不能收消息|能否正常收消息|正常收消息|在线不在线',),
+    'sessions': (r'会话列表|可用会话|共享会话|切换会话|有哪些会话|什么会话',),
+    'main': (r'主会话|总会话|切回主|回到主|切回总|回到总',),
+    'share_main': (r'共享(?:当前)?总会话|开放(?:当前)?总会话|把总会话给微信',),
+    'unshare_main': (r'取消(?:共享|开放)(?:当前)?总会话|撤回(?:当前)?总会话共享|停止微信共享总会话',),
+    'share': (r'共享(?:当前|本|这个)?会话|开放(?:当前|本|这个)?会话|把(?:当前|本|这个)?会话给微信',),
+    'unshare': (r'取消(?:共享|开放)(?:当前|本|这个)?会话|撤回(?:当前|本|这个)?会话共享|停止微信共享(?:当前|本|这个)?会话',),
+    'reports_on': (r'开启|启用|打开', r'(?:定时)?简报.*(?:微信|推送|发送)'),
+    'reports_off': (r'关闭|停止|取消', r'(?:定时)?简报.*(?:微信|推送|发送)'),
+    'reports': (r'简报', r'投递|推送|发送|记录|状态'),
+}
+
+def _has_any(value, patterns):
+    return any(re.search(pattern, value) for pattern in patterns)
+
 
 
 def candidates(text: str) -> tuple[IntentCandidate, ...]:
@@ -44,23 +65,37 @@ def candidates(text: str) -> tuple[IntentCandidate, ...]:
     result: list[IntentCandidate] = []
 
     if 'wechat' in hints:
-        if ('unbind' in hints and not how_to
-                and re.search(r"解绑|断开|断掉|取消连接|关掉", value)):
+        # Prefer the most specific concepts first. A message may contain both
+        # “连接” and “状态”; status wins over bind, while explicit unbind wins
+        # over every other connection operation.
+        ordered = ('unbind', 'connection_status', 'reports_on', 'reports_off', 'reports',
+                   'unshare_main', 'share_main', 'unshare', 'share', 'sessions', 'main', 'bind')
+        for action in ordered:
+            groups = _WECHAT_ACTIONS.get(action, ())
+            matched = _has_any(value, groups) if action not in {'reports_on', 'reports_off', 'reports'} else all(_has_any(value, (group,)) for group in groups)
+            if not matched:
+                continue
+            # Explicit negation/how-to text is retained only as a semantic
+            # hint for read-only status questions; never turn it into a
+            # mutating control candidate.
+            if action in {'unbind', 'bind', 'share', 'unshare', 'share_main',
+                          'unshare_main', 'reports_on', 'reports_off'} and (negated or how_to):
+                # “不用微信了，帮我断开” is an explicit request despite the
+                # lexical negation; “不要解绑，我只是想知道怎么解绑” is not.
+                explicit_stop = action == 'unbind' and bool(re.search(r'不用微信|不用了.{0,12}(?:断开|解绑|取消)', value))
+                if not explicit_stop:
+                    continue
+            confidence = .90
+            if action == 'connection_status':
+                confidence = .88 if query or _has_any(value, (r'状态|情况|正常|在线|收消息',)) else .72
+            if action in {'bind', 'unbind', 'share', 'unshare', 'share_main', 'unshare_main', 'reports_on', 'reports_off'}:
+                confidence = .88 if not negated else .52
             result.append(IntentCandidate(
-                'wechat', 'unbind', .90 if not negated else .55, tuple(sorted(hints)),
-                has_negation=negated, is_how_to_question=how_to, requires_confirmation=True,
-                reason='出现解除连接表达，但仍需结合否定和语义确认'))
-        if ('bind' in hints and not how_to and not negated
-                and re.search(r"绑定|接入|接上|重新连接", value)):
-            result.append(IntentCandidate(
-                'wechat', 'bind', .88, tuple(sorted(hints)), requires_confirmation=True,
-                reason='出现明确的连接表达'))
-        if ('connection' in hints or 'status' in hints) and not re.search(
-                r"解绑|断开|断掉|取消连接|关掉|绑定|接入|接上|重新连接", value):
-            result.append(IntentCandidate(
-                'wechat', 'connection_status', .86 if query else .68,
-                tuple(sorted(hints)), has_negation=negated, is_how_to_question=how_to,
-                reason='出现微信对象和连接状态询问'))
+                'wechat', action, confidence, tuple(sorted(hints)),
+                has_negation=negated, is_how_to_question=how_to,
+                requires_confirmation=action not in {'connection_status', 'sessions', 'main', 'reports'},
+                reason='共享微信控制候选层召回；仍需语义和策略层确认'))
+            break
 
     return tuple(result)
 
