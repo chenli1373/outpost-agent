@@ -1,0 +1,1748 @@
+'use strict';
+const $ = selector => document.querySelector(selector);
+const live = document.documentElement.dataset.live === 'true' && location.hostname === '127.0.0.1';
+const desktop = live && document.documentElement.dataset.desktop === 'true';
+const key = location.hash.slice(1);
+const initialTask = new URLSearchParams(location.search).get('task');
+const editor = $('textarea');
+const attachmentTray = $('#attachmentTray');
+const imagePicker = $('#imagePicker');
+const feed = $('.main-content');
+const thread = $('.conversation');
+const panel = $('#details');
+const dialog = $('dialog');
+const search = $('dialog input');
+const system = matchMedia('(prefers-color-scheme: dark)');
+let attachments = [];
+let attachmentBusy = 0;
+function theme() {
+  const value = $('#theme').value;
+  document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
+}
+system.onchange = theme;
+$('#theme').onchange = theme;
+theme();
+function element(parent, tag, text='', className='') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function button(parent, label, action, style='quiet-button') {
+  const node = element(parent, 'button', label, style);
+  node.onclick = action;
+  return node;
+}
+function stateCard(parent, title, detail, actionLabel='', action, kind='empty') {
+  const card = element(parent, 'section', '', `state-card ${kind}`);
+  element(card, 'strong', title);
+  if (detail) element(card, 'p', detail);
+  if (actionLabel && action) {
+    const actions = element(card, 'div', '', 'button-row');
+    button(actions, actionLabel, action, kind === 'error' ? 'secondary' : 'quiet-button');
+  }
+  return card;
+}
+function shortTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
+}
+function interactive(parent, action, className='') {
+  const node = element(parent, 'div', '', className);
+  node.tabIndex = 0;
+  node.setAttribute('role', 'button');
+  node.onclick = action;
+  node.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
+  };
+  return node;
+}
+const sessions = live ? [{id:0,title:'日常对话', work:false, messages:[]}] : [
+  {title:'整理调研报告', work:true, messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
+    {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
+  {title:'下周安排', work:true, messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
+  {title:'日常聊天', work:false, messages:[]}
+];
+const workThreads = [];
+function newThread() {
+  const thread = {id:`work-${workThreads.length+1}`, title:'工作总会话', work:true, messages:[]};
+  workThreads.unshift(thread);
+  return thread;
+}
+let hub = newThread();
+let current = sessions[0];
+let dailySession = current;
+let decision = '';
+let version = 2;
+let opened = '';
+let busy = false;
+let model = '';
+let returnTo = null;
+let livePendingCount = 0;
+let proactiveUnread = false;
+let navigationSummary = {daily_chat:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
+let area = live ? 'daily' : 'work';
+let activityFingerprint = null;
+let connectionState = live ? 'connecting' : 'connected';
+let lastActivityTasks = [];
+let handoffs = [];
+const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
+  '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
+const dailyPages = live ? ['对话详情','交接记录','主动消息','提醒设置'] : ['对话详情'];
+const workPages = live ? ['工作总览','待我处理','产物','长期记忆','活动'] : ['目标与工作','活动','待我处理','产物'];
+const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
+const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
+const pages = live ? [...dailyPages, ...workPages] : workPages;
+function updateDesktopChrome() {
+  if (!desktop) return;
+  const space = $('#desktopSpace');
+  const state = $('#desktopState');
+  if (!space || !state) return;
+  space.textContent = area === 'work' ? '工作任务' : '日常聊天';
+  state.removeAttribute('data-tone');
+  if (connectionState === 'offline') {
+    state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; return;
+  }
+  if (connectionState === 'stale') {
+    state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; return;
+  }
+  if (busy) {
+    state.textContent = area === 'work' ? '正在处理' : '正在回复'; return;
+  }
+  if (area === 'work' && navigationSummary.work_tasks?.pending_approval) {
+    state.textContent = `${navigationSummary.work_tasks.pending_approval} 个待确认`;
+    state.dataset.tone = 'waiting'; return;
+  }
+  state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
+}
+$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
+function attachmentLabel(index) { return `[Image #${index + 1}]`; }
+function renderAttachments() {
+  attachmentTray.replaceChildren();
+  let imageIndex = 0;
+  attachments.forEach((item, index) => {
+    const chip = element(attachmentTray, 'div', '', 'attachment-chip');
+    const label = item.kind === 'image' ? attachmentLabel(imageIndex++) : item.name;
+    if (item.kind === 'image') {
+      const image = element(chip, 'img'); image.src = item.preview; image.alt = label;
+    } else element(chip, 'span', '文', 'file-icon');
+    element(chip, 'span', label);
+    const remove = button(chip, '×', () => { if (item.preview) URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
+    remove.setAttribute('aria-label', `删除${label}`);
+    remove.title = `删除${label}`;
+  });
+  $('#sendButton').disabled = !stamp || (busy && !acceptingQueue) || attachmentBusy > 0;
+  $('#sendButton').textContent = acceptingQueue ? '排队' : '发送';
+  $('#delegate').disabled = !stamp || busy || attachmentBusy > 0;
+
+}
+async function addImage(file) {
+  if (!file?.type?.startsWith('image/')) { $('#notice').textContent = '这里只能添加 PNG、JPEG、WebP 或 BMP 图片。'; return; }
+  if (file.size > 10 * 1024 * 1024) { $('#notice').textContent = '图片不能超过 10 MB。'; return; }
+  attachmentBusy++;
+  renderAttachments();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await fetch('/clipboard-image', {method:'POST', headers:{'X-Preview':key,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({mime_type:file.type, data:btoa(binary)})});
+    if (!response.ok) throw Error();
+    const stored = await response.json();
+    attachments.push({kind:'image', path:stored.path, mime_type:stored.mime_type, preview:URL.createObjectURL(file)});
+    $('#notice').textContent = `已附加图片（${attachments.filter(item=>item.kind==='image').length} 张）`;
+    renderAttachments();
+  } catch { $('#notice').textContent = '图片暂时无法添加，请重新复制或选择。'; }
+  finally { attachmentBusy--; renderAttachments(); }
+}
+async function addFile(file) {
+  if (file?.type?.startsWith('image/')) return addImage(file);
+  if (!file) return;
+  if (file.size > 64 * 1024 * 1024) { $('#notice').textContent = '材料不能超过 64 MB。'; return; }
+  attachmentBusy++;
+  renderAttachments();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
+    const response = await fetch('/clipboard-file', {method:'POST', headers:{'X-Preview':key,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({name:file.name, mime_type:file.type || 'application/octet-stream', data:btoa(binary)})});
+    if (!response.ok) throw Error();
+    const stored = await response.json();
+    attachments.push({kind:'file', path:stored.path, name:stored.name, mime_type:stored.mime_type});
+    $('#notice').textContent = `已附加材料（${attachments.length} 项）`;
+    renderAttachments();
+  } catch { $('#notice').textContent = '材料暂时无法添加，请重新选择。'; }
+  finally { attachmentBusy--; renderAttachments(); }
+}
+function handleImageDrop(event) {
+  event.preventDefault();
+  for (const file of event.dataTransfer?.files || []) addFile(file);
+}
+editor.addEventListener('paste', event => {
+  const images = [...(event.clipboardData?.items || [])].filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+  if (!images.length) return;
+  event.preventDefault();
+  images.forEach(item => addImage(item.getAsFile()));
+});
+editor.addEventListener('dragover', event => event.preventDefault());
+editor.addEventListener('drop', handleImageDrop);
+$('#attachImage').onclick = () => imagePicker.click();
+imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
+
+function setConnectionState(state) {
+  connectionState = state;
+  const status = $('#connectionStatus');
+  const retry = $('#connectionRetry');
+  status.hidden = !live;
+  status.className = `connection-status ${state}`;
+  status.textContent = {connected:'已连接', connecting:'正在连接…', offline:'暂时断开', stale:'待核对'}[state];
+  retry.hidden = state !== 'offline' && state !== 'stale';
+  retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
+  updateDesktopChrome();
+}
+
+function requireRefresh(stale, message) {
+  stamp = '';
+  $('#delegate').disabled = $('#sendButton').disabled = true;
+  setConnectionState(stale ? 'stale' : 'offline');
+  $('#notice').textContent = message;
+}
+function drawer(show) {
+  document.body.classList.toggle('drawer',show);
+  $('#menu').setAttribute('aria-expanded',String(show || (live && innerWidth>1020 && !document.body.classList.contains('hide-nav'))));
+  if (show) $('nav button').focus();
+}
+$('#menu').onclick = () => {
+  if (live && matchMedia('(min-width:1021px)').matches) {
+    const hidden = document.body.classList.toggle('hide-nav');
+    $('#menu').setAttribute('aria-expanded', String(!hidden));
+    saveDesktop();
+  } else drawer(!document.body.classList.contains('drawer'));
+};
+$('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
+function navigationLabel(kind) {
+  const summary = navigationSummary[kind] || {};
+  if (kind === 'daily_chat') {
+    const count = Number(summary.unread_count || 0);
+    return count ? `${count} 条新消息` : '没有新消息';
+  }
+  const parts = [];
+  if (summary.running) parts.push(`${summary.running} 个运行中`);
+  if (summary.pending_approval) parts.push(`${summary.pending_approval} 个待审批`);
+  if (summary.needs_attention) parts.push(`${summary.needs_attention} 个待处理`);
+  return parts.join(' · ') || '暂无待处理事项';
+}
+function setArea(next) {
+  if (live) {
+    if (busy || attachmentBusy) return;
+    if (next !== area) {
+      current.scroll = feed.scrollTop;
+      current.draft = editor.value;
+      current.attachments = attachments;
+      if (area === 'daily') dailySession = current;
+      current = next === 'work' ? hub : dailySession;
+      area = next;
+      editor.value = current.draft || '';
+      attachments = current.attachments || [];
+      $('#notice').textContent = '';
+      renderAttachments(); render();
+      feed.scrollTop = current.scroll ?? feed.scrollHeight;
+    }
+    drawer(false); show(''); updateDesktopChrome(); return;
+  }
+  area = next;
+  const available = sessions.filter(session => next === 'daily' ? !session.work : session.work);
+  if (available.length && !available.includes(current)) current = available[0];
+  const target = pagesForArea()[0];
+  show(target, false);
+  updateDesktopChrome();
+}
+function navigate() {
+  const nav = $('nav');
+  nav.replaceChildren();
+  $('#sessions').replaceChildren();
+  const groups = [
+    ['daily_chat', '日常聊天', navigationLabel('daily_chat'), 'daily'],
+    ['work_tasks', '工作任务', navigationLabel('work_tasks'), 'work'],
+  ];
+  for (const [kind, title, detail, value] of groups) {
+    const item = button(nav, '', () => setArea(value), 'area-item');
+    item.classList.toggle('active', area === value);
+    item.setAttribute('aria-current', String(area === value));
+    item.setAttribute('aria-label', `${title}，${detail}`);
+    element(item, 'strong', title);
+    element(item, 'span', detail, 'area-detail');
+    if (value === 'daily' && navigationSummary.daily_chat.unread) element(item, 'span', '新', 'badge');
+  }
+  element(nav, 'div', area === 'work' ? '工作' : '对话', 'section-label');
+  for (const name of pagesForArea()) {
+    if (name === '长期记忆' || name === '提醒设置') element(nav,'div','管理','section-label');
+    const item = button(nav, pageTitle(name), () => show(name), 'side-item');
+    if (opened === name) item.classList.add('active');
+    if (name === '待我处理' && ((!live && !decision) || (live && (livePendingCount || navigationSummary.work_tasks.pending_approval)))) element(item, 'span', live ? String(livePendingCount || navigationSummary.work_tasks.pending_approval) : '1', 'badge');
+    if (name === '主动消息' && live && proactiveUnread) element(item, 'span', '新', 'badge');
+  }
+  const work = live && area === 'work';
+  const visible = work ? workThreads : sessions.filter(session => nextSessionArea(session) === area);
+  $('#sessionTitle').textContent = work ? (desktop ? '最近工作对话' : '本窗口的工作对话') : '最近会话';
+  const more = visible.length > 5 ? element($('#sessions'),'details') : null;
+  if (more) element(more,'summary','查看全部会话');
+  for (const [index, session] of visible.entries()) {
+    const label = work ? session.messages.find(m=>m.role==='user')?.content || '新工作对话' : session.title;
+    const item = button(index >= 5 ? more : $('#sessions'), label, () => switchSession(session), 'project-row');
+    item.title = label;
+    item.setAttribute('aria-current', String(session === current));
+  }
+  if (more) $('#sessions').append(more);
+  if (area === 'daily' && live) button($('#sessions'), '＋ 新建日常聊天', () => switchSession({id:0, title:'日常对话'})).disabled = busy;
+
+  if (work) button($('#sessions'),'＋ 新建工作对话',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
+  if (!live && area === 'work') button($('#sessions'), '＋ 新建工作会话', () => {
+    sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
+    switchSession(sessions.at(-1));
+  });
+  updateDesktopChrome();
+}
+function nextSessionArea(session) {
+  if (session.work === true) return 'work';
+  if (session.work === false) return 'daily';
+  return area === 'work' && session !== sessions[0] ? 'work' : 'daily';
+}
+
+function switchSession(session) {
+  if (live && area === 'work' && (!session || session.work)) {
+    if (busy || attachmentBusy || session===hub) return;
+    if (!session && !hub.messages.length && !editor.value && !attachments.length) {editor.focus(); return;}
+    Object.assign(hub,{draft:editor.value,scroll:feed.scrollTop,attachments});
+    for (const message of hub.messages) if (message.plan) message.plan.closed=true;
+    hub = current = session || newThread();
+    editor.value = hub.draft || '';
+    attachments = hub.attachments || [];
+    $('#notice').textContent = desktop ? '可在左侧找回工作对话。' : '各段对话共用当前工作。对话只在本窗口保留。';
+    show('',false); renderAttachments(); render();
+    feed.scrollTop = hub.scroll ?? feed.scrollHeight;
+    editor.focus(); return;
+  }
+  if (live && area === 'work') { setArea('daily'); if (area !== 'daily') return; }
+  current.scroll = feed.scrollTop;
+  current.draft = editor.value;
+  if (live) {
+    if (!busy && stamp && current.id !== session.id) sync(null, session.id || 'new');
+    return;
+  }
+  current = session;
+  editor.value = current.draft || '';
+  drawer(false);
+  show(document.body.dataset.layout === 'a' ? pagesForArea()[0] : '',false);
+  render();
+  feed.scrollTop = current.scroll || 0;
+  editor.focus();
+}
+function approval(parent) {
+  const card = element(parent,'section','','detail-card approval');
+  if (decision) {
+    element(card,'strong',decision);
+    element(card,'p','演示文件仍在本机，没有上传。');
+    return;
+  }
+  element(card,'strong','允许上传扫描件吗？','approval-title');
+  element(card,'p','调研记录.pdf · 3 页 · 1.2 MB');
+  element(card,'p','交给 DeepSeek 识别扫描文字，可能产生解析费用。仅限这份文件，不修改原件。');
+  const buttons = element(card,'div','','button-row');
+  for (const label of ['不上传','允许这次','允许本任务']) {
+    button(buttons,label,()=>{
+      if (decision) return;
+      decision = label === '不上传' ? '已拒绝上传' : `模拟提交 · ${label} · 等待确认`;
+      render();
+      show(opened);
+    },'secondary');
+  }
+  element(card,'small','本任务允许重复解析这份文件，任务结束后失效。');
+}
+// Treat the reply as text throughout. Never load media or execute markup from the model.
+function inlineText(parent, text) {
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g)) {
+    if (part.startsWith('**') && part.endsWith('**') && part.length>4) element(parent,'strong',part.slice(2,-2));
+    else if (part.startsWith('`') && part.endsWith('`') && part.length>2) element(parent,'code',part.slice(1,-1));
+    else parent.append(part);
+  }
+}
+function copyText(parent, text, label) {
+  const copy = button(parent,label,async()=>{
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = '已复制';
+    } catch {copy.textContent = '请选中文字复制'}
+    setTimeout(()=>{copy.textContent=label},2400);
+  },'quiet-button copy');
+  copy.setAttribute('aria-live','polite');
+}
+function readReply(node,text) {
+  const lines = text.replaceAll('\r\n','\n').split('\n');
+  const cells = line=>line.trim().slice(1,-1).split('|').map(value=>value.trim());
+  const row = line=>/^\s*\|.+\|\s*$/.test(line);
+  let group;
+  for (let i=0;i<lines.length;i++) {
+    const line = lines[i];
+    const bullet = line.match(/^[-*+]\s+(.+)/);
+    if (bullet) {
+      group ||= element(node,'ul');
+      inlineText(element(group,'li'),bullet[1]);
+      continue;
+    }
+    group = null;
+    if (!line.trim()) continue;
+    const title = line.match(/^(#{1,6})\s+(.+)/);
+    const code = line.match(/^```([\w.+-]*)\s*$/);
+    if (code) {
+      const start = ++i;
+      while (i<lines.length && lines[i].trim()!=='```') i++;
+      const source = lines.slice(start,i).join('\n');
+      const block = element(node,'div','','snippet');
+      const bar = element(block,'div',code[1] || '代码','code-bar');
+      copyText(bar,source,'复制代码');
+      const pre = element(block,'pre',source);
+      pre.tabIndex = 0;
+    } else if (title) {
+      inlineText(element(node,title[1].length>2?'h3':'h2'),title[2]);
+    } else if (row(line) && row(lines[i+1]) && cells(lines[i+1]).every(c=>/^:?-{3,}:?$/.test(c))
+               && cells(line).length===cells(lines[i+1]).length) {
+      const viewport = element(node,'div','','table-scroll');
+      viewport.tabIndex = 0;
+      const table = element(viewport,'table');
+      const header = element(element(table,'thead'),'tr');
+      for (const cell of cells(line)) inlineText(element(header,'th'),cell);
+      const body = element(table,'tbody');
+      i++;
+      while (row(lines[i+1])) {
+        const tr = element(body,'tr');
+        for (const cell of cells(lines[++i])) inlineText(element(tr,'td'),cell);
+      }
+    } else inlineText(element(node,'p'),line);
+  }
+}
+function handoffStatusLabel(status) {
+  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作任务', declined:'已暂缓'})[status] || status;
+}
+function renderHandoffCard(parent, item) {
+  const card = element(parent, 'section', '', `handoff-card ${item.status}`);
+  card.setAttribute('aria-label', `工作交接摘要，${handoffStatusLabel(item.status)}`);
+  const head = element(card, 'div', '', 'handoff-head');
+  element(head, 'strong', '工作交接摘要');
+  element(head, 'span', handoffStatusLabel(item.status), 'handoff-status');
+  element(card, 'p', item.goal, 'handoff-goal');
+  const facts = element(card, 'div', '', 'handoff-facts');
+  if (item.confirmed_requirements?.length) element(facts, 'div', `已确认：${item.confirmed_requirements.join('；')}`);
+  if (item.open_questions?.length) element(facts, 'div', `待确认：${item.open_questions.join('；')}`);
+  if (item.status === 'draft') {
+    const actions = element(card, 'div', '', 'button-row');
+    element(card,'p','只把上述摘要交给工作区。确认后仍需选择工作，不会立即执行或外发。','handoff-note');
+    if (item.excluded_content?.length) element(card,'p',`不包含 ${item.excluded_content.join('、')}`,'handoff-note');
+    button(actions, '确认交给工作区', () => changeHandoff(item, 'confirmed'), 'primary');
+    button(actions, '修改摘要', () => editHandoff(card, item), 'secondary');
+    button(actions, '继续讨论', () => changeHandoff(item, 'declined'), 'secondary');
+  } else if (item.status === 'confirmed') {
+    if (item.excluded_content?.length) element(card,'p',`不包含 ${item.excluded_content.join('、')}`,'handoff-note');
+    if (area === 'daily') {
+      button(card,'到工作总会话核对',()=>setArea('work'),'secondary');
+      return card;
+    }
+    element(card,'p','开始后按这份摘要新建工作。也可以只关联已有工作。','handoff-note');
+    button(card,'按摘要开始工作',()=>startHandoff(item),'primary').disabled = busy;
+    button(card,'修改交接摘要',()=>editHandoff(card,item),'secondary');
+    const candidates = lastActivityTasks.filter(task => !['completed','cancelled','failed'].includes(task.status));
+    if (candidates.length) {
+      const actions = element(card, 'div', '', 'handoff-task-list');
+      for (const task of candidates.slice(0, 5)) {
+        button(actions, `${task.title || `工作任务 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
+      }
+    }
+  } else if (item.status === 'linked') {
+    element(card, 'p', `已关联工作任务 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
+  }
+  return card;
+}
+function editHandoff(card, item) {
+  if (card.querySelector('.handoff-editor')) return;
+  const form = element(card, 'form', '', 'handoff-editor');
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = [...form.querySelectorAll('input, textarea')].map(field => field.value.trim());
+    changeHandoff(item, 'draft', {goal: values[0], confirmed_requirements: values[1] ? values[1].split('\n').filter(Boolean) : [],
+      open_questions: values[2] ? values[2].split('\n').filter(Boolean) : [], excluded_content: values[3] ? values[3].split('\n').filter(Boolean) : [],
+      context_refs: item.context_refs || []});
+  });
+  const fields = [['目标', item.goal, 'input'], ['已确认要求（每行一条）', (item.confirmed_requirements || []).join('\n'), 'textarea'],
+                  ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea'],
+                  ['不交给工作任务的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
+  for (const [label, value, tag] of fields) {
+    const labelNode = element(form, 'label', '', 'handoff-edit-field');
+    element(labelNode, 'span', label);
+    const field = document.createElement(tag); field.value = value; field.required = label === '目标'; field.rows = tag === 'textarea' ? 3 : undefined;
+    labelNode.append(field);
+  }
+  const actions = element(form, 'div', '', 'button-row');
+  button(actions, '保存修改', () => {}, 'primary').type = 'submit';
+  button(actions, '取消', () => form.remove(), 'secondary').type = 'button';
+}
+
+async function startHandoff(item) {
+  if (busy || current !== hub || item.status !== 'confirmed') return;
+  busy = editor.readOnly = true;
+  renderAttachments(); render();
+  try {
+    const result = await hubRequest(`/runtime/work-hub/${item.id}/start`, {revision:item.updated_at});
+    item.status = 'linked'; item.target_task_id = result.task_id;
+    hub.messages.push({role:'assistant',content:`已从交接摘要创建工作 #${result.task_id}。`});
+  } catch {
+    $('#notice').textContent = '请核对交接记录和当前工作，避免重复创建。';
+  } finally {
+    await refreshHandoffs();
+    busy = editor.readOnly = false;
+    renderAttachments(); render(); pollActivity();
+  }
+}
+async function linkHandoff(item, taskId) {
+  if (!live || busy) return;
+  try {
+    const response = await fetch(`/daily-chat/handoffs/${item.id}/link`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({task_id:taskId,revision:item.updated_at})});
+    if (!response.ok) {
+      let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || '关联失败');
+    }
+    const updated = await response.json();
+    handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
+    $('#notice').textContent = '已关联工作任务。交接摘要不会替代任务权限确认。';
+    render();
+  } catch (error) { $('#notice').textContent = error.message || '关联状态暂时没有保存，请重试。'; }
+}
+async function changeHandoff(item, status, changes = null) {
+  if (!live || busy) return;
+  try {
+    const response = await fetch(`/daily-chat/handoffs/${item.id}`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify(changes ? {status, revision:item.updated_at, ...changes} : {status, revision:item.updated_at})});
+    if (!response.ok) throw Error();
+    const updated = await response.json();
+    handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
+    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在日常聊天，继续讨论即可。';
+    render();
+  } catch (error) { $('#notice').textContent = error.message || '交接状态暂时没有保存，请重试。'; }
+}
+async function refreshHandoffs() {
+  if (!live || !stamp) return;
+  try {
+    const response = await fetch('/daily-chat/handoffs', {headers:{'X-Preview':key,'X-Session':stamp}});
+    if (!response.ok) return;
+    handoffs = (await response.json()).items || [];
+  } catch {}
+}
+async function createHandoff(message) {
+  if (!live || !message?.content || busy || !stamp) return;
+  const button = [...thread.querySelectorAll('button')].find(item => item.dataset.handoffMessage === String(message.id));
+  if (button) button.disabled = true;
+  try {
+    const response = await fetch('/daily-chat/handoffs', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({handoff_type:'explicit_user_request', goal:message.content, context_refs:[`daily_message:${message.id}`], excluded_content:['未确认的讨论和无关闲聊']})});
+    if (!response.ok) throw Error();
+    const item = await response.json();
+    handoffs = [item, ...handoffs.filter(value => value.id !== item.id)];
+    $('#notice').textContent = `已准备交接 · ${item.goal}`;
+    if (button) { button.textContent = '已生成交接草稿'; button.classList.add('handoff-done'); }
+    render();
+  } catch {
+    if (button) { button.disabled = false; button.textContent = '交给工作区'; }
+    $('#notice').textContent = '交接未保存，请重试。';
+  }
+}
+function render() {
+  saveDesktop();
+  if (live) {
+    editor.placeholder = current === hub ? '交代工作、查进度或继续上次的任务' : '和 Outpost 聊聊';
+    $('#delegate').hidden = current === hub;
+    $('#delegate').style.display = current === hub ? 'none' : '';
+    $('#delegate').textContent = '转到工作任务';
+    $('#delegate').title = '把草稿带到工作总会话，暂不执行';
+  }
+  $('h1').title = $('h1').textContent = current.title;
+  $('#context').textContent = live ? (area === 'work' ? '工作任务 · '+navigationLabel('work_tasks') : '日常聊天') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
+  thread.replaceChildren();
+  if (!current.messages.length && !busy) {
+    const empty = element(thread,'div');
+    empty.id = 'empty';
+    element(empty,'h2',current === hub ? '想先处理哪件事？' : '今天想聊什么？');
+    element(empty,'p',current === hub ? '直接交代新工作，或问问“有哪些工作等我确认？”' : live ? '聊聊想法，需要执行时再交给工作区。' : '试着输入一句话，或在左侧切换会话。');
+    if (current === hub) {
+      const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
+      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');
+      button(actions,'查看最近结果',()=>submitWorkHubDialogue('查看最近的结果'),'secondary');
+      button(actions,'待我处理',()=>show('待我处理'));
+    }
+  }
+  for (const message of current.messages) {
+    const user = message.role === 'user';
+    const article = element(thread,'article','',user ? 'message user' : 'message assistant');
+    if (!user) element(article,'span','O','avatar');
+    const content = element(article,'div','','message-body');
+    if (!user) element(content,'strong','Outpost','message-meta');
+    if (user) {
+      element(content,'div',message.content,'message-text');
+      if (live && area === 'daily' && message.id) {
+        const handoff = button(content,'交给工作区',()=>createHandoff(message),'handoff-button');
+        handoff.dataset.handoffMessage = String(message.id);
+        handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
+      }
+      if (message.image_count || message.reference_count) {
+        const images = element(content,'div','','message-images');
+        for (let i=0; i<(message.image_count || 0); i++) element(images,'span',attachmentLabel(i),'message-image');
+        for (let i=0; i<(message.reference_count || 0); i++) element(images,'span',`附件 #${i + 1}`,'message-image');
+      }
+    } else {
+      readReply(element(content,'div','','message-text'),message.content);
+      if (message.plan) hubChoices(content, message.plan);
+      copyText(content,message.content,'复制回复');
+    }
+    if (!live && current === sessions[0] && message === current.messages[1]) {
+      const file = button(content,'',()=>show('产物'),'result-card');
+      element(file,'strong','调研报告　›');
+      element(file,'span','第 2 版 · 已保存 · 未接受 · 尚未发送','meta');
+      approval(content);
+    }
+  }
+  if (live && area === 'daily') {
+    for (const item of handoffs.filter(value => value.source_session_id === current.id)) renderHandoffCard(thread, item);
+  }
+  if (current === hub) {
+    for (const item of handoffs.filter(h=>['draft','confirmed'].includes(h.status))) renderHandoffCard(thread, item);
+  }
+  $('#hint').textContent = live ? '' : '仅演示，不会外发';
+  navigate();
+}
+function handoffPage() {
+  element(panel, 'p', '日常聊天里明确交给工作区的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
+  const visible = handoffs.filter(item => item.source_session_id === current.id);
+  if (!visible.length) {
+    element(panel, 'p', '还没有交接记录。', 'empty-note');
+    element(panel, 'p', '在日常聊天中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建任务。', 'empty-note');
+    return;
+  }
+  for (const item of visible) renderHandoffCard(panel, item);
+}
+function show(name,focus=true) {
+  drawer(false);
+  if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
+  opened = name;
+  panel.hidden = !name;
+  $('.workspace').classList.toggle('expanded',!!name);
+  $('#panelButton').textContent = name ? '收起详情' : '查看详情';
+  $('#panelButton').setAttribute('aria-expanded',String(!!name));
+  navigate();
+  panel.replaceChildren();
+  if (!name) {
+    if (focus) editor.focus();
+    return;
+  }
+  const header = element(panel,'header');
+  element(header,'h2',pageTitle(name));
+  const close = button(header,'关闭',()=>show(''));
+  if (name === '对话详情') {
+    element(panel,'p',model || '模型信息待核实');
+    element(panel,'p',`会话记录 ${current.messages.length} 条`);
+    element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
+    button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
+  } else if (live) {
+    if (name==='交接记录') handoffPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
+  } else if (name === '待我处理') {
+    approval(panel);
+  } else if (name === '产物') {
+    element(panel,'h2','调研报告');
+    for (const n of [1,2]) {
+      const option = button(panel,`第 ${n} 版`,()=>{version=n;show(name,false);panel.querySelector('[aria-pressed=true]').focus()});
+      option.setAttribute('aria-pressed',String(n===version));
+    }
+    element(panel,'p',version===1 ? '初稿 · 已接受 · 微信送达待核实' : '修订稿 · 未接受 · 尚未发送','eyebrow');
+    element(panel,'h3','主要发现');
+    element(panel,'p',chapters[version-1]);
+    element(panel,'p','来源 · 访谈记录与问卷汇总');
+    button(panel,'按这一版修改',()=>{
+      if (current!==sessions[0]) switchSession(sessions[0]);
+      editor.value += (editor.value ? '\n' : '')+`请基于《调研报告》第 ${version} 版修改：`;
+      if (matchMedia('(max-width:1020px)').matches || document.body.dataset.layout==='b') show('');
+      editor.focus();
+    },'primary');
+  } else {
+    element(panel,'h3','整理调研报告');
+    element(panel,'p','09:20　整理访谈与问卷');
+    element(panel,'p','09:28　第二版已保存到本机');
+    element(panel,'p','09:30　'+(decision || '扫描件等待授权'));
+    button(panel,'查看报告',()=>show('产物'));
+    if (!decision) button(panel,'核对上传请求',()=>show('待我处理'));
+    if (name === '目标与工作') {
+      element(panel,'h3','下周安排');
+      button(panel,'回到排期讨论',()=>switchSession(sessions[1]));
+    }
+  }
+  panel.scrollTop = current.positions?.[name] || 0;
+  if (focus) close.focus({preventScroll:true});
+}
+$('#panelButton').onclick = ()=>show(opened ? '' : pagesForArea()[0]);
+function openTask(task) {
+  if (live && area !== 'work') { setArea('work'); if (area !== 'work') return; }
+  drawer(false);
+  if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
+  opened = '工作总览';
+  panel.hidden = false;
+  $('.workspace').classList.add('expanded');
+  $('#panelButton').textContent = '收起详情';
+  $('#panelButton').setAttribute('aria-expanded','true');
+  navigate();
+  detail(task);
+}
+function layout(mode) {
+  document.body.dataset.layout = mode;
+  for (const item of document.querySelectorAll('button[data-layout]')) {
+    const selected = item.dataset.layout===mode;
+    item.classList.toggle('active',selected);
+    item.setAttribute('aria-pressed',String(selected));
+    item.onclick = ()=>layout(item.dataset.layout);
+  }
+  show(mode==='a' ? pagesForArea()[0] : '');
+}
+const actions = () => [...pages.map(name=>[pageTitle(name),()=>{ const next = dailyPages.includes(name) ? 'daily' : 'work'; setArea(next); if (area === next) show(name); }]),
+  ...sessions.map(session=>[session.title,()=>switchSession(session)]),
+  ...lastActivityTasks.map(task=>[`任务 · ${task.title}`,()=>openTask(task)])];
+let filtered = [], index = 0;
+function select(next) {
+  search.removeAttribute('aria-activedescendant');
+  if (!filtered.length) return;
+  index = (next+filtered.length)%filtered.length;
+  [...$('#options').children].forEach((item,i)=>{
+    item.setAttribute('aria-selected',String(index===i));
+    item.classList.toggle('selected',index===i);
+    if (index===i) {
+      search.setAttribute('aria-activedescendant',item.id);
+      item.scrollIntoView({block:'nearest'});
+    }
+  });
+}
+function choose(i) {
+  if (!filtered[i]) return;
+  dialog.close();
+  filtered[i][1]();
+}
+function filter() {
+  filtered = actions().filter(([name])=>name.includes(search.value.trim()));
+  $('#options').replaceChildren();
+  filtered.forEach(([name],i)=>{
+    const option = element($('#options'),'div',name,'palette-option');
+    option.id = 'item'+i;
+    option.setAttribute('role','option');
+    option.onclick = ()=>choose(i);
+  });
+  if (!filtered.length) element($('#options'),'p','没有匹配项，换个关键词试试。');
+  select(0);
+}
+function openSearch() {
+  returnTo = document.activeElement;
+  search.value = '';
+  dialog.showModal();
+  filter();
+  search.focus();
+}
+$('#searchButton').onclick = openSearch;
+$('#close').onclick = ()=>{dialog.close();returnTo?.focus()};
+search.oninput = filter;
+document.onkeydown = event=>{
+  if (event.isComposing || event.keyCode===229) return;
+  const key = event.key;
+  if (dialog.open) {
+    if (key==='Escape') {event.preventDefault();$('#close').click()}
+    else if (event.target===search && ['ArrowDown','ArrowUp','Enter'].includes(key)) {
+      event.preventDefault();
+      if (key==='Enter') choose(index);
+      else select(index+(key==='ArrowDown'?1:-1));
+    }
+  } else if (((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='k') || (key==='/' && !editor.value && event.target===editor)) {
+    event.preventDefault();openSearch();
+  } else if (key==='Escape') {
+    if (document.body.classList.contains('drawer')) {drawer(false);$('#menu').focus()}
+    else if (opened) show('');
+  } else if (event.target===editor && key==='Enter' && !event.shiftKey && !event.repeat) {
+    event.preventDefault();send();
+  }
+};
+let stamp = '';
+const drafts = new Map();
+const dailyPositions = new Map();
+// Only persist display text. Never replay a pending operation or reattach a file.
+let desktopReady = false, saveTimer;
+function saveDesktop(immediate=false) {
+  if (!desktopReady || !stamp) return;
+  clearTimeout(saveTimer);
+  if (!immediate) {saveTimer = setTimeout(()=>saveDesktop(true), 160); return;}
+  const daily = new Map([...drafts].map(([id,item])=>[id,item.text]));
+  const owner = area==='daily' ? current : dailySession;
+  daily.set(owner.id, owner===current ? editor.value : owner.draft || '');
+  const threads = workThreads.map(t=>({id:t.id, title:t.title,
+    draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
+    messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
+  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
+    selected:hub.id,threads,daily:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
+}
+function restoreDesktop(saved) {
+  if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
+  if (desktopReady) return;
+  if (saved?.schema === 1 && saved.threads?.length) {
+    workThreads.splice(0,workThreads.length,...saved.threads.map(t=>({...t,work:true})));
+    hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
+    for (const [id,text] of saved.daily) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
+    if (!editor.value) editor.value = drafts.get(current.id)?.text || '';
+    $('#theme').value = saved.theme || 'system'; theme();
+    if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); $('#menu').setAttribute('aria-expanded','false'); }
+    if (saved.area==='work') setArea('work');
+    render();
+  }
+  desktopReady = true;
+  editor.addEventListener('input',()=>saveDesktop());
+  feed.addEventListener('scroll',()=>saveDesktop(),{passive:true});
+  window.addEventListener('pagehide',()=>saveDesktop(true));
+}
+async function refreshNavigationSummary() {
+  if (!live || !stamp) return;
+  try {
+    const response = await fetch('/navigation-summary', {headers:{'X-Preview':key,'X-Session':stamp}});
+    if (!response.ok) return;
+    navigationSummary = await response.json();
+    proactiveUnread = Boolean(navigationSummary.daily_chat?.unread);
+    navigate();
+  } catch {}
+}
+async function sync(text, target, sentImages=[]) {
+  if (busy) return;
+  busy = true;
+  if (!stamp) setConnectionState('connecting');
+  let stale = false;
+  $('#delegate').disabled = $('#sendButton').disabled = true;
+  if (target) editor.readOnly = true;
+  $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
+  try {
+    const response = await fetch(target ? '/switch' : '/chat', {
+      method:target || text ? 'POST' : 'GET',
+      headers:{'X-Preview':key,'X-Session':stamp,...(!target && text ? {'Content-Type':'application/json'} : {})},
+      body:target || (text ? JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
+    });
+    stale = response.status === 409;
+    if (!response.ok) {
+      let detail = '';
+      try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+    }
+    const data = await response.json();
+    const previous = current.id;
+    if (previous !== data.owner && (previous || target)) {
+      drafts.set(previous,{text:editor.value,attachments});
+      dailyPositions.set(previous,feed.scrollTop);
+      const saved = drafts.get(data.owner);
+      editor.value = saved?.text || '';
+      attachments = saved?.attachments || [];
+      renderAttachments();
+    }
+    if (text && sentImages.length) {
+      const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
+      if (latestUser) {
+        latestUser.image_count = sentImages.filter(item => item.kind === 'image').length || undefined;
+        latestUser.reference_count = sentImages.filter(item => item.kind === 'file').length || undefined;
+      }
+    }
+    sessions.length = 0;
+    sessions.push(...data.sessions.map(item=>({...item,work:false})));
+    current = sessions.find(item=>item.id===data.owner);
+    if (!current) {
+      current = {id:data.owner,title:'日常对话'};
+      sessions.unshift(current);
+    }
+    current.messages = data.messages;
+    stamp = `${current.id}:${data.messages.at(-1)?.id || 0}`;
+    drawer(false);
+    model = data.model || model;
+    if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
+    setConnectionState('connected');
+    await refreshHandoffs();
+    $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+    await refreshNavigationSummary();
+  } catch (error) {
+    stamp = '';
+    if (text) {
+      if (current.messages.at(-1)?.pending) current.messages.pop();
+      editor.value = [text,editor.value].filter(Boolean).join('\n');
+      attachments = [...sentImages.map(item => ({...item})), ...attachments];
+      renderAttachments();
+    }
+    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
+  } finally {
+    busy = false;
+    editor.readOnly = false;
+    $('#delegate').disabled = $('#sendButton').disabled = !stamp;
+    const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+    render();
+    if (target) show('');
+    else if (opened) show(opened,false);
+    if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
+    else if (follow) {
+      if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
+      else feed.scrollTop = feed.scrollHeight;
+    }
+  }
+}
+async function hubRequest(path, data) {
+  const response = await fetch(path, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  if (!response.ok) throw Error(response.status === 409 ? '工作状态有变化，请重新核对。' : '暂时无法连接工作总会话。');
+  return response.json();
+}
+function hubChoices(content, plan) {
+  const labels = {pause:'暂停',resume:'继续',retry:'重试',cancel:'取消工作',update:'补充要求',focus:'设为当前工作'};
+  const label = labels[plan.intent];
+  const active = !plan.closed && !busy;
+  if (active && ['create','route'].includes(plan.intent)) {
+    element(content,'p','创建后会在后台处理，方便查看进度和找回成果。仅使用本次要求，不授予额外权限。','inspector-intro');
+    button(content,'确认新建工作',()=>runHub(plan), 'primary');
+    button(content,'暂不创建',()=>{plan.closed=true;render();editor.focus();});
+  }
+  for (const row of plan.candidates) {
+    const card = element(content,'section','',`hub-work${row.focused ? ' focused' : ''}`);
+    card.setAttribute('aria-label', row.title);
+    const status = [row.focused ? '当前工作' : '', row.project_label, states[row.status] || '待处理', shortTime(row.updated_at)];
+    element(card,'div',status.filter(Boolean).join(' · '),'hub-status');
+    element(card,'strong',row.title);
+    if (row.result_summary) element(card,'p',row.result_summary,'message-text');
+    if (row.needs_decision?.length) {
+      element(card,'p',row.needs_decision.join('。'));
+      button(card,'核对待处理事项',()=>show('待我处理'),'secondary');
+    } else if (row.blocker) element(card,'p','这一步遇到了问题，请查看任务详情。');
+    if (row.next_step) element(card,'p',`已完成 ${row.steps_done} 步，下一步是${row.next_step}`);
+    if (row.artifacts?.length || row.deliveries.length || row.sources?.length || row.completed_steps?.length) {
+      const details = element(card,'details');
+      element(details,'summary','查看步骤、成果和来源');
+      for (const step of row.completed_steps || []) element(details,'p',`已完成 · ${step}`);
+      for (const artifact of row.artifacts || []) {
+        element(details,'p',`成果 #${artifact.id} · 第 ${artifact.version} 版 · ${shortTime(artifact.created_at)}`);
+        for (const d of row.deliveries.filter(d=>d.artifact_id===artifact.id)) {
+          element(details,'div',`${d.channel} · ${d.status}`,'hub-status');
+          if (d.target && d.target!==d.channel && d.target!=='runtime-message') {
+            const location = element(details,'details');
+            element(location,'summary','查看保存位置');
+            element(location,'small',d.target);
+          }
+        }
+      }
+      for (const source of row.sources || []) {
+        element(details,'p',`来自日常聊天 · ${source.goal}`);
+        if (source.confirmed_requirements?.length) element(details,'p','已确认 · '+source.confirmed_requirements.join('、'));
+        if (source.open_questions?.length) element(details,'p','待确认 · '+source.open_questions.join('、'));
+        if (source.excluded_content.length) element(details,'small','不包含 · '+source.excluded_content.join('、'));
+      }
+    }
+    const actions = element(card,'div','','button-row');
+    if (label && active) {
+      button(actions,`确认${label}`,()=>runHub(plan,row),'secondary');
+      button(actions,'暂不操作',()=>{plan.closed=true;render();editor.focus();});
+    } else if (active && !row.focused && ['paused','running','pending','blocked','failed','interrupted'].includes(row.status)) {
+      button(actions,'设为当前工作',()=>runHub(plan,row,'focus'),'secondary');
+    }
+    button(actions,'查看详情',()=>openTask(row));
+  }
+  if (plan.intent === 'inspect' && !plan.candidates.length && plan.message.includes('工作成果')) button(content,'查看工作成果',()=>show('产物'));
+  if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
+  if (plan.intent === 'handoff' && !plan.handoffs?.length) element(content,'p','没有等待开始的交接。');
+}
+async function runHub(plan, row, action=plan.intent) {
+  if (busy || plan.closed || area !== 'work') return;
+  plan.closed = true;
+  busy = editor.readOnly = true;
+  renderAttachments(); render();
+  try {
+    const result = row ? await hubRequest('/runtime/work-hub/confirm', {prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt});
+    hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
+  } catch (error) {
+    hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
+  } finally {
+    busy = editor.readOnly = false;
+    renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
+  }
+}
+const outbox = [];
+let acceptingQueue = false;
+function showQueue() {
+  const list = $('#outbox'); list.replaceChildren();
+  for (const [i,text] of outbox.entries()) {
+    const row = element(list,'div');
+    element(row,'span',`待发送 ${i+1} · ${text}`);
+    button(row,'取回',()=>{
+      editor.value = [editor.value,...outbox.splice(i,1)].filter(Boolean).join('\n');
+      showQueue(); editor.focus();
+    });
+  }
+}
+async function submitWorkHubDialogue(text, queued=false) {
+  if (busy || current !== hub) return;
+  busy = acceptingQueue = true;
+  if (!queued && editor.value.trim() === text.trim()) editor.value = '';
+  const previous = hub.messages.at(-1)?.inline;
+  hub.messages.push({role:'user',content:text});
+  const scroll = !queued || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+  renderAttachments(); render();
+  if (scroll) feed.scrollTop = feed.scrollHeight;
+  $('#notice').textContent = '正在处理…';
+  let advance = false;
+  try {
+    const plan = await hubRequest('/runtime/work-hub/dialogue',{prompt:text,previous});
+    for (const m of hub.messages) if (m.plan) m.plan.closed = true;
+    const inline = plan.intent==='reply' && plan.message.length<=8000 ? {original:plan.original,draft:plan.message} : undefined;
+    hub.messages.push({role:'assistant',content:plan.message,plan,inline});
+    advance = !plan.requires_confirmation;
+    $('#notice').textContent = '';
+    await refreshNavigationSummary();
+    if (plan.intent === 'handoff') await refreshHandoffs();
+  } catch (error) {
+    if (hub.messages.at(-1)?.role==='user') {
+      hub.messages.pop();
+      editor.value = [text,editor.value].filter(Boolean).join('\n');
+    }
+    $('#notice').textContent = error.message + ' 原要求已保留。';
+  } finally {
+    const follow = feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+    busy = acceptingQueue = false;
+    renderAttachments(); render();
+    if (follow) feed.scrollTop = feed.scrollHeight;
+    if (advance && outbox.length) {
+      const next = outbox.shift(); showQueue(); submitWorkHubDialogue(next,true);
+    } else if (outbox.length) {
+      editor.value = [...outbox.splice(0), editor.value].filter(Boolean).join('\n'); showQueue();
+      $('#notice').textContent += ' 后续消息已退回输入框，请核对后发送。';
+    }
+  }
+}
+async function submitMaterialTask(text, sentImages) {
+  busy = true;
+  editor.readOnly = $('#sendButton').disabled = $('#delegate').disabled = true;
+  $('#notice').textContent = '正在提交材料任务…';
+  try {
+    const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})),
+        references:sentImages.filter(item => item.kind === 'file').map(item => item.path)})});
+    if (!response.ok) {
+      let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
+      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+    }
+    const task = await response.json();
+    editor.value = '';
+    current.messages.push({role:'user', content:text});
+    current.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
+    $('#notice').textContent = '已交给后台，可以继续聊天。';
+    await pollActivity();
+    show('工作总览', false);
+    detail({id:task.id,title:text.slice(0,100)});
+  } catch (error) {
+    attachments = [...sentImages, ...attachments];
+    $('#notice').textContent = error.message || '材料任务提交失败，附件已保留。';
+    renderAttachments();
+  } finally {
+    busy = editor.readOnly = false;
+    renderAttachments(); render();
+  }
+}
+function send() {
+  const text = editor.value.trim();
+  if (acceptingQueue && text && !attachments.length) {
+    outbox.push(text); editor.value=''; showQueue(); return;
+  }
+  if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
+  if (live && area === 'work') {
+    const workImages = attachments.splice(0).map(item => ({...item}));
+    if (workImages.length) submitMaterialTask(text || '请处理这些材料。', workImages);
+    else submitWorkHubDialogue(text);
+    return;
+  }
+  if (live && attachments.some(item=>item.kind==='file')) { delegate(); return; }
+  const sentImages = attachments.splice(0).map(item => ({...item}));
+  const imageCount = sentImages.filter(item => item.kind === 'image').length;
+  const referenceCount = sentImages.filter(item => item.kind === 'file').length;
+  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live});
+  editor.value = '';
+  renderAttachments();
+  render();
+  feed.scrollTop = feed.scrollHeight;
+  editor.focus();
+  if (live) {
+    sync(text || '请看看这些图片。', null, sentImages);
+  }
+}
+$('#sendButton').onclick = send;
+layout('c');
+setConnectionState(connectionState);
+render();
+
+const states = {running:'正在处理',completed:'已完成',awaiting_user:'等待确认',pending:'排队中',scheduled:'等待开始',
+  failed:'执行失败',paused:'已暂停',cancelled:'已取消',interrupted:'执行中断',
+  blocked:'需要处理',succeeded:'已完成',skipped:'已跳过',iteration_limit:'已达到执行上限'};
+function taskStage(task) {
+  if (task.needs_attention) return '等待你的决定';
+  if (task.status === 'running') return task.has_artifacts ? '整理结果' : '执行中';
+  if (task.status === 'completed') return task.has_artifacts ? '结果待核对' : '整理执行记录';
+  if (task.status === 'failed' || task.status === 'interrupted') return '需要查看原因';
+  if (task.status === 'paused') return '等待继续';
+  if (task.status === 'blocked') return '等待解除阻塞';
+  if (task.status === 'scheduled') return '等待计划时间';
+  return '等待开始';
+}
+function taskNextStep(task) {
+  if (task.needs_attention) return '打开待我处理';
+  if (task.status === 'completed') return task.has_artifacts ? '核对结果' : '查看记录';
+  if (task.status === 'failed' || task.status === 'interrupted') return '查看失败说明';
+  if (task.status === 'paused') return '确认后继续';
+  if (task.status === 'blocked') return '处理阻塞事项';
+  if (task.status === 'scheduled') return '等待自动开始';
+  return '查看当前进度';
+}
+function taskBlocker(task) {
+  if (task.recovery_message) return task.recovery_message;
+  if (task.needs_attention) return '有一项决定需要你处理';
+  if (task.status === 'failed' || task.status === 'interrupted') return '执行记录中有需要核对的情况';
+  if (task.status === 'blocked') return '当前工作暂时无法继续';
+  return '没有需要处理的阻塞';
+}
+function artifactListCard(parent, task, action) {
+  const card = button(parent, '', action, 'result-card artifact-list-card');
+  element(card, 'span', '文', 'file-icon');
+  const copy = element(card, 'span');
+  const title = element(copy, 'span', '', 'artifact-title');
+  element(title, 'strong', task.title || '未命名结果');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'artifact-project');
+  const meta = element(copy, 'span', '', 'artifact-meta');
+  element(meta, 'span', '已有结果可查看');
+  element(meta, 'span', '打开查看版本和发送状态');
+  if (task.updated_at) element(meta, 'span', `最近更新 · ${shortTime(task.updated_at)}`);
+  return card;
+}
+function approvalFacts(parent, item) {
+  const facts = [];
+  const targets = item.urls?.length ? item.urls.join('、') : item.url;
+  if (targets) facts.push(['目标', targets]);
+  if (item.scope) facts.push(['授权范围', item.scope]);
+  if (item.expires_at) facts.push(['有效期', shortTime(item.expires_at)]);
+  if (item.capability) facts.push(['能力', item.capability]);
+  if (item.side_effect) facts.push(['外部影响', item.side_effect === 'none' ? '不会产生外部影响' : item.side_effect]);
+  if (item.otherwise) facts.push(['暂不处理', item.otherwise]);
+  if (!facts.length) return;
+  const box = element(parent, 'div', '', 'approval-facts');
+  for (const [label, value] of facts) {
+    const row = element(box, 'div', '', 'approval-fact');
+    element(row, 'span', label);
+    element(row, 'span', value);
+  }
+}
+function watchState(watch) {
+  if (watch.reason) return {label:'检查受阻', detail:watch.reason, failed:true};
+  if (!watch.last_check) return {label:'尚未检查', detail:'已安排跟进，等待第一次检查。', waiting:true};
+  if (watch.last_check.type === 'project_schedule_skipped') return {label:'检查已跳过', detail:'这一轮没有执行，后续会按计划继续。', waiting:true};
+  if (watch.last_check.type === 'project_watch_started') return {label:'最近检查完成', detail:'已完成最近一次项目检查。'};
+  return {label:'状态待核实', detail:'最近一次检查记录需要进一步核对。', waiting:true};
+}
+function watchCard(parent, watch) {
+  const state=watchState(watch);
+  const card=element(parent,'section','','detail-card watch-card');
+  const title=element(card,'div','','watch-state');
+  element(title,'strong',watch.topic || `任务 ${watch.task_id}`); element(title,'span',state.label);
+  element(card,'p',state.detail,'watch-detail');
+  const meta=element(card,'div','','watch-meta');
+  if (watch.last_check?.created_at) element(meta,'span',`最近检查 · ${shortTime(watch.last_check.created_at)}`);
+  if (watch.due_at) element(meta,'span',`下次检查 · ${shortTime(watch.due_at)}`);
+  return card;
+}
+function watchItem(parent, watch) {
+  const state=watchState(watch);
+  const item=element(parent,'div','','overview-item');
+  element(item,'span','','status-dot'+(state.failed?' failed':state.waiting?' waiting':''));
+  const copy=element(item,'span'); element(copy,'strong',watch.topic || `任务 ${watch.task_id}`); element(copy,'span',state.label);
+  element(copy,'small',state.detail);
+  if (watch.due_at) element(copy,'small',`下次检查 · ${shortTime(watch.due_at)}`);
+  return item;
+}
+function activityCard(parent, task, action) {
+  const item = interactive(parent, action, 'overview-item activity-card');
+  const dot = element(item, 'span', '', 'status-dot');
+  if (task.status === 'completed') dot.classList.add('done');
+  if (['pending','scheduled','paused','blocked'].includes(task.status) || task.needs_attention) dot.classList.add('waiting');
+  if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+  const content = element(item, 'span');
+  const head = element(content, 'span', '', 'activity-head');
+  const copy = element(head, 'span');
+  const title = element(copy, 'span', '', 'activity-title');
+  element(title, 'strong', task.title || '未命名工作');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'activity-project');
+  const summary = element(content, 'span', '', 'activity-summary');
+  element(summary, 'strong', '下一步 · ');
+  summary.append(taskNextStep(task));
+  const footer = element(content, 'span', '', 'activity-footer');
+  element(footer, 'span', task.has_artifacts ? '已有结果可查看' : '尚未生成结果');
+  element(footer, 'span', task.needs_attention ? '需要你处理' : '打开任务详情查看依据');
+  if (task.updated_at) element(footer, 'span', `发生时间 · ${shortTime(task.updated_at)}`);
+  return item;
+}
+function goalCard(parent, task, action) {
+  const item = interactive(parent, action, 'overview-item goal-card');
+  const dot = element(item, 'span', '', 'status-dot');
+  if (task.status === 'completed') dot.classList.add('done');
+  if (['pending','scheduled','paused','blocked'].includes(task.status) || task.needs_attention) dot.classList.add('waiting');
+  if (['failed','interrupted'].includes(task.status)) dot.classList.add('failed');
+  const content = element(item, 'span');
+  const head = element(content, 'span', '', 'goal-head');
+  const copy = element(head, 'span');
+  const title = element(copy, 'span', '', 'goal-title');
+  element(title, 'strong', task.title || '未命名工作');
+  element(title, 'span', states[task.status] || '状态待核实');
+  if (task.project_label) element(copy, 'span', `项目 · ${task.project_label}`, 'goal-project');
+  const grid = element(content, 'span', '', 'goal-grid');
+  for (const [label, value, muted] of [['当前阶段', taskStage(task)], ['下一步', taskNextStep(task)], ['阻塞情况', taskBlocker(task), true], ['结果', task.has_artifacts ? '已有结果可查看' : '尚未生成结果', !task.has_artifacts]]) {
+    const field = element(grid, 'span', '', `goal-field${muted ? ' muted' : ''}`);
+    element(field, 'small', label);
+    element(field, 'span', value);
+  }
+  if (task.updated_at) element(content, 'small', `最近更新 · ${shortTime(task.updated_at)}`);
+  return item;
+}
+async function readActivity(path) {
+  const response = await fetch('/activity'+path,{headers:{'X-Preview':key}});
+  if (!response.ok) throw Error();
+  return response.json();
+}
+function activityFingerprintOf(data) {
+  return JSON.stringify({
+    tasks: (data.tasks || []).map(item => [item.id, item.status, item.updated_at, item.has_artifacts]),
+    pending: (data.pending || []).map(item => [item.task_id, item.type, item.request_id, item.tool_record_id]),
+    watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.type, item.last_check?.created_at])
+  });
+}
+async function pollActivity() {
+  if (!live || busy || !stamp) return;
+  const previousStamp = stamp;
+  try {
+    const data = await readActivity('');
+    const completed = (data.tasks || []).filter(item=>item.status==='completed' && lastActivityTasks.some(old=>old.id===item.id && old.status!=='completed'));
+    lastActivityTasks = data.tasks || [];
+    await refreshNavigationSummary();
+    let unreadChanged = false;
+    try {
+      const settings = await fetch('/settings',{headers:{'X-Preview':key}});
+      if (settings.ok) {
+        const state = await settings.json();
+        const unread = Boolean(state.unread);
+        unreadChanged = unread !== proactiveUnread;
+        proactiveUnread = unread;
+      }
+    } catch { /* 主动消息状态失败时保留上一次可信状态 */ }
+    const fingerprint = activityFingerprintOf(data);
+    const pending = data.pending?.length || 0;
+    if (activityFingerprint !== null && fingerprint !== activityFingerprint) {
+      $('#notice').textContent = pending ? `有新的后台变化，其中 ${pending} 项需要你处理。` : '后台有新的状态变化，打开「当前工作」查看。';
+    }
+    if (completed.length && !busy) {
+      const notice = $('#notice');
+      notice.textContent = `${completed.length} 项工作已完成。`;
+      button(notice,'查看结果',()=>{ setArea('work'); if (area==='work') openTask(completed[0]); });
+    }
+    activityFingerprint = fingerprint;
+    if (livePendingCount !== pending || unreadChanged) {
+      livePendingCount = pending;
+      navigate();
+    }
+  } catch {
+    if (busy || previousStamp !== stamp) return;
+    try {
+      const check = await fetch('/chat',{headers:{'X-Preview':key},signal:AbortSignal.timeout(5000)});
+      if (check.ok || check.status === 409) return;
+    } catch { /* 两个独立读取均失败 */ }
+    if (!busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
+  }
+}
+async function activity(name) {
+  const list = element(panel,'section');
+  element(list,'p','正在核对记录…');
+  try {
+    const {tasks,pending,watches=[]} = await readActivity('');
+    lastActivityTasks = tasks || [];
+    if (!list.isConnected) return;
+    list.replaceChildren();
+    button(list,'刷新',()=>show(name));
+    if (name==='待我处理') {
+      if (!pending.length) stateCard(list,'现在没有需要你处理的事','新的授权、恢复或核对请求会出现在这里。');
+      for (const item of pending) {
+        const task = tasks.find(t=>t.id===item.task_id);
+        const card = element(list,'section','','detail-card approval');
+        element(card,'h3',task?.title || `任务 ${item.task_id}`);
+        element(card,'strong',item.missing || item.reason || '有一项工作需要你核对');
+        const request = item.tool ? `${item.tool}${item.query ? ` · 查询：${item.query}` : ''}${item.url ? ` · 地址：${item.url}` : ''}${item.need_content ? ' · 需要读取页面内容' : ''}` : item.side_effect ? '任务结果可能产生外部影响，请先核对记录。' : '';
+        if (request) element(card,'p',request);
+        approvalFacts(card, item);
+        const impact = item.type==='runtime_web_approval' ? '只允许这一次联网请求，决定不会扩大其他任务的权限。' :
+          item.type==='runtime_write_approval' ? '允许后可能覆盖已有文件，拒绝后会保留现有文件。' :
+          item.type==='runtime_confirmation' ? '任务会等待你的核对结果，不会自动重放工具。' :
+          item.otherwise ? `如果暂不处理：${item.otherwise}` : '';
+        if (impact) element(card,'small',impact);
+        const decision = element(card,'div','','button-row');
+        if (item.type==='runtime_web_approval' && item.request_id && (item.url || item.query) && !item.urls && !item.need_content) { button(decision,'允许这次',()=>decisionAction(item,{kind:'web',approved:true}),'primary'); button(decision,'拒绝',()=>decisionAction(item,{kind:'web',approved:false}),'secondary'); }
+        else if (item.type==='runtime_local_approval' && item.request_id && item.title) {
+          element(card,'p',item.title);
+          button(decision,'仅允许这次',()=>decisionAction(item,{kind:'local',approved:true}),'primary');
+          button(decision,'拒绝',()=>decisionAction(item,{kind:'local',approved:false}),'secondary');
+        } else if (item.type==='runtime_recovery') button(decision,'重新接管工作',()=>decisionAction(item,{kind:'recover'}),'secondary');
+        else if (item.type==='runtime_confirmation' && item.tool_record_id) { button(decision,'成功',()=>decisionAction(item,{kind:'confirmation',resolution:'succeeded'}),'primary'); button(decision,'失败',()=>decisionAction(item,{kind:'confirmation',resolution:'failed'}),'secondary'); }
+        else if (item.type==='runtime_write_approval' && item.tool_record_id) {
+          button(decision,'保留原文件',()=>decisionAction(item,{kind:'reject-write'}),'secondary');
+          button(decision,'核对覆盖内容',async()=>{
+            const response=await fetch(`/activity/${item.task_id}`,{headers:{'X-Preview':key}});
+            const detail=response.ok ? await response.json() : {};
+            const proposal=detail.pending_write_approval;
+            if (!proposal || proposal.tool_record_id!==item.tool_record_id) { $('#notice').textContent='覆盖内容已变化，请重新打开待我处理。'; return; }
+            element(card,'p',proposal.path); element(card,'pre',proposal.diff);
+            button(card,'确认覆盖这个文件',()=>decisionAction(item,{kind:'write'}),'secondary');
+          });
+        }
+        if (task) button(card,'查看任务',()=>detail(task));
+      }
+      if (pending.length) element(list,'p','提交时会再次核对工作状态和授权范围。');
+      return;
+    }
+    const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
+    if (name==='后台任务' && watches.length) {
+      element(list,'h3','项目跟进');
+      for (const watch of watches) watchCard(list, watch);
+    }
+    if (name==='工作总览') {
+      const filters = element(list,'div','','work-filters');
+      const work = element(list,'div','','overview-list');
+      const groups = [['全部',null],['进行中',['running']],['等待中',['pending','scheduled','awaiting_user','blocked','paused']],['已完成',['completed','succeeded']]];
+      function selectGroup(label, statuses) {
+        for (const choice of filters.children) choice.setAttribute('aria-pressed',String(choice.textContent===label));
+        work.replaceChildren();
+        const items = statuses ? tasks.filter(t=>statuses.includes(t.status)) : tasks;
+        if (!items.length) element(work,'p', tasks.length ? `没有符合「${label}」的工作。` : '当前还没有工作。可以直接在工作总会话里交代要求。','empty-note');
+        for (const task of items) goalCard(work,task,()=>detail(task));
+      }
+      for (const [label,statuses] of groups) button(filters,label,()=>selectGroup(label,statuses));
+      selectGroup('全部',null);
+      if (watches.length) element(list,'h3','项目跟进');
+      for (const watch of watches) watchCard(list,watch);
+      if (pending.length) button(list,`打开待我处理（${pending.length}）`,()=>show('待我处理'),'primary');
+      return;
+    }
+    if (name==='活动') {
+      element(list,'p','这里显示后台工作的当前状态和项目跟进，不会把模型内部思考展示出来。');
+      const activityList=element(list,'div','','overview-list');
+      const items=[...tasks].sort((a,b)=>a.id-b.id).reverse();
+      if (!items.length && !watches.length) stateCard(activityList,'暂时没有新的活动','后台任务或项目跟进有变化后，会显示在这里。');
+      for (const task of items) activityCard(activityList, task, ()=>detail(task));
+      for (const watch of watches) watchItem(activityList, watch);
+      return;
+    }
+    if (!rows.length && !(name==='后台任务' && watches.length)) {
+      stateCard(list, name==='产物' ? '还没有工作成果' : '这里还没有后台任务',
+        name==='产物' ? '任务完成并生成结果后，工作成果会保存在这里。' : '在输入框写下完整要求，再点「交给后台」即可单独执行。');
+    }
+    for (const task of rows) {
+      if (name === '产物') artifactListCard(list, task, ()=>detail(task));
+      else {
+        const card = button(list,'',()=>detail(task),'result-card');
+        element(card,'strong',task.title);
+        element(card,'span',states[task.status] || '状态待核实','meta');
+      }
+    }
+  } catch {
+    list.replaceChildren();
+    stateCard(list,'暂时无法读取任务','本地服务或连接可能暂时不可用，已有记录不会因此丢失。','重新读取',()=>show(name),'error');
+  }
+}
+async function detail(task) {
+  const back = opened;
+  panel.replaceChildren();
+  const header = element(panel,'header');
+  button(header,'‹ 返回列表',()=>show(back)).focus();
+  button(header,'关闭',()=>show(''));
+  element(panel,'h3',task.title);
+  const controls = element(panel,'div','','button-row');
+  if (task.status==='running') button(controls,'暂停',()=>lifecycle(task,'pause'),'secondary');
+  if (task.status==='paused') button(controls,'继续',()=>lifecycle(task,'resume'),'primary');
+  if (['running','paused','scheduled','pending'].includes(task.status)) button(controls,'停止任务',()=>lifecycle(task,'cancel'),'quiet-button');
+  if (['failed','interrupted'].includes(task.status)) button(controls,'重新执行',()=>lifecycle(task,'retry'),'primary');
+  const status = element(panel,'p','正在核对进度…');
+  status.setAttribute('role','status');
+  const body = element(panel,'section');
+  async function update() {
+    if (!body.isConnected) return;
+    try {
+      const data = await readActivity('/'+task.id);
+      if (!body.isConnected) return;
+      status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
+      body.replaceChildren();
+      const guidance = {
+        running: 'Outpost 正在处理这项工作，页面会保留当前进度。',
+        pending: '任务已经记录，等待开始执行。',
+        scheduled: '任务已经安排，等待到时间后开始执行。',
+        paused: '任务已暂停。确认材料和权限后，可以继续执行。',
+        blocked: '这项工作需要你处理一个阻塞事项，请先查看待我处理。',
+        completed: data.files.length ? '结果已经生成。先核对内容，再决定接受、反馈或继续修改。' : '任务已完成，正在整理可查看的结果。',
+        failed: '任务执行失败。先查看失败说明，再决定是否重新执行。',
+        interrupted: '任务执行中断。先查看已保留的进度，再决定是否继续。',
+        cancelled: '任务已取消，原始记录仍然保留。'
+      }[data.status];
+      if (guidance) {
+        const next = element(body,'section','','detail-card next-step');
+        element(next,'strong','下一步');
+        element(next,'p',guidance);
+      }
+      if (data.issue) {
+        const issue = element(body,'section','','detail-card');
+        element(issue,'strong',data.status==='completed'?'需要核对结果':'发生了需要处理的情况');
+        element(issue,'p',data.issue);
+        if (data.status==='completed') element(issue,'small','任务结果保留在产物和交付记录中，请以记录为准。');
+      }
+      const service = element(body,'details');
+      element(service,'summary','执行环境与权限');
+      element(service,'p',`${data.service?.name || '当前模型'}${data.service?.version && data.service.version !== data.service.name ? ` · ${data.service.version}` : ''}`);
+      const shared = data.sharing || {};
+      element(service,'small',shared.project_label ? `工作项目：${shared.project_label}` : '未绑定工作项目');
+      if (shared.references?.length) element(service,'p',`引用材料：${shared.references.length} 项`);
+      const perms = data.permissions || {};
+      if (perms.capabilities?.length) element(service,'small',`已授权能力：${perms.capabilities.join('、')}`);
+      else element(service,'small','本次没有额外工具授权');
+      if (data.activity?.length) {
+        const timeline = element(body,'details'); timeline.open = data.status==='running';
+        element(timeline,'summary','活动记录');
+        for (const event of data.activity) {
+          const row = element(timeline,'p','', 'activity-line');
+          element(row,'strong',event.title); element(row,'span',` · ${event.outcome}`);
+          element(row,'small',event.created_at || '');
+        }
+      }
+      const steps = element(body,'details');
+      steps.hidden = !data.steps.length;
+      steps.open = data.status==='running';
+      element(steps,'summary',`执行步骤（${data.steps.length}）`);
+      for (const step of data.steps) element(steps,'p',`${step.title || '执行任务'} · ${states[step.status] || '待核实'}`);
+      if (['running','scheduled','pending'].includes(data.status)) {
+        setTimeout(update,1800);
+        return;
+      }
+      if (!data.files.length) element(body,'p','暂时没有可预览的文字结果。');
+      for (const file of data.files.reverse()) {
+        const card = element(body,'section','','detail-card');
+        element(card,'strong',`${file.name} · 第 ${file.version} 版`);
+        const accepted=element(card,'p',file.accepted?'已接受':'未接受');
+        if (file.file_url) {
+          const fileActions = element(card,'div','','button-row artifact-file-actions');
+          const openFile = async (download=false) => {
+            const popup = download ? null : window.open('', '_blank');
+            try {
+              const response = await fetch(file.file_url + (download ? '?download=1' : ''), {
+                headers:{'X-Preview':key,'X-Session':stamp}
+              });
+              if (!response.ok) throw Error();
+              const objectUrl = URL.createObjectURL(await response.blob());
+              if (download) {
+                const link = document.createElement('a');
+                link.href = objectUrl; link.download = file.name || 'Outpost产物';
+                document.body.append(link); link.click(); link.remove();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+              } else if (popup) {
+                popup.location = objectUrl;
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+              } else {
+                const link = document.createElement('a');
+                link.href = objectUrl; link.target = '_blank'; link.rel = 'noopener'; link.click();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+              }
+            } catch {
+              if (popup) popup.close();
+              $('#notice').textContent = '文件暂时无法打开，请重新查看任务。';
+            }
+          };
+          if (!desktop) button(fileActions,'打开文件',()=>openFile(false),'secondary');
+          button(fileActions,desktop ? '另存为…' : '下载副本',()=>openFile(true),'quiet-button');
+          element(card,'small','文件通过本机受控入口打开，不会暴露原始路径。');
+        }
+        const delivery = element(card,'div','','delivery-state');
+        element(delivery,'strong','保存与发送');
+        if (!file.delivery?.some(item=>item.channel!=='local')) element(delivery,'small','暂无外发记录');
+        for (const item of file.delivery || []) {
+          const row = element(delivery,'div','','delivery-row');
+          element(row,'span',item.channel_text || item.channel || '渠道');
+          const state = element(row,'span',item.channel==='local' && item.status==='sent' ? '已保存' : item.status_text || '状态待核实');
+          if (item.status==='unknown' || item.status==='failed') state.classList.add('delivery-warning');
+          if (item.target && item.channel!=='local') element(row,'small',`接收方 · ${item.target}`);
+          if (item.location) {
+            const location = element(row,'details');
+            element(location,'summary','保存位置'); element(location,'small',item.location);
+          }
+        }
+        if (!file.accepted) {
+          const acceptAction = button(card,'接受这份结果',async()=>{
+            acceptAction.disabled = true;
+            const response=await fetch('/artifact-action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id})});
+            if (response.ok) { accepted.textContent='已接受'; acceptAction.remove(); }
+            else { accepted.textContent='接受状态待核实，请刷新'; acceptAction.disabled=false; }
+          },'secondary');
+        }
+
+        if (file.feedback?.length) {
+          const notes=element(card,'details');
+          element(notes,'summary',`查看 ${file.feedback.length} 条反馈`);
+          for (const note of file.feedback) { const item=element(notes,'p','', 'feedback-note'); element(item,'span',note.text || note.content || '已记录反馈'); if (note.created_at) element(item,'small',note.created_at); }
+        }
+        const preview = element(card,'div','','message-text');
+        const open = button(card,'查看正文',async()=>{
+          if (preview.textContent) {
+            preview.hidden = !preview.hidden;
+            open.textContent = preview.hidden ? '查看正文' : '收起正文';
+            return;
+          }
+          open.disabled = true;
+          try {
+            readReply(preview,(await readActivity(`/${task.id}/${file.id}`)).content || '正文为空');
+            open.textContent = '收起正文';
+          } catch {open.textContent='读取失败，重新读取'}
+          finally {open.disabled=false}
+        });
+        accepted.after(preview,open);
+        if (!file.file_url && file === data.files[0]) open.click();
+        artifactFeedback(card,task,file);
+      }
+      if (data.files.length) body.append(service,steps);
+    } catch {status.textContent='暂时无法核对进度。'}
+
+    button(body,'刷新进度',update);
+  }
+  update();
+}
+function delegate() {
+  if (busy || attachmentBusy || area !== 'daily') return;
+  if (hub.draft || hub.attachments?.length) {
+    $('#notice').textContent = '工作区还有草稿，请先处理它。'; return;
+  }
+  hub.draft = editor.value;
+  hub.attachments = attachments;
+  editor.value = ''; attachments = [];
+  setArea('work');
+  $('#notice').textContent = '已带入工作总会话，核对后再发送。';
+}
+if (live) {
+  $('#delegate').hidden = false;
+  $('#delegate').onclick = delegate;
+  sync().finally(async()=>{ window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
+  setInterval(pollActivity, 12000);
+}
+
+function artifactFeedback(card, task, file) {
+  const box = element(card,'div','','artifact-feedback');
+  const input = element(box,'textarea');
+  input.rows = 2;
+  input.placeholder = `对第 ${file.version} 版有什么修改意见？`;
+  input.setAttribute('aria-label','产物反馈');
+  const actions = element(box,'div','','button-row');
+  const record = button(actions,'提交反馈',()=>save(false));
+  const revise = button(actions,`基于第 ${file.version} 版修改`,()=>save(true),'secondary');
+  revise.hidden = !!file.file_url;
+  const options = element(box,'details');
+  element(options,'summary','想调整详略？');
+  const choices = ['先说结论，保留必要依据','展开说明，补充推导过程'];
+  let selected = false;
+  for (const choice of choices) button(options,choice,()=>{
+    if (input.value.trim() && !selected) { note.textContent='已保留你的文字。清空后可以改选其他做法。'; input.focus(); return; }
+    input.value=choice; selected=true; input.focus();
+  });
+  button(options,'都不是，我自己写',()=>{if (selected) input.value=''; selected=false; input.focus()});
+  input.oninput=()=>{selected=false};
+  const note=element(box,'p',file.file_url?'反馈只记录意见。':'反馈只记录意见。修改会保留原稿。','memory-note');
+  note.setAttribute('role','status');
+  async function save(edit) {
+    const text=input.value.trim();
+    if (!text) {note.textContent='先写下你的想法。'; input.focus(); return;}
+    if (input.disabled) return;
+    input.disabled=record.disabled=revise.disabled=true;
+    options.hidden=true;
+    note.textContent=edit?'正在提交修改要求…':'正在记录…';
+    try {
+      const payload={task_id:task.id,artifact_id:file.id,text};
+      if (!edit && selected) payload.choices=choices;
+      const response=await fetch(edit?'/artifact-revise':'/artifact-feedback',{
+        method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify(payload)});
+      if (!response.ok) throw Error();
+      const receipt=await response.json();
+      input.value=''; selected=false; options.open=false;
+      if (edit) note.textContent='已开始修改，原稿会保留。可在「当前工作」查看进度。';
+      else if (receipt.improvement?.route==='memory' && receipt.project_available)
+        note.textContent='已记录。多项工作有相同反馈时，可到长期记忆确认是否沿用。';
+      else if (receipt.improvement?.category==='investigate') note.textContent='已记录反复出现的问题，当前做法未变。';
+      else note.textContent='已记录在这份结果下，长期偏好保持不变。';
+    } catch {note.textContent='未能确认提交结果。请先重新查看任务，输入已保留。'}
+    finally {options.hidden=false; input.disabled=record.disabled=revise.disabled=false;}
+  }
+}
+
+function learningSummary(box, data) {
+  if (data.suggestions?.length) {
+    element(box,'h3','要沿用这些做法吗？');
+    for (const item of data.suggestions) {
+      const card=element(box,'section','','detail-card memory-card suggestion');
+      element(card,'small',item.project || '当前项目');
+      element(card,'strong',item.text);
+      const source=element(card,'details');
+      element(source,'summary',`来自 ${item.tasks.length} 项已接受的工作`);
+      for (const id of item.tasks) {
+        const task=lastActivityTasks.find(t=>t.id===id);
+        if (task) button(source,`#${id} · ${task.title}`,()=>openTask(task));
+        else element(source,'p',`任务 #${id}`);
+      }
+      element(card,'p','确认后只在这个项目使用。不会改变共享权限。','memory-note');
+      const actions=element(card,'div','','button-row');
+      button(actions,'仅此项目记住',()=>memoryAction(item.id,'confirm',card),'primary');
+      button(actions,'不采用',()=>memoryAction(item.id,'dismiss',card));
+    }
+  }
+  if (data.improvements?.length) {
+    const timeline=element(box,'details','','improvements');
+    element(timeline,'summary','最近的改进');
+    for (const item of data.improvements) {
+      const row=element(timeline,'p');element(row,'strong',item.label);element(row,'span',item.message);
+    }
+  }
+}
+
+const memoryKinds = {
+  user: '用户信息', feedback: '反馈偏好', project: '项目决定', reference: '参考信息',
+  preference: '稳定偏好', project_fact: '项目事实', temporary_constraint: '临时约束'
+};
+function memoryScope(scope) {
+  if (!scope) return '范围待核实';
+  return scope === 'global' ? '全局使用' : '限定范围';
+}
+function memoryExpiry(value) {
+  return value ? shortTime(value) : '长期有效';
+}
+async function memoryPage() {
+  const box=element(panel,'section'); element(box,'p','正在读取已确认的记忆…');
+  try {
+    const response=await fetch('/memory',{headers:{'X-Preview':key}}); if(!response.ok) throw Error();
+    const data=await response.json(); box.replaceChildren();
+    learningSummary(box,data);
+    element(box,'h3','已记住的内容');
+    if(!data.items.length) stateCard(box,'还没有已确认的长期记忆','当你明确确认一项长期信息后，它会出现在这里。');
+    for (const item of data.items) {
+      const card=element(box,'section','','detail-card memory-card');
+      element(card,'strong',item.text);
+      const status=element(card,'div','','memory-status');
+      element(status,'span',item.status==='confirmed'?'已确认':'状态待核实');
+      if(item.tasks?.length) element(status,'span',`来自任务 #${item.tasks.join('、#')}`);
+      element(status,'span',memoryKinds[item.kind] || item.kind || '类型待核实');
+      const facts=element(card,'div','','memory-facts');
+      for (const [label,value] of [['适用范围',item.project || memoryScope(item.scope)],['记录时间',item.created_at && shortTime(item.created_at)],['最近修改',item.updated_at && shortTime(item.updated_at)],['有效期',memoryExpiry(item.expires_at)]]) {
+        if (!value) continue;
+        const fact=element(facts,'div','','memory-fact'); element(fact,'small',label); element(fact,'span',value);
+      }
+      element(card,'p','修改会产生新的确认版本，历史会话和任务证据仍会保留。','memory-note');
+      const editor=element(card,'div','','memory-editor'); editor.hidden=true;
+      const input=element(editor,'input'); input.value=item.text; input.setAttribute('aria-label','修改记忆内容');
+      button(editor,'保存修改',()=>memoryAction(item.id,'correct',card,{...item,text:input.value,expires_at:item.expires_at || null}),'primary');
+      button(editor,'取消',()=>editor.hidden=true,'quiet-button');
+      const actions=element(card,'div','','button-row');
+      button(actions,'修改',()=>{editor.hidden=false;input.focus();input.select()},'secondary');
+      button(actions,'暂停使用',()=>memoryAction(item.id,'disable',card),'secondary');
+      button(actions,'删除',()=>memoryAction(item.id,'delete',card),'quiet-button');
+    }
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取长期记忆','本地服务或连接可能暂时不可用，原有记忆不会因此被删除。','重新读取',()=>show('长期记忆'),'error');
+  }
+}
+async function memoryAction(id,operation,card,extra={}) {
+  if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
+  if (card.getAttribute('aria-busy')==='true') return;
+  card.setAttribute('aria-busy','true');
+  try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation,...extra})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
+  catch {card.removeAttribute('aria-busy');element(card,'p','这条记录可能已变化，请重新打开长期记忆核对。').setAttribute('role','alert')}
+}
+
+async function decisionAction(item, extra) {
+  const buttons=panel.querySelectorAll('button'); buttons.forEach(b=>b.disabled=true);
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({...extra,task_id:item.task_id,request_id:item.request_id,tool_record_id:item.tool_record_id})}); if(!r.ok) throw Error(); $('#notice').textContent='已提交，正在重新核对状态。'; show('待我处理'); }
+  catch { $('#notice').textContent='这项处理状态待核实，请重新打开「待我处理」。'; buttons.forEach(b=>b.disabled=false); }
+}
+
+async function lifecycle(task,kind) {
+  const text=kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
+  if (!confirm(text)) return;
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('工作总览'); }
+  catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
+}
+
+async function settingsPage() {
+  const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
+  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
+    element(box,'p','主动提醒只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
+    const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
+    element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
+    const actions=element(status,'div','','button-row');
+    button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(state.enabled?'off':'on'),'secondary');
+    button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(state.paused?'resume':'pause'),'quiet-button');
+    const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
+    element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
+    element(schedule,'small',state.paused ? '暂停期间不会自动检查或发送提醒' : state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
+    element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
+    if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
+    element(box,'p',state.unread?'有未读主动消息，请打开「主动消息」查看。':'目前没有未读主动消息。');
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取提醒设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('提醒设置'),'error');
+  }
+}
+async function settingsAction(operation) {
+  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('提醒设置'); }
+  catch {$('#notice').textContent='提醒设置状态待核实，请重新打开设置。'}
+}
+
+async function proactivePage() {
+  const box=element(panel,'section'); element(box,'p','正在读取主动消息…');
+  try {
+    const r=await fetch('/proactive',{headers:{'X-Preview':key}}); if(!r.ok) throw Error();
+    const data=await r.json(); box.replaceChildren();
+    const state=data.session || {}; const messages=data.messages || [];
+    const summary=element(box,'section','','detail-card proactive-summary');
+    element(summary,'span','','status-dot'+(state.unread?' unread':''));
+    const summaryCopy=element(summary,'span');
+    element(summaryCopy,'strong',state.unread?'有一条新的主动提醒':'主动提醒记录');
+    element(summaryCopy,'small',state.unread?'先阅读内容，再决定是否回复。':'这里保留后台主动联系你的记录。');
+    if (!messages.length) element(box,'p','暂无主动消息。');
+    for (const message of messages) {
+      const role=message.role==='assistant'?'assistant':'user';
+      const card=element(box,'article', '', `detail-card proactive-message ${role}`);
+      const meta=element(card,'div','','message-meta');
+      element(meta,'strong',role==='assistant'?'Outpost · 主动提醒':'你');
+      if (message.created_at) element(meta,'small',shortTime(message.created_at));
+      element(card,'p',message.content);
+    }
+    const last=messages.at(-1);
+    if (state.unread && last && state.id) button(box,'标记为已读',async()=>{
+      const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})});
+      if(x.ok){livePendingCount=0;proactiveUnread=false;navigate();show('主动消息')} else $('#notice').textContent='已读状态待核实，请重新打开主动消息。';
+    },'primary');
+    if (state.id) {
+      const composer=element(box,'div','','proactive-reply');
+      const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复这条主动提醒…'; input.setAttribute('aria-label','回复主动消息');
+      button(composer,'发送回复',async()=>{ const prompt=input.value.trim(); if(!prompt){input.focus();return} const send=await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})}); if(send.ok){input.value='';show('主动消息')} else {element(composer,'small','回复状态待核实，请重新读取。')} },'primary');
+    }
+  } catch {
+    box.replaceChildren();
+    stateCard(box,'暂时无法读取主动消息','本地服务或连接可能暂时不可用，稍后可以重新读取。','重新读取',()=>show('主动消息'),'error');
+  }
+}

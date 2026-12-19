@@ -1,6 +1,7 @@
 """Run one terminal session with its own local service lifetime."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,27 +9,26 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from tempfile import mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
-from ...config import settings
 from .terminal import print_terminal_block
 
 
-PORT = settings().port
+PORT = 8765
 
 
-def wait_for_runtime(service, state, port, host='127.0.0.1'):
+def wait_for_runtime(service, state, port):
     fetch = build_opener(ProxyHandler({})).open
-    deadline = monotonic() + settings().startup_timeout_seconds
+    deadline = monotonic() + 20
     while monotonic() < deadline and service.poll() is None:
         try:
             token = (state / 'api.token').read_text()
-            connect_host = '127.0.0.1' if host in {'0.0.0.0', '::'} else host
-            request = Request(f'http://{connect_host}:{port}/runtime/doctor',
+            request = Request(f'http://127.0.0.1:{port}/runtime/doctor',
                               headers={'Authorization': f'Bearer {token}'})
             with fetch(request, timeout=0.5) as response:
                 if not json.load(response)['confirmed']['runtime_enabled']:
@@ -56,17 +56,27 @@ def stop_service(service):
 def main(root, argv=(), *, development=False):
     parser = argparse.ArgumentParser(prog='outpost-dev' if development else 'outpost', allow_abbrev=False, description='启动 Outpost 对话和本地服务')
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
+    parser.add_argument('--desktop', action='store_true', help='启动 Outpost 桌面应用')
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
+        parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    deployment = settings()
+    if args.desktop:
+        identity = 'org.outpost.' + ('Development' if development else 'Desktop')
+        identity += '.r' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+        try:
+            wake = subprocess.run(['gapplication', 'launch', identity], capture_output=True, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            sys.exit('无法连接 Linux 桌面会话，请检查图形环境和 gapplication。')
+        if wake.returncode == 0:
+            print('已唤醒 Outpost。')
+            return
     launch_directory = Path.cwd()
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
     if args.continue_latest:
         chat_options.append('--continue')
-    # 保留测试/嵌入调用可覆盖 launcher.PORT；默认值来自 .env。
     port = PORT
     run = None
     if development:
@@ -86,8 +96,8 @@ def main(root, argv=(), *, development=False):
         os.chdir(run / 'workspace')
         port = 0
     else:
-        state = deployment.path(deployment.state_dir, root)
-        inbox = deployment.path(deployment.inbox_dir, root)
+        state = root / '.personal-ai'
+        inbox = root / 'inbox'
     inbox.mkdir(exist_ok=True)
     service = None
     lifetime_read, lifetime_write = os.pipe()
@@ -101,7 +111,7 @@ def main(root, argv=(), *, development=False):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                listener.bind((deployment.host, port))
+                listener.bind(('127.0.0.1', port))
                 listener.listen()
             except OSError as error:
                 sys.exit(f'无法绑定本地端口 {port}（{error.strerror}）。')
@@ -123,6 +133,8 @@ def main(root, argv=(), *, development=False):
                     print(banner, flush=True)
             else:
                 service_flags = ['--persona-file', str(root / 'persona.json')]
+            if args.desktop:
+                service_flags.extend(('--desktop-ui-url-file', str(state / 'desktop-url')))
             model_config = root / 'models.json'
             if model_config.exists() or model_config.is_symlink():
                 service_flags.extend(('--model-config', str(model_config)))
@@ -133,7 +145,43 @@ def main(root, argv=(), *, development=False):
                  '--inbox', str(inbox), *service_flags, '--launcher-fds', str(fd), str(lifetime_read)],
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )
-        wait_for_runtime(service, state, port, deployment.host)
+        wait_for_runtime(service, state, port)
+        if args.desktop or (development and args.preview):
+            from .preview import preview_server
+            server, url = preview_server(root / 'frontend' / 'prototypes', state, port, mode='development' if development else 'daily', desktop=args.desktop)
+            if not args.desktop:
+                with server:
+                    print(f'在本机浏览器打开以下临时链接（请勿分享），按 Ctrl+C 退出：\n{url}', flush=True)
+                    server.serve_forever()
+                return
+            desktop_url_file = state / 'desktop-url'
+            desktop_url_file.write_text(identity, encoding='utf-8')
+            preview_thread = threading.Thread(target=server.serve_forever, name='outpost-preview', daemon=True)
+            preview_thread.start()
+            try:
+                host = Path(__file__).resolve().with_name('linux_window.py')
+                icon = root / 'frontend' / 'prototypes' / 'outpost.svg'
+                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state), str(icon)],
+                                      stdin=subprocess.PIPE, start_new_session=True) as window:
+                    try:
+                        window.stdin.write((url + '\n').encode())
+                        window.stdin.flush()
+                        print('关闭窗口后继续后台工作。再次启动可唤醒，Ctrl+Q 完全退出。', flush=True)
+                        if window.wait():
+                            sys.exit('桌面窗口启动失败，请检查 GTK 3 和 WebKitGTK 4.0。')
+                    finally:
+                        if window.poll() is None:
+                            window.terminate()
+                            try:
+                                window.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                window.kill()
+            finally:
+                server.shutdown()
+                server.server_close()
+                preview_thread.join(timeout=5)
+                desktop_url_file.unlink(missing_ok=True)
+            return
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:
         print()

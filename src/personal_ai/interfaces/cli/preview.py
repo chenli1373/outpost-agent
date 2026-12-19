@@ -1,0 +1,546 @@
+"""Development-only loopback bridge. Never expose the Runtime credential to the page."""
+import base64
+import binascii
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+from datetime import datetime, timezone
+import re
+from secrets import token_urlsafe, compare_digest
+from urllib.request import build_opener, ProxyHandler, Request
+from urllib.parse import quote, urlsplit
+import mimetypes
+from urllib.error import HTTPError
+from threading import Lock
+
+
+def preview_server(directory, state, port, *, mode='development', desktop=False):
+    key = token_urlsafe(32)
+    runtime = f'http://127.0.0.1:{port}'
+    lock = Lock()
+
+    def call(path, method='GET', body=None):
+        request = Request(runtime + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'Authorization': 'Bearer ' + (state / 'api.token').read_text(),
+                                   'Content-Type': 'application/json'})
+        with build_opener(ProxyHandler({})).open(request, timeout=100) as response:
+            return json.load(response)
+
+    def owner():
+        return call('/daily-chat/work-link')['work_link']['owner']
+
+    def memory_expiry(value):
+        if value is None or value == '':
+            return None
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value, timezone.utc).isoformat().replace('+00:00', 'Z')
+        return value
+
+    def project_label(value):
+        if not value:
+            return None
+        clean = str(value).rstrip('/\\')
+        return clean.rsplit('/', 1)[-1].rsplit('\\', 1)[-1] or clean
+
+    def needs_user_attention(row):
+        return row.get('pending_action') in {'confirm_tool', 'approve_write', 'authorize_tool', 'recover'} or bool(row.get('recovery_block_message'))
+
+    def delivery_label(row):
+        if row['channel'] == 'local' and row['status'] == 'sent':
+            return '已保存到本机'
+        return row['channel_text'] + ' · ' + row['status_text']
+
+    def activity(path):
+        tasks = call('/runtime/tasks')
+        if path == '/activity':
+            try:
+                watches = call('/runtime/project-watches')
+            except HTTPError as error:
+                if error.code not in (404, 405):
+                    raise
+                watches = []
+            except KeyError:
+                watches = []
+            pending_fields = ('task_id','type','missing','request_id','tool_record_id','tool','url','urls','query',
+                              'need_content','side_effect','otherwise','reason','scope','capability',
+                              'capabilities','expires_at','artifact_id','channel','state','title')
+            pending = call('/runtime/todo')
+            for row in pending:
+                if row.get('type') == 'runtime_web_approval' and not row.get('tool'):
+                    detail = call(f"/runtime/tasks/{int(row['task_id'])}").get('pending_web_approval')
+                    if detail and detail['id'] == row.get('request_id'):
+                        row.update({k: detail[k] for k in ('tool','query','url','urls','need_content') if k in detail})
+            return {'tasks': [{
+                        'id': row.get('id'),
+                        'title': row.get('title'),
+                        'status': row.get('status'),
+                        'created_at': row.get('created_at'),
+                        'updated_at': row.get('updated_at'),
+                        'project_label': project_label(row.get('project_directory')),
+                        'has_artifacts': row.get('has_artifacts'),
+                        'needs_attention': needs_user_attention(row),
+                        'recovery_message': row.get('recovery_block_message'),
+                    } for row in tasks],
+                    'pending': [{k: row.get(k) for k in pending_fields if k in row}
+                                for row in pending],
+                    'watches': watches}
+        _, _, number, *version = path.split('/')
+        if not any(row['id'] == int(number) for row in tasks):
+            return None
+        base = '/runtime/tasks/' + number
+        task = call(base)
+        files = []
+        for item in task['artifacts']:
+            if item['kind'] not in ('runtime_response', 'runtime_file'):
+                continue
+            if version and str(item['id']) == version[0]:
+                return {'content': call(base + '/artifacts/' + version[0])['content']}
+            location = item.get('file_path') if item['kind'] == 'runtime_file' else None
+            feedback = call(base + '/artifacts/' + str(item['id']) + '/feedback')
+            files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
+                              file_url=(f'/artifact-file/{number}/{item["id"]}' if location else None),
+                              version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
+                              feedback=feedback.get('notes', feedback.get('items', [])) if isinstance(feedback, dict) else [],
+                              delivery=[dict({'channel': d.get('channel'), 'channel_text': d.get('channel_text'),
+                                                  'status': d.get('status'), 'status_text': d.get('status_text'),
+                                                  'target': d.get('target')}, **(
+                                                  {'location': d.get('artifact_location')}
+                                                  if d.get('channel') == 'local' and d.get('artifact_location')
+                                                  and d.get('artifact_location') != 'runtime-message' else {}))
+                                        for d in task['delivery_summary'] if d['artifact_id'] == item['id']]))
+        if version:
+            return None
+        model = task.get('model_selection') or {}
+        return dict(status=task['status'], files=files, tokens=task.get('usage', {}).get('reported_tokens'),
+                    steps=[{'title': row.get('title'), 'status': row.get('status')} for row in task['steps']],
+                    pending_write_approval=task.get('pending_write_approval'),
+                    activity=task.get('activity', []),
+                    service={'name': model.get('model') or model.get('alias') or '当前模型',
+                             'version': model.get('model') or model.get('alias')},
+                    sharing={'project_label': project_label(task.get('project_directory')),
+                             'shared_inputs': bool(task.get('shared_inputs')),
+                             'references': task.get('references', []) if isinstance(task.get('references'), list) else []},
+                    permissions={'state': (task.get('permission') or {}).get('state'),
+                                 'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))},
+                    issue=task.get('document_error') or task.get('recovery_block_message') or
+                          ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
+
+    class Preview(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, body, mime='application/json', status=200):
+            self.send_response(status)
+            self.send_header('Content-Type', mime + '; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_artifact_file(self, path, *, name, download):
+            try:
+                size = path.stat().st_size
+                if not path.is_file() or size > 128 * 1024 * 1024:
+                    return self.send_error(404)
+                content = path.read_bytes()
+            except (OSError, ValueError):
+                return self.send_error(404)
+            mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+            disposition = 'attachment' if download else 'inline'
+            clean_name = name.replace('\\', '_').replace('"', '_').replace('\r', '_').replace('\n', '_')
+            suffix = Path(clean_name).suffix
+            safe_name = ''.join(character for character in clean_name if ord(character) < 128) or ('artifact' + suffix)
+            encoded_name = quote(clean_name, safe='')
+            self.send_response(200)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Disposition', f'{disposition}; filename="{safe_name}"; filename*=UTF-8\'\'{encoded_name}')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_GET(self):
+            if self.headers.get('Host') != host:
+                return self.send_error(403)
+            if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            if self.path.startswith('/artifact-file/'):
+                if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                    return self.send_error(403)
+                parsed = urlsplit(self.path)
+                match = re.fullmatch(r'/artifact-file/([1-9][0-9]{0,18})/([1-9][0-9]{0,18})', parsed.path)
+                if not match:
+                    return self.send_error(404)
+                try:
+                    task_id, artifact_id = (int(value) for value in match.groups())
+                    task = call(f'/runtime/tasks/{task_id}')
+                    item = next((row for row in task.get('artifacts', [])
+                                 if row.get('id') == artifact_id and row.get('kind') == 'runtime_file'), None)
+                    location = item.get('file_path') if item else None
+                    if not location:
+                        return self.send_error(404)
+                    path = Path(location).resolve(strict=True)
+                    if not path.is_file():
+                        return self.send_error(404)
+                    return self.send_artifact_file(path, name=path.name, download=parsed.query == 'download=1')
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.send_error(404)
+            if self.path == '/':
+                self.reply((directory / 'index.html').read_bytes().replace(
+                    b'<html ', f'<html data-live="true" data-mode="{mode}" data-desktop="{str(desktop).lower()}" '.encode(), 1), 'text/html')
+            elif self.path == '/workspace.js':
+                self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
+            elif self.path == '/settings':
+                self.chat(None)
+            elif self.path == '/proactive':
+                self.chat(None)
+            elif self.path == '/memory':
+                self.chat(None)
+            elif self.path == '/daily-chat/handoffs':
+                try:
+                    self.reply(json.dumps(call('/daily-chat/handoffs')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{"items":[]}', status=502)
+            elif re.fullmatch(r'/daily-chat/handoffs(?:/[1-9][0-9]*)?', self.path):
+                try:
+                    self.reply(json.dumps(call(self.path)).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{"items":[]}', status=502)
+            elif self.path == '/navigation-summary':
+                try:
+                    self.reply(json.dumps(call('/navigation-summary')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{}', status=502)
+            elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
+                self.chat(None)
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            allowed = ('/runtime/work-hub/dialogue', '/runtime/work-hub/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
+                       '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
+                       '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs')
+            handoff_match = re.fullmatch(r'/daily-chat/handoffs/([1-9][0-9]*)(/link)?', self.path)
+            start = re.fullmatch(r'/runtime/work-hub/[1-9][0-9]{0,18}/start', self.path)
+            if ((self.path not in allowed and not handoff_match and not start)
+                    or self.headers.get('Host') != host
+                    or self.headers.get('Origin') != 'http://' + host):
+                return self.send_error(403)
+            if self.path.startswith('/runtime/work-hub/'):
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        return self.send_error(400)
+                    self.chat(payload)
+                except ValueError:
+                    return self.send_error(400)
+                return
+            if self.path == '/daily-chat/handoffs' or handoff_match:
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    if handoff_match:
+                        handoff_id, suffix = handoff_match.groups()
+                        path = f'/daily-chat/handoffs/{handoff_id}' + ('/link' if suffix else '')
+                    else:
+                        path = '/daily-chat/handoffs'
+                    result = call(path, 'POST', payload)
+                except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode(), status=200 if handoff_match else 201)
+            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read',
+                             '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
+                self.chat(None)
+                return
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 90 * 1024 * 1024 if self.path == '/clipboard-file' else 65536):
+                    return self.send_error(413)
+                raw = self.rfile.read(size)
+                if self.path == '/clipboard-image':
+                    self.store_clipboard_image(raw)
+                    return
+                if self.path == '/clipboard-file':
+                    self.store_clipboard_file(raw)
+                    return
+                if self.headers.get('Content-Type', '').split(';', 1)[0].lower() == 'application/json':
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict) or not str(payload.get('prompt', '')).strip():
+                        return self.send_error(400)
+                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', []), 'references': payload.get('references', [])})
+                else:
+                    prompt = raw.decode().strip()
+                    if not prompt:
+                        return self.send_error(400)
+                    self.chat(prompt)
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                return self.send_error(400)
+
+        def store_clipboard_file(self, raw):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            try:
+                payload = json.loads(raw)
+                name = Path(str(payload.get('name', ''))).name
+                mime = str(payload.get('mime_type') or 'application/octet-stream')
+                encoded = payload.get('data')
+                if not name or name in {'.', '..', '.env', '.git-credentials', '.netrc'} or name.startswith('.env.') or not isinstance(encoded, str):
+                    raise ValueError
+                data = base64.b64decode(encoded, validate=True)
+                if not 1 <= len(data) <= 64 * 1024 * 1024:
+                    raise ValueError
+                directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
+                directory.chmod(0o700)
+                path = directory / name
+                path.write_bytes(data)
+                path.chmod(0o600)
+                self.reply(json.dumps({'path': str(path), 'name': name, 'mime_type': mime}).encode())
+            except (OSError, ValueError, KeyError, binascii.Error, json.JSONDecodeError):
+                self.send_error(400, '文件格式或内容无效')
+
+        def store_clipboard_image(self, raw):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            try:
+                payload = json.loads(raw)
+                mime = payload.get('mime_type')
+                encoded = payload.get('data')
+                if mime not in {'image/png', 'image/jpeg', 'image/webp', 'image/bmp'} or not isinstance(encoded, str):
+                    raise ValueError
+                data = base64.b64decode(encoded, validate=True)
+                if not 1 <= len(data) <= 10 * 1024 * 1024:
+                    raise ValueError
+                signatures = {'image/png': data.startswith(b'\x89PNG\r\n\x1a\n'),
+                              'image/jpeg': data.startswith(b'\xff\xd8\xff'),
+                              'image/webp': len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP',
+                              'image/bmp': data.startswith(b'BM')}
+                if not signatures[mime]:
+                    raise ValueError
+                directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
+                directory.chmod(0o700)
+                suffix = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/bmp': '.bmp'}[mime]
+                path = directory / ('image' + suffix)
+                path.write_bytes(data)
+                path.chmod(0o600)
+                self.reply(json.dumps({'path': str(path), 'mime_type': mime}).encode())
+            except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
+                self.send_error(400, '图片格式或内容无效')
+
+        @staticmethod
+        def upstream_error(error):
+            try:
+                raw = error.read(4096).decode('utf-8', errors='replace')
+                body = json.loads(raw) if raw else {}
+                detail = body.get('detail') if isinstance(body, dict) else None
+                if isinstance(detail, str) and detail.strip():
+                    return detail.strip()[:500]
+            except (OSError, ValueError, TypeError):
+                pass
+            return f'本机服务返回 HTTP {error.code}'
+
+        def chat(self, data):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            if self.path == '/proactive':
+                try:
+                    state = call('/proactive-chat/session')
+                    session_id = state.get('id')
+                    messages = call(f'/proactive-chat/session/{session_id}')['messages'] if session_id else []
+                    return self.reply(json.dumps({'session': state, 'messages': [
+                        {'id': m['id'], 'role': m['role'], 'content': m['content'], 'created_at': m.get('created_at')}
+                        for m in messages if m.get('role') in ('user', 'assistant')] }).encode())
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+            if self.path == '/settings':
+                try:
+                    result = call('/proactive-chat')
+                    session = call('/proactive-chat/session')
+                    result = {'enabled': bool(result.get('enabled')), 'paused': bool(result.get('paused')),
+                              'pause_reason': result.get('pause_reason'), 'min_hours': result.get('min_hours'),
+                              'max_hours': result.get('max_hours'), 'next_due_at': result.get('next_due_at'),
+                              'generation_status': result.get('generation_status'),
+                              'unread': bool(session.get('unread'))}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/memory':
+                try:
+                    result = call('/memories?status=confirmed')
+                    learning = call('/learning/preferences')
+                    result = {'suggestions': learning.get('items', []), 'improvements': learning.get('improvements', []),
+                              'items': [{'id': item['id'], 'project': item.get('project'), 'tasks': item.get('tasks', []), 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
+                                         'scope': item['scope'], 'status': item['status'],
+                                         'created_at': item.get('created_at') or memory_expiry(item.get('recorded_at')),
+                                         'updated_at': item.get('updated_at'),
+                                         'expires_at': memory_expiry(item.get('expires_at'))}
+                                        for item in result.get('items', [])]}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/artifact-revise':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    path = f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/revise"
+                    result = call(path, 'POST', {'text': body['text']})
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode(), status=202)
+            if self.path == '/artifact-feedback':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/feedback", 'POST', {'text': body['text'], **({'choices': body['choices']} if 'choices' in body else {})})
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/artifact-action':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/runtime/tasks/{int(body['task_id'])}/artifacts/{int(body['artifact_id'])}/accept", 'POST')
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/proactive-send':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/proactive-chat/session/{int(body['session_id'])}", 'POST', {'prompt': body['prompt']})
+                    result = {'message_id': result.get('message_id'), 'messages': [
+                        {'id': m['id'], 'role': m['role'], 'content': m['content'], 'created_at': m.get('created_at')}
+                        for m in result.get('messages', []) if m.get('role') in ('user', 'assistant')]}
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/proactive-read':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f"/proactive-chat/session/{int(body['session_id'])}/read/{int(body['through'])}", 'PUT')
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path == '/settings/action':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    operation = body['operation']
+                    if operation == 'on': payload = {'enabled': True}
+                    elif operation == 'off': payload = {'enabled': False}
+                    elif operation == 'pause': payload = {'paused': True}
+                    elif operation == 'resume': payload = {'paused': False}
+                    else: return self.send_error(400)
+                    result = call('/proactive-chat', 'PUT', payload)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path in ('/memory/action', '/decision'):
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    if self.path == '/memory/action':
+                        memory_id = int(body['id']); operation = body['operation']
+                        routes = {'confirm': ('/memories/%d/confirm' % memory_id, 'POST'),
+                                  'dismiss': ('/memories/%d/dismiss' % memory_id, 'POST'),
+                                  'disable': ('/memories/%d/disable' % memory_id, 'POST'),
+                                  'delete': ('/memories/%d/delete' % memory_id, 'POST')}
+                        if operation == 'correct':
+                            result = call('/memories/%d' % memory_id, 'PUT', {
+                                'key': body['key'], 'text': body['text'], 'scope': body['scope'], 'kind': body['kind'],
+                                'expires_at': body.get('expires_at')})
+                        else:
+                            if operation not in routes: return self.send_error(400)
+                            result = call(routes[operation][0], 'POST', {})
+                    else:
+                        task_id = int(body['task_id']); kind = body['kind']
+                        if kind in ('web', 'local'):
+                            if type(body.get('approved')) is not bool:
+                                return self.send_error(400)
+                            path = f'/runtime/tasks/{task_id}/{kind}-approval'
+                            payload = {'request_id': body['request_id'], 'approved': body['approved'], 'once': True}
+                        elif kind == 'confirmation':
+                            path = f'/runtime/tasks/{task_id}/resolve'
+                            payload = {'resolution': body['resolution'], 'tool_record_id': body['tool_record_id']}
+                        elif kind in ('write', 'reject-write'):
+                            action = 'approve-write' if kind == 'write' else 'reject-write'
+                            path = f'/runtime/tasks/{task_id}/{action}/{int(body["tool_record_id"])}'
+                            payload = None
+                        elif kind in ('pause', 'resume', 'cancel', 'retry', 'recover'):
+                            path = f'/runtime/tasks/{task_id}/{kind}'
+                            payload = None
+                        else: return self.send_error(400)
+                        result = call(path, 'POST', payload)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+                return self.reply(json.dumps(result).encode())
+            if self.path.startswith('/activity'):
+                try:
+                    result = activity(self.path)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+                return self.reply(json.dumps(result).encode(), status=200 if result else 404)
+            if not lock.acquire(blocking=False):
+                return self.reply(b'{}', status=409)
+            try:
+                if data is not None:
+                    if self.path.startswith('/runtime/work-hub/'):
+                        result = call(self.path, 'POST', data)
+                        if self.path.endswith('/start'):
+                            result = {'task_id': result['task_id']}
+                        return self.reply(json.dumps(result).encode())
+                    active = owner()
+                    last = call('/daily-chat?limit=1')['messages']
+                    if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
+                        return self.reply(b'{}', status=409)
+                    prompt = data.get('prompt') if isinstance(data, dict) else data
+                    images = data.get('images', []) if isinstance(data, dict) else []
+                    if self.path == '/task':
+                        task_payload = dict(prompt=prompt, mode='background', from_work_hub=True,
+                                            tool_call_limit=0, notify_completion=False)
+                        if isinstance(data, dict):
+                            task_payload['images'] = data.get('images', [])
+                            task_payload['references'] = data.get('references', [])
+                            if task_payload['images'] or task_payload['references']:
+                                task_payload['tool_call_limit'] = 8
+                        result = call('/runtime/tasks', 'POST', task_payload)
+                        return self.reply(json.dumps({'id': result['task_id']}).encode(), status=202)
+                    if self.path == '/switch':
+                        if prompt == 'new':
+                            change = {'action': 'new'}
+                        elif prompt.isascii() and prompt.isdecimal() and 0 < int(prompt) < 2**63:
+                            change = {'action': 'open', 'session_id': int(prompt)}
+                        else:
+                            return self.send_error(400)
+                        call('/daily-chat/session', 'PUT', change)
+                        data = None
+                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', [])}
+                           if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
+                result = call('/daily-chat', 'POST', request) if request else call('/daily-chat')
+                messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
+                             **({'image_count': m['image_count']} if m.get('image_count') else {})}
+                            for m in result['messages'] if m['role'] in ('user', 'assistant')]
+                rows = call('/runtime/sessions?picker=true&include_daily_chat=true')
+                sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
+                            for row in rows if str(row['session_id']).startswith('daily-chat:')]
+                payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
+                               sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
+                               model=result.get('model_alias') or (result.get('session_model') or {}).get('model'))
+            except HTTPError as error:
+                status = error.code if 400 <= error.code <= 599 else 502
+                return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=status)
+            except (OSError, KeyError, TypeError, ValueError):
+                return self.reply(json.dumps({'error': '暂时无法读取本机服务结果'}, ensure_ascii=False).encode(), status=502)
+            finally:
+                lock.release()
+            self.reply(json.dumps(payload).encode())
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Preview)
+    host = f'127.0.0.1:{server.server_port}'
+    return server, f'http://{host}/#{key}'

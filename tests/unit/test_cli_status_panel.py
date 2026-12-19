@@ -4,8 +4,17 @@ from os import terminal_size
 import pytest
 from rich.cells import cell_len
 
-from personal_ai.interfaces.cli.status_panel import _draw, show_status_panel
+from personal_ai.interfaces.cli.status_panel import _draw, show_status_panel, _state_style
 from personal_ai.interfaces.cli.terminal import Composer
+
+
+def test_status_values_use_semantic_colors():
+    assert _state_style('已完成') == 'cli.status.success'
+    assert _state_style('运行中 · 第 2 步') == 'cli.status.active'
+    assert _state_style('等待用户确认') == 'cli.status.waiting'
+    assert _state_style('结果待核实') == 'cli.status.waiting'
+    assert _state_style('失败 · 网络不可用') == 'cli.status.failure'
+    assert _state_style('文件大小 2 MB') == 'dim'
 
 
 def test_panel_keeps_tab_state_and_opens_selected_task(monkeypatch):
@@ -86,7 +95,7 @@ def test_storage_tab_from_overview(monkeypatch):
     from personal_ai.interfaces.cli.memory import storage_fields
     composer = Composer()
     frames = []
-    keys = iter(('left','escape'))
+    keys = iter(('right', 'right', 'right', 'right', 'right', 'escape'))
     monkeypatch.setattr(composer,'active',nullcontext)
     monkeypatch.setattr(composer,'size',lambda:terminal_size((86,24)))
     monkeypatch.setattr(composer,'key',lambda _:next(keys))
@@ -98,6 +107,22 @@ def test_storage_tab_from_overview(monkeypatch):
     show_status_panel(composer,load)
     frame=''.join(row.plain for row in frames[-1])
     assert 'Storage' in frame and '磁盘可用' in frame and '暂无成功记录' in frame
+
+
+def test_activity_tab_is_available_without_a_parallel_store(monkeypatch):
+    from personal_ai.interfaces.cli.status_panel import ACTIVITY_TAB
+    composer = Composer()
+    frames = []
+    keys = iter(('right',) * ACTIVITY_TAB + ('escape',))
+    monkeypatch.setattr(composer, 'active', nullcontext)
+    monkeypatch.setattr(composer, 'size', lambda: terminal_size((90, 24)))
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    monkeypatch.setattr(composer, 'draw_bottom', lambda _, lines: frames.append(lines))
+    def load(tab):
+        return [(None, '当前工作', '处理中')] if tab == ACTIVITY_TAB else [(None, '首页', None)]
+    show_status_panel(composer, load)
+    frame = ''.join(row.plain for row in frames[-1])
+    assert 'Activity' in frame and '当前工作' in frame and '处理中' in frame
 
 
 def test_rsi_panel_keeps_selection_after_detail(monkeypatch):
@@ -118,30 +143,3 @@ def test_rsi_panel_keeps_selection_after_detail(monkeypatch):
     assert show_rsi_panel(composer, api)==['2']
     assert '独立审查通过' in frames[3] and '返回' in frames[3]
     assert '› 技能 #2' in frames[4] and '本机全部' in frames[-1]
-
-
-def test_refresh_reuse_switch_and_timeout():
-    from threading import Event
-    from personal_ai.interfaces.cli.status_panel import BalanceRefresh
-    refresh = BalanceRefresh()
-    release = Event()
-    old = refresh.start('a', lambda: release.wait(2))
-    assert refresh.start('a', lambda: None) is old
-    assert refresh.read(old) == (None, None, True)
-    new = refresh.start('b', lambda: 23)
-    assert new.result(1) == 23
-    release.set()
-    old.result(1)
-    assert refresh.read(old)[0] is None
-    assert refresh.read(new) == (23, None, False)
-    def offline():
-        raise TimeoutError()
-    failed = refresh.start('b', offline)
-    assert isinstance(failed.exception(1), TimeoutError)
-    assert refresh.read(failed)[0] == 23
-
-
-def test_quick_commands_and_help_catalog():
-    from personal_ai.interfaces.cli.chat import _COMMANDS, _QUICK_COMMANDS, command_help
-    assert list(_QUICK_COMMANDS) == '/new /resume /model /status /skills /help /exit'.split()
-    assert {name: hint for name, _, hint in command_help()} == _COMMANDS

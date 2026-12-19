@@ -34,7 +34,6 @@ from ...rsi.queries import approval_query, change_request, long_term_feedback, t
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
 from .rsi import progress_path, revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
-from .work_hub import handle_work_hub
 from .handoff import handoff_intent, handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
@@ -44,8 +43,9 @@ from .memory import show_project_learning, choose_practice, format_memories, man
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
                      format_turn_duration, runtime_status_guidance)
-from .status_panel import PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, BalanceRefresh, show_status_panel
+from .status_panel import ACTIVITY_TAB, PERMISSIONS_TAB, STORAGE_TAB, TASKS_TAB, show_status_panel
 from .terminal import TERMINAL_CONTROLS as _TERMINAL_CONTROLS
+from .navigation import counts, space_sessions
 from .terminal import Composer, print_terminal_block, session_picker_lines
 
 
@@ -215,12 +215,6 @@ _FOLLOWUP_ACTIONS = {
 }
 
 
-_QUICK_COMMANDS = {
-    '/new': '新建会话', '/resume': '恢复历史会话', '/model': '切换模型',
-    '/status': '查看状态与余额', '/skills': '查看可用技能', '/help': '查看全部命令', '/exit': '退出 Outpost',
-}
-
-
 _COMMANDS = {
     '/help': '查找命令', '/new': '打开空白对话', '/handoff': '查看交接记录，也可以说“换个新会话继续”', '/resume': '按名称或 ID 恢复会话，可用 --worktrees、--all 扩大列表范围',
     '/clear': '开始空白对话，可用 /clear <名称> 命名旧会话',
@@ -255,7 +249,7 @@ _COMMANDS = {
     '/accept': '用 /accept <产物编号> 接受',
     '/revise': '用 /revise <修改意见> 修订当前产物',
     '/feedback': '用 /feedback <成果编号> [意见] 查看或记录本稿意见，仅保存在本机',
-    '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认当前项目的长期偏好',
+    '/prefer': '用 /prefer <成果编号> <英文键名> <偏好> 确认周报或研究项目的长期偏好',
     '/learn': '给当前技能提长期要求，也可以说“以后也这样做”',
     '/resolve': '查看待确认的工具结果并记录处理决定',
     '/authorize': '首次授权：/authorize read <文件>、edit <目录>、write <目录>、bash、web_search 或 web_fetch；办公脚本：/authorize office [文件…]；当前 Skill 脚本：/authorize bash scripts；同范围续期：/authorize renew；撤权：/authorize revoke',
@@ -268,20 +262,13 @@ _COMMANDS = {
 }
 
 
-def command_help():
-    remaining = dict(_COMMANDS)
-    groups = [
-        ('会话', '/help /new /resume /handoff /clear /archive /delete /branch /fork /rename /compact /context /exit'),
-        ('工作', '/work /project /todo /tasks /schedule /periodic /briefings /queue /recover /retry'),
-        ('材料与成果', '/inbox /artifacts /deliveries /export /accept /revise /feedback /prefer'),
-        ('个人与技能', '/memory /skills /learn /reload-skills /skill-manage /wechat /proactive'),
-        ('权限', '/permissions /reads /approve /authorize /resolve /sandbox'),
-    ]
-    for label, names in groups:
-        for name in names.split():
-            yield name, label, remaining.pop(name)
-    for name, description in remaining.items():
-        yield name, '设置与诊断', description
+# 一级菜单只保留普通用户最常用的入口；其余命令仍可直接输入或从 /help advanced 查看。
+_PRIMARY_COMMANDS = (
+    '/help', '/new', '/resume', '/work', '/status', '/model', '/skills',
+    '/permissions', '/deliveries', '/wechat', '/schedule', '/exit',
+)
+_PRIMARY_COMMAND_SET = frozenset(_PRIMARY_COMMANDS)
+_ADVANCED_COMMANDS = tuple(name for name in _COMMANDS if name not in _PRIMARY_COMMAND_SET)
 
 
 def permission_fields(status):
@@ -440,7 +427,7 @@ def _request_summary(composer, call_api, path, body):
         return request.result()
 
 
-def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
+def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
                  directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
                  output_root=None, workspace_chat=False, unified_inbox=False):
     if resume and not resume.strip():
@@ -459,11 +446,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
     viewed_feedback = []
     viewed_repairs = []
     viewed_review = None
-    hub_draft = None
-    in_work_hub = False
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
+    in_work_hub = False
     daily_title_loaded = False
     footer_models = None
     shown_briefings = set()
@@ -480,6 +466,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
     def print(text='', *, end='\n', flush=False):
         if styled_chat and text and end == '\n':
+            if (in_work_hub and composer.location == '工作任务 · 总会话' and composer.recent
+                    and composer.recent[-1][0] == '你' and not composer.command_input):
+                composer.remember_line('Outpost', text)
             print_terminal_block(text, flush=flush)
         else:
             plain_print(text, end=end, flush=flush)
@@ -523,7 +512,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if directory == home or directory.startswith(home + '/'):
             directory = '~' + directory[len(home):]
         if task is None:
-            title = '工作总会话' if in_work_hub else pending_session_name or daily_title
+            title = pending_session_name or daily_title
         else:
             title = task.get('session_name') or task.get('goal')
         fields = (f'{model} {thinking or "思考未知"}', directory, title or '新会话')
@@ -983,7 +972,28 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             title = new[0]['name'] if len(inbox_question) == 1 else f'{len(inbox_question)} 份材料'
             print(f'收到 {title}。想怎么处理？可以说“总结一下”“先留着”或“看看收件箱”。'.translate(_TERMINAL_CONTROLS), flush=True)
 
+    navigation_summary = {}
+    next_navigation = 0
+
+    def refresh_navigation(force=False):
+        nonlocal navigation_summary, next_navigation
+        if not workspace_chat or not styled_chat or (not force and monotonic() < next_navigation):
+            return navigation_summary
+        next_navigation = monotonic() + 5
+        try:
+            navigation_summary = call_api('/navigation-summary', timeout=0.5)
+        except _LOOKUP_ERRORS:
+            navigation_summary = None
+        unread, approval, attention, running = counts(navigation_summary or {})
+        values = (approval, attention, running, unread) if task is not None or in_work_hub else (approval, attention)
+        badge = ' · '.join(filter(None, values)) if navigation_summary is not None else '状态暂不可用'
+        if badge != composer.badge:
+            composer.badge = badge
+            composer.draft_dirty = True
+        return navigation_summary or {}
+
     def on_chat_idle():
+        refresh_navigation()
         refresh_inbox()
         check_watched_tasks()
         refresh_activity(task)
@@ -1182,6 +1192,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             return alias
         return choice['alias']
 
+    def command_candidates(text):
+        if text.startswith('/') and not any(c.isspace() for c in text):
+            first = ('/new', '/resume', '/work', '/status', '/model', '/skills', '/help')
+            names = dict.fromkeys((*first, *_PRIMARY_COMMANDS))
+            return [(name + ' ', len(name) + 1, _COMMANDS[name]) for name in names
+                    if name.startswith(text) or (not text.isascii() and text[1:] in _COMMANDS[name])]
+        return candidates(text)
+
     def candidates(text):
         if text.startswith('/wechat '):
             return _wechat_candidates(text)
@@ -1206,9 +1224,12 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if any(char.isspace() for char in text):
             return []
         if text.startswith('/'):
-            commands = _QUICK_COMMANDS if text == '/' else _COMMANDS
-            return [(name + ' ', len(name) + 1, description)
-                    for name, description in commands.items() if name.startswith(text)]
+            options = [(name + ' ', len(name) + 1, _COMMANDS[name])
+                       for name in _PRIMARY_COMMANDS if name.startswith(text)]
+            if text == '/':
+                rank = {name: position for position, name in enumerate(_PRIMARY_COMMANDS)}
+                options.sort(key=lambda item: rank.get(item[0].rstrip(), len(rank)))
+            return options
         if not text.startswith('$'):
             return []
         options = []
@@ -1430,7 +1451,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 raise
             print_error('暂时无法预览会话。')
             return
-        title = '主动聊天预览' if proactive_chat else '总会话预览' if daily else f'会话 #{session_id} 预览'
+        title = '主动聊天预览' if proactive_chat else '日常聊天预览' if daily else f'会话 #{session_id} 预览'
         print(f'  {title}\n' if styled else title)
         if 'resume_messages' in history:
             print('对话已压缩。')
@@ -1459,7 +1480,13 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             badge = '  [后台]' if interactive and item.get('chat_detached') else ''
             return f"#{item['session_id']}  {item['status']}{badge}  {item['title']}".translate(_TERMINAL_CONTROLS)
 
-        sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
+        if quick_picker and full_screen:
+            return composer.navigate_spaces(sessions, refresh_navigation, str((task or {}).get('session_id') or ''),
+                                            in_work_hub or task is not None)
+        if full_screen and workspace_chat and navigation_summary and not archived and not filter_term and scope == '所有项目':
+            sessions, _ = space_sessions(sessions)
+        else:
+            sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
         if not full_screen:
             for item in sessions:
                 print(label(item))
@@ -1488,7 +1515,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
         def directory_label(item):
             if str(item['session_id']).startswith('proactive-chat:'):
-                return '主动聊天'
+                return '日常聊天'
             return '日常聊天' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
 
         if full_screen:
@@ -1599,8 +1626,15 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('搜索词最多 200 个字符。')
                 continue
             item = sessions[index]
+            if item['session_id'] in ('daily', 'hub'):
+                notice = '按回车进入该空间。'
+                continue
             if key in ('preview', ('text', ' ')):
-                preview_session(item['session_id'], styled=full_screen)
+                recent = composer.recent
+                try:
+                    preview_session(item['session_id'], styled=full_screen)
+                finally:
+                    composer.recent = recent
                 continue
             if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
                 notice = '总会话使用固定名称。'
@@ -1728,8 +1762,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
             groups[group].append((item['id'], state, title, ' · '.join(filter(None, (hint, reason)))))
         return groups
 
-    refresh = BalanceRefresh()
-
     def status_endpoint(task, alias):
         if task is not None:
             return f"/runtime/tasks/{task['id']}?refresh_balance=true"
@@ -1752,24 +1784,20 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         )
         directory = snapshot.get('project_directory')
 
-        endpoint = status_endpoint(task, alias if daily else model_alias)
-        identity = (endpoint, alias, model, json.dumps(selection, sort_keys=True, default=str))
-        request = None
-
         def load(tab):
-            nonlocal request
+            nonlocal snapshot
             fields = []
             if tab == 0:
-                if request is None:
-                    request = refresh.start(identity, lambda: call_api(endpoint))
-                current, error, pending = refresh.read(request)
-                balance_error = ('不可查询' if isinstance(error, HTTPError) and error.code == 404 else '暂时无法查询')
+                try:
+                    current = call_api(status_endpoint(task, alias if daily else model_alias))
+                except _LOOKUP_ERRORS as error:
+                    current = None
+                    balance_error = ('不可查询（当前模型未配置或运行时未启用）'
+                                     if task is None and isinstance(error, HTTPError) and error.code == 404
+                                     else '暂时无法查询')
+                if task is not None and current is not None:
+                    snapshot = current
                 fields = [('当前模型', model), ('思考程度', thinking or '未知')]
-                fields.extend([('当前会话', (pending_session_name or daily_title or '日常聊天') if daily else
-                                snapshot.get('session_name') or snapshot.get('goal') or '未命名'),
-                               ('工作目录', directory or directory_project or str(Path.cwd()))])
-                if snapshot.get('status'):
-                    fields.append(('任务状态', _TASK_LABELS.get(snapshot['status'], snapshot['status'])))
                 source = (last_daily_reply or {}) if daily else snapshot
                 usage = source.get('usage') or {}
                 count = usage.get('reported_tokens')
@@ -1810,18 +1838,14 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         fields.append((label, text))
                 if usage.get('approval_reviews'):
                     fields.append(('独立审批', f"{usage['approval_reviews']} 次（已计入模型用量）"))
-                balance = current if task is None else (current or {}).get('usage', {}).get('account_balance')
-                if not balance and task is not None and (pending or error):
-                    balance = usage.get('account_balance')
-                if balance and balance.get('reason') != 'not_checked':
-                    summary = format_account_balance(balance | {'stale': bool(error) or balance.get('stale')})
-                    fields.extend((label, value or None) for line in summary.split(' | ')
-                                  for label, _, value in [line.partition('：')])
-                    if pending:
-                        fields.append(('余额状态', '刷新中…'))
+                balance = (current or {}) if task is None else usage.get('account_balance') or {}
+                if current is None and balance:
+                    balance = balance | {'stale': True}
+                if current is None and not balance:
+                    fields.append(('账户余额', balance_error))
                 else:
-                    fields.append(('账户余额', '正在查询…' if pending else balance_error))
-                load.waiting = pending
+                    fields.extend((label, value or None) for line in format_account_balance(balance).split(' | ')
+                                  for label, _, value in [line.partition('：')])
             elif tab == 1:
                 fields = [('模型连接', selection.get('endpoint') or '未知'),
                           ('工作目录', directory or directory_project or str(Path.cwd()))]
@@ -1875,6 +1899,73 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     recovery = call_api('/runtime/background/recovery')
                     if recovery.get('count'):
                         fields.append(('待处理事项', recovery.get('summary', '有事项需要核对')))
+                except _LOOKUP_ERRORS:
+                    fields.append(('后台服务', '暂时无法查询'))
+            elif tab == ACTIVITY_TAB:
+                # Activity is a concise user-facing view over existing runtime evidence.
+                # It deliberately avoids a parallel activity store or business-specific labels.
+                if task is not None:
+                    state = snapshot.get('status')
+                    action = _TASK_ACTIONS.get(snapshot.get('pending_action'))
+                    phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
+                        action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
+                    fields.append(('当前工作', phase))
+                    if action:
+                        fields.append(('下一步', action[1]))
+                    plan = snapshot.get('resume_plan') or {}
+                    if plan.get('total_count'):
+                        fields.append(('执行进度', f"{plan.get('completed_count', 0)}/{plan['total_count']} 步"))
+                    if reason := snapshot.get('recovery_block_message'):
+                        fields.append(('需要核对', reason))
+                    if snapshot.get('interrupted_web_resume_available'):
+                        fields.append(('需要核对', '网页读取已中断，可输入“继续”'))
+                    approval = (snapshot.get('pending_local_approval')
+                                or snapshot.get('pending_web_approval'))
+                    if approval:
+                        tool = approval.get('tool') or '当前操作'
+                        target = approval.get('url') or approval.get('path') or approval.get('target')
+                        label = '允许这次' if approval.get('tool') in {'web_search', 'web_fetch'} else '等待你的决定'
+                        detail = tool
+                        if target:
+                            detail += ' · ' + str(target)
+                        fields.append((label, detail))
+                    if pending := snapshot.get('pending_confirmation'):
+                        fields.append(('结果待核实', pending.get('tool') or '上一步操作'))
+                    artifacts = snapshot.get('artifacts') or ()
+                    if artifacts:
+                        status_labels = {
+                            'building': '正在生成', 'ready': '已生成', 'accepted': '已接受',
+                            'superseded': '已被新版本替代', 'failed': '生成失败',
+                        }
+                        recent = []
+                        for item in reversed(artifacts[-3:]):
+                            label = item.get('format') or item.get('kind') or '结果'
+                            version = item.get('version')
+                            if version is not None:
+                                label += f' · 第 {version} 版'
+                            label += ' · ' + status_labels.get(item.get('status'), '状态待核实')
+                            if location := (item.get('archive_path') or item.get('file_path')):
+                                label += ' · ' + Path(location).name
+                            recent.append(label)
+                        fields.append(('最近结果', '；'.join(recent)))
+                    deliveries = snapshot.get('delivery_summary') or ()
+                    if deliveries:
+                        delivery_text = []
+                        for item in deliveries[-3:]:
+                            channel = item.get('channel_text') or item.get('channel') or '外部渠道'
+                            delivery_text.append(f"{channel}：{item.get('status_text', '状态待核实')}")
+                        fields.append(('发送状态', '；'.join(delivery_text)))
+                try:
+                    background = call_api('/runtime/background')
+                    fields.append(('后台服务', background.get('summary', '未知')))
+                    attention = background.get('attention') or ()
+                    if attention:
+                        fields.append(('后台变化', '、'.join(row.get('name', '后台任务') for row in attention)))
+                    recovery = call_api('/runtime/background/recovery')
+                    if recovery.get('count'):
+                        fields.append(('待我处理', recovery.get('summary', '有事项需要核对')))
+                    elif not fields:
+                        fields.append(('当前活动', '没有需要处理的变化'))
                 except _LOOKUP_ERRORS:
                     fields.append(('后台服务', '暂时无法查询'))
             elif tab == STORAGE_TAB:
@@ -2481,16 +2572,25 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if watch_proactive and watch_badge:
                             composer.status = watch_badge + composer.status
                         update_session_status(task, active_project)
-                        if not composer.welcomed and task is None:
-                            composer.welcome(composer.session_status.split(' · ', 2)[1])
-                            composer.welcomed = True
+                        summary_state = refresh_navigation(force=True)
+                        work = task is not None or in_work_hub
+                        model, folder, title = composer.session_status.split(' · ', 2)
+                        space = '工作任务' if work else '日常聊天'
+                        if in_work_hub and task is None:
+                            title = '总会话'
+                        composer.location = space if title == space else f'{space} · {title}'
+                        header_key = (space, (task or {}).get('session_id') if work else
+                                      summary_state.get('daily_chat', {}).get('active_session_id'))
+                        if composer.header_key != header_key:
+                            if composer.header_key and (work or composer.header_key[0] != space or composer.header_key[1]):
+                                composer.recent.clear()
+                            composer.welcome(folder if (task or {}).get('project_directory') else '')
+                            composer.header_key = header_key
                     name = task.get('session_name') if task else pending_session_name
-                    if in_work_hub and task is None:
-                        name = '工作总会话'
                     label = '› ' if styled_chat else (f'[{name}] 你 > ' if name else '你 > ')
                     if queue:
                         draft = merge_drafts(*queue, draft)
-                    raw_prompt = composer.read_prompt(label, draft, candidates)
+                    raw_prompt = composer.read_prompt(label, draft, command_candidates)
                     input_images = tuple(composer.pasted_images)
                     if raw_prompt.lstrip().startswith('/') and isinstance(draft, str) and draft.lstrip().startswith('/'):
                         draft = ''
@@ -2508,26 +2608,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
-                if workspace_chat and task is None and not queued_prompt and not command.startswith(('/', '$')):
-                    if not input_images and re.fullmatch(r'(?:打开|进入|切换到|切到|回到|去)?工作(?:总会话|任务|区)[。！]?', prompt):
-                        in_work_hub = True
-                        print('已进入工作总会话。可以直接交代工作、查看进度，或说“回到日常聊天”。')
-                        continue
-                    if in_work_hub:
-                        if not input_images and re.fullmatch(r'(?:回到|切到|切换到|返回|进入)?日常(?:聊天|对话)[。！]?', prompt):
-                            in_work_hub = False
-                            print('已回到日常聊天，后台工作会继续。')
-                            continue
-                        if input_images:
-                            draft = submitted_draft
-                            print_error('请在工作台核对图片后交办。图片未发送。')
-                            continue
-                        try:
-                            hub_draft = handle_work_hub(call_api, prompt, previous=hub_draft, choose=permission_menu, display=print,
-                                            clean=lambda text: text.translate(_TERMINAL_CONTROLS))
-                        except _LOOKUP_ERRORS:
-                            print_error('请重新查看进度，核对工作是否已提交。')
-                        continue
                 shared_intent = parse_intent(prompt)
                 delivery_query = workspace_chat and not input_images and shared_intent.delivery_query
                 artifact_query = workspace_chat and not input_images and shared_intent.artifact_query
@@ -2625,35 +2705,6 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 previous_feedback, viewed_feedback = viewed_feedback, []
                 previous_repairs, viewed_repairs = viewed_repairs, []
                 previous_review, viewed_review = viewed_review, None
-                if (workspace_chat and task is None and not input_images and not queued_prompt and
-                        re.match(r'^(?:请|帮我|麻烦)?(?:把(?:刚才|上面|这个|这件事)(?:的)?(?:内容|要求|方案)?)?(?:交给工作区|转到工作任务|转交工作区|交给工作任务|(?:确认交接|继续讨论|取消交接)\s*#?\d)', prompt)):
-                    try:
-                        result = call_api('/daily-chat/handoff-dialogue', method='POST', body={'prompt': prompt})
-                        item = result.get('item')
-                        if not item or item['status'] != 'draft':
-                            print(result['text'].translate(_TERMINAL_CONTROLS))
-                            continue
-                        choice = permission_menu('交给工作区？', ['确认摘要，放到工作总览', '继续讨论'], selected=1,
-                            details=[item['goal'].translate(_TERMINAL_CONTROLS), '只交接这段要求，不会自动执行。'])
-                        path_handoff = f"/daily-chat/handoffs/{item['id']}"
-                        item = call_api(path_handoff, method='POST', body={
-                            'status': 'confirmed' if choice == 0 else 'declined', 'revision': item['updated_at']})
-                        if choice != 0:
-                            print('已暂缓，我们继续聊。')
-                            continue
-                        tasks = [row for row in call_api('/runtime/work-hub')['tasks']
-                                 if row['status'] not in {'failed','completed','cancelled'}]
-                        options = ['稍后处理', '新建任务并开始'] + [f"关联 #{row['id']} · {row['title']}".translate(_TERMINAL_CONTROLS) for row in tasks]
-                        target = permission_menu('摘要已确认，接下来怎么做？', options)
-                        if target == 1:
-                            created = call_api(f"/runtime/work-hub/{item['id']}/start", method='POST', body={'revision':item['updated_at']})
-                            print(f"已提交工作任务 #{created['task_id']}。")
-                        elif target and target >= 2:
-                            call_api(path_handoff+'/link', method='POST', body={'task_id':tasks[target-2]['id'], 'revision':item['updated_at']})
-                            print('已关联，原任务不会自动改变。')
-                    except _LOOKUP_ERRORS:
-                        print_error('交接状态待核对，请先查看工作总览。')
-                    continue
                 if workspace_chat and styled_chat and prompt == '/rsi' and not input_images and answer_to is None:
                     try:
                         viewed_revisions = show_rsi_panel(composer, scoped_revision, repairs=viewed_repairs, project=active_project)
@@ -3540,6 +3591,9 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         and task.get('attempts')):
                     command, args = '/retry', []
                 if command in ('/delete', '/archive'):
+                    if in_work_hub and task is None:
+                        print('当前是工作总会话。请先切换到要管理的日常聊天或具体工作。')
+                        continue
                     deleting = command == '/delete'
                     verb = '删除' if deleting else '归档'
                     if args:
@@ -3550,7 +3604,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         label = f"项目会话 #{task['session_id']}"
                     elif task is None and workspace_chat:
                         target = '/daily-chat'
-                        label = '总会话的聊天记录'
+                        label = '当前日常聊天记录'
                     else:
                         print(f'当前没有可{verb}的会话。')
                         continue
@@ -3616,15 +3670,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('\x1b[2J\x1b[H', end='')
                     print('已打开空白对话。')
                     break
-                if command == '/help' and not args:
+                if command == '/help':
+                    advanced = bool(args and args[0].strip().lower() in {'advanced', 'all', '高级', '全部'})
                     if styled_chat:
-                        entries = list(command_help())
-                        labels = [f'{name}  {group} · {description}' for name, group, description in entries]
-                        selection = composer.choose('命令  ↑/↓ 选择 · 回车填入 · Esc 返回', labels, 0)
-                        draft = previous_draft if selection is None else entries[selection][0] + ' '
+                        names = (*_PRIMARY_COMMANDS, *_ADVANCED_COMMANDS) if advanced else _PRIMARY_COMMANDS
+                        labels = [f'{name}  {_COMMANDS[name]}' for name in names]
+                        title = '高级命令  ↑/↓ 选择 · 回车填入 · Esc 返回' if advanced else '常用命令  ↑/↓ 选择 · 回车填入 · Esc 返回'
+                        selection = composer.choose(title, labels, 0)
+                        draft = previous_draft if selection is None else names[selection] + ' '
                     else:
-                        for name, group, description in command_help():
-                            print(f'{name}  {group} · {description}')
+                        names = (*_PRIMARY_COMMANDS, *_ADVANCED_COMMANDS) if advanced else _PRIMARY_COMMANDS
+                        print('高级命令：输入 /help advanced 查看。' if not advanced else '高级命令仍可直接输入，普通操作优先使用常用入口。')
+                        for name in names:
+                            print(f'{name}  {_COMMANDS[name]}')
                     continue
                 if command in ('/status', '/tasks') and not args and styled_chat:
                     draft = previous_draft
@@ -3826,7 +3884,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                     target = f'{path}/artifacts/{parts[0]}'
                     try:
                         if command == '/prefer':
-                            print('保存到这份成果所属的项目。后续任务可按已有共享授权使用，删除会话不会删除偏好。')
+                            print('保存到此成果所属的周报或研究项目。后续任务可按已有共享授权使用，删除会话不会删除偏好。')
                             if composer.read('输入 y 确认 > ', '', lambda _: []).strip().lower() != 'y':
                                 continue
                             receipt = call_api(f'{target}/preference', method='POST', body={
@@ -4064,12 +4122,16 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         if command == '/artifacts' and not args:
                             artifacts = current.get('artifacts', ())
                             accepted = set(current.get('accepted_artifact_ids', ()))
+                            failures = {failure.get('artifact_id'): failure
+                                        for failure in current.get('delivery_failures', ())}
                             for item in artifacts:
-                                label = f"#{item['id']}  {item['kind']}  {item['format']}  {item['content_ref']}"
+                                label = f"#{item['id']}  {artifact_label(item, failures)}"
                                 if item['id'] in accepted:
-                                    label += '  已接受'
+                                    label += '  ·  已接受'
+                                if source := item.get('content_ref'):
+                                    label += f'\n  来源 {source}'
                                 if path_on_disk := item.get('archive_path'):
-                                    label += f'\n  {path_on_disk}'
+                                    label += f'\n  保存位置 {path_on_disk}'
                                 print(label.translate(_TERMINAL_CONTROLS))
                             if not artifacts:
                                 print('暂无产物。')
@@ -4402,6 +4464,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('无需压缩。')
                     continue
                 if command == '/resume':
+                    quick_picker, composer.quick_navigation = composer.quick_navigation, False
                     choice = args[0] if args else None
                     explicit_startup_target = startup_resume and choice not in (None, '--all', '--worktrees', '--archived')
                     branch = None
@@ -4446,7 +4509,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             rows = call_api('/runtime/sessions?picker=true&include_daily_chat=true')
                             choice = next((row['session_id'] for row in rows if str(row['session_id']).startswith('daily-chat:')), None)
                             if choice is None:
-                                print('总会话暂无聊天记录。')
+                                print('日常聊天暂无记录。')
                                 continue
                         elif not (choice.isascii() and choice.isdecimal()):
                             if len(choice) > 200:
@@ -4478,13 +4541,22 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 draft = previous_draft
                                 continue
                         if choice is None:
-                            with composer.alternate_screen() if full_screen else nullcontext():
+                            with composer.alternate_screen() if full_screen and not os.environ.get('OUTPOST_CLI_FULLSCREEN') else nullcontext():
                                 choice = browse_sessions(sessions, query, scope=picker_scope, worktree_query=worktree_query,
                                                          plain_search=startup_resume and 'title_contains' in query,
                                                          full_screen=full_screen)
                             if not choice:
                                 draft = previous_draft
                                 continue
+                        if quick_picker and choice == 'hub' and not navigation_summary:
+                            print_error('工作服务暂时不可用，请稍后重试。')
+                            draft = previous_draft
+                            continue
+                        if full_screen and workspace_chat and choice in ('hub', 'daily'):
+                            in_work_hub = choice == 'hub'
+                            task_id, opened_history, pending_session_name = None, False, None
+                            last_daily_reply = None
+                            break
                         selected_startup_session = startup_resume
                         if choice.startswith('proactive-chat:'):
                             draft = previous_draft
@@ -4503,11 +4575,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             history = call_api('/daily-chat')
                             daily_title, daily_title_loaded = history.get('session_title'), True
                             messages = history['messages']
-                            if not messages:
-                                print('总会话暂无聊天记录。')
-                                draft = previous_draft
-                                continue
-                            print('已打开总会话。')
+                            in_work_hub = False
+                            print('已打开日常聊天。')
                             selection = opened.get('model_selection') or history.get('session_model') or {}
                             model_alias, footer_models = selection.get('alias'), None
                             if opened.get('api_changed'):
@@ -4691,11 +4760,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = prompt
                         continue
                     choice = skills.get(alias)
-                    if office_request and (not choice or not choice.get('office_capable')):
+                    if office_request and (not choice or not choice.get('office_source')):
                         print_error('未找到对应的本机办公工具，申请已保留。')
                         continue
                     if export:
-                        if not choice or not choice.get('office_capable'):
+                        if not choice or not choice.get('office_source'):
                             print_error('没有找到对应的本机办公工具。报告已保留，请检查办公工具安装。')
                             draft = prompt
                             continue
@@ -5035,9 +5104,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                       and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
                       and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
                     try:
-                        # 日常聊天与工作任务严格隔离。这里保留自然语言聊天入口，
-                        # 不再把项目词、路径词或文件名自动升级为工作任务。
-                        body = {'prompt': prompt}
+                        body = {'prompt': prompt, 'workspace_routing': True}
                         if draft_base:
                             body['draft_base'] = draft_base
                         if answer_to is not None:
@@ -5091,7 +5158,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                             'model_selection': {'alias': result.get('model_alias'),
                                                 'context_window': result.get('context_window')},
                         }
-                        work_route = None
+                        work_route = result.get('work_route')
                         if work_route is None and not inbox_paths:
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
@@ -5382,3 +5449,39 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 break
     except (EOFError, KeyboardInterrupt):
         print()
+
+
+def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
+                 directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
+                 output_root=None, workspace_chat=False, unified_inbox=False):
+    """在交互式终端进入独立工作区；非 TTY 保持可脚本化的普通输出。"""
+    screen = Composer()
+    interactive = (
+        os.environ.get('TERM') != 'dumb'
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and screen.available
+        and not os.environ.get('OUTPOST_CLI_FULLSCREEN')
+    )
+    if not interactive:
+        return _runtime_chat_impl(
+            call_api, task_id, project_key=project_key, model_alias=model_alias, service_options=service_options,
+            directory_project=directory_project, resume=resume, continue_latest=continue_latest,
+            fork_session=fork_session, session_name=session_name, output_root=output_root,
+            workspace_chat=workspace_chat, unified_inbox=unified_inbox,
+        )
+    previous = os.environ.get('OUTPOST_CLI_FULLSCREEN')
+    os.environ['OUTPOST_CLI_FULLSCREEN'] = '1'
+    try:
+        with screen.alternate_screen():
+            return _runtime_chat_impl(
+                call_api, task_id, project_key=project_key, model_alias=model_alias, service_options=service_options,
+                directory_project=directory_project, resume=resume, continue_latest=continue_latest,
+                fork_session=fork_session, session_name=session_name, output_root=output_root,
+                workspace_chat=workspace_chat, unified_inbox=unified_inbox,
+            )
+    finally:
+        if previous is None:
+            os.environ.pop('OUTPOST_CLI_FULLSCREEN', None)
+        else:
+            os.environ['OUTPOST_CLI_FULLSCREEN'] = previous

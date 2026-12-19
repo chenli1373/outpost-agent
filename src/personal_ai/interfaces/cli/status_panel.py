@@ -1,58 +1,36 @@
 """Inline, keyboard-driven status panel. Keep terminal scrollback and selection native."""
 
-from concurrent.futures import Future
-from threading import Thread
-
 from rich.cells import cell_len
 from rich.text import Text
 
 from .terminal import TERMINAL_CONTROLS, outpost_version
 
 
-STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks', 'Permissions', 'Storage')
+STATUS_TABS = ('Overview', 'Configuration', 'Session', 'Tasks', 'Permissions', 'Storage', 'Activity')
 STORAGE_TAB = STATUS_TABS.index('Storage')
 TASKS_TAB = STATUS_TABS.index('Tasks')
 PERMISSIONS_TAB = STATUS_TABS.index('Permissions')
+ACTIVITY_TAB = STATUS_TABS.index('Activity')
 # The same column is used on every page, even when the pages are loaded lazily.
 _LABEL_WIDTH = cell_len('已记住的只读范围')
 
 
-class BalanceRefresh:
-    """Keep one connection's last result. Workers never write to the terminal or shared cache."""
-    def __init__(self):
-        self.identity = self.request = self.cached = None
-
-    def start(self, identity, fetch):
-        if identity != self.identity:
-            self.identity, self.cached = identity, None
-        elif self.request is not None:
-            if not self.request.done():
-                return self.request
-            self.read(self.request)
-        request = self.request = Future()
-
-        def run():
-            try:
-                request.set_result(fetch())
-            except Exception as error:
-                request.set_exception(error)
-
-        Thread(target=run, daemon=True, name='balance-refresh').start()
-        return request
-
-    def read(self, request):
-        if request is not self.request:
-            return None, ValueError('连接已改变'), False
-        if not request.done():
-            return self.cached, None, True
-        error = request.exception()
-        if error is None:
-            self.cached = request.result()
-        return self.cached, error, False
-
-
 def _clean(value):
     return ' '.join(str(value).translate(TERMINAL_CONTROLS).split())
+
+
+def _state_style(value):
+    """Return a semantic style for a human-readable status value."""
+    value = str(value)
+    if any(word in value for word in ('失败', '错误', '受阻', '中断', '不可用')):
+        return 'cli.status.failure'
+    if any(word in value for word in ('等待', '待确认', '待核实', '未知')):
+        return 'cli.status.waiting'
+    if any(word in value for word in ('运行中', '处理中', '恢复中', '生成中')):
+        return 'cli.status.active'
+    if any(word in value for word in ('已完成', '已发送', '正常', '可用', '就绪')):
+        return 'cli.status.success'
+    return 'dim'
 
 
 def _tab_bar(width, active, tabs=STATUS_TABS):
@@ -101,7 +79,7 @@ def _report_lines(console, width, rows, *, tasks=False):
             name.truncate(label_width, overflow='ellipsis')
             # Print the colon alongside the label and leave two cells before the value.
             name.append(':' + ' ' * (value_column - name.cell_len - 1), 'dim')
-            value_style = 'dim' if value == '未知' else ''
+            value_style = _state_style(value)
             wrapped = Text(_clean(value), value_style).wrap(console, width - value_column, overflow='fold')
             lines.append(name.append(wrapped[0]) if wrapped else name)
             lines.extend(Text(' ' * value_column).append(line) for line in wrapped[1:])
@@ -221,13 +199,7 @@ def show_status_panel(composer, load_page, *, start=0, tabs=STATUS_TABS, heading
                                                           version, tabs=('详情',), heading=heading)
                     detail_offset = offset
                 while True:
-                    refreshing = tab == 0 and getattr(load_page, 'waiting', False)
-                    key = composer.key(0.05 if refreshing else 0.25)
-                    if key is None and refreshing:
-                        updated = load_page(tab)
-                        if updated != pages[tab]:
-                            pages[tab] = updated
-                            break
+                    key = composer.key(0.25)
                     if key == 'paste_start':
                         # Drain bracketed paste without applying it to the hidden composer draft.
                         composer.pasting = True
