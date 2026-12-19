@@ -335,11 +335,16 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         draft = bool(work_routes and hints is not None and hints.get('draft_route'))
         if topic:
             intent, text = topic_reply(text)
-            if intent and evaluate(intent).executable and not images:
+            policy = evaluate(intent) if intent else None
+            if intent:
+                hints['topic_decision'] = dict(action=intent.action, confidence=intent.confidence,
+                                               outcome=policy.outcome, source=intent.source)
+            if intent and not images and (policy.executable or (
+                    policy.outcome == 'confirm' and intent.action == 'handoff')):
                 draft = intent.action == 'handoff' and intent.speech_act == 'request'
                 if intent.action == 'new_topic':
                     hints['new_topic'] = True
-                    return records.transfer_topic(generation, previous['id'], session_id=hints.get('main_destination'))
+                    return records.transfer_topic(generation, latest_user['id'], session_id=hints.get('main_destination'))
         handoff = {} if draft else None
         message_id = records.complete(generation, text, work_route=bool(work_routes and not draft),
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,

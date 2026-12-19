@@ -123,7 +123,7 @@ def topic_instruction(text):
             '\n在上述 JSON 中增加 reply 字段，填入自然的中文回复。直接回答或补充主动话题用 continue；'
             '独立新问题或明确换话题用 new_topic；只有本人本轮明确委托持续工作、修改或交付时用 handoff，'
             'speech_act 用 request。讨论方法、举例、否定、引用或假设不是委托。交接只记录原话，不授予执行权限。'
-            '不要声称已经执行、保存，也不要要求重发。只输出 JSON。')
+            'confidence 只评价话题归属，uncertainties 只写归属歧义，材料或权限尚缺不影响明确的交办意图。换话题不需要确认。不要声称已经执行、保存，也不要要求重发。只输出 JSON。')
 
 
 def topic_reply(answer):
