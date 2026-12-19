@@ -529,7 +529,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
-    in_work_hub = False
+    # 进入工作台时默认打开工作总会话；显式续接项目会话时仍按启动参数进入项目。
+    in_work_hub = bool(workspace_chat and task_id is None and resume is None and not continue_latest)
+    work_hub_loaded = False
     daily_title_loaded = False
     footer_models = None
     shown_briefings = set()
@@ -2601,6 +2603,17 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 next_skill_check = 0.0
             scoped_revision = revision_api(call_api, active_project, unresolved=unresolved_project)
             while True:
+                if styled_chat and in_work_hub and task is None and not work_hub_loaded:
+                    try:
+                        history = call_api('/daily-chat')
+                        daily_title = history.get('session_title')
+                        daily_title_loaded = True
+                        for message in history.get('messages', ()):
+                            display_history_message(message)
+                        work_hub_loaded = True
+                    except _LOOKUP_ERRORS:
+                        # 首屏历史读取失败不阻断输入，下一轮空闲时仍可恢复。
+                        pass
                 check_watched_tasks()
                 open_latest, continue_latest = continue_latest, False
                 startup_resume = resume is not None or open_latest
