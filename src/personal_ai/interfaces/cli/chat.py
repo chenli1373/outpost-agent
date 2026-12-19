@@ -134,8 +134,51 @@ def _looks_like_wechat_status(text):
         return has_query or question_like
     # 仅有“连接微信后，帮我看看项目”不能误判为状态查询；没有问题词时，
     # 必须出现更明确的在线/正常/收消息等状态表达。
-    strong_marker = any(word in text for word in ('正常', '在线', '收消息', '收到消息', '连上', '绑定', '接入'))
+    strong_marker = any(word in text for word in ('正常', '在线', '收消息', '收到消息', '连上', '连好', '连接好', '绑定好', '绑定', '接入'))
     return has_marker and (question_like or (has_query and strong_marker))
+
+
+def _wechat_loose_intent(text):
+    """为自然语言控制提供关键词组合兜底，避免必须照抄示例句。"""
+    if '微信' not in text:
+        return None
+    # 复合请求交给普通聊天/模型，避免“连接微信后再帮我看项目”被截断成绑定操作。
+    if any(word in text for word in ('后再', '然后', '之后', '并且', '顺便', '另外', '后')):
+        return None
+    has = lambda *words: any(word in text for word in words)
+    share = has('共享', '分享', '开放')
+    revoke = has('停止', '取消', '撤回', '关闭')
+    current_session = has('本会话', '当前会话', '这个会话', '这条会话')
+    total_session = has('总会话', '主会话')
+
+    if total_session and share and revoke:
+        return 'unshare-main'
+    if total_session and share:
+        return 'share-main'
+    if current_session and share and revoke:
+        return 'unshare'
+    if current_session and share:
+        return 'share'
+    if has('简报', '推送') and has('微信'):
+        if revoke:
+            return 'reports-off'
+        if has('开启', '启用', '打开', '发送', '发到', '推送到'):
+            return 'reports-on'
+        if has('查看', '看看', '查询', '状态', '记录'):
+            return 'reports'
+    if has('会话列表', '可用会话', '哪些会话', '什么会话', '切换会话'):
+        return 'sessions'
+    if total_session and has('切回', '回到', '返回', '切换到'):
+        return 'main'
+    if has('文件申请', '文档申请', '上传申请'):
+        return 'files'
+    if has('语音', '转写', '朗读', '用量') and has('查看', '看看', '查询', '状态', '记录'):
+        return 'voice'
+    if has('解绑', '解除绑定') or (has('取消', '断开', '停止') and has('绑定', '连接')):
+        return 'unbind'
+    if has('二维码', '扫码', '绑定', '接入', '连接', '连上', '接上', '连') and not has('状态', '情况', '正常', '在线'):
+        return 'bind'
+    return None
 
 
 def _wechat_intent(prompt):
@@ -154,6 +197,8 @@ def _wechat_intent(prompt):
         return 'status'
     if _looks_like_wechat_status(text):
         return 'status'
+    if loose := _wechat_loose_intent(text):
+        return loose
     if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
         return 'files'
     if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):
@@ -514,6 +559,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             print_terminal_block(text, flush=flush, error=True)
         else:
             plain_print(text, flush=flush)
+
+    def record_natural_control(prompt, result):
+        try:
+            call_api('/daily-chat/control-history', method='POST', body={
+                'prompt': prompt, 'result': result,
+            })
+        except _LOOKUP_ERRORS:
+            print_error('控制操作已完成，但本次操作未能写入历史。')
 
     def update_session_status(task, project=None):
         nonlocal footer_models, daily_title, daily_title_loaded
@@ -3167,7 +3220,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     continue
                 wechat_intent = _wechat_intent(prompt) if not queued_prompt else None
                 if command == '/wechat' or wechat_intent:
-                    draft = previous_draft
+                    natural_control = bool(wechat_intent and not queued_prompt)
+                    control_result = f'微信控制操作已处理：{wechat_intent or args[0].strip() or "status"}'
+                    draft = '' if natural_control else previous_draft
                     action = wechat_intent or (args[0].strip() if args else 'status')
                     if action.split()[:1] == ['files']:
                         args = action.split()
@@ -3357,9 +3412,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except (KeyboardInterrupt, EOFError):
                         print('已退出扫码等待。')
                     except HTTPError as error:
-                        print_error(str(http_error_detail(error)))
+                        control_result = str(http_error_detail(error))
+                        print_error(control_result)
                     except _LOOKUP_ERRORS:
-                        print_error('暂时无法操作微信连接，请查看 /wechat status。')
+                        control_result = '暂时无法操作微信连接，请查看 /wechat status。'
+                        print_error(control_result)
+                    finally:
+                        if natural_control:
+                            record_natural_control(prompt, control_result)
                     continue
                 if command == '/exit' and not args:
                     return
