@@ -31,13 +31,13 @@ _QUERY = re.compile(r"吗|么|呢|是否|是不是|有没有|还在|能否|能�
 # Shared control vocabulary. It deliberately describes concepts rather than
 # complete sentences; callers still apply the policy gate before execution.
 _WECHAT_ACTIONS = {
-    'unbind': (r'解绑|解除绑定|取消绑定|断开(?:微信)?(?:连接)?|关掉微信连接|不用微信',),
-    'bind': (r'绑定|接入|连上|接上|连接(?:到)?微信|重新连接|扫码(?:登录|连接|绑定)',),
+    'unbind': (r'解绑|解除绑定|取消绑定|取消.{0,8}微信.{0,8}绑定|断开(?:微信)?(?:连接)?|关掉微信连接|不用微信',),
+    'bind': (r'绑定|接入|连上|接上|连接(?:一下|到|上)?(?:我的|个人)?微信|重新连接|扫码(?:登录|连接|绑定)',),
     'connection_status': (r'连接状态|绑定状态|接入状态|微信状态|微信情况|是否连|有没有连|是不是连|还连着|连着没|能否收消息|能不能收消息|能否正常收消息|正常收消息|还能收消息|是否能收消息|在线不在线',),
     'sessions': (r'会话列表|可用会话|共享会话|切换会话|有哪些会话|什么会话',),
     'main': (r'(?<!共享)(?<!开放)(?<!分享)(?:切回主|回到主|切回总|回到总|微信.*主会话|微信.*总会话)',),
     'share_main': (r'(?:共享|开放|分享)(?:当前)?总会话|(?:把|将)(?:当前)?总会话(?:共享|开放|分享)给微信|把总会话给微信',),
-    'unshare_main': (r'取消(?:共享|开放)(?:当前)?总会话|撤回(?:当前)?总会话共享|停止微信共享总会话|取消总会话的微信共享',),
+    'unshare_main': (r'取消(?:共享|开放)(?:当前)?总会话|撤回(?:当前)?总会话共享|停止(?:给|向)?微信共享总会话|取消总会话的微信共享',),
     'share': (r'共享(?:当前|本|这个)?会话|开放(?:当前|本|这个)?会话|把(?:当前|本|这个)?会话给微信',),
     'unshare': (r'取消(?:共享|开放)(?:当前|本|这个)?会话|撤回(?:当前|本|这个)?会话共享|停止微信共享(?:当前|本|这个)?会话',),
     'reports_on': (r'开启|启用|打开', r'(?:定时)?简报.*(?:微信|推送|发送)'),
@@ -74,6 +74,13 @@ def candidates(text: str) -> tuple[IntentCandidate, ...]:
             groups = _WECHAT_ACTIONS.get(action, ())
             matched = _has_any(value, groups) if action not in {'reports_on', 'reports_off', 'reports'} else all(_has_any(value, (group,)) for group in groups)
             if not matched:
+                continue
+            # A connection phrase used as background for another request is
+            # not itself a control action: “连接微信后，帮我看看项目”。
+            if action == 'bind' and re.search(r'(?:后|之后|以后).{0,40}(?:看看|查看|检查|项目|方案|进度)', value):
+                continue
+            # Binding must not steal an explicit unbind/cancel request.
+            if action == 'bind' and re.search(r'取消|断开|解除|停止|撤回|不用', value):
                 continue
             # Explicit negation/how-to text is retained only as a semantic
             # hint for read-only status questions; never turn it into a

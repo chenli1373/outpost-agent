@@ -543,8 +543,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     suggested_handoffs = set()
     last_daily_reply = None
     daily_title = None
-    # 进入工作台时默认打开工作总会话；显式续接项目会话时仍按启动参数进入项目。
-    in_work_hub = bool(workspace_chat and task_id is None and resume is None and not continue_latest)
+    # 统一会话模型下，工作台默认进入主会话。工作进展是主会话中的
+    # 工作视图，用户可以通过导航或自然语言打开，不再强迫启动时进入工作总会话。
+    in_work_hub = False
     work_hub_loaded = False
     daily_title_loaded = False
     footer_models = None
