@@ -120,7 +120,7 @@ TOPIC_ACTIONS = {'conversation': ('continue', 'new_topic', 'handoff')}
 
 def topic_instruction(text):
     return (prompt_for(text, allowed=TOPIC_ACTIONS, context={'space': 'proactive_conversation'}) +
-            '\n在上述 JSON 中增加 reply 字段，填入自然的中文回复。直接回答或补充主动话题用 continue；'
+            '\ndomain 必须是字符串 conversation。action 只能为 continue、new_topic 或 handoff，不允许其他值。必须填写 confidence 和 speech_act。在 JSON 中增加 reply 字段，填入自然的中文回复。直接回答或补充主动话题用 continue；'
             '独立新问题或明确换话题用 new_topic；只有本人本轮明确委托持续工作、修改或交付时用 handoff，'
             'speech_act 用 request。讨论方法、举例、否定、引用或假设不是委托。交接只记录原话，不授予执行权限。'
             'confidence 只评价话题归属，uncertainties 只写归属歧义，材料或权限尚缺不影响明确的交办意图。换话题不需要确认。不要声称已经执行、保存，也不要要求重发。只输出 JSON。')
@@ -134,22 +134,7 @@ def topic_reply(answer):
         return None, answer
     if not isinstance(value, dict) or not isinstance(value.get('reply'), str) or not value['reply'].strip():
         return None, '我没听懂你的意思，想接着聊，还是换个话题？'
-    raw_action = str(value.get('action') or value.get('intent') or '').lower()
-    aliases = {
-        'create': 'handoff', 'work': 'handoff', 'execute': 'handoff', 'dispatch': 'handoff',
-        'discussion': 'continue', 'chat': 'continue', 'reply': 'continue',
-        'switch': 'new_topic', 'topic': 'new_topic',
-    }
-    action = aliases.get(raw_action, raw_action)
-    if action not in TOPIC_ACTIONS['conversation']:
-        return None, value['reply'].strip()
-    confidence = str(value.get('confidence') or 'high').lower()
-    if confidence not in {'high', 'medium', 'low'}:
-        confidence = 'low'
-    intent = SemanticIntent(domain='conversation', action=action,
-        target=str(value['target']) if value.get('target') is not None else None,
-        speech_act=str(value.get('speech_act') or ('request' if action == 'handoff' else 'discussion')),
-        confidence=confidence, needs_confirmation=bool(value.get('needs_confirmation')),
-        uncertainties=tuple(str(x) for x in (value.get('uncertainties') or ())[:5]),
-        reason=str(value.get('reason') or ''), source='model_topic')
+    intent = parse_response(raw, allowed=TOPIC_ACTIONS)
+    if intent.domain != 'conversation':
+        return intent, '我还没判断清楚你是想继续聊，还是交办工作。这次没有更改任何工作。'
     return intent, value['reply'].strip()
