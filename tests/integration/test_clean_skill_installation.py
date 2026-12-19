@@ -723,3 +723,20 @@ def test_skill_invocation_metadata_controls_user_and_model_selection(tmp_path):
         assert 'hidden' in runtime.skill_catalog(bound['task_id'])
         with pytest.raises(StateConflict, match='未授权'):
             library.model_document(digest, hidden_item['version'])
+
+
+def test_local_install_uses_frozen_snapshot_after_source_is_removed(tmp_path):
+    source = tmp_path / 'incoming-skill'
+    source.mkdir()
+    (source / 'SKILL.md').write_text('---\nname: local-demo\ndescription: local demo\n---\n# 本地 Skill\n')
+    store = Store(tmp_path / 'tickets.sqlite3')
+    Memory(store)
+    library = SkillLibrary(store, tmp_path / 'skills')
+
+    installed = library.install_local(source, for_invocation=True)
+    source.rename(tmp_path / 'source-removed')
+
+    document = library.trial_document(installed['version'])
+    resources = library.runtime_resources(installed['version'])
+    assert '# 本地 Skill' in document['markdown']
+    assert (resources['root'] / 'SKILL.md').is_file()
