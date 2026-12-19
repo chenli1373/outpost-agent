@@ -4934,7 +4934,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return result
 
     async def run_daily_chat(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
-                             session_id=None, validate_share=None, draft_base=None, hints=None, shared_binding=None):
+                             session_id=None, validate_share=None, draft_base=None, hints=None, shared_binding=None, workspace_chat=False):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
         identity = model_id
@@ -4979,7 +4979,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding,
-                network_gateway=NetworkGateway.from_environment() if source == 'reply' and not proactive_session else None)
+                network_gateway=NetworkGateway.from_environment() if source == 'reply' and not proactive_session else None, workspace_chat=workspace_chat)
             return message_id, profile.name, selection
 
     @app.get('/daily-chat/memories/last-recall')
@@ -5466,7 +5466,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proactive_session=is_proactive, session_id=session_id,
                     shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
                     validate_share=validate_share if wechat_generation is not None else None,
-                    images=tuple(item.model_dump() for item in request.images))
+                    images=tuple(item.model_dump() for item in request.images), workspace_chat=request.workspace_routing)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:

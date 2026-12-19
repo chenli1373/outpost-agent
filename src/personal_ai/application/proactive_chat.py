@@ -92,7 +92,7 @@ def require_draft_access(required, visible):
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
-                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None):
+                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
     proactive_session = proactive_session or source == 'proactive'
     if proactive_session:
         work_routes = None
@@ -127,7 +127,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态应以任务系统为准。'
                        if work_routes is not None and isinstance(runner, PiRunner) else
                        ('这里是主动聊天。可以聊工作感受。用户要求执行任务时，提示回工作任务重新发送。'
-                        if proactive_session else '用户提出执行要求时，提示选择“交给工作区”核对摘要。不能创建任务、调度或外发。'))
+                        if proactive_session else
+                        '这里是工作任务总会话。没有具体任务时，普通聊天、想法和方案讨论直接正常回答；不要因为没有 task_id 拒绝用户。只有用户明确要求执行、修改文件、调用工具或创建持续工作时，才提示进入任务创建或交办流程。'
+                        if workspace_chat else
+                        '用户提出执行要求时，提示选择“交给工作区”核对摘要。不能创建任务、调度或外发。'))
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
             work_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
