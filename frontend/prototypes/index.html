@@ -439,6 +439,17 @@
     [data-desktop=true] .topbar :is(.brand,#menu,#searchButton,#theme) {display:none}
     [data-desktop=true] .main-header {min-height:68px}
     [data-desktop=true] .sidebar {padding-top:20px}
+    [data-desktop=true] .main {min-width:0}
+    [data-desktop=true] .main-header {padding-inline:clamp(24px,4vw,56px);}
+    [data-desktop=true] .main-content {padding-inline:clamp(24px,4vw,56px);}
+    [data-desktop=true] .composer {width:min(820px,calc(100% - 48px));}
+    .main-heading {min-width:0}
+    .desktop-meta {display:none;align-items:center;gap:7px;margin-top:5px;color:var(--muted);font-size:12px;white-space:nowrap}
+    .desktop-meta-separator {color:var(--subtle)}
+    [data-desktop=true] .desktop-meta {display:flex}
+    [data-desktop=true] .desktop-meta #desktopState {color:var(--blue)}
+    [data-desktop=true] .desktop-meta #desktopState[data-tone=waiting] {color:var(--amber)}
+    [data-desktop=true] .desktop-meta #desktopState[data-tone=error] {color:var(--red)}
 </style>
 </head>
 <body data-layout="c">
@@ -459,7 +470,7 @@
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
     <main class="main">
-      <header class="main-header"><div><div id="context" class="eyebrow"></div><h1></h1></div><button id="panelButton" class="quiet-button" aria-controls="details">查看详情</button></header>
+      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">日常聊天</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>

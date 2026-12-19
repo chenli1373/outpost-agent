@@ -22,6 +22,7 @@ Path=$root
 Terminal=false
 Categories=Utility;Office;
 StartupNotify=true
+Icon=$root/frontend/prototypes/outpost.svg
 DESKTOP
 chmod 0644 "$entry"
 printf '已安装 Outpost Linux 应用入口：%s\n' "$entry"

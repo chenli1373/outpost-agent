@@ -160,7 +160,8 @@ def main(root, argv=(), *, development=False):
             preview_thread.start()
             try:
                 host = Path(__file__).resolve().with_name('linux_window.py')
-                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state)],
+                icon = root / 'frontend' / 'prototypes' / 'outpost.svg'
+                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state), str(icon)],
                                       stdin=subprocess.PIPE, start_new_session=True) as window:
                     try:
                         window.stdin.write((url + '\n').encode())

@@ -20,7 +20,7 @@ def save(path, data):
 
 
 def main():
-    identity, state = sys.argv[1:]
+    identity, state, *icon_args = sys.argv[1:]
     GLib.set_application_name('Outpost')
     app = Gtk.Application(application_id=identity)
     app.register(None)
@@ -36,7 +36,11 @@ def main():
     except (OSError, ValueError):
         geometry = {}
     window = Gtk.ApplicationWindow(application=app, title='Outpost')
-    window.set_icon_name('user-available-symbolic')
+    icon = Path(icon_args[0]) if icon_args else None
+    if icon and icon.is_file():
+        window.set_icon_from_file(str(icon))
+    else:
+        window.set_icon_name('user-available-symbolic')
     window.set_default_size(*geometry.get('size', (1170, 790)))
     if 'position' in geometry:
         x, y = geometry['position']

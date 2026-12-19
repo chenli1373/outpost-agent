@@ -96,6 +96,28 @@ const workPages = live ? ['工作总览','待我处理','产物','长期记忆',
 const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
 const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
+function updateDesktopChrome() {
+  if (!desktop) return;
+  const space = $('#desktopSpace');
+  const state = $('#desktopState');
+  if (!space || !state) return;
+  space.textContent = area === 'work' ? '工作任务' : '日常聊天';
+  state.removeAttribute('data-tone');
+  if (connectionState === 'offline') {
+    state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; return;
+  }
+  if (connectionState === 'stale') {
+    state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; return;
+  }
+  if (busy) {
+    state.textContent = area === 'work' ? '正在处理' : '正在回复'; return;
+  }
+  if (area === 'work' && navigationSummary.work_tasks?.pending_approval) {
+    state.textContent = `${navigationSummary.work_tasks.pending_approval} 个待确认`;
+    state.dataset.tone = 'waiting'; return;
+  }
+  state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
+}
 $('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
 function renderAttachments() {
@@ -178,7 +200,9 @@ function setConnectionState(state) {
   status.textContent = {connected:'已连接', connecting:'正在连接…', offline:'暂时断开', stale:'待核对'}[state];
   retry.hidden = state !== 'offline' && state !== 'stale';
   retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
+  updateDesktopChrome();
 }
+
 function requireRefresh(stale, message) {
   stamp = '';
   $('#delegate').disabled = $('#sendButton').disabled = true;
@@ -194,6 +218,7 @@ $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
     $('#menu').setAttribute('aria-expanded', String(!hidden));
+    saveDesktop();
   } else drawer(!document.body.classList.contains('drawer'));
 };
 $('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
@@ -225,13 +250,14 @@ function setArea(next) {
       renderAttachments(); render();
       feed.scrollTop = current.scroll ?? feed.scrollHeight;
     }
-    drawer(false); show(''); return;
+    drawer(false); show(''); updateDesktopChrome(); return;
   }
   area = next;
   const available = sessions.filter(session => next === 'daily' ? !session.work : session.work);
   if (available.length && !available.includes(current)) current = available[0];
   const target = pagesForArea()[0];
   show(target, false);
+  updateDesktopChrome();
 }
 function navigate() {
   const nav = $('nav');
@@ -277,6 +303,7 @@ function navigate() {
     sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
     switchSession(sessions.at(-1));
   });
+  updateDesktopChrome();
 }
 function nextSessionArea(session) {
   if (session.work === true) return 'work';
@@ -760,7 +787,7 @@ function saveDesktop(immediate=false) {
     draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
   window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
-    selected:hub.id,threads,daily:[...daily],theme:$('#theme').value}));
+    selected:hub.id,threads,daily:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
 }
 function restoreDesktop(saved) {
   if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
@@ -770,7 +797,8 @@ function restoreDesktop(saved) {
     hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
     for (const [id,text] of saved.daily) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
     if (!editor.value) editor.value = drafts.get(current.id)?.text || '';
-    $('#theme').value = saved.theme; theme();
+    $('#theme').value = saved.theme || 'system'; theme();
+    if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); $('#menu').setAttribute('aria-expanded','false'); }
     if (saved.area==='work') setArea('work');
     render();
   }
