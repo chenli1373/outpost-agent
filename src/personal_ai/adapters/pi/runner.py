@@ -14,11 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from ...domain.usage import TokenUsage
 from ...runtime.context import ContextBudget, ContextLimit
 from ...persistence.database import StateConflict, Store
+from ...config import settings
 
 ROOT = Path(__file__).resolve().parents[4]
 # An edit can carry two 256 KiB strings, each expanded up to sixfold by JSON escaping.
 PI_FRAME_LIMIT = 4 * 1024 * 1024
-PI_CALL_TIMEOUT = 180
+PI_CALL_TIMEOUT = settings().model_request_timeout_seconds
 PI_THINKING_CHANGED = '冻结的评测推理级别已变化，请恢复原配置后续跑'
 PI_SETTINGS = {'retry': {'provider': {'maxRetries': 0}}, 'cacheWarming': 'off', 'transport': 'sse'}
 PI_SETTINGS_ERROR = '请将 Pi 的 settings.json 配置为关闭 provider 重试和缓存预热，并使用 SSE 传输'

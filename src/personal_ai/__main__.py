@@ -26,6 +26,7 @@ from .application.repair_service import SKILL_REPAIR_MAX_ROUNDS
 from .application.runtime_service import normalize_session_name
 from .persistence.database import StateConflict
 from .interfaces.cli import format_runtime_status, http_error_detail
+from .config import settings as deployment_settings
 from .interfaces.cli.chat import runtime_chat
 
 
@@ -47,9 +48,10 @@ def read_evaluation_json(path: Path, label: str):
 
 
 def main(argv=None):
+    deployment = deployment_settings()
     parser = argparse.ArgumentParser(prog='personal-ai')
-    parser.add_argument('--state', type=Path, default=Path('.personal-ai'))
-    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--state', type=Path, default=Path(deployment.state_dir))
+    parser.add_argument('--port', type=int, default=deployment.port)
     parser.add_argument('--source', choices=('research', 'weekly'), default='research')
     sub = parser.add_subparsers(dest='command', required=True)
     serve = sub.add_parser('serve')
@@ -533,7 +535,7 @@ def main(argv=None):
                 chat.error(str(error))
     state = args.state.resolve()
     development = (state / 'dev-model-budget').is_dir()
-    output_root = (state.parent / 'outputs' if development else Path.home() / 'personal-ai-data' / 'outputs')
+    output_root = (state.parent / 'outputs' if development else (deployment.path(deployment.output_dir, Path.cwd()) if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs'))
     if development and (destination := getattr(args, 'destination', None)) is not None and args.command.startswith(('export', 'runtime-export')):
         if not destination.resolve().is_relative_to(output_root):
             parser.error(f'开发验收的导出目标须位于 {output_root}')
@@ -634,7 +636,7 @@ def main(argv=None):
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 parser.error('无法读取 MCP 回放配置，请检查 Server 名称、程序、版本、工具及挂载路径')
         identity = f'{runner.provider}/{runner.model}' if runner else 'None/None'
-        app = create_app(state, inbox, token_file.read_text(), runner, model_id=identity, model_catalog=model_catalog,
+        app = create_app(state, inbox, token_file.read_text(), runner, interval=deployment.scheduler_interval_seconds, model_id=identity, model_catalog=model_catalog,
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
                          work_rules_root=args.work_rules_root, launch_directory=args.launch_directory,
                          project_archive_root=output_root, persona_file=args.persona_file,
@@ -645,7 +647,7 @@ def main(argv=None):
             print('未配置模型，Runtime 未启用。若使用 .env，请用 uv run --locked --env-file .env 启动服务。',
                   file=sys.stderr)
         if args.launcher_fds is None:
-            uvicorn.run(app, host='127.0.0.1', port=args.port)
+            uvicorn.run(app, host=deployment.host, port=args.port)
         else:
             import signal
             from threading import Thread
@@ -658,14 +660,14 @@ def main(argv=None):
                 os.kill(os.getpid(), signal.SIGTERM)
 
             with socket.socket(fileno=listen_fd) as listener:
-                if listener.family != socket.AF_INET or listener.getsockname() != ('127.0.0.1', args.port):
+                if listener.family != socket.AF_INET or listener.getsockname() != (deployment.host, args.port):
                     serve.error('服务套接字必须绑定到指定的本地端口。')
-                config = uvicorn.Config(app, host='127.0.0.1', port=args.port, log_level='warning')
+                config = uvicorn.Config(app, host=deployment.host, port=args.port, log_level='warning')
                 Thread(target=stop_after_launcher_exit, daemon=True).start()
                 uvicorn.Server(config).run(sockets=[listener])
         return
 
-    method, path, body, timeout = 'GET', '', None, 15
+    method, path, body, timeout = 'GET', '', None, deployment.api_timeout_seconds
     match args.command:
         case 'list':
             path = '/tickets'

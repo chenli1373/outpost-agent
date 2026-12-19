@@ -19,6 +19,7 @@ from urllib.request import getproxies, proxy_bypass
 
 from .registry import PiToolBinding
 from ..domain.calls import ToolResult
+from ..config import settings
 
 
 DEEPSEEK_API_BASE = 'https://api.deepseek.com'
@@ -335,7 +336,7 @@ def _connect_deepseek(endpoint, timeout, target=None):
 class DeepSeekNetworkClient:
     """Small synchronous HTTP adapter for DeepSeek's official Search and Fetch APIs."""
 
-    def __init__(self, api_key, *, base_url=DEEPSEEK_API_BASE, timeout=30):
+    def __init__(self, api_key, *, base_url=DEEPSEEK_API_BASE, timeout=None):
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError('DeepSeek API key is required')
         parsed = urlsplit(base_url)
@@ -343,7 +344,7 @@ class DeepSeekNetworkClient:
             raise ValueError('DeepSeek base URL must be an HTTPS origin')
         self.api_key = api_key
         self.base_url = urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
-        self.timeout = timeout
+        self.timeout = settings().web_request_timeout_seconds if timeout is None else timeout
 
     def _post(self, path, payload):
         parsed = urlsplit(self.base_url)

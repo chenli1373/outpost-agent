@@ -14,19 +14,21 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
+from ...config import settings
 from .terminal import print_terminal_block
 
 
-PORT = 8765
+PORT = settings().port
 
 
-def wait_for_runtime(service, state, port):
+def wait_for_runtime(service, state, port, host='127.0.0.1'):
     fetch = build_opener(ProxyHandler({})).open
-    deadline = monotonic() + 20
+    deadline = monotonic() + settings().startup_timeout_seconds
     while monotonic() < deadline and service.poll() is None:
         try:
             token = (state / 'api.token').read_text()
-            request = Request(f'http://127.0.0.1:{port}/runtime/doctor',
+            connect_host = '127.0.0.1' if host in {'0.0.0.0', '::'} else host
+            request = Request(f'http://{connect_host}:{port}/runtime/doctor',
                               headers={'Authorization': f'Bearer {token}'})
             with fetch(request, timeout=0.5) as response:
                 if not json.load(response)['confirmed']['runtime_enabled']:
@@ -59,10 +61,12 @@ def main(root, argv=(), *, development=False):
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    deployment = settings()
     launch_directory = Path.cwd()
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
     if args.continue_latest:
         chat_options.append('--continue')
+    # 保留测试/嵌入调用可覆盖 launcher.PORT；默认值来自 .env。
     port = PORT
     run = None
     if development:
@@ -82,8 +86,8 @@ def main(root, argv=(), *, development=False):
         os.chdir(run / 'workspace')
         port = 0
     else:
-        state = root / '.personal-ai'
-        inbox = root / 'inbox'
+        state = deployment.path(deployment.state_dir, root)
+        inbox = deployment.path(deployment.inbox_dir, root)
     inbox.mkdir(exist_ok=True)
     service = None
     lifetime_read, lifetime_write = os.pipe()
@@ -97,7 +101,7 @@ def main(root, argv=(), *, development=False):
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                listener.bind(('127.0.0.1', port))
+                listener.bind((deployment.host, port))
                 listener.listen()
             except OSError as error:
                 sys.exit(f'无法绑定本地端口 {port}（{error.strerror}）。')
@@ -129,7 +133,7 @@ def main(root, argv=(), *, development=False):
                  '--inbox', str(inbox), *service_flags, '--launcher-fds', str(fd), str(lifetime_read)],
                 cwd=root, stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd, lifetime_read),
             )
-        wait_for_runtime(service, state, port)
+        wait_for_runtime(service, state, port, deployment.host)
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:
         print()
