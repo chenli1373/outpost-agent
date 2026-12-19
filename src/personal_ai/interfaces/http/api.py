@@ -5505,6 +5505,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     context_refs=([f"daily_message:{latest['id']}"] if latest else ()),
                     session_id=source_session,
                     handoff_type='explicit_user_request')
+            hints = {}
+            if proactive_handoff is not None:
+                hints['handoff_notice'] = {
+                    'id': proactive_handoff['id'],
+                    'status': proactive_handoff['status'],
+                    'goal': proactive_handoff['goal'],
+                }
             # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
             # ``workspace_routing`` 仍是兼容旧客户端的显式提示，但自然语言
             # 入口不再要求用户先切换“工作模式”：只有强明确的执行措辞才自动
@@ -5515,7 +5522,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             routing_enabled = request.workspace_routing or auto_workspace_routing
             work_routes = ([] if (routing_enabled and not is_proactive
                                   and wechat_generation is None and launch_directory is not None) else None)
-            hints = {}
+            hints = locals().get('hints', {})
             if (managed_runtime and not is_proactive and wechat_generation is None
                     and re.fullmatch(r'(?:帮我|请)?(?:看看|查看|查一下|现在)?(?:工作任务|后台任务|任务进度|工作进度|工作区)(?:现在|最近)?(?:怎么样了|怎么样|进度如何|有什么|有多少|有哪些|的状态|的进度)?[？?。！ ]*', content.strip())):
                 summary = await navigation_summary()

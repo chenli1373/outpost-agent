@@ -152,6 +152,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
         if hints and 'work_status' in hints:
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'])
+        if hints and hints.get('handoff_notice'):
+            control += ('\n系统已经为本轮主动消息建立了待核对的工作交接草稿：' +
+                        json.dumps(hints['handoff_notice'], ensure_ascii=False) +
+                        '。请明确告知用户交接已保存、编号和状态；不要要求用户回到工作区重新描述原要求，也不要声称已经创建或执行工作。')
         memory_model = memory_model or model
         work = []
         if history and not proactive_session and session_id is None:
