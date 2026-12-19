@@ -37,16 +37,24 @@ def heading(width, height, version, session, model, directory, badge):
 
 
 def space_sessions(sessions):
-    daily, projects = [], {}
+    """Return the main conversation and proactive messages as separate groups.
+
+    Work remains a view/object under the main conversation; the terminal only
+    exposes two conversation types and keeps the legacy session IDs intact.
+    """
+    main, proactive, projects = [], [], {}
     for item in sessions:
-        if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
-            daily.append(item)
+        identifier = str(item['session_id'])
+        if identifier.startswith('proactive-chat:'):
+            proactive.append(item)
+        elif identifier.startswith('daily-chat:'):
+            main.append(item)
         else:
             projects.setdefault(item.get('directory'), []).append(item)
-    if not any(str(item['session_id']).startswith('daily-chat:') for item in daily):
-        daily.insert(0, dict(session_id='daily', title='当前对话', status='', directory='日常聊天'))
-    hub = dict(session_id='hub', title='总会话', status='', directory='工作任务')
-    return daily + [hub] + [item for group in projects.values() for item in group], len(daily)
+    if not main:
+        main.insert(0, dict(session_id='daily', title='当前主会话', status='', directory='主会话'))
+    hub = dict(session_id='hub', title='工作总览', status='', directory='工作进展')
+    return main + proactive + [hub] + [item for group in projects.values() for item in group], len(main) + len(proactive)
 
 
 def destinations(sessions, summary, current, work):
@@ -64,12 +72,18 @@ def sidebar(size, rows, split, selected, summary, session, recent):
     left = min(38, max(28, width // 3)) if width >= 68 else width
     unread, approval, attention, running = counts(summary)
     rail = []
-    for i, (_, title, unread_item) in enumerate(rows):
-        if i in (0, split):
+    for i, (identifier, title, unread_item) in enumerate(rows):
+        proactive_row = identifier.startswith('proactive-chat:')
+        if i in (0, split) or proactive_row and (i == 0 or not rows[i - 1][0].startswith('proactive-chat:')):
             if i:
                 rail.append(Text())
-            rail.append(Text('  ' + ('工作任务' if i else '日常聊天'), style='bold'))
-            info = ' · '.join(filter(None, (approval, attention, running))) if i else unread
+            if i == split:
+                heading_text, info = '工作进展', ' · '.join(filter(None, (approval, attention, running)))
+            elif proactive_row:
+                heading_text, info = '主动消息', unread
+            else:
+                heading_text, info = '主会话', ''
+            rail.append(Text('  ' + heading_text, style='bold'))
             if info:
                 rail.append(Text('  ' + info, style='dim'))
         if i == selected:
