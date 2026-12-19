@@ -19,8 +19,8 @@ show_error() {
     exit 1
 }
 
-if ! command -v firefox >/dev/null 2>&1; then
-    show_error '没有找到 Firefox。请安装 Firefox 后再从应用菜单启动。'
+if [[ ! -x /usr/bin/python3 ]] || ! /usr/bin/python3 -I -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("WebKit2", "4.0")' >/dev/null 2>&1; then
+    show_error '缺少 Linux 桌面运行组件。请安装 GTK 3 和 WebKitGTK 4.0 后再启动 Outpost。'
 fi
 if ! command -v uv >/dev/null 2>&1; then
     show_error '没有找到 uv。请先安装 uv，再从应用菜单启动 Outpost。'

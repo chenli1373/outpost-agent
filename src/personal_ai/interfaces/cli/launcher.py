@@ -64,8 +64,10 @@ def main(root, argv=(), *, development=False):
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.desktop:
-        identity = 'org.outpost.' + ('Development' if development else 'Desktop')
-        identity += '.r' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+        # The installed Linux app needs one stable identity so clicking its icon
+        # wakes the existing window instead of creating a second application.
+        identity = 'org.outpost.Development.' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12] \
+            if development else 'org.outpost.Desktop'
         try:
             wake = subprocess.run(['gapplication', 'launch', identity], capture_output=True, timeout=4)
         except (OSError, subprocess.TimeoutExpired):

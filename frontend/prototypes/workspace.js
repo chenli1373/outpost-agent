@@ -96,6 +96,12 @@ const workPages = live ? ['工作总览','待我处理','产物','长期记忆',
 const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
 const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
+function syncDesktopWindowState() {
+  if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
+  window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
+    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天'
+  }));
+}
 function updateDesktopChrome() {
   if (!desktop) return;
   const space = $('#desktopSpace');
@@ -103,6 +109,7 @@ function updateDesktopChrome() {
   if (!space || !state) return;
   space.textContent = area === 'work' ? '工作任务' : '日常聊天';
   state.removeAttribute('data-tone');
+  syncDesktopWindowState();
   if (connectionState === 'offline') {
     state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; return;
   }

@@ -103,6 +103,21 @@ def main():
     menu_button.set_menu_model(menu)
     bar.pack_end(menu_button)
 
+    def window_state(_, message):
+        try:
+            data = json.loads(message.get_js_value().to_string())
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        title = str(data.get('title') or 'Outpost')[:80]
+        subtitle = str(data.get('subtitle') or '')[:80]
+        bar.set_title(title)
+        bar.set_subtitle(subtitle or None)
+
+    manager.register_script_message_handler('windowState')
+    manager.connect('script-message-received::windowState', window_state)
+
     def action(name, text, callback, shortcut):
         item = Gio.SimpleAction.new(name, None)
         item.connect('activate', lambda *_: callback())
