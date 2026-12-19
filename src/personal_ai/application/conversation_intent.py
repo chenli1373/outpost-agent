@@ -26,7 +26,7 @@ class IntentCandidate:
 
 _NEGATION = re.compile(r"不要|别|不用|无需|不必|不准|禁止|不想|先不|暂不|不要再")
 _HOW_TO = re.compile(r"怎么|如何|怎样|能不能教|方法|步骤|是什么意思|会怎样")
-_QUERY = re.compile(r"吗|么|呢|是否|有没有|还在|能否|能不能|可以吗|情况|状态|怎么样|什么情况")
+_QUERY = re.compile(r"吗|么|呢|是否|是不是|有没有|还在|能否|能不能|可以吗|情况|状态|怎么样|什么情况")
 
 
 def candidates(text: str) -> tuple[IntentCandidate, ...]:
@@ -44,11 +44,12 @@ def candidates(text: str) -> tuple[IntentCandidate, ...]:
     result: list[IntentCandidate] = []
 
     if 'wechat' in hints:
-        if ('unbind' in hints and not how_to and not negated
+        if ('unbind' in hints and not how_to
                 and re.search(r"解绑|断开|断掉|取消连接|关掉", value)):
             result.append(IntentCandidate(
-                'wechat', 'unbind', .90, tuple(sorted(hints)), requires_confirmation=True,
-                reason='出现明确的解除连接表达'))
+                'wechat', 'unbind', .90 if not negated else .55, tuple(sorted(hints)),
+                has_negation=negated, is_how_to_question=how_to, requires_confirmation=True,
+                reason='出现解除连接表达，但仍需结合否定和语义确认'))
         if ('bind' in hints and not how_to and not negated
                 and re.search(r"绑定|接入|接上|重新连接", value)):
             result.append(IntentCandidate(
