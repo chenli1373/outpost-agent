@@ -5513,7 +5513,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                       and launch_directory is not None
                                       and should_enable_work_routing(content))
             routing_enabled = request.workspace_routing or auto_workspace_routing
-            work_routes = ([] if (routing_enabled and isinstance(runner, PiRunner) and not is_proactive
+            work_routes = ([] if (routing_enabled and not is_proactive
                                   and wechat_generation is None and launch_directory is not None) else None)
             hints = {}
             if (managed_runtime and not is_proactive and wechat_generation is None
