@@ -649,6 +649,33 @@
       box-shadow: var(--shadow);
     }
     .skip-link:focus { transform: translateY(0); }
+    .desktop-brand { display: none; }
+    [data-desktop=true] .desktop-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 34px;
+      margin: 0 8px 22px;
+      color: var(--text);
+    }
+    [data-desktop=true] .desktop-brand-mark {
+      display: grid;
+      width: 28px;
+      height: 28px;
+      place-items: center;
+      border-radius: 9px;
+      background: var(--text);
+      color: var(--paper);
+      font-size: 14px;
+      font-weight: 750;
+      letter-spacing: -.04em;
+    }
+    [data-desktop=true] .desktop-brand-copy { display: grid; gap: 0; }
+    [data-desktop=true] .desktop-brand-copy strong { font-size: 14px; line-height: 1.2; letter-spacing: -.01em; }
+    [data-desktop=true] .desktop-brand-copy small { color: var(--subtle); font-size: 11px; line-height: 1.2; }
+    [data-desktop=true] .sidebar nav { display: grid; gap: 3px; }
+    [data-desktop=true] .sidebar .area-item { padding: 10px 12px 9px; }
+    [data-desktop=true] .sidebar .section-label { margin-top: 16px; }
     button, select, textarea, input, .palette-option {
       transition: background-color .16s ease, border-color .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
     }
@@ -721,6 +748,7 @@
   </header>
   <div class="workspace">
     <aside class="sidebar" aria-label="导航">
+      <div class="desktop-brand" aria-label="Outpost 个人工作台"><span class="desktop-brand-mark">O</span><span class="desktop-brand-copy"><strong>Outpost</strong><small>个人工作台</small></span></div>
       <nav></nav><div id="sessionTitle" class="section-label">最近会话</div><div id="sessions"></div>
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
