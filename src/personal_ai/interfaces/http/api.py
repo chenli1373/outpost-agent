@@ -5491,7 +5491,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
             # 普通聊天仍可走同一个接口，只有调用方明确打开 workspace_routing
             # 时才给模型 route_work，避免没有 task_id 就阻断普通交流。
-            work_routes = ([] if (request.workspace_routing and managed_runtime and not is_proactive
+            work_routes = ([] if (request.workspace_routing and isinstance(runner, PiRunner) and not is_proactive
                                   and wechat_generation is None and launch_directory is not None) else None)
             hints = {}
             if (managed_runtime and not is_proactive and wechat_generation is None
