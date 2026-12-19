@@ -88,6 +88,8 @@ let model = '';
 let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
+let wechatState = null;
+let wechatBinding = null;
 let navigationSummary = {daily_chat:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = live ? 'daily' : 'work';
 let activityFingerprint = null;
@@ -315,6 +317,10 @@ function navigate() {
     element(item, 'span', detail, 'area-detail');
     if (value === 'daily' && navigationSummary.daily_chat.unread) element(item, 'span', '新', 'badge');
   }
+  const wechat = button(nav, '微信连接', () => show('微信连接'), 'side-item');
+  if (opened === '微信连接') wechat.classList.add('active');
+  wechat.setAttribute('aria-label', '微信连接与管理');
+  element(wechat, 'span', wechatState?.bound ? '已连接' : '未连接', 'area-detail');
   element(nav, 'div', area === 'work' ? '工作' : '对话', 'section-label');
   for (const name of pagesForArea()) {
     if (name === '长期记忆' || name === '提醒设置') element(nav,'div','管理','section-label');
@@ -691,7 +697,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='交接记录') handoffPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
+    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -750,7 +756,8 @@ function layout(mode) {
 }
 const actions = () => [...pages.map(name=>[pageTitle(name),()=>{ const next = dailyPages.includes(name) ? 'daily' : 'work'; setArea(next); if (area === next) show(name); }]),
   ...sessions.map(session=>[session.title,()=>switchSession(session)]),
-  ...lastActivityTasks.map(task=>[`任务 · ${task.title}`,()=>openTask(task)])];
+  ...lastActivityTasks.map(task=>[`任务 · ${task.title}`,()=>openTask(task)]),
+  ['微信连接',()=>show('微信连接')]];
 let filtered = [], index = 0;
 function select(next) {
   search.removeAttribute('aria-activedescendant');
@@ -790,6 +797,7 @@ function openSearch() {
   search.focus();
 }
 $('#searchButton').onclick = openSearch;
+$('#wechatButton').onclick = () => show('微信连接');
 jumpLatest.onclick = () => {
   feed.scrollTo({top: feed.scrollHeight, behavior: 'smooth'});
   jumpLatest.hidden = true;
@@ -1607,6 +1615,7 @@ function delegate() {
 if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
+  loadWechatState();
   sync().finally(async()=>{ window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
 }
@@ -1754,6 +1763,124 @@ async function lifecycle(task,kind) {
   catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
 }
 
+async function wechatRequest(path, method='GET', body) {
+  const options = {method, headers:{'X-Preview':key, 'X-Session':stamp}};
+  if (method !== 'GET') {
+    options.headers.Origin = location.origin;
+    options.headers['Content-Type'] = 'application/json';
+    if (body !== undefined) options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw Error(data.error || `微信服务返回 HTTP ${response.status}`);
+  return data;
+}
+function renderWechatQr(parent, content) {
+  if (!content) return;
+  if (/^(data:image|blob:)/i.test(content)) {
+    const image = element(parent, 'img', '', 'wechat-qr');
+    image.src = content; image.alt = '微信绑定二维码';
+  } else {
+    element(parent, 'p', '二维码内容已生成，但当前桌面环境没有返回图片预览。可以复制下面内容交给支持二维码的工具。', 'memory-note');
+    element(parent, 'code', content, 'wechat-code');
+    button(parent, '复制二维码内容', async () => {
+      try { await navigator.clipboard.writeText(content); $('#notice').textContent = '已复制二维码内容。'; }
+      catch { $('#notice').textContent = '复制失败，请手动选择二维码内容。'; }
+    }, 'secondary');
+  }
+}
+async function startWechatBinding(box) {
+  if (wechatBinding) return;
+  wechatBinding = {cancelled:false};
+  box.replaceChildren();
+  element(box, 'p', '正在生成微信绑定二维码…');
+  try {
+    const start = await wechatRequest('/integrations/wechat/binding', 'POST');
+    if (wechatBinding.cancelled) return;
+    box.replaceChildren();
+    const card = element(box, 'section', '', 'detail-card');
+    element(card, 'strong', '用本人微信扫一扫');
+    element(card, 'p', '扫码后按手机提示确认。二维码有效期约 5 分钟。');
+    renderWechatQr(card, start.qr_content);
+    const status = element(card, 'p', '等待扫码…', 'wechat-binding-status');
+    const cancel = button(card, '取消连接', () => { wechatBinding.cancelled = true; wechatBinding = null; wechatPage(); }, 'secondary');
+    let pin = null;
+    while (wechatBinding && !wechatBinding.cancelled) {
+      const result = await wechatRequest('/integrations/wechat/binding/poll', 'POST', {pin});
+      if (!wechatBinding || wechatBinding.cancelled) return;
+      if (result.status === 'need_verifycode') {
+        const value = prompt('请输入微信显示的验证码');
+        if (!value?.trim()) { wechatBinding.cancelled = true; break; }
+        pin = value.trim(); status.textContent = '正在核对验证码…'; continue;
+      }
+      pin = null;
+      if (result.status === 'wait') status.textContent = '等待扫码…';
+      else if (result.status === 'scaned') status.textContent = '已扫码，等待手机确认…';
+      else if (result.status === 'confirmed') {
+        wechatBinding = null; $('#notice').textContent = '微信已连接。'; await loadWechatState(); wechatPage(); return;
+      } else {
+        wechatBinding = null; status.textContent = result.status === 'expired' ? '二维码已过期，请重新生成。' : '本次绑定未完成。';
+        cancel.textContent = '重新生成二维码'; cancel.onclick = () => startWechatBinding(box); return;
+      }
+    }
+  } catch (error) {
+    wechatBinding = null; box.replaceChildren(); stateCard(box, '无法生成绑定二维码', error.message || '微信连接暂时不可用。', '重新尝试', () => startWechatBinding(box), 'error');
+  }
+}
+async function loadWechatState() {
+  try { wechatState = await wechatRequest('/integrations/wechat'); }
+  catch { wechatState = null; }
+  const button = $('#wechatButton');
+  if (button) { button.classList.toggle('connected', !!wechatState?.bound); button.classList.toggle('unbound', wechatState && !wechatState.bound); button.textContent = wechatState?.bound ? '微信已连接' : '微信'; }
+  if (live) navigate();
+  return wechatState;
+}
+async function wechatPage() {
+  const box = element(panel, 'section');
+  if (wechatBinding) { startWechatBinding(box); return; }
+  element(box, 'p', '桌面版与 CLI 共用同一微信连接状态。连接后可管理共享会话、文件申请和投递状态。', 'inspector-intro');
+  try {
+    const state = await loadWechatState();
+    box.replaceChildren();
+    const statusCard = element(box, 'section', '', 'detail-card');
+    const statusLine = element(statusCard, 'div', '', 'wechat-status');
+    element(statusLine, 'span', '', `status-dot${state?.bound ? '' : ' waiting'}`);
+    element(statusLine, 'strong', state?.bound ? '微信已连接' : '微信尚未连接');
+    element(statusCard, 'p', state?.summary || (state?.bound ? '可以从微信接收和发送已授权的会话消息。' : '连接后可以在微信中继续使用 Outpost。'));
+    if (!state?.bound) {
+      button(statusCard, '连接微信', () => { panel.replaceChildren(); wechatPage(); }, 'primary').onclick = () => startWechatBinding(statusCard);
+    } else {
+      button(statusCard, '解除微信连接', async () => {
+        if (!confirm('解除连接后，微信端将不能继续使用 Outpost。确定吗？')) return;
+        try { await wechatRequest('/integrations/wechat/binding', 'DELETE'); $('#notice').textContent = '微信已解除连接。'; await loadWechatState(); wechatPage(); }
+        catch (error) { $('#notice').textContent = error.message; }
+      }, 'secondary');
+    }
+    const sessions = await wechatRequest('/integrations/wechat/sessions');
+    const sessionCard = element(box, 'section', '', 'detail-card');
+    element(sessionCard, 'strong', '微信可用会话');
+    const rows = Array.isArray(sessions) ? sessions : (sessions.items || sessions.sessions || []);
+    if (!rows.length) element(sessionCard, 'p', '还没有共享会话。');
+    for (const row of rows) element(sessionCard, 'p', `${row.title || row.name || `会话 #${row.id || row.session_id}`} · ${row.shared === false ? '未共享' : '可用'}`);
+    if (state?.bound) button(sessionCard, '共享日常总会话', async () => { try { await wechatRequest('/integrations/wechat/sessions/main', 'POST'); $('#notice').textContent='日常总会话已共享。'; wechatPage(); } catch(error) { $('#notice').textContent=error.message; } }, 'secondary');
+    const files = await wechatRequest('/integrations/wechat/files');
+    const fileRows = Array.isArray(files) ? files : (files.items || files.requests || []);
+    const fileCard = element(box, 'section', '', 'detail-card');
+    element(fileCard, 'strong', '微信文件申请');
+    if (!fileRows.length) element(fileCard, 'p', '目前没有待处理的文件申请。');
+    for (const row of fileRows) {
+      const item = element(fileCard, 'div', '', 'wechat-file-row');
+      element(item, 'p', `#${row.input_id || row.id} · ${row.name || '未命名文件'}`);
+      if (row.question) element(item, 'small', row.question);
+      const actions = element(item, 'div', '', 'button-row');
+      button(actions, '允许', async () => { try { await wechatRequest(`/integrations/wechat/files/${row.input_id || row.id}`, 'POST', {approved:true, digest:row.digest}); wechatPage(); } catch(error) { $('#notice').textContent=error.message; } }, 'secondary');
+      button(actions, '拒绝', async () => { try { await wechatRequest(`/integrations/wechat/files/${row.input_id || row.id}`, 'POST', {approved:false}); wechatPage(); } catch(error) { $('#notice').textContent=error.message; } }, 'quiet-button');
+    }
+  } catch (error) {
+    box.replaceChildren(); stateCard(box, '暂时无法读取微信状态', error.message || '本机服务暂时不可用。', '重新读取', () => show('微信连接'), 'error');
+  }
+}
 async function settingsPage() {
   const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
