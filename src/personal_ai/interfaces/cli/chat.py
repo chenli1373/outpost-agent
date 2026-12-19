@@ -70,7 +70,7 @@ _CONTINUE_ORDER = re.compile(r'(?:continue|继续|接着做|继续(?:刚才的|�
 _CONTINUE_WRITING = re.compile(r'(?:请)?(?:继续写|接着写|续写)(?:[，,:：][ \t]*(?P<instruction>\S[\s\S]*))?[。！!.]?')
 _EXISTING_MATERIAL_ORDER = re.compile(
     r'(?:请)?(?:继续|接着做)[，,：:][ \t]*(?:[^。！？\n]+?就)?(?:只)?用(?:已有|现有)资料[^\n]*')
-_WECHAT_REQUEST = re.compile(r'^(?:请问|麻烦你|麻烦|请你|请|我想要|我想|我要|我需要|能不能|可不可以|可以|能)?(?:先)?(?:帮我|给我)?')
+_WECHAT_REQUEST = re.compile(r'^(?:请问|麻烦你|麻烦|请你|请|你|我想要|我想|我要|我需要|能不能|可不可以|可以|能)?(?:先)?(?:帮我|帮忙|给我)?')
 _WECHAT_END = re.compile(r'(?:一下|可以吗|行吗|好吗|吧|呀|啊|呢|吗|哈)+$')
 _WECHAT_ACTIONS = {
     'status': '查看连接、当前会话和排队状态',
@@ -103,7 +103,7 @@ _WECHAT_INTENTS = {
     'unshare-main': r'(?:停止|取消)(?:向|给)?微信共享(?:当前)?总会话|取消(?:总会话的微信共享|微信总会话共享)',
     'unshare': r'(?:停止|取消|撤回)(?:向|给)?微信共享(?:本会话|当前会话|这个会话)|(?:取消|撤回)(?:本会话|当前会话|这个会话)(?:的)?微信共享',
     'bind': r'(?:扫码)?(?:连接|绑定|接入|连上|连|绑定一下|连接一下)(?:我的|个人)?微信|(?:把|将)(?:我的|个人)?微信(?:连接|接入|绑定|连上|连起来)|(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|(?:打开|显示|生成|获取)(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|扫码(?:登录|连接|绑定)微信',
-    'status': r'(?:(?:查看|看看|查查|检查|确认)(?:一下)?)?微信(?:现在|目前)?(?:的)?(?:连接|绑定|接入)?状态|微信(?:现在|目前)?(?:是不是|有没有|是否|已经|已)?(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?|(?:看看|查查|检查|确认)(?:一下)?微信(?:现在|目前)?(?:是否|有没有)(?:连上|绑定|连接)',
+    'status': r'(?:(?:查看|看看|查查|检查|确认|看下|看)(?:一下)?)?微信(?:现在|目前)?(?:的)?(?:连接|绑定|接入)?状态|微信(?:现在|目前)?(?:是不是|有没有|是否|已经|已)?(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?|(?:看看|查查|检查|确认|看下|看)(?:一下)?微信(?:现在|目前)?(?:是否|有没有)(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?',
     'unbind': r'(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:我的|个人)?微信(?:连接|绑定)?|微信(?:的)?(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:连接|绑定)?|(?:断开|解除|取消)(?:我的|个人)?微信(?:的)?(?:连接|绑定)|(?:把|将)(?:我的|个人)?微信(?:断开|解绑|解除绑定)',
     'share': r'(?:把|将)(?:本会话|这(?:个|条)会话|当前会话)(?:共享|开放|分享)给微信|(?:给|在)微信(?:共享|开放|分享)(?:本会话|这个会话|当前会话)|(?:共享|开放|分享)(?:本会话|这个会话|当前会话)给微信',
     'sessions': r'微信(?:端|上|里)?(?:有|能用|可用|可以切换到)?(?:哪些|什么)(?:可用|已共享)?会话|(?:(?:查看|看看|列出|显示)(?:一下)?)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话列表|(?:列出|查看|看看)(?:一下)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话',
@@ -120,6 +120,11 @@ def _wechat_intent(prompt):
     text = _WECHAT_END.sub('', text)
     if text in {'解绑', '解绑一下', '取消绑定', '断开连接'}:
         return 'unbind'
+    # Short status questions are common in the CLI. They should not fall
+    # through to the model, regardless of whether the user is in daily chat
+    # or the work hub.
+    if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
+        return 'status'
     if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
         return 'files'
     if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):
@@ -4556,7 +4561,18 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             draft = previous_draft
                             continue
                         if full_screen and workspace_chat and choice in ('hub', 'daily'):
-                            in_work_hub = choice == 'hub'
+                            if choice == 'hub':
+                                # The work hub is the persistent total conversation
+                                # used for work routing. Reload its daily-chat history
+                                # when returning from the navigation rail; otherwise
+                                # the rail switch would show a blank transcript.
+                                history = call_api('/daily-chat')
+                                daily_title, daily_title_loaded = history.get('session_title'), True
+                                in_work_hub = True
+                                for message in history.get('messages', ()):
+                                    display_history_message(message)
+                            else:
+                                in_work_hub = False
                             task_id, opened_history, pending_session_name = None, False, None
                             last_daily_reply = None
                             break
