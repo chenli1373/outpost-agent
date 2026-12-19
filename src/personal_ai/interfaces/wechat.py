@@ -589,6 +589,12 @@ class WeChatConnector:
             if item['selection'] == 'proactive':
                 db.execute("UPDATE wechat_private_inputs SET status='proactive_queued' WHERE id=?", (item['id'],))
                 return WeChatReceipt(event.message_id, 'queued')
+            # 旧版 main 可能仍指向一个执行中的任务。保留任务和回执，
+            # 但新对话不能继承它的队列、工具或外发授权。
+            if (item['selection'] == 'main' and self.daily_reply is not None and resume is None
+                    and not attachment and not re.match(r'^用\s*DeepSeek\s*(?:看|分析)', event.text.strip(), re.I)):
+                db.execute("UPDATE wechat_private_inputs SET status='daily_queued',task_id=NULL WHERE id=?", (item['id'],))
+                return WeChatReceipt(event.message_id, 'queued')
             if daily and resume is None:
                 if re.match(r'^用\s*DeepSeek\s*(?:看|分析)', event.text.strip(), re.IGNORECASE):
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
@@ -720,7 +726,7 @@ class WeChatConnector:
     def _sessions(self, db, generation):
         db.create_function('wechat_title', 2, _session_title)
         sessions = [dict(row) for row in db.execute('''SELECT w.selection,w.task_id,
-                CASE WHEN w.selection='main' THEN '工作任务 · 总会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
+                CASE WHEN w.selection='main' THEN '微信主会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
                 s.id AS session_id,p.directory AS project
             FROM wechat_private_sessions w JOIN runtime_tasks t ON t.id=w.task_id
             LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
@@ -729,12 +735,11 @@ class WeChatConnector:
             WHERE w.generation=? AND t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY s.id''',
                                                     (generation,))]
         if not any(row['selection'] == 'main' for row in sessions):
-            sessions.insert(0, {'selection': 'main', 'task_id': None, 'title': '总会话', 'session_id': None})
+            sessions.insert(0, {'selection': 'main', 'task_id': None, 'title': '微信主会话', 'session_id': None})
         daily = db.execute('SELECT daily_session_id FROM wechat_private_binding WHERE generation=?',
                            (generation,)).fetchone()
         if daily and daily[0] is not None:
-            next(row for row in sessions if row['selection'] == 'main')['title'] = '工作任务 · 总会话'
-            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '主会话', 'session_id': None})
+            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '电脑共享主会话', 'session_id': None})
         if self.proactive_reply is not None:
             sessions.append({'selection': 'proactive', 'task_id': None, 'title': '主动聊天', 'session_id': None})
         return sessions
@@ -1475,7 +1480,8 @@ class WeChatConnector:
             answer = json.loads(row['work_answer']) if row['work_answer'] else {}
             kwargs = {'selection': answer} if 'stamp' in answer else answer
             if row['status'] == 'daily_running':
-                text = await self.daily_reply(row['text'], row['generation'], int(row['selection'].split(':')[1]), **kwargs)
+                session = None if row['selection'] == 'main' else int(row['selection'].split(':')[1])
+                text = await self.daily_reply(row['text'], row['generation'], session, **kwargs)
                 if isinstance(text, dict) and 'work_question' in text:
                     menu = text['work_question']
                     question = json.dumps(dict(menu, prompt=row['text'], expires=time()+_FOLLOWUP_SECONDS), ensure_ascii=False)
@@ -1487,10 +1493,17 @@ class WeChatConnector:
             if isinstance(text, dict) and 'question_id' in text:
                 question = json.dumps({'question_id': text['question_id']})
                 text = text['text']
-            if row['status'] == 'proactive_running':
+            if isinstance(text, dict) and 'main_reply' in text:
+                text = text['main_reply']
+                with self.store.session() as db:
+                    db.execute("""UPDATE wechat_private_binding SET selection='main',task_id=NULL
+                        WHERE generation=? AND active=1 AND selection='proactive'
+                        AND NOT EXISTS (SELECT 1 FROM wechat_private_inputs WHERE generation=? AND id>?)""",
+                        (row['generation'], row['generation'], row['id']))
+            elif row['status'] == 'proactive_running':
                 text = f'[主动聊天]\n{text}'
         except (StateConflict, ValueError):
-            text = ('总会话暂时无法回复，请在电脑端查看会话或重新共享。' if row['status'] == 'daily_running'
+            text = ('主会话暂时无法回复，请稍后再试。' if row['status'] == 'daily_running'
                     else '主动聊天暂时无法回复，请在电脑端查看会话。')
         with self.store.session() as db:
             # 共享撤回时已替换为本地提示，迟到的回复不能覆盖它，即使同一会话再次共享。
@@ -1968,7 +1981,7 @@ class WeChatConnector:
                         AND n.id>u.id AND n.created_at<=e.created_at)
                     ORDER BY e.id DESC LIMIT 1)
                 WHERE (i.status IN ('notice','send_inbox','send_voice','send_artifact','send_report')
-                    OR (i.status='daily_reply' AND i.selection='daily:'||b.daily_session_id)
+                    OR (i.status='daily_reply' AND (i.selection='main' OR i.selection='daily:'||b.daily_session_id))
                     OR (i.status='accepted' AND (m.id IS NOT NULL OR finish_status IN (
                         'failed','blocked','cancelled','interrupted','context_limit','iteration_limit'))
                     AND t.session_deleted_at IS NULL AND t.session_archived=0)) AND i.context_token<>''

@@ -141,6 +141,9 @@ class ProactiveChatRecords(WorkContext):
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
             chat_schema.finish_upgrade(db, upgrade)
+            db.execute("""CREATE TABLE IF NOT EXISTS wechat_main_sessions (
+                generation TEXT PRIMARY KEY, session_id INTEGER UNIQUE NOT NULL
+                REFERENCES daily_chat_sessions(id) ON DELETE CASCADE)""")
             # 派生索引随对应摘要删除，不修改已有会话表的校验记录。
             db.execute("""CREATE TABLE IF NOT EXISTS work_practice_candidates (
                 owner INTEGER, number INTEGER, version INTEGER, evidence TEXT NOT NULL,
@@ -174,11 +177,18 @@ class ProactiveChatRecords(WorkContext):
                 raise StateConflict('只能引用这段聊天里的消息。')
 
     def create_handoff(self, *, goal, confirmed_requirements=(), open_questions=(), context_refs=(),
-                       excluded_content=(), handoff_type='explicit_user_request', session_id=None):
+                       excluded_content=(), handoff_type='explicit_user_request', session_id=None, db=None):
         now = self.clock().isoformat()
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
+        nested = db is not None
+        with (nullcontext(db) if nested else self.store.session()) as db:
+            if not nested:
+                db.execute('BEGIN IMMEDIATE')
             source = session_id or self._current(db)
+            if nested:
+                old = db.execute("""SELECT * FROM daily_handoff_records WHERE source_session_id=?
+                    AND goal=? AND status IN ('draft','confirmed') ORDER BY id DESC LIMIT 1""", (source, goal)).fetchone()
+                if old:
+                    return self._handoff_row(old)
             self._check_refs(db, source, context_refs)
             if source is None or db.execute('SELECT 1 FROM daily_chat_sessions WHERE id=? AND archived=0', (source,)).fetchone() is None:
                 raise StateConflict('日常聊天会话不存在或已归档。')
@@ -489,6 +499,17 @@ class ProactiveChatRecords(WorkContext):
             if (work[0] if work else 0) != work_items.focus(db, owner):
                 raise StaleQuestion()
 
+    def wechat_main(self, generation, *, create=False):
+        # 绑定代次是隔离边界；绝不借用当前电脑会话或共享授权字段。
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
+            row = db.execute('SELECT session_id FROM wechat_main_sessions WHERE generation=?', (generation,)).fetchone()
+            if row or not create:
+                return row[0] if row else None
+            session = db.execute('INSERT INTO daily_chat_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
+            db.execute('INSERT INTO wechat_main_sessions VALUES (?,?)', (generation, session))
+            return session
+
     def active_session_id(self):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -744,7 +765,26 @@ class ProactiveChatRecords(WorkContext):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
-    def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None):
+    def transfer_topic(self, generation, message, *, session_id=None):
+        # 只移动本轮用户消息。主动历史、模型的私聊回复与记忆不进入主会话。
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            owner = session_id or self._active_session(db)
+            self.require_daily_session(owner, db=db)
+            changed = db.execute("""UPDATE daily_chat_generations SET status='completed',message_id=?
+                WHERE id=? AND status='generating' AND source='reply' AND activity_revision=(
+                    SELECT activity_revision FROM proactive_chat_state WHERE id=1)""", (message, generation))
+            if not changed.rowcount or not db.execute("""UPDATE daily_chat_messages SET session_id=?
+                    WHERE id=? AND role='user' AND session_id=? AND id=(
+                    SELECT last_message_id FROM proactive_chat_state WHERE id=1)""",
+                    (owner, message, self._proactive_session(db))).rowcount:
+                raise StateConflict('话题已变化，请查看最新消息。')
+            db.execute('INSERT INTO daily_work_index VALUES (?,?)', (message, classify('user',
+                db.execute('SELECT content FROM daily_chat_messages WHERE id=?', (message,)).fetchone()[0])))
+            db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
+        return message
+
+    def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None, handoff=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -754,6 +794,19 @@ class ProactiveChatRecords(WorkContext):
             if (row is None or row['status'] != 'generating' or state['activity_revision'] != row['activity_revision']
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
+            if handoff is not None:
+                owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
+                request = db.execute("""SELECT id,content FROM daily_chat_messages WHERE session_id=?
+                    AND role='user' ORDER BY id DESC LIMIT 1""", (owner,)).fetchone()
+                if not request:
+                    raise StateConflict('没有可核对的交办原文。')
+                item = self.create_handoff(goal=request['content'], session_id=owner, db=db,
+                    context_refs=[f"daily_message:{request['id']}"])
+                handoff.update(item)
+                text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
+                        f"交办摘要 #{item['id']} 已确认，尚未执行。")
+                if session_id and item['status'] == 'draft':
+                    text += f"回复“确认交接 {item['id']}”提交给工作进展，或回复“继续讨论 {item['id']}”暂缓。"
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
@@ -762,7 +815,7 @@ class ProactiveChatRecords(WorkContext):
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
                                            json.dumps(recall.get('diagnostics', {}))))
-            if source == 'reply' and not proactive_session and session_id is None and not model_question(text):
+            if source == 'reply' and not proactive_session and session_id is None and handoff is None and not model_question(text):
                 owner = self._current(db)
                 request = db.execute("SELECT content FROM daily_chat_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (owner,)).fetchone()
                 if draft_base:
@@ -842,7 +895,7 @@ class ProactiveChatRecords(WorkContext):
             current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if action == 'open':
                 if session_id == self._proactive_session(db) or db.execute(
-                        'UPDATE daily_chat_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
+                        'UPDATE daily_chat_sessions SET archived=0 WHERE id=? AND id NOT IN (SELECT session_id FROM wechat_main_sessions)', (session_id,)).rowcount != 1:
                     raise KeyError(session_id)
                 if selection is not None:
                     self._set_session_model(db, session_id, selection)
@@ -885,7 +938,7 @@ class ProactiveChatRecords(WorkContext):
                          (SELECT substr(content,1,80) FROM daily_chat_messages
                           WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title
                 FROM daily_chat_sessions s
-                WHERE s.archived=? AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
+                WHERE s.archived=? AND s.id NOT IN (SELECT session_id FROM wechat_main_sessions) AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
                   AND EXISTS (SELECT 1 FROM daily_chat_messages WHERE session_id=s.id)
                 ORDER BY updated_at DESC,s.id DESC""", (archived,))]
 

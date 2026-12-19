@@ -41,7 +41,7 @@ def evaluate(intent: SemanticIntent, *, allowed_actions: Iterable[str] = (),
         return IntentPolicyDecision('reject', '该入口不允许这个动作', intent.action)
     if not state_available:
         return IntentPolicyDecision('clarify', '缺少执行所需的当前状态或目标', intent.action)
-    if intent.uncertainties or intent.confidence == 'low':
+    if intent.uncertainties or intent.confidence != 'high':
         return IntentPolicyDecision('clarify', '模型对目标或动作仍不确定', intent.action)
     if intent.action in HIGH_RISK_ACTIONS or intent.needs_confirmation:
         return IntentPolicyDecision('confirm', '该动作可能产生不可逆或外发副作用', intent.action)

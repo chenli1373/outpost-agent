@@ -113,3 +113,26 @@ async def classify(records, runner, text: str, *, model: str, owner: int | str,
     except (StateConflict, TimeoutError, OSError, ValueError) as error:
         logger.warning('统一会话意图判断失败：%s', type(error).__name__)
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型判断暂不可用',), source='model_error')
+
+
+TOPIC_ACTIONS = {'conversation': ('continue', 'new_topic', 'handoff')}
+
+
+def topic_instruction(text):
+    return (prompt_for(text, allowed=TOPIC_ACTIONS, context={'space': 'proactive_conversation'}) +
+            '\n在上述 JSON 中增加 reply 字段，填入自然的中文回复。直接回答或补充主动话题用 continue；'
+            '独立新问题或明确换话题用 new_topic；只有本人本轮明确委托持续工作、修改或交付时用 handoff，'
+            'speech_act 用 request。讨论方法、举例、否定、引用或假设不是委托。交接只记录原话，不授予执行权限。'
+            '不要声称已经执行、保存，也不要要求重发。只输出 JSON。')
+
+
+def topic_reply(answer):
+    raw = answer.strip().removeprefix('```json').removesuffix('```').strip()
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None, answer
+    if not isinstance(value, dict) or not isinstance(value.get('reply'), str) or not value['reply'].strip():
+        return None, '我没听懂你的意思，想接着聊，还是换个话题？'
+    intent = parse_response(raw, allowed=TOPIC_ACTIONS)
+    return intent, value['reply'].strip()

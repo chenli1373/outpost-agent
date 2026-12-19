@@ -86,7 +86,6 @@ from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.semantic_intent import classify as classify_semantic_intent
-from ...application.conversation_intent import should_enable_work_routing
 from ...application.intent_policy import evaluate as evaluate_intent
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_hub import inline_prompt, ACTIONS as HUB_ACTIONS, preview as hub_preview, classify as hub_classify, project_name as hub_project_name
@@ -5380,14 +5379,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def reply_wechat_main(text, generation, session_id, *, selection=None, answer_to=None):
         binding = clawbot.connector.binding()
-        if not binding or binding['generation'] != generation or binding['daily_session_id'] != session_id:
+        private = session_id is None
+        if not binding or binding['generation'] != generation or (not private and binding['daily_session_id'] != session_id):
             raise StateConflict('微信共享会话已变化。')
+        if private:
+            session_id = proactive.wechat_main(generation, create=True)
         proactive.require_daily_session(session_id)
         if not selection and answer_to is None:
             notice = handoff_dialogue(text, session_id)
             if notice:
                 return notice['text']
-        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to)
+        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to, private=private)
 
     def handoff_dialogue(text, session_id):
         action = re.fullmatch(r'(?:请|帮我|麻烦)?(?:把(?:刚才|上面|这个|这件事)(?:的)?(?:内容|要求|方案)?)?(?:交给工作区|转到工作任务|转交工作区|交给工作任务)[：: ]*(.*)', text.strip(), re.S)
@@ -5427,10 +5429,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(422, '请说明要交给工作区的要求。')
         return result
 
-    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None):
+    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None, private=False):
         try:
             result = await reply_daily_chat(DailyChatPrompt(prompt=text, work_selection=selection, answer_to=answer_to),
-                                            wechat_generation=generation, session_id=session_id)
+                                            wechat_generation=generation, session_id=session_id, private=private)
             if 'work_question' in result:
                 return result
         except StaleQuestion as error:
@@ -5440,11 +5442,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
+        if result.get('new_topic'):
+            return {'main_reply': reply}
         if model_question(reply):
             return {'question_id': result['message_id'], 'text': reply}
         return reply
 
-    async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None):
+    async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, private=False):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
@@ -5454,7 +5458,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if binding is None or binding['generation'] != wechat_generation:
                 raise StateConflict('微信绑定已失效')
             if session_id is not None:
-                if binding['daily_session_id'] != session_id:
+                expected = proactive.wechat_main(wechat_generation) if private else binding['daily_session_id']
+                if expected != session_id:
                     raise StateConflict('微信总会话共享已变更')
                 proactive.require_daily_session(session_id)
             return binding
@@ -5489,40 +5494,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
-            proactive_handoff = None
-            if is_proactive and request.answer_to is None and not request.images and re.search(
-                    r'(?:创建|新建|交办|开始(?:按|执行)|执行|落实|实施|做成|生成|修改|整理|分析|调查|核对|写一份)',
-                    content) and not re.search(r'(?:不要|别|不必|先不|只是|仅讨论|怎么做|如何做)', content):
-                # 主动聊天只能形成可核对的交接草稿，不能直接取得任务、文件
-                # 或外发权限。相同原话重复投递时复用草稿，避免重复交接。
-                source_session = proactive_session_id or proactive.active_session_id()
-                latest = next((row for row in reversed(proactive.messages(proactive_session=True, limit=8))
-                               if row['role'] == 'user'), None)
-                existing = next((item for item in proactive.handoffs(session_id=source_session)
-                                 if item['goal'] == content and item['status'] in {'draft', 'confirmed'}), None)
-                proactive_handoff = existing or proactive.create_handoff(
-                    goal=content,
-                    context_refs=([f"daily_message:{latest['id']}"] if latest else ()),
-                    session_id=source_session,
-                    handoff_type='explicit_user_request')
-            hints = {}
-            if proactive_handoff is not None:
-                hints['handoff_notice'] = {
-                    'id': proactive_handoff['id'],
-                    'status': proactive_handoff['status'],
-                    'goal': proactive_handoff['goal'],
-                }
-            # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
-            # ``workspace_routing`` 仍是兼容旧客户端的显式提示，但自然语言
-            # 入口不再要求用户先切换“工作模式”：只有强明确的执行措辞才自动
-            # 提供无执行权限的 route_work 能力，普通聊天仍保持普通聊天。
-            auto_workspace_routing = (not is_proactive and wechat_generation is None
-                                      and launch_directory is not None
-                                      and should_enable_work_routing(content))
-            routing_enabled = request.workspace_routing or auto_workspace_routing
-            work_routes = ([] if (routing_enabled and not is_proactive
-                                  and wechat_generation is None and launch_directory is not None) else None)
-            hints = locals().get('hints', {})
+            # 所有主会话用同一个无执行权限的提议工具。只有支持后续授权的客户端
+            # 接收原始提议；其余入口落为可核对草稿，绝不把工具结果当成执行授权。
+            routing_enabled = not is_proactive and launch_directory is not None
+            work_routes = [] if routing_enabled else None
+            hints = {'draft_route': not request.workspace_routing or wechat_generation is not None}
+            if is_proactive and wechat_generation is not None:
+                hints['main_destination'] = proactive.wechat_main(wechat_generation, create=True)
             if (managed_runtime and not is_proactive and wechat_generation is None
                     and re.fullmatch(r'(?:帮我|请)?(?:看看|查看|查一下|现在)?(?:工作任务|后台任务|任务进度|工作进度|工作区)(?:现在|最近)?(?:怎么样了|怎么样|进度如何|有什么|有多少|有哪些|的状态|的进度)?[？?。！ ]*', content.strip())):
                 summary = await navigation_summary()
@@ -5531,9 +5509,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 message_id, persona_name, selection = await run_daily_chat(hints=hints,
                     source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
                     proactive_session=is_proactive, session_id=session_id,
-                    shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
+                    shared_binding=validate_share if session_id is not None and wechat_generation is not None and not private else None,
                     validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images), workspace_chat=routing_enabled)
+                if hints.get('new_topic'):
+                    # 跨隐私边界时重新生成，不能直接转发读过主动历史的回答。
+                    hints['topic_usage'] = proactive.reply_usage(message_id)
+                    session_id = hints.get('main_destination')
+                    private = wechat_generation is not None
+                    is_proactive = False
+                    message_id, persona_name, selection = await run_daily_chat(
+                        source='reply', session_id=session_id, hints=hints, workspace_chat=True,
+                        validate_share=validate_share if private else None)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:
@@ -5553,6 +5540,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。日常聊天回复失败，{detail}。') from error
+            hints.pop('draft_route', None)
+            hints.pop('main_destination', None)
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
@@ -5560,7 +5549,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
-                    **({'handoff': proactive_handoff} if proactive_handoff else {}),
                     # Stable machine-readable taxonomy for all clients. Keep
                     # legacy titles for compatibility, while new clients can
                     # render 主会话 / 主动消息 without inferring from names.
@@ -5568,7 +5556,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
                     **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
-                    **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes else {})}
+                    **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes and wechat_generation is None else {})}
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():
