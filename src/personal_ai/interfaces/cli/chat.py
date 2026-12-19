@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import IncompleteRead
+from io import StringIO
 import json
 import os
 import re
@@ -3145,28 +3146,28 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             start = call_api(f'{endpoint}/binding', method='POST')
                             qr = QRCode()
                             qr.add_data(start['qr_content'])
-                            # runtime_chat 已经处于外层备用全屏时，不能再次切换并退出备用屏幕；
-                            # 终端备用屏幕不是可嵌套栈，内层退出会把外层 CLI 一并带回 shell 缓冲区。
-                            with composer.alternate_screen() if not os.environ.get('OUTPOST_CLI_FULLSCREEN') else nullcontext():
-                                print('请用本人微信扫一扫，按手机提示确认。按 Ctrl+C 退出。', flush=True)
-                                qr.print_ascii(tty=False)
-                                sys.stdout.flush()
-                                pin = None
-                                while True:
-                                    reply = call_api(f'{endpoint}/binding/poll', method='POST', body={'pin': pin}, timeout=45)
-                                    status = reply['status']
-                                    if status == 'need_verifycode':
-                                        from getpass import getpass
-
-                                        pin = getpass('输入微信显示的验证码（直接回车退出）：').strip()
-                                        if not pin:
-                                            status = 'cancelled'
+                            block = StringIO()
+                            block.write('  请用本人微信扫一扫，按手机提示确认。按 Ctrl+C 退出。\n\n')
+                            qr.print_ascii(out=block, tty=False)
+                            pin = None
+                            while True:
+                                # Close the QR block before getpass writes to the terminal.
+                                with composer.temporary_block(block.getvalue()) if pin is None else nullcontext():
+                                    while True:
+                                        reply = call_api(f'{endpoint}/binding/poll', method='POST', body={'pin': pin}, timeout=45)
+                                        status = reply['status']
+                                        if status not in {'wait', 'scaned'}:
                                             break
-                                    elif status in {'wait', 'scaned'}:
                                         pin = None
                                         sleep(0.5)
-                                    else:
-                                        break
+                                if status != 'need_verifycode':
+                                    break
+                                from getpass import getpass
+
+                                pin = getpass('输入微信显示的验证码（直接回车退出）：').strip()
+                                if not pin:
+                                    status = 'cancelled'
+                                    break
                             if status == 'confirmed':
                                 composer.wechat_connect_shortcut = False
                                 print('微信已绑定。')
