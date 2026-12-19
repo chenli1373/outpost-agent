@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -61,6 +62,7 @@ def main(root, argv=(), *, development=False):
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
         parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
+        parser.add_argument('--reset-runtime', action='store_true', help='清理并重新创建本轮开发验收环境')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.desktop:
@@ -95,14 +97,24 @@ def main(root, argv=(), *, development=False):
             parser.error('--max-model-calls 必须为正整数')
         base = root / '.acceptance' / 'dev-runtime'
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run = Path(mkdtemp(prefix='run-', dir=base))
+        current = base / 'current'
+        if args.reset_runtime and (current.exists() or current.is_symlink()):
+            if current.is_symlink() or current.is_file():
+                current.unlink()
+            else:
+                shutil.rmtree(current)
+        if current.exists() or current.is_symlink():
+            run = current.resolve()
+        else:
+            run = Path(mkdtemp(prefix='run-', dir=base))
+            current.symlink_to(run.name, target_is_directory=True)
         state = run / 'state'
-        state.mkdir(mode=0o700)
+        state.mkdir(mode=0o700, exist_ok=True)
         budget = state / 'dev-model-budget'
-        budget.mkdir(mode=0o700)
+        budget.mkdir(mode=0o700, exist_ok=True)
         (budget / 'limit').write_text(str(args.max_model_calls))
         for name in ('workspace', 'outputs'):
-            (run / name).mkdir()
+            (run / name).mkdir(exist_ok=True)
         inbox = run / 'inbox'
         os.chdir(run / 'workspace')
         port = 0
