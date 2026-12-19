@@ -495,6 +495,8 @@
     .main-heading {min-width:0}
     .desktop-meta {display:none;align-items:center;gap:7px;margin-top:5px;color:var(--muted);font-size:12px;white-space:nowrap}
     .desktop-meta-separator {color:var(--subtle)}
+    .desktop-meta-next { color: var(--subtle); }
+    .desktop-meta-next::before { content: '·'; margin: 0 7px; color: var(--subtle); }
     [data-desktop=true] .desktop-meta {display:flex}
     [data-desktop=true] .desktop-meta #desktopState {color:var(--blue)}
     [data-desktop=true] .desktop-meta #desktopState[data-tone=waiting] {color:var(--amber)}
@@ -684,7 +686,32 @@
       outline: 2px solid var(--blue);
       outline-offset: 3px;
     }
+    .main { position: relative; }
     .main-content { scroll-padding-block: 20px; }
+    .jump-latest {
+      position: absolute;
+      right: clamp(22px, 4vw, 56px);
+      bottom: 104px;
+      z-index: 2;
+      min-height: 34px;
+      padding: 0 13px;
+      border: 1px solid color-mix(in srgb, var(--blue) 40%, var(--line));
+      border-radius: 999px;
+      background: var(--surface-solid);
+      color: var(--blue);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, .14);
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .jump-latest:hover { background: var(--blue-soft); }
+    [data-desktop=true][data-theme="dark"] .jump-latest {
+      background: #383a3f;
+      border-color: rgba(112, 183, 245, .42);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, .22);
+    }
+    @media (max-width: 600px) {
+      .jump-latest { right: 16px; bottom: 92px; }
+    }
     .message.assistant .message-text { max-width: 72ch; }
     .message.user .message-text { border: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
     .composer textarea::placeholder { color: var(--subtle); opacity: .9; }
@@ -753,8 +780,9 @@
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
     <main id="mainContent" class="main">
-      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">日常聊天</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
+      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">日常聊天</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
+      <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ 有新消息</button>
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>
         <p id="notice" role="status"></p>
