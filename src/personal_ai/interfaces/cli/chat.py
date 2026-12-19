@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
 from ...application.intent import parse as parse_intent
+from ...application.conversation_intent import candidates as conversation_candidates
 from ...application.desktop_documents import snapshot as document_snapshot
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
@@ -195,6 +196,16 @@ def _wechat_intent(prompt):
     # or the work hub.
     if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
         return 'status'
+    # 共享候选层只负责召回；否定、方法询问和低置信度不进入控制分支。
+    for candidate in conversation_candidates(text):
+        if candidate.domain != 'wechat' or candidate.has_negation or candidate.is_how_to_question:
+            continue
+        if candidate.action == 'connection_status' and candidate.confidence >= .80:
+            return 'status'
+        if candidate.action == 'unbind' and candidate.confidence >= .80:
+            return 'unbind'
+        if candidate.action == 'bind' and candidate.confidence >= .80:
+            return 'bind'
     if _looks_like_wechat_status(text):
         return 'status'
     if loose := _wechat_loose_intent(text):
@@ -3282,6 +3293,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             else:
                                 print('本次绑定未完成。可以输入「连接微信」获取新二维码。')
                         elif action == 'unbind':
+                            answer = composer.read('确认解除当前微信绑定？输入“确认”继续，其他输入取消 > ', '',
+                                                   lambda _: []).strip().lower()
+                            if answer not in {'y', 'yes', '确认', '确定', '是'}:
+                                print('已取消解绑，当前微信连接保持不变。')
+                                continue
                             call_api(f'{endpoint}/binding', method='DELETE', timeout=45)
                             composer.wechat_connect_shortcut = styled_chat and workspace_chat
                             print('微信已解除绑定。')
