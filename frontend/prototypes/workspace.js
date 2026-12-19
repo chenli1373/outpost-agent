@@ -22,6 +22,9 @@ function theme() {
 }
 system.onchange = theme;
 $('#theme').onchange = theme;
+// Linux desktop opens in a calm dark workbench by default. The user can still
+// choose Light or System, and a saved desktop preference is restored below.
+if (desktop) $('#theme').value = 'dark';
 theme();
 function element(parent, tag, text='', className='') {
   const node = document.createElement(tag);

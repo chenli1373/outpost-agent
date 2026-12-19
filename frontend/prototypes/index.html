@@ -570,6 +570,57 @@
       #empty { padding-top: 72px; }
     }
 
+    /* Linux desktop palette: one quiet, neutral dark workbench rather than a
+       dark titlebar floating above a white page. The same token roles are
+       shared by the sidebar, conversation, inspector, and composer. */
+    [data-desktop=true][data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #303236;
+      --surface: #292b2f;
+      --surface-solid: #383a3f;
+      --surface-soft: #34363b;
+      --paper: #303236;
+      --selected: #454850;
+      --edge: rgba(255, 255, 255, .14);
+      --line: rgba(255, 255, 255, .10);
+      --text: #f5f5f7;
+      --muted: #b8bbc2;
+      --subtle: #989ca5;
+      --blue: #70b7f5;
+      --blue-soft: #20394c;
+      --green: #8bd6a2;
+      --green-soft: #203e2a;
+      --amber: #f5c55b;
+      --amber-soft: #483916;
+      --red: #ff9188;
+      --red-soft: #482624;
+      --shadow: 0 18px 50px rgba(0, 0, 0, .30), 0 2px 8px rgba(0, 0, 0, .16);
+    }
+    [data-desktop=true][data-theme="dark"] body,
+    [data-desktop=true][data-theme="dark"] .app,
+    [data-desktop=true][data-theme="dark"] .workspace,
+    [data-desktop=true][data-theme="dark"] .main,
+    [data-desktop=true][data-theme="dark"] .main-header,
+    [data-desktop=true][data-theme="dark"] .main-content {
+      background: var(--paper);
+    }
+    [data-desktop=true][data-theme="dark"] .sidebar,
+    [data-desktop=true][data-theme="dark"] .inspector {
+      background: var(--surface);
+      backdrop-filter: none;
+    }
+    [data-desktop=true][data-theme="dark"] .composer,
+    [data-desktop=true][data-theme="dark"] .state-card,
+    [data-desktop=true][data-theme="dark"] dialog {
+      background: var(--surface-solid);
+    }
+    [data-desktop=true][data-theme="dark"] .side-item.active,
+    [data-desktop=true][data-theme="dark"] .area-item.active,
+    [data-desktop=true][data-theme="dark"] .project-row[aria-current=true],
+    [data-desktop=true][data-theme="dark"] .work-filters [aria-pressed=true] {
+      background: var(--selected);
+    }
+
     /* The host may change the window shell, but not the workbench geometry. */
     [data-desktop=true] .workspace { grid-template-columns: 224px minmax(0, 1fr); }
     [data-desktop=true] .sidebar { background: var(--surface); }
