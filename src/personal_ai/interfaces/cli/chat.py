@@ -1861,7 +1861,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def status_pages(task):
         snapshot = task or {}
-        daily = task is None and workspace_chat
+        daily = task is None and workspace_chat and not in_work_hub
         choices = footer_models or {}
         default = (choices.get('daily_model') if daily else None) or choices.get('current') or {}
         alias = model_alias or default.get('alias')
@@ -2087,7 +2087,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         return load
 
     def show_status(task):
-        daily = task is None and workspace_chat
+        daily = task is None and workspace_chat and not in_work_hub
         if daily:
             print('当前会话：日常聊天')
             choices = footer_models or {}
@@ -2114,6 +2114,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 print(('上一轮用量：' + format_chat_status(previous)).translate(_TERMINAL_CONTROLS))
             else:
                 print('上一轮用量：未知')
+        elif in_work_hub:
+            print('当前会话：工作任务 · 总会话')
         status_path = status_endpoint(task, selected if daily else model_alias)
         try:
             current = call_api(status_path)

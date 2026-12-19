@@ -719,7 +719,7 @@ class WeChatConnector:
     def _sessions(self, db, generation):
         db.create_function('wechat_title', 2, _session_title)
         sessions = [dict(row) for row in db.execute('''SELECT w.selection,w.task_id,
-                CASE WHEN w.selection='main' THEN '总会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
+                CASE WHEN w.selection='main' THEN '工作任务 · 总会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
                 s.id AS session_id,p.directory AS project
             FROM wechat_private_sessions w JOIN runtime_tasks t ON t.id=w.task_id
             LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
@@ -732,8 +732,8 @@ class WeChatConnector:
         daily = db.execute('SELECT daily_session_id FROM wechat_private_binding WHERE generation=?',
                            (generation,)).fetchone()
         if daily and daily[0] is not None:
-            next(row for row in sessions if row['selection'] == 'main')['title'] = '微信任务会话'
-            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '总会话', 'session_id': None})
+            next(row for row in sessions if row['selection'] == 'main')['title'] = '工作任务 · 总会话'
+            sessions.insert(0, {'selection': f'daily:{daily[0]}', 'task_id': None, 'title': '日常聊天', 'session_id': None})
         if self.proactive_reply is not None:
             sessions.append({'selection': 'proactive', 'task_id': None, 'title': '主动聊天', 'session_id': None})
         return sessions
@@ -779,9 +779,9 @@ class WeChatConnector:
                 raise StateConflict('请先连接微信')
             sessions = self._sessions(db, current['generation'])
             if to_main:
-                main = next((row for row in sessions if row['selection'].startswith('daily:')), None)
+                main = next((row for row in sessions if row['selection'] == 'main'), None)
                 if main is None:
-                    main = next(row for row in sessions if row['selection'] == 'main')
+                    main = next((row for row in sessions if row['selection'].startswith('daily:')), None)
                 return self._select_session(db, current['generation'], main)
             return self._session_list(sessions, current['selection'])
 
@@ -1174,9 +1174,9 @@ class WeChatConnector:
                            ('请先在电脑上共享日常聊天。当前会话没有改变。', item['id']))
                 return True
         elif action == 'main':
-            matches = [row for row in sessions if row['selection'].startswith('daily:')]
+            matches = [row for row in sessions if row['selection'] == 'main']
             if not matches:
-                matches = [row for row in sessions if row['selection'] == 'main']
+                matches = [row for row in sessions if row['selection'].startswith('daily:')]
         elif action == 'task_main':
             matches = [row for row in sessions if row['selection'] == 'main']
         elif action == 'number':
