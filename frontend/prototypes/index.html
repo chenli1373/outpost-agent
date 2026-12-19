@@ -433,27 +433,20 @@
       body.hide-nav .workspace.expanded {grid-template-columns:minmax(0,1fr) minmax(380px,44vw)}
     }
     @media(max-width:600px){.main-header{min-height:62px}.composer-footer{gap:3px}.message-text{font-size:.95rem}}
-    /* Desktop mode is a native workbench surface, not a browser preview.
-       GTK owns the title bar; the page only renders the workspace below it. */
-    [data-desktop=true] { background: var(--bg); }
+    /* Desktop mode keeps the complete WebKit workbench. GTK owns only the
+       window shell; business navigation and state stay in one place. */
+    [data-desktop=true] { background:var(--bg); }
     [data-desktop=true] .app {grid-template-rows:minmax(0,1fr); background:var(--bg)}
-    [data-desktop=true] .workspace {display:block; height:100%;}
-    [data-desktop=true] .sidebar {display:none;}
-    [data-desktop=true] .main-header {display:none;}
-    [data-desktop=true] .sidebar {padding:12px 12px 16px; background:var(--surface-solid);}
-    [data-desktop=true] .desktop-sidebar-brand {display:flex; align-items:center; gap:9px; height:40px; padding:0 10px 12px; margin-bottom:8px; border-bottom:1px solid var(--line);}
-    [data-desktop=true] .desktop-sidebar-brand .brand-mark {width:24px; height:24px; font-size:13px; border-radius:7px;}
-    [data-desktop=true] .desktop-sidebar-brand strong {font-size:14px; letter-spacing:-.01em;}
-    [data-desktop=true] .desktop-sidebar-brand span {margin-left:auto; color:var(--subtle); font-size:11px;}
-    [data-desktop=true] .main {background:var(--paper);}
-    [data-desktop=true] .main-header {min-height:72px; padding:18px 34px 14px; border-bottom:1px solid var(--line);}
+    [data-desktop=true] .workspace {display:grid; grid-template-columns:248px minmax(0,1fr); min-height:0;}
+    [data-desktop=true] .sidebar {display:flex; padding:16px 12px; background:var(--surface-solid);}
+    [data-desktop=true] .main {min-width:0; min-height:0; background:var(--paper);}
+    [data-desktop=true] .main-header {display:flex; min-height:72px; padding:18px 34px 14px; border-bottom:1px solid var(--line);}
     [data-desktop=true] .main-header h1 {font-size:20px; font-weight:650; letter-spacing:-.02em;}
     [data-desktop=true] .main-content {padding:12px 34px 24px; scrollbar-gutter:stable;}
     [data-desktop=true] .conversation {width:min(900px,100%); margin:0 auto;}
     [data-desktop=true] .composer {width:min(900px,calc(100% - 68px)); margin:0 auto 20px; border-radius:14px; box-shadow:0 1px 3px rgba(0,0,0,.04);}
     [data-desktop=true] .inspector {background:var(--surface-solid);}
     [data-desktop=true] .topbar {display:none}
-    [data-desktop=true] .desktop-sidebar-brand {display:flex}
     [data-desktop=true] .topbar:has(#connectionRetry:not([hidden])) {display:flex;position:absolute;top:0;right:0;z-index:9}
     [data-desktop=true] .topbar :is(.brand,#menu,#searchButton,#theme) {display:none}
     [data-desktop=true] .main-header {min-height:68px}
@@ -485,7 +478,6 @@
   </header>
   <div class="workspace">
     <aside class="sidebar" aria-label="导航">
-      <div class="desktop-sidebar-brand" aria-label="Outpost 桌面工作台"><div class="brand-mark">O</div><strong>Outpost</strong><span>工作台</span></div>
       <nav></nav><div id="sessionTitle" class="section-label">最近会话</div><div id="sessions"></div>
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>

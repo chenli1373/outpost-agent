@@ -99,7 +99,7 @@ const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天', area
+    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天', theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
