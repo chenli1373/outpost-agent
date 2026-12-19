@@ -5421,7 +5421,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_daily_chat(request: DailyChatPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
-            raise HTTPException(422, '日常聊天不接受外部材料引用，请通过正式任务入口办理')
+            raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
 
         def validate_share():
             binding = clawbot.connector.binding()
@@ -5449,17 +5449,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
             selection = request.work_selection.model_dump() if request.work_selection else None
-            if selection and is_proactive:
-                raise StateConflict('请在电脑总会话中选择工作。')
+            batch = request.batch_selection.model_dump() if request.batch_selection else None
+            if is_proactive and (selection or batch or request.workspace_routing):
+                raise StateConflict('主动聊天不能创建或操作工作，请回到主会话继续。')
             if selection and request.answer_to is not None:
                 raise StateConflict('请分别提交工作选择和问题回答。')
-            # 日常聊天与工作任务严格隔离。工作任务不会从聊天内容中自动召回、拆分或接管，
-            # 用户需要通过正式工作入口提交，避免模型替用户改变会话边界。
-            batch = None
-            if request.batch_selection is not None or request.workspace_routing:
-                raise StateConflict('请切换到“工作任务”后提交，日常聊天不会创建或接管工作任务。')
-            if selection:
-                raise StateConflict('请切换到“工作任务”后处理工作选择。')
+            # 主会话统一承载普通交流和工作控制。只有主动聊天保持纯对话，
+            # 不把没有 task_id 当成不能聊天，也不要求用户手动切换工作空间。
             if request.draft_base is not None:
                 raise StateConflict('未读取原稿。请切换到“工作任务”后再修改。')
             content = request.prompt
@@ -5467,8 +5463,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
-            # 日常聊天与工作任务严格分区。工作任务必须从正式任务入口创建，
-            # 日常聊天不再让模型决定是否切换到工作任务。
+            # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
             work_routes = None
             hints = {}
             if (managed_runtime and not is_proactive and wechat_generation is None
