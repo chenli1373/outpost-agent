@@ -59,5 +59,4 @@ node_modules/
 /src/personal_ai/skills/scheduled/legacy-combined/
 
 # 本地办公 Skill 包和镜像摘要，不随产品源码发布
-/.office-skills/
 /.image-id*

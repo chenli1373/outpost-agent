@@ -29,7 +29,7 @@ def scene(tmp_path):
     service = RuntimeService(runtime, lambda: pytest.fail('unexpected model'),
                              permission_factory=PermissionBroker, policy_factory=PolicyReview)
     service.directory_trust(root, 'always')
-    profile = smart_profile(sandbox, tmp_path)
+    profile = smart_profile(sandbox)
     runtime.project_permission_mode('smart', profile=profile)
 
     def bind(choice='saved', scheduled=False, checks=True):
@@ -86,7 +86,7 @@ def test_images_are_pinned_and_python_is_optional(scene):
     assert js.matches(grant, sandbox) and not py.matches(grant, sandbox)
     assert not js.matches(grant, None)
     sandbox.office_image = 'sha256:' + 'b' * 64
-    current = smart_profile(sandbox, root)
+    current = smart_profile(sandbox)
     assert profile['fingerprint'] != current['fingerprint']
     service.runtime.project_permission_mode('smart', profile=current)
     new = bind().project_grant

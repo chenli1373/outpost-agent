@@ -23,7 +23,6 @@ from .personal_rules import AUTO, DEFAULT_RULES
 from .registry import initialize_version_tables
 
 
-_OFFICE_SOURCES = Path(__file__).resolve().parents[3] / '.office-skills'
 _SKILL_ALIAS = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}')
 
 
@@ -431,6 +430,50 @@ class SkillLibrary:
             self._sync_default_path(db, item['alias'])
             return self._with_named_path(self._detail(db, version)) | {'changed': bool(changed)}
 
+    @staticmethod
+    def _office_kind(package):
+        marker = next((file.content for file in package.files if file.path == 'outpost-office-v1'), None)
+        if marker is None:
+            return None
+        try:
+            kind = marker.decode('utf-8').strip()
+        except UnicodeDecodeError:
+            return None
+        if not _SKILL_ALIAS.fullmatch(kind):
+            return None
+        if not any(file.path == 'scripts/outpost.py' for file in package.files):
+            return None
+        return kind
+
+    def office_packages(self):
+        """返回当前默认安装中声明了办公入口的 Skill 包。
+
+        办公 Skill 是普通 Skill 的一个资源契约，不再有独立的来源目录或准备脚本。
+        """
+        with self.store.session() as db:
+            rows = db.execute(f"""SELECT i.version,i.digest,l.alias
+                FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
+                WHERE l.removed_at IS NULL AND i.status IN ('pending','verified')
+                  AND i.rowid=({_DEFAULT_INSTALLATION_ROW})""").fetchall()
+        packages = {}
+        for row in rows:
+            try:
+                package = self._disk_package(row['digest'])
+            except (OSError, StateConflict):
+                continue
+            kind = self._office_kind(package)
+            if kind:
+                packages[kind] = {'version': row['version'], 'digest': row['digest'], 'alias': row['alias']}
+        return packages
+
+    def is_office_skill(self, version):
+        item = self.require_available(version)
+        try:
+            package = self._disk_package(item['digest'])
+        except (OSError, StateConflict):
+            return False
+        return self._office_kind(package) is not None
+
     def require_available(self, version):
         item = self.detail(version)
         if item['removed_at'] is not None or (item['source'].get('install_path') and self.install_directory
@@ -735,10 +778,6 @@ class SkillLibrary:
                 if item['alias'] in project_aliases:
                     item['install_alias'] = 'personal-' + sha256(os.fsencode(item['directory'])).hexdigest()
             sources.extend(personal)
-        # 本地适配包与普通外部 Skill 采用相同的首次导入、快照和授权流程。
-        seen = {item['alias'] for item in sources}
-        sources.extend(item | {'office_source': True} for item in self._discover_source_root(_OFFICE_SOURCES, 'local-source', issues=issues)
-                       if item['alias'] not in seen and 'install_alias' not in item)
         return sources
 
     @staticmethod
@@ -987,10 +1026,16 @@ class SkillLibrary:
                     item['install_source'] += '（来源未知）'
             if row['local_source'] and row['alias'] == 'project-' + sha256(os.fsencode(row['local_source'])).hexdigest():
                 item['storage_alias'] = row['alias']
+            if row['digest']:
+                try:
+                    office_kind = self._office_kind(self._disk_package(row['digest']))
+                except (OSError, StateConflict):
+                    office_kind = None
+                if office_kind:
+                    item['office_capable'] = True
+                    item['office_kind'] = office_kind
             if row['local_source']:
                 source = Path(row['local_source'])
-                if source.parent == _OFFICE_SOURCES:
-                    item['office_source'] = True
                 if row['category'] == 'personal' or source.parent == Path.home().resolve() / '.personal-ai' / 'skills':
                     item['personal_source'] = True
                 elif source.parent.parts[-2:] == ('.claude', 'skills'):

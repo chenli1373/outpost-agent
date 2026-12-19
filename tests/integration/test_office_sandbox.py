@@ -23,7 +23,7 @@ from personal_ai.runtime import Message, RuntimeService
 from personal_ai.runtime.docker_sandbox import DockerSandbox
 from personal_ai.skills.library import SkillLibrary
 
-pytestmark = pytest.mark.skipif(os.getenv('OUTPOST_TEST_OFFICE') != '1', reason='需要本地办公镜像和已准备的 Skill')
+pytestmark = pytest.mark.skipif(os.getenv('OUTPOST_TEST_OFFICE') != '1', reason='需要本地办公镜像和已安装的办公 Skill')
 
 
 @pytest.mark.parametrize('kind, spec', [
@@ -90,7 +90,7 @@ def test_office_pi(tmp_path, kind, spec):
                 files = [str(original)] if step else None
                 expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
                 if kind == 'xlsx' and not step:
-                    profile = office_profile(sandbox)
+                    profile = office_profile(sandbox, library)
                     runtime.project_permission_mode('smart', profile=profile)
                     permission.authorize({'document.read'}, expires_at=expiry,
                                          read_files=[str(resources['root'] / 'SKILL.md')])

@@ -19,12 +19,6 @@ from personal_ai.skills.registry import BASELINE, WEEKLY, SkillVersions, initial
 AUTH = {'Authorization': 'Bearer test-token'}
 
 
-@pytest.fixture(autouse=True)
-def clean_office_sources(tmp_path, monkeypatch):
-    # This suite models a fresh checkout without locally provisioned office packages.
-    monkeypatch.setattr('personal_ai.skills.library._OFFICE_SOURCES', tmp_path / '.office-skills')
-
-
 def test_fresh_service_only_registers_product_skills_and_allows_plain_tasks(tmp_path):
     inbox = tmp_path / 'inbox'
     inbox.mkdir()
@@ -32,7 +26,7 @@ def test_fresh_service_only_registers_product_skills_and_allows_plain_tasks(tmp_
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     runner = PiRunner(tmp_path, 'fixture', 'fixture', None, session_cwd=workspace)
-    with TestClient(create_app(tmp_path, inbox, 'test-token', runner), headers=AUTH) as client:
+    with TestClient(create_app(tmp_path, inbox, 'test-token', runner, skill_install_root=tmp_path / 'skills'), headers=AUTH) as client:
         identities = client.get('/skill-identities').raise_for_status().json()['items']
         assert len(identities) == 2
         assert all(item['category'] == 'builtin' for item in identities)

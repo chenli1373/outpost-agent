@@ -9,30 +9,19 @@ import re
 import shlex
 
 from ..runtime.office import EXTENSIONS, input_name
-from ..skills.package import read_package
 from .permissions import protected_project_path
 
 
-def office_profile(sandbox, root=None):
-    """由电脑端展示并确认。模型不能指定受信脚本目录或镜像。"""
-    root = root or Path(__file__).resolve().parents[3] / 'office'
+def office_profile(sandbox, skill_library=None):
+    """由电脑端展示并确认当前已安装的办公 Skill 与固定镜像。"""
     image = sandbox.office_image if sandbox else None
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image or ''):
         raise ValueError('需要先构建固定的办公镜像')
-    entry = (root / 'outpost.py').read_bytes()
-    packages = {}
-    for name in ('pdf', 'docx', 'xlsx'):
-        source = root / '.skills' / name
-        if not source.exists():
-            continue
-        package = read_package(source)
-        files = {item.path: item.content for item in package.files}
-        if (files.get('outpost-office-v1') != name.encode() or files.get('scripts/outpost.py') != entry
-                or package.document.metadata.get('name') != name):
-            raise ValueError(f'{name} 入口与当前办公适配版本不一致，请先核对')
-        packages[name] = package.digest
+    if skill_library is None:
+        raise ValueError('需要通过 Skill Library 读取已安装办公 Skill')
+    packages = {name: item['digest'] for name, item in skill_library.office_packages().items()}
     if not packages:
-        raise ValueError('请先准备办公 Skill')
+        raise ValueError('请先在 Outpost Skill 目录安装带办公入口的 Skill')
     profile = {'image': image, 'packages': packages}
     return profile | {'fingerprint': sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()}
 
@@ -91,16 +80,18 @@ class OfficeGrant:
             return False
 
 
-def smart_profile(sandbox, root=None):
-    """旧版仅办公的指纹不能授权执行项目测试。"""
+def smart_profile(sandbox, skill_library=None):
+    """生成项目检查与办公 Skill 的统一信任指纹。"""
     if not sandbox or not re.fullmatch(r'sha256:[0-9a-f]{64}', sandbox.image or ''):
         raise ValueError('需要固定的项目沙箱镜像')
-    root = root or Path(__file__).resolve().parents[3] / 'office'
     profile = {'node_image': sandbox.image, 'image': None, 'packages': {}}
     if sandbox.office_image:
         if not re.fullmatch(r'sha256:[0-9a-f]{64}', sandbox.office_image):
             raise ValueError('需要固定的 Python 镜像')
         profile['image'] = sandbox.office_image
-        if any((root / '.skills' / name).exists() for name in ('pdf', 'docx', 'xlsx')):
-            profile['packages'] = office_profile(sandbox, root)['packages']
+        if skill_library is not None:
+            try:
+                profile['packages'] = office_profile(sandbox, skill_library)['packages']
+            except ValueError:
+                pass
     return profile | {'fingerprint': sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()}

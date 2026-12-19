@@ -13,19 +13,18 @@ from personal_ai.runtime import RuntimeService, RuntimeStore
 from personal_ai.runtime.contracts import ToolCall
 from personal_ai.runtime.docker_sandbox import DockerSandbox
 
+class SkillLibraryFixture:
+    def office_packages(self):
+        return {'xlsx': {'version': 'fixture', 'digest': 'd' * 64, 'alias': 'xlsx'}}
+
 
 @pytest.fixture
 def scene(tmp_path):
-    root = tmp_path / 'office'
-    source = root / '.skills/xlsx'
-    (source / 'scripts').mkdir(parents=True)
-    (source / 'SKILL.md').write_text('---\nname: xlsx\n---\n# 生成工作簿')
-    (source / 'outpost-office-v1').write_text('xlsx')
-    (source / 'scripts/outpost.py').write_text('print(42)')
-    (root / 'outpost.py').write_text('print(42)')
+    source = tmp_path / 'inputs' / 'xlsx'
+    source.mkdir(parents=True)
     runtime = RuntimeStore(Store(tmp_path / 'state.sqlite3'))
     sandbox = DockerSandbox('sha256:' + 'a' * 64, state=tmp_path, office_image='sha256:' + 'b' * 64)
-    profile = office_profile(sandbox, root)
+    profile = office_profile(sandbox, SkillLibraryFixture())
     task = runtime.create_task('制作表格', skill_scope='installed', skill_version='fixture')
     session = runtime.create_session(task)
     service = RuntimeService(runtime, lambda: pytest.fail('审批不能启动模型'),
@@ -49,7 +48,7 @@ def allowed(broker, command="python scripts/outpost.py '{}'"):
     return broker.review(ToolCall('call', 'bash', args), ToolRegistry().get('bash')).allowed
 
 
-def test_only_selected_profile_and_image(scene, tmp_path):
+def test_only_selected_profile_and_image(scene):
     runtime, _, sandbox, profile, task, _, approve = scene
     assert not allowed(approve())
     with pytest.raises(ValueError):
@@ -59,9 +58,7 @@ def test_only_selected_profile_and_image(scene, tmp_path):
     sandbox.office_image = sandbox.image
     assert not allowed(approve())
     assert runtime.events(task)[-1]['type'] == 'smart_office_skipped'
-    (tmp_path / 'office/.skills/xlsx/scripts/outpost.py').write_text('changed')
-    with pytest.raises(ValueError):
-        office_profile(sandbox, tmp_path / 'office')
+    assert office_profile(sandbox, SkillLibraryFixture()).get('packages') == {'xlsx': 'd' * 64}
 
 
 def test_grant_is_not_a_general_shell_permission(scene):

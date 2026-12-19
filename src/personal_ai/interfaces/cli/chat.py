@@ -4691,11 +4691,11 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         draft = prompt
                         continue
                     choice = skills.get(alias)
-                    if office_request and (not choice or not choice.get('office_source')):
+                    if office_request and (not choice or not choice.get('office_capable')):
                         print_error('未找到对应的本机办公工具，申请已保留。')
                         continue
                     if export:
-                        if not choice or not choice.get('office_source'):
+                        if not choice or not choice.get('office_capable'):
                             print_error('没有找到对应的本机办公工具。报告已保留，请检查办公工具安装。')
                             draft = prompt
                             continue

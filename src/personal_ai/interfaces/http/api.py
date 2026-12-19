@@ -3529,15 +3529,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def preview_office_trust():
             from ...policy.smart import office_profile
             try:
-                return office_profile(sandbox)
+                return office_profile(sandbox, skill_library)
             except (ValueError, OSError) as error:
-                raise HTTPException(422, '无法启用智能审批，请核对办公镜像和本地适配包。') from error
+                raise HTTPException(422, '无法启用智能审批，请核对办公镜像和已安装的办公 Skill。') from error
 
         @app.get('/runtime/smart-trust')
         def preview_smart_trust():
             from ...policy.smart import smart_profile
             try:
-                return smart_profile(sandbox)
+                return smart_profile(sandbox, skill_library)
             except (ValueError, OSError) as error:
                 raise HTTPException(422, '请核对沙箱镜像与办公包。') from error
 
@@ -3801,7 +3801,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if receipt := request.wechat_office:
                 if (not managed_runtime or scope != 'installed' or request.skill_trial or request.mode != 'interactive'
                         or len(request.references) != 1 or request.work_link or request.previous_task_id or request.project_path
-                        or not skill_library.invocation_metadata([version])[version].get('office_source')):
+                        or not skill_library.invocation_metadata([version])[version].get('office_capable')):
                     raise StateConflict('微信办公申请只能在电脑上单独交给本机办公工具。')
                 submit_kwargs['record_input'] = require_clawbot().connector.office_receipt(
                     receipt.number, receipt.digest, request.references[0], request.prompt)
