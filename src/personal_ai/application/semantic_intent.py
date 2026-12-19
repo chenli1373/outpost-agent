@@ -134,5 +134,22 @@ def topic_reply(answer):
         return None, answer
     if not isinstance(value, dict) or not isinstance(value.get('reply'), str) or not value['reply'].strip():
         return None, '我没听懂你的意思，想接着聊，还是换个话题？'
-    intent = parse_response(raw, allowed=TOPIC_ACTIONS)
+    raw_action = str(value.get('action') or value.get('intent') or '').lower()
+    aliases = {
+        'create': 'handoff', 'work': 'handoff', 'execute': 'handoff', 'dispatch': 'handoff',
+        'discussion': 'continue', 'chat': 'continue', 'reply': 'continue',
+        'switch': 'new_topic', 'topic': 'new_topic',
+    }
+    action = aliases.get(raw_action, raw_action)
+    if action not in TOPIC_ACTIONS['conversation']:
+        return None, value['reply'].strip()
+    confidence = str(value.get('confidence') or 'high').lower()
+    if confidence not in {'high', 'medium', 'low'}:
+        confidence = 'low'
+    intent = SemanticIntent(domain='conversation', action=action,
+        target=str(value['target']) if value.get('target') is not None else None,
+        speech_act=str(value.get('speech_act') or ('request' if action == 'handoff' else 'discussion')),
+        confidence=confidence, needs_confirmation=bool(value.get('needs_confirmation')),
+        uncertainties=tuple(str(x) for x in (value.get('uncertainties') or ())[:5]),
+        reason=str(value.get('reason') or ''), source='model_topic')
     return intent, value['reply'].strip()
