@@ -85,6 +85,7 @@ from ...application.discovery import discover, discovery_source, suggestion_deta
 from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
+from ...application.semantic_intent import classify as classify_semantic_intent
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_hub import inline_prompt, ACTIONS as HUB_ACTIONS, preview as hub_preview, classify as hub_classify, project_name as hub_project_name
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
@@ -2719,16 +2720,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             if model_catalog and model_choice(model_catalog.default) != selection:
                                 raise StateConflict('工作模型已改变，请重新核对。')
 
-                        answer = await asyncio.wait_for(measured_call(store, selected, question, kind='work_hub', owner=0,
-                            attempt=1, model=identity, stage='工作总会话文字回复' if inline else '工作总会话意图',
-                            authorize=validate), timeout=60 if inline else 12)
                         if inline:
+                            answer = await asyncio.wait_for(measured_call(store, selected, question, kind='work_hub', owner=0,
+                                attempt=1, model=identity, stage='工作总会话文字回复', authorize=validate), timeout=60)
                             if not answer.strip():
                                 raise StateConflict('未收到正文，请重新核对。')
                             return dict(space='work', session_role='work_hub', intent='reply', message=answer,
                                         original=inline[0], candidates=[], requires_confirmation=False, routing='text')
-                        if answer.strip() in {'inspect', 'summarize', 'create', 'discuss'}:
-                            suggestion = answer.strip()
+                        decision = await classify_semantic_intent(
+                            runtime_service.runtime, selected, request.prompt, model=identity, owner=0,
+                            allowed={'conversation': ('inspect', 'summarize', 'create', 'discuss', 'route')},
+                            context={'surface': 'work_hub', 'has_previous': bool(request.previous)},
+                            candidates=prepared_prompt.candidates, budget=budget, authorize=validate, timeout=12)
+                        if decision.domain == 'conversation' and decision.action in {'inspect', 'summarize', 'create', 'discuss'}:
+                            suggestion = decision.action
                 except (WorkerError, DispatchBudgetReached, TimeoutError, StateConflict, OSError, ContextLimit):
                     if inline:
                         raise HTTPException(503, '暂时无法生成文字，未创建工作。')
