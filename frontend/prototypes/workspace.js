@@ -65,11 +65,11 @@ function interactive(parent, action, className='') {
   };
   return node;
 }
-const sessions = live ? [{id:0,title:'日常对话', work:false, messages:[]}] : [
+const sessions = live ? [{id:0,title:'主会话', work:false, messages:[]}] : [
   {title:'整理调研报告', work:true, messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
     {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
   {title:'下周安排', work:true, messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
-  {title:'日常聊天', work:false, messages:[]}
+  {title:'主会话', work:false, messages:[]}
 ];
 const workThreads = [];
 function newThread() {
@@ -106,7 +106,7 @@ const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天', theme: document.documentElement.dataset.theme, area
+    title: 'Outpost', subtitle: area === 'work' ? '工作进展' : '主会话', theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
@@ -115,7 +115,7 @@ function updateDesktopChrome() {
   const state = $('#desktopState');
   const next = $('#desktopNext');
   if (!space || !state) return;
-  space.textContent = area === 'work' ? '工作任务' : '日常聊天';
+  space.textContent = area === 'work' ? '工作进展' : '主会话';
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -135,7 +135,7 @@ function updateDesktopChrome() {
   state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
   if (next) next.textContent = area === 'work' ? '直接描述下一步' : '直接输入问题';
 }
-$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
+$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '主会话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
 function renderAttachments() {
   attachmentTray.replaceChildren();
@@ -305,8 +305,8 @@ function navigate() {
   nav.replaceChildren();
   $('#sessions').replaceChildren();
   const groups = [
-    ['daily_chat', '日常聊天', navigationLabel('daily_chat'), 'daily'],
-    ['work_tasks', '工作任务', navigationLabel('work_tasks'), 'work'],
+    ['daily_chat', '主会话', navigationLabel('daily_chat'), 'daily'],
+    ['work_tasks', '工作进展', navigationLabel('work_tasks'), 'work'],
   ];
   for (const [kind, title, detail, value] of groups) {
     const item = button(nav, '', () => setArea(value), 'area-item');
@@ -341,7 +341,7 @@ function navigate() {
     item.setAttribute('aria-current', String(session === current));
   }
   if (more) $('#sessions').append(more);
-  if (area === 'daily' && live) button($('#sessions'), '＋ 新建日常聊天', () => switchSession({id:0, title:'日常对话'})).disabled = busy;
+  if (area === 'daily' && live) button($('#sessions'), '＋ 新建主会话', () => switchSession({id:0, title:'主会话'})).disabled = busy;
 
   if (work) button($('#sessions'),'＋ 新建工作对话',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
   if (!live && area === 'work') button($('#sessions'), '＋ 新建工作会话', () => {
@@ -469,7 +469,7 @@ function readReply(node,text) {
   }
 }
 function handoffStatusLabel(status) {
-  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作任务', declined:'已暂缓'})[status] || status;
+  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作', declined:'已暂缓'})[status] || status;
 }
 function renderHandoffCard(parent, item) {
   const card = element(parent, 'section', '', `handoff-card ${item.status}`);
@@ -501,11 +501,11 @@ function renderHandoffCard(parent, item) {
     if (candidates.length) {
       const actions = element(card, 'div', '', 'handoff-task-list');
       for (const task of candidates.slice(0, 5)) {
-        button(actions, `${task.title || `工作任务 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
+        button(actions, `${task.title || `工作 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
       }
     }
   } else if (item.status === 'linked') {
-    element(card, 'p', `已关联工作任务 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
+    element(card, 'p', `已关联工作 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
   }
   return card;
 }
@@ -521,7 +521,7 @@ function editHandoff(card, item) {
   });
   const fields = [['目标', item.goal, 'input'], ['已确认要求（每行一条）', (item.confirmed_requirements || []).join('\n'), 'textarea'],
                   ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea'],
-                  ['不交给工作任务的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
+                  ['不交给工作的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
   for (const [label, value, tag] of fields) {
     const labelNode = element(form, 'label', '', 'handoff-edit-field');
     element(labelNode, 'span', label);
@@ -559,7 +559,7 @@ async function linkHandoff(item, taskId) {
     }
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
-    $('#notice').textContent = '已关联工作任务。交接摘要不会替代任务权限确认。';
+    $('#notice').textContent = '已关联工作。交接摘要不会替代任务权限确认。';
     render();
   } catch (error) { $('#notice').textContent = error.message || '关联状态暂时没有保存，请重试。'; }
 }
@@ -570,7 +570,7 @@ async function changeHandoff(item, status, changes = null) {
     if (!response.ok) throw Error();
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
-    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在日常聊天，继续讨论即可。';
+    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在主会话，继续讨论即可。';
     render();
   } catch (error) { $('#notice').textContent = error.message || '交接状态暂时没有保存，请重试。'; }
 }
@@ -596,7 +596,7 @@ async function createHandoff(message) {
     if (button) { button.textContent = '已生成交接草稿'; button.classList.add('handoff-done'); }
     render();
   } catch {
-    if (button) { button.disabled = false; button.textContent = '交给工作区'; }
+    if (button) { button.disabled = false; button.textContent = '交给工作'; }
     $('#notice').textContent = '交接未保存，请重试。';
   }
 }
@@ -606,21 +606,21 @@ function render() {
     editor.placeholder = current === hub ? '交代工作、查进度或继续上次的任务' : '和 Outpost 聊聊';
     $('#delegate').hidden = current === hub;
     $('#delegate').style.display = current === hub ? 'none' : '';
-    $('#delegate').textContent = '转到工作任务';
+    $('#delegate').textContent = '交给工作';
     $('#delegate').title = '把草稿带到工作总会话，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
-  $('#context').textContent = live ? (area === 'work' ? '工作任务 · '+navigationLabel('work_tasks') : '日常聊天') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
+  $('#context').textContent = live ? (area === 'work' ? '工作进展 · '+navigationLabel('work_tasks') : '主会话') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
-    element(empty,'span',current === hub ? '工作任务' : '日常聊天','empty-kicker');
+    element(empty,'span',current === hub ? '工作进展' : '主会话','empty-kicker');
     element(empty,'h2',current === hub ? '接下来处理什么？' : '有什么想聊的？');
-    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作任务。' : '输入一句话开始，也可以从左侧切换会话。');
+    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作。' : '输入一句话开始，也可以从左侧切换会话。');
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
-      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');
+      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('现在有哪些工作？'),'secondary');
       button(actions,'查看最近结果',()=>submitWorkHubDialogue('查看最近的结果'),'secondary');
       button(actions,'待我处理',()=>show('待我处理'));
     }
@@ -634,7 +634,7 @@ function render() {
     if (user) {
       element(content,'div',message.content,'message-text');
       if (live && area === 'daily' && message.id) {
-        const handoff = button(content,'交给工作区',()=>createHandoff(message),'handoff-button');
+        const handoff = button(content,'交给工作',()=>createHandoff(message),'handoff-button');
         handoff.dataset.handoffMessage = String(message.id);
         handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
       }
@@ -665,11 +665,11 @@ function render() {
   navigate();
 }
 function handoffPage() {
-  element(panel, 'p', '日常聊天里明确交给工作区的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
+  element(panel, 'p', '主会话里明确交给工作的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
   const visible = handoffs.filter(item => item.source_session_id === current.id);
   if (!visible.length) {
     element(panel, 'p', '还没有交接记录。', 'empty-note');
-    element(panel, 'p', '在日常聊天中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建任务。', 'empty-note');
+    element(panel, 'p', '在主会话中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建工作。', 'empty-note');
     return;
   }
   for (const item of visible) renderHandoffCard(panel, item);
@@ -931,7 +931,7 @@ async function sync(text, target, sentImages=[]) {
     sessions.push(...data.sessions.map(item=>({...item,work:false})));
     current = sessions.find(item=>item.id===data.owner);
     if (!current) {
-      current = {id:data.owner,title:'日常对话'};
+      current = {id:data.owner,title:'主会话'};
       sessions.unshift(current);
     }
     current.messages = data.messages;
@@ -1010,7 +1010,7 @@ function hubChoices(content, plan) {
         }
       }
       for (const source of row.sources || []) {
-        element(details,'p',`来自日常聊天 · ${source.goal}`);
+        element(details,'p',`来自主会话 · ${source.goal}`);
         if (source.confirmed_requirements?.length) element(details,'p','已确认 · '+source.confirmed_requirements.join('、'));
         if (source.open_questions?.length) element(details,'p','待确认 · '+source.open_questions.join('、'));
         if (source.excluded_content.length) element(details,'small','不包含 · '+source.excluded_content.join('、'));
