@@ -14,6 +14,7 @@ const dialog = $('dialog');
 const search = $('dialog input');
 const system = matchMedia('(prefers-color-scheme: dark)');
 let attachments = [];
+let drawerReturnFocus = null;
 let attachmentBusy = 0;
 function theme() {
   const value = $('#theme').value;
@@ -217,9 +218,15 @@ function requireRefresh(stale, message) {
   $('#notice').textContent = message;
 }
 function drawer(show) {
+  const wasOpen = document.body.classList.contains('drawer');
+  if (show && !wasOpen) drawerReturnFocus = document.activeElement;
   document.body.classList.toggle('drawer',show);
   $('#menu').setAttribute('aria-expanded',String(show || (live && innerWidth>1020 && !document.body.classList.contains('hide-nav'))));
-  if (show) $('nav button').focus();
+  if (show) $('nav button')?.focus();
+  if (!show && wasOpen && drawerReturnFocus?.isConnected) {
+    drawerReturnFocus.focus();
+    drawerReturnFocus = null;
+  }
 }
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {

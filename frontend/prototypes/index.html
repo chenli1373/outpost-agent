@@ -569,6 +569,19 @@
       .composer { width: calc(100% - 16px); }
       #empty { padding-top: 72px; }
     }
+
+    /* The host may change the window shell, but not the workbench geometry. */
+    [data-desktop=true] .workspace { grid-template-columns: 224px minmax(0, 1fr); }
+    [data-desktop=true] .sidebar { background: var(--surface); }
+    [data-desktop=true] .main-header { padding-inline: clamp(16px, 4vw, 56px); }
+    [data-desktop=true] .main-content { padding-inline: clamp(16px, 4vw, 56px); }
+    [data-desktop=true] .conversation,
+    [data-desktop=true] .composer { width: min(760px, calc(100% - 32px)); }
+    @media (max-width: 1020px) {
+      [data-desktop=true] .workspace { grid-template-columns: minmax(0, 1fr); }
+      [data-desktop=true] .sidebar { display: none; }
+      [data-desktop=true] body.drawer .sidebar { display: flex; position: absolute; inset: 0 auto 0 0; width: min(290px, 100%); z-index: 5; box-shadow: var(--shadow); }
+    }
 </style>
 </head>
 <body data-layout="c">
