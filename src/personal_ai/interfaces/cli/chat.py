@@ -111,6 +111,33 @@ _WECHAT_INTENTS = {
 }
 
 
+_WECHAT_STATUS_QUERY_WORDS = (
+    '检查', '查看', '看看', '查下', '查一下', '确认', '问下', '问一下', '了解',
+    '现在', '当前', '是否', '有没有', '是不是', '能否', '能不能', '怎么样', '如何',
+)
+_WECHAT_STATUS_MARKERS = (
+    '状态', '情况', '正常', '在线', '收消息', '收到消息', '连上', '连接', '链接', '联接',
+    '绑定', '接入',
+)
+
+
+def _looks_like_wechat_status(text):
+    """用宽松的本地词义组合兜住自然表达和轻微错别字。"""
+    if '微信' not in text:
+        return False
+    has_query = any(word in text for word in _WECHAT_STATUS_QUERY_WORDS)
+    has_marker = any(word in text for word in _WECHAT_STATUS_MARKERS)
+    has_question = any(mark in text for mark in ('吗', '么', '呢', '没', '没有', '了吗', '好不好'))
+    question_like = has_question or any(word in text for word in ('是否', '有没有', '是不是', '能否', '能不能'))
+    # “检查微信的链按状态”即使把“连接”写错，仍有“检查 + 微信 + 状态”，应按状态查询处理。
+    if '状态' in text or '情况' in text:
+        return has_query or question_like
+    # 仅有“连接微信后，帮我看看项目”不能误判为状态查询；没有问题词时，
+    # 必须出现更明确的在线/正常/收消息等状态表达。
+    strong_marker = any(word in text for word in ('正常', '在线', '收消息', '收到消息', '连上', '绑定', '接入'))
+    return has_marker and (question_like or (has_query and strong_marker))
+
+
 def _wechat_intent(prompt):
     # Match complete requests so that explanations, negations and compound tasks stay in chat.
     if '\n' in prompt or '\r' in prompt or len(prompt) > 100:
@@ -124,6 +151,8 @@ def _wechat_intent(prompt):
     # through to the model, regardless of whether the user is in daily chat
     # or the work hub.
     if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
+        return 'status'
+    if _looks_like_wechat_status(text):
         return 'status'
     if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
         return 'files'
