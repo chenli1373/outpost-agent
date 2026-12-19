@@ -5488,6 +5488,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
+            proactive_handoff = None
+            if is_proactive and request.answer_to is None and not request.images and re.search(
+                    r'(?:创建|新建|交办|开始(?:按|执行)|执行|落实|实施|做成|生成|修改|整理|分析|调查|核对|写一份)',
+                    content) and not re.search(r'(?:不要|别|不必|先不|只是|仅讨论|怎么做|如何做)', content):
+                # 主动聊天只能形成可核对的交接草稿，不能直接取得任务、文件
+                # 或外发权限。相同原话重复投递时复用草稿，避免重复交接。
+                source_session = proactive_session_id or proactive.active_session_id()
+                latest = next((row for row in reversed(proactive.messages(proactive_session=True, limit=8))
+                               if row['role'] == 'user'), None)
+                existing = next((item for item in proactive.handoffs(session_id=source_session)
+                                 if item['goal'] == content and item['status'] in {'draft', 'confirmed'}), None)
+                proactive_handoff = existing or proactive.create_handoff(
+                    goal=content,
+                    context_refs=([f"daily_message:{latest['id']}"] if latest else ()),
+                    session_id=source_session,
+                    handoff_type='explicit_user_request')
             # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
             # 普通聊天仍可走同一个接口，只有调用方明确打开 workspace_routing
             # 时才给模型 route_work，避免没有 task_id 就阻断普通交流。
@@ -5531,6 +5547,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
+                    **({'handoff': proactive_handoff} if proactive_handoff else {}),
                     # Stable machine-readable taxonomy for all clients. Keep
                     # legacy titles for compatibility, while new clients can
                     # render 主会话 / 主动消息 without inferring from names.
