@@ -8,6 +8,7 @@ const editor = $('textarea');
 const attachmentTray = $('#attachmentTray');
 const imagePicker = $('#imagePicker');
 const feed = $('.main-content');
+const jumpLatest = $('#jumpLatest');
 const thread = $('.conversation');
 const panel = $('#details');
 const dialog = $('dialog');
@@ -110,24 +111,27 @@ function updateDesktopChrome() {
   if (!desktop) return;
   const space = $('#desktopSpace');
   const state = $('#desktopState');
+  const next = $('#desktopNext');
   if (!space || !state) return;
   space.textContent = area === 'work' ? '工作任务' : '日常聊天';
   state.removeAttribute('data-tone');
+  if (next) next.textContent = '';
   syncDesktopWindowState();
   if (connectionState === 'offline') {
-    state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; return;
+    state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; if (next) next.textContent = '重新连接后继续'; return;
   }
   if (connectionState === 'stale') {
-    state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; return;
+    state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; if (next) next.textContent = '先重新读取'; return;
   }
   if (busy) {
-    state.textContent = area === 'work' ? '正在处理' : '正在回复'; return;
+    state.textContent = area === 'work' ? '正在处理' : '正在回复'; if (next) next.textContent = '可以继续补充要求'; return;
   }
   if (area === 'work' && navigationSummary.work_tasks?.pending_approval) {
     state.textContent = `${navigationSummary.work_tasks.pending_approval} 个待确认`;
-    state.dataset.tone = 'waiting'; return;
+    state.dataset.tone = 'waiting'; if (next) next.textContent = '打开待我处理'; return;
   }
   state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
+  if (next) next.textContent = area === 'work' ? '直接描述下一步' : '直接输入问题';
 }
 $('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
@@ -220,12 +224,29 @@ function requireRefresh(stale, message) {
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
 }
+function focusNavigation() {
+  const first = $('nav button');
+  if (first) first.focus();
+}
+function revealNavigation() {
+  if (desktop && innerWidth > 1020) {
+    const hidden = document.body.classList.contains('hide-nav');
+    if (hidden) {
+      document.body.classList.remove('hide-nav');
+      $('#menu').setAttribute('aria-expanded', 'true');
+      saveDesktop();
+    }
+    focusNavigation();
+    return;
+  }
+  drawer(true);
+}
 function drawer(show) {
   const wasOpen = document.body.classList.contains('drawer');
   if (show && !wasOpen) drawerReturnFocus = document.activeElement;
   document.body.classList.toggle('drawer',show);
   $('#menu').setAttribute('aria-expanded',String(show || (live && innerWidth>1020 && !document.body.classList.contains('hide-nav'))));
-  if (show) $('nav button')?.focus();
+  if (show) focusNavigation();
   if (!show && wasOpen && drawerReturnFocus?.isConnected) {
     drawerReturnFocus.focus();
     drawerReturnFocus = null;
@@ -252,6 +273,7 @@ function navigationLabel(kind) {
   return parts.join(' · ') || '暂无待处理事项';
 }
 function setArea(next) {
+  jumpLatest.hidden = true;
   if (live) {
     if (busy || attachmentBusy) return;
     if (next !== area) {
@@ -768,6 +790,11 @@ function openSearch() {
   search.focus();
 }
 $('#searchButton').onclick = openSearch;
+jumpLatest.onclick = () => {
+  feed.scrollTo({top: feed.scrollHeight, behavior: 'smooth'});
+  jumpLatest.hidden = true;
+  editor.focus();
+};
 $('#close').onclick = ()=>{dialog.close();returnTo?.focus()};
 search.oninput = filter;
 document.onkeydown = event=>{
@@ -789,6 +816,9 @@ document.onkeydown = event=>{
       if (key==='Enter') choose(index);
       else select(index+(key==='ArrowDown'?1:-1));
     }
+  } else if (key === 'ArrowLeft' && event.target === editor && !event.altKey && !event.ctrlKey && !event.metaKey && editor.selectionStart === 0 && editor.selectionEnd === 0) {
+    event.preventDefault();
+    revealNavigation();
   } else if (((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='k') || (key==='/' && !editor.value && event.target===editor)) {
     event.preventDefault();openSearch();
   } else if (key==='Escape') {
@@ -814,7 +844,7 @@ function saveDesktop(immediate=false) {
     draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
   window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
-    selected:hub.id,threads,daily:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
+    selected:hub.id, dailyId:dailySession?.id, opened, threads,daily:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
 }
 function restoreDesktop(saved) {
   if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
@@ -822,16 +852,24 @@ function restoreDesktop(saved) {
   if (saved?.schema === 1 && saved.threads?.length) {
     workThreads.splice(0,workThreads.length,...saved.threads.map(t=>({...t,work:true})));
     hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
-    for (const [id,text] of saved.daily) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
-    if (!editor.value) editor.value = drafts.get(current.id)?.text || '';
+    dailySession = sessions.find(session => session.id === saved.dailyId) || dailySession;
+    current = saved.area === 'work' ? hub : dailySession;
+    opened = saved.opened || '';
+    for (const [id,text] of saved.daily || []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
+    editor.value = current.draft || drafts.get(current.id)?.text || '';
     $('#theme').value = saved.theme || 'system'; theme();
     if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); $('#menu').setAttribute('aria-expanded','false'); }
     if (saved.area==='work') setArea('work');
-    render();
+    else { area = 'daily'; navigate(); render(); }
+    if (opened) show(opened, false);
   }
   desktopReady = true;
   editor.addEventListener('input',()=>saveDesktop());
-  feed.addEventListener('scroll',()=>saveDesktop(),{passive:true});
+  feed.addEventListener('scroll',()=>{
+    const atLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+    jumpLatest.hidden = atLatest;
+    saveDesktop();
+  },{passive:true});
   window.addEventListener('pagehide',()=>saveDesktop(true));
 }
 async function refreshNavigationSummary() {
@@ -915,7 +953,8 @@ async function sync(text, target, sentImages=[]) {
     if (target) show('');
     else if (opened) show(opened,false);
     if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
-    else if (follow) {
+    jumpLatest.hidden = follow || target;
+    if (follow) {
       if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
       else feed.scrollTop = feed.scrollHeight;
     }
@@ -1040,6 +1079,7 @@ async function submitWorkHubDialogue(text, queued=false) {
     const follow = feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     busy = acceptingQueue = false;
     renderAttachments(); render();
+    jumpLatest.hidden = follow;
     if (follow) feed.scrollTop = feed.scrollHeight;
     if (advance && outbox.length) {
       const next = outbox.shift(); showQueue(); submitWorkHubDialogue(next,true);
@@ -1099,6 +1139,7 @@ function send() {
   renderAttachments();
   render();
   feed.scrollTop = feed.scrollHeight;
+  jumpLatest.hidden = true;
   editor.focus();
   if (live) {
     sync(text || '请看看这些图片。', null, sentImages);
