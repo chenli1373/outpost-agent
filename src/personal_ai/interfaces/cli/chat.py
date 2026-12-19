@@ -2699,7 +2699,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             title = '总会话'
                         composer.location = space if title == space else f'{space} · {title}'
                         header_key = (space, (task or {}).get('session_id') if work else
-                                      summary_state.get('daily_chat', {}).get('active_session_id'))
+                                      summary_state.get('main_conversation', summary_state.get('daily_chat', {})).get('active_session_id'))
                         if composer.header_key != header_key:
                             if composer.header_key and (work or composer.header_key[0] != space or composer.header_key[1]):
                                 composer.recent.clear()

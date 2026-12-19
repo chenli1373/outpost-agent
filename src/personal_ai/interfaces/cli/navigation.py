@@ -8,10 +8,10 @@ def clean(value):
 
 
 def counts(summary):
-    daily = summary.get('daily_chat', {})
+    proactive = summary.get('proactive_messages', summary.get('daily_chat', {}))
     work = summary.get('work_tasks', {})
     return tuple(f'{n} {label}' if n else '' for n, label in (
-        (daily.get('unread_count'), '未读'), (work.get('pending_approval'), '待审批'),
+        (proactive.get('unread_count'), '未读'), (work.get('pending_approval'), '待审批'),
         (work.get('needs_attention'), '待处理'), (work.get('running'), '运行中')))
 
 
@@ -61,7 +61,7 @@ def destinations(sessions, summary, current, work):
     items, split = space_sessions(sessions)
     rows = [(str(item['session_id']), clean(item['title']), item.get('status') == '未读') for item in items]
     if not current:
-        owner = summary.get('daily_chat', {}).get('active_session_id')
+        owner = summary.get('main_conversation', summary.get('daily_chat', {})).get('active_session_id')
         current = 'hub' if work else f'daily-chat:{owner}'
     index = next((i for i, row in enumerate(rows) if row[0] == current), split if work else 0)
     return rows, split, index
