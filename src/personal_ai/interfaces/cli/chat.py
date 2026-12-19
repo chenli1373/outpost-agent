@@ -120,6 +120,11 @@ def _wechat_intent(prompt):
     text = _WECHAT_END.sub('', text)
     if text in {'解绑', '解绑一下', '取消绑定', '断开连接'}:
         return 'unbind'
+    # Short status questions are common in the CLI. They should not fall
+    # through to the model, regardless of whether the user is in daily chat
+    # or the work hub.
+    if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
+        return 'status'
     if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
         return 'files'
     if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):
@@ -3168,17 +3173,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 if not pin:
                                     status = 'cancelled'
                                     break
-                                            break
-                                        pin = None
-                                        sleep(0.5)
-                                if status != 'need_verifycode':
-                                    break
-                                from getpass import getpass
-
-                                pin = getpass('输入微信显示的验证码（直接回车退出）：').strip()
-                                if not pin:
-                                    status = 'cancelled'
-                                    break
                             if status == 'confirmed':
                                 composer.wechat_connect_shortcut = False
                                 print('微信已绑定。')
@@ -4567,7 +4561,18 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             draft = previous_draft
                             continue
                         if full_screen and workspace_chat and choice in ('hub', 'daily'):
-                            in_work_hub = choice == 'hub'
+                            if choice == 'hub':
+                                # The work hub is the persistent total conversation
+                                # used for work routing. Reload its daily-chat history
+                                # when returning from the navigation rail; otherwise
+                                # the rail switch would show a blank transcript.
+                                history = call_api('/daily-chat')
+                                daily_title, daily_title_loaded = history.get('session_title'), True
+                                in_work_hub = True
+                                for message in history.get('messages', ()):
+                                    display_history_message(message)
+                            else:
+                                in_work_hub = False
                             task_id, opened_history, pending_session_name = None, False, None
                             last_daily_reply = None
                             break
