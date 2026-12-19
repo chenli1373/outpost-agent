@@ -775,7 +775,16 @@ document.onkeydown = event=>{
   const key = event.key;
   if (dialog.open) {
     if (key==='Escape') {event.preventDefault();$('#close').click()}
-    else if (event.target===search && ['ArrowDown','ArrowUp','Enter'].includes(key)) {
+    else if (key==='Tab') {
+      const focusable = [$('#close'), search].filter(node => node && !node.disabled);
+      if (focusable.length) {
+        const next = event.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+        if (event.target === next || !focusable.includes(event.target)) {
+          event.preventDefault();
+          (event.shiftKey ? focusable[focusable.length - 1] : focusable[0]).focus();
+        }
+      }
+    } else if (event.target===search && ['ArrowDown','ArrowUp','Enter'].includes(key)) {
       event.preventDefault();
       if (key==='Enter') choose(index);
       else select(index+(key==='ArrowDown'?1:-1));

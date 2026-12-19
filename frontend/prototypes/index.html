@@ -633,9 +633,81 @@
       [data-desktop=true] .sidebar { display: none; }
       [data-desktop=true] body.drawer .sidebar { display: flex; position: absolute; inset: 0 auto 0 0; width: min(290px, 100%); z-index: 5; box-shadow: var(--shadow); }
     }
+    /* Final polish pass: quiet hierarchy, stronger focus, and platform-aware
+       interaction. Keep the workbench calm; reserve the accent for action and state. */
+    .skip-link {
+      position: fixed;
+      z-index: 20;
+      top: 12px;
+      left: 16px;
+      transform: translateY(-180%);
+      padding: 9px 13px;
+      border-radius: 9px;
+      background: var(--blue);
+      color: #fff;
+      font-weight: 650;
+      box-shadow: var(--shadow);
+    }
+    .skip-link:focus { transform: translateY(0); }
+    button, select, textarea, input, .palette-option {
+      transition: background-color .16s ease, border-color .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
+    }
+    button:active:not(:disabled), .palette-option:active { transform: translateY(1px); }
+    :focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 3px;
+    }
+    .main-content { scroll-padding-block: 20px; }
+    .message.assistant .message-text { max-width: 72ch; }
+    .message.user .message-text { border: 1px solid color-mix(in srgb, var(--edge) 60%, transparent); }
+    .composer textarea::placeholder { color: var(--subtle); opacity: .9; }
+    dialog {
+      max-height: min(680px, calc(100vh - 48px));
+      overflow: auto;
+      padding: 22px;
+      border-color: var(--edge);
+    }
+    dialog h2 { margin: 2px 0 14px; font-size: 18px; font-weight: 650; }
+    dialog::backdrop { background: rgba(5, 8, 12, .58); backdrop-filter: blur(4px); }
+    .palette-option { min-height: 42px; align-items: center; }
+    .palette-option.selected, .palette-option:hover {
+      background: var(--selected);
+      color: var(--text);
+    }
+    .palette-option.selected { box-shadow: inset 3px 0 var(--blue); }
+    ::selection { background: color-mix(in srgb, var(--blue) 34%, transparent); color: var(--text); }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 32%, transparent); border: 3px solid transparent; background-clip: padding-box; border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--muted) 48%, transparent); border: 3px solid transparent; background-clip: padding-box; }
+    [data-desktop=true] .sidebar { padding: 20px 14px; }
+    [data-desktop=true] .main-header { padding-top: 20px; }
+    [data-desktop=true] .main-content { padding-top: 18px; }
+    [data-desktop=true] .area-item.active,
+    [data-desktop=true] .side-item.active,
+    [data-desktop=true] .project-row[aria-current=true] {
+      box-shadow: inset 2px 0 var(--blue);
+    }
+    [data-desktop=true][data-theme="dark"] .composer {
+      background: #383a3f;
+      border-color: rgba(255, 255, 255, .16);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, .16);
+    }
+    [data-desktop=true][data-theme="dark"] .composer:focus-within {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px rgba(112, 183, 245, .16), 0 12px 30px rgba(0, 0, 0, .18);
+    }
+    [data-desktop=true][data-theme="dark"] .main-header { border-bottom-color: rgba(255, 255, 255, .08); }
+    [data-desktop=true][data-theme="dark"] .message.user .message-text {
+      background: #383a3f;
+      border-color: rgba(255, 255, 255, .08);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
+    }
 </style>
 </head>
 <body data-layout="c">
+<a class="skip-link" href="#mainContent">跳到主要内容</a>
 <div class="app">
   <header class="topbar">
     <button class="quiet-button" id="menu" aria-label="工作空间导航" aria-expanded="false">☰</button>
@@ -652,7 +724,7 @@
       <nav></nav><div id="sessionTitle" class="section-label">最近会话</div><div id="sessions"></div>
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
-    <main class="main">
+    <main id="mainContent" class="main">
       <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">日常聊天</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <div class="composer">
