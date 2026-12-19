@@ -59,6 +59,12 @@
     .brand strong { font-size: 15px; letter-spacing: -.01em; }
     .brand span { color: var(--muted); font-size: 12px; }
     .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+    #wechatButton { color: var(--muted); }
+    #wechatButton.connected { color: var(--green); }
+    #wechatButton.unbound { color: var(--blue); }
+    .wechat-qr { width: min(260px, 70vw); height: min(260px, 70vw); object-fit: contain; background: #fff; padding: 12px; border-radius: 12px; border: 1px solid var(--line); margin: 10px auto; display: block; }
+    .wechat-code { display: block; padding: 10px; border-radius: 10px; background: var(--surface-soft); word-break: break-all; font-size: 11px; color: var(--muted); }
+    .wechat-status { display: flex; align-items: center; gap: 8px; }
     .connection-status { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 0 9px; border-radius: 999px; color: var(--muted); font-size: 12px; white-space: nowrap; }
     .connection-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex: 0 0 auto; }
     .connection-status.stale::before, .connection-status.connecting::before { background: var(--amber); }
@@ -356,7 +362,7 @@
       .topbar-actions {gap:0}
       .brand-mark,.wide {display:none}
       .brand {gap:4px;flex-wrap:wrap}
-      .connection-status {padding:0 4px;gap:4px}
+    .connection-status {padding:0 4px;gap:4px}
       #connectionRetry {white-space:nowrap}
       .topbar:has(#connectionRetry:not([hidden])) #connectionStatus {display:none}
       @media(max-width:440px){.brand #mode {display:none}}
@@ -769,7 +775,7 @@
     <div class="topbar-actions">
       <span id="connectionStatus" class="connection-status" role="status" hidden>正在连接…</span>
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
-      <button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
+      <button class="quiet-button" id="wechatButton" type="button" aria-label="微信连接">微信</button><button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
       <select class="theme-button icon-button" aria-label="外观" id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
     </div>
   </header>

@@ -212,6 +212,11 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{"items":[]}', status=502)
+            elif self.path in ('/integrations/wechat', '/integrations/wechat/sessions', '/integrations/wechat/files') or re.fullmatch(r'/integrations/wechat/reports/[1-9][0-9]*', self.path):
+                try:
+                    self.reply(json.dumps(call(self.path)).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.reply(b'{}', status=502)
             elif self.path == '/navigation-summary':
                 try:
                     self.reply(json.dumps(call('/navigation-summary')).encode())
@@ -227,10 +232,12 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 return self.send_error(403)
             allowed = ('/runtime/work-hub/dialogue', '/runtime/work-hub/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
-                       '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs')
+                       '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs',
+                       '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
             handoff_match = re.fullmatch(r'/daily-chat/handoffs/([1-9][0-9]*)(/link)?', self.path)
+            wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             start = re.fullmatch(r'/runtime/work-hub/[1-9][0-9]{0,18}/start', self.path)
-            if ((self.path not in allowed and not handoff_match and not start)
+            if ((self.path not in allowed and not handoff_match and not start and not wechat_match)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
@@ -246,6 +253,18 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 except ValueError:
                     return self.send_error(400)
                 return
+            if self.path.startswith('/integrations/wechat/'):
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 <= size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size)) if size else None
+                    result = call(self.path, 'POST', payload)
+                    return self.reply(json.dumps(result).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error':'微信操作暂时无法确认'}).encode(), status=502)
             if self.path == '/daily-chat/handoffs' or handoff_match:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -288,6 +307,36 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     self.chat(prompt)
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 return self.send_error(400)
+
+        def _wechat_mutation(self, method):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            if self.headers.get('Host') != host or self.headers.get('Origin') != 'http://' + host:
+                return self.send_error(403)
+            allowed = {
+                'PUT': ('/integrations/wechat/sessions/main/share',),
+                'DELETE': ('/integrations/wechat/binding', '/integrations/wechat/sessions/main/share'),
+            }
+            match = re.fullmatch(r'/integrations/wechat/(?:sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))(?:/share)?', self.path)
+            if self.path not in allowed.get(method, ()) and not match:
+                return self.send_error(403)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 <= size <= 65536:
+                    return self.send_error(413)
+                payload = json.loads(self.rfile.read(size)) if size else None
+                result = call(self.path, method, payload)
+                return self.reply(json.dumps(result).encode())
+            except HTTPError as error:
+                return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                return self.reply(json.dumps({'error':'微信操作暂时无法确认'}).encode(), status=502)
+
+        def do_PUT(self):
+            return self._wechat_mutation('PUT')
+
+        def do_DELETE(self):
+            return self._wechat_mutation('DELETE')
 
         def store_clipboard_file(self, raw):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
