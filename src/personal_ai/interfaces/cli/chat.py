@@ -3145,7 +3145,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             start = call_api(f'{endpoint}/binding', method='POST')
                             qr = QRCode()
                             qr.add_data(start['qr_content'])
-                            with composer.alternate_screen():
+                            # runtime_chat 已经处于外层备用全屏时，不能再次切换并退出备用屏幕；
+                            # 终端备用屏幕不是可嵌套栈，内层退出会把外层 CLI 一并带回 shell 缓冲区。
+                            with composer.alternate_screen() if not os.environ.get('OUTPOST_CLI_FULLSCREEN') else nullcontext():
                                 print('请用本人微信扫一扫，按手机提示确认。按 Ctrl+C 退出。', flush=True)
                                 qr.print_ascii(tty=False)
                                 sys.stdout.flush()
