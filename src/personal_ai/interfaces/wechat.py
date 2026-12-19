@@ -17,7 +17,7 @@ from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
 from ..application.intent import parse as parse_intent
-from ..application.conversation_intent import best_safe_control
+from ..application.conversation_intent import best_safe_control, candidates as conversation_candidates
 from ..application.work_hub import ACTIONS as WORK_ACTIONS, classify as classify_work, preview as work_preview
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
@@ -794,6 +794,16 @@ class WeChatConnector:
         text = normalize('NFKC', text).strip()
         text = text.rstrip('。？！?！!')
         command_text = text.replace(' ', '').replace('\u3000', '')
+        # Shared candidate extraction handles ordinary wording before the
+        # legacy compact forms below. It never grants permission; this method
+        # only selects a local session-control branch.
+        for candidate in conversation_candidates(text):
+            if candidate.domain != 'wechat' or candidate.has_negation or candidate.is_how_to_question:
+                continue
+            if candidate.action == 'sessions' and candidate.confidence >= .80:
+                return 'list', None
+            if candidate.action == 'main' and candidate.confidence >= .80:
+                return 'main', None
         prefixes = r'(?:请问|麻烦你|麻烦|请你|请|我想|我要|我需要|能不能|可不可以|可以)?(?:帮我|帮忙)?'
         if command_text in {'/sessions', '/resume'} or (command_text != '会话' and re.fullmatch(
                 prefixes + r'(?:(?:看看|查看|显示|列出|查询)(?:一下)?)?(?:微信(?:上|里|端)?)?'
