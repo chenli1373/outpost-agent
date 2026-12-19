@@ -1,0 +1,9 @@
+# Outpost 办公处理镜像的标准 Compose 配置。
+# 这是一个构建型服务，不常驻启动容器；运行时由 Outpost 任务沙箱按固定镜像 ID 创建隔离容器。
+services:
+  office:
+    image: ${OUTPOST_OFFICE_IMAGE:-outpost-office:v1}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      pull: false
