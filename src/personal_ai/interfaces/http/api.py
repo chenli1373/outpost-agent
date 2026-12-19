@@ -2837,7 +2837,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                          item['type'] not in {'runtime_watch', 'runtime_recovery'}}
             running_statuses = {'running', 'pending'}
             attention_statuses = {'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
+            main_space = {
+                    'space': 'main',
+                    'session_role': 'main_conversation',
+                    'unread': False,
+                    'unread_count': 0,
+                    'active_session_id': proactive.work_link()['owner'] if proactive is not None else None,
+                    'read_only': False,
+                    'write_enabled': True,
+                    'capabilities': ['conversation', 'work.route', 'web.read', 'runtime.status.read'],
+                }
+            proactive_space = {
+                    'space': 'proactive',
+                    'session_role': 'proactive_message',
+                    'unread': bool(daily.get('unread')),
+                    'unread_count': 1 if daily.get('unread') else 0,
+                    'proactive_session_id': daily.get('id'),
+                    'read_only': True,
+                    'write_enabled': False,
+                    'capabilities': ['conversation', 'web.read', 'runtime.status.read'],
+                }
             return {
+                # Legacy key retained for existing clients. New clients should
+                # use main_conversation and proactive_messages.
+                'main_conversation': main_space,
+                'proactive_messages': proactive_space,
                 'daily_chat': {
                     'space': 'daily',
                     'session_role': 'daily_chat',
