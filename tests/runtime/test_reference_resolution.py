@@ -78,3 +78,57 @@ def test_reference_resolution_uses_current_task_for_natural_followup(tmp_path):
     assert result['status'] == 'resolved'
     assert result['resolved']['type'] == 'artifact'
     assert result['resolved']['id'] == artifact2['id']
+
+
+def test_reference_resolution_strong_task_anchor_never_falls_back_to_current_task(tmp_path):
+    runtime, first, second, _, _ = _fixture(tmp_path)
+
+    result = runtime.resolve_references(f'任务 #{first + second + 999} 的最新结果在哪里', current_task_id=first)
+
+    assert result['status'] == 'not_found'
+    assert result['resolved'] is None
+    assert result['candidates'] == []
+    assert result['anchor'] == {'kind': 'task', 'id': first + second + 999, 'explicit': True}
+
+
+def test_reference_resolution_task_anchor_missing_child_does_not_resolve_parent(tmp_path):
+    runtime, first, _, _, _ = _fixture(tmp_path)
+
+    result = runtime.resolve_references(f'任务 #{first} 里的不存在的文件.xlsx', current_task_id=first)
+
+    assert result['status'] == 'not_found'
+    assert result['resolved'] is None
+    assert result['candidates'] == []
+
+
+def test_reference_resolution_supports_explicit_session_artifact_and_delivery_anchors(tmp_path):
+    runtime, first, _, _, artifact = _fixture(tmp_path)
+    session_id = runtime.latest_session(first)['id']
+    with runtime.store.session() as db:
+        delivery_id = db.execute(
+            'SELECT id FROM runtime_delivery_attempts WHERE artifact_id=? ORDER BY id DESC LIMIT 1',
+            (artifact['id'],),
+        ).fetchone()['id']
+
+    session_result = runtime.resolve_references(f'会话 #{session_id} 的状态')
+    artifact_result = runtime.resolve_references(f'产物 #{artifact["id"]} 在哪里')
+    delivery_result = runtime.resolve_references(f'交付记录 #{delivery_id} 是否已发送')
+
+    assert session_result['status'] == 'resolved'
+    assert session_result['resolved']['type'] == 'session'
+    assert artifact_result['status'] == 'resolved'
+    assert artifact_result['resolved']['id'] == artifact['id']
+    assert delivery_result['status'] == 'resolved'
+    assert delivery_result['resolved']['id'] == delivery_id
+
+
+def test_reference_resolution_explicit_object_outside_allowed_scope_is_not_leaked(tmp_path):
+    runtime, first, second, _, artifact = _fixture(tmp_path)
+
+    result = runtime.resolve_references(
+        f'产物 #{artifact["id"]} 在哪里', allowed_task_ids=[second]
+    )
+
+    assert result['status'] == 'not_found'
+    assert result['resolved'] is None
+    assert result['candidates'] == []

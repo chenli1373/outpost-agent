@@ -2161,12 +2161,65 @@ class RuntimeStore:
             '请', '帮我', '告诉我', '看看', '查看', '查一下', '有没有', '在哪里', '在哪',
             '结果', '文件', '产物', '报告', '消息', '那个', '这个', '刚才', '之前', '上次',
             '最新', '上一版', '最后一版', '收到', '发出去', '送达', '怎么样', '现在',
+            # 扩展名只能说明对象类型，不能作为文件名命中依据。
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'md', 'png', 'jpg', 'jpeg', 'zip',
         }
         terms = set(re.findall(r'[a-z0-9][a-z0-9_.-]{1,}', text))
         for run in re.findall(r'[\u4e00-\u9fff]{2,}', text):
             terms.add(run)
             terms.update(run[index:index + size] for size in (2, 3, 4) for index in range(len(run) - size + 1))
         return {term for term in terms if term not in stop and len(term) >= 2}
+
+    @staticmethod
+    def _reference_anchor(text):
+        """提取用户明确给出的对象锚点。
+
+        锚点是约束，不是候选排序分数：一旦用户明确写出对象编号，定位器
+        只能在该对象（及其父对象）内查找，不能因为当前任务或最近对象而回退。
+        """
+        text = str(text or '')
+        patterns = (
+            ('task', r'(?:任务|工作任务|项目|task)\s*#\s*(\d+)'),
+            ('session', r'(?:会话|session)\s*#\s*(\d+)'),
+            ('artifact', r'(?:产物|结果|artifact)\s*#\s*(\d+)'),
+            ('delivery', r'(?:交付(?:记录)?|发送记录|delivery)\s*#\s*(\d+)'),
+            ('material', r'(?:材料|附件|文件|material|file)\s*#\s*(\d+)'),
+        )
+        for kind, pattern in patterns:
+            match = re.search(pattern, text, re.IGNORECASE)
+            if match:
+                return {'kind': kind, 'id': int(match.group(1)), 'explicit': True}
+        # 兼容既有的“#23”任务引用；数字本身仍然是强锚点，不是模糊搜索词。
+        match = re.search(r'#\s*(\d+)', text)
+        if match:
+            return {'kind': 'task', 'id': int(match.group(1)), 'explicit': True}
+        return None
+
+    @staticmethod
+    def _reference_target_kind(text):
+        text = str(text or '')
+        if re.search(r'文件|材料|附件|file|material|\.[A-Za-z0-9]{2,8}(?:\s|$|[，。！？])', text, re.IGNORECASE):
+            return 'material'
+        if re.search(r'产物|结果|报告|版本|位置|保存|artifact|latest|previous', text, re.IGNORECASE):
+            return 'artifact'
+        if re.search(r'会话|session', text, re.IGNORECASE):
+            return 'session'
+        if re.search(r'交付|发送|送达|delivery', text, re.IGNORECASE):
+            return 'delivery'
+        return 'task'
+
+    @staticmethod
+    def _reference_version(text):
+        match = re.search(r'(?:版本|第\s*)\s*#?\s*(\d+)\s*(?:版|版本)?', str(text or ''))
+        return int(match.group(1)) if match else None
+
+    @staticmethod
+    def _reference_not_found(anchor=None, needs=None, reason='当前范围内没有找到这个对象'):
+        result = {'status': 'not_found', 'resolved': None, 'candidates': [],
+                  'needs': needs or ['相关对象'], 'reason': reason}
+        if anchor:
+            result['anchor'] = anchor
+        return result
 
     def resolve_references(self, text, *, current_task_id=None, session_id=None, allowed_task_ids=None, limit=8):
         """在所有入口共享地定位用户提到的任务、材料、产物和交付版本。
@@ -2178,8 +2231,10 @@ class RuntimeStore:
         if not text:
             return {'status': 'not_found', 'resolved': None, 'candidates': [], 'needs': ['原话']}
         terms = self._reference_terms(text)
-        explicit = re.search(r'(?:任务|工作|会话)?\s*#(\d+)', text)
-        explicit_id = int(explicit.group(1)) if explicit else None
+        anchor = self._reference_anchor(text)
+        explicit_id = anchor['id'] if anchor and anchor['kind'] == 'task' else None
+        explicit_target = self._reference_target_kind(text) if anchor else None
+        requested_version = self._reference_version(text)
         latest = bool(re.search(r'最新|最后一版|刚生成|刚刚生成', text))
         previous = bool(re.search(r'上一版|上一个版本|之前那版|旧版本', text))
         with self.store.session() as db:
@@ -2188,6 +2243,85 @@ class RuntimeStore:
             if allowed_task_ids is not None:
                 allowed = {int(item) for item in allowed_task_ids}
                 task_rows = [row for row in task_rows if row['id'] in allowed]
+
+            # 强锚点走精确分支。这里不能把当前任务、名称匹配或最近对象当作
+            # fallback，否则“任务 #999”会被错误地解释成当前任务。
+            if anchor and anchor['kind'] != 'task':
+                visible_task_ids = {row['id'] for row in task_rows}
+                if anchor['kind'] == 'session':
+                    row = db.execute('''SELECT s.id,s.task_id,s.attempt,s.role,s.status,s.created_at,s.updated_at,t.goal
+                        FROM runtime_sessions s JOIN runtime_tasks t ON t.id=s.task_id
+                        WHERE s.id=? AND t.session_deleted_at IS NULL''', (anchor['id'],)).fetchone()
+                    if row is None or row['task_id'] not in visible_task_ids:
+                        return self._reference_not_found(anchor, [f'会话 #{anchor["id"]}'])
+                    resolved = {'type': 'session', 'id': row['id'], 'task_id': row['task_id'],
+                                'title': row['goal'][:120], 'status': row['status'],
+                                'role': row['role'], 'attempt': row['attempt'],
+                                'location': None, 'score': 100,
+                                'evidence': [f'明确会话编号 #{row["id"]}']}
+                    return {'status': 'resolved', 'resolved': resolved, 'candidates': [resolved],
+                            'needs': [], 'reason': '明确会话锚点', 'anchor': anchor}
+
+                if anchor['kind'] == 'artifact':
+                    row = db.execute('''SELECT a.*,f.path AS file_path,t.goal
+                        FROM runtime_artifacts a JOIN runtime_tasks t ON t.id=a.task_id
+                        LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+                        WHERE a.id=? AND t.session_deleted_at IS NULL''', (anchor['id'],)).fetchone()
+                    if row is None or row['task_id'] not in visible_task_ids:
+                        return self._reference_not_found(anchor, [f'产物 #{anchor["id"]}'])
+                    location = row['file_path'] or row['content_ref']
+                    resolved = {'type': 'artifact', 'id': row['id'], 'task_id': row['task_id'],
+                                'title': Path(location).name if location and '://' not in location else row['kind'],
+                                'version': row['version'], 'status': row['status'],
+                                'location': location, 'deliveries': [], 'score': 100,
+                                'evidence': [f'明确产物编号 #{row["id"]}']}
+                    for delivery in db.execute('''SELECT id,channel,target,status,external_receipt,error_category,retry_allowed
+                            FROM runtime_delivery_attempts WHERE artifact_id=? ORDER BY id DESC''', (row['id'],)):
+                        item = dict(delivery)
+                        item['retry_allowed'] = bool(item['retry_allowed'])
+                        item['status_text'] = {'pending': '等待发送', 'sending': '正在发送',
+                                               'sent': '已发送', 'failed': '发送失败',
+                                               'unknown': '暂时无法确认是否送达',
+                                               'not_delivered': '未发送', 'cancelled': '已取消'}.get(item['status'], '状态待核实')
+                        item['channel_text'] = {'local': '本机', 'wechat': '微信', 'desktop': '桌面通知'}.get(item['channel'], item['channel'])
+                        resolved['deliveries'].append(item)
+                    return {'status': 'resolved', 'resolved': resolved, 'candidates': [resolved],
+                            'needs': [], 'reason': '明确产物锚点', 'anchor': anchor}
+
+                if anchor['kind'] == 'delivery':
+                    row = db.execute('''SELECT d.*,a.task_id,a.kind,a.format,a.version,a.content_ref,t.goal
+                        FROM runtime_delivery_attempts d JOIN runtime_artifacts a ON a.id=d.artifact_id
+                        JOIN runtime_tasks t ON t.id=a.task_id
+                        WHERE d.id=? AND t.session_deleted_at IS NULL''', (anchor['id'],)).fetchone()
+                    if row is None or row['task_id'] not in visible_task_ids:
+                        return self._reference_not_found(anchor, [f'交付记录 #{anchor["id"]}'])
+                    resolved = {'type': 'delivery', 'id': row['id'], 'task_id': row['task_id'],
+                                'artifact_id': row['artifact_id'], 'title': row['kind'],
+                                'version': row['version'], 'status': row['status'],
+                                'location': row['content_ref'], 'score': 100,
+                                'evidence': [f'明确交付记录编号 #{row["id"]}']}
+                    return {'status': 'resolved', 'resolved': resolved, 'candidates': [resolved],
+                            'needs': [], 'reason': '明确交付锚点', 'anchor': anchor}
+
+                if anchor['kind'] == 'material':
+                    row = db.execute('''SELECT m.id,m.session_id,m.content,m.input_text,i.names,m.created_at,s.task_id,t.goal
+                        FROM runtime_messages m JOIN runtime_sessions s ON s.id=m.session_id
+                        JOIN runtime_tasks t ON t.id=s.task_id
+                        LEFT JOIN runtime_input_materials i ON i.input_id=m.id
+                        WHERE m.id=? AND m.role='user' AND t.session_deleted_at IS NULL
+                        AND (i.names IS NOT NULL OR m.attachments!='[]')''', (anchor['id'],)).fetchone()
+                    if row is None or row['task_id'] not in visible_task_ids:
+                        return self._reference_not_found(anchor, [f'材料 #{anchor["id"]}'])
+                    names = json.loads(row['names'] or '[]')
+                    resolved = {'type': 'material', 'id': row['id'], 'task_id': row['task_id'],
+                                'title': ', '.join(names) or '消息附件', 'status': 'received',
+                                'location': None, 'score': 100,
+                                'evidence': [f'明确材料编号 #{row["id"]}']}
+                    return {'status': 'resolved', 'resolved': resolved, 'candidates': [resolved],
+                            'needs': [], 'reason': '明确材料锚点', 'anchor': anchor}
+
+            if anchor and anchor['kind'] == 'task' and not any(row['id'] == anchor['id'] for row in task_rows):
+                return self._reference_not_found(anchor, [f'任务 #{anchor["id"]}'])
             tasks = []
             for row in task_rows:
                 goal = row['goal'] or ''
@@ -2294,20 +2428,45 @@ class RuntimeStore:
                         # “上一版”只有在确实存在当前版之前的版本时才解析，
                         # 避免把当前版冒充旧版本交给执行层。
                         resolved = artifact_like[-2] if len(artifact_like) > 1 else None
-                    elif any(item['type'] == 'material' and len(item['evidence']) > 1 for item in related):
+                    elif any(item['type'] == 'material' and len(item['evidence']) > 1 for item in related) and not (anchor and anchor['kind'] == 'task' and explicit_target == 'material'):
                         resolved = next(item for item in related if item['type'] == 'material' and len(item['evidence']) > 1)
                     elif re.search(r'文件|材料|附件', text) and any(item['type'] == 'material' for item in related):
-                        resolved = next(item for item in related if item['type'] == 'material')
+                        material_like = [item for item in related if item['type'] == 'material']
+                        if anchor and anchor['kind'] == 'task' and explicit_target == 'material':
+                            material_like = [item for item in material_like
+                                             if any(str(evidence).startswith('匹配：') for evidence in item.get('evidence', []))]
+                        resolved = material_like[0] if material_like else None
                     elif re.search(r'结果|产物|报告|位置|保存|版本', text) and artifact_like:
-                        resolved = artifact_like[0]
+                        artifact_like.sort(key=lambda item: (item.get('version', 0), item['id']), reverse=True)
+                        if requested_version is not None:
+                            artifact_like = [item for item in artifact_like if item.get('version') == requested_version]
+                        # 明确写了文件名/扩展名时，只接受实际命中的产物，
+                        # 不得因为任务下恰好有一个产物就把它当成目标。
+                        if anchor and anchor['kind'] == 'task' and re.search(r'\.[A-Za-z0-9]{2,8}(?:\s|$|[，。！？])', text):
+                            artifact_like = [item for item in artifact_like
+                                             if any(str(evidence).startswith('匹配：') for evidence in item.get('evidence', []))]
+                        resolved = artifact_like[0] if artifact_like else None
+                    elif anchor and anchor['kind'] == 'task' and explicit_target in {'artifact', 'material', 'delivery'}:
+                        # 任务锚点与对象类型同时出现时，任务只是父范围，不能
+                        # 在子对象缺失时回退为“找到任务”。
+                        matching = [item for item in related if item['type'] == explicit_target]
+                        if requested_version is not None:
+                            matching = [item for item in matching if item.get('version') == requested_version]
+                        resolved = matching[0] if len(matching) == 1 else None
                     else:
                         resolved = task
                 else:
-                    resolved = task
+                    resolved = None if anchor and anchor['kind'] == 'task' and explicit_target in {'artifact', 'material', 'delivery'} else task
                 if resolved is not None:
-                    return {'status': 'resolved', 'resolved': resolved,
-                            'candidates': [task] + related[:limit], 'needs': [],
-                            'reason': '唯一任务依据明确'}
+                    result = {'status': 'resolved', 'resolved': resolved,
+                              'candidates': [task] + related[:limit], 'needs': [],
+                              'reason': '唯一任务依据明确'}
+                    if anchor:
+                        result['anchor'] = anchor
+                    return result
+                if anchor and anchor['kind'] == 'task':
+                    return self._reference_not_found(anchor, [f'{explicit_target or "任务"}（任务 #{anchor["id"]} 内）'],
+                                                     '明确对象存在，但其范围内没有匹配的子对象')
                 return {'status': 'ambiguous', 'resolved': None,
                         'candidates': [task] + related[:limit], 'needs': ['具体版本'],
                         'reason': '当前任务没有可确认的上一版'}
@@ -2315,11 +2474,17 @@ class RuntimeStore:
             top = candidates[0] if candidates else None
             tied = [item for item in candidates if top and item['score'] == top['score']]
             if top and len(tied) == 1 and top['score'] >= 40:
-                return {'status': 'resolved', 'resolved': top, 'candidates': candidates[:limit], 'needs': [],
-                        'reason': '对象名称或编号唯一匹配'}
-            return {'status': 'ambiguous' if candidates else 'not_found', 'resolved': None,
+                result = {'status': 'resolved', 'resolved': top, 'candidates': candidates[:limit], 'needs': [],
+                          'reason': '对象名称或编号唯一匹配'}
+                if anchor:
+                    result['anchor'] = anchor
+                return result
+            result = {'status': 'ambiguous' if candidates else 'not_found', 'resolved': None,
                     'candidates': candidates[:limit], 'needs': ['具体任务或文件名称'] if candidates else ['相关任务或文件'],
                     'reason': '存在多个可能对象，请选择后继续' if candidates else '没有找到可见对象'}
+            if anchor:
+                result['anchor'] = anchor
+            return result
 
     def delivery_retry_candidates(self, task_id):
         summary = self.delivery_summary(task_id)
