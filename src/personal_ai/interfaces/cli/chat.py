@@ -486,6 +486,15 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         else:
             plain_print(text, flush=flush)
 
+    def record_natural_control(prompt, result):
+        try:
+            call_api('/daily-chat/control-history', method='POST', body={
+                'prompt': prompt, 'result': result,
+            })
+        except _LOOKUP_ERRORS:
+            # 控制动作本身已经完成；历史写入失败不能阻断交互，但会在终端提示。
+            print_error('控制操作已完成，但本次操作未能写入历史。')
+
     def update_session_status(task, project=None):
         nonlocal footer_models, daily_title, daily_title_loaded
         selection = (task or {}).get('model_selection') or {}
@@ -3138,6 +3147,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     continue
                 wechat_intent = _wechat_intent(prompt) if not queued_prompt else None
                 if command == '/wechat' or wechat_intent:
+                    natural_control = bool(wechat_intent and not queued_prompt)
+                    control_result = f'微信控制操作已处理：{wechat_intent or args[0].strip() or "status"}'
                     draft = previous_draft
                     action = wechat_intent or (args[0].strip() if args else 'status')
                     if action.split()[:1] == ['files']:
@@ -3328,9 +3339,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except (KeyboardInterrupt, EOFError):
                         print('已退出扫码等待。')
                     except HTTPError as error:
-                        print_error(str(http_error_detail(error)))
+                        control_result = str(http_error_detail(error))
+                        print_error(control_result)
                     except _LOOKUP_ERRORS:
-                        print_error('暂时无法操作微信连接，请查看 /wechat status。')
+                        control_result = '暂时无法操作微信连接，请查看 /wechat status。'
+                        print_error(control_result)
+                    finally:
+                        if natural_control:
+                            record_natural_control(prompt, control_result)
                     continue
                 if command == '/exit' and not args:
                     return

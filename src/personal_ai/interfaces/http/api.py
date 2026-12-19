@@ -636,6 +636,12 @@ class DailyChatPrompt(RuntimePrompt):
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
 
 
+class ControlHistoryRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+    result: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+    session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
 class ObservationApproval(BaseModel):
     evaluation_id: int = Field(gt=0, strict=True)
 
@@ -5323,6 +5329,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/daily-chat')
     async def reply_main_chat(request: DailyChatPrompt):
         return await reply_daily_chat(request)
+
+    @app.post('/daily-chat/control-history')
+    async def record_control_history(request: ControlHistoryRequest):
+        return proactive.record_control_history(request.prompt, request.result, session_id=request.session_id)
 
     async def reply_wechat_proactive(text, generation, *, answer_to=None):
         return await reply_wechat_chat(text, generation, answer_to=answer_to)

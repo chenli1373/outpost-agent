@@ -533,6 +533,27 @@ class ProactiveChatRecords(WorkContext):
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
+    def record_control_history(self, prompt, result, *, session_id=None, now=None):
+        """将自然语言控制操作作为一轮不可执行的对话写入当前总会话。"""
+        now = now or self.clock()
+        if isinstance(now, str):
+            now = datetime.fromisoformat(now)
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            db.execute("""UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
+                activity_revision=activity_revision+1,
+                paused=CASE WHEN pause_reason='unanswered' THEN 0 ELSE paused END,
+                pause_reason=CASE WHEN pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
+                next_due_at=?,updated_at=? WHERE id=1""",
+                       (now.isoformat(), now.isoformat(),
+                        self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0)),
+                        now.isoformat()))
+            owner = session_id or self._active_session(db)
+            user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), session_id=owner)
+            reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), session_id=owner)
+            return {'user_message_id': user_id, 'reply_message_id': reply_id, 'session_id': owner}
+
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
                         session_id=None, work_changes=None, work_selection=None, work_number=None):
         local_chat = session_id is None and not proactive_session
