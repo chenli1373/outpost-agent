@@ -5503,6 +5503,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
+                    # Stable machine-readable taxonomy for all clients. Keep
+                    # legacy titles for compatibility, while new clients can
+                    # render 主会话 / 主动消息 without inferring from names.
+                    'conversation_space': 'proactive' if is_proactive else 'main',
+                    'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
                     **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
                     **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes else {})}
