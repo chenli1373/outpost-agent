@@ -170,13 +170,13 @@ Node.js 使用默认镜像，Python 复用办公镜像。首个文件是检查�
 首次部署在安装目录执行以下两步。构建需要联网下载依赖，文档处理时容器断网。将第二行的路径替换为本机已有的 Skill 来源目录，其中应有 `pdf`、`docx` 和 `xlsx` 三个子目录及各自的 `SKILL.md`、`LICENSE.txt` 和 `scripts/`。Excel 包需包含 `scripts/recalc.py` 及配套的 `office/`。
 
 ```bash
-./office/build.sh
-.venv/bin/python office/prepare.py ~/.codex/skills
+./docker-deploy.sh
+.venv/bin/python src/personal_ai/skills/office_prepare.py ~/.codex/skills
 ```
 
-构建脚本将本地镜像 ID 写入 `office/.image-id`。可在 `.env` 中通过 `OUTPOST_OFFICE_IMAGE_ID` 指向已验证的同构镜像。适配器在 `office/.skills/` 生成中文入口，保留上游说明、许可证和脚本，已有目录不会被覆盖。本地包和镜像 ID 不随 Git 分发。重启 Outpost 后用 `/skills` 查看，首次使用须确认导入。若同名 Skill 已安装，先核对来源，原版本不会被静默替换。
+构建脚本将本地镜像 ID 写入根目录 `.image-id`。可在 `.env` 中通过 `OUTPOST_OFFICE_IMAGE_ID` 指向已验证的同构镜像。适配器在 `.office-skills/` 生成中文入口，保留上游说明、许可证和脚本，已有目录不会被覆盖。本地包和镜像 ID 不随 Git 分发。重启 Outpost 后用 `/skills` 查看，首次使用须确认导入。若同名 Skill 已安装，先核对来源，原版本不会被静默替换。
 
-生成文件后，办公脚本会在断网沙箱内重新打开产物，检查 Excel 公式和指定值、新图表的数据范围、Word 正文和表格、新建 PDF 的文字。Excel 分类图会跳过末尾标为合计、总计等的汇总行。回执中的 `verified` 说明实际检查内容，排版仍需目视核对。升级时可以用 `office/prepare.py` 的 `--destination` 在新目录生成候选包，核对后替换 `office/.skills/`。已安装的旧版本和审批指纹不会自动更新，需要核对新版本再授权。
+生成文件后，办公脚本会在断网沙箱内重新打开产物，检查 Excel 公式和指定值、新图表的数据范围、Word 正文和表格、新建 PDF 的文字。Excel 分类图会跳过末尾标为合计、总计等的汇总行。回执中的 `verified` 说明实际检查内容，排版仍需目视核对。升级时可以用 `src/personal_ai/skills/office_prepare.py` 的 `--destination` 在新目录生成候选包，核对后替换 `.office-skills/`。已安装的旧版本和审批指纹不会自动更新，需要核对新版本再授权。
 
 想仅开启办公审批，可以在电脑端输入 `/permissions office`，核对办公包和镜像后输入 `y`。该选择会保留，首次导入 Skill 和读取指定文件仍需确认。例如输入 `$xlsx 把 @"样例 数据.xlsx" 的 B2 改为 7，另存为核对版.xlsx`，确认后可直接执行，用 `/artifacts` 查看交付包。
 

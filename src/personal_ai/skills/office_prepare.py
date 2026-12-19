@@ -5,7 +5,8 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[3]
+RUNNER = Path(__file__).resolve().parents[1] / 'runtime/office_runner.py'
 GUIDES = {
     'pdf': ('提取 PDF 文字与表格、扫描件 OCR、合并、拆分、旋转和生成中文 PDF。',
             '无 output 时按页返回文字与表格，扫描件可加 "ocr":true。按 inputs 顺序合并，pages 指定每份文件的页序（从 1 开始），'
@@ -39,7 +40,7 @@ def prepare(source, destination):
                 if not (target / required).exists():
                     raise ValueError(f'{name} 缺少 {required}')
             (target / 'SKILL.md').rename(target / 'upstream.md')
-            shutil.copyfile(ROOT / 'outpost.py', target / 'scripts/outpost.py')
+            shutil.copyfile(RUNNER, target / 'scripts/outpost.py')
             (target / 'outpost-office-v1').write_text(name)
             (target / 'SKILL.md').write_text(f"""---
 name: {name}
@@ -70,6 +71,6 @@ python scripts/outpost.py '{example}'
 if __name__ == '__main__':
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='包含 pdf、docx 和 xlsx 的本地 Skill 目录')
-    parser.add_argument('--destination', type=Path, default=ROOT / '.skills')
+    parser.add_argument('--destination', type=Path, default=ROOT / '.office-skills')
     args = parser.parse_args()
     prepare(args.source.expanduser(), args.destination)

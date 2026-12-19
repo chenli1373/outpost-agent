@@ -23,7 +23,7 @@ from .personal_rules import AUTO, DEFAULT_RULES
 from .registry import initialize_version_tables
 
 
-_OFFICE_SOURCES = Path(__file__).resolve().parents[3] / 'office/.skills'
+_OFFICE_SOURCES = Path(__file__).resolve().parents[3] / '.office-skills'
 _SKILL_ALIAS = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}')
 
 

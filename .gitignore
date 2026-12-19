@@ -36,8 +36,6 @@ node_modules/
 /outpost-dev.sh
 
 # 本机办公环境与本地适配后的第三方 Skill
-/office/.image-id*
-/office/.skills/
 
 # 个人与外部安装库、业务数据和定时任务的本地 Skill 包
 /skills/
@@ -59,3 +57,7 @@ node_modules/
 !/src/personal_ai/skills/builtins/skill-installer/
 
 /src/personal_ai/skills/scheduled/legacy-combined/
+
+# 本地办公 Skill 包和镜像摘要，不随产品源码发布
+/.office-skills/
+/.image-id*

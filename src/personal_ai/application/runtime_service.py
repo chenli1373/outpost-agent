@@ -1685,7 +1685,7 @@ class RuntimeService:
                 if not policy.office_skill or policy.docker_sandbox is None:
                     raise ValueError('请先使用 $pdf、$docx 或 $xlsx 启动已安装的办公 Skill 任务')
                 if not policy.docker_sandbox.office_image:
-                    raise ValueError('办公镜像未配置，请先运行 office/build.sh')
+                    raise ValueError('办公镜像未配置，请先运行 docker-deploy.sh')
             for path in proposed.read_files or ():
                 # 仅预检路径；不消耗工具预算，也不把文件读取作为授权的副作用。
                 decision = policy._read({'path': path})

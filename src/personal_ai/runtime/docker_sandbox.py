@@ -47,7 +47,7 @@ class DockerSandbox:
         office = os.environ.get('OUTPOST_OFFICE_IMAGE_ID')
         if not office:
             try:
-                office = (Path(__file__).resolve().parents[3] / 'office/.image-id').read_text('ascii').strip()
+                office = (Path(__file__).resolve().parents[3] / '.image-id').read_text('ascii').strip()
             except (OSError, UnicodeError):
                 office = None
         return cls(os.environ.get('OUTPOST_SANDBOX_IMAGE_ID') or DEFAULT_IMAGE_ID, state=state, office_image=office)
@@ -122,7 +122,7 @@ class DockerSandbox:
             mounts.extend(('--mount', f'type=bind,source={path},target=/{name}{mode}'))
         image = self.office_image if office else self.image
         if not image:
-            raise SandboxError('未配置办公镜像，请先运行 office/build.sh')
+            raise SandboxError('未配置办公镜像，请先运行 docker-deploy.sh')
         async with self._lease(authorize, image):
             if not self._checked_previous_containers:
                 await self._recover_containers()

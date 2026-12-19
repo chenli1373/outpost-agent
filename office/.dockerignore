@@ -1,7 +1,0 @@
-# 办公 Skill、镜像 ID 和本地适配材料只在本机准备，不进入 Docker 构建上下文。
-.skills/
-.image-id*
-.git/
-.gitignore
-*.pyc
-__pycache__/

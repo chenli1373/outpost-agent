@@ -22,7 +22,7 @@ AUTH = {'Authorization': 'Bearer test-token'}
 @pytest.fixture(autouse=True)
 def clean_office_sources(tmp_path, monkeypatch):
     # This suite models a fresh checkout without locally provisioned office packages.
-    monkeypatch.setattr('personal_ai.skills.library._OFFICE_SOURCES', tmp_path / 'office/.skills')
+    monkeypatch.setattr('personal_ai.skills.library._OFFICE_SOURCES', tmp_path / '.office-skills')
 
 
 def test_fresh_service_only_registers_product_skills_and_allows_plain_tasks(tmp_path):

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import runpy
 import pytest
 
-script = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'office/outpost.py'))
+script = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'src/personal_ai/runtime/office_runner.py'))
 parse = script['report_blocks']
 verify = script['verify_report']
 

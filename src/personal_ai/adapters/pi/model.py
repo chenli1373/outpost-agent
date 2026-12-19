@@ -1171,7 +1171,7 @@ class PiModelAdapter:
         script_environment = script_workspace = script_inputs = None
         if decision.office_argv:
             if not self._policy.docker_sandbox.office_image:
-                return self._deny(call, '办公镜像未配置，请先运行 office/build.sh')
+                return self._deny(call, '办公镜像未配置，请先运行 docker-deploy.sh')
             try:
                 if self._office_inputs is None:
                     self._office_inputs = OfficeInputs.capture(
