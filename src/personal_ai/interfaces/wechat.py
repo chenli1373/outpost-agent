@@ -472,8 +472,10 @@ class WeChatConnector:
             daily = item['selection'].startswith('daily:')
             task_chat = not daily and item['selection'] != 'proactive'
             attachment = event.attachment
-            inline_image = document = None
+            inline_image = document = image_request = None
             if not event.transcribed:
+                image_request = re.fullmatch(r'用\s*DeepSeek\s*(?:看|分析)(?:图片)?\s*[「『]([^」』]+)[」』]\s*[：:]\s*(\S.*)',
+                                             event.text.strip(), re.IGNORECASE | re.DOTALL)
                 inline_image = re.fullmatch(r'用\s*DeepSeek\s*(?:看|分析)(?:这张图(?:片)?|刚才的图(?:片)?|图片)'
                                             r'\s*[：:]\s*(\S.*)', event.text.strip(), re.IGNORECASE | re.DOTALL)
                 document = re.fullmatch(r'(?:读|分析)(?:这[个份]|刚才的)?(?:文档|文件)(?:\s*[（(](图文|纯文字)[）)])?'
@@ -591,20 +593,18 @@ class WeChatConnector:
                 return WeChatReceipt(event.message_id, 'queued')
             # 旧版 main 可能仍指向一个执行中的任务。保留任务和回执，
             # 但新对话不能继承它的队列、工具或外发授权。
-            if (item['selection'] == 'main' and self.daily_reply is not None and resume is None
-                    and not attachment and not re.match(r'^用\s*DeepSeek\s*(?:看|分析)', event.text.strip(), re.I)):
-                db.execute("UPDATE wechat_private_inputs SET status='daily_queued',task_id=NULL WHERE id=?", (item['id'],))
-                return WeChatReceipt(event.message_id, 'queued')
-            if daily and resume is None:
-                if re.match(r'^用\s*DeepSeek\s*(?:看|分析)', event.text.strip(), re.IGNORECASE):
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
-                               ('问图请先说「打开微信任务会话」，然后发送图片和问题。', item['id']))
-                    return WeChatReceipt(event.message_id, 'notice')
-                db.execute("UPDATE wechat_private_inputs SET status='daily_queued' WHERE id=?", (item['id'],))
-                return WeChatReceipt(event.message_id, 'queued')
+            if resume is None and (daily or (item['selection'] == 'main' and self.daily_reply is not None)):
+                if image_request or inline_image:
+                    if daily or self.prepare_image is None:
+                        notice = ('请先返回微信主会话，再发送图片和问题。' if daily else
+                                  '当前无法读取图片，请稍后再试。')
+                        db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
+                                   (notice, item['id']))
+                        return WeChatReceipt(event.message_id, 'notice')
+                elif not attachment:
+                    db.execute("UPDATE wechat_private_inputs SET status='daily_queued',task_id=NULL WHERE id=?", (item['id'],))
+                    return WeChatReceipt(event.message_id, 'queued')
             if not event.transcribed and self.prepare_image is not None:
-                image_request = re.fullmatch(r'用\s*DeepSeek\s*(?:看|分析)(?:图片)?\s*[「『]([^」』]+)[」』]\s*[：:]\s*(\S.*)',
-                                             event.text.strip(), re.IGNORECASE | re.DOTALL)
                 if inline_image is not None:
                     db.execute('UPDATE wechat_private_inputs SET image_name=?,text=? WHERE id=?',
                                (attachment[1], inline_image[1], item['id']))
