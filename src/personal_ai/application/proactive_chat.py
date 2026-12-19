@@ -133,9 +133,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                         '这里是工作任务总会话。没有具体任务时，普通聊天、想法和方案讨论直接正常回答；不要因为没有 task_id 拒绝用户。只有用户明确要求执行、修改文件、调用工具或创建持续工作时，才提示进入任务创建或交办流程。'
                         if workspace_chat else
                         '用户提出执行要求时，提示选择“交给工作区”核对摘要。不能创建任务、调度或外发。'))
-        topic = source == 'reply' and proactive_session and previous and isinstance(runner, PiRunner) and hints is not None
+        latest_user = next((row for row in reversed(history) if row['role'] == 'user'), None)
+        topic = source == 'reply' and proactive_session and latest_user is not None and isinstance(runner, PiRunner) and hints is not None
         if topic:
-            action_rule = topic_instruction(previous['content'])
+            action_rule = topic_instruction(latest_user['content'])
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
             work_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
