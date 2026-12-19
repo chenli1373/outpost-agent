@@ -6,6 +6,8 @@
 from dataclasses import dataclass
 import re
 
+from .text_normalization import prepare
+
 
 @dataclass(frozen=True)
 class Intent:
@@ -26,6 +28,9 @@ class Intent:
     background_query: bool = False
     background_recovery: bool = False
     background_restart: bool = False
+    raw_text: str = ''
+    safe_text: str = ''
+    candidates: tuple[str, ...] = ()
 
     @property
     def local_only(self):
@@ -41,7 +46,8 @@ _HOLD = re.compile(r'先留着|先放着|先存起来|先不管|先放一边|改
 
 
 def parse(text: str) -> Intent:
-    text = text.strip()
+    prepared = prepare(text)
+    text = prepared.safe_text
     prohibitions = []
     exclusions = []
     evidence = []
@@ -115,4 +121,5 @@ def parse(text: str) -> Intent:
     return Intent(action, tuple(dict.fromkeys(prohibitions)), tuple(dict.fromkeys(exclusions)),
                   source, tuple(evidence), goal, output, delivery, time_expression,
                   confidence, 'rules', missing, delivery_query, artifact_query,
-                  background_query, background_recovery, background_restart)
+                  background_query, background_recovery, background_restart,
+                  prepared.raw_text, prepared.safe_text, prepared.candidates)

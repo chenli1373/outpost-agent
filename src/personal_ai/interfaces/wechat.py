@@ -17,6 +17,7 @@ from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
 from ..application.intent import parse as parse_intent
+from ..application.conversation_intent import best_safe_control
 from ..application.work_hub import ACTIONS as WORK_ACTIONS, classify as classify_work, preview as work_preview
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
@@ -1035,7 +1036,8 @@ class WeChatConnector:
             message = '微信可见的工作\n' + '\n'.join(lines[:12]) if lines else '微信里暂时没有符合条件的工作。'
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
             return True
-        if command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}:
+        if (command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}
+                or best_safe_control(text, domain='wechat', action='connection_status')):
             binding = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
             message = self._status_text(db, binding, exclude=item['id'])
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
