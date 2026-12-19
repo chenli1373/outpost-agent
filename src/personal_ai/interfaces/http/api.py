@@ -86,6 +86,7 @@ from ...application.work_dreams import consolidate
 from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.semantic_intent import classify as classify_semantic_intent
+from ...application.conversation_intent import should_enable_work_routing
 from ...application.intent_policy import evaluate as evaluate_intent
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_hub import inline_prompt, ACTIONS as HUB_ACTIONS, preview as hub_preview, classify as hub_classify, project_name as hub_project_name
@@ -5505,9 +5506,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     session_id=source_session,
                     handoff_type='explicit_user_request')
             # 主会话允许模型在明确交办时提出工作去向；主动聊天永远不开放工作路由。
-            # 普通聊天仍可走同一个接口，只有调用方明确打开 workspace_routing
-            # 时才给模型 route_work，避免没有 task_id 就阻断普通交流。
-            work_routes = ([] if (request.workspace_routing and isinstance(runner, PiRunner) and not is_proactive
+            # ``workspace_routing`` 仍是兼容旧客户端的显式提示，但自然语言
+            # 入口不再要求用户先切换“工作模式”：只有强明确的执行措辞才自动
+            # 提供无执行权限的 route_work 能力，普通聊天仍保持普通聊天。
+            auto_workspace_routing = (not is_proactive and wechat_generation is None
+                                      and launch_directory is not None
+                                      and should_enable_work_routing(content))
+            routing_enabled = request.workspace_routing or auto_workspace_routing
+            work_routes = ([] if (routing_enabled and isinstance(runner, PiRunner) and not is_proactive
                                   and wechat_generation is None and launch_directory is not None) else None)
             hints = {}
             if (managed_runtime and not is_proactive and wechat_generation is None
@@ -5520,7 +5526,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proactive_session=is_proactive, session_id=session_id,
                     shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
                     validate_share=validate_share if wechat_generation is not None else None,
-                    images=tuple(item.model_dump() for item in request.images), workspace_chat=request.workspace_routing)
+                    images=tuple(item.model_dump() for item in request.images), workspace_chat=routing_enabled)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:

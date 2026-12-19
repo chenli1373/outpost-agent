@@ -107,6 +107,32 @@ def candidates(text: str) -> tuple[IntentCandidate, ...]:
     return tuple(result)
 
 
+_EXPLICIT_WORK = re.compile(
+    r"(?:^|[，,。；;\s])(?:请|帮我|麻烦|现在|接下来)?"
+    r"(?:创建(?:一项|一个)?工作|新建(?:一项|一个)?工作|交办(?:给工作区|到工作区)?|"
+    r"开始(?:按|执行|落实|实施)|按(?:这个|该|上面|刚才的)方案(?:做|执行|落实)|"
+    r"执行(?:这个|该|上面|刚才的)?(?:方案|计划|要求)|落实(?:这个|该|上面|刚才的)?(?:方案|计划|要求)|"
+    r"实施(?:这个|该|上面|刚才的)?(?:方案|计划|要求))"
+)
+
+
+def should_enable_work_routing(text: str) -> bool:
+    """Return whether the main conversation may offer the non-executing work route.
+
+    This is only a capability hint for the model-backed ``route_work`` tool. It
+    never creates a task or grants execution authority. Strong negation,
+    hypothetical/how-to wording and explicit discussion-only limits suppress
+    the hint so ordinary conversation stays ordinary.
+    """
+    prepared = prepare(text)
+    value = prepared.safe_text
+    if not value or _NEGATION.search(value) or _HOW_TO.search(value):
+        return False
+    if re.search(r"(?:先讨论|只讨论|仅讨论|不要创建|不创建|不执行|不要执行|不改(?:代码|文件)|先不做)", value):
+        return False
+    return bool(_EXPLICIT_WORK.search(value))
+
+
 def best_safe_control(text: str, *, domain: str, action: str) -> bool:
     """True only for a low-risk, unambiguous candidate.
 
