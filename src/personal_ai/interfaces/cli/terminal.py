@@ -632,6 +632,28 @@ class Composer:
         return draft, cursor
 
     @contextmanager
+    def temporary_block(self, text):
+        """Show a transient prompt without nesting the terminal's alternate screen."""
+        if not os.environ.get('OUTPOST_CLI_FULLSCREEN'):
+            with self.alternate_screen():
+                print(text, end='', flush=True)
+                yield
+            return
+        size = self.size()
+        rows = sum(max(1, (cell_len(line) + size.columns - 1) // size.columns)
+                   for line in text.splitlines())
+        try:
+            print(text, end='', flush=True)
+            yield
+        finally:
+            if self.size() != size:
+                # Reflow invalidates the original row count.
+                print('\x1b[2J\x1b[H', end='', flush=True)
+                self.header_key = None
+            else:
+                print(f'\r\x1b[{rows}A\x1b[J', end='', flush=True)
+
+    @contextmanager
     def alternate_screen(self):
         self.clear()
         print('\x1b[?1049h\x1b[2J\x1b[H', end='', flush=True)
