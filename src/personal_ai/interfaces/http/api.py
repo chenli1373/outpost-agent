@@ -5336,7 +5336,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if client and foreground and isinstance(runtime_service, RuntimeService):
             if notices := claim_notices(runtime_service.runtime, foreground=True):
                 result = result | {'watch_notices': notices}
-        return result
+        return result | {'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     def require_proactive_session(session_id):
         if proactive.proactive_session()['id'] != session_id:
@@ -5345,7 +5345,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/proactive-chat/session/{session_id}')
     async def proactive_session_history(session_id: int):
         require_proactive_session(session_id)
-        return {'messages': proactive.messages(proactive_session=True)}
+        return {'messages': proactive.messages(proactive_session=True),
+                'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     @app.put('/proactive-chat/session/{session_id}/read/{through}')
     async def mark_proactive_read(session_id: int, through: int):
