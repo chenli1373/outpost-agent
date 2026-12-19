@@ -262,6 +262,15 @@ _COMMANDS = {
 }
 
 
+# 一级菜单只保留普通用户最常用的入口；其余命令仍可直接输入或从 /help advanced 查看。
+_PRIMARY_COMMANDS = (
+    '/help', '/new', '/resume', '/work', '/status', '/model', '/skills',
+    '/permissions', '/deliveries', '/wechat', '/schedule', '/exit',
+)
+_PRIMARY_COMMAND_SET = frozenset(_PRIMARY_COMMANDS)
+_ADVANCED_COMMANDS = tuple(name for name in _COMMANDS if name not in _PRIMARY_COMMAND_SET)
+
+
 def permission_fields(status):
     mode = {'interactive': '交互审批', 'smart': '本地智能审批', 'unattended': '无人值守'}.get(status['mode'], '未知')
     if status.get('delegated'):
@@ -418,7 +427,7 @@ def _request_summary(composer, call_api, path, body):
         return request.result()
 
 
-def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
+def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
                  directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
                  output_root=None, workspace_chat=False, unified_inbox=False):
     if resume and not resume.strip():
@@ -1185,8 +1194,8 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
 
     def command_candidates(text):
         if text.startswith('/') and not any(c.isspace() for c in text):
-            first = ('/new', '/resume', '/model', '/status', '/skills', '/help')
-            names = dict.fromkeys((*first, *_COMMANDS))
+            first = ('/new', '/resume', '/work', '/status', '/model', '/skills', '/help')
+            names = dict.fromkeys((*first, *_PRIMARY_COMMANDS))
             return [(name + ' ', len(name) + 1, _COMMANDS[name]) for name in names
                     if name.startswith(text) or (not text.isascii() and text[1:] in _COMMANDS[name])]
         return candidates(text)
@@ -1215,11 +1224,10 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
         if any(char.isspace() for char in text):
             return []
         if text.startswith('/'):
-            options = [(name + ' ', len(name) + 1, description)
-                       for name, description in _COMMANDS.items() if name.startswith(text)]
+            options = [(name + ' ', len(name) + 1, _COMMANDS[name])
+                       for name in _PRIMARY_COMMANDS if name.startswith(text)]
             if text == '/':
-                first = ('/model', '/permissions', '/skills', '/new', '/resume', '/compact', '/status', '/help')
-                rank = {name: position for position, name in enumerate(first)}
+                rank = {name: position for position, name in enumerate(_PRIMARY_COMMANDS)}
                 options.sort(key=lambda item: rank.get(item[0].rstrip(), len(rank)))
             return options
         if not text.startswith('$'):
@@ -3662,14 +3670,19 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                         print('\x1b[2J\x1b[H', end='')
                     print('已打开空白对话。')
                     break
-                if command == '/help' and not args:
+                if command == '/help':
+                    advanced = bool(args and args[0].strip().lower() in {'advanced', 'all', '高级', '全部'})
                     if styled_chat:
-                        labels = [f'{name}  {description}' for name, description in _COMMANDS.items()]
-                        selection = composer.choose('命令  ↑/↓ 选择 · 回车填入 · Esc 返回', labels, 0)
-                        draft = previous_draft if selection is None else list(_COMMANDS)[selection] + ' '
+                        names = (*_PRIMARY_COMMANDS, *_ADVANCED_COMMANDS) if advanced else _PRIMARY_COMMANDS
+                        labels = [f'{name}  {_COMMANDS[name]}' for name in names]
+                        title = '高级命令  ↑/↓ 选择 · 回车填入 · Esc 返回' if advanced else '常用命令  ↑/↓ 选择 · 回车填入 · Esc 返回'
+                        selection = composer.choose(title, labels, 0)
+                        draft = previous_draft if selection is None else names[selection] + ' '
                     else:
-                        for name, description in _COMMANDS.items():
-                            print(f'{name}  {description}')
+                        names = (*_PRIMARY_COMMANDS, *_ADVANCED_COMMANDS) if advanced else _PRIMARY_COMMANDS
+                        print('高级命令：输入 /help advanced 查看。' if not advanced else '高级命令仍可直接输入，普通操作优先使用常用入口。')
+                        for name in names:
+                            print(f'{name}  {_COMMANDS[name]}')
                     continue
                 if command in ('/status', '/tasks') and not args and styled_chat:
                     draft = previous_draft
@@ -4528,7 +4541,7 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                                 draft = previous_draft
                                 continue
                         if choice is None:
-                            with composer.alternate_screen() if full_screen else nullcontext():
+                            with composer.alternate_screen() if full_screen and not os.environ.get('OUTPOST_CLI_FULLSCREEN') else nullcontext():
                                 choice = browse_sessions(sessions, query, scope=picker_scope, worktree_query=worktree_query,
                                                          plain_search=startup_resume and 'title_contains' in query,
                                                          full_screen=full_screen)
@@ -5436,3 +5449,39 @@ def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, 
                 break
     except (EOFError, KeyboardInterrupt):
         print()
+
+
+def runtime_chat(call_api, task_id=None, *, project_key=None, model_alias=None, service_options=(),
+                 directory_project=None, resume=None, continue_latest=False, fork_session=False, session_name=None,
+                 output_root=None, workspace_chat=False, unified_inbox=False):
+    """在交互式终端进入独立工作区；非 TTY 保持可脚本化的普通输出。"""
+    screen = Composer()
+    interactive = (
+        os.environ.get('TERM') != 'dumb'
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and screen.available
+        and not os.environ.get('OUTPOST_CLI_FULLSCREEN')
+    )
+    if not interactive:
+        return _runtime_chat_impl(
+            call_api, task_id, project_key=project_key, model_alias=model_alias, service_options=service_options,
+            directory_project=directory_project, resume=resume, continue_latest=continue_latest,
+            fork_session=fork_session, session_name=session_name, output_root=output_root,
+            workspace_chat=workspace_chat, unified_inbox=unified_inbox,
+        )
+    previous = os.environ.get('OUTPOST_CLI_FULLSCREEN')
+    os.environ['OUTPOST_CLI_FULLSCREEN'] = '1'
+    try:
+        with screen.alternate_screen():
+            return _runtime_chat_impl(
+                call_api, task_id, project_key=project_key, model_alias=model_alias, service_options=service_options,
+                directory_project=directory_project, resume=resume, continue_latest=continue_latest,
+                fork_session=fork_session, session_name=session_name, output_root=output_root,
+                workspace_chat=workspace_chat, unified_inbox=unified_inbox,
+            )
+    finally:
+        if previous is None:
+            os.environ.pop('OUTPOST_CLI_FULLSCREEN', None)
+        else:
+            os.environ['OUTPOST_CLI_FULLSCREEN'] = previous

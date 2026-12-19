@@ -382,7 +382,7 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     finish_first_daily.set()
                     read_until('闲聊测试回复')
                     read_until('› 你好，排队的补充消息', plain=True)
-                    read_until('Token 42')
+                    read_until('← 会话')
                     deadline = monotonic() + 10
                     while len(daily_requests) < 3 and monotonic() < deadline:
                         sleep(0.01)
@@ -408,7 +408,7 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     output.clear()
                     os.write(master, '你好，第二段测试记录\r'.encode())
                     read_until('闲聊测试回复')
-                    read_until('Token 42')
+                    read_until('← 会话')
                     assert len(daily_requests) == 4 and '第一段测试记录' not in daily_requests[-1]
                     output.clear()
                     os.write(master, b'/archive\r')
@@ -435,7 +435,7 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     os.write(master, '总会话\r'.encode())
                     read_until('Esc 清除搜索', plain=True)
                     os.write(master, b' ')
-                    read_until('总会话预览')
+                    read_until('日常聊天预览')
                     read_until('闲聊测试回复')
                     read_until('按 Esc 或回车返回选择器。')
                     output.clear()
@@ -443,20 +443,21 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     read_until('Esc 清除搜索', plain=True)
                     output.clear()
                     os.write(master, b'\r')
-                    read_until('\x1b[?1049l')
-                    read_until('已打开总会话。')
+                    # CLI stays inside one alternate-screen workspace; session pickers no longer
+                    # replace the whole screen and therefore do not emit a nested 1049l.
+                    read_until('已打开日常聊天。')
                     read_until('闲聊测试回复')
                     assert b'Agent' not in output and b'Personal AI' not in output
                     read_until('\x1b[22;3H')
                     os.write(master, b'/delete\r')
-                    read_until('确认删除总会话的聊天记录')
+                    read_until('确认删除当前日常聊天记录')
                     output.clear()
                     os.write(master, b'\r')
                     read_until('\x1b[22;3H')
                     assert b'\x1b[2J' not in output
                     output.clear()
                     os.write(master, b'/delete\r')
-                    read_until('确认删除总会话的聊天记录')
+                    read_until('确认删除当前日常聊天记录')
                     os.write(master, b'y\r')
                     read_until('已删除当前会话，已打开空白对话。')
                     assert b'\x1b[2J\x1b[H' in output
@@ -465,16 +466,16 @@ def test_outpost_renders_streaming_markdown_in_terminal(tmp_path):
                     assert '闲聊测试回复'.encode() not in output
                     output.clear()
                     os.write(master, b'/resume\r')
-                    read_until('\x1b[?1049h')
+                    # The outer runtime workspace owns the alternate screen.
                     read_until('恢复会话')
                     read_until('Esc 关闭列表', plain=True)
                     read_until('第一段测试记录')
                     assert '第二段测试记录'.encode() not in output
                     output.clear()
                     os.write(master, b'\x1b')
-                    read_until('\x1b[?1049l')
                     read_until('\x1b[22;3H')
                     os.write(master, b'/exit\r')
+                    read_until('\x1b[?1049l')
                     assert chat.wait(timeout=10) == 0
                     assert termios.tcgetattr(terminal) == original_terminal
                 finally:

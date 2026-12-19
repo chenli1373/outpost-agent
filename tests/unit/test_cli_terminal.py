@@ -775,7 +775,7 @@ def test_slash_menu_scrolls_and_selects_beyond_eight(monkeypatch):
 
 
 @pytest.mark.parametrize(('background', 'selection_color'), [
-    ((30, 30, 30), '#63a8f8'), ((255, 255, 255), '#a4cdfb'),
+    ((30, 30, 30), '#294565'), ((255, 255, 255), '#e1edf9'),
 ])
 @pytest.mark.parametrize('no_color', [False, True])
 def test_slash_menu_and_session_status_follow_terminal_palette(monkeypatch, background, selection_color, no_color):
@@ -809,11 +809,7 @@ def test_slash_menu_and_session_status_follow_terminal_palette(monkeypatch, back
         assert all(not (span.style.color or span.style.bgcolor) for line in (selected, status) for span in line.spans)
         return
     assert all(span.style.bgcolor == terminal.Style(bgcolor=selection_color).bgcolor for span in selected.spans)
-    assert [status.plain[span.start:span.end] for span in status.spans] == [
-        'model high', ' · ', '…/project', ' · ', '中文会话',
-    ]
-    colors = [span.style.color for span in status.spans]
-    assert None not in colors and len(set(colors)) == 4 and colors[1] == colors[3]
+    assert all(span.style.dim and not span.style.bgcolor for span in status.spans)
 
 
 def test_mixed_clipboard_and_pending_reply_keep_image_order(monkeypatch, tmp_path):
@@ -894,3 +890,29 @@ def test_command_and_skill_completion_share_highlight_and_description_column(pre
     chosen, other = composer.completion_lines(40, 8)
     assert chosen.style == 'cli.command.selection' and chosen.cell_len == 40
     assert chosen.plain.index('简介甲') == other.plain.index('简介乙')
+
+
+def test_space_rail_preserves_active_row_and_sanitizes_titles():
+    from personal_ai.interfaces.cli import navigation
+    summary = {'daily_chat': {'active_session_id': 2}, 'work_tasks': {'pending_approval': 1}}
+    items = [{'session_id': f'daily-chat:{i}', 'title': '聊天\x1b[H\n' + str(i)} for i in range(25)]
+    rows, split, index = navigation.destinations(items, summary, '', False)
+    assert index == 2 and rows[split][0] == 'hub'
+    for width in (26, 72, 116):
+        for selected in (0, index, 23, split):
+            lines = list(navigation.sidebar(os.terminal_size((width, 10)), rows, split, selected, summary, '会话', []))
+            assert len(lines) <= 9 and all(line.cell_len < width and '\x1b' not in line.plain for line in lines)
+            assert any(line.plain.startswith('› ') for line in lines)
+
+
+def test_left_shortcut_only_when_empty(monkeypatch):
+    monkeypatch.setattr(terminal.Composer, 'available', True)
+    monkeypatch.setattr(terminal.Composer, 'active', lambda _: nullcontext())
+    composer = terminal.Composer()
+    composer.track_focus = True
+    keys = iter(['left', ('text', '好'), 'enter', 'left'])
+    monkeypatch.setattr(composer, 'key', lambda _: next(keys))
+    assert composer.read_prompt('› ', '你好', lambda _: []) == '你好好'
+    assert not composer.quick_navigation
+    assert composer.read_prompt('› ', '', lambda _: []) == '/resume'
+    assert composer.quick_navigation
