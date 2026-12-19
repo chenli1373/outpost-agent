@@ -140,6 +140,25 @@ def transition(db, owner, turn):
     return changed
 
 
+def should_attach_to_work(text, *, selection=None, answer_to=None):
+    """Only explicit work continuity becomes a work member.
+
+    The main conversation remains usable while a work is active. A greeting,
+    mood update, or unrelated question must not silently enter the old work's
+    context merely because it shares the same front-end conversation.
+    """
+    if selection is not None or answer_to is not None:
+        return True
+    if new_topic(text) or recall_target(text) not in (None, ''):
+        return True
+    turn = parse_turn(text)
+    if turn and (turn.action or turn.has_request):
+        return True
+    return bool(re.search(
+        r'(?:开始|执行|交办|落实|实施|做完|修改|补充|重试|恢复|暂停|取消|验收|交付|继续(?:修改|做)|接着(?:修改|做))',
+        text)) and not re.search(r'(?:怎么做|如何做|先讨论|只是讨论|不要执行|不做)', text)
+
+
 def attach(db, owner, message, role, text, selection=None):
     # 只在用户明确划分主题时自动分组，助手输出不能改变焦点或结项。
     changed = []
@@ -157,11 +176,18 @@ def attach(db, owner, message, role, text, selection=None):
         else:
             _start_topic(db, owner, message, text)
     if number := focus(db, owner):
-        db.execute('INSERT INTO daily_work_members VALUES (?,?)', (message, number))
+        if should_attach_to_work(text):
+            db.execute('INSERT INTO daily_work_members VALUES (?,?)', (message, number))
     return changed
 
 
 def _start_topic(db, owner, message, text):
+    # 讨论、方案比较和“先不写代码”是主会话里的普通交流，不应因为
+    # 出现“讨论/规划”就自动创建持久工作。只有明确交办或执行时才建项。
+    if (re.search(r'(?:讨论|聊聊|说说|方案|想法)', text)
+            and not re.search(r'(?:开始|执行|交办|做成|生成|写出|修改|落地|实施|安排任务)', text)
+            and re.search(r'(?:不写|不改|先不|只是|先讨论|仅讨论)', text)):
+        return
     match = re.match(r'^(?:我们)?(?:独立任务[：:]|新工作[：:]|另一个任务[：:]|(?:先|另外|现在|接下来)(?:讨论|聊聊|说说|谈谈|处理|准备))\s*([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
     switch = re.match(r'^(?:我们)?(?:切回|回到|继续讨论|接着聊)([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
     if (not match and not switch and not focus(db, owner)

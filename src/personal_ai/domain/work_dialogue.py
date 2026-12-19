@@ -122,8 +122,10 @@ def recall_target(text):
     text = text.strip()
     if len(text) > 1500 or re.search('如果|假如|比如|举例|不要切|不用切|别切|不切换|别回到|别恢复|会话|聊天记录', text):
         return None
+    # Bare continuation is ordinary conversation. It is intentionally not a
+    # work target: only a named/explicit work reference may redirect a turn.
     if re.fullmatch(r'(?:那|我们|咱们|好[的啊]?[，, ]*)*(?:继续|接着做|接着来|继续做)(?:吧|呀|一下)?[。！!]*', text):
-        return ''
+        return None
     if re.match(r'^(?:对了[，, ]*)?(?:上次|上回|之前|前面|先前|前几天|昨天)[，,。！？? ]', text):
         return None
     if match := _RECALL.match(text):
