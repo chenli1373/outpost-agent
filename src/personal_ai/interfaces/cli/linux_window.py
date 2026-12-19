@@ -23,7 +23,6 @@ def main():
     identity, state, *icon_args = sys.argv[1:]
     GLib.set_application_name('Outpost')
     settings = Gtk.Settings.get_default()
-    settings.set_property('gtk-theme-name', 'Adwaita')
     app = Gtk.Application(application_id=identity)
     app.register(None)
     if app.get_is_remote():
@@ -97,10 +96,36 @@ def main():
 
     provider = Gtk.CssProvider()
     provider.load_from_data(b"""
-        .outpost-titlebar, .outpost-titlebar.titlebar { background: none; background-color: #f5f5f7; color: #1d1d1f; border-bottom: 1px solid #d9d9de; box-shadow: none; }
-        .outpost-titlebar:backdrop { background: none; background-color: #f5f5f7; color: #6e6e73; }
-        .outpost-dark .outpost-titlebar, .outpost-dark .outpost-titlebar.titlebar { background: none; background-color: #2a2a2d; color: #f5f5f7; border-bottom-color: #444448; }
-        .outpost-dark .outpost-titlebar:backdrop { background: none; background-color: #2a2a2d; color: #b8b8bd; }
+        /* Use the user's GTK theme for the window shell. Outpost only owns
+           the feedback of its own toolbar buttons. */
+        .outpost-titlebar, .outpost-titlebar.titlebar {
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+            border-bottom: 1px solid @borders;
+            box-shadow: none;
+        }
+        .outpost-titlebar:backdrop {
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+        }
+        .outpost-titlebar button, .outpost-titlebar button.flat {
+            min-width: 32px;
+            min-height: 32px;
+            padding: 5px;
+            border: 0;
+            border-radius: 8px;
+            background-color: transparent;
+            color: @theme_fg_color;
+            box-shadow: none;
+        }
+        .outpost-titlebar button:hover, .outpost-titlebar button.flat:hover {
+            background-color: alpha(@theme_fg_color, 0.08);
+        }
+        .outpost-titlebar button:active, .outpost-titlebar button:checked,
+        .outpost-titlebar button:focus, .outpost-titlebar button.flat:active,
+        .outpost-titlebar button.flat:checked, .outpost-titlebar button.flat:focus {
+            background-color: alpha(@theme_fg_color, 0.14);
+        }
     """)
     Gtk.StyleContext.add_provider_for_screen(window.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     bar.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -129,10 +154,12 @@ def main():
         subtitle = str(data.get('subtitle') or '')[:80]
         bar.set_title(title)
         bar.set_subtitle(subtitle or None)
-        window.get_style_context().remove_class('outpost-dark')
         theme = data.get('theme')
-        if theme == 'dark':
-            window.get_style_context().add_class('outpost-dark')
+        if theme in {'light', 'dark'}:
+            # This is an application-local preference; it does not change the
+            # user's global GTK theme. It keeps the native titlebar aligned
+            # with the WebKit workbench when the user explicitly selects a mode.
+            settings.set_property('gtk-application-prefer-dark-theme', theme == 'dark')
 
     manager.register_script_message_handler('windowState')
     manager.connect('script-message-received::windowState', window_state)
