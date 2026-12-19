@@ -31,3 +31,13 @@ def test_deployment_settings_read_env_and_validate(monkeypatch):
     monkeypatch.setenv('OUTPOST_PORT', '70000')
     with pytest.raises(ValueError, match='OUTPOST_PORT'):
         OutpostSettings.from_env()
+
+
+def test_proactive_chat_defaults_are_read_from_env(monkeypatch):
+    monkeypatch.setenv('OUTPOST_PROACTIVE_CHAT_DAILY_LIMIT', '8')
+    monkeypatch.setenv('OUTPOST_PROACTIVE_CHAT_AWAKE_START', '07:30')
+    monkeypatch.setenv('OUTPOST_PROACTIVE_CHAT_AWAKE_END', '22:30')
+    monkeypatch.setenv('OUTPOST_PROACTIVE_CHAT_MIN_IDLE_MINUTES', '45')
+    settings = OutpostSettings.from_env()
+    assert (settings.proactive_chat_daily_limit, settings.proactive_chat_awake_start,
+            settings.proactive_chat_awake_end, settings.proactive_chat_min_idle_minutes) == (8, '07:30', '22:30', 45)

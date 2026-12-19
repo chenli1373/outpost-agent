@@ -94,8 +94,13 @@ def main(argv=None):
     daily_chat.add_argument('--reply', help='发送日常会话回复')
     proactive_chat = sub.add_parser('proactive-chat', help='设置空闲主动聊天')
     proactive_chat.add_argument('action', choices=('status', 'enable', 'disable', 'pause', 'resume'), default='status', nargs='?')
-    proactive_chat.add_argument('--min-hours', type=float)
-    proactive_chat.add_argument('--max-hours', type=float)
+    proactive_chat.add_argument('--daily-limit', type=int)
+    proactive_chat.add_argument('--awake-start')
+    proactive_chat.add_argument('--awake-end')
+    proactive_chat.add_argument('--sleep-limit', type=int)
+    proactive_chat.add_argument('--min-idle-minutes', type=int)
+    proactive_chat.add_argument('--jitter-minutes', type=int)
+    proactive_chat.add_argument('--max-unanswered', type=int)
     sub.add_parser('discovery-sources', help='查看空闲发现来源')
     discovery_watch = sub.add_parser('discovery-watch', help='为一个项目设置来源，省略路径则关闭观察')
     discovery_watch.add_argument('project')
@@ -681,16 +686,18 @@ def main(argv=None):
                 path = f'/daily-chat/{args.message_id}'
         case 'proactive-chat':
             path = '/proactive-chat'
-            if args.action != 'status' or args.min_hours is not None or args.max_hours is not None:
+            proactive_fields = ('daily_limit', 'awake_start', 'awake_end', 'sleep_limit',
+                                'min_idle_minutes', 'jitter_minutes', 'max_unanswered')
+            if args.action != 'status' or any(getattr(args, field) is not None for field in proactive_fields):
                 method, body = 'PUT', {}
                 if args.action in ('enable', 'disable'):
                     body['enabled'] = args.action == 'enable'
                 if args.action in ('pause', 'resume'):
                     body['paused'] = args.action == 'pause'
-                if args.min_hours is not None:
-                    body['min_hours'] = args.min_hours
-                if args.max_hours is not None:
-                    body['max_hours'] = args.max_hours
+                for field in proactive_fields:
+                    value = getattr(args, field)
+                    if value is not None:
+                        body[field] = value
         case 'discovery-sources':
             path = '/discovery/sources'
         case 'discovery-watch':

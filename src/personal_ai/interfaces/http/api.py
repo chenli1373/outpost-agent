@@ -146,8 +146,13 @@ class ReviewFormatDecision(BaseModel):
 class ProactiveChatSettings(BaseModel):
     enabled: bool | None = Field(default=None, strict=True)
     paused: bool | None = Field(default=None, strict=True)
-    min_hours: float | None = Field(default=None, ge=2, le=4, allow_inf_nan=False)
-    max_hours: float | None = Field(default=None, ge=2, le=4, allow_inf_nan=False)
+    daily_limit: int | None = Field(default=None, ge=0, le=100, strict=True)
+    awake_start: str | None = Field(default=None, pattern=r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$')
+    awake_end: str | None = Field(default=None, pattern=r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$')
+    sleep_limit: int | None = Field(default=None, ge=0, le=100, strict=True)
+    min_idle_minutes: int | None = Field(default=None, ge=45, le=1440, strict=True)
+    jitter_minutes: int | None = Field(default=None, ge=0, le=720, strict=True)
+    max_unanswered: int | None = Field(default=None, ge=0, le=100, strict=True)
 
 
 class DiscoverySource(BaseModel):

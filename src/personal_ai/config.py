@@ -53,6 +53,13 @@ class OutpostSettings:
     inbox_dir: str = 'inbox'
     # 空值保留现有默认：~/personal-ai-data/outputs。只有显式设置才切换路径。
     output_dir: str = ''
+    proactive_chat_daily_limit: int = 3
+    proactive_chat_awake_start: str = '08:00'
+    proactive_chat_awake_end: str = '22:00'
+    proactive_chat_sleep_limit: int = 0
+    proactive_chat_min_idle_minutes: int = 45
+    proactive_chat_jitter_minutes: int = 30
+    proactive_chat_max_unanswered: int = 2
 
     @classmethod
     def from_env(cls):
@@ -74,6 +81,13 @@ class OutpostSettings:
             state_dir=os.getenv('OUTPOST_STATE_DIR', cls.state_dir).strip() or cls.state_dir,
             inbox_dir=os.getenv('OUTPOST_INBOX_DIR', cls.inbox_dir).strip() or cls.inbox_dir,
             output_dir=os.getenv('OUTPOST_OUTPUT_DIR', cls.output_dir).strip(),
+            proactive_chat_daily_limit=_int('OUTPOST_PROACTIVE_CHAT_DAILY_LIMIT', cls.proactive_chat_daily_limit, minimum=0, maximum=100),
+            proactive_chat_awake_start=os.getenv('OUTPOST_PROACTIVE_CHAT_AWAKE_START', cls.proactive_chat_awake_start).strip() or cls.proactive_chat_awake_start,
+            proactive_chat_awake_end=os.getenv('OUTPOST_PROACTIVE_CHAT_AWAKE_END', cls.proactive_chat_awake_end).strip() or cls.proactive_chat_awake_end,
+            proactive_chat_sleep_limit=_int('OUTPOST_PROACTIVE_CHAT_SLEEP_LIMIT', cls.proactive_chat_sleep_limit, minimum=0, maximum=100),
+            proactive_chat_min_idle_minutes=_int('OUTPOST_PROACTIVE_CHAT_MIN_IDLE_MINUTES', cls.proactive_chat_min_idle_minutes, minimum=45, maximum=24 * 60),
+            proactive_chat_jitter_minutes=_int('OUTPOST_PROACTIVE_CHAT_JITTER_MINUTES', cls.proactive_chat_jitter_minutes, minimum=0, maximum=12 * 60),
+            proactive_chat_max_unanswered=_int('OUTPOST_PROACTIVE_CHAT_MAX_UNANSWERED', cls.proactive_chat_max_unanswered, minimum=0, maximum=100),
         )
 
     def path(self, value: str, root: Path) -> Path:
