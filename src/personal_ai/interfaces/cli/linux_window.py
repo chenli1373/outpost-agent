@@ -55,7 +55,62 @@ def main():
     view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
     view.get_settings().set_enable_html5_local_storage(False)
     view.set_is_muted(True)
-    window.add(view)
+
+    # Keep the desktop shell native. WebKit is used only for the conversation
+    # surface; navigation and window-level affordances are GTK widgets.
+    shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    sidebar.set_size_request(238, -1)
+    sidebar.get_style_context().add_class('outpost-sidebar')
+    brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9)
+    brand.set_margin_start(16); brand.set_margin_end(14); brand.set_margin_top(14); brand.set_margin_bottom(13)
+    mark = Gtk.Label(label='O')
+    mark.get_style_context().add_class('outpost-mark')
+    brand.pack_start(mark, False, False, 0)
+    brand_title = Gtk.Label(label='Outpost')
+    brand_title.set_xalign(0)
+    brand_title.get_style_context().add_class('outpost-brand-title')
+    brand.pack_start(brand_title, True, True, 0)
+    brand_scope = Gtk.Label(label='工作台')
+    brand_scope.get_style_context().add_class('outpost-brand-scope')
+    brand.pack_end(brand_scope, False, False, 0)
+    sidebar.pack_start(brand, False, False, 0)
+    divider = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    sidebar.pack_start(divider, False, False, 0)
+
+    section = Gtk.Label(label='空间')
+    section.set_xalign(0)
+    section.set_margin_start(18); section.set_margin_top(18); section.set_margin_bottom(6)
+    section.get_style_context().add_class('outpost-section')
+    sidebar.pack_start(section, False, False, 0)
+    daily_button = Gtk.Button(label='日常聊天')
+    work_button = Gtk.Button(label='工作任务')
+    for item, label in ((daily_button, '日常聊天'), (work_button, '工作任务')):
+        item.set_halign(Gtk.Align.FILL)
+        item.set_margin_start(10); item.set_margin_end(10); item.set_margin_bottom(3)
+        item.set_relief(Gtk.ReliefStyle.NONE)
+        item.set_tooltip_text('切换到' + label)
+        item.get_accessible().set_name(label)
+        item.get_style_context().add_class('outpost-space-button')
+        sidebar.pack_start(item, False, False, 0)
+    sidebar.pack_end(Gtk.Label(label='本地运行 · Outpost'), False, False, 14)
+
+    shell.pack_start(sidebar, False, False, 0)
+    shell.pack_start(view, True, True, 0)
+    window.add(shell)
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(b"""
+        .outpost-sidebar { background: #f5f5f7; border-right: 1px solid #d9d9de; }
+        .outpost-mark { background: #1d1d1f; color: #ffffff; border-radius: 7px; padding: 3px 8px; font-weight: 700; }
+        .outpost-brand-title { color: #1d1d1f; font-size: 14px; font-weight: 700; }
+        .outpost-brand-scope { color: #6e6e73; font-size: 11px; }
+        .outpost-section { color: #6e6e73; font-size: 11px; font-weight: 700; }
+        .outpost-space-button { padding: 10px 12px; border-radius: 9px; background: transparent; color: #1d1d1f; font-size: 14px; }
+        .outpost-space-button:hover { background: #e9e9ed; }
+        .outpost-space-button.active { background: #dedee3; font-weight: 700; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(window.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     history = path.with_name('desktop-conversations.json')
     manager = view.get_user_content_manager()
 
@@ -114,6 +169,7 @@ def main():
         subtitle = str(data.get('subtitle') or '')[:80]
         bar.set_title(title)
         bar.set_subtitle(subtitle or None)
+        mark_space(data.get('area'))
 
     manager.register_script_message_handler('windowState')
     manager.connect('script-message-received::windowState', window_state)
@@ -141,6 +197,19 @@ def main():
 
     def evaluate(script):
         view.run_javascript(script, None, None, None)
+
+    def choose_space(value):
+        evaluate("setArea('" + value + "')")
+
+    daily_button.connect('clicked', lambda *_: choose_space('daily'))
+    work_button.connect('clicked', lambda *_: choose_space('work'))
+
+    def mark_space(value):
+        for button, name in ((daily_button, 'daily'), (work_button, 'work')):
+            context = button.get_style_context()
+            context.remove_class('active')
+            if value == name:
+                context.add_class('active')
 
     def decide(_, decision, kind):
         if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or (
