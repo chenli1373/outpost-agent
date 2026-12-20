@@ -144,7 +144,7 @@ class PiRunner:
         env = self._prepare_environment(extra_env)
         try:
             process = await asyncio.create_subprocess_exec(
-                bin_dir / 'node', ROOT / 'src/pi/adapter.mts', cwd=self.state, env=env,
+                bin_dir / 'node', ROOT / 'src/pi/adapter.mts', cwd=self.session_cwd or self.state, env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=PI_FRAME_LIMIT,
             )
