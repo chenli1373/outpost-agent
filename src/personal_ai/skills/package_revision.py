@@ -947,15 +947,14 @@ class PackageCandidates:
             directory = Path(project_key)
             if directory.is_absolute() and directory.is_dir():
                 project_root = str(directory.resolve())
-        for legacy in (False, True) if arguments and document.metadata.get('arguments') else (False,):
-            rendered = render_runtime_skill(document.markdown, document.metadata, arguments,
-                resource_root=resource_root, project_root=project_root, session_id=session_id,
-                max_bytes=MAX_FILE_BYTES, legacy_missing_named=legacy)
-            if rendered is None:
-                raise StateConflict('原显式 Skill 调用正文超出文件上限')
-            if matches(rendered.body):
-                return {'arguments': arguments, 'session_id': session_id, 'project_root': project_root,
-                        'has_resources': resource_root is not None, 'legacy_missing_named': legacy}, rendered
+        rendered = render_runtime_skill(document.markdown, document.metadata, arguments,
+            resource_root=resource_root, project_root=project_root, session_id=session_id,
+            max_bytes=MAX_FILE_BYTES)
+        if rendered is None:
+            raise StateConflict('原显式 Skill 调用正文超出文件上限')
+        if matches(rendered.body):
+            return {'arguments': arguments, 'session_id': session_id, 'project_root': project_root,
+                    'has_resources': resource_root is not None}, rendered
         raise StateConflict(mismatch)
 
     def _freeze_inline_invocation(self, message, document, project_key, session_id, resource_root):
@@ -970,8 +969,7 @@ class PackageCandidates:
     def _render_replay_invocation(document, invocation):
         rendered = render_runtime_skill(document.markdown, document.metadata, invocation['arguments'],
             resource_root='.skill' if invocation['has_resources'] else None, project_root=invocation['project_root'],
-            session_id=invocation['session_id'], max_bytes=MAX_FILE_BYTES,
-            legacy_missing_named=invocation.get('legacy_missing_named', True))
+            session_id=invocation['session_id'], max_bytes=MAX_FILE_BYTES)
         if rendered is None:
             raise StateConflict('对照 Skill 调用正文超出文件上限')
         return rendered
@@ -997,7 +995,7 @@ class PackageCandidates:
             last = context[-1]
             context = [message for message in context[:-1] if message['role'] == 'system']
             overrides = {'arguments': replay_case.skill_arguments, 'session_id': None,
-                         'project_root': None, 'legacy_missing_named': False}
+                         'project_root': None}
             context = [message | {'invocation': message['invocation'] | overrides}
                        if message.get('navigation') == 'invocation-v1' else message for message in context]
             invocation = next((message for message in conditions['context'] if message['kind'] == 'skill_invocation'), last)

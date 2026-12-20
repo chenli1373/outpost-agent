@@ -170,6 +170,11 @@ class Store:
                     attempt INTEGER NOT NULL, arm TEXT NOT NULL, model TEXT NOT NULL, stage TEXT,
                     stop_reason TEXT NOT NULL DEFAULT 'pending', tokens INTEGER, elapsed_seconds REAL
                 );
+                CREATE TABLE IF NOT EXISTS agent_tool_audit (
+                    model_call_id INTEGER NOT NULL REFERENCES model_calls(id) ON DELETE CASCADE,
+                    call_id TEXT NOT NULL, tool TEXT NOT NULL, status TEXT NOT NULL,
+                    reason TEXT, arguments_digest TEXT, PRIMARY KEY(model_call_id,call_id)
+                );
                 CREATE TABLE IF NOT EXISTS conversation_decisions (
                     request_id TEXT PRIMARY KEY,
                     input_digest TEXT NOT NULL,

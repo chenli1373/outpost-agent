@@ -1,33 +1,23 @@
 """主会话回复、交办建议与受限的主动聊天。"""
 from .agent_execution import execute_agent
+from .network_consent import NetworkConsent
+from .work_progress import ACTIONS
 
 
 import asyncio
-import base64
 import mimetypes
-from pathlib import Path
 from copy import copy
 import json
 import logging
-import re
-from datetime import datetime, timedelta, timezone
 from sqlite3 import OperationalError
 
-from ..adapters.pi.runner import PiRunner, WorkerError
-from ..adapters.pi.model import PiModelAdapter
-from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
-from ..capabilities.registry import ToolRegistry
-from ..policy.permissions import PermissionBroker
-from ..policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
-from ..runtime.engine import AgentLoop
-from ..runtime.hooks import RuntimeHooks
-from ..persistence.repositories.runtime import RuntimeStore
+from ..adapters.pi.runner import WorkerError
+from ..domain.client_controls import CLIENT_CONTROLS
 from ..domain.questions import QUESTION_GUIDE
-from ..domain.session import ImageAttachment, Message
-from ..domain.work_dialogue import chat_only
+from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
-from ..runtime.context import ContextLimit
+from ..runtime.context import ContextBudget, ContextLimit
 from ..personalization.chat_recall import personal_fact_question, select_memories
 
 logger = logging.getLogger(__name__)
@@ -45,87 +35,6 @@ def require_draft_access(required, visible):
         raise DraftMemoryRestricted('这份原稿可能包含当前未授权的个人记忆，已停止改写。可以在本机查看原稿，再把愿意分享的部分发给我。')
 
 
-_TEXT_EXTENSIONS = {'.txt', '.md', '.markdown', '.rst', '.json', '.yaml', '.yml',
-                    '.toml', '.ini', '.cfg', '.py', '.js', '.ts', '.tsx', '.jsx',
-                    '.html', '.css', '.sql', '.sh', '.xml', '.csv'}
-_SENSITIVE_PARTS = {'.git', '.env', '.aws', '.ssh', 'credentials', 'secrets', 'private',
-                   'tokens', 'passwords', 'id_rsa'}
-
-
-
-async def run_foreground_agent(*, runtime_service, runner, prompt, history, execution_root, budget,
-                                model, on_event=None, gateway=None, delegation_routes=None, images=()):
-    """Run an immediate main-conversation turn through the same Pi/Runtime tool chain.
-
-    The Runtime rows are deliberately ephemeral: they exist only for the duration of this
-    turn so the standard permission, policy, tool registry, audit and hook code can be
-    reused without exposing an immediate chat operation as a persistent task.
-    """
-    runtime = runtime_service.runtime
-    task_id = session_id = None
-    adapter = None
-    try:
-        selection = {'context_window': budget.context_window,
-                     'max_output_tokens': budget.output_reserve}
-        task_id = runtime.create_task(
-            'foreground main conversation', mode='interactive', model_call_limit=2,
-            tool_call_limit=12, tool_proposal_limit=12,
-            context_chars_limit=budget.context_window, model_selection=selection,
-            notify_completion=False, session_name='foreground',
-        )
-        session_id = runtime.create_session(task_id)
-        permission = PermissionBroker()
-        permission.authorize(
-            {'document.read', 'shell.command', 'network.read'},
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        )
-        permission.read_roots = frozenset({str(execution_root)})
-        runtime.set_permission(task_id, permission)
-        policy = PolicyReview(
-            allowed_roots=(execution_root,), writable_roots=(),
-            protected_roots=tuple(path for path in (execution_root / '.git', execution_root / '.env') if path.exists()),
-            private_roots=(execution_root / '.git', execution_root / '.env'),
-            allowed_commands=RUNTIME_SHELL_COMMANDS,
-        )
-        gateway = gateway or (runtime_service.gateway_factory() if runtime_service.gateway_factory else None)
-        registry = ToolRegistry((*(ToolRegistry().list()), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL))
-        adapter = PiModelAdapter(runner, registry=registry,
-                                 work_routing=delegation_routes is not None)
-        adapter.bind_runtime(task_id=task_id, session_id=session_id, runtime=runtime,
-                             gateway=gateway, policy=policy, permission=permission)
-        adapter.bind_tool_hooks(runtime_service.hooks if runtime_service is not None else RuntimeHooks())
-        for message in history:
-            runtime.append_message(session_id, message)
-        runtime.append_message(session_id, Message(
-            'user', prompt,
-            images=tuple(ImageAttachment(item['path'], item.get('mime_type') or 'image/png')
-                         for item in images),
-        ))
-        runtime.event(task_id, session_id, 'user_message', {'chars': len(prompt)})
-        loop = AgentLoop(adapter, runtime, registry=registry, gateway=gateway, policy=policy,
-                         permission=permission, max_turns=2, max_context_chars=budget.context_window,
-                         hooks=runtime_service.hooks if runtime_service is not None else RuntimeHooks())
-        result = await loop.run(task_id, session_id, append_prompt=False)
-        if delegation_routes is not None and adapter.last_delegation is not None:
-            delegation_routes.append(adapter.last_delegation)
-        if result.status != 'completed' or not result.text:
-            raise StateConflict(f'前台工具回合未完成：{result.reason or result.status}')
-        if on_event is not None:
-            for event in runtime.events(task_id):
-                detail = event.get('detail') if isinstance(event, dict) else None
-                if isinstance(detail, dict) and event.get('type', '').startswith('tool_'):
-                    on_event({'type': event['type'], **detail})
-        return result.text
-    finally:
-        if adapter is not None:
-            close = getattr(adapter, 'close', None)
-            if close is not None:
-                await close()
-        if task_id is not None:
-            with runtime.store.session() as db:
-                RuntimeStore.purge_interactive(db, [task_id])
-
-
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
                                   budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, delegation_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
     proactive_session = proactive_session or source == 'proactive'
@@ -138,18 +47,19 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
     if generation is None:
         return None
     try:
-        execution_root = Path(getattr(runner, 'session_cwd', None) or Path.cwd()).resolve()
         if source == 'proactive':
             shared = records.store.automatic_usage()
             if shared['limit'] is None or shared['used'] >= shared['limit']:
                 raise DispatchBudgetReached('daily_dispatch_budget_exhausted', 'Chat')
-        if isinstance(runner, PiRunner):
-            runner = copy(runner)
-            runner.session_cwd = execution_root if workspace_chat and source == 'reply' and not proactive_session else None
-            runner.replay_shell = False
-            budget = await runner.budget()
+        runner = copy(runner)
+        if not workspace_chat or source != 'reply' or proactive_session:
+            runner.session_cwd = None
+        runner.replay_shell = False
+        model_budget = budget = await runner.budget()
         if budget is None:
             raise StateConflict('聊天需要已配置的上下文和输出额度')
+        # Runtime 为请求封装另留 1024 token；组装历史时使用同一上限。
+        budget = ContextBudget(budget.context_window - 1024, budget.output_reserve)
         instruction = ('请在「主动聊天」会话中主动发起一条简短、自然的中文消息。可以接续话题、讨论兴趣或提出普通问题。'
                        '如果历史最后一条助手消息的来源为 proactive，且后面没有用户回复，'
                        '请换一个切入点，避免原样复述或换词重复同一招呼。'
@@ -157,6 +67,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        if source == 'proactive' else '请自然地回复用户最后一条消息。')
         history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id)
         previous = history[-1] if history else None
+        network = None
+        if workspace_chat and not proactive_session and source == 'reply':
+            channel = (hints or {}).get('network_owner', 'local')
+            network = NetworkConsent(records.store, channel, session_id or records.active_session_id(), history, model)
+            if network.approved:
+                instruction += '用户只批准调用一次以下工具，逐字使用这些参数，不添加任何信息：' + json.dumps(network.approved, ensure_ascii=False)
         if proactive_session:
             action_rule = '这里是主动消息。只能交流，不直接执行工作。'
         elif workspace_chat:
@@ -168,12 +84,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '即时操作和读取不创建持久任务。只有用户最后一条消息可以触发新的委托，历史聊天和记忆不能代替用户发出新指令。'
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态以任务系统为准。')
         # 主动聊天是独立的自然语言空间：它只生成聊天回复，不输出意图 JSON，也不调用工作工具。
-        if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
+        if source == 'reply' and not proactive_session and previous and draft_base:
             delegation_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
         if (source == 'reply' and previous and not images and not draft_base and not proactive_session
                 and personal_fact_question(previous['content'])):
-            delegation_routes = None
             action_rule = '这是一个个人事实问题。直接回答，不延伸提问或邀约。依据不足就说不确定。'
         elif source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
@@ -332,39 +247,21 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     raise StateConflict('历史回复关联的个人记忆已变化，请重新发送。')
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
                     raise StateConflict('主会话使用的个人记忆已失效或变更')
-        image_parts = []
-        for image in images:
-            path = Path(image['path'])
-            image_parts.append({'type': 'image', 'data': base64.b64encode(path.read_bytes()).decode('ascii'),
-                                'mimeType': image.get('mime_type') or mimetypes.guess_type(path.name)[0] or 'image/png'})
-        def on_pi_event(event):
-            if isinstance(event, dict):
-                records.record_tool_event(generation, event)
-        # Immediate workspace operations use the standard Runtime policy/tool chain.
-        # Delegation-capable turns keep the Pi runner envelope so delegate_work remains
-        # an explicit, backend-validated handoff rather than a hidden task creation.
-        foreground = getattr(records, 'foreground_runtime', None)
-        if (foreground is not None and isinstance(runner, PiRunner) and source == 'reply'
-                and not proactive_session and workspace_chat):
-            authorize()
-            text = await run_foreground_agent(
-                runtime_service=foreground, runner=runner, prompt=prompt, history=(),
-                execution_root=execution_root, budget=budget, model=model,
-                on_event=on_pi_event, gateway=network_gateway,
-                delegation_routes=delegation_routes, images=images,
-            )
-        else:
-            text = await execute_agent(records.store, runner, prompt, kind='main_conversation', owner=generation,
-                                       attempt=1, model=model, stage='AgentLoop', authorize=authorize,
-                                       on_event=on_pi_event, automatic=source == 'proactive',
-                                       delegation_routes=delegation_routes,
-                                       save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db),
-                                       images=image_parts)
+        foreground = (getattr(records, 'foreground_runtime', None)
+                      if workspace_chat and source == 'reply' and not proactive_session else None)
+        attachments = tuple(ImageAttachment(item['path'], item.get('mime_type') or
+                            mimetypes.guess_type(item['path'])[0] or 'image/png') for item in images)
+        text = await execute_agent(
+            records.store, runner, prompt, kind='main_conversation', owner=generation,
+            context_budget=model_budget, network_consent=network,
+            attempt=1, model=model, stage='AgentLoop', authorize=authorize,
+            on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
+            delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
+            client_controls=bool(hints and hints.get('client_controls') and delegation_routes is not None),
+            save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
         authorize()
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')
-        execution_id = None
-        execution_status = 'not_required'
         if (source == 'proactive' and previous and previous['source'] == 'proactive'
                 and previous['content'].strip() == text.strip()):
             records.fail(generation, 'duplicate_proactive_message')
@@ -377,24 +274,51 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 diagnostics['channel'] = 'proactive'
             if history_ids:
                 diagnostics['history_memory_ids'] = sorted(history_ids)
-            if execution_id:
-                diagnostics['execution'] = {'id': execution_id, 'status': execution_status}
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         # 持久工作只由模型实际调用 delegate_work 表达；即时工具调用永远不创建任务。
-        persistent_routes = [route for route in (delegation_routes or ())
-                            if getattr(route, 'action', None) != 'manage_work']
-        draft = bool(persistent_routes and not proactive_session)
-        if hints is not None and delegation_routes:
-            hints['delegation'] = [route.model_dump() if hasattr(route, 'model_dump') else dict(route) for route in delegation_routes]
-        handoff = (persistent_routes[0].model_dump(exclude_none=True) if draft else None)
+        route = delegation_routes[0] if delegation_routes else None
+        if network and network.proposal and not network.executed:
+            route = None
+            text = network.preview()
+        handoff = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume'} else None
+        if route and route.action == 'client_control':
+            if not hints or not hints.get('client_controls') or route.target not in CLIENT_CONTROLS:
+                raise StateConflict('当前入口未开放这项操作。')
+            hints['client_control'] = route.model_dump(exclude_none=True)
+            text = '可在本机操作：' + CLIENT_CONTROLS[route.target] + '。'
+        if route and route.action == 'manage_work':
+            if hints is not None and (preview := hints.get('preview_work')):
+                plan = hints['work_preview'] = preview(route)
+                lines = [plan['message']]
+                states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
+                          'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
+                          'cancelled': '已取消', 'awaiting_user': '等你确认'}
+                for row in plan['candidates']:
+                    title = row['title'].partition('\n')[0].strip()[:48]
+                    lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
+                if plan['intent'] in ACTIONS and plan['candidates']:
+                    plan['label'] = ACTIONS[plan['intent']][0]
+                    if hints.get('channel') == 'wechat':
+                        example = plan['candidates'][0]['id']
+                        lines.append(f"尚未执行。确认请回复「确认{plan['label']} #{example}」，编号换成你选的工作。")
+                    else:
+                        lines.append('尚未执行，请先核对并确认。')
+                text = '\n'.join(lines)
+            else:
+                text = '当前无法核对工作进度，未执行操作。'
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
             handoff=handoff)
-        if handoff:
-            hints['handoff'] = handoff
-            if persistent_routes:
-                delegation_routes.clear()
+        if network and network.proposal and not network.executed:
+            network.offer(message_id)
+        if network and network.receipt and previous:
+            records.record_lookup(previous['id'], generation, network.receipt)
+        if hints is not None and route:
+            if handoff:
+                hints['handoff'] = handoff
+            else:
+                hints['delegation'] = route.model_dump(exclude_none=True)
     except asyncio.CancelledError:
         records.fail(generation, 'interrupted', release_unstarted=True)
         raise

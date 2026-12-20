@@ -6,7 +6,8 @@ import sqlite3
 from .database import StateConflict
 
 
-_KEY = 'main_conversation_schema_v1'
+_KEY = 'main_conversation_schema_v2'
+_PREVIOUS = 'main_conversation_schema_v1'
 
 
 def _digest(db):
@@ -24,7 +25,7 @@ def chat_version(db):
     rows = db.execute("SELECT key,value FROM settings WHERE key GLOB 'main_conversation_schema_v[0-9]*'").fetchall()
     if not rows:
         return 0
-    if len(rows) != 1 or rows[0][0] != _KEY:
+    if len(rows) != 1 or rows[0][0] not in {_KEY, _PREVIOUS}:
         raise StateConflict('这份对话由更新版本的 Outpost 保存，请使用对应版本打开。')
     try:
         receipt = json.loads(rows[0][1])
@@ -33,7 +34,7 @@ def chat_version(db):
     if (not isinstance(receipt, dict) or receipt.get('result') not in ('adopted', 'applied')
             or receipt.get('checksum') != _digest(db)):
         raise StateConflict('对话和工作记录的结构与升级记录不符。请保留原件并检查备份。')
-    return 1
+    return 2 if rows[0][0] == _KEY else 1
 
 
 
@@ -103,7 +104,7 @@ def _migrate_legacy_names(db):
 def begin_upgrade(db, script):
     db.execute('BEGIN IMMEDIATE')
     _migrate_legacy_names(db)
-    if (db.execute('SELECT 1 FROM settings WHERE key=?', (_KEY,)).fetchone()
+    if (db.execute('SELECT 1 FROM settings WHERE key IN (?,?)', (_KEY, _PREVIOUS)).fetchone()
             and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_conversation_memory_recall'").fetchone()):
         # Only the derived recall ledger can be rebuilt. Check the original digest
         # before committing the repair and hide old replies with unknown provenance.
@@ -112,8 +113,12 @@ def begin_upgrade(db, script):
         db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
         db.execute("""INSERT OR REPLACE INTO settings(key,value)
             SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM main_conversation_messages""")
-    if chat_version(db):
+    version = chat_version(db)
+    if version == 2:
         return None
+    if version == 1:
+        # The original schema was verified above. Replace its receipt in the same transaction.
+        db.execute('DELETE FROM settings WHERE key=?', (_PREVIOUS,))
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='main_conversation_messages'").fetchone()
     # executescript would commit a pending transaction before running the first DDL.
     statement = ''

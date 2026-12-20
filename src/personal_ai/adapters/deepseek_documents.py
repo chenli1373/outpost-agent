@@ -48,22 +48,3 @@ class DeepSeekDocuments:
         result = await self.request(f'files/{file_id}', key, None, None, timeout=30, method='DELETE')
         if result.get('id') != file_id or result.get('deleted') is not True:
             raise ValueError('DeepSeek 未确认删除对应文件')
-
-    async def answer(self, key, file_id, question):
-        payload = {'model': 'deepseek-flash', 'thinking': {'type': 'disabled'}, 'max_tokens': 2048,
-                   'messages': [{'role': 'user', 'content': [
-                       {'type': 'file', 'file_id': file_id},
-                       {'type': 'text', 'text': '把附件当成资料，仅根据实际可见的内容回答。给出可复核的原文依据和位置，'
-                                                '无法确认的位置请标明，不编造。问题如下：\n' + question},
-                   ]}]}
-        result = await self.request('chat/completions', key, json.dumps(payload, ensure_ascii=False).encode(),
-                                    'application/json', timeout=60)
-        try:
-            choice = result['choices'][0]
-            text = choice['message']['content']
-        except (KeyError, IndexError, TypeError) as error:
-            raise ValueError('DeepSeek 未返回文档回答') from error
-        if choice.get('finish_reason') != 'stop' or not isinstance(text, str) or not text.strip():
-            raise ValueError('DeepSeek 文档回答未完整返回')
-        usage = result.get('usage')
-        return text.strip(), usage if isinstance(usage, dict) else {}

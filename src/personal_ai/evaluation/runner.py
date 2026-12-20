@@ -94,7 +94,7 @@ def _snapshot_text_hashes(files):
     return {sha256(comparable_packet(text).encode()).hexdigest() for text in files.values() if text.strip()}
 
 
-def replay_tools(inputs, *, legacy=False):
+def replay_tools(inputs):
     snapshots = {}
     outputs = {}
     case_tools = {}
@@ -150,13 +150,6 @@ def replay_tools(inputs, *, legacy=False):
         raise StateConflict('留出案例的文件快照与历史回归材料重复')
     if not case_tools:
         return []
-    if legacy and all(names == (['edit', 'read', 'write'] if index in outputs else ['read'])
-                      for index, names in case_tools.items()):
-        manifest = [{'name': 'read', 'call_limit': READ_LIMIT, 'proposal_limit': PROPOSAL_LIMIT,
-                     'snapshots': snapshots}]
-        if outputs:
-            manifest.append({'names': ['edit', 'write'], 'output_files': outputs})
-        return manifest
     result = {'call_limit': READ_LIMIT, 'proposal_limit': PROPOSAL_LIMIT,
               'snapshots': snapshots, 'output_files': outputs, 'case_tools': case_tools}
     if any('bash' in names for names in case_tools.values()):

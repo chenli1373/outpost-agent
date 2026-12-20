@@ -6,14 +6,13 @@ import os
 from pathlib import Path
 import re
 import signal
-from time import monotonic
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ...domain.usage import TokenUsage
 from ...runtime.context import ContextBudget, ContextLimit
-from ...persistence.database import StateConflict, Store
+from ...persistence.database import StateConflict
 from ...config import settings
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -62,11 +61,33 @@ class WorkRoute(BaseModel):
     # One envelope is shared by the main session, CLI, desktop and WeChat.
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
-    action: Literal['current', 'project', 'resume', 'web', 'manage_work']
+    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control']
     target: str = Field(default='', max_length=4096)
     progress: bool | None = Field(default=None, strict=True)
-    operation: Literal['inspect', 'summarize', 'create', 'pause', 'resume', 'retry',
+    reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
+    scope: Literal['all', 'focused', 'previous', 'latest'] | None = None
+    state: Literal['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
+    days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
+    operation: Literal['inspect', 'summarize', 'pause', 'resume', 'retry',
                        'cancel', 'update', 'focus', 'approve', 'handoff'] | None = None
+
+
+    @model_validator(mode='after')
+    def validate_route(self):
+        needs_reference = self.action == 'client_control' and self.target in {'wechat.files-approve', 'wechat.files-deny'}
+        if needs_reference != (self.reference is not None):
+            raise ValueError('请核对控制操作和申请编号')
+        if (self.action == 'manage_work') != (self.operation is not None):
+            raise ValueError('工作控制必须指定操作，委托不能附带控制操作')
+        if self.action != 'manage_work' and any(v is not None for v in (self.scope, self.state, self.days_ago)):
+            raise ValueError('工作筛选条件不能用于委托')
+        if self.action in {'manage_work', 'client_control'} and self.progress is not None:
+            raise ValueError('工作控制不能新建跟进')
+        if self.action == 'current' and self.target:
+            raise ValueError('当前目录不接受额外目标')
+        if self.action in ('project', 'resume') and (not self.target.strip() or '://' in self.target):
+            raise ValueError('请指定有效的项目名称或路径')
+        return self
 
 
 class WorkerResult(BaseModel):
@@ -92,6 +113,7 @@ class PiRunner:
     def __init__(self, state: Path, provider: str, model: str, key: tuple[str, str] | None, *,
                  session_cwd: Path | None = None, replay_shell: bool = False, expected_thinking_level: str | None = None,
                  agent_dir: Path | None = None, default_thinking_level: str | None = None):
+        self.document_id: str | None = None
         self.state = state
         self.session_cwd = session_cwd
         self.replay_shell = replay_shell
@@ -108,9 +130,6 @@ class PiRunner:
         runner = copy(self)
         runner.expected_thinking_level = thinking_level
         return runner
-
-    async def __call__(self, prompt: str) -> str:
-        return (await self.run(prompt)).text
 
     def check_development_budget(self):
         budget = self.state / 'dev-model-budget'
@@ -194,6 +213,8 @@ class PiRunner:
             env['PERSONAL_AI_THINKING_LEVEL'] = self.default_thinking_level
         if self.expected_thinking_level is not None:
             env['PERSONAL_AI_EXPECTED_THINKING_LEVEL'] = self.expected_thinking_level
+        if self.document_id:
+            env['PERSONAL_AI_DOCUMENT_ID'] = self.document_id
         if self.replay_shell:
             env['PERSONAL_AI_REPLAY_SHELL'] = '1'
         if extra_env:

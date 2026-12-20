@@ -26,7 +26,6 @@ class ProactiveChatRecords(WorkContext):
     def __init__(self, store, *, clock=None, interval=None):
         self.store = store
         self.clock = clock or (lambda: datetime.now().astimezone())
-        self._legacy_interval = interval is not None
         self.interval = interval or random.uniform
         self.defaults = settings()
         self._last_tick = None
@@ -68,6 +67,10 @@ class ProactiveChatRecords(WorkContext):
                     message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                     generation INTEGER NOT NULL, created_at TEXT NOT NULL, detail TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS main_handoff_replies (
+                    draft_id INTEGER PRIMARY KEY REFERENCES main_conversation_handoff_records(id) ON DELETE CASCADE,
+                    reply_id INTEGER NOT NULL UNIQUE REFERENCES main_conversation_messages(id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS main_conversation_handoff_records (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     source_session_id INTEGER NOT NULL REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
@@ -90,9 +93,10 @@ class ProactiveChatRecords(WorkContext):
             if 'model_selection' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_sessions)')}:
                 db.execute('ALTER TABLE main_conversation_sessions ADD COLUMN model_selection TEXT')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}
-            for name, definition in {'min_hours': 'REAL NOT NULL DEFAULT 2',
-                                     'max_hours': 'REAL NOT NULL DEFAULT 4',
-                                     'daily_limit': 'INTEGER NOT NULL DEFAULT 3',
+            for obsolete in ('min_hours', 'max_hours'):
+                if obsolete in columns:
+                    db.execute(f'ALTER TABLE proactive_chat_state DROP COLUMN {obsolete}')
+            for name, definition in {'daily_limit': 'INTEGER NOT NULL DEFAULT 3',
                                      'awake_start': "TEXT NOT NULL DEFAULT '08:00'",
                                      'awake_end': "TEXT NOT NULL DEFAULT '22:00'",
                                      'sleep_limit': 'INTEGER NOT NULL DEFAULT 0',
@@ -147,9 +151,6 @@ class ProactiveChatRecords(WorkContext):
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
             chat_schema.finish_upgrade(db, upgrade)
-            db.execute("""CREATE TABLE IF NOT EXISTS wechat_main_sessions (
-                generation TEXT PRIMARY KEY, session_id INTEGER UNIQUE NOT NULL
-                REFERENCES main_conversation_sessions(id) ON DELETE CASCADE)""")
             # 派生索引随对应摘要删除，不修改已有会话表的校验记录。
             db.execute("""CREATE TABLE IF NOT EXISTS work_practice_candidates (
                 owner INTEGER, number INTEGER, version INTEGER, evidence TEXT NOT NULL,
@@ -192,7 +193,8 @@ class ProactiveChatRecords(WorkContext):
             source = session_id or self._current(db)
             if nested:
                 old = db.execute("""SELECT * FROM main_conversation_handoff_records WHERE source_session_id=?
-                    AND goal=? AND status IN ('draft','confirmed') ORDER BY id DESC LIMIT 1""", (source, goal)).fetchone()
+                    AND goal=? AND context_refs=? AND status IN ('draft','confirmed') ORDER BY id DESC LIMIT 1""",
+                    (source, goal, json.dumps(list(context_refs), ensure_ascii=False))).fetchone()
                 if old:
                     return self._handoff_row(old)
             self._check_refs(db, source, context_refs)
@@ -350,13 +352,7 @@ class ProactiveChatRecords(WorkContext):
             awake, begin, finish, next_begin = True, now.replace(hour=0, minute=0, second=0, microsecond=0), now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1), now
         return awake, begin, finish, next_begin
 
-    def _due(self, now, minimum=None, maximum=None, row=None, consumed=None):
-        if self._legacy_interval:
-            if row is not None:
-                minimum, maximum = row['min_hours'], row['max_hours']
-            return (now + timedelta(hours=self.interval(minimum, maximum))).isoformat()
-        row = row or {'awake_start': self.defaults.proactive_chat_awake_start, 'awake_end': self.defaults.proactive_chat_awake_end,
-                      'daily_limit': self.defaults.proactive_chat_daily_limit, 'jitter_minutes': self.defaults.proactive_chat_jitter_minutes}
+    def _due(self, now, *, row, consumed):
         awake, _, finish, next_begin = self._window(row, now)
         limit = max(0, int(row['daily_limit']))
         consumed = int(consumed or 0)
@@ -373,14 +369,13 @@ class ProactiveChatRecords(WorkContext):
         target = now + timedelta(seconds=max(1.0, (finish - now).total_seconds()) / (slots + 1))
         jitter = int(row['jitter_minutes'] or 0)
         if jitter:
-            target += timedelta(minutes=self.interval(-jitter, jitter) if self._legacy_interval else random.uniform(-jitter, jitter))
+            target += timedelta(minutes=self.interval(-jitter, jitter))
         if target < now:
             target = now
         return next_begin.isoformat() if target >= finish else target.isoformat()
 
     def configure(self, *, enabled=None, paused=None, daily_limit=None, awake_start=None, awake_end=None,
-                  sleep_limit=None, min_idle_minutes=None, jitter_minutes=None, max_unanswered=None,
-                  min_hours=None, max_hours=None):
+                  sleep_limit=None, min_idle_minutes=None, jitter_minutes=None, max_unanswered=None):
         now = self.clock()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -534,23 +529,11 @@ class ProactiveChatRecords(WorkContext):
             if (work[0] if work else 0) != work_items.focus(db, owner):
                 raise StaleQuestion()
 
-    def wechat_main(self, generation, *, create=False):
-        # 微信绑定的 session 是入口自己的锚点。电脑切换当前 session
-        # 不会改变它；只有微信端显式切换或绑定时才更新。
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
-            row = db.execute('''SELECT coalesce(b.main_session_id,w.session_id) AS session_id
-                FROM wechat_private_binding b LEFT JOIN wechat_main_sessions w ON w.generation=b.generation
-                WHERE b.generation=? AND b.active=1''', (generation,)).fetchone()
-            if row and row[0] is not None:
-                return row[0]
-            if not create:
-                return None
-            session = self._active_session(db)
-            db.execute('INSERT OR REPLACE INTO wechat_main_sessions VALUES (?,?)', (generation, session))
-            db.execute('''UPDATE wechat_private_binding SET main_session_id=?,selection=?
-                          WHERE generation=? AND active=1''', (session, f'main:{session}', generation))
-            return session
+    @staticmethod
+    def _wechat_pinned(db, session_id):
+        return (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wechat_private_binding'").fetchone()
+                and db.execute('SELECT 1 FROM wechat_private_binding WHERE active=1 AND main_session_id=?',
+                               (session_id,)).fetchone())
 
     def active_session_id(self):
         with self.store.session() as db:
@@ -689,11 +672,6 @@ class ProactiveChatRecords(WorkContext):
             return list(reversed([dict(row) for row in rows])) + thread
 
     def _ready(self, row, now, count):
-        if self._legacy_interval:
-            return (row['enabled'] and not row['paused'] and row['unanswered_count'] < 2 and count < 3
-                    and row['generation_status'] != 'generating'
-                    and row['next_due_at'] and datetime.fromisoformat(row['next_due_at']) <= now
-                    and row['last_user_at'] and datetime.fromisoformat(row['last_user_at']) <= now - timedelta(minutes=30))
         awake, _, _, _ = self._window(row, now)
         sleep_allowed = (not awake and row['sleep_sent_count'] < row['sleep_limit'])
         return (row['enabled'] and not row['paused'] and row['unanswered_count'] < row['max_unanswered']
@@ -718,20 +696,19 @@ class ProactiveChatRecords(WorkContext):
             count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
             sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
             if source == 'proactive':
-                if not self._legacy_interval:
-                    awake, _, _, _ = self._window(row, now)
-                    sleep_allowed = (not awake and row['sleep_sent_count'] < row['sleep_limit'])
-                    due_at = datetime.fromisoformat(row['next_due_at']) if row['next_due_at'] else None
-                    # 服务停机或睡眠期间错过的计划不补发；恢复后只建立今天的一个新候选时间。
-                    awake_start = self._parse_clock(row['awake_start'])
-                    woke_without_a_slot = (due_at is not None and due_at.time().replace(second=0, microsecond=0) == awake_start
-                                           and due_at <= now and row['last_user_at']
-                                           and datetime.fromisoformat(row['last_user_at']).date() < now.date())
-                    if (not awake and not sleep_allowed) or due_at is None or due_at.date() != now.date() or woke_without_a_slot:
-                        next_due = self._due(now, row=row, consumed=sent)
-                        db.execute('UPDATE proactive_chat_state SET next_due_at=?,updated_at=? WHERE id=1',
-                                   (next_due, now.isoformat()))
-                        return None
+                awake, _, _, _ = self._window(row, now)
+                sleep_allowed = (not awake and row['sleep_sent_count'] < row['sleep_limit'])
+                due_at = datetime.fromisoformat(row['next_due_at']) if row['next_due_at'] else None
+                # 服务停机或睡眠期间错过的计划不补发；恢复后只建立今天的一个新候选时间。
+                awake_start = self._parse_clock(row['awake_start'])
+                woke_without_a_slot = (due_at is not None and due_at.time().replace(second=0, microsecond=0) == awake_start
+                                       and due_at <= now and row['last_user_at']
+                                       and datetime.fromisoformat(row['last_user_at']).date() < now.date())
+                if (not awake and not sleep_allowed) or due_at is None or due_at.date() != now.date() or woke_without_a_slot:
+                    next_due = self._due(now, row=row, consumed=sent)
+                    db.execute('UPDATE proactive_chat_state SET next_due_at=?,updated_at=? WHERE id=1',
+                               (next_due, now.isoformat()))
+                    return None
                 if not self._ready(row, now, count):
                     return None
                 if has_runnable_work:
@@ -871,6 +848,8 @@ class ProactiveChatRecords(WorkContext):
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
+            if handoff is not None:
+                db.execute('INSERT INTO main_handoff_replies(draft_id,reply_id) VALUES (?,?)', (item['id'], message_id))
             if recall is not None:
                 db.execute('''INSERT INTO main_conversation_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
@@ -963,11 +942,11 @@ class ProactiveChatRecords(WorkContext):
             else:
                 session_id = None
                 if current is not None and action == 'archive':
-                    if db.execute('SELECT 1 FROM wechat_main_sessions WHERE session_id=?', (current,)).fetchone():
+                    if self._wechat_pinned(db, current):
                         raise StateConflict('微信仍绑定当前会话，请先在微信端切换会话后再归档。')
                     db.execute('UPDATE main_conversation_sessions SET archived=1 WHERE id=?', (current,))
                 elif current is not None and action == 'delete':
-                    if db.execute('SELECT 1 FROM wechat_main_sessions WHERE session_id=?', (current,)).fetchone():
+                    if self._wechat_pinned(db, current):
                         raise StateConflict('微信仍绑定当前会话，请先在微信端切换会话后再删除。')
                     self._delete_session(db, current)
             db.execute('''UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
@@ -1024,11 +1003,36 @@ class ProactiveChatRecords(WorkContext):
             number = work_items.focus(db, owner)
             return {'owner': owner or 0, 'number': number, 'reply': reply}
 
-    def handoff_input(self, link):
+    def link_receipt(self, db, draft, owner, task_id, input_id):
+        reply = db.execute('SELECT reply_id FROM main_handoff_replies WHERE draft_id=?', (draft,)).fetchone()
+        if not reply:
+            return  # Manually composed workbench handoff has no chat reply.
+        changed = db.execute("""UPDATE main_conversation_messages SET source='work_receipt',content=?
+            WHERE id=? AND session_id=? AND source='reply' AND role='assistant'""",
+            (f'已交办任务 #{task_id}。可以随时询问进度。', reply[0], owner))
+        if changed.rowcount != 1:
+            raise StateConflict('交办回复已变化，请先查看工作进度。')
+        db.execute('INSERT INTO main_work_tasks VALUES (?,?,?)', (reply[0], task_id, input_id))
+
+    def handoff_input(self, link, prompt):
         def record(db, task_id, session_id, input_id):
             owner = self._current(db)
             if (owner or 0) != link.owner or work_items.focus(db, owner) != link.number:
                 raise StateConflict('当前工作已切换，请确认要接着做哪件事，再发一次。')
+            if link.reply:
+                if not link.draft_id or not link.revision:
+                    raise StateConflict('请先确认交办草稿。')
+                updated = db.execute("""UPDATE main_conversation_handoff_records
+                    SET status='linked', target_task_id=?, updated_at=?
+                    WHERE id=? AND source_session_id=? AND status='confirmed' AND updated_at=? AND goal=?
+                    AND EXISTS (SELECT 1 FROM main_conversation_messages WHERE id=? AND session_id=?
+                                AND role='assistant' AND source='reply'
+                                AND EXISTS (SELECT 1 FROM main_handoff_replies r
+                                    WHERE r.draft_id=main_conversation_handoff_records.id
+                                      AND r.reply_id=main_conversation_messages.id))""",
+                    (task_id, self.clock().isoformat(), link.draft_id, owner, link.revision, prompt, link.reply, owner))
+                if updated.rowcount != 1:
+                    raise StateConflict('交接内容已变化或已经执行，请重新核对。')
             text = f'已交办任务 #{task_id}。可以问“这项工作做得怎么样了？”'
             if link.reply:
                 member = db.execute('SELECT number FROM main_work_members WHERE message=?', (link.reply,)).fetchone()

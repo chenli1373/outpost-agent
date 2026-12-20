@@ -195,11 +195,10 @@ class SkillInvocation:
         arguments = call.arguments.get('arguments', '')
         rule_text = '冻结验收规则：\n' + rules['text'] + '\n' if rules else ''
 
-        def render_body(session_id, *, legacy_missing_named=False):
+        def render_body(session_id):
             rendered = render_runtime_skill(skill['markdown'], skill['metadata'], arguments,
                                             resource_root=resource_root, project_root=self.project_root,
-                                            session_id=session_id, max_bytes=MAX_FILE_BYTES,
-                                            legacy_missing_named=legacy_missing_named)
+                                            session_id=session_id, max_bytes=MAX_FILE_BYTES)
             if rendered is not None:
                 return rule_text + rendered.body
             return None
@@ -219,18 +218,14 @@ class SkillInvocation:
                 sessions.extend(self.runtime.fork_source_sessions(self.session_id))
             invocation_digest = None
             matched_first_page = False
-            rendering_modes = (False, True) if arguments and skill['metadata'].get('arguments') else (False,)
-            for legacy in rendering_modes:
-                for session_id in sessions:
-                    body = render_body(session_id, legacy_missing_named=legacy)
-                    digest = first_page_digest(body)
-                    if digest is None:
-                        continue
-                    matched_first_page = True
-                    if offset < len(body):
-                        invocation_digest = digest
-                        break
-                if invocation_digest is not None:
+            for session_id in sessions:
+                body = render_body(session_id)
+                digest = first_page_digest(body)
+                if digest is None:
+                    continue
+                matched_first_page = True
+                if offset < len(body):
+                    invocation_digest = digest
                     break
             if invocation_digest is None:
                 if matched_first_page:

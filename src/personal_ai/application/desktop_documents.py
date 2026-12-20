@@ -6,11 +6,12 @@ import json
 import os
 from pathlib import Path
 import stat
-from time import time, monotonic
+from time import time
 from urllib.error import HTTPError
 
 from pydantic import BaseModel, Field, StrictBool
 
+from .document_agent import answer_document
 from .document_routing import FORMATS, PRIVATE, LABELS, route
 from ..adapters.deepseek_documents import DeepSeekDocuments
 from ..capabilities.registry import ToolRegistry
@@ -138,14 +139,6 @@ class DesktopDocuments:
                 cap = int((budget / 'limit').read_text())
                 if cap < 2 or (budget / str(cap - 1)).exists():
                     raise StateConflict('文档问答和回复需要两次模型额度。')
-                for index in range(1, cap):
-                    try:
-                        (budget / str(index)).mkdir()
-                        break
-                    except FileExistsError:
-                        continue
-                else:
-                    raise StateConflict('开发额度不足。')
         if not old:
             try:
                 file_id, expires, pages = await self.client.upload(key, path.suffix.lower(), request.purpose, data)
@@ -162,16 +155,8 @@ class DesktopDocuments:
         with self.store.session() as db:
             if not db.execute("SELECT 1 FROM desktop_documents WHERE id=? AND expires>? AND status='ready'", (number, time())).fetchone():
                 raise StateConflict('文件已经过期或删除。')
-        dispatch = self.store.start_call('desktop_document', number, 1, '', 'deepseek-flash', '文档问答',
-                                         budget=(session, 'runtime_session', limit or 2**31))
-        start = monotonic()
-        usage, outcome = {}, 'failed'
-        try:
-            answer, usage = await self.client.answer(key, file_id, request.question)
-            outcome = 'completed'
-        finally:
-            tokens = usage.get('total_tokens')
-            self.store.finish_call(dispatch, outcome, tokens if type(tokens) is int else None, monotonic() - start)
+        answer, usage = await answer_document(self.store, key, file_id, request.question, kind='desktop_document',
+            owner=number, authorize=check, budget=(session, 'runtime_session', limit or 2**31))
         check()
         with self.store.session() as db:
             if not db.execute('''INSERT OR REPLACE INTO desktop_answers SELECT id,?,?,? FROM desktop_documents

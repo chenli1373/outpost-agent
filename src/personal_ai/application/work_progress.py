@@ -1,8 +1,12 @@
 """工作进展只路由和展示摘要，执行及权限留给 Runtime。"""
-import json
 import re
 
 from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+
+from .conversation_hardening import ConversationLedger
+from ..persistence.database import StateConflict
 
 
 ACTIONS = {
@@ -16,61 +20,38 @@ ACTIONS = {
 TERMINAL = {'completed', 'cancelled', 'succeeded'}
 
 
-def project_name(text):
-    # 仅识别明确项目称呼，不从文件路径或普通讨论推断目录权限。
-    found = re.match(r'^(?:请|帮我|麻烦)?(?:给|为|在|把它放到|放到|归到)?[「“《]?([\w -]{1,36}?)[」”》]?项目(?:里|中|下|的|[，,：: ]|写|做|创建|新建|整理|准备|生成|起草)', text.strip())
-    if found and found[1].strip() not in ('这个', '那个', '当前', '上个', '其他', '本', '新建', '创建', '一个'):
-        return found[1].strip() or None
-    return None
-
-
-def preview(text, tasks, runtime, *, suggestion=None, selection_only=False, target=''):
-    intent = suggestion or 'route'
-    reference = target or text
-    ids = {int(n) for n in re.findall(r'(?:#|任务编号|任务)\s*([0-9]{1,19})', text + ' ' + reference)}
-    rows = [t for t in tasks if t['id'] in ids] if ids else tasks
-    if not ids and '昨天' in text:
-        yesterday = datetime.now().date() - timedelta(days=1)
-        rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == yesterday]
-    if intent in ('create', 'discuss', 'approve', 'handoff'):
-        rows = []
-    elif intent == 'summarize':
+def preview(text, tasks, runtime, *, suggestion, route=None):
+    """Only resolve a model-supplied selector against the authorized task snapshot."""
+    intent = suggestion
+    rows = [] if intent in {'create', 'approve', 'handoff'} else [dict(t) for t in tasks]
+    if route:
+        target = route.target.strip()
+        if target:
+            number = re.fullmatch(r'#?([1-9][0-9]{0,18})', target)
+            if number:
+                rows = [t for t in rows if t['id'] == int(number[1])]
+            else:
+                rows = [t for t in rows if target.casefold() in t['title'].partition('\n')[0].casefold()
+                        or target.casefold() in (t.get('project_label') or '').casefold()]
+        if route.days_ago is not None:
+            day = datetime.now().date() - timedelta(days=route.days_ago)
+            rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == day]
+        # Locate the referent before state filtering: never substitute another actionable task.
+        if route.scope == 'focused':
+            rows = [t for t in rows if t.get('focused')]
+        elif route.scope == 'previous':
+            rows = sorted((t for t in rows if t.get('focus_order') and not t.get('focused')),
+                          key=lambda t: t['focus_order'], reverse=True)[:1]
+        elif route.scope == 'latest':
+            rows = rows[:1]
+        if route.state == 'active':
+            rows = [t for t in rows if t['status'] not in TERMINAL]
+        elif route.state:
+            rows = [t for t in rows if t['status'] == route.state]
+    if intent == 'summarize':
         rows = [t for t in rows if t['status'] == 'completed']
-    elif intent == 'inspect' and not (ids or re.search('产物|交付|来源|结果|全部|完成了吗|做完了没', text)):
-        rows = [t for t in rows if t['status'] not in TERMINAL]
-    elif intent == 'route':
-        rows = [t for t in rows if t['status'] not in TERMINAL]
-    # 先定位指代对象再检查状态，避免误把更早的可操作任务当成刚才那项。
-    recent = re.fullmatch(r'(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|查看|看看)*'
-                          r'(?:最近|上次|刚才|上一项|上一个|最新)(?:的|那项|那个|一项|一个|工作|任务|结果|进度|一下|吧|[ ，。！？?])*', text)
-    focused = next((row for row in rows if row.get('focused')), None)
-    implicit = re.fullmatch(r'(?:请|帮我|先|再|把|给我)*(?:继续|接着做|接着干|暂停|恢复|取消|重试|先放一下|先放一放|先搁置|先停一下)(?:当前的?|这个|这项|工作|任务|一下|吧|[ ，。！？?])*', text)
-    if intent == 'focus':
-        rows = [row for row in rows if row['status'] not in TERMINAL]
-    if rows and not ids and intent == 'focus' and re.fullmatch(r'(?:回到之前|先看另一项|切回之前)(?:的|那项|工作|任务|吧|[。！])*', text):
-        rows = [t for t in rows if not t.get('focused')]
-        prior = [t for t in rows if t.get('focus_order')]
-        if prior:
-            rows = [max(prior, key=lambda t: t['focus_order'])]
-    elif not ids and focused and (implicit or (intent == 'update' and re.match('^(?:请|帮我)?(?:补充|追加|还要|再加|加一条|把当前)', text))):
-        rows = [focused]
-    elif rows and not ids and recent:
-        rows = rows[:1]
-    elif rows and not ids:
-        target = re.sub(r'^(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|昨天的?|这个|那个|这项|那项|刚才的?|上次的?|切回|回到|设为当前)+', '', reference)
-        target = re.sub(r'(?:工作|任务|一下|[了吧。！？? ])+$', '', target)
-        terms = runtime._reference_terms(target)
-        matches = [t for t in rows if any(term in (t['title']+' '+(t['project_label'] or '')).lower() for term in terms)]
-        if matches or (intent in {'pause','resume','cancel','retry','focus'} and terms and not re.search('保留|不要|继续|暂停|取消|重试|恢复|接着|最近|上一个|执行|处理', target)):
-            rows = matches
-    if intent == 'inspect' and '搁置' in text:
-        rows = [t for t in rows if t['status'] == 'paused']
-    if intent == 'inspect' and not ids and not recent:
-        rows.sort(key=lambda t: not t.get('focused'))
     if intent in ACTIONS:
         rows = [t for t in rows if t['status'] in ACTIONS[intent][1]]
-    if selection_only:
-        return rows[:8]
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
     rows = rows[:8]
@@ -96,7 +77,7 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False, targ
                 reason = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (row['id'],)).fetchone()
                 if reason and row['status'] in ('blocked','failed','interrupted'):
                     row['blocker'] = row['blocker'] or reason[0]
-    if rows and (intent == 'summarize' or re.search('结果|完成|产物|做完', text)):
+    if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:
                 if row['status'] == 'completed':
@@ -104,19 +85,47 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False, targ
                         AND role='assistant' AND content<>'' ORDER BY id DESC LIMIT 1''', (row['session_id'],)).fetchone()
                     row['result_summary'] = answer[0] if answer else None
     messages = {'create': '确认后将按这段要求新建工作。', 'approve': '请核对具体操作和影响，再决定是否允许。',
-                'discuss': '没有更改任何工作。可以在主会话中讨论方案。',
-                'route': '这是新工作吗？也可以补充要继续或查看的工作名称。', 'handoff': '请核对从主会话交来的要求。',
+                'handoff': '请核对从主会话交来的要求。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
     if intent == 'inspect' and not count:
         messages[intent] = ('没有符合这次查询的工作。' if tasks else '目前还没有工作。直接告诉我想做什么，我会在这里跟进。')
         if any(t['status'] == 'completed' for t in tasks):
             messages[intent] += ' 可以到「工作成果」查看已完成的内容。'
-    if intent == 'create' and (name := project_name(text)):
-        messages[intent] = f'将归入「{name}」项目。只按名称归类，不会获得项目文件权限。'
     if intent in ACTIONS:
         messages[intent] = f'请选择要{ACTIONS[intent][0]}的工作。' if rows else '没有找到当前能这样操作的工作。请查看进度或待处理事项。'
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
-                requires_confirmation=intent in ACTIONS or intent in ('create', 'route', 'approve', 'handoff'))
+                requires_confirmation=intent in ACTIONS or intent in ('create', 'approve', 'handoff'))
+
+
+class WorkConfirmation:
+    """A preview belongs to one input channel, one conversation and one visible reply."""
+
+    def __init__(self, store, owner, session_id):
+        self.ledger = ConversationLedger(store)
+        self.owner = owner
+        self.session_id = session_id
+        self.key = f'work:{owner}:{session_id}'
+
+    def offer(self, plan, message_id):
+        rows = {str(row['id']): row['updated_at'] for row in plan['candidates']}
+        self.ledger.record_pending(context_id=self.key, owner=self.owner, conversation_id=self.session_id,
+            kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
+            prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id))
+
+    def claim(self, action, task, message_id, *, prompt=None, revision=None):
+        pending = self.ledger.peek_pending(self.key, expected_revision=str(message_id))
+        if pending is None:
+            raise StateConflict('操作已处理或过期，请重新查看工作进度。')
+        proposal = json.loads(pending['candidates'])['items']
+        expected = proposal['tasks'].get(str(task))
+        focus = action == 'focus' and proposal['action'] == 'inspect'
+        if (not expected or (not focus and proposal['action'] != action)
+                or (revision is not None and revision != expected)
+                or (prompt is not None and not focus and proposal['prompt'] != prompt.strip())):
+            raise StateConflict('操作和上次核对的内容不一致，请重新确认。')
+        if not self.ledger.consume_pending(self.key, expected_revision=str(message_id)):
+            raise StateConflict('这次操作已处理，请查看最新进度。')
+        return proposal['prompt'], expected

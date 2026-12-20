@@ -5,12 +5,26 @@ Runtime、权限、预算、幂等审计和失败生命周期。业务模块不�
 """
 
 import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
-from dataclasses import dataclass, field
 from typing import Any
 
-from ..adapters.pi.runner import PiRunner, WorkerError
-from ..adapters.pi.agent_loop import run_single_turn
+from ..adapters.pi.model import PiModelAdapter
+from ..adapters.pi.runner import PiRunner, WorkerError, WorkRoute
+from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
+from ..capabilities.registry import ToolRegistry
+from ..domain.session import ImageAttachment, Message
+from ..domain.usage import TokenUsage
+from ..persistence.database import Store
+from ..persistence.repositories.runtime import RuntimeStore
+from ..policy.permissions import PermissionBroker
+from ..policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
+from ..runtime.context import ContextBudget, ContextLimit
+from ..runtime.engine import AgentLoop
+from ..runtime.hooks import RuntimeHooks
 
 
 @dataclass(frozen=True)
@@ -20,8 +34,6 @@ class AgentProfile:
     capabilities: tuple[str, ...] = ()
     side_effect: str = "none"
     approval: str = "automatic_if_authorized"
-    persistent_runtime: bool = False
-    output_schema: str | None = None
 
 
 @dataclass(frozen=True)
@@ -34,20 +46,24 @@ class AgentRequest:
     attempt: int
     arm: str = ""
     stage: str = ""
+    context_budget: ContextBudget | None = None
+    network_consent: Any = None
     dispatch_budget: Any = None
     automatic: bool = False
-    images: tuple[Any, ...] = ()
-    extra_env: dict[str, str] = field(default_factory=dict)
-    delegation_routes: list | None = None
+    images: tuple[ImageAttachment, ...] = ()
+    work_routing: bool = False
+    client_controls: bool = False
 
 
 @dataclass(frozen=True)
 class AgentResult:
     text: str
-    model_call_id: str | None = None
+    model_call_id: int | None = None
+    delegation: WorkRoute | None = None
+    tool_events: tuple[dict, ...] = ()
     tokens: int | None = None
     tokens_partial: bool = False
-    token_usage: Any = None
+    token_usage: TokenUsage | None = None
 
 
 class AgentExecutionService:
@@ -56,15 +72,103 @@ class AgentExecutionService:
     def __init__(self, store):
         self.store = store
 
+    @staticmethod
+    def adapter(runner, **options):
+        return PiModelAdapter(runner, **options)
+
+    @staticmethod
+    async def run_session(adapter, runtime, task_id, session_id, **controls):
+        loop = AgentLoop(adapter, runtime, **controls)
+        return await loop.run(task_id, session_id, append_prompt=False)
+
+    @staticmethod
+    async def compact(adapter, runtime, hooks, *args):
+        return await AgentLoop(adapter, runtime, hooks=hooks).summarize_context(*args)
+
+    @staticmethod
+    async def replay(adapter, runtime, registry, task, session, messages, hooks):
+        loop = AgentLoop(adapter, runtime, registry=registry, hooks=hooks, max_turns=1)
+        execution = await loop.turn_runner.run(task, session, 1, messages)
+        return execution.turn
+
+    async def _turn(self, request, runner, dispatch, foreground, gateway, on_event, runtime, events):
+        budget = request.context_budget or await runner.budget()
+        hooks = foreground.hooks if foreground else RuntimeHooks()
+        registry = ToolRegistry(())
+        permission = policy = None
+        if foreground:
+            if request.profile.side_effect != 'controlled' or request.profile.approval != 'policy_required':
+                raise ValueError('工具回合必须经过策略审核')
+            root = runner.session_cwd.resolve(strict=True) if runner.session_cwd else None
+            policy = PolicyReview()
+            permission = PermissionBroker()
+            capabilities = set(request.profile.capabilities) - {'network.read'}
+            if request.network_consent and 'network.read' in request.profile.capabilities:
+                permission.network_review = request.network_consent.review
+            if root is None:
+                capabilities -= {'document.read', 'shell.command'}
+            permission.authorize(capabilities,
+                                 expires_at=datetime.now(timezone.utc) + timedelta(minutes=10))
+            if root is not None:
+                permission.read_roots = frozenset({str(root)})
+                private = (root / '.git', root / '.env', root / '.personal-ai', root / '.acceptance')
+                policy = PolicyReview(allowed_roots=(root,), writable_roots=(), protected_roots=private,
+                                      private_roots=private, allowed_commands=RUNTIME_SHELL_COMMANDS)
+            if gateway is None and foreground.gateway_factory:
+                gateway = foreground.gateway_factory()
+            bindings = (*ToolRegistry().list(), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL)
+            registry = ToolRegistry(tool for tool in bindings if tool.pi_name in request.profile.tools
+                                    and (root is not None or tool.pi_name not in {'read', 'bash'}))
+        adapter = self.adapter(runner, registry=registry, supports_tools=bool(foreground),
+                                 work_routing=request.work_routing, client_controls=request.client_controls, authorize_dispatch=lambda _: dispatch())
+        adapter.progress = on_event
+        limit = 12 if foreground else 0
+        task = runtime.create_task(request.profile.name, mode='interactive', model_call_limit=1,
+            tool_call_limit=limit, tool_proposal_limit=limit, context_chars_limit=budget.context_window,
+            model_selection={'model': request.model, 'context_window': budget.context_window,
+                             'max_output_tokens': budget.output_reserve}, notify_completion=False,
+            session_name='ephemeral-model-turn')
+        try:
+            session = runtime.create_session(task)
+            if permission:
+                runtime.set_permission(task, permission)
+            adapter.bind_runtime(task_id=task, session_id=session, runtime=runtime, gateway=gateway,
+                                 policy=policy, permission=permission)
+            adapter.bind_tool_hooks(hooks)
+            runtime.append_message(session, Message('user', request.prompt, images=request.images))
+            runtime.event(task, session, 'user_message', {'chars': len(request.prompt)})
+            result = await self.run_session(adapter, runtime, task, session, registry=registry, gateway=gateway, policy=policy,
+                             permission=permission, max_turns=1, max_context_chars=budget.context_window, hooks=hooks)
+            calls = runtime.model_calls(task)
+            call = calls[-1] if calls else {}
+            usage = call.get('token_usage')
+            stats = dict(tokens=call.get('tokens'), tokens_partial=bool(call.get('tokens_partial')),
+                         token_usage=TokenUsage.model_validate(usage) if usage is not None else None)
+            if result.status == 'context_limit' and result.reason != 'provider_context_limit':
+                raise ContextLimit(request.stage)
+            if result.status != 'completed' or not result.text:
+                reason = {'model_timeout': 'timeout', 'model_worker_failed': 'failed'}.get(result.reason, result.reason)
+                raise WorkerError('模型回合未完成', reason=reason or result.status, **stats)
+            return AgentResult(text=result.text, delegation=adapter.last_delegation, **stats)
+        finally:
+            try:
+                await adapter.close()
+            finally:
+                for row in runtime.tool_calls(task):
+                    events.append({key: row[key] for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')})
+
     async def execute(self, request: AgentRequest, runner, *, authorize,
                       authorize_in_transaction=None, validate_result=None,
-                      save_result=None, save_cancelled=None, on_event=None) -> AgentResult:
+                      save_result=None, save_cancelled=None, on_event=None, foreground=None, gateway=None) -> AgentResult:
+        events = []
         call_id = started = None
         reason, tokens, tokens_partial = 'failed', None, False
         token_usage = None
 
         def dispatch():
             nonlocal call_id, started
+            if call_id is not None:
+                raise WorkerError('本次模型回合已派发，不能重复提交。', reason='duplicate_dispatch')
             authorize()
             started = monotonic()
             call_id = self.store.start_call(
@@ -73,33 +177,21 @@ class AgentExecutionService:
                 authorize=authorize_in_transaction,
             )
 
+        if not isinstance(runner, PiRunner):
+            raise TypeError('AgentExecutionService requires a native PiRunner')
         try:
-            if isinstance(runner, PiRunner):
-                # 无工具的结构化调用也必须通过统一 AgentLoop；有工具/图像/交接的
-                # 回合使用同一个 Pi 原生执行封装，并共享 Runtime 审计。
-                if request.delegation_routes is None and not request.images and not request.extra_env:
-                    dispatch()
-                    text, tokens, tokens_partial, token_usage = await run_single_turn(
-                        store=self.store, runner=runner, prompt=request.prompt, model=request.model)
-                else:
-                    options = {'images': request.images} if request.images else {}
-                    environment = dict(request.extra_env)
-                    if request.delegation_routes is not None:
-                        environment['PERSONAL_AI_WORK_ROUTING'] = '1'
-                    result = await runner.run(
-                        request.prompt, dispatch, extra_env=environment or None,
-                        on_event=on_event, **options)
-                    if request.delegation_routes is not None and result.delegation is not None:
-                        request.delegation_routes.append(result.delegation)
-                    text = result.text
-                    tokens, tokens_partial = result.tokens, result.tokens_partial
-                    token_usage = result.token_usage
-            else:
-                raise TypeError('AgentExecutionService requires a native PiRunner')
+            # Instant calls never enter the task index or count as runnable work in their own admission check.
+            with TemporaryDirectory(prefix='outpost-turn-') as directory:
+                runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
+                result = await self._turn(request, runner, dispatch, foreground, gateway, on_event, runtime, events)
+            if call_id is None:
+                raise WorkerError('未取得模型派发回执。', reason='dispatch_missing')
+            text, tokens = result.text, result.tokens
+            tokens_partial, token_usage = result.tokens_partial, result.token_usage
             if validate_result is not None:
                 validate_result()
             reason = 'completed'
-            return AgentResult(text=text, model_call_id=call_id, tokens=tokens,
+            return AgentResult(text=text, model_call_id=call_id, tool_events=tuple(events), delegation=result.delegation, tokens=tokens,
                                tokens_partial=tokens_partial, token_usage=token_usage)
         except asyncio.CancelledError:
             reason = 'cancelled'
@@ -111,11 +203,15 @@ class AgentExecutionService:
             raise
         finally:
             if call_id is not None:
-                persist = None
-                if reason == 'completed' and save_result is not None:
-                    persist = lambda db: save_result(db, text)
-                elif reason == 'cancelled':
-                    persist = save_cancelled
+                def persist(db):
+                    db.executemany("""INSERT INTO agent_tool_audit
+                        (model_call_id,call_id,tool,status,reason,arguments_digest)
+                        VALUES (:model_call_id,:call_id,:tool,:status,:reason,:arguments_digest)""",
+                        (dict(event, model_call_id=call_id) for event in events))
+                    if reason == 'completed' and save_result is not None:
+                        save_result(db, text)
+                    elif reason == 'cancelled' and save_cancelled is not None:
+                        save_cancelled(db)
                 self.store.finish_call(
                     call_id, reason, tokens, round(monotonic() - started, 3),
                     tokens_partial=tokens_partial, token_usage=token_usage, save_result=persist,
@@ -124,17 +220,25 @@ class AgentExecutionService:
 
 async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
-                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, extra_env=None, on_event=None):
+                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, foreground=None, gateway=None, on_event=None, client_controls=False, context_budget=None, network_consent=None):
     """统一执行入口；业务层只拿正文，生命周期由 AgentExecutionService 管理。"""
-    profile = AgentProfile(name=kind, persistent_runtime=dispatch_budget is not None)
+    profile = (AgentProfile(name=kind, tools=('read', 'bash', 'web_fetch', 'web_search'),
+                            capabilities=('document.read', 'shell.command', 'network.read'),
+                            side_effect='controlled', approval='policy_required') if foreground else AgentProfile(name=kind))
     request = AgentRequest(
         profile=profile, prompt=prompt, model=model, kind=kind, owner=owner, attempt=attempt,
+        context_budget=context_budget, network_consent=network_consent,
         arm=arm, stage=stage, dispatch_budget=dispatch_budget, automatic=automatic,
-        images=tuple(images), extra_env=dict(extra_env or {}), delegation_routes=delegation_routes,
+        images=tuple(images), work_routing=delegation_routes is not None, client_controls=client_controls,
     )
     result = await AgentExecutionService(store).execute(
         request, runner, authorize=authorize, authorize_in_transaction=authorize_in_transaction,
         validate_result=validate_result, save_result=save_result, save_cancelled=save_cancelled,
-        on_event=on_event,
+        on_event=on_event, foreground=foreground, gateway=gateway,
     )
+    if network_consent and network_consent.executed:
+        network_consent.receipt = next((row for row in result.tool_events if row['tool'] in {'web_fetch', 'web_search'}
+                                        and row['status'] != 'denied'), None)
+    if delegation_routes is not None and result.delegation is not None:
+        delegation_routes.append(result.delegation)
     return result.text

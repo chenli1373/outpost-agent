@@ -51,11 +51,6 @@ def batch_notice(connector, db, item, original):
     return f'已收到 {len(ids)} 份材料。\n' + '\n'.join(lines) + '\n可以说“第二个，总结一下”或“这几份先留着”。'
 
 
-def document_job(text):
-    # 材料菜单只处理编号和明确附件操作；自然语言工作意图统一交给主会话模型。
-    return False
-
-
 def handle(connector, db, item, *, attachment=None):
     inbox = getattr(connector.documents, 'inbox', None)
     if inbox is None or inbox.store.path != connector.store.path:
@@ -79,12 +74,17 @@ def handle(connector, db, item, *, attachment=None):
         menu = json.loads(previous['inbox_menu'])
         if menu['expires'] <= time():
             menu = None
+    # Only a delivered, unexpired single-file receipt can supply implicit material.
+    # The model sees the suffix and question only; it may return the turn to chat.
+    followup = (not attachment and menu and menu.get('batch_until') and len(menu['ids']) == 1
+                and connector.document_runner and item['selection'] != 'proactive'
+                and not re.match(r'^(?:不要|别|不用|禁止|不需要|暂不)', text))
     if attachment:
         rows = [row for row in inbox.for_chat(db, generation, ids=received_ids(db, item))
                 if Path(row['path']).name == attachment]
         if len(rows) != 1:
             return False
-    elif menu and (dialogue.choices(text) or dialogue.followup(text) or document_job(text)):
+    elif menu and (dialogue.choices(text) or dialogue.followup(text) or followup):
         ids = menu['ids']
         if choice := dialogue.choices(text):
             positions, instruction = choice
@@ -125,8 +125,8 @@ def handle(connector, db, item, *, attachment=None):
     if intent == 'work' and len(rows) > 1 and re.search(r'一起|对比|合并|比较|全部', text):
         return notify('微信文档问答目前一次处理一份。多份合并或比较，请在电脑说“看看收件箱”，再说“把这几份合并一下”。')
     caption = (attachment and connector.document_runner and not re.search(r'不要|别再|先别|不用|不需要|暂不|禁止|不想', text))
-    if (intent == 'work' or (intent == 'show' and (caption or document_job(text)))) and len(rows) == 1:
-        if item['selection'].startswith('main:') or item['selection'] == 'proactive':
+    if (intent == 'work' or (intent == 'show' and (caption or followup))) and len(rows) == 1:
+        if item['selection'] == 'proactive':
             return notify('文件已保留。可以直接说“看看收件箱”选择文件，或告诉我你想如何处理。')
         row = rows[0]
         connector._request_document(db, item, None, row['name'], text, material_id=row['id'])

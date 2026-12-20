@@ -48,6 +48,7 @@ class PermissionBroker:
     project_grant: 'ProjectGrant | None' = field(default=None, compare=False)
     smart_check: Callable[[], bool] | None = field(default=None, compare=False)
     smart_command: Callable[[dict], bool] | None = field(default=None, compare=False)
+    network_review: Callable[[ToolCall], ToolDecision] | None = field(default=None, compare=False)
     denied_operations: dict[tuple[str, str], None] = field(default_factory=dict, compare=False)
 
     @property
@@ -178,6 +179,8 @@ class PermissionBroker:
             return ToolDecision(True)
         if state != 'authorized':
             return ToolDecision(False, 'permission_not_authorized')
+        if binding.capability == 'network.read' and self.network_review and not self.unattended:
+            return self.network_review(call)
         if binding.capability not in self.capabilities:
             return ToolDecision(False, 'capability_not_authorized')
         if (binding.capability == 'shell.command' and self.smart_command is not None

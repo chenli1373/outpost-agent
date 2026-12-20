@@ -41,6 +41,7 @@ from ...domain.questions import QUESTION_GUIDE
 from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
 from ...runtime.hooks import emit_compaction_hook, emit_observation, observe_tool_batch, record_auto_compaction_block
+from ...domain.client_controls import CLIENT_CONTROLS
 from .runner import PI_FRAME_LIMIT, ROOT, PiRunner, WorkerError
 
 if TYPE_CHECKING:
@@ -95,7 +96,7 @@ class PiModelAdapter:
 
     def __init__(self, runner: PiRunner, *, registry=None, reuse_session=False, authorize_dispatch=None,
                  on_tool_review=None, mcp_registry=None, supports_tools=True, retry_transient=False,
-                 tool_hook_timeout=5.0, work_routing=False):
+                 tool_hook_timeout=5.0, work_routing=False, client_controls=False):
         self.runner = runner
         self.registry = registry or ToolRegistry()
         self.reuse_session = reuse_session
@@ -105,6 +106,7 @@ class PiModelAdapter:
         self.supports_tools = supports_tools
         self.retry_transient = retry_transient
         self.work_routing = work_routing
+        self.proposals = ('delegate_work', 'manage_work') + (('client_control',) if client_controls else ())
         self.last_delegation = None
         if type(tool_hook_timeout) not in (int, float) or tool_hook_timeout <= 0:
             raise ValueError('tool_hook_timeout must be positive')
@@ -490,7 +492,8 @@ class PiModelAdapter:
         return policy.skill_shell
 
     def _can_request_network(self, name):
-        return (name in self._mcp_tools and self._permission.effective_state == 'declared'
+        return (name in self._mcp_tools and (self._permission.effective_state == 'declared'
+                or self._permission.effective_state == 'authorized' and self._permission.network_review is not None)
                 and not self._permission.unattended)
 
     def _can_request_web_fetch(self):
@@ -514,7 +517,7 @@ class PiModelAdapter:
                 and self._granted_tools is not None and permission.project_access()):
             names.extend(name for name in self._granted_tools if name not in names and name in {'read', 'edit', 'write', 'bash'})
         if self.work_routing:
-            names.extend(name for name in ('delegate_work', 'manage_work') if name not in names)
+            names.extend(name for name in self.proposals if name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self.work_routing:
@@ -593,12 +596,16 @@ class PiModelAdapter:
         return f'{guidance}\n\n{prompt}'
 
     async def _send_once(self, messages, on_dispatch):
-        if not self._active_tools and self._runtime is None:
+        if not self._active_tools and (self._runtime is None or not self.supports_tools):
             kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
-            images = _image_parts(messages)
-            if images:
+            if self.work_routing:
+                kwargs['extra_env'] = self._proposal_environment()
+            if images := _image_parts(messages):
                 kwargs['images'] = images
-            return await self.runner.run(runtime_prompt(messages), **kwargs)
+            prompt = messages[0].content if len(messages) == 1 and messages[0].role == 'user' else runtime_prompt(messages)
+            result = await self.runner.run(prompt, **kwargs)
+            self.last_delegation = result.delegation
+            return result
         if self._runtime is None:
             raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
 
@@ -645,15 +652,21 @@ class PiModelAdapter:
         self.last_delegation = getattr(result, 'delegation', None)
         return result
 
+    def _proposal_environment(self):
+        env = {'PERSONAL_AI_WORK_ROUTING': '1'}
+        if 'client_control' in self.proposals:
+            env['PERSONAL_AI_CLIENT_CONTROLS'] = json.dumps(CLIENT_CONTROLS, ensure_ascii=False)
+        return env
+
     def _bridge_environment(self, port):
         native_names = [name for name in self._active_tools if self._turn_registry.get(name).adapter == 'pi']
         if self.work_routing:
-            native_names.extend(('delegate_work', 'manage_work'))
+            native_names.extend(self.proposals)
         env = {'PERSONAL_AI_TOOL_HOST': '127.0.0.1', 'PERSONAL_AI_TOOL_PORT': str(port),
                'PERSONAL_AI_TOOL_NAMES': ','.join([*native_names, *self._mcp_tools]),
                'PERSONAL_AI_CONTEXT_TOKEN': self._mcp_token}
         if self.work_routing:
-            env['PERSONAL_AI_WORK_ROUTING'] = '1'
+            env.update(self._proposal_environment())
         if self._tool_hooks is not None and 'after_tool_batch' in self._tool_hooks.handlers:
             env['PERSONAL_AI_TOOL_BATCH_TIMEOUT_MS'] = str(int(self.tool_hook_timeout * 2000) + 1000)
         if self._tool_hooks is not None:
@@ -662,6 +675,8 @@ class PiModelAdapter:
                 env['PERSONAL_AI_COMPACTION_HOOK_TIMEOUT_MS'] = str(int(stages * runtime_hooks.COMPACTION_HOOK_TIMEOUT * 1000))
         if self._granted_tools is not None:
             granted = set(self._granted_tools)
+            if self.work_routing:
+                granted.update(self.proposals)
             if self._can_request_web_fetch():
                 granted.add('web_fetch')  # Provider visibility only. The broker still gates execution.
             if self._can_request_web_search():

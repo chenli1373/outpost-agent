@@ -71,7 +71,7 @@ class RenderedSkill:
 
 
 def render_runtime_skill(markdown, metadata, prompt, *, resource_root=None, project_root=None, session_id=None,
-                         max_bytes, legacy_missing_named=False):
+                         max_bytes):
     """Render an invocation, returning None when it exceeds the file budget."""
     bindings = runtime_skill_arguments(markdown, metadata, prompt)
     names = metadata.get('arguments', ())
@@ -107,8 +107,7 @@ def render_runtime_skill(markdown, metadata, prompt, *, resource_root=None, proj
                 substituted = True
             elif token[1:] in names:
                 value = ''
-                if not legacy_missing_named:
-                    substituted = True
+                substituted = True
         prefix = markdown[end:match.start()]
         template_line += prefix.count('\n')
         replacement = slashes + _SKILL_CONTEXT_VARIABLE.sub(expand_context, value)

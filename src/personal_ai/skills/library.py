@@ -193,6 +193,8 @@ class SkillLibrary:
             if 'listing_fallback' not in columns:
                 db.execute('ALTER TABLE skill_installations ADD COLUMN listing_fallback TEXT')
             _migrate_rule_versions(db)
+            if 'office_kind' not in columns:
+                db.execute('ALTER TABLE skill_installations ADD COLUMN office_kind TEXT')
             db.execute('''INSERT OR IGNORE INTO skill_install_sources(version,source,acquired_at)
                           SELECT version,source,created_at FROM skill_installations''')
             self._migrate_installed_files(db)
@@ -984,7 +986,7 @@ class SkillLibrary:
         if not versions:
             return {}
         with self.store.session() as db:
-            rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,l.alias,
+            rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,i.office_kind,l.alias,
                     json_extract(i.source, '$.install_path') AS install_path,
                     l.source_kind, l.category, json_extract(i.source, '$.repository') AS repository,
                     CASE WHEN l.source_kind='local' THEN l.source_locator END AS local_source,
@@ -1002,6 +1004,7 @@ class SkillLibrary:
                 WHERE v.id IN (SELECT value FROM json_each(?))''', (json.dumps(versions),)).fetchall()
         result = {}
         backfill = []
+        office_index = []
         for row in rows:
             markdown = row['markdown']
             if row['digest'] and not (row['description'] or '').strip():
@@ -1027,10 +1030,14 @@ class SkillLibrary:
             if row['local_source'] and row['alias'] == 'project-' + sha256(os.fsencode(row['local_source'])).hexdigest():
                 item['storage_alias'] = row['alias']
             if row['digest']:
-                try:
-                    office_kind = self._office_kind(self._disk_package(row['digest']))
-                except (OSError, StateConflict):
-                    office_kind = None
+                office_kind = row['office_kind']
+                if office_kind is None:
+                    try:
+                        office_kind = self._office_kind(self._disk_package(row['digest'])) or ''
+                    except (OSError, StateConflict):
+                        pass
+                    else:
+                        office_index.append((office_kind, row['id']))
                 if office_kind:
                     item['office_capable'] = True
                     item['office_kind'] = office_kind
@@ -1057,8 +1064,10 @@ class SkillLibrary:
                     if alternate == directory_name:
                         item['directory_alias'] = directory_name
             result[row['id']] = item
-        if backfill:
+        if backfill or office_index:
             with self.store.session() as db:
+                db.executemany('UPDATE skill_installations SET office_kind=? WHERE version=? AND office_kind IS NULL',
+                               office_index)
                 db.executemany('UPDATE skill_installations SET listing_fallback=? WHERE version=? AND listing_fallback IS NULL',
                                backfill)
         return result
@@ -1664,10 +1673,10 @@ class SkillLibrary:
                         json.dumps(document.dependencies, ensure_ascii=False), parent['version'] if parent else None))
             identities.register(db, skill_id, category, {'kind': source['kind'], 'locator': locator})
             identities.attach(db, version, skill_id)
-            db.execute('''INSERT INTO skill_installations(version,skill_id,digest,source,status,listing_fallback)
-                          VALUES (?,?,?,?,?,?)''',
+            db.execute('''INSERT INTO skill_installations(version,skill_id,digest,source,status,listing_fallback,office_kind)
+                          VALUES (?,?,?,?,?,?,?)''',
                        (version, skill_id, package.digest, json.dumps(source, ensure_ascii=False), 'pending',
-                        _first_skill_line(document.markdown)))
+                        _first_skill_line(document.markdown), self._office_kind(package) or ''))
             db.execute('INSERT INTO skill_install_sources(version,source) VALUES (?,?)',
                        (version, json.dumps(source, ensure_ascii=False)))
             if category == 'personal':
@@ -1686,6 +1695,7 @@ class SkillLibrary:
             raise KeyError(version)
         item = dict(row)
         item.pop('listing_fallback')
+        item.pop('office_kind')
         item['identity'] = identities.get(db, version)
         item['category'] = item['identity']['category']
         item['source'] = json.loads(item['source'])

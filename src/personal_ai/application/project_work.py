@@ -4,7 +4,6 @@ from pathlib import Path
 from time import time
 
 from ..persistence.database import StateConflict
-from ..persistence.repositories.proactive_chat import ProactiveChatRecords
 from ..persistence.repositories.runtime import RuntimeStore
 from ..policy.permissions import protected_project_path
 from .work_rules import project_directory
@@ -90,26 +89,9 @@ class ProjectWork:
         self.runtime.task(task_id)
         self.runtime.remove_project_schedule(task_id)
 
-    def detach(self, task_id: int, chat: ProactiveChatRecords, *, reply_id: int | None = None):
-        result = {'task_id': task_id}
-        if reply_id is None:
-            self.runtime.mark_chat_detached(task_id)
-            return result
-
-        self.runtime.task(task_id)
-        directory = self.runtime.project_directory(task_id)
-        if directory is None:
-            raise StateConflict('交办回执需要项目会话')
-        receipt = f'已交办后台任务 #{task_id} · {directory}。用 /tasks {task_id} 查看最新状态。'
-        # 正式服务共用状态库。独立注入的 Runtime 可能使用不同的数据库。
-        if self.runtime.store.path != chat.store.path:
-            self.runtime.mark_chat_detached(task_id)
-            result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt)
-        else:
-            with self.runtime.store.session() as db:
-                self.runtime.mark_chat_detached(task_id, db=db)
-                result['receipt_saved'] = chat.record_work_receipt(reply_id, receipt, db=db, task_id=task_id)
-        return result
+    def detach(self, task_id: int):
+        self.runtime.mark_chat_detached(task_id)
+        return {'task_id': task_id}
 
     def watch_targets(self):
         """Only known project names. Never enumerate the user's home directory."""

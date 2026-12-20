@@ -983,10 +983,6 @@ class RuntimeStore:
                 input_text = input_text or prompt
                 prompt += ('\n\n上一轮网页读取未获批准，网页请求未执行。结合已有对话响应本次要求。'
                            '如果仍需读取网页，请重新提出网页读取申请，由用户在授权面板确认。')
-            interrupted_reads = []
-            if task['status'] == 'awaiting_user' and scheduled_due is None and not harness_replay:
-                interrupted_reads = self._legacy_interrupted_web_reads(task_id, session_id, db)
-                eligible = bool(interrupted_reads)
             if not eligible:
                 return None
             if task['status'] == 'context_limit' and self.context_recovery_call(task_id, session_id, db=db) is None:
@@ -1005,9 +1001,6 @@ class RuntimeStore:
                 if claimed is None:
                     return None
                 self.mark_chat_detached(task_id, db=db)
-            for row in interrupted_reads:
-                db.execute("UPDATE runtime_tool_calls SET status='cancelled' WHERE id=?", (row['id'],))
-                self._event(db, task_id, session_id, 'tool_interrupted', dict(row) | {'status': 'cancelled'})
             if permission is not None:
                 self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
@@ -3669,19 +3662,6 @@ class RuntimeStore:
                 JOIN runtime_edit_previews p ON p.tool_record_id=c.id
                 WHERE c.task_id=? AND c.tool IN (?, ?) ORDER BY c.id''', (task_id, tool, f'artifact.{tool}'))]
 
-    def _legacy_interrupted_web_reads(self, task_id, session_id, db):
-        # Older adapters classified a disconnected public read as an unknown result.
-        rows = db.execute('''SELECT id,session_id,tool,call_id,reason,side_effect FROM runtime_tool_calls
-                            WHERE task_id=? AND status='unknown' AND resolution IS NULL''', (task_id,)).fetchall()
-        if all(row['session_id'] == session_id and row['tool'] == 'web_fetch' and row['side_effect'] == 'none'
-               and row['reason'] == 'harness_worker_disconnected' for row in rows):
-            return rows
-        return []
-
-    def interrupted_web_resume_available(self, task_id, session_id):
-        with self.store.session() as db:
-            return bool(self._legacy_interrupted_web_reads(task_id, session_id, db))
-
     def pending_confirmation(self, task_id):
         with self.store.session() as db:
             row = db.execute(
@@ -4312,7 +4292,7 @@ class RuntimeStore:
         if message['role'] == 'user' and message.get('name') == 'output_continuation':
             result['content'] = '继续'
         if message['role'] == 'assistant' and (
-            message.get('name') in ('interrupted_reply', 'output_limit_reply') or message.get('legacy_output_limit')
+            message.get('name') in ('interrupted_reply', 'output_limit_reply')
         ):
             result['interrupted'] = True
         return result
@@ -4324,17 +4304,13 @@ class RuntimeStore:
                     SELECT id, previous_task_id FROM runtime_tasks WHERE id=? AND mode='interactive'
                     UNION ALL SELECT t.id, t.previous_task_id FROM runtime_tasks t
                     JOIN tasks next ON t.id=next.previous_task_id AND t.mode='interactive'
-                ), partials AS (
-                    SELECT DISTINCT e.session_id,json_extract(e.detail,'$.message_id') AS message_id
-                    FROM tasks t JOIN runtime_events e ON e.task_id=t.id WHERE e.type='partial_response_saved'
                 )
                 SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
-                       json_array_length(m.attachments) AS image_count,
-                       p.message_id IS NOT NULL AS legacy_output_limit FROM tasks t
+                       json_array_length(m.attachments) AS image_count FROM tasks t
                 JOIN runtime_messages m ON m.session_id=COALESCE(CASE WHEN t.id=? THEN ? END, (
                     SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                     ORDER BY attempt DESC, id DESC LIMIT 1
-                )) LEFT JOIN partials p ON p.session_id=m.session_id AND p.message_id=m.id
+                ))
                 WHERE m.role IN ('user','assistant') ORDER BY t.id,m.id
             ''', (task_id, task_id, session_id))]
 
@@ -4361,17 +4337,10 @@ class RuntimeStore:
                 elif role == 'user' and inputs.get(content):
                     messages.append(inputs[content].popleft())
             messages.extend(self._transcript_message(dict(row)) for row in db.execute('''
-                WITH partials AS (
-                    SELECT DISTINCT json_extract(e.detail,'$.message_id') AS message_id
-                    FROM runtime_sessions s JOIN runtime_events e ON e.task_id=s.task_id AND e.session_id=s.id
-                    WHERE s.id=? AND e.type='partial_response_saved'
-                )
                 SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
-                       json_array_length(m.attachments) AS image_count,
-                       p.message_id IS NOT NULL AS legacy_output_limit FROM runtime_messages m
-                LEFT JOIN partials p ON p.message_id=m.id
+                       json_array_length(m.attachments) AS image_count FROM runtime_messages m
                 WHERE m.session_id=? AND m.id>? AND m.role IN ('user','assistant') ORDER BY m.id
-            ''', (session_id, session_id, through)))
+            ''', (session_id, through)))
             return messages
 
     def search_interactive_sessions(self, query='', *, observation_scope=None, project_digest=None, limit=20):

@@ -11,7 +11,8 @@ from ..runtime.context import ContextLimit
 from ..runtime.hooks import RuntimeHooks
 from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import REPLAY_INVOCATION_FILE
-from ..adapters.pi.model import PiModelAdapter, runtime_prompt
+from ..adapters.pi.model import runtime_prompt
+from ..application.agent_execution import AgentExecutionService
 from ..adapters.pi.runner import PI_CALL_TIMEOUT, PiRunner, WorkerError, WorkerResult
 from ..capabilities.mcp import McpError
 from ..capabilities.registry import PI_TOOL_BINDINGS, ToolRegistry
@@ -165,6 +166,9 @@ class ReadReplay(PiRunner):
         if self.script_environment is not None:
             check_script_replay_environment(self.script_environment, **usage)
 
+    async def budget(self):
+        return self.context_budget or await self.runner.budget()
+
     async def run(self, prompt, on_dispatch=None):
         self.outputs = {}
         self.script_artifacts = []
@@ -273,14 +277,14 @@ class ReadReplay(PiRunner):
                     audit = (task, session)
                     for event, detail in pending_events:
                         runtime.event(task, session, event, detail)
-                    model_call = runtime.start_model_call(task, session, 1)
+                    hooks = RuntimeHooks()
                     registry = ToolRegistry(bindings)
                     shell = 'bash' in self.tool_names
                     isolated = PiRunner(self.runner.state, self.runner.provider, self.runner.model, self.runner.key,
                                         session_cwd=workspace, replay_shell=shell and self.script_environment is None,
                                         expected_thinking_level=self.runner.expected_thinking_level,
                                         agent_dir=self.runner.agent_dir)
-                    adapter = PiModelAdapter(isolated, registry=registry, reuse_session=True,
+                    adapter = AgentExecutionService.adapter(isolated, registry=registry, reuse_session=True,
                                              authorize_dispatch=lambda _: on_dispatch() if on_dispatch else None,
                                              on_tool_review=self.on_tool_review)
                     readable_files = self.files.keys() | self.skill_files.keys()
@@ -317,7 +321,8 @@ class ReadReplay(PiRunner):
                                         if relative.parts[0] == self.skill_package.digest:
                                             target_resource_calls.append(event['tool_call_id'])
 
-                            adapter.bind_tool_hooks(RuntimeHooks({'after_tool_call': observe_resource_read}))
+                            hooks = RuntimeHooks({'after_tool_call': observe_resource_read})
+                            adapter.bind_tool_hooks(hooks)
                     adapter.bind_runtime(task_id=task, session_id=session, runtime=runtime, gateway=gateway,
                                          policy=policy, permission=permission)
                     if self.script_environment is not None:
@@ -326,9 +331,8 @@ class ReadReplay(PiRunner):
                         # 回放临时状态只保存引用；解释器与库必须来自原状态的冻结对象。
                         environments.cache = ScriptEnvironmentCache(self.runner.state / 'script-environments')
                         adapter.bind_script_environments(environments)
-                    adapter.bind_model_call(model_call)
                     try:
-                        turn = await adapter.send(messages, registry.list())
+                        turn = await AgentExecutionService.replay(adapter, runtime, registry, task, session, messages, hooks)
                     except ModelDispatchBlocked as error:
                         raise WorkerError('回放准备未满足派发条件', reason=error.reason) from error
                     except ModelProviderError as error:

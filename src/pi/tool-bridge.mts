@@ -303,7 +303,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on('tool_call', async (event, ctx) => {
-    if (mcpNames.has(event.toolName) || event.toolName === 'delegate_work' || event.toolName === 'manage_work') return undefined;
+    if (mcpNames.has(event.toolName)) return undefined;
+    // These model-only tools return proposals; only Outpost can commit a confirmed handoff.
+    if (process.env.PERSONAL_AI_WORK_ROUTING === '1' && ['delegate_work', 'manage_work', 'client_control'].includes(event.toolName)) return undefined;
     const input = event.input as Record<string, unknown>;
     if (['read', 'edit', 'write'].includes(event.toolName) && typeof input.path === 'string' && input.path.trim() &&
         !/^(?:@|~|file:\/\/)/.test(input.path)) {

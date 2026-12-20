@@ -15,7 +15,7 @@ from pathlib import Path
 from time import monotonic, perf_counter, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from unicodedata import normalize
+from ...domain.client_controls import WECHAT_ACTIONS as _WECHAT_ACTIONS
 from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
@@ -24,7 +24,7 @@ from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
 from ...adapters.git_worktrees import git_branch_digest, worktree_roots
 from ...artifacts.exports import export_runtime_artifact
-from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url
+from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
@@ -69,138 +69,13 @@ _CONTINUE_ORDER = re.compile(r'(?:continue|继续|接着做|继续(?:刚才的|�
 _CONTINUE_WRITING = re.compile(r'(?:请)?(?:继续写|接着写|续写)(?:[，,:：][ \t]*(?P<instruction>\S[\s\S]*))?[。！!.]?')
 _EXISTING_MATERIAL_ORDER = re.compile(
     r'(?:请)?(?:继续|接着做)[，,：:][ \t]*(?:[^。！？\n]+?就)?(?:只)?用(?:已有|现有)资料[^\n]*')
-_WECHAT_REQUEST = re.compile(r'^(?:请问|麻烦你|麻烦|请你|请|你|我想要|我想|我要|我需要|能不能|可不可以|可以|能)?(?:先)?(?:帮我|帮忙|给我)?')
-_WECHAT_END = re.compile(r'(?:一下|可以吗|行吗|好吗|吧|呀|啊|呢|吗|哈)+$')
-_WECHAT_ACTIONS = {
-    'status': '查看连接、当前会话和排队状态',
-    'bind': '用本人微信扫码绑定',
-    'sessions': '列出手机可以切换的会话',
-    'main': '让微信回到主会话',
-    'share': '开放当前任务会话',
-    'unshare': '撤回当前任务会话的共享',
-    'share-main': '共享当前电脑主会话并切换',
-    'unshare-main': '撤回电脑主会话共享',
-    'files': '查看待确认的文件处理申请',
-    'voice': '查看转写、朗读用量和回执',
-    'reports': '查看当前任务的简报投递',
-    'reports-on': '确认后开启定时简报推送',
-    'reports-off': '停止简报推送和全文取回',
-    'unbind': '解除当前微信绑定',
-}
 
 
 def _wechat_candidates(text):
     return [(name, len(name), hint) for action, hint in _WECHAT_ACTIONS.items()
-            if (name := '/wechat ' + action).startswith(text)]
+            if not action.startswith('files-') and (name := '/wechat ' + action).startswith(text)]
 
 
-_WECHAT_INTENTS = {
-    'reports-on': r'(?:把|将)?(?:本任务|当前任务|这个任务)?(?:的)?定时简报(?:自动)?(?:发|发送|推送)到微信|(?:开启|启用)微信简报推送',
-    'reports-off': r'(?:停止|关闭|取消)(?:向)?微信(?:发送|推送)?(?:定时)?简报(?:推送)?',
-    'reports': r'(?:查看|看看|查询)微信(?:定时)?简报(?:的)?(?:投递|推送|发送)(?:状态|记录)?',
-    'share-main': r'(?:把|将)?(?:当前)?总会话(?:共享|开放|分享)给微信|(?:共享|开放|分享)(?:当前)?总会话给微信',
-    'unshare-main': r'(?:停止|取消)(?:向|给)?微信共享(?:当前)?总会话|取消(?:总会话的微信共享|微信总会话共享)',
-    'unshare': r'(?:停止|取消|撤回)(?:向|给)?微信共享(?:本会话|当前会话|这个会话)|(?:取消|撤回)(?:本会话|当前会话|这个会话)(?:的)?微信共享',
-    'bind': r'(?:扫码)?(?:连接|绑定|接入|连上|连|绑定一下|连接一下)(?:我的|个人)?微信|(?:把|将)(?:我的|个人)?微信(?:连接|接入|绑定|连上|连起来)|(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|(?:打开|显示|生成|获取)(?:微信|绑定微信|连接微信)(?:绑定|连接)?二维码|扫码(?:登录|连接|绑定)微信',
-    'status': r'(?:(?:查看|看看|查查|检查|确认|看下|看)(?:一下)?)?微信(?:现在|目前)?(?:的)?(?:连接|绑定|接入)?状态|微信(?:现在|目前)?(?:是不是|有没有|是否|已经|已)?(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?|(?:看看|查查|检查|确认|看下|看)(?:一下)?微信(?:现在|目前)?(?:是否|有没有)(?:连上|连接上|连好|连接好|绑定好|绑定成功|连接成功|绑定|接通)(?:了|没有|没)?',
-    'unbind': r'(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:我的|个人)?微信(?:连接|绑定)?|微信(?:的)?(?:断开|解除绑定|解绑|取消绑定|取消连接)(?:连接|绑定)?|(?:断开|解除|取消)(?:我的|个人)?微信(?:的)?(?:连接|绑定)|(?:把|将)(?:我的|个人)?微信(?:断开|解绑|解除绑定)',
-    'share': r'(?:把|将)(?:本会话|这(?:个|条)会话|当前会话)(?:共享|开放|分享)给微信|(?:给|在)微信(?:共享|开放|分享)(?:本会话|这个会话|当前会话)|(?:共享|开放|分享)(?:本会话|这个会话|当前会话)给微信',
-    'sessions': r'微信(?:端|上|里)?(?:有|能用|可用|可以切换到)?(?:哪些|什么)(?:可用|已共享)?会话|(?:(?:查看|看看|列出|显示)(?:一下)?)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话列表|(?:列出|查看|看看)(?:一下)?微信(?:端|上|里)?(?:的)?(?:可用|已共享)?会话',
-    'main': r'(?:让|把|将)?微信(?:端|上|里)?(?:切回|切换回|切到|切换到|回到|返回|回)(?:微信(?:端)?的?)?(?:总|主)会话|(?:切回|切换回|切到|回到|返回|回)微信(?:端)?的?(?:总|主)会话',
-}
-
-
-_WECHAT_STATUS_QUERY_WORDS = (
-    '检查', '查看', '看看', '查下', '查一下', '确认', '问下', '问一下', '了解',
-    '现在', '当前', '是否', '有没有', '是不是', '能否', '能不能', '怎么样', '如何',
-)
-_WECHAT_STATUS_MARKERS = (
-    '状态', '情况', '正常', '在线', '收消息', '收到消息', '连上', '连接', '链接', '联接',
-    '绑定', '接入',
-)
-
-
-def _looks_like_wechat_status(text):
-    """用宽松的本地词义组合兜住自然表达和轻微错别字。"""
-    if '微信' not in text:
-        return False
-    has_query = any(word in text for word in _WECHAT_STATUS_QUERY_WORDS)
-    has_marker = any(word in text for word in _WECHAT_STATUS_MARKERS)
-    has_question = any(mark in text for mark in ('吗', '么', '呢', '没', '没有', '了吗', '好不好'))
-    question_like = has_question or any(word in text for word in ('是否', '有没有', '是不是', '能否', '能不能'))
-    # “检查微信的链按状态”即使把“连接”写错，仍有“检查 + 微信 + 状态”，应按状态查询处理。
-    if '状态' in text or '情况' in text:
-        return has_query or question_like
-    # 仅有“连接微信后，帮我看看项目”不能误判为状态查询；没有问题词时，
-    # 必须出现更明确的在线/正常/收消息等状态表达。
-    strong_marker = any(word in text for word in ('正常', '在线', '收消息', '收到消息', '连上', '连好', '连接好', '绑定好', '绑定', '接入'))
-    return has_marker and (question_like or (has_query and strong_marker))
-
-
-def _wechat_loose_intent(text):
-    """为自然语言控制提供关键词组合兜底，避免必须照抄示例句。"""
-    if '微信' not in text:
-        return None
-    # 复合请求交给普通聊天/模型，避免“连接微信后再帮我看项目”被截断成绑定操作。
-    if any(word in text for word in ('后再', '然后', '之后', '并且', '顺便', '另外', '后')):
-        return None
-    has = lambda *words: any(word in text for word in words)
-    share = has('共享', '分享', '开放')
-    revoke = has('停止', '取消', '撤回', '关闭')
-    current_session = has('本会话', '当前会话', '这个会话', '这条会话')
-    total_session = has('总会话', '主会话')
-
-    if total_session and share and revoke:
-        return 'unshare-main'
-    if total_session and share:
-        return 'share-main'
-    if current_session and share and revoke:
-        return 'unshare'
-    if current_session and share:
-        return 'share'
-    if has('简报', '推送') and has('微信'):
-        if revoke:
-            return 'reports-off'
-        if has('开启', '启用', '打开', '发送', '发到', '推送到'):
-            return 'reports-on'
-        if has('查看', '看看', '查询', '状态', '记录'):
-            return 'reports'
-    if has('会话列表', '可用会话', '哪些会话', '什么会话', '切换会话'):
-        return 'sessions'
-    if total_session and has('切回', '回到', '返回', '切换到'):
-        return 'main'
-    if has('文件申请', '文档申请', '上传申请'):
-        return 'files'
-    if has('语音', '转写', '朗读', '用量') and has('查看', '看看', '查询', '状态', '记录'):
-        return 'voice'
-    if has('解绑', '解除绑定') or (has('取消', '断开', '停止') and has('绑定', '连接')):
-        return 'unbind'
-    if has('二维码', '扫码', '绑定', '接入', '连接', '连上', '接上', '连') and not has('状态', '情况', '正常', '在线'):
-        return 'bind'
-    return None
-
-
-def _wechat_intent(prompt):
-    # Match complete requests so that explanations, negations and compound tasks stay in chat.
-    if '\n' in prompt or '\r' in prompt or len(prompt) > 100:
-        return None
-    text = re.sub(r'[^\S\r\n]+', '', normalize('NFKC', prompt)).rstrip('。.!！?？')
-    text = _WECHAT_REQUEST.sub('', text, count=1).lstrip(',，')
-    text = _WECHAT_END.sub('', text)
-    if text in {'解绑', '解绑一下', '取消绑定', '断开连接'}:
-        return 'unbind'
-    # Short status questions are common in the CLI. They should not fall
-    # through to the model, regardless of whether the user is in daily chat
-    # or the work hub.
-    if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
-        return 'status'
-    if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
-        return 'files'
-    if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):
-        return 'files ' + ('deny' if match[1] == '拒绝' else 'approve') + ' ' + match[2]
-    if '微信' not in text:
-        return None
-    return next((action for action, pattern in _WECHAT_INTENTS.items() if re.fullmatch(pattern, text)), None)
 _RETRYABLE_TASK_STATES = {'blocked', 'failed', 'cancelled', 'context_limit', 'output_limit'}
 _TASK_LABELS = {'running': '进行中', 'paused': '已暂停', 'completed': '已完成', 'blocked': '受阻',
                 'awaiting_user': '待确认', 'interrupted': '已中断', 'failed': '失败', 'cancelled': '已取消',
@@ -246,7 +121,7 @@ def _followup_options(task):
         return '有文件覆盖待审批', 'approve'
     if task.get('pending_initial_authorization'):
         return '工具还没有授权', 'authorize'
-    if not task.get('interrupted_web_resume_available') and (task.get('pending_confirmation') or status == 'awaiting_user'):
+    if (task.get('pending_confirmation') or status == 'awaiting_user'):
         return '上一步操作的结果待核实', 'resolve' if task.get('pending_confirmation') else None
     if task.get('recovery_required') or status == 'paused':
         return '任务已暂停或等待恢复', 'resume'
@@ -260,7 +135,7 @@ def _followup_options(task):
         return '上一轮已达到执行回合上限', None
     if status == 'context_limit' and task.get('context_compaction_available') is False:
         return '原会话的上下文已达上限', None
-    if status in {'completed', 'interrupted', 'context_limit', 'cancelled'} or task.get('interrupted_web_resume_available'):
+    if status in {'completed', 'interrupted', 'context_limit', 'cancelled'}:
         return None
     if status == 'blocked':
         if reason in {'web_approval_not_granted', 'unattended_permission_blocked', 'user_confirmed_failed',
@@ -557,15 +432,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             print_terminal_block(text, flush=flush, error=True)
         else:
             plain_print(text, flush=flush)
-
-    def record_natural_control(prompt, result):
-        try:
-            call_api('/main-conversation/control-history', method='POST', body={
-                'prompt': prompt, 'result': result,
-            })
-        except _LOOKUP_ERRORS:
-            # 控制动作本身已经完成；历史写入失败不能阻断交互，但会在终端提示。
-            print_error('控制操作已完成，但本次操作未能写入历史。')
 
     def update_session_status(task, project=None):
         nonlocal footer_models, daily_title, daily_title_loaded
@@ -1395,11 +1261,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         if (allow_upload and workspace_chat and len(names) == 1 and suffix in documents.FORMATS
                 and model.get('configuration') and 0 < len(question) <= 4000
                 and not documents.PRIVATE.search(str(path) + question)):
-            purpose = documents.route(suffix, question)
-            explicit = re.search('deepseek|云端|图文解析', question, re.I)
-            if purpose == 'office' and explicit:
-                purpose = documents.route(suffix, question, mode='图文' if documents.VISUAL.search(question) else '纯文字')
-            if purpose != 'office' and (explicit or inbox_dialogue.action(question) == 'work' or documents.VISUAL.search(question)):
+            verdict = call_api('/runtime/document-route', method='POST', body={
+                'suffix': suffix, 'question': question, 'alias': model.get('alias'),
+                'configuration': model['configuration']})['verdict']
+            if verdict in {'HOLD', 'CHAT'}:
+                print('没有读取或上传附件。请说明希望如何处理这份文件。')
+                return None
+            purpose = documents.route(suffix, question, verdict)
+            if purpose != 'office':
                 try:
                     content, digest = document_snapshot(path)
                 except (OSError, ValueError, RuntimeError) as error:
@@ -1983,7 +1852,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     pending_session_name or daily_title)
                 state = snapshot.get('status')
                 action = _TASK_ACTIONS.get(snapshot.get('pending_action'))
-                phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
+                phase = (
                     action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
                 fields = [('会话名称', title or '新会话'),
                           ('会话类型', '主会话' if daily else '项目会话' if directory else '任务会话'),
@@ -1992,8 +1861,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     fields.insert(2, ('任务编号', f"#{task['id']}"))
                     if action:
                         fields.append(('下一步', action[1]))
-                    if snapshot.get('interrupted_web_resume_available'):
-                        fields.append(('下一步', '网页读取已中断，可输入「继续」'))
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('恢复提示', reason))
                     plan = snapshot.get('resume_plan') or {}
@@ -2021,7 +1888,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 if task is not None:
                     state = snapshot.get('status')
                     action = _TASK_ACTIONS.get(snapshot.get('pending_action'))
-                    phase = '已中断' if snapshot.get('interrupted_web_resume_available') else (
+                    phase = (
                         action[0] if action else _TASK_LABELS.get(state, state or '就绪'))
                     fields.append(('当前工作', phase))
                     if action:
@@ -2031,8 +1898,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         fields.append(('执行进度', f"{plan.get('completed_count', 0)}/{plan['total_count']} 步"))
                     if reason := snapshot.get('recovery_block_message'):
                         fields.append(('需要核对', reason))
-                    if snapshot.get('interrupted_web_resume_available'):
-                        fields.append(('需要核对', '网页读取已中断，可输入“继续”'))
                     approval = (snapshot.get('pending_local_approval')
                                 or snapshot.get('pending_web_approval'))
                     if approval:
@@ -2582,8 +2447,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     print('用 /recover 接管原任务。')
                 elif task.get('pending_write_approval'):
                     print('用 /approve 查看覆盖文件的预览。')
-                elif task.get('interrupted_web_resume_available'):
-                    print('网页读取已中断。输入「继续」可以接着做。')
                 elif task.get('pending_confirmation'):
                     print('有操作的结果需要核实。输入 /resolve 查看并选择如何处理。')
                 elif task['status'] == 'interrupted' and task['mode'] == 'interactive':
@@ -3173,13 +3036,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except _LOOKUP_ERRORS:
                         print_error('未确认云文件状态，请稍后核对。')
                     continue
-                wechat_intent = _wechat_intent(prompt) if not queued_prompt else None
-                if command == '/wechat' or wechat_intent:
-                    natural_control = bool(wechat_intent and not queued_prompt)
-                    control_result = f'微信控制操作已处理：{wechat_intent or args[0].strip() or "status"}'
-                    # 控制语句已经执行，不把上一轮草稿重新放回输入框；自然语言本身仍会写入历史。
-                    draft = '' if natural_control else previous_draft
-                    action = wechat_intent or (args[0].strip() if args else 'status')
+                if command == '/wechat':
+                    draft = previous_draft
+                    action = args[0].strip() if args else 'status'
                     if action.split()[:1] == ['files']:
                         args = action.split()
                         action = 'files'
@@ -3378,9 +3237,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except _LOOKUP_ERRORS:
                         control_result = '暂时无法操作微信连接，请查看 /wechat status。'
                         print_error(control_result)
-                    finally:
-                        if natural_control:
-                            record_natural_control(prompt, control_result)
                     continue
                 if command == '/exit' and not args:
                     return
@@ -5173,7 +5029,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                       and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
                       and not inbox_paths):
                     try:
-                        body = {'prompt': prompt, 'workspace_routing': True}
+                        body = {'prompt': prompt, 'workspace_routing': True, 'client_controls': not queued_prompt}
                         if draft_base:
                             body['draft_base'] = draft_base
                         if answer_to is not None:
@@ -5196,11 +5052,43 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             'model_selection': {'alias': result.get('model_alias'),
                                                 'context_window': result.get('context_window')},
                         }
+                        if control := result.get('client_control'):
+                            channel, _, action = control['target'].partition('.')
+                            if channel != 'wechat' or action not in _WECHAT_ACTIONS or queued_prompt:
+                                print_error('当前入口无法办理这项操作。')
+                                continue
+                            if action in {'files-approve', 'files-deny'}:
+                                number = control['reference']
+                                if str(number) not in re.findall(r'[0-9]+', prompt):
+                                    print_error('请明确告诉我要办理的申请编号。')
+                                    continue
+                                if permission_menu(f'{_WECHAT_ACTIONS[action]} #{number}？', ['取消', '继续']) == 1:
+                                    deferred_input = f'/wechat files {action.split("-")[1]} {number}'
+                                continue
+                            if action not in {'status', 'sessions', 'reports', 'files', 'voice'} and permission_menu(
+                                    _WECHAT_ACTIONS[action] + '？', ['取消', '继续']) != 1:
+                                print('已取消，没有更改设置。')
+                                continue
+                            deferred_input = f'/wechat {action}'
+                            continue
                         handoff = result.get('handoff')
                         if handoff is None and not inbox_paths:
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
                                 display_message(reply['content'])
+                                plan = result.get('work_preview')
+                                if plan and plan.get('label') and not queued_prompt:
+                                    options = plan['candidates']
+                                    labels = [f"#{row['id']} · {row['title'].splitlines()[0][:50]}".translate(_TERMINAL_CONTROLS)
+                                              for row in options]
+                                    selected = permission_menu(f"确认{plan['label']}哪项工作？", ['取消', *labels])
+                                    if selected and 0 < selected <= len(options):
+                                        row = options[selected-1]
+                                        receipt = call_api('/runtime/work-progress/confirm', method='POST', body={
+                                            'task_id': row['id'], 'revision': row['updated_at'], 'action': plan['intent'],
+                                            'prompt': plan['prompt'], 'message_id': reply['id'], 'confirmed': True})
+                                        print(receipt['message'])
+                                    continue
                                 scope = tuple(result.get('long_work', ()))
                                 if scope and scope not in suggested_handoffs:
                                     suggested_handoffs.add(scope)
@@ -5224,20 +5112,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         break
                     if handoff is not None:
                         action, target = handoff['action'], handoff['target']
-                        # Older routing prompts can return a web link as a project target.
-                        web_task = action == 'web' or (action in {'project', 'resume'} and _WEB_SCHEME.match(target))
                         mentioned = target and re.search(r'(?<![a-zA-Z0-9_./~+-])' + re.escape(target)
                                                          + r'(?![a-zA-Z0-9_./~+-])', prompt)
-                        if web_task:
-                            try:
-                                validate_public_url(target)
-                            except ValueError:
-                                mentioned = False
-                            if not mentioned:
-                                print_error('请在消息里附上要读取的公开网页链接。原输入已保留。')
-                                draft = submitted_draft
-                                continue
-                        elif action == 'current' or mentioned:
+                        if action == 'current' or mentioned:
                             new_project = '当前目录' if action == 'current' else target
                             start_new = True
                         else:
@@ -5342,9 +5219,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             project_query['progress_only'] = 'true'
                         target = call_api('/runtime/project-sessions?' + urlencode(project_query))
                         bound = target['directory']
-                        if handoff is not None and handoff['action'] != 'current':
-                            current = call_api('/runtime/project-sessions?' + urlencode({'project_path': '当前目录'}))
-                            background_handoff = bound != current['directory']
+                        background_handoff = handoff is not None
                         if handoff is not None and handoff['action'] == 'resume':
                             sessions = target['sessions']
                             if not sessions:
@@ -5374,14 +5249,22 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             print('已取消交办，原输入已保留。')
                             draft = submitted_draft
                             continue
+                    if handoff and permission_menu('确认交办这项工作？', ['暂不执行', '确认交办'],
+                            details=[str(bound).translate(_TERMINAL_CONTROLS), prompt.translate(_TERMINAL_CONTROLS)]) != 1:
+                        print('草稿已保留，尚未执行。')
+                        continue
                     references = confirm_references(prompt, continued_project if start_new else task,
                                                     model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths, allow_upload=not include_git)
                     if references is None:
                         draft = submitted_draft
                         continue
                     body = {'prompt': prompt} | references
-                    if workspace_chat and task is None and not background_handoff:
-                        link = result.get('handoff_link') if handoff else call_api('/main-conversation/handoff-link').get('handoff_link')
+                    if handoff:
+                        confirmed = call_api(f"/main-conversation/handoffs/{handoff['id']}", method='POST',
+                            body={'status': 'confirmed', 'revision': handoff['updated_at']})
+                        body['handoff_link'] = dict(result['handoff_link'], draft_id=confirmed['id'], revision=confirmed['updated_at'])
+                    elif workspace_chat and task is None:
+                        link = call_api('/main-conversation/handoff-link').get('handoff_link')
                         if link:
                             body['handoff_link'] = link
                     if input_images:
@@ -5441,13 +5324,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         watched_tasks.add(number)
                         delegated_tasks.add(number)
                         print(f'已交办后台任务 #{number} · {bound}'.translate(_TERMINAL_CONTROLS), flush=True)
-                        try:
-                            query = urlencode({'handoff_reply_id': result['message_id']})
-                            receipt = call_api(f'/runtime/tasks/{number}/detach?{query}', method='POST')
-                            if receipt.get('receipt_saved') is False:
-                                print_error(f'交办回执未保存。用 /tasks {number} 查看任务。')
-                        except (*_LOOKUP_ERRORS, HTTPError):
-                            print_error(f'后台回执未确认。用 /tasks {number} 查看任务。')
+                        call_api(f'/runtime/tasks/{number}/detach', method='POST')
                         continue
                     if handoff is not None and daily_queue:
                         detached_inputs[task_id] = (draft, daily_queue, True)

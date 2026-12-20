@@ -93,8 +93,6 @@ def format_chat_activity(task=None, *, elapsed=None, background_count=0):
         fields.append('等待联网授权')
     elif task.get('pending_initial_authorization'):
         fields.append('等待授权')
-    elif task.get('interrupted_web_resume_available'):
-        fields.append('网页读取已中断')
     elif task.get('pending_write_approval') or task.get('pending_confirmation'):
         fields.append('等待确认')
     elif elapsed is not None:
@@ -106,8 +104,6 @@ def format_chat_activity(task=None, *, elapsed=None, background_count=0):
 
 
 def _chat_phase(task, *, responding=False):
-    if task.get('interrupted_web_resume_available'):
-        return '已中断'
     status = task.get('status')
     return {'running': '生成中' if responding else '处理中', 'completed': '已完成',
             'interrupted': '已中断', 'paused': '已暂停', 'cancelled': '已取消',
@@ -120,9 +116,9 @@ def format_chat_status(task, model_alias=None, *, responding=False):
     task = task or {}
     usage = task.get('usage') or {}
     token = usage.get('reported_tokens')
-    daily = task.get('status') == 'main_reply'
+    main = task.get('status') == 'main_reply'
     selection = task.get('model_selection') or {}
-    token_status = '未知' if daily else '—'
+    token_status = '未知' if main else '—'
     if token is not None:
         token_status = f'{token:,}'
     if token is not None and usage.get('token_status') == 'partial':
@@ -166,7 +162,7 @@ def format_chat_footer(task):
     task = task or {}
     usage = task.get('usage') or {}
     fields = []
-    if task.get('interrupted_web_resume_available') or task.get('status') not in (None, 'running', 'completed', 'main_reply'):
+    if task.get('status') not in (None, 'running', 'completed', 'main_reply'):
         fields.append(_chat_phase(task))
     if (tokens := usage.get('reported_tokens')) is not None:
         suffix = '（部分）' if usage.get('token_status') == 'partial' else ''
@@ -198,7 +194,7 @@ def runtime_status_fields(task):
     if usage.get('model_turn_limit') is not None:
         model = (f"模型回合：{usage['model_turns']}/{usage['model_turn_limit']}"
                  f"（剩余{usage['model_turns_remaining']}）")
-    phase = '已中断' if task.get('interrupted_web_resume_available') else _value(task.get('status'))
+    phase = _value(task.get('status'))
     fields = [
         f"任务#{_value(task.get('id'))}",
         f"状态：{phase}",
@@ -233,9 +229,7 @@ def runtime_status_fields(task):
         fields.insert(5, f"工具提议：{usage['tool_proposals']}/{usage['tool_proposal_limit']}"
                          f"（剩余{usage['tool_proposals_remaining']}）")
     pending = task.get('pending_confirmation')
-    if task.get('interrupted_web_resume_available'):
-        fields.append('网页读取已中断，可输入「继续」')
-    elif pending is not None:
+    if pending is not None:
         fields.append(f"待确认：{pending.get('tool', '未知')}（调用{pending.get('call_id', '未知')}）")
     if task.get('recovery_required'):
         fields.append(task.get('recovery_block_message') or '等待接管')

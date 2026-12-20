@@ -128,7 +128,14 @@ def runtime_harness_prompt(trigger, history=(), *, sources=(), patch_targets=())
             f'前轮结构化错误：{json.dumps(list(history), ensure_ascii=False)}')
 
 
-async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, source_files=()):
+async def run_review_job(job, runner, store, inbox, replay, checks, authorize, model_id, *args, **options):
+    async def run(repair_id, attempt, stage, prompt):
+        return await execute_agent(store, runner, prompt, kind='repair', owner=repair_id,
+                                   attempt=attempt, model=model_id, stage=stage, authorize=authorize)
+    return await job(store, inbox, replay, checks, run, authorize, model_id, *args, **options)
+
+
+async def propose_runtime_harness_repair(store, repair_id, runner, model, authorize, *, source_files=()):
     """Generate an unapplied plan, preserving each round before dispatch."""
     repair = store.get_repair(repair_id)
     if repair['kind'] != 'runtime_harness':
@@ -156,7 +163,8 @@ async def propose_runtime_harness_repair(store, repair_id, run, authorize, *, so
             diagnosis = None
             try:
                 prompt = runtime_harness_prompt(trigger, history, sources=sources, patch_targets=patch_targets)
-                raw = await run(attempt, prompt)
+                raw = await execute_agent(store, runner, prompt, kind='repair', owner=repair_id, attempt=attempt,
+                                          model=model, stage='Harness proposal', authorize=authorize)
                 authorize()
                 store.check_runtime_repair_origin(trigger)
                 if sources != runtime_repair_sources(source_files):

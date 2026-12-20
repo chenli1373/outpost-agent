@@ -29,7 +29,10 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       type: 'object',
       properties: {
         operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'handoff'] },
-        target: { type: 'string', maxLength: 4096, description: '用户本轮明确指向的工作名称、编号或“当前工作”；无法确定时留空。' },
+        target: { type: 'string', maxLength: 4096, description: '精确编号用 #数字，或仅填工作名称的连续片段。指代、时间和状态用筛选字段，其他情况留空。' },
+        scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '全部、当前、上一个焦点或最近更新。没有明确指向时使用 all。' },
+        state: { type: 'string', enum: ['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'], description: '用户明确要求的状态。active 表示未结束。' },
+        days_ago: { type: 'integer', minimum: 0, maximum: 36500, description: '按本地更新日期筛选，今天为 0，昨天为 1。没有时间约束则省略。' },
       },
       required: ['operation', 'target'], additionalProperties: false,
     },
@@ -38,6 +41,17 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     promptSnippet: '仅在用户查看或管理已有工作时使用',
     async execute(_id, args) {
       return { content: [{ type: 'text', text: '已将工作进展请求交给 Outpost 核对。' }], details: { action: 'manage_work', ...args }, terminate: true };
+    },
+  });
+  const controls = JSON.parse(process.env.PERSONAL_AI_CLIENT_CONTROLS ?? '{}');
+  if (Object.keys(controls).length) pi.registerTool({
+    name: 'client_control', label: '本机控制', exposure: 'model-only', defaultActive: true,
+    description: '仅当用户明确请求以下本机操作时选择。仅返回提案，不执行、不代表授权。说明、否定和讨论不调用。' + JSON.stringify(controls),
+    parameters: {type: 'object', properties: {target: {type: 'string', enum: Object.keys(controls)},
+                 reference: {type: 'integer', minimum: 1, description: '仅办理具体文件申请时填写用户本轮明确指定的编号，不确定时只查看列表。'}},
+                 required: ['target'], additionalProperties: false},
+    async execute(_id, args) {
+      return {content: [{type: 'text', text: '已交给本机核对。'}], details: {action: 'client_control', ...args}, terminate: true};
     },
   });
 }

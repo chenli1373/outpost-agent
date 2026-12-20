@@ -27,10 +27,11 @@ from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPAR
                                runtime_skill_reference_prompt, runtime_skill_resources_prompt)
 from ..domain.calls import (PI_LOCAL_FAILURE_REASONS, TRANSIENT_PROVIDER_ERRORS, ModelAdapter, ToolGateway,
                             is_non_patchable_runtime_reason)
-from ..domain.session import FILE_REFERENCE_HEADER, ImageAttachment, Message, directory_reference_preview
+from ..domain.session import FILE_REFERENCE_HEADER, Message, directory_reference_preview
 from ..persistence.database import StateConflict
 from ..runtime.context import ContextLimit, compact_messages, runtime_context_bytes
-from ..runtime.engine import AgentLoop, RunResult
+from ..runtime.engine import RunResult
+from .agent_execution import AgentExecutionService
 from ..rsi.diagnosis import delivery_issue, decision as improvement_decision
 from ..runtime.context.compactor import EXCERPT_PREFIX
 from ..runtime.context.summary import summary_request
@@ -1191,8 +1192,8 @@ class RuntimeService:
                     adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
             if isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 self._steering_adapters[task_id] = adapter
-            loop = AgentLoop(
-                adapter, self.runtime, registry=management_registry,
+            result = await AgentExecutionService.run_session(
+                adapter, self.runtime, task_id, session_id, registry=management_registry,
                 gateway=gateway,
                 policy=policy,
                 permission=self._permissions.get(task_id),
@@ -1209,7 +1210,6 @@ class RuntimeService:
                 cancellation_outcome=self._cancellation_outcome,
                 unfinished_text=partial(self._unfinished_text, task_id) if task['mode'] == 'interactive' else None,
             )
-            result = await loop.run(task_id, session_id, append_prompt=False)
         except asyncio.CancelledError:
             if task_id in self._suspending:
                 raise
@@ -1369,34 +1369,26 @@ class RuntimeService:
         root = self.project_archive_root.resolve()
         archived = self.runtime.project_archives(task_id)
         items = self.runtime.artifacts(task_id)
-        destination = None
-        if self.inbox_archive is not None:
-            task = self.runtime.task(task_id)
-            created = datetime.fromisoformat(task['created_at']).astimezone()
+        task = self.runtime.task(task_id)
+        created = datetime.fromisoformat(task['created_at']).astimezone()
 
-            def component(value, fallback):
-                safe = ''.join(char if char.isprintable() and char not in '/\\' else ' ' for char in value)
-                return ' '.join(safe.split()).strip(' .')[:48] or fallback
+        def component(value, fallback):
+            safe = ''.join(char if char.isprintable() and char not in '/\\' else ' ' for char in value)
+            return ' '.join(safe.split()).strip(' .')[:48] or fallback
 
-            folder = (root / 'projects' / component(Path(directory).name, '项目')) if directory else root / 'tasks'
-            first_file = next((item for item in items if item['kind'] == 'runtime_file'), None)
-            filename = self.runtime.read_artifact(task_id, first_file['id'])['path'] if first_file else None
-            title = component(delivery_title(task.get('session_name'), task['goal'], filename), '任务')
-            base = folder / created.strftime('%Y') / created.strftime('%m') / f'{created:%d}-{title}'
-            if base.parent.resolve() != base.parent:
-                self.runtime.event(task_id, None, 'project_archive_failed', {'error': '归档目录不得重定向'})
-                return
-            try:
-                destination = self.runtime.delivery_directory(task_id, base, project=directory)
-            except OSError as error:
-                self.runtime.event(task_id, None, 'project_archive_failed', {'error': str(error)})
-                return
-        legacy = destination is None
-        if legacy:
-            if not directory:
-                return
-            digest = sha256(directory.encode()).hexdigest()
-            destination = root / 'projects' / digest / str(task_id)
+        folder = (root / 'projects' / component(Path(directory).name, '项目')) if directory else root / 'tasks'
+        first_file = next((item for item in items if item['kind'] == 'runtime_file'), None)
+        filename = self.runtime.read_artifact(task_id, first_file['id'])['path'] if first_file else None
+        title = component(delivery_title(task.get('session_name'), task['goal'], filename), '任务')
+        base = folder / created.strftime('%Y') / created.strftime('%m') / f'{created:%d}-{title}'
+        if base.parent.resolve() != base.parent:
+            self.runtime.event(task_id, None, 'project_archive_failed', {'error': '归档目录不得重定向'})
+            return
+        try:
+            destination = self.runtime.delivery_directory(task_id, base, project=directory)
+        except OSError as error:
+            self.runtime.event(task_id, None, 'project_archive_failed', {'error': str(error)})
+            return
         staging = self._project_delivery_directory(task_id)
         if self.runtime.project_archive_failures(task_id):
             self.runtime.event(task_id, None, 'project_archive_retried', {})
@@ -1413,7 +1405,7 @@ class RuntimeService:
                 if destination.resolve() != destination:
                     raise ValueError('归档路径不得重定向')
                 artifact = self.runtime.read_artifact(task_id, item['id'])
-                if not legacy and item['kind'] == 'runtime_file' and Path(artifact['path']).is_relative_to(staging):
+                if item['kind'] == 'runtime_file' and Path(artifact['path']).is_relative_to(staging):
                     output = destination / Path(artifact['path']).relative_to(staging)
                     if output in blocked_paths:
                         raise DeliveryConflict('同一产物的较早版本仍待保存')
@@ -1439,7 +1431,7 @@ class RuntimeService:
                                 raise
                 else:
                     office = False
-                    if not legacy and item['kind'] == 'runtime_script_bundle':
+                    if item['kind'] == 'runtime_script_bundle':
                         environment = self.runtime.script_execution_environment(task_id, artifact['tool_record_id'])
                         office = bool(environment and environment.get('office_image'))
                     output = export_runtime_artifact(artifact, destination, office=office)
@@ -2598,8 +2590,8 @@ class RuntimeService:
                 bind = getattr(adapter, 'bind_runtime', None)
                 if bind is not None:
                     bind(task_id=task_id, session_id=session_id, runtime=self.runtime)
-                loop = AgentLoop(adapter, self.runtime, hooks=self.hooks)
-                projected, result, compact_summary = await loop.summarize_context(
+                projected, result, compact_summary = await AgentExecutionService.compact(
+                    adapter, self.runtime, self.hooks,
                     task_id, session_id, last_turn + 1, through, current, {}, summary_request_with_hook,
                 )
                 if result['summary_status'] != 'completed':
@@ -2694,10 +2686,6 @@ class RuntimeService:
         task['write_previews'] = self.runtime.edit_previews(task_id, tool='write')
         task['pending_confirmation'] = (self.runtime.pending_confirmation(task_id)
                                         if task['status'] == 'awaiting_user' else None)
-        pending = task['pending_confirmation']
-        if pending and task['mode'] == 'interactive':
-            task['interrupted_web_resume_available'] = self.runtime.interrupted_web_resume_available(
-                task_id, pending['session_id'])
         if task['status'] == 'context_limit' and task['mode'] == 'interactive':
             session = self.runtime.latest_session(task_id)
             task['context_compaction_available'] = (
