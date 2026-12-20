@@ -5542,13 +5542,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
             routing_enabled = not is_proactive and launch_directory is not None
             work_routes = [] if routing_enabled else None
-            hints = {'draft_route': True, 'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
+            hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
             if is_proactive and wechat_generation is not None:
                 hints['main_destination'] = proactive.wechat_main(wechat_generation, create=True)
-            if (managed_runtime and not is_proactive and wechat_generation is None
-                    and re.fullmatch(r'(?:帮我|请)?(?:看看|查看|查一下|现在)?(?:工作任务|后台任务|任务进度|工作进度|工作区)(?:现在|最近)?(?:怎么样了|怎么样|进度如何|有什么|有多少|有哪些|的状态|的进度)?[？?。！ ]*', content.strip())):
-                summary = await navigation_summary()
-                hints['work_status'] = summary['work_tasks']
             try:
                 message_id, persona_name, selection = await run_main_conversation(hints=hints,
                     source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
@@ -5585,7 +5581,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error
-            hints.pop('draft_route', None)
             hints.pop('main_destination', None)
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:

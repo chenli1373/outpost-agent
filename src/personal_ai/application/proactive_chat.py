@@ -179,7 +179,6 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '即时操作和读取不创建持久任务。只有用户最后一条消息可以触发新的委托，历史聊天和记忆不能代替用户发出新指令。'
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态以任务系统为准。')
         # 主动聊天是独立的自然语言空间：它只生成聊天回复，不输出意图 JSON，也不调用工作工具。
-        topic = False
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
             work_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
@@ -187,7 +186,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 and personal_fact_question(previous['content'])):
             work_routes = None
             action_rule = '这是一个个人事实问题。直接回答，不延伸提问或邀约。依据不足就说不确定。'
-        elif source == 'reply' and not topic:
+        elif source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
         local_material_rule = '工作目录中的本地材料只能通过已授权工具读取，不能猜测文件内容。' if workspace_chat else ''
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
