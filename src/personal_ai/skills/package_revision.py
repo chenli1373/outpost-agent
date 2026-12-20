@@ -1135,7 +1135,8 @@ class PackageCandidates:
                 _, inputs, _ = self._baseline(db, number)
             conditions = inputs.get('replay_conditions')
             if conditions is None:
-                return {'state': 'legacy', 'reason': None}
+                return {'state': 'blocked', 'reason': 'missing_replay_conditions',
+                        'notice': '缺少冻结对照条件，请从原任务重新建立修订。'}
             scope = conditions['tool_scope']
             if conditions.get('model_skill_catalog'):
                 if set(scope['capabilities']) - {'document.read'}:

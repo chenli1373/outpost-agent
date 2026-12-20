@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS, NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
 from ..rsi.diagnosis import decision, require_revision
-from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS, VALIDATION_RULES_CHANGED, SKILL_FAILURE_ROUTES, INCOMPATIBLE_VALIDATION_GROUP
+from ..domain.skill_repair import SKILL_REPAIR_MAX_ROUNDS, VALIDATION_RULES_CHANGED, SKILL_FAILURE_ROUTES
 from ..domain.usage import aggregate_token_usage
 from ..persistence.database import StateConflict
 from . import identity
@@ -301,18 +301,10 @@ class AutoRevisions:
         return checkpoint.get('validation_limit_override',
                               checkpoint.get('previous_planned_calls', 0) + 3 + 2 * len(checkpoint.get('validation_cases', ())))
 
-    @staticmethod
-    def _legacy_plan_group_error(job):
-        checkpoint = job['checkpoint']
-        return (job['status'] == 'waiting' and job['diagnostic'] == INCOMPATIBLE_VALIDATION_GROUP
-                and checkpoint.get('stage') == 'Skill validation plan'
-                and checkpoint.get('clarification_required')
-                and 'validation_plan' not in checkpoint and 'candidate' not in checkpoint)
-
     def model_retry_budget(self, db, job):
         diagnostic = job['diagnostic'] or ''
         if job['status'] == 'waiting' and (
-                self._legacy_plan_group_error(job) or diagnostic in TRANSIENT_PROVIDER_ERRORS
+                diagnostic in TRANSIENT_PROVIDER_ERRORS
                 or diagnostic in ('ContextLimit', VALIDATION_RULES_CHANGED, 'output_limit', 'timeout', 'provider_authentication',
                                   'provider_quota_exhausted', 'service_interrupted',
                                   'authorization_required_after_restore',
@@ -358,8 +350,7 @@ class AutoRevisions:
                     raise StateConflict('原修订或当日额度不足，不能启动补核查')
             if job['diagnostic'] == PARENT_CHANGED:
                 raise StateConflict(PARENT_CHANGED)
-            legacy_plan_error = self._legacy_plan_group_error(job)
-            if job['checkpoint'].get('clarification_required') and not legacy_plan_error:
+            if job['checkpoint'].get('clarification_required'):
                 raise StateConflict('请先提交澄清后的长期反馈，再重新验证')
             if self.missing_sample_evidence(job):
                 raise StateConflict(f'{job["diagnostic"]} 请补齐证据并重新提交验收材料。')
@@ -388,17 +379,6 @@ class AutoRevisions:
             if validate_model is not None:
                 for selection in job['model_plan'].get('roles', {}).values():
                     validate_model(selection)
-            if legacy_plan_error:
-                checkpoint = dict(job['checkpoint'])
-                checkpoint['decision_history'] = [*checkpoint.get('decision_history', []), {
-                    'reason': 'plan_protocol_reclassification', 'status': job['status'],
-                    'diagnostic': job['diagnostic'], 'generation': job['generation'],
-                    'failure_kind': checkpoint.get('failure_kind'),
-                }]
-                checkpoint.pop('clarification_required', None)
-                checkpoint.update(failure_kind='protocol', plan_error=INCOMPATIBLE_VALIDATION_GROUP)
-                db.execute('UPDATE skill_auto_revisions SET checkpoint=? WHERE id=?',
-                           (json.dumps(checkpoint, ensure_ascii=False), number))
             if recheck:
                 checkpoint = dict(job['checkpoint'])
                 history = list(checkpoint.get('decision_history', ()))

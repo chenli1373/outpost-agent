@@ -237,29 +237,15 @@ class SkillLibrary:
             return ':'.join((source['repository'], source['path'], source['name']))
         return source['install_path']
 
-    @staticmethod
-    def _legacy_github_identity(db, package, source):
-        if source['kind'] != 'github' or not source.get('install_path'):
-            return None
-        rows = db.execute("""SELECT DISTINCT l.* FROM skill_library l
-            JOIN skill_installations i ON i.skill_id=l.id
-            JOIN skill_install_sources a ON a.version=i.version
-            WHERE l.category='external' AND l.source_kind='github' AND i.digest=?
-              AND json_extract(a.source,'$.install_path') IS NULL
-              AND lower(json_extract(a.source,'$.repository'))=? AND json_extract(a.source,'$.path')=?""",
-            (package.digest, source['repository'], source['path'])).fetchall()
-        return rows[0] if len(rows) == 1 else None
-
     def _register_shared(self, package, source, alias=None):
         locator = self._shared_locator(source)
         name = source['name']
         with self.store.session() as db:
             matches = db.execute('SELECT alias,source_kind,source_locator FROM skill_library').fetchall()
-            legacy = self._legacy_github_identity(db, package, source)
         identity = next((row for row in matches if (row['source_kind'], row['source_locator'])
                          == (source['kind'], locator)), None)
         occupied = {row['alias'] for row in matches} | {'skill-installer', 'find-skills'}
-        if alias is None and identity is None and legacy is None:
+        if alias is None and identity is None:
             preferred = source.get('alias') or name
             if isinstance(preferred, str) and preferred not in occupied and _SKILL_ALIAS.fullmatch(preferred):
                 alias = preferred
@@ -278,18 +264,6 @@ class SkillLibrary:
         if directory is None or not directory.root.exists():
             return {}
         with directory.locked():
-            with self.store.session() as db:
-                rows = db.execute("""SELECT DISTINCT i.digest,a.source FROM skill_install_sources a
-                    JOIN skill_installations i ON i.version=a.version JOIN skill_library l ON l.id=i.skill_id
-                    WHERE l.category='external' AND l.removed_at IS NULL
-                      AND json_extract(a.source,'$.kind')='github'
-                      AND json_extract(a.source,'$.install_path') IS NULL""").fetchall()
-            previous_sources = {}
-            for row in rows:
-                source = json.loads(row['source'])
-                previous_sources.setdefault(row['digest'], {})[source.get('repository'), source.get('path')] = source
-            directory.migrate_flat(self._register_shared,
-                                   {digest: list(sources.values()) for digest, sources in previous_sources.items()})
             current = {}
             for _, package, source in directory.entries():
                 key = source['kind'], self._shared_locator(source)
@@ -1609,9 +1583,6 @@ class SkillLibrary:
             db.execute('BEGIN IMMEDIATE')
             identity = db.execute('SELECT * FROM skill_library WHERE source_kind=? AND source_locator=?',
                                   (source['kind'], locator)).fetchone()
-            adopted = identity is None and (identity := self._legacy_github_identity(db, package, source)) is not None
-            if adopted:
-                db.execute('UPDATE skill_library SET source_locator=? WHERE id=?', (locator, identity['id']))
             if identity:
                 if identity['removed_at'] is not None:
                     raise StateConflict('该来源已卸载；请显式恢复历史身份后再安装，不自动恢复')
@@ -1633,9 +1604,6 @@ class SkillLibrary:
                     ORDER BY (r.version IS NOT NULL) DESC, i.rowid DESC LIMIT 1""",
                     (skill_id, package.digest, rules and rules[2], rules and rules[2], rules and rules[0])).fetchone()
                 if existing:
-                    if adopted:
-                        db.execute('UPDATE skill_installations SET source=? WHERE version=?',
-                                   (json.dumps(source, ensure_ascii=False), existing['version']))
                     if rules is not None:
                         self._freeze_acceptance_rules(db, existing['version'], existing['status'], rules)
                     db.execute('INSERT OR IGNORE INTO skill_install_sources(version,source) VALUES (?,?)',

@@ -16,7 +16,7 @@ def bind_source(skills, entry, spec):
     if spec.get('skill'):
         try:
             document = skills.check(spec['skill'])
-            profile = declaration(document)
+            profile = declaration(document, sources={entry.key: entry})
         except ValueError as error:
             raise StateConflict(str(error)) from error
         if profile:

@@ -248,15 +248,8 @@ class Evaluations:
                 previous = self.read(db, retry_of)
                 previous_payload = json.loads(previous['payload'])
                 previous_request = json.loads(previous['request'])
-                matching_request = {key: value for key, value in request.items()
-                                    if key in previous_request or key not in ('preflight', 'case_digests')}
-                if previous_request != matching_request or previous_payload.get('continued_by'):
+                if previous_request != request or previous_payload.get('continued_by'):
                     raise StateConflict('原评测请求已变化或已经续跑')
-                if 'case_digests' in request and 'case_digests' not in previous_request:
-                    completed_digests = [sha256(case['packet'].encode()).hexdigest()
-                                         for case in previous_payload.get('cases', ())]
-                    if completed_digests != request['case_digests'][:len(completed_digests)]:
-                        raise StateConflict('旧评测已完成的案例与当前材料不一致')
                 if previous['status'] == 'budget_paused' and previous_payload.get('budget_pause', {}).get('reason') == 'dispatch_budget_exhausted' and not extra_calls:
                     raise StateConflict('请先为本次评测明确追加模型派发额度')
                 if extra_calls and previous['status'] != 'budget_paused':
@@ -267,7 +260,11 @@ class Evaluations:
                     if key in previous_payload:
                         payload[key] = previous_payload[key]
                 if observation_batch is not None or request.get('versions'):
-                    self.adopt_legacy_dispatches(db, retry_of, payload['budget_origin'])
+                    if db.execute("""SELECT 1 FROM model_calls WHERE kind='evaluation' AND
+                            ((owner=? AND budget_owner IS NULL) OR (budget_owner=? AND
+                            (budget_bucket IS NULL OR budget_bucket NOT IN ('baseline','candidate','preflight','package')))) LIMIT 1""",
+                            (retry_of, payload['budget_origin'])).fetchone():
+                        raise StateConflict('评测派发缺少有效预算归属，不能续跑')
                     checkpoints = payload.setdefault('_checkpoint', {})
                     for index, case in enumerate(payload.get('cases', ())):
                         checkpoints.setdefault(str(index), {'reverse': case['mapping']['a'] == 'candidate', 'arms': {
@@ -292,32 +289,6 @@ class Evaluations:
             if on_submit is not None:
                 on_submit(db, evaluation_id)
             return evaluation_id
-
-    @staticmethod
-    def adopt_legacy_dispatches(db, previous_id, budget_origin):
-        rows = db.execute("""WITH RECURSIVE prior(id,payload) AS (
-            SELECT id,payload FROM evaluations WHERE id=?
-            UNION ALL SELECT e.id,e.payload FROM evaluations e JOIN prior p
-                ON e.id=json_extract(p.payload,'$.resumed_from'))
-            SELECT c.id,c.attempt,c.arm,p.payload FROM prior p JOIN model_calls c
-                ON c.kind='evaluation' AND c.owner=p.id WHERE c.budget_owner IS NULL""", (previous_id,)).fetchall()
-        for row in rows:
-            index = row['attempt'] - 1
-            label = row['arm']
-            if label == 'preflight':
-                bucket = label
-            else:
-                payload = json.loads(row['payload'])
-                cases = payload.get('cases', ())
-                if 0 <= index < len(cases):
-                    bucket = cases[index]['mapping'][label]
-                elif checkpoint := payload.get('_checkpoint', {}).get(str(index)):
-                    bucket = 'candidate' if (label == 'a') == checkpoint['reverse'] else 'baseline'
-                else:
-                    # Older records sometimes lack the random A/B assignment. Charge both arms.
-                    bucket = 'legacy_unmapped'
-            db.execute('UPDATE model_calls SET budget_owner=?,budget_bucket=? WHERE id=?',
-                       (budget_origin, bucket, row['id']))
 
     def waiting(self):
         with self.store.session() as db:

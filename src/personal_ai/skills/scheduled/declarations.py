@@ -7,7 +7,7 @@ def normalized(text):
     return ''.join(unicodedata.normalize('NFKC', text).casefold().split())
 
 
-def declaration(document):
+def declaration(document, *, sources=None):
     if document['category'] != 'personal':
         return None
     raw = document['metadata'].get('schedule')
@@ -21,8 +21,9 @@ def declaration(document):
     sections = raw.get('sections', {})
     def label(value):
         return isinstance(value, str) and re.fullmatch(r'[\w\- ·（）()]{1,64}', value) and value.strip()
-    from .catalog import SOURCES
-    if not label(title) or source is not None and (not isinstance(source, str) or source not in SOURCES):
+    if sources is None:
+        from .catalog import SOURCES as sources
+    if not label(title) or source is not None and (not isinstance(source, str) or source not in sources):
         raise ValueError('请检查技能名称和所需资料类型')
     if not isinstance(phrases, list) or not phrases or len(phrases) > 32 or not all(label(v) and len(normalized(v)) >= 3 for v in phrases):
         raise ValueError('请用简短的自然语言描述技能用途')
@@ -41,7 +42,7 @@ def declaration(document):
             raise ValueError('精选模式至少需要一个设有最低篇数的栏目')
         profile['selection'] = 'curated'
     if 'unit' in raw:
-        if not source or not SOURCES[source].collector or not label(raw['unit']):
+        if not source or not sources[source].collector or not label(raw['unit']):
             raise ValueError('请检查采集指标的单位')
         profile['unit'] = raw['unit']
     return profile

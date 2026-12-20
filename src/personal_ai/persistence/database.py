@@ -1571,13 +1571,11 @@ class Store:
             evidence_keys = sorted((key, sha256(row['feedback'].encode()).hexdigest())
                                    for key, row in zip(material_keys, tickets))
             signature = sha256(json.dumps([explicit_change, evidence_keys], ensure_ascii=False).encode()).hexdigest()
-            legacy_signature = sha256(json.dumps([explicit_change, sorted((r['digest'], r['feedback']) for r in tickets)],
-                                                 ensure_ascii=False).encode()).hexdigest()
             for prior in db.execute("""SELECT json_extract(f.evaluation_plan,'$.correction_digest') AS digest,
                        f.observation_snapshot FROM skill_observation_trials f JOIN skill_observation_batches b ON b.id=f.batch_id
                 WHERE b.scope=? AND b.project_key='' AND json_extract(f.evaluation_plan,'$.correction_digest') IS NOT NULL
                 AND json_extract(f.trial,'$.explicit_change') IS ?""", (str(scope), explicit_change)):
-                if prior['digest'] in (signature, legacy_signature):
+                if prior['digest'] == signature:
                     raise StateConflict('这批纠正证据已经处理过')
                 snapshot = json.loads(prior['observation_snapshot'])
                 if (len(snapshot) == len(evidence_keys) and all(item.get('feedback_digest') for item in snapshot)
@@ -1974,8 +1972,8 @@ class Store:
                               (owner,)).fetchone()[0]
         else:
             used = db.execute('''SELECT COUNT(*) FROM model_calls WHERE kind=? AND budget_owner=?
-                AND (budget_bucket=? OR (? IN ('baseline','candidate') AND budget_bucket='legacy_unmapped'))''',
-                              (kind, owner, bucket, bucket)).fetchone()[0]
+                AND budget_bucket=?''',
+                              (kind, owner, bucket)).fetchone()[0]
         return {'used': used, 'limit': limit + (addition['calls'] if addition else 0)}
 
     @staticmethod

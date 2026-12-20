@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
 from ..persistence.database import StateConflict
-from .github import NAME, SHA, repository_name
+from .github import NAME, repository_name
 from .loader import SkillFormatError
 from .personal_rules import AUTO, DEFAULT_RULES
 from .package import SkillPackage, read_package
@@ -339,43 +339,6 @@ class InstallDirectory:
         meta = _json(directory / 'provenance.json')
         return package, meta
 
-    def migrate_flat(self, register, previous_sources):
-        for directory in list(self.paths()):
-            if directory.parent != self.root:
-                continue
-            try:
-                package, meta = self._read(directory)
-                if not meta.get('repository'):
-                    recorded = previous_sources.get(package.digest, ())
-                    if len(recorded) != 1:
-                        continue
-                    meta = recorded[0]
-                repository = repository_name(meta['repository'])
-                path, commit = meta['path'], meta['commit']
-                name = package.document.metadata.get('name', directory.name)
-                if not SHA.fullmatch(commit) or not NAME.fullmatch(name) or not isinstance(path, str) or not path:
-                    continue
-                url = f'https://github.com/{repository}'
-                if meta.get('url', url) != url:
-                    continue
-                source = meta | {'kind': 'github', 'repository': repository, 'url': url}
-                selected = {'name': name, 'path': path}
-                repo = self._repo(source)
-                if (repo / name).exists() or (repo / name).is_symlink():
-                    continue
-                package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
-                original = self._archive(directory)
-                directory.rename(original)
-                try:
-                    scanned = _json(repo / 'repository.json').get('scanned', [])
-                    self.publish(source, [*scanned, selected] if selected not in scanned else scanned,
-                                 selected, package, register=register)
-                except Exception:
-                    original.rename(directory)
-                    raise
-            except (OSError, KeyError, TypeError, AttributeError, SkillFormatError, StateConflict):
-                continue
-
     def entries(self):
         for directory in self.paths():
             relative = directory.relative_to(self.root).as_posix()
@@ -391,7 +354,7 @@ class InstallDirectory:
                     if meta.get('content_sha256') != package.digest:
                         continue
                     meta = meta | {'install_path': relative}
-                elif directory.parent == self.root:
+                elif directory.parent == self.root and not meta.get('repository'):
                     name = package.document.metadata.get('name', directory.name)
                     if not isinstance(name, str) or not NAME.fullmatch(name):
                         continue
