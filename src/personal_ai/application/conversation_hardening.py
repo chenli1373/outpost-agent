@@ -111,7 +111,15 @@ class ConversationRequest:
     attachments: tuple[Any, ...] = ()
     transcription: str | None = None
     previous_context: Any = None
+    visible_tasks: tuple[Any, ...] = ()
+    pending_confirmation: Any = None
+    pending_question: Any = None
+    model_capabilities: Any = None
     received_at: str = ''
+
+    def __post_init__(self):
+        if self.entry not in {'cli', 'desktop', 'wechat_text', 'wechat_voice', 'background'}:
+            raise ValueError('invalid conversation entry')
 
     def dump(self) -> dict[str, Any]:
         result = asdict(self)
@@ -144,6 +152,10 @@ class ConversationRequest:
             'attachments': materials,
             'transcription': self.transcription,
             'previous_context': self.previous_context,
+            'visible_tasks': list(self.visible_tasks),
+            'pending_confirmation': self.pending_confirmation,
+            'pending_question': self.pending_question,
+            'model_capabilities': self.model_capabilities,
             'received_at': self.received_at,
         }
 
@@ -156,9 +168,12 @@ class ConversationRequest:
 
 def make_request(*, request_id: str | None, entry: str, target: ConversationTarget,
                  text: str, attachments: tuple[Any, ...] = (), quoted_content: Any = None,
-                 transcription: str | None = None, previous_context: Any = None) -> ConversationRequest:
+                 transcription: str | None = None, previous_context: Any = None,
+                 visible_tasks: tuple[Any, ...] = (), pending_confirmation: Any = None,
+                 pending_question: Any = None, model_capabilities: Any = None) -> ConversationRequest:
     return ConversationRequest(normalize_request_id(request_id), entry, target, text, quoted_content,
-                               attachments, transcription, previous_context,
+                               attachments, transcription, previous_context, visible_tasks,
+                               pending_confirmation, pending_question, model_capabilities,
                                datetime.now(timezone.utc).isoformat())
 
 
