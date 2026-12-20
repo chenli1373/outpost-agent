@@ -857,7 +857,7 @@ class Composer:
         self.recent = self.recent[-3:] + [(speaker, navigation.clean(text[:500]))]
 
     def message(self, speaker, text, *, markdown=False, image_count=0):
-        console, code, (_, background) = self.transcript_console(self.size().columns)
+        console, code, (background, _) = self.transcript_console(self.size().columns)
         self.remember_line('Outpost' if markdown else '你', text)
         if markdown:
             self.markdown(console, code, text)
@@ -872,16 +872,15 @@ class Composer:
                 content.append(' ')
             content.append(text)
             lines = content.wrap(console, options.max_width)
+            console.print(Text(' ' * console.width, style=background), crop=False)
             for index, line in enumerate(lines):
-                prompt = Text('› ' if index == 0 else '  ')
+                prompt = Text('› ' if index == 0 else '  ', style=background)
                 if index == 0:
                     prompt.stylize('bold', 0, 2)
                 prompt.append_text(line)
-                # 背景只包住消息内容，不再用整行填充终端宽度。
-                # 整行填充会让历史消息看起来像渲染成了大块灰色条，并且在宽窗口中
-                # 挤压右侧正文的视觉层级。
-                prompt.stylize(background)
-                console.print(prompt, crop=False, no_wrap=True)
+                prompt.pad_right(console.width - prompt.cell_len)
+                console.print(prompt, crop=False)
+            console.print(Text(' ' * console.width, style=background), crop=False)
         console.print()
 
     @staticmethod
