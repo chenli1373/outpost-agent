@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 import re
 
-from .intent import parse as parse_intent
+from .constraints import extract as extract_constraints
 
 
 _ACTION = re.compile(r'总结下|总结|概括|归纳|提重点|划重点|提个要点|整理|提炼|提取|分析|汇总|合并|翻译|对比|比较|比对|比一比|比一下|看看.{0,6}差别|核对|转换|生成|写成|导出|找出.{0,8}(?:问题|风险)|按.{0,12}(?:任务单|要求|步骤|说明).*做')
@@ -45,9 +45,9 @@ def action(text):
         return 'history'
     if re.search(r'总结好了吗|总结了吗|处理完了吗|处理了吗|处理过吗|结果(?:在哪|呢|怎么样)|处理结果|历史记录|做过什么|还在吗|还没处理|放哪了|生成的.{0,10}在哪', text):
         return 'history'
-    interpreted = parse_intent(text)
+    interpreted = extract_constraints(text)
     if interpreted.prohibitions or interpreted.output_exclusions:
-        return interpreted.action
+        return 'show'
     return 'work' if _ACTION.search(text) else 'show'
 
 

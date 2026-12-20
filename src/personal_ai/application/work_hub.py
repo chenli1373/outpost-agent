@@ -4,8 +4,6 @@ import re
 
 from datetime import datetime, timedelta
 
-from .intent import parse
-
 
 ACTIONS = {
     'pause': ('暂停', {'running', 'pending'}),
@@ -27,8 +25,7 @@ def project_name(text):
 
 
 def classify(text):
-    shared = parse(text)
-    if re.search('先别|不想|别再|暂不|假如|如果|要不要|怎么做|如何|只讨论|是否应该|(?:不|别|不要|不用|先不)(?:再)?(?:创建|新建|继续|取消|暂停|执行|恢复|开始|重试|批准)', text) or shared.action == 'hold':
+    if re.search('先别|不想|别再|暂不|假如|如果|要不要|怎么做|如何|只讨论|是否应该|(?:不|别|不要|不用|先不)(?:再)?(?:创建|新建|继续|取消|暂停|执行|恢复|开始|重试|批准)', text):
         return 'discuss'
     if re.search('暂时搁置|先搁置|先放一放|先放一下|先放下', text):
         return 'pause'
@@ -44,7 +41,7 @@ def classify(text):
         return 'summarize'
     if re.search('交接|交过来', text):
         return 'handoff'
-    if re.search('进展|搁置|做到哪|上次做到|还有什么没|未完成|什么任务|哪些工作|有哪些|什么工作|当前工作|工作状态|进度|查看|看看|在哪|怎么样|到哪|完成了吗|产物|交付|来源|哪些任务|做完了没|结果|状态|有什么|怎么办', text) or shared.action == 'history':
+    if re.search('进展|搁置|做到哪|上次做到|还有什么没|未完成|什么任务|哪些工作|有哪些|什么工作|当前工作|工作状态|进度|查看|看看|在哪|怎么样|到哪|完成了吗|产物|交付|来源|哪些任务|做完了没|结果|状态|有什么|怎么办', text):
         return 'inspect'
     for intent, words in [('pause', '暂停|先停|停一下'), ('cancel', '取消|停止这项'),
                           ('retry', '重试|再试一次'),
@@ -52,7 +49,7 @@ def classify(text):
                           ('create', '创建|新建|开始做|帮我做|请做|整理|写一份|开发|生成|起草|制作')]:
         if re.search(words, text):
             return intent
-    return 'create' if shared.action == 'work' else 'route'
+    return 'create' if re.search('创建|新建|开始做|帮我做|请做|整理|写一份|开发|生成|起草|制作', text) else 'route'
 
 
 def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
