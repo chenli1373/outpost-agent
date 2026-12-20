@@ -409,9 +409,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # A work-shaped read/one-shot request is executed here, before accepting
         # the model's prose as the answer. Persistent work remains behind the
         # handoff boundary below; normal conversation never enters this path.
+        read_only_actions = {'inspect', 'status', 'query', 'summarize'}
         if (decision is not None and mode is not None
                 and mode.resolved_mode == 'immediate_operation'
-                and decision.route == 'work_inspect' and latest_user is not None):
+                and semantic_intent is not None
+                and semantic_intent.action in read_only_actions
+                and latest_user is not None):
             execution_id = sha256(f"{latest_user['id']}:{semantic_intent.target if semantic_intent else ''}".encode()).hexdigest()[:24]
             execution_status, execution_detail = _read_immediate_target(
                 execution_root, semantic_intent, latest_user['content'])
