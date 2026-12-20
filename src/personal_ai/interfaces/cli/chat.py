@@ -679,6 +679,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def request_main_reply(body, endpoint='/main-conversation', *, queue):
         nonlocal draft
+        body = dict(body)
+        if body.get('prompt') and not body.get('request_id'):
+            body['request_id'] = uuid4().hex
         if not styled_chat:
             return call_api(endpoint, method='POST', body=body, timeout=90), None
         composer.reset(draft)

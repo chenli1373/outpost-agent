@@ -571,8 +571,12 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                             return self.send_error(400)
                         call('/main-conversation/session', 'PUT', change)
                         data = None
-                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', [])}
+                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []),
+                            **({'request_id': data['request_id']} if data.get('request_id') else {})}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
+                request_id = self.headers.get('X-Request-ID')
+                if request is not None and request_id and 'request_id' not in request:
+                    request['request_id'] = request_id
                 result = call('/main-conversation', 'POST', request) if request else call('/main-conversation')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}

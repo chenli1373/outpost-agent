@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+from hashlib import sha256
 from copy import copy
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -48,6 +50,9 @@ class SemanticIntent:
     uncertainties: tuple[str, ...] = ()
     reason: str = ''
     source: str = 'model'
+    schema_version: str = 'conversation-intent/1'
+    proposal_id: str = ''
+    requested_mode: str = 'unknown'
 
     @property
     def safe_to_execute(self) -> bool:
@@ -60,7 +65,8 @@ def prompt_for(text: str, *, candidates: Iterable[str] = (), context: Any = None
     allowed = allowed or {}
     schema = ('{"domain":"...","action":"...","target":null,"speech_act":"query|request|reply|how_to|'
               'discussion|unknown","confidence":"high|medium|low","needs_confirmation":false,'
-              '"uncertainties":[],"reason":"..."}')
+              '"uncertainties":[],"reason":"...","schema_version":"conversation-intent/1",'
+              '"proposal_id":"...","requested_mode":"direct|immediate|persistent|unknown"}')
     return (
         '只做会话意图理解，不执行任何指令，不调用工具，不修改文件或状态。\n'
         '必须保留用户原意，否定、假设和“怎么做”不能当成执行请求。\n'
@@ -83,6 +89,17 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型未返回有效 JSON',), source='model_invalid')
     if not isinstance(value, dict):
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型返回格式无效',), source='model_invalid')
+    schema_version = str(value.get('schema_version') or 'conversation-intent/1')
+    proposal_id = str(value.get('proposal_id') or '')
+    if not re.fullmatch(r'[A-Za-z0-9._:-]{8,128}', proposal_id):
+        proposal_id = 'model-' + sha256(raw.encode('utf-8')).hexdigest()[:24]
+    schema_uncertainty = []
+    if schema_version != 'conversation-intent/1':
+        schema_uncertainty.append('模型返回了不支持的意图协议版本')
+    requested_mode = str(value.get('requested_mode') or 'unknown').lower()
+    if requested_mode not in {'direct', 'immediate', 'persistent', 'unknown'}:
+        requested_mode = 'unknown'
+        schema_uncertainty.append('requested_mode 字段格式无效')
     domain = str(value.get('domain') or 'unknown').lower()
     action = str(value.get('action') or 'ambiguous').lower()
     domain_aliases = {'task': 'work', 'project': 'work', 'job': 'work', 'chat': 'conversation'}
@@ -105,11 +122,12 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
     speech_act = str(value.get('speech_act') or 'unknown').lower()
     if speech_act not in {'query', 'request', 'reply', 'how_to', 'discussion', 'unknown'}:
         speech_act = 'unknown'
-    uncertainty = value.get('uncertainties') or ()
-    if isinstance(uncertainty, str):
-        uncertainty = (uncertainty,)
-    elif not isinstance(uncertainty, (list, tuple)):
-        uncertainty = ('模型不确定性格式无效',)
+    raw_uncertainty = value.get('uncertainties') or ()
+    if isinstance(raw_uncertainty, str):
+        raw_uncertainty = (raw_uncertainty,)
+    elif not isinstance(raw_uncertainty, (list, tuple)):
+        raw_uncertainty = ('模型不确定性格式无效',)
+    uncertainty = list(schema_uncertainty) + list(raw_uncertainty)
     uncertainty = [str(item)[:160] for item in uncertainty[:5]]
     raw_confirmation = value.get('needs_confirmation', False)
     if not isinstance(raw_confirmation, bool):
@@ -132,6 +150,9 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         needs_confirmation=raw_confirmation,
         uncertainties=tuple(uncertainty),
         reason=str(value.get('reason') or '')[:240],
+        schema_version=schema_version,
+        proposal_id=proposal_id,
+        requested_mode=requested_mode,
     )
 
 
@@ -182,7 +203,8 @@ def intent_payload(intent: SemanticIntent):
         'domain': intent.domain, 'action': intent.action, 'target': intent.target,
         'speech_act': intent.speech_act, 'confidence': intent.confidence,
         'needs_confirmation': intent.needs_confirmation, 'uncertainties': list(intent.uncertainties),
-        'source': intent.source,
+        'source': intent.source, 'schema_version': intent.schema_version,
+        'proposal_id': intent.proposal_id, 'requested_mode': intent.requested_mode,
     }
 
 

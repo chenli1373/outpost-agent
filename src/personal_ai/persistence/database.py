@@ -179,6 +179,7 @@ class Store:
                     idempotency_key TEXT NOT NULL UNIQUE,
                     decision_json TEXT,
                     response_json TEXT,
+                    request_json TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     completed_at TEXT
                 );
@@ -226,6 +227,9 @@ class Store:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            decision_columns = {row['name'] for row in db.execute('PRAGMA table_info(conversation_decisions)')}
+            if 'request_json' not in decision_columns:
+                db.execute('ALTER TABLE conversation_decisions ADD COLUMN request_json TEXT')
             policy_columns = {row['name'] for row in db.execute('PRAGMA table_info(skill_observation_policies)')}
             if 'extraction_epoch' not in policy_columns:
                 db.execute('ALTER TABLE skill_observation_policies ADD COLUMN extraction_epoch INTEGER NOT NULL DEFAULT 0')

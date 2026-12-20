@@ -87,7 +87,7 @@ from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.semantic_intent import classify as classify_semantic_intent
 from ...application.intent_policy import evaluate as evaluate_intent
-from ...application.conversation_hardening import ConversationLedger, make_request, resolve_target
+from ...application.conversation_hardening import ConversationLedger, make_request, resolve_target, normalize_request_id
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import inline_prompt, ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, classify as work_progress_classify, project_name as work_progress_project_name
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
@@ -5303,6 +5303,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             _write_atomic(target, '\n'.join(lines) + '\n', overwrite=False)
             return {'path': str(target)}
 
+    @app.get('/main-conversation/decisions/{request_id}')
+    async def conversation_decision(request_id: str):
+        request_id = normalize_request_id(request_id)
+        decision = ConversationLedger(store).get(request_id)
+        if decision is None:
+            raise HTTPException(404, '找不到这条会话决策记录')
+        # Read-only evidence endpoint: it never invokes a model or replays side effects.
+        return {'replay_mode': 'dry_run_read_only', 'decision': decision}
+
     @app.get('/main-conversation/{message_id}')
     async def main_conversation_message(message_id: int):
         message = proactive.message(message_id)
@@ -5591,10 +5600,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         pending_key = f"choice:{entry}:{target.conversation_kind}:{target.conversation_id or 0}"
         pending = None
         if request.work_selection is not None:
-            pending = ledger.peek_pending(pending_key, expected_revision=request.work_selection.stamp)
+            pending = ledger.claim_pending(pending_key, expected_revision=request.work_selection.stamp)
             if pending is None:
                 raise StateConflict('工作候选已过期或已变化，请重新查看后选择。')
-        state, cached = ledger.begin(envelope)
+        try:
+            state, cached = ledger.begin(envelope)
+        except BaseException:
+            if pending is not None:
+                ledger.release_pending(pending_key)
+            raise
         if state == 'completed':
             return cached
         try:
@@ -5602,11 +5616,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, private=private)
         except BaseException:
+            if pending is not None:
+                ledger.release_pending(pending_key)
             ledger.finish(envelope.request_id, status='failed',
                           decision={'target': target.dump(), 'status': 'failed'})
             raise
         result = dict(result, request_id=envelope.request_id,
                       decision_id=envelope.request_id,
+                      idempotency_key=envelope.request_id,
                       target=target.dump())
         if pending is not None:
             ledger.consume_pending(pending_key, expected_revision=request.work_selection.stamp)

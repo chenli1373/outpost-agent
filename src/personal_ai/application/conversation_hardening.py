@@ -119,6 +119,34 @@ class ConversationRequest:
         result['attachments'] = list(self.attachments)
         return result
 
+    def audit_dump(self) -> dict[str, Any]:
+        """Return replay evidence without persisting attachment contents."""
+        materials = []
+        for item in self.attachments:
+            if isinstance(item, Mapping):
+                raw = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+                materials.append({
+                    'kind': item.get('kind'),
+                    'name': item.get('name'),
+                    'mime_type': item.get('mime_type'),
+                    'digest': sha256(raw.encode('utf-8')).hexdigest(),
+                })
+            else:
+                raw = str(item)
+                materials.append({'kind': 'unknown', 'digest': sha256(raw.encode('utf-8')).hexdigest()})
+        return {
+            'request_id': self.request_id,
+            'entry': self.entry,
+            'target': self.target.dump(),
+            'user_current_text': self.user_current_text,
+            'quoted_content_digest': sha256(json.dumps(self.quoted_content, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+                if self.quoted_content is not None else None,
+            'attachments': materials,
+            'transcription': self.transcription,
+            'previous_context': self.previous_context,
+            'received_at': self.received_at,
+        }
+
     @property
     def digest(self) -> str:
         return input_digest(entry=self.entry, prompt=self.user_current_text, target=self.target,
@@ -162,11 +190,28 @@ class ConversationLedger:
                     # A failed request may be retried only by sending a new id.
                     raise StateConflict('这条消息此前处理失败，请重新发送。')
             db.execute('''INSERT INTO conversation_decisions
-                (request_id,input_digest,target_json,entry,status,idempotency_key,created_at)
-                VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)''',
+                (request_id,input_digest,target_json,entry,status,idempotency_key,request_json,created_at)
+                VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)''',
                        (key, request.digest, json.dumps(request.target.dump(), ensure_ascii=False),
-                        request.entry, 'running', key))
+                        request.entry, 'running', key,
+                        json.dumps(request.audit_dump(), ensure_ascii=False)))
             return 'new', None
+
+    def get(self, request_id: str):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM conversation_decisions WHERE request_id=?', (request_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for field in ('target_json', 'request_json', 'decision_json', 'response_json'):
+            value = result.get(field)
+            if value:
+                try:
+                    result[field.removesuffix('_json')] = json.loads(value)
+                except (TypeError, ValueError):
+                    result[field.removesuffix('_json')] = None
+            result.pop(field, None)
+        return result
 
     def finish(self, request_id: str, *, status: str, decision: Mapping[str, Any] | None = None,
                response: Mapping[str, Any] | None = None):
@@ -204,7 +249,8 @@ class ConversationLedger:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
             return row
 
-    def consume_pending(self, context_id: str, *, expected_revision: str | None = None):
+    def claim_pending(self, context_id: str, *, expected_revision: str | None = None):
+        """Atomically reserve a pending context before any side effect starts."""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT * FROM conversation_pending_context
@@ -213,5 +259,21 @@ class ConversationLedger:
                 return None
             if expected_revision is not None and row['expected_revision'] != expected_revision:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
-            db.execute("UPDATE conversation_pending_context SET status='consumed',consumed_at=CURRENT_TIMESTAMP WHERE context_id=?", (context_id,))
+            changed = db.execute("UPDATE conversation_pending_context SET status='claimed' WHERE context_id=? AND status='active'", (context_id,)).rowcount
+            return row if changed else None
+
+    def release_pending(self, context_id: str):
+        with self.store.session() as db:
+            db.execute("UPDATE conversation_pending_context SET status='active' WHERE context_id=? AND status='claimed'", (context_id,))
+
+    def consume_pending(self, context_id: str, *, expected_revision: str | None = None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('''SELECT * FROM conversation_pending_context
+                WHERE context_id=? AND status IN ('active','claimed') AND expires_at>CURRENT_TIMESTAMP''', (context_id,)).fetchone()
+            if row is None:
+                return None
+            if expected_revision is not None and row['expected_revision'] != expected_revision:
+                raise StateConflict('待处理上下文已变化，请重新确认。')
+            db.execute("UPDATE conversation_pending_context SET status='consumed',consumed_at=CURRENT_TIMESTAMP WHERE context_id=? AND status IN ('active','claimed')", (context_id,))
             return row
