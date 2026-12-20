@@ -7,7 +7,6 @@
 from .runner import PiRunner, WorkerError
 from ...runtime.context import ContextBudget
 from ...domain.usage import TokenUsage
-from ...domain.calls import ModelTurn
 
 
 async def run_single_turn(*, store, runner: PiRunner, prompt: str, model: str):
@@ -19,6 +18,7 @@ async def run_single_turn(*, store, runner: PiRunner, prompt: str, model: str):
     from ...capabilities import ToolRegistry
     from ...persistence.repositories.runtime import RuntimeStore
     from ...runtime.engine import AgentLoop
+    from .model import PiModelAdapter
 
     runtime = RuntimeStore(store)
     try:
@@ -38,15 +38,11 @@ async def run_single_turn(*, store, runner: PiRunner, prompt: str, model: str):
         notify_completion=False, session_name='ephemeral-model-turn',
     )
     session_id = runtime.create_session(task_id)
-    class DirectPiAdapter:
-        async def send(self, messages, tools):
-            user = next((message.content for message in reversed(messages) if message.role == 'user'), prompt)
-            result = await runner.run(user, lambda: None)
-            return ModelTurn(text=result.text, stop_reason='stop', tokens=result.tokens,
-                             tokens_partial=result.tokens_partial, token_usage=result.token_usage)
-
-    adapter = DirectPiAdapter()
-    loop = AgentLoop(adapter, runtime, registry=ToolRegistry(), max_turns=1,
+    registry = ToolRegistry()
+    adapter = PiModelAdapter(runner, registry=registry, supports_tools=False,
+                            authorize_dispatch=lambda _task_id: None)
+    adapter.bind_runtime(task_id=task_id, session_id=session_id, runtime=runtime)
+    loop = AgentLoop(adapter, runtime, registry=registry, max_turns=1,
                      max_context_chars=budget.context_window)
     try:
         result = await loop.run(task_id, session_id, prompt)
