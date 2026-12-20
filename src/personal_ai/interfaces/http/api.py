@@ -83,7 +83,6 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
-from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, make_request,
                                                     resolve_target, normalize_request_id, visible_task_digest)
