@@ -1964,7 +1964,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             extraction_job.add_done_callback(lambda _: wake.set())
             if chat_job is not None and chat_job.done():
                 if not chat_job.cancelled() and (error := chat_job.exception()) is not None:
-                    logger.info('日常聊天停止：%s', type(error).__name__)
+                    logger.info('主会话停止：%s', type(error).__name__)
                     # 模型配置检查可能在预留前失败，此时跳过仍然到期的开口。
                     proactive_defer_pending = True
                 chat_job = None
@@ -3157,7 +3157,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     and not (name or worktree_digest or branch_digest)):
                 for daily in proactive.sessions(archived=archived):
                     title = daily['title']
-                    if title_contains and title_contains.casefold() not in f'总会话 日常聊天 {title}'.casefold():
+                    if title_contains and title_contains.casefold() not in f'总会话 主会话 {title}'.casefold():
                         continue
                     sessions.append({'session_id': f"daily-chat:{daily['id']}", 'title': title, 'status': '闲聊',
                                      'directory': None, 'updated_at': daily['updated_at']})
@@ -4926,7 +4926,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             alias = saved['alias']
         choice = model_choice(alias or model_catalog.default)
         if choice['endpoint'] != model_catalog.models[model_catalog.default].endpoint:
-            raise StateConflict('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
+            raise StateConflict('主会话只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
     def cancel_dream():
@@ -4990,7 +4990,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             current = (daily_model_choice(model_alias, proactive_session=proactive_session, session_id=session_id)
                        if model_catalog is not None else native_selection())
             if current != selection:
-                raise StateConflict('日常聊天模型配置已变化，请重新发送')
+                raise StateConflict('主会话模型配置已变化，请重新发送')
         def notify_proactive(message_id):
             if clawbot is not None and clawbot.status == 'connected':
                 clawbot.connector.enqueue_proactive_reminder(message_id)
@@ -5305,7 +5305,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def daily_chat_message(message_id: int):
         message = proactive.message(message_id)
         if message is None:
-            raise HTTPException(404, '日常聊天消息不存在')
+            raise HTTPException(404, '主会话消息不存在')
         return message
 
     @app.get('/proactive-chat/session')
@@ -5527,11 +5527,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         source='reply', session_id=session_id, hints=hints, workspace_chat=True,
                         validate_share=validate_share if private else None)
             except ContextLimit as error:
-                raise HTTPException(409, '消息已保存。日常聊天上下文额度不足，请缩短消息或分段发送。') from error
+                raise HTTPException(409, '消息已保存。主会话上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:
                 raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             except StateConflict as error:
-                raise HTTPException(409, f'消息已保存。日常聊天回复失败：{error}') from error
+                raise HTTPException(409, f'消息已保存。主会话回复失败：{error}') from error
             except WorkerError as error:
                 status, detail = {
                     'provider_authentication': (502, '模型供应商鉴权失败（HTTP 401），请检查当前模型凭据'),
@@ -5544,7 +5544,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'provider_http_503': (503, '模型供应商暂不可用（HTTP 503）'),
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
-                raise HTTPException(status, f'消息已保存。日常聊天回复失败，{detail}。') from error
+                raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error
             hints.pop('draft_route', None)
             hints.pop('main_destination', None)
             usage = proactive.reply_usage(message_id)

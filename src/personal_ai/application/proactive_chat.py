@@ -201,7 +201,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                            reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
             except OperationalError:
                 diagnostics['read_failed'] = True
-                logger.warning('日常聊天记忆读取失败，本轮使用空记忆继续')
+                logger.warning('主会话记忆读取失败，本轮使用空记忆继续')
         # 只有发给模型的记忆编号可追溯，无法可靠定位旧回复中改写过的偏好。
         def reply_ids():
             replies = {row['id'] for row in history if row['role'] == 'assistant'}
@@ -276,7 +276,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             history.pop(0)
             prompt = render()
         if not budget.fits(prompt) or source == 'reply' and not history:
-            raise ContextLimit('日常聊天')
+            raise ContextLimit('主会话')
         # 移除较长的历史或摘录后，按优先级尝试放回能容纳的记忆。
         for row in reversed(deferred):
             memories.insert(0, row)
@@ -300,12 +300,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             records.validate(generation, has_runnable_work=bool(busy()))
             if memories or history_ids:
                 if shared_binding is None and not memory.sharing('daily-chat', memory_model):
-                    raise StateConflict('日常聊天个人记忆共享已撤回或模型已变化')
+                    raise StateConflict('主会话个人记忆共享已撤回或模型已变化')
                 current = {row['id']: row for row in read_memories()}
                 if not history_ids.issubset(current):
                     raise StateConflict('历史回复关联的个人记忆已变化，请重新发送。')
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
-                    raise StateConflict('日常聊天使用的个人记忆已失效或变更')
+                    raise StateConflict('主会话使用的个人记忆已失效或变更')
         if (network_gateway and source == 'reply' and not proactive_session and previous
                 and previous['role'] == 'user' and lookup_request(previous['content'])):
             authorize()

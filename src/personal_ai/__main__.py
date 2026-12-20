@@ -1276,7 +1276,7 @@ def main(argv=None):
                 sys.exit(f'Skill 安装提交结果未确认。请先查询安装列表，按来源和别名核对版本；未查到时也可能仍在处理，不要立即重复提交。\n{lookup}')
             if args.command == 'daily-chat' and method == 'POST' and not isinstance(failure, url_error.HTTPError):
                 lookup = shell_join((*prefix, 'daily-chat'))
-                sys.exit(f'日常聊天提交结果未确认。请先查看原会话，核对消息和回复是否已保存。\n{lookup}')
+                sys.exit(f'主会话提交结果未确认。请先查看原会话，核对消息和回复是否已保存。\n{lookup}')
             if args.command == 'runtime-review' and method == 'POST' and not isinstance(failure, url_error.HTTPError):
                 mode = ('--compare-saved',) if args.compare_saved else ()
                 lookup = shell_join((*prefix, 'runtime-review', str(args.id), str(args.artifact_id), '--saved', *mode))
