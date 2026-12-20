@@ -80,7 +80,7 @@ class ConversationToolBridge:
                     pass
         if self.on_tool is not None:
             self.on_tool({'tool': tool, 'status': result.status, 'urls': urls, 'summary': summary[:512]})
-        return {'allowed': result.status == 'completed', 'status': 'ok' if result.status == 'completed' else 'failed',
+        return {'allowed': result.status in {'ok', 'partial'}, 'status': result.status,
                 'text': summary or result.summary or '联网工具没有返回内容。'}
 
     async def _handle(self, reader, writer):
