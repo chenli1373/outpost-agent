@@ -68,6 +68,12 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型返回格式无效',), source='model_invalid')
     domain = str(value.get('domain') or 'unknown')
     action = str(value.get('action') or 'ambiguous')
+    aliases = {
+        'create_work_draft': 'create', 'create_task': 'create', 'start': 'create',
+        'progress': 'inspect', 'status': 'inspect', 'check': 'inspect',
+        'summarize_work': 'summarize', 'deliver': 'handoff',
+    }
+    action = aliases.get(action, action)
     if allowed and (domain not in allowed or action not in allowed[domain]):
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型返回了未允许的动作',), source='model_rejected')
     confidence = str(value.get('confidence') or 'low').lower()

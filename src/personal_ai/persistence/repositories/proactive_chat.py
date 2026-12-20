@@ -809,7 +809,8 @@ class ProactiveChatRecords(WorkContext):
                 text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
                         f"交办摘要 #{item['id']} 已确认，尚未执行。")
                 if item['status'] == 'draft':
-                    text += f"回复“确认交接 {item['id']}”提交给工作进展，或回复“继续讨论 {item['id']}”暂缓。"
+                    text += (f"回复“确认交接 {item['id']}”继续进入受控工作流程，"
+                             f"或回复“继续讨论 {item['id']}”补充需求。")
             source = 'work_route' if work_route else row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)

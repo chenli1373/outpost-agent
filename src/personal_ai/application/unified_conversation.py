@@ -31,10 +31,19 @@ def decide(reply: str, intent: SemanticIntent | None, *, proactive: bool = False
         if proactive and intent.action == 'new_topic':
             return ConversationDecision(reply, intent, 'main_conversation', '主动话题已明确换题')
         return ConversationDecision(reply, intent, 'proactive_continue' if proactive else 'reply', '普通对话')
-    if intent.domain == 'work' and intent.speech_act == 'request' and intent.confidence == 'high':
+    if (
+        intent.domain == 'work'
+        and intent.confidence == 'high'
+        and intent.action in {'create', 'update', 'continue', 'handoff', 'summarize'}
+        and intent.speech_act not in {'discussion', 'how_to', 'unknown'}
+    ):
+        # A clear request should produce an editable handoff draft even when
+        # scope or material details are missing.  The missing details remain
+        # open questions; draft creation is not execution authorization.
+        reason = '明确工作请求，进入受控交接草稿'
         if intent.needs_confirmation or intent.uncertainties:
-            return ConversationDecision(reply, intent, 'clarify', '工作请求仍需要确认或补充信息')
-        return ConversationDecision(reply, intent, 'handoff', '明确工作请求，进入受控交接')
+            reason += '；待补充信息保留在草稿中，不直接执行'
+        return ConversationDecision(reply, intent, 'handoff', reason)
     if intent.domain in {'channel', 'media'}:
         return ConversationDecision(reply, intent, 'work_control', '由程序状态和权限闸门处理')
     return ConversationDecision(reply, intent, 'clarify', '语义不确定，先澄清而不执行')
