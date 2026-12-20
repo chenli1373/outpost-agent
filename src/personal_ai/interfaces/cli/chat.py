@@ -2684,8 +2684,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         if in_work_progress and task is None:
                             title = '工作进展'
                         composer.location = space if title == space else f'{space} · {title}'
-                        header_key = (space, (task or {}).get('session_id') if work else
-                                      summary_state.get('main_conversation', summary_state.get('main_conversation', {})).get('active_session_id'))
+                        # The visible workspace header is part of the shell, not a history item.
+                        # Key it by what the user actually sees instead of the backend session ID:
+                        # daily IDs can be refreshed after every reply, which used to reprint the
+                        # same Outpost/model/session banner above each historical message.
+                        header_key = (space, model, folder, title)
                         if composer.header_key != header_key:
                             if composer.header_key and (work or composer.header_key[0] != space or composer.header_key[1]):
                                 composer.recent.clear()

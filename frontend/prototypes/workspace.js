@@ -643,7 +643,6 @@ function render() {
     const article = element(thread,'article','',user ? 'message user' : 'message assistant');
     if (!user) element(article,'span','O','avatar');
     const content = element(article,'div','','message-body');
-    if (!user) element(content,'strong','Outpost','message-meta');
     if (user) {
       element(content,'div',message.content,'message-text');
       if (live && area === 'daily' && message.id) {
