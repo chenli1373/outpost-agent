@@ -1362,8 +1362,7 @@ class WeChatConnector:
                         (row['generation'], row['generation'], row['id']))
             elif row['status'] == 'proactive_running':
                 text = f'[主动聊天]\n{text}'
-        except (StateConflict, ValueError) as error:
-            print('WECHAT_PROCESS_ERROR', type(error).__name__, repr(error), flush=True)
+        except (StateConflict, ValueError):
             text = ('主会话暂时无法回复，请稍后再试。' if row['status'] == 'main_running'
                     else '主动聊天暂时无法回复，请在电脑端查看会话。')
         with self.store.session() as db:

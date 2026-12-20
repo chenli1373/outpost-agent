@@ -5440,7 +5440,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         except StaleQuestion as error:
             return str(error)
         except HTTPException as error:
-            print('WECHAT_HTTP_ERROR', error.status_code, error.detail, flush=True)
             raise StateConflict('微信聊天回复失败') from error
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
