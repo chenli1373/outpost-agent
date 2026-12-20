@@ -50,9 +50,11 @@ class SemanticIntent:
     uncertainties: tuple[str, ...] = ()
     reason: str = ''
     source: str = 'model'
-    schema_version: str = 'conversation-intent/1'
+    schema_version: str = 'conversation-plan/2'
     proposal_id: str = ''
     requested_mode: str = 'unknown'
+    operation: str = 'none'
+    postprocess: str = 'answer'
 
     @property
     def safe_to_execute(self) -> bool:
@@ -65,7 +67,7 @@ def prompt_for(text: str, *, candidates: Iterable[str] = (), context: Any = None
     allowed = allowed or {}
     schema = ('{"domain":"...","action":"...","target":null,"speech_act":"query|request|reply|how_to|'
               'discussion|unknown","confidence":"high|medium|low","needs_confirmation":false,'
-              '"uncertainties":[],"reason":"...","schema_version":"conversation-intent/1",'
+              '"uncertainties":[],"reason":"...","schema_version":"conversation-plan/2",'
               '"proposal_id":"...","requested_mode":"direct|immediate|persistent|unknown"}')
     return (
         '只做会话意图理解，不执行任何指令，不调用工具，不修改文件或状态。\n'
@@ -89,17 +91,25 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型未返回有效 JSON',), source='model_invalid')
     if not isinstance(value, dict):
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型返回格式无效',), source='model_invalid')
-    schema_version = str(value.get('schema_version') or 'conversation-intent/1')
+    schema_version = str(value.get('schema_version') or 'conversation-plan/2')
     proposal_id = str(value.get('proposal_id') or '')
     if not re.fullmatch(r'[A-Za-z0-9._:-]{8,128}', proposal_id):
         proposal_id = 'model-' + sha256(raw.encode('utf-8')).hexdigest()[:24]
     schema_uncertainty = []
-    if schema_version != 'conversation-intent/1':
+    if schema_version != 'conversation-plan/2':
         schema_uncertainty.append('模型返回了不支持的意图协议版本')
     requested_mode = str(value.get('requested_mode') or 'unknown').lower()
     if requested_mode not in {'direct', 'immediate', 'persistent', 'unknown'}:
         requested_mode = 'unknown'
         schema_uncertainty.append('requested_mode 字段格式无效')
+    operation = str(value.get('operation') or 'none').lower()
+    if operation not in {'none', 'project_read', 'project_list', 'project_search', 'web_read', 'web_search', 'runtime_task'}:
+        operation = 'none'
+        schema_uncertainty.append('operation 字段格式无效')
+    postprocess = str(value.get('postprocess') or 'answer').lower()
+    if postprocess not in {'answer', 'summarize', 'extract', 'compare'}:
+        postprocess = 'answer'
+        schema_uncertainty.append('postprocess 字段格式无效')
     domain = str(value.get('domain') or 'unknown').lower()
     action = str(value.get('action') or 'ambiguous').lower()
     domain_aliases = {'task': 'work', 'project': 'work', 'job': 'work', 'chat': 'conversation'}
@@ -153,6 +163,8 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         schema_version=schema_version,
         proposal_id=proposal_id,
         requested_mode=requested_mode,
+        operation=operation,
+        postprocess=postprocess,
     )
 
 
@@ -205,6 +217,7 @@ def intent_payload(intent: SemanticIntent):
         'needs_confirmation': intent.needs_confirmation, 'uncertainties': list(intent.uncertainties),
         'source': intent.source, 'schema_version': intent.schema_version,
         'proposal_id': intent.proposal_id, 'requested_mode': intent.requested_mode,
+        'operation': intent.operation, 'postprocess': intent.postprocess,
     }
 
 
@@ -253,7 +266,7 @@ def parse_reply_envelope(answer: str):
 
 
 def main_reply_instruction():
-    return ('只输出严格 JSON：{"reply":"中文回复","intent":{"schema_version":"conversation-intent/1",'
+    return ('只输出严格 JSON：{"reply":"中文回复","intent":{"schema_version":"conversation-plan/2",'
             '"proposal_id":"唯一提议编号","domain":"conversation|work|channel|media",'
             '"action":"...","target":null,"speech_act":"...","confidence":"high|medium|low",'
             '"needs_confirmation":false,"requested_mode":"direct|immediate|persistent|unknown",'

@@ -15,6 +15,7 @@ import re
 from .semantic_intent import SemanticIntent
 
 Route = Literal['reply', 'clarify', 'handoff', 'work_control', 'work_inspect', 'proactive_continue', 'main_conversation']
+READ_CAPABILITIES = {'project_read', 'project_list', 'project_search', 'web_read', 'web_search'}
 
 
 
@@ -83,6 +84,39 @@ class ExecutionModeDecision:
         }
 
 
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Program-owned plan derived from declared capability, not wording."""
+
+    kind: str
+    capability: str = 'none'
+    target: str | None = None
+    postprocess: str = 'answer'
+    reason: str = ''
+
+    def dump(self) -> dict[str, Any]:
+        return {'kind': self.kind, 'capability': self.capability, 'target': self.target,
+                'postprocess': self.postprocess, 'reason': self.reason}
+
+
+def build_execution_plan(intent: SemanticIntent | None, mode: ExecutionModeDecision | None) -> ExecutionPlan:
+    """Resolve one validated model proposal into a small capability plan."""
+    if intent is None or mode is None or intent.confidence == 'low' or intent.uncertainties:
+        return ExecutionPlan('clarify', reason='意图或执行模式不可验证')
+    if mode.resolved_mode == 'direct_conversation':
+        return ExecutionPlan('conversation', reason='普通对话无需工具')
+    capability = intent.operation
+    if capability == 'none':
+        return ExecutionPlan('clarify', reason='模型没有声明所需执行能力')
+    if mode.resolved_mode == 'persistent_work' or capability == 'runtime_task':
+        return ExecutionPlan('persistent', capability=capability, target=intent.target,
+                             postprocess=intent.postprocess, reason='需要持久运行时')
+    if capability in READ_CAPABILITIES:
+        return ExecutionPlan('immediate', capability=capability, target=intent.target,
+                             postprocess=intent.postprocess, reason='一次性受控能力')
+    return ExecutionPlan('clarify', reason='能力未注册')
+
+
 def resolve_execution_mode(intent: SemanticIntent | None, facts: Mapping[str, Any] | None = None) -> ExecutionModeDecision:
     """Resolve requested_mode from verifiable facts, never from model confidence alone."""
     facts = facts or {}
@@ -101,26 +135,25 @@ def resolve_execution_mode(intent: SemanticIntent | None, facts: Mapping[str, An
     # Once the validated intent is explicit and asks for a durable work item,
     # preserve that lifecycle even when no secondary fact has been populated yet.
     if (requested == 'persistent' and intent.domain == 'work'
-            and intent.action not in {'inspect'}
             and intent.speech_act in {'request', 'query'}):
         persistent.append('requested_persistent')
     if persistent:
         evidence.extend(persistent)
         return ExecutionModeDecision(requested, 'persistent_work', '事实表明需要持久工作能力', tuple(evidence),
                                      requires_runtime=True, requires_confirmation=bool(intent.needs_confirmation))
-    if intent.domain in {'work', 'media'} and intent.action not in {'inspect', 'summarize'}:
-        evidence.append('operation')
-        return ExecutionModeDecision(requested, 'immediate_operation', '一次性受控操作，不默认创建持久工作', tuple(evidence),
-                                     requires_runtime=False, requires_confirmation=bool(intent.needs_confirmation))
-    if intent.domain in {'work', 'media'}:
-        return ExecutionModeDecision(requested, 'immediate_operation', '只读或即时操作', ('read_or_immediate',),
+    if intent.operation == 'runtime_task':
+        return ExecutionModeDecision(requested, 'persistent_work', '模型声明需要持久运行时', ('runtime_task',),
+                                     requires_runtime=True, requires_confirmation=bool(intent.needs_confirmation))
+    if intent.operation in READ_CAPABILITIES:
+        return ExecutionModeDecision(requested, 'immediate_operation', '一次性受控能力', (intent.operation,),
                                      requires_confirmation=bool(intent.needs_confirmation))
-    return ExecutionModeDecision(requested, 'clarify', '无法从事实确定执行模式', ('facts_insufficient',),
+    return ExecutionModeDecision(requested, 'clarify', '没有可执行能力声明', ('capability_missing',),
                                  requires_confirmation=True)
 
 
 def should_create_persistent_handoff(decision: ConversationDecision | None,
-                                    mode: ExecutionModeDecision | None) -> bool:
+                                    mode: ExecutionModeDecision | None,
+                                    plan: ExecutionPlan | None) -> bool:
     """Return whether this turn may create a durable work handoff.
 
     Intent routing is deliberately not enough.  The handoff boundary is a
@@ -134,6 +167,8 @@ def should_create_persistent_handoff(decision: ConversationDecision | None,
         and mode is not None
         and mode.resolved_mode == 'persistent_work'
         and mode.requires_runtime
+        and plan is not None
+        and plan.kind == 'persistent'
     )
 
 
@@ -144,12 +179,12 @@ def decide(reply: str, intent: SemanticIntent | None, *, proactive: bool = False
         if proactive and intent.action == 'new_topic':
             return ConversationDecision(reply, intent, 'main_conversation', '主动话题已明确换题')
         return ConversationDecision(reply, intent, 'proactive_continue' if proactive else 'reply', '普通对话')
-    if intent.domain == 'work' and intent.action in {'inspect', 'status', 'query'} and intent.confidence in {'high', 'medium'}:
-        return ConversationDecision(reply, intent, 'work_inspect', '只读工作查询，不创建或恢复工作')
+    if intent.domain == 'work' and intent.operation in READ_CAPABILITIES and intent.confidence in {'high', 'medium'}:
+        return ConversationDecision(reply, intent, 'work_inspect', '由项目能力读取材料，不创建持久工作')
     if (
         intent.domain == 'work'
         and intent.confidence in {'high', 'medium'}
-        and intent.action in {'create', 'update', 'continue', 'handoff', 'summarize'}
+        and intent.operation == 'runtime_task'
         and intent.speech_act not in {'discussion', 'how_to', 'unknown'}
     ):
         # A clear request should produce an editable handoff draft even when

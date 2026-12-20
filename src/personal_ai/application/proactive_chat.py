@@ -377,6 +377,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         authorize()
         decision = None
         mode = None
+        plan = None
         if source == 'reply' and not proactive_session:
             semantic_intent, text = parse_reply_envelope(text)
             decision = decide(text, semantic_intent, proactive=False)
@@ -395,6 +396,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     'delivery': semantic_intent.action in {'handoff', 'send', 'upload'},
                 })
                 hints['execution_mode'] = mode.dump()
+                plan = build_execution_plan(semantic_intent, mode)
+                hints['execution_plan'] = plan.dump()
                 if work_routes is not None and not (
                         semantic_intent.domain == 'work'
                         and semantic_intent.confidence == 'high'
@@ -409,12 +412,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # A work-shaped read/one-shot request is executed here, before accepting
         # the model's prose as the answer. Persistent work remains behind the
         # handoff boundary below; normal conversation never enters this path.
-        read_only_actions = {'inspect', 'status', 'query', 'summarize'}
-        if (decision is not None and mode is not None
-                and mode.resolved_mode == 'immediate_operation'
-                and semantic_intent is not None
-                and semantic_intent.action in read_only_actions
-                and latest_user is not None):
+        if (plan is not None and plan.kind == 'immediate'
+                and plan.capability == 'project_read' and latest_user is not None):
             execution_id = sha256(f"{latest_user['id']}:{semantic_intent.target if semantic_intent else ''}".encode()).hexdigest()[:24]
             execution_status, execution_detail = _read_immediate_target(
                 execution_root, semantic_intent, latest_user['content'])
@@ -471,7 +470,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # stay in the main conversation and must never appear as work items.
         draft = False
         if decision is not None and hints is not None and hints.get('draft_route'):
-            draft = should_create_persistent_handoff(decision, mode)
+            draft = should_create_persistent_handoff(decision, mode, plan)
             if decision.route == 'handoff' and not draft:
                 hints['execution_boundary'] = 'immediate_no_persistent_work'
         if topic:
