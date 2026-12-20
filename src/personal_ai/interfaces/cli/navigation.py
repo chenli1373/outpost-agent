@@ -88,9 +88,14 @@ def sidebar(size, rows, split, selected, summary, session, recent):
                 rail.append(Text('  ' + info, style='dim'))
         if i == selected:
             focus = len(rail)
-        line = Text('› ' if i == selected else '  ', style='cli.command.selection' if i == selected else '')
+        selected_row = i == selected
+        line = Text('› ' if selected_row else '  ')
         line.append(('● ' if unread_item else '') + title)
-        line.truncate(left, overflow='ellipsis', pad=i == selected)
+        line.truncate(left, overflow='ellipsis', pad=selected_row)
+        # Keep the highlight confined to the navigation rail. A base style on
+        # ``line`` leaks into the conversation body when the row is extended.
+        if selected_row:
+            line.stylize('cli.command.selection')
         rail.append(line)
     available = max(1, height - 3)
     start = max(0, min(focus - available // 2, len(rail) - available))
