@@ -2298,6 +2298,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     validate_model=require_task_model,
                     proactive_reply=reply_wechat_proactive,
                     main_reply=reply_wechat_main,
+                    main_failure=lambda text, generation, session_id: proactive.record_reply_failure(
+                        text, session_id=session_id or proactive.wechat_main(generation, create=True)),
                     proactive_latest=lambda: next((row['content'] for row in reversed(
                         proactive.messages(limit=20, proactive_session=True)) if row['source'] == 'proactive'), None),
                     prepare_image=prepare_wechat_image,
@@ -5483,7 +5485,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         except StaleQuestion as error:
             return str(error)
         except HTTPException as error:
-            raise StateConflict('微信聊天回复失败') from error
+            detail = str(error.detail or '微信聊天回复失败')
+            raise StateConflict(detail) from error
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
@@ -5597,6 +5600,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'provider_quota_exhausted': (502, '模型供应商额度已耗尽'),
                     'provider_overloaded': (503, '模型供应商在响应流中报告过载'),
                     'provider_http_503': (503, '模型供应商暂不可用（HTTP 503）'),
+                    'dev_model_budget': (503, '本轮开发验收模型请求上限已达到'),
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error

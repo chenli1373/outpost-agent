@@ -585,6 +585,21 @@ class ProactiveChatRecords(WorkContext):
             reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
             return {'user_message_id': user_id, 'reply_message_id': reply_id, 'session_id': owner}
 
+    def record_reply_failure(self, result, *, session_id=None, proactive_session=False, now=None):
+        """将本轮未生成回复的可见结果写回原会话，避免跨入口只看到用户消息。
+
+        失败回执不是模型回答，也不参与工作路由；它只是把失败边界
+        同步到所有共享该 session 的入口，便于用户知道这一轮已经结束。
+        """
+        now = now or self.clock()
+        if isinstance(now, str):
+            now = datetime.fromisoformat(now)
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            destination = {'proactive_session': True} if proactive_session else {'session_id': session_id}
+            reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
+            return reply_id
+
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
                         session_id=None, work_changes=None, work_selection=None, work_number=None):
         local_chat = session_id is None and not proactive_session

@@ -85,7 +85,7 @@ def _session_title(goal, limit):
 class WeChatConnector:
     def __init__(self, runtime_service, transport: WeChatTransport, *, select_model=lambda: None,
                  validate_model=lambda _: None, proactive_reply=None, proactive_latest=None, prepare_image=None,
-                 documents=None, main_reply=None, document_runner=None):
+                 documents=None, main_reply=None, main_failure=None, document_runner=None):
         self.service = runtime_service
         self.runtime = runtime_service.runtime
         self.store = self.runtime.store
@@ -98,6 +98,7 @@ class WeChatConnector:
         self.documents = documents
         self.document_runner = document_runner
         self.main_reply = main_reply
+        self.main_failure = main_failure
         self._delivery_lock = asyncio.Lock()
         with self.store.session() as db:
             db.executescript('''
@@ -1412,9 +1413,24 @@ class WeChatConnector:
                         (row['generation'], row['generation'], row['id']))
             elif row['status'] == 'proactive_running':
                 text = f'[主动聊天]\n{text}'
-        except (StateConflict, ValueError):
-            text = ('主会话暂时无法回复，请稍后再试。' if row['status'] == 'main_running'
-                    else '主动聊天暂时无法回复，请在电脑端查看会话。')
+        except (StateConflict, ValueError, RuntimeError) as error:
+            if row['status'] == 'main_running':
+                detail = str(error).strip()
+                if '模型请求上限' in detail or '额度' in detail or 'budget' in detail:
+                    text = '这轮没有生成回复：模型请求额度或本轮上限已达到。消息已保留，请稍后重试。'
+                else:
+                    text = '这轮没有生成回复，消息已保留。请稍后重试；如果仍失败，请在电脑端查看状态。'
+                # 微信和电脑共用同一 session。即使模型失败，也要把失败回执
+                # 写入这份共享历史，不能只在微信 outbox 留下一条孤立提示。
+                try:
+                    if self.main_failure is not None:
+                        session_id = (int(row['selection'].split(':', 1)[1])
+                                      if row['selection'].startswith('main:') else None)
+                        self.main_failure(text, row['generation'], session_id)
+                except (StateConflict, ValueError, TypeError):
+                    pass
+            else:
+                text = '主动聊天暂时无法回复，请在电脑端查看会话。'
         with self.store.session() as db:
             # 共享撤回时已替换为本地提示，迟到的回复不能覆盖它，即使同一会话再次共享。
             db.execute('''UPDATE wechat_private_inputs SET status=?,text=?,work_question=?,work_answer=NULL
