@@ -10,12 +10,59 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
 from ..persistence.database import StateConflict
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+
+
+@dataclass(frozen=True)
+class VisibleTaskSnapshot:
+    """The task candidates actually visible to this request."""
+
+    task_id: int
+    title: str = ''
+    status: str = ''
+    project_key: str | None = None
+    session_id: int | None = None
+    revision: str | None = None
+    visibility_scope: str = 'current_user'
+
+    def __post_init__(self):
+        if self.task_id <= 0:
+            raise ValueError('task_id must be positive')
+
+    def dump(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def normalize_visible_tasks(items: Iterable[Any] | None) -> tuple[VisibleTaskSnapshot, ...]:
+    result: list[VisibleTaskSnapshot] = []
+    for item in items or ():
+        if isinstance(item, VisibleTaskSnapshot):
+            result.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                result.append(VisibleTaskSnapshot(
+                    task_id=int(item['task_id']),
+                    title=str(item.get('title') or ''),
+                    status=str(item.get('status') or ''),
+                    project_key=item.get('project_key'),
+                    session_id=(int(item['session_id']) if item.get('session_id') is not None else None),
+                    revision=(str(item['revision']) if item.get('revision') is not None else None),
+                    visibility_scope=str(item.get('visibility_scope') or 'current_user'),
+                ))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return tuple(result)
+
+
+def visible_task_digest(items: Iterable[Any] | None) -> str:
+    rows = [item.dump() for item in normalize_visible_tasks(items)]
+    raw = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return sha256(raw.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -42,6 +89,37 @@ class ConversationTarget:
     def dump(self) -> dict[str, Any]:
         return asdict(self)
 
+
+
+
+@dataclass(frozen=True)
+class ExecutionAdmission:
+    """短生命周期的 Runtime 执行许可。
+
+    用户入口必须由 ConversationLedger 签发；内部调度器使用 internal admission，
+    但不能把内部许可暴露给用户请求。RuntimeService 在真正创建/追加会话前再次核验。
+    """
+
+    request_id: str
+    operation: str
+    entry: str = 'internal'
+    task_id: int | None = None
+    internal: bool = False
+
+    @classmethod
+    def system(cls, operation: str, *, task_id: int | None = None):
+        return cls(f'system:{uuid4().hex}', operation, 'system', task_id, True)
+
+    def validate(self, ledger: 'ConversationLedger', *, operation: str, task_id: int | None = None):
+        if self.internal:
+            if self.operation != operation:
+                raise StateConflict('内部执行许可与操作不匹配。')
+            return
+        if self.operation != operation or (self.task_id is not None and self.task_id != task_id):
+            raise StateConflict('执行许可与当前 Runtime 操作不匹配，请重新发送。')
+        row = ledger.get(self.request_id)
+        if not row or row.get('status') != 'running':
+            raise StateConflict('执行许可已失效，请重新发送。')
 
 def normalize_request_id(value: str | None) -> str:
     value = (value or '').strip()
@@ -76,8 +154,12 @@ def target_from_selection(selection: str | None, *, visible_task_ids: set[int] |
 
 def resolve_target(*, proactive: bool = False, conversation_id: int | None = None,
                    task_reference: int | None = None, source: str = 'default',
-                   explicit: bool = False, visible_task_ids: set[int] | None = None) -> ConversationTarget:
+                   explicit: bool = False, visible_task_ids: set[int] | None = None,
+                   visible_tasks: Iterable[Any] | None = None) -> ConversationTarget:
     """Normalize an entry target; task is an execution reference, never a chat space."""
+    snapshots = normalize_visible_tasks(visible_tasks)
+    if snapshots:
+        visible_task_ids = {item.task_id for item in snapshots}
     if proactive and task_reference is not None:
         return ConversationTarget('proactive', conversation_id, source, 'explicit' if explicit else 'inferred',
                                   None, 'forbidden')
@@ -112,6 +194,7 @@ class ConversationRequest:
     transcription: str | None = None
     previous_context: Any = None
     visible_tasks: tuple[Any, ...] = ()
+    visible_tasks_digest: str | None = None
     pending_confirmation: Any = None
     pending_question: Any = None
     model_capabilities: Any = None
@@ -125,6 +208,8 @@ class ConversationRequest:
         result = asdict(self)
         result['target'] = self.target.dump()
         result['attachments'] = list(self.attachments)
+        result['visible_tasks'] = [item.dump() if isinstance(item, VisibleTaskSnapshot) else item
+                                   for item in self.visible_tasks]
         return result
 
     def audit_dump(self) -> dict[str, Any]:
@@ -152,7 +237,9 @@ class ConversationRequest:
             'attachments': materials,
             'transcription': self.transcription,
             'previous_context': self.previous_context,
-            'visible_tasks': list(self.visible_tasks),
+            'visible_tasks': [item.dump() if isinstance(item, VisibleTaskSnapshot) else item
+                              for item in self.visible_tasks],
+            'visible_tasks_digest': self.visible_tasks_digest or visible_task_digest(self.visible_tasks),
             'pending_confirmation': self.pending_confirmation,
             'pending_question': self.pending_question,
             'model_capabilities': self.model_capabilities,
@@ -171,9 +258,11 @@ def make_request(*, request_id: str | None, entry: str, target: ConversationTarg
                  transcription: str | None = None, previous_context: Any = None,
                  visible_tasks: tuple[Any, ...] = (), pending_confirmation: Any = None,
                  pending_question: Any = None, model_capabilities: Any = None) -> ConversationRequest:
+    normalized_tasks = normalize_visible_tasks(visible_tasks) or tuple(visible_tasks)
     return ConversationRequest(normalize_request_id(request_id), entry, target, text, quoted_content,
-                               attachments, transcription, previous_context, visible_tasks,
-                               pending_confirmation, pending_question, model_capabilities,
+                               attachments, transcription, previous_context, normalized_tasks,
+                               visible_task_digest(normalized_tasks), pending_confirmation, pending_question,
+                               model_capabilities,
                                datetime.now(timezone.utc).isoformat())
 
 
@@ -212,6 +301,12 @@ class ConversationLedger:
                         json.dumps(request.audit_dump(), ensure_ascii=False)))
             return 'new', None
 
+    def admit(self, request_id: str, *, operation: str, task_id: int | None = None, entry: str = 'http') -> ExecutionAdmission:
+        row = self.get(request_id)
+        if not row or row.get('status') != 'running':
+            raise StateConflict('会话请求尚未受理或执行许可已失效。')
+        return ExecutionAdmission(request_id, operation, entry, task_id, False)
+
     def get(self, request_id: str):
         with self.store.session() as db:
             row = db.execute('SELECT * FROM conversation_decisions WHERE request_id=?', (request_id,)).fetchone()
@@ -242,7 +337,9 @@ class ConversationLedger:
 
     def record_pending(self, *, context_id: str, owner: str, conversation_id: int | None,
                        kind: str, candidates: Any, prompt_digest: str,
-                       expected_revision: str | None = None, ttl_seconds: int = 300):
+                       expected_revision: str | None = None, ttl_seconds: int = 300,
+                       candidate_snapshot_digest: str | None = None,
+                       source_message_id: str | None = None):
         if kind not in {'question', 'approval', 'choice', 'handoff'}:
             raise ValueError('invalid pending context kind')
         with self.store.session() as db:
@@ -251,10 +348,25 @@ class ConversationLedger:
                  created_at,expires_at,status)
                 VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP,datetime('now', ?), 'active')''',
                        (context_id, str(owner), conversation_id, kind,
-                        json.dumps(candidates, ensure_ascii=False), prompt_digest,
+                        json.dumps({'items': candidates,
+                                    'candidate_snapshot_digest': candidate_snapshot_digest,
+                                    'source_message_id': source_message_id}, ensure_ascii=False), prompt_digest,
                         expected_revision, f'+{int(ttl_seconds)} seconds'))
 
-    def peek_pending(self, context_id: str, *, expected_revision: str | None = None):
+    @staticmethod
+    def _check_pending_snapshot(row, candidate_snapshot_digest):
+        if candidate_snapshot_digest is None:
+            return
+        try:
+            value = json.loads(row['candidates'])
+            actual = value.get('candidate_snapshot_digest') if isinstance(value, dict) else None
+        except (TypeError, ValueError):
+            actual = None
+        if actual != candidate_snapshot_digest:
+            raise StateConflict('待处理候选已变化，请重新查看后确认。')
+
+    def peek_pending(self, context_id: str, *, expected_revision: str | None = None,
+                     candidate_snapshot_digest: str | None = None):
         with self.store.session() as db:
             row = db.execute('''SELECT * FROM conversation_pending_context
                 WHERE context_id=? AND status='active' AND expires_at>CURRENT_TIMESTAMP''', (context_id,)).fetchone()
@@ -262,9 +374,11 @@ class ConversationLedger:
                 return None
             if expected_revision is not None and row['expected_revision'] != expected_revision:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
+            self._check_pending_snapshot(row, candidate_snapshot_digest)
             return row
 
-    def claim_pending(self, context_id: str, *, expected_revision: str | None = None):
+    def claim_pending(self, context_id: str, *, expected_revision: str | None = None,
+                      candidate_snapshot_digest: str | None = None):
         """Atomically reserve a pending context before any side effect starts."""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -274,6 +388,7 @@ class ConversationLedger:
                 return None
             if expected_revision is not None and row['expected_revision'] != expected_revision:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
+            self._check_pending_snapshot(row, candidate_snapshot_digest)
             changed = db.execute("UPDATE conversation_pending_context SET status='claimed' WHERE context_id=? AND status='active'", (context_id,)).rowcount
             return row if changed else None
 
@@ -281,7 +396,8 @@ class ConversationLedger:
         with self.store.session() as db:
             db.execute("UPDATE conversation_pending_context SET status='active' WHERE context_id=? AND status='claimed'", (context_id,))
 
-    def consume_pending(self, context_id: str, *, expected_revision: str | None = None):
+    def consume_pending(self, context_id: str, *, expected_revision: str | None = None,
+                        candidate_snapshot_digest: str | None = None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT * FROM conversation_pending_context
@@ -290,5 +406,6 @@ class ConversationLedger:
                 return None
             if expected_revision is not None and row['expected_revision'] != expected_revision:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
+            self._check_pending_snapshot(row, candidate_snapshot_digest)
             db.execute("UPDATE conversation_pending_context SET status='consumed',consumed_at=CURRENT_TIMESTAMP WHERE context_id=? AND status IN ('active','claimed')", (context_id,))
             return row

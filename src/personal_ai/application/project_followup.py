@@ -15,6 +15,7 @@ from ..policy.permissions import protected_project_path
 from .project_work import ProjectWork
 
 
+from .conversation_hardening import ExecutionAdmission
 class MaterialUnavailable(StateConflict):
     """本轮材料未核实，不能覆盖上次成功检查的证据。"""
 
@@ -100,7 +101,7 @@ class ProjectFollowup:
                            settings_version=settings(db, task_id, revision)['version']))
             runtime.mark_chat_detached(task_id, db=db)
 
-        handle = await self.service.submit(self.prompt(evidence, None, config), goal=topic,
+        handle = await self.service.submit(self.prompt(evidence, None, config), admission=ExecutionAdmission.system('submit'), goal=topic,
             project_path=root, project_key=str(root), project_rules_choice='keep', references=paths,
             session_name='跟进 · ' + topic[:48], model_selection=selection, record_input=register,
             model_call_limit=count * 3, tool_call_limit=count * len(files), watch_baseline=True)
@@ -149,13 +150,14 @@ class ProjectFollowup:
                         skip('unchanged')
                         continue
                     prompt = self.prompt(evidence, previous, config)
-                    handle = await self.service.followup(task_id, prompt, scheduled_due=due,
+                    handle = await self.service.followup(task_id, prompt, admission=ExecutionAdmission.system('followup'), scheduled_due=due,
                         record_input=self.record_check(plan, now, evidence, previous),
                         watch_files=plan['watch_files'] if config else None)
                 else:
                     handle = await self.service.followup(task_id,
                         '按已确认的定时计划跟进本项目进度。根据本会话记录及现有只读授权整理简报。'
-                        '资料不足时说明缺口。', scheduled_due=due)
+                        '资料不足时说明缺口。', scheduled_due=due,
+                        admission=ExecutionAdmission.system('followup', task_id=task_id))
             except MaterialUnavailable:
                 skip('material_unavailable')
             except (StateConflict, OSError):

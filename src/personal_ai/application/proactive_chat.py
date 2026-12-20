@@ -17,7 +17,7 @@ from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validat
 from ..domain.work_dialogue import chat_only
 from .semantic_intent import (intent_payload, main_reply_instruction, parse_reply_envelope,
                               supports_structured_reply, topic_instruction, topic_reply)
-from .unified_conversation import decide
+from .unified_conversation import decide, resolve_execution_mode
 from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -339,6 +339,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             elif hints is not None:
                 hints['semantic_intent'] = intent_payload(semantic_intent)
                 hints['conversation_route'] = decision.route if decision is not None else 'reply'
+                mode = resolve_execution_mode(semantic_intent, {
+                    'multi_step': bool(work_routes),
+                    'approval': semantic_intent.needs_confirmation,
+                    'delivery': semantic_intent.action in {'handoff', 'send', 'upload'},
+                })
+                hints['execution_mode'] = mode.dump()
                 if work_routes is not None and not (
                         semantic_intent.domain == 'work'
                         and semantic_intent.confidence == 'high'

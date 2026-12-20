@@ -6,6 +6,7 @@ returns a reply and an intent in one call; this module validates the result and
 chooses a side-effect-free route before any policy/execution code runs.
 """
 from dataclasses import dataclass
+from typing import Any, Mapping
 from typing import Literal
 
 from .semantic_intent import SemanticIntent
@@ -22,6 +23,57 @@ class ConversationDecision:
     @property
     def can_side_effect(self) -> bool:
         return self.route in {'handoff', 'work_control'} and self.intent is not None
+
+
+@dataclass(frozen=True)
+class ExecutionModeDecision:
+    """Program-owned execution mode; the model can only request a mode."""
+
+    requested_mode: str
+    resolved_mode: str
+    reason: str
+    evidence: tuple[str, ...] = ()
+    requires_runtime: bool = False
+    requires_confirmation: bool = False
+
+    def dump(self) -> dict[str, Any]:
+        return {
+            'requested_mode': self.requested_mode,
+            'resolved_mode': self.resolved_mode,
+            'reason': self.reason,
+            'evidence': list(self.evidence),
+            'requires_runtime': self.requires_runtime,
+            'requires_confirmation': self.requires_confirmation,
+        }
+
+
+def resolve_execution_mode(intent: SemanticIntent | None, facts: Mapping[str, Any] | None = None) -> ExecutionModeDecision:
+    """Resolve requested_mode from verifiable facts, never from model confidence alone."""
+    facts = facts or {}
+    requested = intent.requested_mode if intent is not None else 'unknown'
+    evidence: list[str] = []
+    if intent is None:
+        return ExecutionModeDecision('unknown', 'clarify', '缺少可验证的意图提议', ('intent_missing',))
+    if intent.domain == 'conversation' and intent.action in {'continue', 'new_topic'}:
+        return ExecutionModeDecision(requested, 'direct_conversation', '普通对话不创建 Runtime', ('conversation',))
+    if intent.confidence == 'low' or intent.uncertainties:
+        return ExecutionModeDecision(requested, 'clarify', '意图不确定，不能授予执行模式', ('intent_uncertain',),
+                                     requires_confirmation=bool(intent.needs_confirmation))
+    persistent_keys = ('background', 'multi_step', 'checkpoint', 'resume', 'approval', 'schedule', 'delivery', 'tracking')
+    persistent = [key for key in persistent_keys if facts.get(key)]
+    if persistent:
+        evidence.extend(persistent)
+        return ExecutionModeDecision(requested, 'persistent_work', '事实表明需要持久工作能力', tuple(evidence),
+                                     requires_runtime=True, requires_confirmation=bool(intent.needs_confirmation))
+    if intent.domain in {'work', 'media'} and intent.action not in {'inspect', 'summarize'}:
+        evidence.append('operation')
+        return ExecutionModeDecision(requested, 'immediate_operation', '一次性受控操作，不默认创建持久工作', tuple(evidence),
+                                     requires_runtime=False, requires_confirmation=bool(intent.needs_confirmation))
+    if intent.domain in {'work', 'media'}:
+        return ExecutionModeDecision(requested, 'immediate_operation', '只读或即时操作', ('read_or_immediate',),
+                                     requires_confirmation=bool(intent.needs_confirmation))
+    return ExecutionModeDecision(requested, 'clarify', '无法从事实确定执行模式', ('facts_insufficient',),
+                                 requires_confirmation=True)
 
 
 def decide(reply: str, intent: SemanticIntent | None, *, proactive: bool = False) -> ConversationDecision:

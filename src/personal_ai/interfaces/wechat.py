@@ -22,6 +22,7 @@ from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
 
 
+from ..application.conversation_hardening import ExecutionAdmission
 _FOLLOWUP_SECONDS = 300
 _REPORT_WINDOW = 24 * 3600
 _REPORT_EXCERPT_LENGTH = 240
@@ -1499,7 +1500,7 @@ class WeChatConnector:
                 if task_id is None:
                     selection = self.select_model()
                     images = self.prepare_image(item['generation'], item['image_name'], selection) if item['image_name'] else ()
-                    handle = await self.service.submit(item['text'], notify_completion=False,
+                    handle = await self.service.submit(item['text'], admission=ExecutionAdmission.system('submit'), notify_completion=False,
                                                        model_selection=selection, record_input=record,
                                                        ordered_input=True, images=images)
                 else:
@@ -1518,7 +1519,7 @@ class WeChatConnector:
                     self.validate_model(task_id)
                     images = (self.prepare_image(item['generation'], item['image_name'], task['model_selection'])
                               if item['image_name'] else ())
-                    handle = await self.service.followup(task_id, item['text'], record_input=record, ordered_input=True,
+                    handle = await self.service.followup(task_id, item['text'], admission=ExecutionAdmission.system('followup'), record_input=record, ordered_input=True,
                                                          images=images)
             except (StateConflict, KeyError, ValueError, OSError):
                 handle = None

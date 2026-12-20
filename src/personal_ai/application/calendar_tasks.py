@@ -16,6 +16,7 @@ from markdown_it import MarkdownIt
 
 from zoneinfo import ZoneInfo
 
+from .conversation_hardening import ExecutionAdmission
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 from .scheduled_reports import model_request, render_result, report_sources
 from ..skills.scheduled.catalog import SOURCES
@@ -609,7 +610,7 @@ class CalendarTasks:
                     raise StateConflict('本期已处理或计划已暂停')
 
             try:
-                await runtime.submit(prompt, goal=spec['title'], mode='background', model_selection=selection,
+                await runtime.submit(prompt, admission=ExecutionAdmission.system('submit'), goal=spec['title'], mode='background', model_selection=selection,
                                      model_call_limit=spec['model_calls'], tool_call_limit=spec['tool_calls'],
                                      calendar_permission=permission, record_input=record,
                                      notify_completion=False)
