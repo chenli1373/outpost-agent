@@ -2281,7 +2281,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await lifecycle().startup(discovery)
             wechat_jobs = []
             if managed_runtime or wechat_client is not None and isinstance(runtime_service, RuntimeService):
-                clawbot = ClawBot(state / 'wechat' / 'account.json', client=wechat_client, inbox=material_inbox)
+                clawbot = ClawBot(state / 'wechat' / 'account.json', client=wechat_client, inbox=material_inbox,
+                                 initial_main_session=proactive.active_session_id)
 
                 def prepare_wechat_image(generation, name, selection):
                     alias = frozen_catalog_alias(selection)

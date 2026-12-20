@@ -101,6 +101,9 @@ class WeChatConnector:
         self._delivery_lock = asyncio.Lock()
         with self.store.session() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS wechat_main_sessions (
+                    generation TEXT PRIMARY KEY, session_id INTEGER UNIQUE NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS wechat_private_binding (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     generation TEXT NOT NULL, chat_id TEXT NOT NULL, account_id TEXT NOT NULL,
@@ -298,7 +301,7 @@ class WeChatConnector:
                 (identity, mode, uuid4().hex, epoch)).rowcount:
                 raise StateConflict('微信共享已变化，请重新确认。')
 
-    def bind(self, chat_id, account_id):
+    def bind(self, chat_id, account_id, *, session_id=None):
         if not chat_id or not account_id:
             raise ValueError('微信绑定身份无效')
         with self.store.session() as db:
@@ -306,9 +309,23 @@ class WeChatConnector:
             if db.execute('SELECT 1 FROM wechat_private_binding WHERE active=1').fetchone():
                 raise StateConflict('请先解绑当前微信私聊')
             generation = uuid4().hex
+            if session_id is not None:
+                tables = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'main_conversation_sessions' not in tables or 'proactive_chat_state' not in tables:
+                    session_id = None
+                elif db.execute(
+                        '''SELECT 1 FROM main_conversation_sessions WHERE id=? AND archived=0
+                           AND id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)''',
+                        (session_id,)).fetchone() is None:
+                    raise StateConflict('电脑当前总会话已不可用，请重新绑定微信')
+            selection = f'main:{session_id}' if session_id is not None else 'main'
             db.execute('''INSERT OR REPLACE INTO wechat_private_binding
-                (singleton,generation,chat_id,account_id,active,selection) VALUES (1,?,?,?,1,'main')''',
-                       (generation, chat_id, account_id))
+                (singleton,generation,chat_id,account_id,active,selection,main_session_id) VALUES (1,?,?,?,?,?,?)''',
+                       (generation, chat_id, account_id, 1, selection, session_id))
+            if session_id is not None:
+                db.execute('''INSERT OR REPLACE INTO wechat_main_sessions(generation,session_id)
+                              VALUES (?,?)''', (generation, session_id))
             return generation
 
     async def unbind(self):
@@ -414,6 +431,11 @@ class WeChatConnector:
                 db.execute('''UPDATE wechat_private_binding SET main_session_id=?,selection=?,task_id=?,
                     memory_epoch=?,memory_identity=NULL,memory_mode=NULL WHERE active=1''',
                            (session_id, selection, task_id, uuid4().hex))
+                if session_id is None:
+                    db.execute('DELETE FROM wechat_main_sessions WHERE generation=?', (binding['generation'],))
+                else:
+                    db.execute('''INSERT OR REPLACE INTO wechat_main_sessions(generation,session_id)
+                                  VALUES (?,?)''', (binding['generation'], session_id))
 
     @staticmethod
     def _recent_revision(db, item):
@@ -723,7 +745,9 @@ class WeChatConnector:
         daily = db.execute('SELECT main_session_id FROM wechat_private_binding WHERE generation=?',
                            (generation,)).fetchone()
         if daily and daily[0] is not None:
-            sessions.insert(0, {'selection': f'main:{daily[0]}', 'task_id': None, 'title': '电脑共享主会话', 'session_id': None})
+            sessions = [row for row in sessions if row['selection'] != 'main']
+            sessions.insert(0, {'selection': f'main:{daily[0]}', 'task_id': None,
+                                'title': f'总会话 #{daily[0]}', 'session_id': daily[0]})
         if self.proactive_reply is not None:
             sessions.append({'selection': 'proactive', 'task_id': None, 'title': '主动聊天', 'session_id': None})
         return sessions
@@ -756,8 +780,15 @@ class WeChatConnector:
     def _select_session(db, generation, row):
         db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE generation=? AND work_question IS NOT NULL',
                    (generation,))
-        db.execute('UPDATE wechat_private_binding SET selection=?,task_id=? WHERE generation=? AND active=1',
-                   (row['selection'], row['task_id'], generation))
+        session_id = row.get('session_id') if row['selection'].startswith('main:') else None
+        db.execute('''UPDATE wechat_private_binding SET selection=?,task_id=?,main_session_id=?
+                      WHERE generation=? AND active=1''',
+                   (row['selection'], row['task_id'], session_id, generation))
+        if row['selection'].startswith('main:') and session_id is not None:
+            db.execute('''INSERT OR REPLACE INTO wechat_main_sessions(generation,session_id)
+                          VALUES (?,?)''', (generation, session_id))
+        elif row['selection'] == 'main':
+            db.execute('DELETE FROM wechat_main_sessions WHERE generation=?', (generation,))
         return f"已切换到 {row['title'].rstrip('。')}。"
 
     def local_session_control(self, *, to_main=False):
@@ -769,9 +800,9 @@ class WeChatConnector:
                 raise StateConflict('请先连接微信')
             sessions = self._sessions(db, current['generation'])
             if to_main:
-                main = next((row for row in sessions if row['selection'] == 'main'), None)
+                main = next((row for row in sessions if row['selection'].startswith('main:')), None)
                 if main is None:
-                    main = next((row for row in sessions if row['selection'].startswith('main:')), None)
+                    main = next((row for row in sessions if row['selection'] == 'main'), None)
                 return self._select_session(db, current['generation'], main)
             return self._session_list(sessions, current['selection'])
 

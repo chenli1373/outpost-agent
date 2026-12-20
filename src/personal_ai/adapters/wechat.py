@@ -116,7 +116,8 @@ class ILinkClient:
 
 
 class ClawBot:
-    def __init__(self, credential_path, *, client=None, inbox=None, media_download=download_media, media_upload=upload_media):
+    def __init__(self, credential_path, *, client=None, inbox=None, media_download=download_media, media_upload=upload_media,
+                 initial_main_session=None):
         self.path = credential_path
         self.client = client or ILinkClient()
         self.inbox = inbox
@@ -129,6 +130,7 @@ class ClawBot:
         self.status = 'idle'
         self._binding_lock = asyncio.Lock()
         self._typing = None
+        self.initial_main_session = initial_main_session
 
     def credentials(self, binding):
         try:
@@ -176,7 +178,8 @@ class ClawBot:
             if not all(isinstance(v, str) and v and v.isascii() and v.isprintable() for v in (owner, bot, token)):
                 raise ValueError('微信未返回完整的绑定凭据')
             origin = wechat_origin(reply.get('baseurl') or origin)
-            generation = self.connector.bind(owner, owner)
+            session_id = self.initial_main_session() if self.initial_main_session is not None else None
+            generation = self.connector.bind(owner, owner, session_id=session_id)
             try:
                 _write_atomic(self.path, json.dumps({'generation': generation, 'owner': owner, 'bot': bot,
                                                      'token': token, 'origin': origin}))

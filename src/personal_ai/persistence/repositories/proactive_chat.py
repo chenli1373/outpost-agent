@@ -500,14 +500,21 @@ class ProactiveChatRecords(WorkContext):
                 raise StaleQuestion()
 
     def wechat_main(self, generation, *, create=False):
-        # 绑定代次是隔离边界；绝不借用当前电脑会话或共享授权字段。
+        # 微信绑定的 session 是入口自己的锚点。电脑切换当前 session
+        # 不会改变它；只有微信端显式切换或绑定时才更新。
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE' if create else 'BEGIN')
-            row = db.execute('SELECT session_id FROM wechat_main_sessions WHERE generation=?', (generation,)).fetchone()
-            if row or not create:
-                return row[0] if row else None
-            session = db.execute('INSERT INTO main_conversation_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
-            db.execute('INSERT INTO wechat_main_sessions VALUES (?,?)', (generation, session))
+            row = db.execute('''SELECT coalesce(b.main_session_id,w.session_id) AS session_id
+                FROM wechat_private_binding b LEFT JOIN wechat_main_sessions w ON w.generation=b.generation
+                WHERE b.generation=? AND b.active=1''', (generation,)).fetchone()
+            if row and row[0] is not None:
+                return row[0]
+            if not create:
+                return None
+            session = self._active_session(db)
+            db.execute('INSERT OR REPLACE INTO wechat_main_sessions VALUES (?,?)', (generation, session))
+            db.execute('''UPDATE wechat_private_binding SET main_session_id=?,selection=?
+                          WHERE generation=? AND active=1''', (session, f'main:{session}', generation))
             return session
 
     def active_session_id(self):
@@ -899,15 +906,19 @@ class ProactiveChatRecords(WorkContext):
             current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if action == 'open':
                 if session_id == self._proactive_session(db) or db.execute(
-                        'UPDATE main_conversation_sessions SET archived=0 WHERE id=? AND id NOT IN (SELECT session_id FROM wechat_main_sessions)', (session_id,)).rowcount != 1:
+                        'UPDATE main_conversation_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
                     raise KeyError(session_id)
                 if selection is not None:
                     self._set_session_model(db, session_id, selection)
             else:
                 session_id = None
                 if current is not None and action == 'archive':
+                    if db.execute('SELECT 1 FROM wechat_main_sessions WHERE session_id=?', (current,)).fetchone():
+                        raise StateConflict('微信仍绑定当前会话，请先在微信端切换会话后再归档。')
                     db.execute('UPDATE main_conversation_sessions SET archived=1 WHERE id=?', (current,))
                 elif current is not None and action == 'delete':
+                    if db.execute('SELECT 1 FROM wechat_main_sessions WHERE session_id=?', (current,)).fetchone():
+                        raise StateConflict('微信仍绑定当前会话，请先在微信端切换会话后再删除。')
                     self._delete_session(db, current)
             db.execute('''UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
                 updated_at=? WHERE id=1''', (session_id, self.clock().isoformat()))
@@ -942,7 +953,7 @@ class ProactiveChatRecords(WorkContext):
                          (SELECT substr(content,1,80) FROM main_conversation_messages
                           WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title
                 FROM main_conversation_sessions s
-                WHERE s.archived=? AND s.id NOT IN (SELECT session_id FROM wechat_main_sessions) AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
+                WHERE s.archived=? AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
                   AND EXISTS (SELECT 1 FROM main_conversation_messages WHERE session_id=s.id)
                 ORDER BY updated_at DESC,s.id DESC""", (archived,))]
 
