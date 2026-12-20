@@ -219,6 +219,33 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  const networkNames = new Set((process.env.PERSONAL_AI_NETWORK_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean));
+  for (const name of networkNames) {
+    if (!['web_search', 'web_fetch'].includes(name)) throw new Error(`unsupported network tool: ${name}`);
+    pi.registerTool({
+      name, label: name === 'web_search' ? '搜索公开资料' : '读取公开网页',
+      description: name === 'web_search'
+        ? '搜索公开资料。仅在用户明确需要当前或外部信息时调用；不要搜索本地、私密或凭据内容。'
+        : '读取用户提供或已确认的公开网页。不要读取本地、私密或带敏感参数的地址。',
+      parameters: name === 'web_search'
+        ? { type: 'object', properties: { query: { type: 'string', minLength: 2, maxLength: 200 }, need_content: { type: 'boolean' } }, required: ['query'], additionalProperties: false }
+        : { type: 'object', properties: { urls: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 5 }, max_bytes: { type: 'integer', minimum: 1000, maximum: 20000 } }, required: ['urls'], additionalProperties: false },
+      exposure: 'model-only',
+      async execute(toolCallId, args, signal) {
+        try {
+          const result = await askPython({ tool: name, tool_call_id: toolCallId, arguments: args }, signal, false, mcpTimeoutMs);
+          const text = result.allowed ? result.text ?? '联网工具没有返回内容。' : result.reason ?? 'tool_denied';
+          return { content: [{ type: 'text', text }], details: undefined,
+            isError: !result.allowed || result.status !== 'ok',
+            terminate: false };
+        } catch {
+          return { content: [{ type: 'text', text: '联网工具暂时不可用。' }], details: undefined,
+            isError: true, terminate: true };
+        }
+      },
+    });
+  }
+
   for (const tool of mcpTools) {
     const timeoutMs = tool.timeout_ms ?? mcpTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 165000) {

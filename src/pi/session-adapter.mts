@@ -50,9 +50,6 @@ function output(value) {
 
 async function runPrompt(input, model) {
   if (typeof input.prompt !== 'string' || !input.prompt.trim()) throw new Error('Missing prompt');
-  if (input.enable_tools === true && !bridgeMode) {
-    throw new Error('Pi tools require PERSONAL_AI_TOOL_PORT');
-  }
   if (!model || model.provider !== process.env.PERSONAL_AI_PROVIDER || model.id !== process.env.PERSONAL_AI_MODEL ||
       !Number.isSafeInteger(model.contextWindow) || !Number.isSafeInteger(model.maxTokens) ||
       model.contextWindow <= 0 || model.maxTokens <= 0) throw new Error('Model context limits unavailable');

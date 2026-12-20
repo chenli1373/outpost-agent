@@ -5,10 +5,8 @@ import { trackUsage } from './usage.mts';
 import { providerError } from './provider-error.mts';
 
 const cliPath = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent/rpc-entry'));
-const toolGatePath = fileURLToPath(new URL('./policy-gate.mts', import.meta.url));
 const toolBridgePath = fileURLToPath(new URL('./tool-bridge.mts', import.meta.url));
 const workRouting = process.env.PERSONAL_AI_WORK_ROUTING === '1';
-const toolMode = process.env.PERSONAL_AI_ENABLE_PI_TOOLS === '1';
 const bridgeMode = Boolean(process.env.PERSONAL_AI_TOOL_PORT);
 const bridgeTools = process.env.PERSONAL_AI_TOOL_NAMES;
 if (bridgeMode && !bridgeTools && !process.env.PERSONAL_AI_CONTEXT_TOKEN) throw new Error('Pi bridge requires an explicit tool allowlist');
@@ -30,7 +28,6 @@ const client = new RpcClient({
   provider: process.env.PERSONAL_AI_PROVIDER,
   model: process.env.PERSONAL_AI_MODEL,
   args: bridgeMode ? [...baseArgs, '--no-skills', ...(requestedTools ? ['--tools', requestedTools] : ['--no-tools']), '--extension', toolBridgePath]
-    : toolMode ? [...baseArgs, '--no-skills', ...(workRouting ? ['--tools', 'read,bash,delegate_work'] : []), '--extension', toolGatePath]
     : [...baseArgs, ...(workRouting ? ['--tools', 'delegate_work'] : ['--no-tools']), '--no-skills'],
 });
 
@@ -75,9 +72,6 @@ try {
     process.exitCode = 1;
   } else {
     if (typeof input.prompt !== 'string' || !input.prompt.trim()) throw new Error('Missing prompt');
-    if (input.enable_tools === true && !toolMode) {
-      throw new Error('Pi tools require PERSONAL_AI_ENABLE_PI_TOOLS=1');
-    }
     if (!model || model.provider !== process.env.PERSONAL_AI_PROVIDER || model.id !== process.env.PERSONAL_AI_MODEL ||
         !Number.isSafeInteger(model.contextWindow) || !Number.isSafeInteger(model.maxTokens) ||
         model.contextWindow <= 0 || model.maxTokens <= 0) throw new Error('Model context limits unavailable');

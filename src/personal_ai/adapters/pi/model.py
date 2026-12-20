@@ -599,7 +599,7 @@ class PiModelAdapter:
         port = server.sockets[0].getsockname()[1]
         try:
             kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event,
-                      'extra_env': self._bridge_environment(port) | ({'PERSONAL_AI_ENABLE_PI_TOOLS': '1'} if self._active_tools else {})}
+                      'extra_env': self._bridge_environment(port)}
             images = _image_parts(messages)
             if images:
                 kwargs['images'] = images
