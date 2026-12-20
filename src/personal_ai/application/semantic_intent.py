@@ -258,9 +258,7 @@ def main_reply_instruction():
             '"action":"...","target":null,"speech_act":"...","confidence":"high|medium|low",'
             '"needs_confirmation":false,"requested_mode":"direct|immediate|persistent|unknown",'
             '"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天用 conversation/continue；'
-            '持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。'
-            '读取、查看、分析或概括当前项目、本机文件、目录或代码属于 work 请求；'
-            '不要因为主会话本身没有文件工具就把这类请求改答成“请用户粘贴文件”，应返回 work/inspect 或 work/create，交给受控工作流程处理。')
+            '持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。')
 
 
 def topic_instruction(text):

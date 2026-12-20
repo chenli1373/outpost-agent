@@ -8,6 +8,7 @@ from copy import copy
 import json
 import logging
 import re
+from hashlib import sha256
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
@@ -17,7 +18,8 @@ from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validat
 from ..domain.work_dialogue import chat_only
 from .semantic_intent import (intent_payload, main_reply_instruction, parse_reply_envelope,
                               supports_structured_reply, topic_instruction, topic_reply)
-from .unified_conversation import decide, resolve_execution_mode, should_create_persistent_handoff
+from .unified_conversation import (decide, resolve_execution_mode, should_create_persistent_handoff,
+                                  has_unbacked_execution_claim, validate_execution_consistency)
 from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -95,6 +97,52 @@ def require_draft_access(required, visible):
         raise DraftMemoryRestricted('这份原稿可能包含当前未授权的个人记忆，已停止改写。可以在本机查看原稿，再把愿意分享的部分发给我。')
 
 
+_TEXT_EXTENSIONS = {'.txt', '.md', '.markdown', '.rst', '.json', '.yaml', '.yml',
+                    '.toml', '.ini', '.cfg', '.py', '.js', '.ts', '.tsx', '.jsx',
+                    '.html', '.css', '.sql', '.sh', '.xml', '.csv'}
+_SENSITIVE_PARTS = {'.git', '.env', '.aws', '.ssh', 'credentials', 'secrets', 'private',
+                   'tokens', 'passwords', 'id_rsa'}
+
+
+def _immediate_target(root: Path, intent, user_text: str) -> Path | None:
+    """Resolve a user/model target inside the current project, never globally."""
+    target = str(getattr(intent, 'target', '') or '').strip()
+    if not target:
+        match = re.search(r'(?:文件|目录|路径|查看|读取|检查)\s*[：:]?\s*([\w./\\-]+)', user_text)
+        target = match.group(1) if match else ''
+    if not target or target.startswith(('/', '~')):
+        return None
+    candidate = (root / target).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
+        return None
+    if '..' in Path(target).parts or any(part.lower() in _SENSITIVE_PARTS or part.startswith('.')
+                                          for part in Path(target).parts):
+        return None
+    return candidate
+
+
+def _read_immediate_target(root: Path, intent, user_text: str) -> tuple[str, str]:
+    path = _immediate_target(root, intent, user_text)
+    if path is None:
+        return 'blocked', '没有找到位于当前项目目录内的明确目标，未执行读取。'
+    if not path.exists():
+        return 'failed', f'目标不存在：{path.relative_to(root)}'
+    if path.is_dir():
+        names = sorted(item.name for item in path.iterdir())[:200]
+        return 'completed', f'目录 {path.relative_to(root)} 的条目：\n' + '\n'.join(f'- {name}' for name in names)
+    if path.suffix.lower() not in _TEXT_EXTENSIONS:
+        return 'blocked', '该目标不是受支持的文本材料，未执行读取。'
+    if path.stat().st_size > 128 * 1024:
+        return 'blocked', '目标文件超过单次只读上限，未执行读取。'
+    try:
+        content = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeError) as exc:
+        return 'failed', f'读取目标失败：{type(exc).__name__}'
+    return 'completed', f'文件 {path.relative_to(root)} 的只读内容如下：\n---\n{content}\n---'
+
+
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
                                   budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
     proactive_session = proactive_session or source == 'proactive'
@@ -107,6 +155,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
     if generation is None:
         return None
     try:
+        execution_root = Path(getattr(runner, 'session_cwd', None) or Path.cwd()).resolve()
         if source == 'proactive':
             shared = records.store.automatic_usage()
             if shared['limit'] is None or shared['used'] >= shared['limit']:
@@ -354,6 +403,46 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     work_routes = None
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')
+        execution_status = 'not_required'
+        execution_id = None
+        execution_detail = None
+        # A work-shaped read/one-shot request is executed here, before accepting
+        # the model's prose as the answer. Persistent work remains behind the
+        # handoff boundary below; normal conversation never enters this path.
+        if (decision is not None and mode is not None
+                and mode.resolved_mode == 'immediate_operation'
+                and decision.route == 'work_inspect' and latest_user is not None):
+            execution_id = sha256(f"{latest_user['id']}:{semantic_intent.target if semantic_intent else ''}".encode()).hexdigest()[:24]
+            execution_status, execution_detail = _read_immediate_target(
+                execution_root, semantic_intent, latest_user['content'])
+            if hints is not None:
+                hints['execution'] = {'id': execution_id, 'mode': mode.resolved_mode,
+                                      'status': execution_status}
+            if execution_status == 'completed':
+                # The first model response was produced before the material was
+                # read. Ask the same main model to answer from the verified
+                # snapshot, so it cannot turn a promise into a result.
+                summary_prompt = ('只根据下面已完成的受控只读结果回答用户。不要声称做过结果中没有体现的动作，'
+                                  '不要修改文件，不要创建任务；按用户要求直接给出最终中文答复。\n'
+                                  f'用户请求：{latest_user["content"]}\n{execution_detail}')
+                text = await measured_call(records.store, runner, summary_prompt, kind='main_conversation',
+                    owner=generation, attempt=2, model=model, stage='ImmediateOperation',
+                    authorize=authorize, automatic=False, images=())
+            else:
+                text = execution_detail
+        if mode is not None and mode.resolved_mode in {'immediate_operation', 'persistent_work'}:
+            ok, reason = validate_execution_consistency(
+                decision, mode, execution_status=execution_status,
+                handoff_created=False)
+            if not ok:
+                if hints is not None:
+                    hints['execution'] = {'id': execution_id, 'mode': mode.resolved_mode,
+                                          'status': 'blocked', 'reason': reason}
+                if mode.resolved_mode == 'immediate_operation':
+                    text = '我识别到这是一次即时操作，但尚未获得可核对的执行结果，因此不会把“我会处理”当作已完成。' + (f'原因：{reason}' if reason else '')
+                    execution_status = 'blocked'
+        elif has_unbacked_execution_claim(text) and hints is not None:
+            hints['execution_claim'] = 'unverified'
         if (source == 'proactive' and previous and previous['source'] == 'proactive'
                 and previous['content'].strip() == text.strip()):
             records.fail(generation, 'duplicate_proactive_message')
@@ -366,6 +455,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 diagnostics['channel'] = 'proactive'
             if history_ids:
                 diagnostics['history_memory_ids'] = sorted(history_ids)
+            if execution_id:
+                diagnostics['execution'] = {'id': execution_id, 'status': execution_status, 'mode': mode.resolved_mode if mode else 'unknown'}
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         # 交接资格只由统一 envelope 中的意图决定；不再依赖旧的

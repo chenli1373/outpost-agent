@@ -5,13 +5,49 @@ and idempotency. They must not classify ordinary natural language. The model
 returns a reply and an intent in one call; this module validates the result and
 chooses a side-effect-free route before any policy/execution code runs.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Any, Mapping
 from typing import Literal
+import re
 
 from .semantic_intent import SemanticIntent
 
 Route = Literal['reply', 'clarify', 'handoff', 'work_control', 'work_inspect', 'proactive_continue', 'main_conversation']
+
+
+
+_EXECUTION_CLAIM = re.compile(
+    r"(?:我(?:会|将|要)|已经|已(?:经)?开始|正在|马上|接下来(?:我)?会|已完成|完成了)"
+    r"[^。！？\n]{0,80}(?:读取|查看|检查|分析|执行|处理|转交|交接|创建|修改|写入|发送|搜索|查找)",
+    re.I,
+)
+
+def has_unbacked_execution_claim(text: str) -> bool:
+    """Detect a model claiming an action without proving that the executor ran it.
+
+    This is only a safety net. The authoritative check is the structured route and
+    the execution status supplied by the program-owned executor.
+    """
+    return bool(_EXECUTION_CLAIM.search(text or ''))
+
+def validate_execution_consistency(decision: ConversationDecision | None,
+                                   mode: ExecutionModeDecision | None, *,
+                                   execution_status: str = 'not_required',
+                                   handoff_created: bool = False) -> tuple[bool, str]:
+    """Ensure the declared route and the recorded side effect agree."""
+    if decision is None or mode is None:
+        return True, ''
+    if mode.resolved_mode == 'direct_conversation':
+        return (execution_status == 'not_required', '普通对话不应带执行状态')
+    if mode.resolved_mode == 'immediate_operation':
+        return (execution_status in {'completed', 'failed', 'blocked'},
+                '即时操作必须先有明确的执行结果')
+    if mode.resolved_mode == 'persistent_work':
+        return (handoff_created or execution_status in {'failed', 'blocked'},
+                '持久工作必须有交接记录或明确失败状态')
+    return False, '无法确认执行模式'
 
 @dataclass(frozen=True)
 class ConversationDecision:
