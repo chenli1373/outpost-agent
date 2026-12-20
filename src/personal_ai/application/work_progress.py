@@ -24,36 +24,8 @@ def project_name(text):
     return None
 
 
-def classify(text):
-    if re.search('先别|不想|别再|暂不|假如|如果|要不要|怎么做|如何|只讨论|是否应该|(?:不|别|不要|不用|先不)(?:再)?(?:创建|新建|继续|取消|暂停|执行|恢复|开始|重试|批准)', text):
-        return 'discuss'
-    if re.search('暂时搁置|先搁置|先放一放|先放一下|先放下', text):
-        return 'pause'
-    if re.search('回到之前|切回|设为当前|作为当前|回到刚才|先看另一项', text):
-        return 'focus'
-    if project_name(text) and re.search('写|创建|新建|整理|准备|生成|起草|制作', text) and not re.search('查看|进度|有哪些|暂停|取消|修改', text):
-        return 'create'
-    if re.search('审批|批准|同意|等我确认|待我处理|待处理事项|待确认|需要我确认', text):
-        return 'approve'
-    if re.search('改成|改为|补充一下|补充要求|追加要求|再加上|新增要求|加一条|还要加|改一下要求|修改目标|调整范围|改一下|改短|再短|缩短|精简一下|改长|换个说法', text) and not re.search('怎么|如何|是否|能否', text):
-        return 'update'
-    if re.search('汇总|总结所有|合并结果|整体结果', text):
-        return 'summarize'
-    if re.search('交接|交过来', text):
-        return 'handoff'
-    if re.search('进展|搁置|做到哪|上次做到|还有什么没|未完成|什么任务|哪些工作|有哪些|什么工作|当前工作|工作状态|进度|查看|看看|在哪|怎么样|到哪|完成了吗|产物|交付|来源|哪些任务|做完了没|结果|状态|有什么|怎么办', text):
-        return 'inspect'
-    for intent, words in [('pause', '暂停|先停|停一下'), ('cancel', '取消|停止这项'),
-                          ('retry', '重试|再试一次'),
-                          ('resume', '恢复|继续|接着做|接着干'),
-                          ('create', '创建|新建|开始做|帮我做|请做|整理|写一份|开发|生成|起草|制作')]:
-        if re.search(words, text):
-            return intent
-    return 'create' if re.search('创建|新建|开始做|帮我做|请做|整理|写一份|开发|生成|起草|制作', text) else 'route'
-
-
 def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
-    intent = suggestion or classify(text)
+    intent = suggestion or 'route'
     ids = {int(n) for n in re.findall(r'(?:#|任务编号|任务)\s*([0-9]{1,19})', text)}
     rows = [t for t in tasks if t['id'] in ids] if ids else tasks
     if not ids and '昨天' in text:
@@ -61,14 +33,10 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
         rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == yesterday]
     if intent in ('create', 'discuss', 'approve', 'handoff'):
         rows = []
-    elif intent == 'summarize' or ('已完成' in text and '未完成' not in text) or '做完的' in text:
+    elif intent == 'summarize':
         rows = [t for t in rows if t['status'] == 'completed']
     elif intent == 'inspect' and not (ids or re.search('产物|交付|来源|结果|全部|完成了吗|做完了没', text)):
         rows = [t for t in rows if t['status'] not in TERMINAL]
-        for phrase, status in [('暂停', 'paused'), ('运行中', 'running'), ('阻塞', 'blocked'), ('失败', 'failed')]:
-            if phrase in text:
-                rows = [t for t in rows if t['status'] == status]
-                break
     elif intent == 'route':
         rows = [t for t in rows if t['status'] not in TERMINAL]
     # 先定位指代对象再检查状态，避免误把更早的可操作任务当成刚才那项。
@@ -151,22 +119,3 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'route', 'approve', 'handoff'))
-
-
-def inline_prompt(text, previous=None):
-    """纯文本请求仅接续上一份可见草稿，不访问任务、项目或工具。"""
-    text = text.strip()
-    if (len(text) > 2000 or project_name(text) or re.search(
-            r'密码|密钥|令牌|凭据|https?://|@|[/\\]|token|secret|api.key|#\d|文件|附件|授权|审批|发给|发送|上传|下载|保存|删除|执行|定时|联网|搜索|查找|工作目录|项目|任务|后台|提醒|发布|交接|取消|暂停|继续工作', text, re.I)):
-        return None
-    follow = previous and re.match(r'^(?:请|帮我)?(?:再|更|换个|改成|改为|改短|缩短|精简|润色一下|活泼|简短|换一种|语气|把它|把上面)', text)
-    if not follow and not re.search(r'直接(?:回复|回答|给我)|只(?:需|要)?(?:回复|回答|给出|输出)|^(?:请|帮我|麻烦你|请帮我)?(?:翻译|解释|润色|改写|写一[段句首条封]|起草一[段封]|什么是)', text):
-        return None
-    if re.search('使用工具|调用工具', re.sub('(?:不用|不|不要|无需)(?:使用|调用)工具', '', text)):
-        return None
-    original = previous['original'] if follow else text
-    content = dict(原始要求=original)
-    if follow:
-        content.update(上一稿=previous['draft'], 本次修改=text)
-    return original, ('仅在当前对话内回答或修改文字，保留原始要求中的字数、格式和范围限制。只输出答复正文。'
-                      '未提供的时间、地点、人物和数字请省略，不自行补全。没有工具，不得声称已执行外部操作。\n' + json.dumps(content, ensure_ascii=False))

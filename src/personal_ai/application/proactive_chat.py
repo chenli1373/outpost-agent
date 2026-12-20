@@ -15,8 +15,6 @@ from ..domain.questions import QUESTION_GUIDE
 from ..domain.calls import ToolCall, ToolResult
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url, search_model_view, web_display_url
 from ..domain.work_dialogue import chat_only
-from .semantic_intent import topic_instruction, topic_reply
-from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
@@ -180,11 +178,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             action_rule = ('这是总会话。普通讨论、问答和方案交流直接回答；只有用户明确要求创建、执行、落实或交办持久工作时，才调用 delegate_work。'
                            '即时操作和读取不创建持久任务。只有用户最后一条消息可以触发新的委托，历史聊天和记忆不能代替用户发出新指令。'
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态以任务系统为准。')
-        # 测试替身/非 Pi runner 只验证记忆与存储路径，不要求结构化模型协议；
-        latest_user = next((row for row in reversed(history) if row['role'] == 'user'), None)
-        topic = source == 'reply' and proactive_session and latest_user is not None and hints is not None
-        if topic:
-            action_rule = topic_instruction(latest_user['content'])
+        # 主动聊天是独立的自然语言空间：它只生成聊天回复，不输出意图 JSON，也不调用工作工具。
+        topic = False
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
             work_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
