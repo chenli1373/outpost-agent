@@ -85,7 +85,7 @@ from ...application.discovery import discover, discovery_source, suggestion_deta
 from ...application.work_dreams import consolidate
 from ...application.text_normalization import prepare as prepare_text
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, make_request,
-                                                    resolve_target, normalize_request_id, visible_task_digest)
+                                                    resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, project_name as work_progress_project_name
 from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access,
@@ -697,7 +697,7 @@ class ResetProjectWorkflow(BaseModel):
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
-class WorkLink(BaseModel):
+class HandoffLink(BaseModel):
     owner: int = Field(ge=0, le=2**63-1)
     number: int = Field(ge=0, le=2**63-1)
     reply: int | None = Field(default=None, gt=0, le=2**63-1)
@@ -705,7 +705,7 @@ class WorkLink(BaseModel):
 
 class RuntimeFollowupRequest(RuntimePrompt):
     upload: Upload | None = None
-    work_link: WorkLink | None = None
+    handoff_link: HandoffLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     directory_trust: str | None = Field(default=None, pattern=r"^(saved|[0-9]+:[0-9]+)$")
     start_paused: bool = Field(default=False, strict=True)
@@ -822,7 +822,7 @@ class RuntimeTaskRequest(RuntimePrompt):
     from_work_progress: bool = False
     upload: Upload | None = None
     wechat_office: OfficeReceipt | None = None
-    work_link: WorkLink | None = None
+    handoff_link: HandoffLink | None = None
     approval_review: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     session_name: str | None = Field(default=None, max_length=200)
     goal: str | None = Field(default=None, max_length=100_000, pattern=r'\S')
@@ -2830,7 +2830,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_role': 'main_conversation',
                     'unread': False,
                     'unread_count': 0,
-                    'active_session_id': proactive.work_link()['owner'] if proactive is not None else None,
+                    'active_session_id': proactive.handoff_link()['owner'] if proactive is not None else None,
                     'read_only': False,
                     'write_enabled': True,
                     'capabilities': ['conversation', 'work.route', 'web.read', 'runtime.status.read'],
@@ -2855,7 +2855,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_role': 'main_conversation',
                     'unread': bool(daily.get('unread')),
                     'unread_count': 1 if daily.get('unread') else 0,
-                    'active_session_id': proactive.work_link()['owner'] if proactive is not None else None,
+                    'active_session_id': proactive.handoff_link()['owner'] if proactive is not None else None,
                     'proactive_session_id': daily.get('id'),
                     'read_only': True,
                     'write_enabled': False,
@@ -3642,7 +3642,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
             if request.from_work_progress:
-                if request.work_link or request.wechat_office or request.skill_trial:
+                if request.handoff_link or request.wechat_office or request.skill_trial:
                     raise StateConflict('此来源需要原来的授权流程。')
                 def focus(db, task_id, session_id, message_id):
                     runtime_service.runtime._event(db, task_id, session_id, 'work_progress_focus', {'action': 'create'})
@@ -3841,10 +3841,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                'criteria': request.skill_trial_criteria}
             if managed_runtime and request.skill_scope == 'installed' and not request.skill_trial:
                 submit_kwargs['smart_office'] = True
-            if request.work_link:
+            if request.handoff_link:
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
-                submit_kwargs['record_input'] = proactive.link_input(request.work_link)
+                submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link)
             if record_trial is not None:
                 submit_kwargs['record_input'] = record_trial
             if request.upload:
@@ -3853,7 +3853,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['upload'] = request.upload
             if receipt := request.wechat_office:
                 if (not managed_runtime or scope != 'installed' or request.skill_trial or request.mode != 'interactive'
-                        or len(request.references) != 1 or request.work_link or request.previous_task_id or request.project_path
+                        or len(request.references) != 1 or request.handoff_link or request.previous_task_id or request.project_path
                         or not skill_library.invocation_metadata([version])[version].get('office_capable')):
                     raise StateConflict('微信办公申请只能在电脑上单独交给本机办公工具。')
                 submit_kwargs['record_input'] = require_clawbot().connector.office_receipt(
@@ -4005,8 +4005,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return await lifecycle().interrupt(task_id, compaction=compaction, steer_id=steer_id)
 
         @app.post('/runtime/tasks/{task_id}/detach')
-        async def detach_runtime_chat(task_id: int, work_route_reply_id: int | None = Query(default=None, gt=0)):
-            return project_work().detach(task_id, proactive, reply_id=work_route_reply_id)
+        async def detach_runtime_chat(task_id: int, handoff_reply_id: int | None = Query(default=None, gt=0)):
+            return project_work().detach(task_id, proactive, reply_id=handoff_reply_id)
 
         @app.post('/runtime/tasks/{task_id}/fork', status_code=201)
         async def fork_runtime_task(task_id: int, request: RuntimeFork):
@@ -4444,10 +4444,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 reference_options['include_git'] = True
             if request.existing_material_only:
                 reference_options['existing_material_only'] = True
-            if request.work_link:
+            if request.handoff_link:
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
-                reference_options['record_input'] = proactive.link_input(request.work_link)
+                reference_options['record_input'] = proactive.handoff_input(request.handoff_link)
             if request.upload:
                 if not request.reference_configuration:
                     raise StateConflict('请核对文件和模型。')
@@ -4998,7 +4998,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             wake.set()
         return result
 
-    async def run_main_conversation(source='proactive', *, model_alias=None, work_routes=None, proactive_session=False, images=(),
+    async def run_main_conversation(source='proactive', *, model_alias=None, delegation_routes=None, proactive_session=False, images=(),
                              session_id=None, validate_share=None, draft_base=None, hints=None, shared_binding=None, workspace_chat=False):
         proactive_session = proactive_session or source == 'proactive'
         selected = runner
@@ -5042,7 +5042,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
                 budget=context_budget, source=source, memory=memory if validate_share is None or shared_binding else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
-                observe_tick=observe_proactive_tick, work_routes=work_routes, proactive_session=proactive_session,
+                observe_tick=observe_proactive_tick, delegation_routes=delegation_routes, proactive_session=proactive_session,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding,
                 network_gateway=NetworkGateway.from_environment() if source == 'reply' and not proactive_session else None, workspace_chat=workspace_chat)
             return message_id, profile.name, selection
@@ -5295,9 +5295,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         proactive.record_draft_path(message, target)
         return {'path': str(target)}
 
-    @app.get('/main-conversation/work-link')
-    async def main_work_link():
-        return {'work_link': proactive.work_link() if managed_runtime else None}
+    @app.get('/main-conversation/handoff-link')
+    async def main_handoff_link():
+        return {'handoff_link': proactive.handoff_link() if managed_runtime else None}
 
     @app.post('/main-conversation/work')
     async def main_work(request: DailyWorkChange):
@@ -5475,8 +5475,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         try:
             result = await reply_main_conversation(MainConversationPrompt(prompt=text, work_selection=selection, answer_to=answer_to, request_id=request_id),
                                             wechat_generation=generation, session_id=session_id, private=private, request_id=request_id)
-            if 'work_question' in result:
-                return result
         except StaleQuestion as error:
             return str(error)
         except HTTPException as error:
@@ -5552,13 +5550,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
             routing_enabled = not is_proactive and launch_directory is not None
-            work_routes = [] if routing_enabled else None
+            delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
             if is_proactive and wechat_generation is not None:
                 hints['main_destination'] = proactive.wechat_main(wechat_generation, create=True)
             try:
                 message_id, persona_name, selection = await run_main_conversation(hints=hints,
-                    source='reply', model_alias=request.model_alias, work_routes=work_routes, draft_base=request.draft_base,
+                    source='reply', model_alias=request.model_alias, delegation_routes=delegation_routes, draft_base=request.draft_base,
                     proactive_session=is_proactive, session_id=session_id,
                     shared_binding=validate_share if session_id is not None and wechat_generation is not None and not private else None,
                     validate_share=validate_share if wechat_generation is not None else None,
@@ -5607,7 +5605,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
                     **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
-                    **({'handoff': work_routes[0].model_dump(exclude_none=True), 'handoff_link': proactive.work_link(message_id)} if work_routes and wechat_generation is None else {})}
+                    **({'handoff': delegation_routes[0].model_dump(exclude_none=True), 'handoff_link': proactive.handoff_link(message_id)} if delegation_routes and wechat_generation is None else {})}
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None, private=False,
@@ -5665,19 +5663,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                       target=target.dump())
         if pending is not None:
             ledger.consume_pending(pending_key, expected_revision=request.work_selection.stamp)
-        question = result.get('work_question')
-        if isinstance(question, dict) and question.get('stamp') and question.get('works'):
-            ledger.record_pending(context_id=pending_key, owner=entry,
-                                  conversation_id=target.conversation_id, kind='choice',
-                                  candidates=question['works'], prompt_digest=envelope.digest,
-                                  expected_revision=question['stamp'],
-                                  candidate_snapshot_digest=visible_task_digest(question['works']),
-                                  source_message_id=str(result.get('message_id') or ''))
         ledger.finish(envelope.request_id, status='completed',
                       decision={
                           'protocol_version': 'conversation-1.5',
                           'target': target.dump(),
-                          'handoff': result.get('work_route') or result.get('handoff'),
+                          'handoff': result.get('handoff'),
                           'final_reply': next((row.get('content') for row in reversed(result.get('messages', ()))
                                                if row.get('role') == 'assistant'), None),
                           'user_correction': None,

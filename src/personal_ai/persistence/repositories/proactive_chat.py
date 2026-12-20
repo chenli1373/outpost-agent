@@ -10,7 +10,6 @@ from datetime import time as clock_time
 
 from ...config import settings
 
-from ...domain.questions import model_question
 from ..database import StateConflict
 from .. import chat_schema
 from . import work_dreams, work_items, work_outputs
@@ -528,7 +527,7 @@ class ProactiveChatRecords(WorkContext):
         last = db.execute('''SELECT id,source,content FROM main_conversation_messages
             WHERE session_id=? ORDER BY id DESC LIMIT 1''', (owner,)).fetchone()
         if (not last or last['id'] != answer_to or last['source'] not in ('reply', 'proactive')
-                or not model_question(last['content'])):
+                ):
             raise StaleQuestion()
         if local:
             work = db.execute('SELECT number FROM main_work_members WHERE message=?', (answer_to,)).fetchone()
@@ -845,7 +844,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
         return message
 
-    def complete(self, generation, text, *, recall=None, work_route=False, proactive_session=False, session_id=None, draft_base=None, handoff=None):
+    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -869,7 +868,7 @@ class ProactiveChatRecords(WorkContext):
                 if item['status'] == 'draft':
                     text += (f"回复“确认交接 {item['id']}”继续进入受控工作流程，"
                              f"或回复“继续讨论 {item['id']}”补充需求。")
-            source = 'work_route' if work_route else row['source']
+            source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
             if recall is not None:
@@ -877,7 +876,7 @@ class ProactiveChatRecords(WorkContext):
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
                                            json.dumps(recall.get('diagnostics', {}))))
-            if source == 'reply' and not proactive_session and session_id is None and handoff is None and not model_question(text):
+            if source == 'reply' and not proactive_session and session_id is None and handoff is None:
                 owner = self._current(db)
                 request = db.execute("SELECT content FROM main_conversation_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (owner,)).fetchone()
                 if draft_base:
@@ -1018,14 +1017,14 @@ class ProactiveChatRecords(WorkContext):
                 FROM proactive_chat_state s WHERE s.id=1""").fetchone()
             return row[0] if row else None
 
-    def work_link(self, reply=None):
+    def handoff_link(self, reply=None):
         with self.store.session() as db:
             db.execute('BEGIN')
             owner = self._current(db)
             number = work_items.focus(db, owner)
             return {'owner': owner or 0, 'number': number, 'reply': reply}
 
-    def link_input(self, link):
+    def handoff_input(self, link):
         def record(db, task_id, session_id, input_id):
             owner = self._current(db)
             if (owner or 0) != link.owner or work_items.focus(db, owner) != link.number:
@@ -1048,7 +1047,7 @@ class ProactiveChatRecords(WorkContext):
     def record_work_receipt(self, message_id, text, *, db=None, task_id=None, input_id=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE main_conversation_messages SET source='work_receipt', content=?
-                WHERE id=? AND source='work_route'
+                WHERE id=? AND source='reply'
                 AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""", (text, message_id))
             if updated.rowcount and task_id:
                 db.execute('INSERT INTO main_work_tasks VALUES (?,?,?)', (message_id, task_id, input_id))

@@ -29,7 +29,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             return json.load(response)
 
     def owner():
-        return call('/main-conversation/work-link')['work_link']['owner']
+        return call('/main-conversation/handoff-link')['handoff_link']['owner']
 
     def memory_expiry(value):
         if value is None or value == '':

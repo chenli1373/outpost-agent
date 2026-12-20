@@ -406,8 +406,6 @@ def restore(source, destination):
                 db.execute('UPDATE wechat_private_binding SET ' + ','.join(reset))
                 if 'runtime_input_queue' in tables:
                     db.execute("DELETE FROM runtime_input_queue WHERE source='external' AND request_id GLOB 'wechat:[0-9]*'")
-                if any(row[1] == 'work_question' for row in db.execute('PRAGMA table_info(wechat_private_inputs)')):
-                    db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE work_question IS NOT NULL')
             if 'main_dream_policy' in tables:
                 db.execute('DELETE FROM main_dream_policy')
             if 'main_dream_versions' in tables:

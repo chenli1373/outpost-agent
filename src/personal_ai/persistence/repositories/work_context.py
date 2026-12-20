@@ -98,7 +98,7 @@ class WorkContext:
             LEFT JOIN main_question_answers q ON q.answer=m.id
             LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
             WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
-              AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
+              AND m.source != 'proactive' AND (c.replacement IS NULL OR c.replacement!='')
             ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1, after))
         items = []
         questions = {}

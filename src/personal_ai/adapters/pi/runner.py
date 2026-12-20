@@ -438,7 +438,7 @@ async def authorized_call(runner, prompt, before_dispatch):
 
 async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
-                        authorize_in_transaction=None, validate_result=None, work_routes=None, extra_env=None, on_event=None):
+                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, extra_env=None, on_event=None):
     call_id = started = None
     reason, tokens, tokens_partial = 'failed', None, False
     token_usage = None
@@ -454,11 +454,11 @@ async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', 
         if isinstance(runner, PiRunner):
             options = {'images': images} if images else {}
             environment = dict(extra_env or {})
-            if work_routes is not None:
+            if delegation_routes is not None:
                 environment['PERSONAL_AI_WORK_ROUTING'] = '1'
             result = await runner.run(prompt, dispatch, extra_env=environment or None, on_event=on_event, **options)
-            if work_routes is not None and result.delegation is not None:
-                work_routes.append(result.delegation)
+            if delegation_routes is not None and result.delegation is not None:
+                delegation_routes.append(result.delegation)
             text = result.text
             tokens, tokens_partial = result.tokens, result.tokens_partial
             token_usage = result.token_usage

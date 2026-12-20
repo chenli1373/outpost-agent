@@ -115,10 +115,10 @@ async def run_foreground_agent(*, runtime_service, runner, prompt, history, exec
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
-                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, work_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
+                                  budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, delegation_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
     proactive_session = proactive_session or source == 'proactive'
     if proactive_session:
-        work_routes = None
+        delegation_routes = None
     observe_tick = observe_tick or records.observe_tick
     if source == 'proactive':
         observe_tick()
@@ -157,11 +157,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态以任务系统为准。')
         # 主动聊天是独立的自然语言空间：它只生成聊天回复，不输出意图 JSON，也不调用工作工具。
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
-            work_routes = None
+            delegation_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
         if (source == 'reply' and previous and not images and not draft_base and not proactive_session
                 and personal_fact_question(previous['content'])):
-            work_routes = None
+            delegation_routes = None
             action_rule = '这是一个个人事实问题。直接回答，不延伸提问或邀约。依据不足就说不确定。'
         elif source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
@@ -330,7 +330,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # an explicit, backend-validated handoff rather than a hidden task creation.
         foreground = getattr(records, 'foreground_runtime', None)
         if (foreground is not None and isinstance(runner, PiRunner) and source == 'reply'
-                and not proactive_session and workspace_chat and work_routes is None):
+                and not proactive_session and workspace_chat and delegation_routes is None):
             authorize()
             text = await _run_foreground_agent(
                 runtime_service=foreground, runner=runner, prompt=prompt, history=(),
@@ -341,7 +341,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             text = await measured_call(records.store, runner, prompt, kind='main_conversation', owner=generation,
                                        attempt=1, model=model, stage='AgentLoop', authorize=authorize,
                                        on_event=on_pi_event, automatic=source == 'proactive',
-                                       work_routes=work_routes,
+                                       delegation_routes=delegation_routes,
                                        save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db),
                                        images=image_parts)
         authorize()
@@ -366,17 +366,17 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         # 持久工作只由模型实际调用 delegate_work 表达；即时工具调用永远不创建任务。
-        draft = bool(work_routes and not proactive_session)
-        if hints is not None and work_routes:
-            hints['delegation'] = [route.model_dump() if hasattr(route, 'model_dump') else dict(route) for route in work_routes]
+        draft = bool(delegation_routes and not proactive_session)
+        if hints is not None and delegation_routes:
+            hints['delegation'] = [route.model_dump() if hasattr(route, 'model_dump') else dict(route) for route in delegation_routes]
         handoff = {} if draft else None
-        message_id = records.complete(generation, text, work_route=False,
+        message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
             handoff=handoff)
         if handoff:
             hints['handoff'] = handoff
-            if work_routes:
-                work_routes.clear()
+            if delegation_routes:
+                delegation_routes.clear()
     except asyncio.CancelledError:
         records.fail(generation, 'interrupted', release_unstarted=True)
         raise
