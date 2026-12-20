@@ -88,7 +88,8 @@ from ...application.conversation_hardening import (ConversationLedger, Execution
                                                     resolve_target, normalize_request_id, visible_task_digest)
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, project_name as work_progress_project_name
-from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
+from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access,
+                                                    run_foreground_agent)
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
@@ -2264,6 +2265,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 )
                 from ...application.approval_review import ApprovalReviewer
                 runtime_service.approval_reviewer = ApprovalReviewer(runtime_service, frozen_runner)
+            # Immediate workspace turns borrow the formal Runtime tool chain but are
+            # purged after the turn; they are not user-visible persistent tasks.
+            proactive.foreground_runtime = runtime_service if isinstance(runtime_service, RuntimeService) else None
             if runtime_service is not None:
                 set_persona_store = getattr(runtime_service, 'set_persona_store', None)
                 if set_persona_store is not None:
@@ -2720,8 +2724,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         def validate():
                             if model_catalog and model_choice(model_catalog.default) != selection:
                                 raise StateConflict('工作模型已改变，请重新核对。')
-                        raw = await asyncio.wait_for(measured_call(store, selected, question, kind='work_progress', owner=0,
-                            attempt=1, model=identity, stage='工作台语义判断', authorize=validate), timeout=60)
+                        if not isinstance(selected, PiRunner) or not isinstance(runtime_service, RuntimeService):
+                            raise StateConflict('工作台语义判断必须使用统一 Pi Agent Loop')
+                        raw = await asyncio.wait_for(run_foreground_agent(
+                            runtime_service=runtime_service, runner=selected, prompt=question, history=(),
+                            execution_root=Path(getattr(selected, 'session_cwd', None) or Path.cwd()),
+                            budget=budget, model=identity), timeout=60)
                         candidate = json.loads(raw.strip().removeprefix('```json').removesuffix('```').strip())
                         action = candidate.get('action') if isinstance(candidate, dict) else None
                         if action == 'reply' and isinstance(candidate.get('reply'), str) and candidate['reply'].strip():
@@ -5599,7 +5607,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
                     **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
-                    **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes and wechat_generation is None else {})}
+                    **({'handoff': work_routes[0].model_dump(exclude_none=True), 'handoff_link': proactive.work_link(message_id)} if work_routes and wechat_generation is None else {})}
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None, private=False,

@@ -5227,7 +5227,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             'model_selection': {'alias': result.get('model_alias'),
                                                 'context_window': result.get('context_window')},
                         }
-                        work_route = result.get('work_route')
+                        work_route = result.get('handoff')
                         if work_route is None and not inbox_paths:
                             reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
                             if reply is not None:
@@ -5412,7 +5412,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         continue
                     body = {'prompt': prompt} | references
                     if workspace_chat and task is None and not background_handoff:
-                        link = result.get('work_link') if work_route else call_api('/main-conversation/work-link').get('work_link')
+                        link = result.get('handoff_link') if work_route else call_api('/main-conversation/work-link').get('work_link')
                         if link:
                             body['work_link'] = link
                     if input_images:

@@ -8,12 +8,20 @@ from copy import copy
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
+from ..adapters.pi.model import PiModelAdapter
+from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
+from ..capabilities.registry import ToolRegistry
+from ..policy.permissions import PermissionBroker
+from ..policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
+from ..runtime.engine import AgentLoop
+from ..runtime.hooks import RuntimeHooks
+from ..persistence.repositories.runtime import RuntimeStore
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.work_dialogue import chat_only
-from .conversation_tool_bridge import ConversationToolBridge
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
@@ -41,43 +49,64 @@ _SENSITIVE_PARTS = {'.git', '.env', '.aws', '.ssh', 'credentials', 'secrets', 'p
                    'tokens', 'passwords', 'id_rsa'}
 
 
-def _immediate_target(root: Path, intent, user_text: str) -> Path | None:
-    """Resolve a user/model target inside the current project, never globally."""
-    target = str(getattr(intent, 'target', '') or '').strip()
-    if not target:
-        match = re.search(r'(?:文件|目录|路径|查看|读取|检查)\s*[：:]?\s*([\w./\\-]+)', user_text)
-        target = match.group(1) if match else ''
-    if not target or target.startswith(('/', '~')):
-        return None
-    candidate = (root / target).resolve()
-    try:
-        candidate.relative_to(root.resolve())
-    except ValueError:
-        return None
-    if '..' in Path(target).parts or any(part.lower() in _SENSITIVE_PARTS or part.startswith('.')
-                                          for part in Path(target).parts):
-        return None
-    return candidate
 
+async def run_foreground_agent(*, runtime_service, runner, prompt, history, execution_root, budget,
+                                model, on_event=None, gateway=None):
+    """Run an immediate main-conversation turn through the same Pi/Runtime tool chain.
 
-def _read_immediate_target(root: Path, intent, user_text: str) -> tuple[str, str]:
-    path = _immediate_target(root, intent, user_text)
-    if path is None:
-        return 'blocked', '没有找到位于当前项目目录内的明确目标，未执行读取。'
-    if not path.exists():
-        return 'failed', f'目标不存在：{path.relative_to(root)}'
-    if path.is_dir():
-        names = sorted(item.name for item in path.iterdir())[:200]
-        return 'completed', f'目录 {path.relative_to(root)} 的条目：\n' + '\n'.join(f'- {name}' for name in names)
-    if path.suffix.lower() not in _TEXT_EXTENSIONS:
-        return 'blocked', '该目标不是受支持的文本材料，未执行读取。'
-    if path.stat().st_size > 128 * 1024:
-        return 'blocked', '目标文件超过单次只读上限，未执行读取。'
+    The Runtime rows are deliberately ephemeral: they exist only for the duration of this
+    turn so the standard permission, policy, tool registry, audit and hook code can be
+    reused without exposing an immediate chat operation as a persistent task.
+    """
+    runtime = runtime_service.runtime
+    task_id = session_id = None
+    adapter = None
     try:
-        content = path.read_text(encoding='utf-8')
-    except (OSError, UnicodeError) as exc:
-        return 'failed', f'读取目标失败：{type(exc).__name__}'
-    return 'completed', f'文件 {path.relative_to(root)} 的只读内容如下：\n---\n{content}\n---'
+        selection = {'context_window': budget.context_window,
+                     'max_output_tokens': budget.output_reserve}
+        task_id = runtime.create_task(
+            'foreground main conversation', mode='interactive', model_call_limit=2,
+            tool_call_limit=12, tool_proposal_limit=12,
+            context_chars_limit=budget.context_window, model_selection=selection,
+            notify_completion=False, session_name='foreground',
+        )
+        session_id = runtime.create_session(task_id)
+        permission = PermissionBroker()
+        permission.authorize(
+            {'document.read', 'shell.command', 'network.read'},
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+        permission.read_roots = frozenset({str(execution_root)})
+        runtime.set_permission(task_id, permission)
+        policy = PolicyReview(
+            allowed_roots=(execution_root,), writable_roots=(),
+            protected_roots=tuple(path for path in (execution_root / '.git', execution_root / '.env') if path.exists()),
+            private_roots=(execution_root / '.git', execution_root / '.env'),
+            allowed_commands=RUNTIME_SHELL_COMMANDS,
+        )
+        gateway = gateway or (runtime_service.gateway_factory() if runtime_service.gateway_factory else None)
+        registry = ToolRegistry((*(ToolRegistry().list()), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL))
+        adapter = PiModelAdapter(runner, registry=registry)
+        adapter.bind_runtime(task_id=task_id, session_id=session_id, runtime=runtime,
+                             gateway=gateway, policy=policy, permission=permission)
+        adapter.bind_tool_hooks(runtime_service.hooks if runtime_service is not None else RuntimeHooks())
+        for message in history:
+            runtime.append_message(session_id, message)
+        loop = AgentLoop(adapter, runtime, registry=registry, gateway=gateway, policy=policy,
+                         permission=permission, max_turns=2, max_context_chars=budget.context_window,
+                         hooks=runtime_service.hooks if runtime_service is not None else RuntimeHooks())
+        result = await loop.run(task_id, session_id, prompt)
+        if result.status != 'completed' or not result.text:
+            raise StateConflict(f'前台工具回合未完成：{result.reason or result.status}')
+        return result.text
+    finally:
+        if adapter is not None:
+            close = getattr(adapter, 'close', None)
+            if close is not None:
+                await close()
+        if task_id is not None:
+            with runtime.store.session() as db:
+                RuntimeStore.purge_interactive(db, [task_id])
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
@@ -288,30 +317,28 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             path = Path(image['path'])
             image_parts.append({'type': 'image', 'data': base64.b64encode(path.read_bytes()).decode('ascii'),
                                 'mimeType': image.get('mime_type') or mimetypes.guess_type(path.name)[0] or 'image/png'})
-        tool_env = None
-        bridge = None
-        if isinstance(runner, PiRunner) and source == 'reply' and not proactive_session and workspace_chat:
-            bridge = ConversationToolBridge(execution_root, network_gateway,
-                on_tool=lambda detail: records.record_tool_event(generation, detail))
-            port = await bridge.start()
-            tool_env = {
-                'PERSONAL_AI_TOOL_PORT': str(port),
-                'PERSONAL_AI_TOOL_NAMES': 'read,bash,web_search,web_fetch',
-                'PERSONAL_AI_NETWORK_TOOLS': 'web_search,web_fetch',
-            }
-        try:
-            def on_pi_event(event):
-                if isinstance(event, dict):
-                    records.record_tool_event(generation, event)
+        def on_pi_event(event):
+            if isinstance(event, dict):
+                records.record_tool_event(generation, event)
+        # Immediate workspace operations use the standard Runtime policy/tool chain.
+        # Delegation-capable turns keep the Pi runner envelope so delegate_work remains
+        # an explicit, backend-validated handoff rather than a hidden task creation.
+        foreground = getattr(records, 'foreground_runtime', None)
+        if (foreground is not None and isinstance(runner, PiRunner) and source == 'reply'
+                and not proactive_session and workspace_chat and work_routes is None):
+            authorize()
+            text = await _run_foreground_agent(
+                runtime_service=foreground, runner=runner, prompt=prompt, history=(),
+                execution_root=execution_root, budget=budget, model=model,
+                on_event=on_pi_event, gateway=network_gateway,
+            )
+        else:
             text = await measured_call(records.store, runner, prompt, kind='main_conversation', owner=generation,
                                        attempt=1, model=model, stage='AgentLoop', authorize=authorize,
-                                       on_event=on_pi_event,
-                                       automatic=source == 'proactive', work_routes=work_routes,
-                                       extra_env=tool_env,
-                                       save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)
-        finally:
-            if bridge is not None:
-                await bridge.close()
+                                       on_event=on_pi_event, automatic=source == 'proactive',
+                                       work_routes=work_routes,
+                                       save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db),
+                                       images=image_parts)
         authorize()
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')
