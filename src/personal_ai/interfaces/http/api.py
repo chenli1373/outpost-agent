@@ -5614,11 +5614,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, private=private)
-        except BaseException:
+        except BaseException as error:
             if pending is not None:
                 ledger.release_pending(pending_key)
-            ledger.finish(envelope.request_id, status='failed',
-                          decision={'target': target.dump(), 'status': 'failed'})
+            ledger.finish(envelope.request_id, status='failed', decision={
+                'protocol_version': 'conversation-1.5',
+                'target': target.dump(),
+                'status': 'failed',
+                'error_category': type(error).__name__,
+                'error': str(error)[:300],
+            })
             raise
         result = dict(result, request_id=envelope.request_id,
                       decision_id=envelope.request_id,
