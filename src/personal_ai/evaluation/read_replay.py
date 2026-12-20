@@ -169,7 +169,7 @@ class ReadReplay(PiRunner):
     async def budget(self):
         return self.context_budget or await self.runner.budget()
 
-    async def run(self, prompt, on_dispatch=None):
+    async def run(self, prompt, on_dispatch=None, *, on_event=None):
         self.outputs = {}
         self.script_artifacts = []
         self.tool_trace = []
@@ -287,6 +287,7 @@ class ReadReplay(PiRunner):
                     adapter = AgentExecutionService.adapter(isolated, registry=registry, reuse_session=True,
                                              authorize_dispatch=lambda _: on_dispatch() if on_dispatch else None,
                                              on_tool_review=self.on_tool_review)
+                    adapter.progress = on_event
                     readable_files = self.files.keys() | self.skill_files.keys()
                     if invocation_path is not None:
                         readable_files.add(REPLAY_INVOCATION_FILE)

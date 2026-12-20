@@ -1975,7 +1975,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         return load
 
     def show_status(task):
-        daily = task is None and workspace_chat and not in_work_progress
+        main = task is None and workspace_chat and not in_work_progress
         if main:
             print('当前会话：主会话')
             choices = footer_models or {}
@@ -2004,12 +2004,12 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 print('上一轮用量：未知')
         elif in_work_progress:
             print('当前会话：工作进展 · 总会话')
-        status_path = status_endpoint(task, selected if daily else model_alias)
+        status_path = status_endpoint(task, selected if main else model_alias)
         try:
             current = call_api(status_path)
         except HTTPError as error:
             if task is None and error.code == 404:
-                prefix = '' if daily else '尚未提交任务。 | '
+                prefix = '' if main else '尚未提交任务。 | '
                 print(prefix + '账户余额：不可查询（当前模型未配置或运行时未启用）')
                 return
             if error.code != 429 and not 500 <= error.code < 600:

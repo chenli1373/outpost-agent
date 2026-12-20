@@ -1,5 +1,5 @@
 """只在已有自动额度内整理指定工作的文本，不提供工具或执行入口。"""
-from .agent_execution import execute_agent
+from .agent_execution import agent_budget, execute_agent
 
 import asyncio
 from copy import copy
@@ -8,7 +8,6 @@ import json
 import logging
 import re
 
-from ..adapters.pi.runner import PiRunner
 from ..domain.work_versions import version_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..persistence.repositories import work_dreams as dreams
@@ -112,11 +111,10 @@ async def consolidate(records, job, resolve, busy, budget):
         if identity != job['identity'] or runner is None:
             dreams.defer(store, job, 'model_changed')
             return
-        if isinstance(runner, PiRunner):
-            runner = copy(runner)
-            runner.session_cwd = None
-            runner.replay_shell = False
-            budget = await runner.budget()
+        runner = copy(runner)
+        runner.session_cwd = None
+        runner.replay_shell = False
+        budget = await agent_budget(runner, budget)
         prompt = prompt_for(job)
         if not budget or not budget.fits(prompt):
             dreams.defer(store, job, 'oversize')

@@ -56,6 +56,13 @@ def initialize_version_tables(store):
             db.execute('UPDATE skill_versions SET dependencies=? WHERE id=?',
                        (json.dumps(document_dependencies, ensure_ascii=False), row['id']))
 
+        # 一次性改写早期以项目原文为键的绑定。当前摘要键优先，运行时只读一种格式。
+        for key, version in db.execute("SELECT key,value FROM settings WHERE key GLOB 'project_skill:*'").fetchall():
+            baseline, scope, project = json.loads(key.partition(':')[2])
+            digest = sha256(project.encode()).hexdigest()
+            current = 'project_skill_digest:' + json.dumps([baseline, scope, digest])
+            db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)', (current, version))
+            db.execute('DELETE FROM settings WHERE key=?', (key,))
     identity.initialize(store)
 
 
@@ -91,16 +98,38 @@ class SkillVersions:
         row = db.execute('SELECT value FROM settings WHERE key=?', (self.setting + scope,)).fetchone()
         if row and not self.needs_review(db, row[0]):
             return row[0]
-        return self.baseline if db.execute('SELECT 1 FROM skill_versions WHERE id=?', (self.baseline,)).fetchone() else None
+        return self.baseline if db.execute('SELECT 1 FROM skill_versions WHERE id=? AND (scope IS NULL OR scope=?)', (self.baseline, scope)).fetchone() else None
 
     def current(self, scope):
         with self.store.session() as db:
             return self.active(db, scope)
 
+    def initialize_personal(self, scope, markdown):
+        """只登记首份纯文本个人工作流；不授权模型、不启用收件或覆盖已发布版本。"""
+        if not markdown.strip() or '\x00' in markdown or len(markdown.encode()) > 65536:
+            raise StateConflict('请提供非空的工作流正文，最多 64 KiB。')
+        try:
+            document = parse(markdown)
+        except SkillFormatError as error:
+            raise StateConflict(str(error)) from error
+        if document.markdown != markdown:
+            raise StateConflict('这里只登记纯文本说明，含资源、工具或元数据的 Skill 请通过技能库安装。')
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM skill_versions WHERE id=?', (self.baseline,)).fetchone() or db.execute(
+                    'SELECT 1 FROM settings WHERE key=?', (self.setting + scope,)).fetchone():
+                raise StateConflict('已登记个人工作流。更改现有流程需要提交修订并验收。')
+            db.execute('INSERT INTO skill_versions(id,markdown,scope) VALUES (?,?,?)', (self.baseline, markdown, scope))
+            owner = 'workflow:' + uuid4().hex
+            identity.register(db, owner, 'personal', {'kind': 'user_workflow', 'scope': scope})
+            identity.attach(db, self.baseline, owner)
+            _bind_workflow_rules(db, self.baseline, None)
+        return {'version': self.baseline, 'digest': sha256(markdown.encode()).hexdigest()}
+
     def require_current(self, scope):
         version = self.current(scope)
         if version is None:
-            raise StateConflict('当前工作流没有个人 Skill；请先登记并启用相应 Skill，或使用普通 Runtime 对话')
+            raise StateConflict('当前工作流没有个人 Skill；请先登记个人工作流，或使用普通 Runtime 对话')
         return version
 
     @staticmethod
@@ -198,11 +227,7 @@ class SkillVersions:
         digest = sha256(project_key.encode()).hexdigest()
         current = db.execute('SELECT value FROM settings WHERE key=?',
                              (self._project_setting(scope, digest),)).fetchone()
-        if current:
-            return current[0]
-        legacy = 'project_skill:' + json.dumps([self.baseline, scope, project_key])
-        row = db.execute('SELECT value FROM settings WHERE key=?', (legacy,)).fetchone()
-        return row[0] if row else None
+        return current[0] if current else None
 
     def project_binding(self, scope, project_key):
         with self.store.session() as db:
@@ -211,10 +236,8 @@ class SkillVersions:
     def set_project_binding(self, scope, project_key, version):
         digest = sha256(project_key.encode()).hexdigest()
         key = self._project_setting(scope, digest)
-        legacy = 'project_skill:' + json.dumps([self.baseline, scope, project_key])
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('DELETE FROM settings WHERE key=?', (legacy,))
             if version is None:
                 db.execute('DELETE FROM settings WHERE key=?', (key,))
             else:
@@ -256,15 +279,6 @@ class SkillVersions:
                                  (self._project_setting(scope, project_digest),)).fetchone()
             if current:
                 bound = current[0]
-            else:
-                # Old bindings store the project key rather than its digest.
-                prefix = 'project_skill:' + json.dumps([self.baseline, scope])[:-1] + ', '
-                for key, version in db.execute('SELECT key,value FROM settings WHERE substr(key,1,?)=?',
-                                               (len(prefix), prefix)):
-                    project_key = json.loads(key.removeprefix('project_skill:'))[2]
-                    if sha256(project_key.encode()).hexdigest() == project_digest:
-                        bound = version
-                        break
         parent = plan['baseline_version']
         if parent is None:
             if 'runtime_persona' not in plan:

@@ -1,5 +1,5 @@
 """个人包候选的计量生成与已完成回包恢复；不执行发布。"""
-from .agent_execution import execute_agent
+from .agent_execution import agent_budget, execute_agent
 
 
 import asyncio
@@ -294,7 +294,7 @@ async def plan_package_candidate(candidates, number, *, runner, model_id, call_l
 
 
 async def execute_package_revision(candidates, job, *, resolve_runner, context_budget=None, should_yield=None):
-    from ..adapters.pi.runner import PiRunner, WorkerError
+    from ..adapters.pi.runner import WorkerError
     from ..runtime.context import ContextLimit
 
     def authorize(db):
@@ -321,9 +321,9 @@ async def execute_package_revision(candidates, job, *, resolve_runner, context_b
                 candidates.finish_execution(job, 'waiting', str(error))
                 return
         runner, model_id = resolve_runner(job['model_selection'])
-        budget = await runner.budget() if isinstance(runner, PiRunner) else context_budget
+        budget = await agent_budget(runner, context_budget)
         candidates.freeze_budget(job, budget)
-        if isinstance(runner, PiRunner) and budget is not None and budget.thinking_level is not None:
+        if budget.thinking_level is not None:
             runner = runner.for_evaluation(budget.thinking_level)
         options = dict(runner=runner, model_id=model_id, call_limit=job['call_limit'],
                        authorize=authorize, budget=budget, before_dispatch=check_foreground)

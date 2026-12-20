@@ -2,7 +2,7 @@
 from hashlib import sha256
 import re
 
-from ...domain.work_dialogue import new_topic, parse_turn, recall_target, title_key
+from ...domain.work_dialogue import parse_turn, recall_target, title_key
 from ..database import StateConflict
 
 SCHEMA = '''
@@ -140,70 +140,14 @@ def transition(db, owner, turn):
     return changed
 
 
-def should_attach_to_work(text, *, selection=None, answer_to=None):
-    """Only explicit work continuity becomes a work member.
-
-    The main conversation remains usable while a work is active. A greeting,
-    mood update, or unrelated question must not silently enter the old work's
-    context merely because it shares the same front-end conversation.
-    """
-    if selection is not None or answer_to is not None:
-        return True
-    if new_topic(text) or recall_target(text) not in (None, ''):
-        return True
-    turn = parse_turn(text)
-    if turn and (turn.action or turn.has_request):
-        return True
-    return bool(re.search(
-        r'(?:开始|执行|交办|落实|实施|做完|修改|补充|重试|恢复|暂停|取消|验收|交付|继续(?:修改|做)|接着(?:修改|做))',
-        text)) and not re.search(r'(?:怎么做|如何做|先讨论|只是讨论|不要执行|不做)', text)
-
-
 def attach(db, owner, message, role, text, selection=None):
-    # 只在用户明确划分主题时自动分组，助手输出不能改变焦点或结项。
+    # 落库只沿用明确选择的范围。消息正文不是控制指令，不能在模型判断前改变工作焦点。
     changed = []
-    if role == 'user':
-        archive_accepted(db, owner)
-        turn = parse_turn(text)
-        if selection:
-            changed = select_recall(db, owner, text, selection)
-        elif title := new_topic(text):
-            changed = [update(db, owner, 'start', title)]
-        elif turn and turn.has_request:
-            changed = transition(db, owner, turn)
-            if turn.offset:
-                db.execute('INSERT INTO main_work_segments VALUES (?,?)', (message, turn.offset))
-        else:
-            _start_topic(db, owner, message, text)
+    if role == 'user' and selection:
+        changed = select_recall(db, owner, text, selection)
     if number := focus(db, owner):
-        if should_attach_to_work(text):
-            db.execute('INSERT INTO main_work_members VALUES (?,?)', (message, number))
+        db.execute('INSERT INTO main_work_members VALUES (?,?)', (message, number))
     return changed
-
-
-def _start_topic(db, owner, message, text):
-    # 讨论、方案比较和“先不写代码”是主会话里的普通交流，不应因为
-    # 出现“讨论/规划”就自动创建持久工作。只有明确交办或执行时才建项。
-    if (re.search(r'(?:讨论|聊聊|说说|方案|想法)', text)
-            and not re.search(r'(?:开始|执行|交办|做成|生成|写出|修改|落地|实施|安排任务)', text)
-            and re.search(r'(?:不写|不改|先不|只是|先讨论|仅讨论)', text)):
-        return
-    match = re.match(r'^(?:我们)?(?:独立任务[：:]|新工作[：:]|另一个任务[：:]|(?:先|另外|现在|接下来)(?:讨论|聊聊|说说|谈谈|处理|准备))\s*([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
-    switch = re.match(r'^(?:我们)?(?:切回|回到|继续讨论|接着聊)([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
-    if (not match and not switch and not focus(db, owner)
-            and not db.execute('SELECT 1 FROM main_work_sources WHERE owner=?', (owner,)).fetchone()
-            and not db.execute('SELECT 1 FROM main_conversation_messages WHERE session_id=? AND id<?',
-                               (owner, message)).fetchone()):
-        match = re.match(r'^(?:请|麻烦)?(?:帮我|替我|给我)((?:整理|准备|写|制作|修改|安排|规划|分析|调查|核对)[^，,。！？：:\n]{1,30})(?:[，,。：:]|$)', text)
-    if match or switch:
-        title = (match or switch)[1].strip()
-        row = db.execute('SELECT number,state FROM main_work_items WHERE owner=? AND title=?', (owner, title)).fetchone()
-        if row and (switch or row['state'] not in CLOSED):
-            update(db, owner, 'focus', number=row[0])
-        elif not row and match and title:
-            created = update(db, owner, 'start', title)
-            if text.startswith(('独立任务：', '独立任务:')):
-                db.execute('INSERT INTO main_work_standalone VALUES (?,?)', (owner, created['number']))
 
 
 def archive_accepted(db, owner):
@@ -221,8 +165,7 @@ def archive_accepted(db, owner):
         WHERE i.owner=?
         GROUP BY i.number HAVING count(*)=2 AND count(c.message)=0 AND receipt IS NOT NULL''', (owner, owner, owner))
     for row in rows.fetchall():
-        match = re.match(r'已交办后台任务 #(\d+) ', row['receipt'])
-        task_id = row['linked'] or (int(match[1]) if match else None)
+        task_id = row['linked']
         if not task_id or not row['request']:
             continue
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():

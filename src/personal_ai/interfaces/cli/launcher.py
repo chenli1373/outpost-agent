@@ -10,7 +10,6 @@ import socket
 import subprocess
 import sys
 import threading
-from tempfile import mkdtemp
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -58,7 +57,7 @@ def main(root, argv=(), *, development=False):
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
     parser.add_argument('--desktop', action='store_true', help='启动 Outpost 桌面应用')
     if development:
-        parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
+        parser.add_argument('--max-model-calls', type=int, help='开发版累计模型请求上限，未指定则沿用上次设置，初始为 3')
         parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的主会话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
@@ -91,7 +90,7 @@ def main(root, argv=(), *, development=False):
     port = PORT
     run = None
     if development:
-        if args.max_model_calls <= 0:
+        if args.max_model_calls is not None and args.max_model_calls <= 0:
             parser.error('--max-model-calls 必须为正整数')
         base = root / '.acceptance' / 'dev-runtime'
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -99,26 +98,23 @@ def main(root, argv=(), *, development=False):
         # acceptance state is intentionally stable across CLI restarts. This
         # keeps a real WeChat binding and conversation available after a UI
         # change while the daily app continues using root/.personal-ai.
-        current = base / 'current'
-        if not current.exists() and current.is_symlink():
-            current.unlink()
-        if not current.exists():
-            previous = sorted(
-                (path for path in base.glob('run-*') if path.is_dir()),
-                key=lambda path: path.stat().st_mtime, reverse=True,
-            )
-            if previous:
-                # Adopt the most recent pre-change acceptance run once; do not
-                # move it while an older process may still have it open.
-                current.symlink_to(previous[0].name, target_is_directory=True)
-            else:
-                current.mkdir(mode=0o700)
-        run = current
+        run = base / 'current'
+        run.mkdir(mode=0o700, exist_ok=True)
         state = run / 'state'
         state.mkdir(mode=0o700, exist_ok=True)
         budget = state / 'dev-model-budget'
         budget.mkdir(mode=0o700, exist_ok=True)
-        (budget / 'limit').write_text(str(args.max_model_calls))
+        limit = budget / 'limit'
+        if args.max_model_calls is None and limit.exists():
+            saved = limit.read_text().strip()
+            if not saved.isdecimal() or int(saved) <= 0:
+                parser.error('开发额度配置损坏，请指定 --max-model-calls')
+            args.max_model_calls = int(saved)
+        else:
+            args.max_model_calls = args.max_model_calls or 3
+            pending = budget / f'.limit-{os.getpid()}'
+            pending.write_text(str(args.max_model_calls))
+            pending.replace(limit)
         for name in ('workspace', 'outputs'):
             (run / name).mkdir(exist_ok=True)
         inbox = run / 'inbox'

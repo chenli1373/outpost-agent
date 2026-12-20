@@ -1,5 +1,5 @@
 """Coordinate low-risk Skill validation, recovery, and project publication."""
-from .agent_execution import execute_agent
+from .agent_execution import agent_budget, execute_agent
 
 
 import asyncio
@@ -11,7 +11,7 @@ import logging
 from pydantic import ValidationError
 
 from ..rsi.diagnosis import decision
-from ..adapters.pi.runner import PiRunner, WorkerError
+from ..adapters.pi.runner import WorkerError
 from ..agents.experience import (
     SkillClarificationRequired,
     SkillConsistencyConflict,
@@ -67,7 +67,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
                 'estimate': 'utf8_byte_upper_bound',
             }
             raise ContextLimit(stage)
-        if isinstance(selected_runner, PiRunner) and budget is not None and budget.thinking_level is not None:
+        if budget.thinking_level is not None:
             selected_runner = selected_runner.for_evaluation(budget.thinking_level)
         request = {'stage': stage, 'model': identity, 'prompt_sha256': sha256(prompt.encode()).hexdigest()}
         completed = checkpoint.get('completed_call')
@@ -138,7 +138,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         budgets = {}
         for selected, identity in runners.values():
             if identity not in budgets:
-                budgets[identity] = await selected.budget() if isinstance(selected, PiRunner) else context_budget
+                budgets[identity] = await agent_budget(selected, context_budget)
         role_budgets = {}
         for role, (_, identity) in runners.items():
             budget = budgets[identity]

@@ -286,7 +286,7 @@ async def learn_from_ticket(store, runner, model_id, inbox, memory, wiki, curren
         learning_attempt += 1
         return await execute_agent(
             store, runner, prompt, kind='ticket_learning', owner=str(ticket_id),
-            attempt=learning_attempt, model=model_id, stage='反馈学习', authorize=authorize,
+            attempt=learning_attempt, model=model_id, stage='反馈学习', authorize=authorize, validate_result=authorize,
         )
 
     return await learn(authorized_runner, memory, wiki, current, scope=str(inbox))

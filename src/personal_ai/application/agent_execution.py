@@ -66,6 +66,15 @@ class AgentResult:
     token_usage: TokenUsage | None = None
 
 
+async def agent_budget(runner: PiRunner, constraint: ContextBudget | None = None) -> ContextBudget:
+    """模型窗口不能被模块扩大，模块的更严限制也不能被模型覆盖。"""
+    actual = await runner.budget()
+    if constraint is None:
+        return actual
+    return ContextBudget(min(actual.context_window, constraint.context_window),
+                         max(actual.output_reserve, constraint.output_reserve), actual.thinking_level)
+
+
 class AgentExecutionService:
     """唯一的应用层模型执行入口。"""
 
@@ -119,8 +128,19 @@ class AgentExecutionService:
             bindings = (*ToolRegistry().list(), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL)
             registry = ToolRegistry(tool for tool in bindings if tool.pi_name in request.profile.tools
                                     and (root is not None or tool.pi_name not in {'read', 'bash'}))
+        # Runtime 会将异常归类为回合失败；本地授权拒绝需要原样返回给控制面。
+        denied = None
+
+        def admit(_):
+            nonlocal denied
+            try:
+                dispatch()
+            except Exception as error:
+                denied = error
+                raise
+
         adapter = self.adapter(runner, registry=registry, supports_tools=bool(foreground),
-                                 work_routing=request.work_routing, client_controls=request.client_controls, authorize_dispatch=lambda _: dispatch())
+                                 work_routing=request.work_routing, client_controls=request.client_controls, authorize_dispatch=admit)
         adapter.progress = on_event
         limit = 12 if foreground else 0
         task = runtime.create_task(request.profile.name, mode='interactive', model_call_limit=1,
@@ -139,6 +159,8 @@ class AgentExecutionService:
             runtime.event(task, session, 'user_message', {'chars': len(request.prompt)})
             result = await self.run_session(adapter, runtime, task, session, registry=registry, gateway=gateway, policy=policy,
                              permission=permission, max_turns=1, max_context_chars=budget.context_window, hooks=hooks)
+            if denied is not None:
+                raise denied
             calls = runtime.model_calls(task)
             call = calls[-1] if calls else {}
             usage = call.get('token_usage')

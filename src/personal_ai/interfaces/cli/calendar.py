@@ -372,7 +372,7 @@ def show_calendar(call_api, request, *, display, confirm):
         display(HELP)
         return
     daily = bool(_DAILY.fullmatch(request))
-    if due <= now and not main:
+    if due <= now and not daily:
         display('这个时间已经过去，请重新指定。')
         return
     deadline = None
@@ -477,13 +477,13 @@ def show_calendar(call_api, request, *, display, confirm):
     model_calls = 8 if network else 2
     tool_calls = 8 if network else 0
     display(f'定时任务确认 · {text}')
-    if main:
+    if daily:
         display('确认后执行今天这期。以后每天北京时间零点起，Outpost 首次在线时执行一次，整天离线则跳过。')
     else:
         display(f'首次 {_local_time(due.timestamp())} · 北京时间 · '
                 + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
     display(f'授权至 {_local_time(expires.timestamp())} · 结果保存在本机')
-    if not main:
+    if not daily:
         display(f'关机时不会执行。重新打开 Outpost 时，在原定时间后 {window // 3600} 小时内可补做一次，到期就跳过。')
     if parent := extra.get('after_plan'):
         display(f'等待北京时间同日计划 #{parent} 成功，超出补跑窗口则跳过，不读取前置任务内容。')

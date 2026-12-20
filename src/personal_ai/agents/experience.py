@@ -1019,7 +1019,7 @@ async def learn(execute_turn, memory, wiki, ticket, *, scope=None):
               '只有明确用户反馈中的证据才能提议记忆。不要从单纯接受中推断敏感信息、模型权限、秘密或长期习惯。不要编造过期时间。'
               '使用项目作用域。任务方法只能作为备注，不要写入或修改 Skill。'
               '只返回 JSON，包含 one_off（字符串数组）、memories（带 key、text、kind、scope、expires_at 的对象数组）和 task_methods（字符串数组）。'
-              '允许的 kind：user、feedback、project、reference。旧 kind 只为兼容历史输入。没有证据时使用空数组。\n' +
+              '允许的 kind：user、feedback、project、reference。没有证据时使用空数组。\n' +
               json.dumps(data, ensure_ascii=False))
     result = Experience.model_validate_json(await execute_turn(prompt))
     page = None

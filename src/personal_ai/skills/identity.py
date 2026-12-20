@@ -5,9 +5,6 @@ import json
 from ..persistence.database import StateConflict
 
 
-LEGACY_PERSONAL_ROOTS = ('technical-research-v1', 'project-weekly-v1')
-
-
 def register(db, identity, category, source):
     row = db.execute('SELECT category FROM skill_identities WHERE id=?', (identity,)).fetchone()
     if row is not None:
@@ -67,11 +64,6 @@ def initialize(store):
                 FROM skill_installations v JOIN skill_library l ON l.id=v.skill_id'''):
                 register(db, row['id'], row['category'], {'kind': row['source_kind'], 'locator': row['source_locator']})
                 attach(db, row['version'], row['id'])
-        for root in LEGACY_PERSONAL_ROOTS:
-            if db.execute('SELECT 1 FROM skill_versions WHERE id=? AND parent IS NULL', (root,)).fetchone():
-                identity = 'legacy:' + root
-                register(db, identity, 'personal', {'kind': 'confirmed_legacy_personal', 'root': root})
-                attach(db, root, identity)
         if 'skill_observation_trials' in tables:
             for row in db.execute("""SELECT batch_id FROM skill_observation_trials
                     WHERE candidate IS NOT NULL AND candidate_kind='new'"""):

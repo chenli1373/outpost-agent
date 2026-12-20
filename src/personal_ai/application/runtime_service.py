@@ -108,7 +108,7 @@ class RuntimeService:
         self.work_rules_root = Path(work_rules_root).resolve() if work_rules_root is not None else None
         self.project_archive_root = project_archive_root
         self.inbox_archive = inbox_archive
-        if inbox_archive is not None and project_archive_root is not None:
+        if project_archive_root is not None:
             self.runtime.initialize_delivery_directories()
         self.gateway_factory = gateway_factory
         self.policy_factory = policy_factory

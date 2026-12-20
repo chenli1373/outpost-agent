@@ -84,7 +84,7 @@ from ...application.conversation_hardening import (ConversationLedger, Execution
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, WorkConfirmation, preview as work_progress_preview
-from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat
+from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
@@ -356,6 +356,12 @@ class AutomaticModelBudget(BaseModel):
 class AutoRevisionPolicy(BaseModel):
     enabled: bool | None = None
     models: dict[Literal['candidate', 'review'], Annotated[str, Field(pattern=r'^[a-z0-9][a-z0-9_-]{0,62}$')]] | None = None
+
+
+class PersonalWorkflow(BaseModel):
+    model_config = {'extra': 'forbid'}
+    markdown: str = Field(min_length=1, max_length=65536)
+    confirm: Literal[True]
 
 
 class InstallLocalSkill(BaseModel):
@@ -5360,14 +5366,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 主会话统一承载普通交流和工作控制。只有主动聊天保持纯对话，
             # 不把没有 task_id 当成不能聊天，也不要求用户手动切换工作空间。
             if request.draft_base is not None:
-                raise StateConflict('未读取原稿。请切换到“工作任务”后再修改。')
+                if is_proactive or wechat_generation or selection or batch or request.images:
+                    raise StateConflict('请在原稿所在的电脑总会话中单独提交改写要求。')
+                proactive.work_draft(request.draft_base)
+                identity = main_conversation_memory_identity(choice if model_catalog else native_selection())
+                required = proactive.recall_dependencies({request.draft_base}).get(request.draft_base, set())
+                try:
+                    require_draft_access(required, {row['id'] for row in memory.main_context(identity)})
+                except DraftMemoryRestricted as error:
+                    raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             content = request.prompt
             work_changes = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
-            routing_enabled = not is_proactive and (launch_directory is not None or request.workspace_routing)
+            routing_enabled = not is_proactive and request.draft_base is None and (launch_directory is not None or request.workspace_routing)
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
             if request.client_controls and wechat_generation is None and not is_proactive:
@@ -7406,6 +7420,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def acknowledge_repair(repair_id: int):
         store.acknowledge_repair(repair_id)
         return store.get_repair(repair_id)
+
+    @app.post('/skills/baseline', status_code=201)
+    async def initialize_personal_workflow(request: PersonalWorkflow, inbox: Inbox):
+        return skill_sets[inbox].initialize_personal(str(inbox), request.markdown)
 
     @app.post('/skills')
     async def propose_skill(request: ProposeSkill, inbox: Inbox):
