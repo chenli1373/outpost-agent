@@ -19,9 +19,6 @@ const baseArgs = ['--system-prompt', systemPrompt,
 const budgetExtension = process.env.PERSONAL_AI_DEV_MODEL_BUDGET
   ? fileURLToPath(new URL('./dev-model-budget.mts', import.meta.url)) : undefined;
 if (budgetExtension) baseArgs.push('--extension', budgetExtension);
-if (workRouting) {
-  baseArgs.push('--extension', fileURLToPath(new URL('./work-routing.mts', import.meta.url)));
-}
 const requestedTools = workRouting ? (bridgeTools ? `${bridgeTools},delegate_work,manage_work` : 'read,bash,delegate_work,manage_work') : bridgeTools;
 const client = new RpcClient({
   cliPath,

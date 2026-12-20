@@ -647,6 +647,8 @@ class PiModelAdapter:
 
     def _bridge_environment(self, port):
         native_names = [name for name in self._active_tools if self._turn_registry.get(name).adapter == 'pi']
+        if self.work_routing:
+            native_names.extend(('delegate_work', 'manage_work'))
         env = {'PERSONAL_AI_TOOL_HOST': '127.0.0.1', 'PERSONAL_AI_TOOL_PORT': str(port),
                'PERSONAL_AI_TOOL_NAMES': ','.join([*native_names, *self._mcp_tools]),
                'PERSONAL_AI_CONTEXT_TOKEN': self._mcp_token}

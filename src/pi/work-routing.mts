@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-export default function registerWorkRouting(pi: ExtensionAPI) {
+export function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
@@ -15,6 +15,8 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       required: ['action', 'target'], additionalProperties: false,
     },
     exposure: 'model-only',
+    defaultActive: true,
+    promptSnippet: '仅在用户明确交办持久工作时使用',
     async execute(_id, args) {
       return { content: [{ type: 'text', text: '已将任务去向交给 Outpost 核对。' }], details: args, terminate: true };
     },
@@ -32,6 +34,8 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       required: ['operation', 'target'], additionalProperties: false,
     },
     exposure: 'model-only',
+    defaultActive: true,
+    promptSnippet: '仅在用户查看或管理已有工作时使用',
     async execute(_id, args) {
       return { content: [{ type: 'text', text: '已将工作进展请求交给 Outpost 核对。' }], details: { action: 'manage_work', ...args }, terminate: true };
     },

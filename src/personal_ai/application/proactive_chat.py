@@ -387,7 +387,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         draft = bool(persistent_routes and not proactive_session)
         if hints is not None and delegation_routes:
             hints['delegation'] = [route.model_dump() if hasattr(route, 'model_dump') else dict(route) for route in delegation_routes]
-        handoff = {} if draft else None
+        handoff = (persistent_routes[0].model_dump(exclude_none=True) if draft else None)
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
             handoff=handoff)
