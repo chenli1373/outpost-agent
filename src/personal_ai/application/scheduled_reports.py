@@ -4,8 +4,7 @@ import json
 from ..skills.scheduled.declarations import declaration
 from ..persistence.database import StateConflict
 from ..skills.scheduled.catalog import SOURCES
-from ..skills.scheduled.profiles import packaged_document, packaged_prompt
-from ..skills.scheduled.web import WebResearch  # compatibility for existing callers
+from ..skills.scheduled.profiles import packaged_document
 
 
 def report_sources(directory, catalog=None):
@@ -14,7 +13,6 @@ def report_sources(directory, catalog=None):
 
 
 def bind_source(skills, entry, spec):
-    spec['declaration_version'] = 1
     if spec.get('skill'):
         try:
             document = skills.check(spec['skill'])
@@ -33,17 +31,7 @@ def bind_source(skills, entry, spec):
             raise StateConflict('处理脚本与所选技能版本不同，请重新确认。')
         skills.check(processor)
         spec.update(sampling=processor, transform=processor)
-    execution = entry.execution(spec)
-    spec.update(source_revision=entry.revision, profile_resolved=True)
-    scripts = {}
-    for field in ('transform', 'sampling'):
-        name = getattr(execution, field)
-        if name:
-            if name not in scripts:
-                scripts[name] = skills.install_template(name)
-            spec[field] = scripts[name]
-    if not spec.get('skill') and execution.writer:
-        spec['skill'] = skills.install_template(execution.writer, script=False)
+    spec['source_revision'] = entry.revision
 
 
 def model_request(skills, spec, source, entry, inputs):
@@ -56,9 +44,6 @@ def model_request(skills, spec, source, entry, inputs):
             if sections := spec.get('delivery_profile', {}).get('sections'):
                 prompt += '\n每项 kind 使用下列栏目键名，遵守 min 和 max 篇数及 primary 一手资料要求。\n' + json.dumps(sections, ensure_ascii=False)
         spec['compact_search'] = execution.indexed
-        if not spec.get('skill') and execution.writer and not spec.get('profile_resolved'):
-            # Before plan pinning, the bundled instructions were read at run time.
-            prompt = packaged_prompt(execution.writer) + '\n' + prompt
     if binding := spec.get('skill'):
         prompt = skills.prompt(binding, prompt)
     return prompt

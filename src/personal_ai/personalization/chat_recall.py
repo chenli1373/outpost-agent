@@ -98,17 +98,6 @@ def _general_question(query):
     return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|的规则|的标准|的含义|能.{1,12}吗', subject))
 
 
-def personal_fact_question(text):
-    """Only a single question about an existing personal fact, without task instructions."""
-    query = _normalize(text).rstrip('? ')
-    if not re.fullmatch(r'(?:你还记得|还记得)?我[\u4e00-\u9fff]{2,36}', query):
-        return False
-    if re.search(r'帮|请|查|搜|联网|文件|目录|文档|附件|资料|任务|网页|项目|保存|生成|提醒|安排|推荐|建议|应该|如何才能|能否|可以|需要', query):
-        return False
-    return not _general_question(query) and bool(re.search(
-        r'(?:平常|通常|一般|经常|习惯|喜欢|常用|惯用|偏爱).*(?:什么|哪|怎么|几|多快)|什么时候喜欢|叫(?:什么|啥)(?:名字)?$', query))
-
-
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)

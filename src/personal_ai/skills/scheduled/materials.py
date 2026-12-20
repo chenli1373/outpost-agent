@@ -30,5 +30,4 @@ class ProvidedText:
 
 
 PROVIDED = Source('provided', '本次提供的文字', lambda _: ProvidedText(), match_materials, preview,
-                  lambda spec: Execution(writer=None if spec.get('declaration_version') else 'material-summary',
-                                         title=spec.get('delivery_profile', {}).get('title', '材料整理'), markdown=True))
+                  lambda spec: Execution(title=spec.get('delivery_profile', {}).get('title', '材料整理'), markdown=True))

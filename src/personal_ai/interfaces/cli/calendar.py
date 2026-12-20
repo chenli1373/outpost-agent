@@ -6,7 +6,7 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
-from ...skills.scheduled.profiles import weekly_request, combined, report_title
+from ...skills.scheduled.profiles import weekly_request, report_title
 from ...application.calendar_tasks import SHANGHAI
 
 
@@ -375,9 +375,6 @@ def show_calendar(call_api, request, *, display, confirm):
         if due >= deadline:
             display('请再留一点时间确认计划。')
             return
-    if kind == 'task' and combined(re.split('[：:]', text, 1)[0]):
-        display('这些任务使用不同的数据源，请分开创建，以便独立授权和交付。')
-        return
     extra = {'daily_available': True} if daily else {}
     if match := re.fullmatch(r'(?:等|等待)(?:计划|定时任务)\s*[#＃]?(\d{1,12})\s*完成后[，, ]*(.+)', text):
         extra['after_plan'] = int(match[1])

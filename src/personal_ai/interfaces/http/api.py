@@ -1,3 +1,4 @@
+from ...personalization.privacy import contains_credential
 from ...application.background import execute_ticket, extract_observation_skill, propose_persona_change, learn_from_ticket
 import asyncio
 from copy import copy
@@ -1680,7 +1681,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 try:
                     await calendar_tasks.tick(runtime_service, datetime.now(timezone.utc).timestamp(),
                                               free=free and not runtime_runnable(), validate_model=frozen_runner,
-                                              notify=desktop_notifications.scheduled if desktop_notifications else None)
+                                              notify=(desktop_notifications.scheduled if desktop_notifications is not None
+                                                      and desktop_notifications.available else None))
                 except (OperationalError, OSError):
                     logger.warning('定时任务暂时不可用，将在下次轮询重试')
                 free = free and not runtime_runnable()
@@ -1765,7 +1767,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if (scan_due and free and not pending and not active and not evaluation_job
                     and not repair_job and not extraction_job and not runtime_runnable()):
                 discovered = await asyncio.to_thread(discover, discovery)
-                if desktop_notifications is not None:
+                if desktop_notifications is not None and desktop_notifications.available:
                     for number in discovered:
                         desktop_notifications.discovered(number)
                 await asyncio.to_thread(store.archive_large_observation)
@@ -1915,13 +1917,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         return
                     if event['status'] == 'completed' and not task['notify_completion']:
                         return
-                    if runtime_store.claim_desktop_outcome(task['id'], event['session_id'], event['status']):
+                    if outcome_id := runtime_store.claim_desktop_outcome(task['id'], event['session_id'], event['status']):
                         artifact = runtime_store.artifacts(task['id'])[-1:]
                         delivery = None
                         if artifact:
                             delivery = runtime_store.record_delivery(
                                 task['id'], artifact[0]['id'], channel='desktop', target='desktop',
-                                idempotency_key=f'desktop:{task["id"]}:{event["session_id"]}:{event["status"]}',
+                                idempotency_key=f'desktop:{task["id"]}:{outcome_id}',
                                 status='sending')
                         try:
                             desktop_notifications.finished(event)
@@ -4868,8 +4870,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return message_id, profile.name, selection
 
     @app.get('/main-conversation/memories/last-recall')
-    async def last_memory_recall():
-        record = proactive.last_recall()
+    async def last_memory_recall(before: int | None = Query(default=None, gt=0, le=2**63-1)):
+        record = proactive.last_recall(before=before)
         if not record:
             return {'record': None}
         selection = daily_model_choice() if model_catalog is not None else native_selection()
@@ -5446,6 +5448,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None,
                                       request_id=None, conversation_hints=None):
+        if contains_credential(request.prompt):
+            raise StateConflict('消息可能含有凭据，未发送给模型。请移除凭据后再试。')
         request_id = request_id or request.request_id
         is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
         target = resolve_target(
@@ -5842,6 +5846,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     missing = 'Harness 修复关联的原始失败轮次已变化'
                     action = f'用 repair {repair_id} 查看旧记录，再用 runtime-diagnose {task_id} 核对当前轮次'
                     replay_details = {'reason': 'repair_origin_changed'}
+                elif repair['error'] == 'repeated_invalid_proposal':
+                    missing = '连续收到相同的无效修复提案，已停止重试'
+                    action = f'用 repair {repair_id} 核对校验错误和累计用量'
+                    replay_details = {'reason': repair['error']}
                 elif repair['error'] == 'proposal_schema_invalid':
                     missing = 'Harness 候选生成已达到轮次上限，所有响应均未通过结构校验'
                     action = f'用 repair {repair_id} 查看校验错误和累计用量'

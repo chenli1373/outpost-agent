@@ -3807,7 +3807,7 @@ class RuntimeStore:
         if status == 'cancelled':
             return False
         with self.store.session() as db:
-            return db.execute('''
+            row = db.execute('''
                 WITH outcome AS (
                     SELECT e.id FROM runtime_tasks t JOIN runtime_events e ON e.task_id=t.id
                     WHERE t.id=:task_id AND t.status=:status AND e.type='session_finished'
@@ -3826,8 +3826,9 @@ class RuntimeStore:
                     SELECT 1 FROM runtime_events e WHERE e.task_id=:task_id AND e.type='desktop_reminder_queued'
                     AND e.detail=json_object('outcome_event_id',outcome.id)
                 )
-                RETURNING id
-            ''', {'task_id': task_id, 'session_id': session_id, 'status': status, 'now': _now()}).fetchone() is not None
+                RETURNING json_extract(detail,'$.outcome_event_id')
+            ''', {'task_id': task_id, 'session_id': session_id, 'status': status, 'now': _now()}).fetchone()
+            return row[0] if row else None
 
     def background_confirmations(self, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:

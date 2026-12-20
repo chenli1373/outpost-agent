@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 from ..agents.executor import runtime_skill_prompt
 from ..persistence.database import StateConflict
 from ..runtime.docker_sandbox import SandboxError
-from ..skills.package import read_package
 from ..skills.artifact_rules import artifact_rules, instructions
 from ..skills.scheduled.declarations import declaration, normalized
 
@@ -39,21 +38,6 @@ class ScheduledSkills:
                                 sections=[rule['title'] for rule in profile['sections'].values()],
                                 skill=dict(**item, digest=doc['digest'], script=False)))
         return choices
-
-    def install_template(self, name, *, script=True):
-        # Only called for an explicitly confirmed, application-selected local template.
-        directory = Path(__file__).resolve().parents[1] / 'skills' / 'scheduled' / name
-        if not (directory / 'SKILL.md').is_file():
-            raise StateConflict(f'本机缺少业务技能 {name}，请先配置对应的本地模板。未创建计划。')
-        digest = read_package(directory).digest
-        available = next((item for item in self.library.callable_versions() if item['alias'] == name), None)
-        if not available:
-            rules = directory / 'acceptance.md'
-            self.library.install_local(directory, personal=True, rules_path=rules if rules.exists() else None)
-        binding, _ = self.resolve(name, script)
-        if binding['digest'] != digest:
-            raise StateConflict('本地 Skill 与报告所需版本不同，未覆盖已有版本。')
-        return binding
 
     def resolve(self, alias, script=False):
         choice = next((item for item in self.library.callable_versions() if item['alias'] == alias), None)

@@ -26,9 +26,6 @@ class Collection:
 
 @dataclass(frozen=True)
 class Execution:
-    writer: str | None = None
-    sampling: str | None = None
-    transform: str | None = None
     indexed: bool = False
     protocol: str | None = None
     render: Callable | None = None

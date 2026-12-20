@@ -4,6 +4,7 @@ Pi Agent Loop 负责模型推理与工具回合；本模块负责把所有调用
 Runtime、权限、预算、幂等审计和失败生命周期。业务模块不得直接调用 PiRunner。
 """
 
+from abc import ABC, abstractmethod
 import asyncio
 import json
 from hashlib import sha256
@@ -75,6 +76,14 @@ async def agent_budget(runner: PiRunner, constraint: ContextBudget | None = None
         return actual
     return ContextBudget(min(actual.context_window, constraint.context_window),
                          max(actual.output_reserve, constraint.output_reserve), actual.thinking_level)
+
+
+class IsolatedReplay(ABC):
+    """在冻结的工作区中自行绑定 Runtime，由执行服务统一授权、计费和收集工具记录。"""
+    tool_trace: list[dict]
+
+    @abstractmethod
+    async def run(self, prompt, on_dispatch, *, on_event): ...
 
 
 class AgentExecutionService:
@@ -209,13 +218,22 @@ class AgentExecutionService:
                 authorize=authorize_in_transaction,
             )
 
-        if not isinstance(runner, PiRunner):
-            raise TypeError('AgentExecutionService requires a native PiRunner')
         try:
-            # Instant calls never enter the task index or count as runnable work in their own admission check.
-            with TemporaryDirectory(prefix='outpost-turn-') as directory:
-                runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
-                result = await self._turn(request, runner, dispatch, foreground, gateway, on_event, runtime, events)
+            if isinstance(runner, IsolatedReplay):
+                if request.kind != 'evaluation' or foreground or request.images or request.work_routing:
+                    raise ValueError('冻结回放只允许独立评估')
+                try:
+                    result = await runner.run(request.prompt, on_dispatch=dispatch, on_event=on_event)
+                finally:
+                    for row in runner.tool_trace:
+                        events.append({key: row.get(key) for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')}
+                                      | {'evidence': row.get('evidence')})
+            elif isinstance(runner, PiRunner):
+                with TemporaryDirectory(prefix='outpost-turn-') as directory:
+                    runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
+                    result = await self._turn(request, runner, dispatch, foreground, gateway, on_event, runtime, events)
+            else:
+                raise TypeError('AgentExecutionService requires a native PiRunner or isolated replay')
             if call_id is None:
                 raise WorkerError('未取得模型派发回执。', reason='dispatch_missing')
             text, tokens = result.text, result.tokens

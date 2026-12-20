@@ -19,7 +19,7 @@ from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
-from ..personalization.chat_recall import personal_fact_question, select_memories
+from ..personalization.chat_recall import select_memories
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +86,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if source == 'reply' and not proactive_session and previous and draft_base:
             delegation_routes = None
             action_rule = '直接在聊天中完成请求，只返回文字，不建议交办任务或选择目录。'
-        if (source == 'reply' and previous and not images and not draft_base and not proactive_session
-                and personal_fact_question(previous['content'])):
-            action_rule = '这是一个个人事实问题。直接回答，不延伸提问或邀约。依据不足就说不确定。'
-        elif source == 'reply':
+        if source == 'reply':
             instruction += QUESTION_GUIDE + '用户限定只回复指定文字、只要一行或仅给正文时，严格遵守，不附加解释、标题或确认语。'
         local_material_rule = '工作目录中的本地材料只能通过已授权工具读取，不能猜测文件内容。' if workspace_chat else ''
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
@@ -98,6 +95,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。询问单项个人事实或习惯时，用一句话直接回答已知内容，不补充未问的细节、未记录的事项或存储情况。未列出不代表从未保存，也不能据此断言旧回复是猜测或错误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
                    + local_material_rule + '你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。'
                    + action_rule + '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
+        if hints and hints.get('client_controls') and delegation_routes is not None:
+            control += '需要核实本机状态、历史操作或某次回复实际使用的记忆时，必须通过 client_control 请求对应记录，不能从本轮上下文推断。'
         if hints and 'work_status' in hints:
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
         if hints and 'work_catalog' in hints:
@@ -286,6 +285,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if ((route.quote and route.quote not in original) or (route.next_topic and route.next_topic not in original) or
                     (route.reference and str(route.reference) not in re.findall(r'[0-9]+', original))):
                 raise StateConflict('无法在本轮消息中核对目标。请重新指定。')
+            if route.target == 'memory.remember':
+                from .memory_dialogue import validate_memory_quote
+                validate_memory_quote(original, route.quote)
             hints['client_control'] = route.model_dump(exclude_none=True)
             text = '可在本机操作：' + CLIENT_CONTROLS[route.target] + '。'
         if route and route.action == 'manage_work':

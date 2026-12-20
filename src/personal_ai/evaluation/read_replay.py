@@ -12,7 +12,7 @@ from ..runtime.hooks import RuntimeHooks
 from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import REPLAY_INVOCATION_FILE
 from ..adapters.pi.model import runtime_prompt
-from ..application.agent_execution import AgentExecutionService
+from ..application.agent_execution import AgentExecutionService, IsolatedReplay
 from ..adapters.pi.runner import PI_CALL_TIMEOUT, PiRunner, WorkerError, WorkerResult
 from ..capabilities.mcp import McpError
 from ..capabilities.registry import PI_TOOL_BINDINGS, ToolRegistry
@@ -78,7 +78,7 @@ class ReplayFilePolicy(PolicyReview):
         return super()._write_path(path)
 
 
-class ReadReplay(PiRunner):
+class ReadReplay(IsolatedReplay):
     """Run a Pi turn against an independent file snapshot."""
 
     def __init__(self, runner, files, messages, *, output_files=(), tool_names=None, final_turn=False,

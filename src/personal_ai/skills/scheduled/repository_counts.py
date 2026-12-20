@@ -174,7 +174,7 @@ class GithubStars:
         cls._archive(db, day)
         db.execute('DELETE FROM counts WHERE day<?', (day - 7 * WEEK,))
 
-    def step(self, authorized, *, clock=time.time, fetch=github_page, sample_authorized=None, ):
+    def step(self, authorized, *, clock=time.time, fetch=github_page, sample_authorized=None):
         now = int(clock())
         if self.auth_failed or not authorized(now):
             return 5
@@ -271,8 +271,6 @@ class GithubStars:
 
 class StarChanges:
     label = '公开仓库 Star 变化'
-    template = 'github-star-tracker'
-    sampling_template = template
 
     def __init__(self, stars):
         self.stars = stars
@@ -342,30 +340,8 @@ class StarChanges:
     def render(self, spec, inputs, data, pages, verify):
         if 'missing' in inputs:
             return 'insufficient', inputs['missing']
-        if spec.get('delivery_profile'):
-            return render_observations(spec, inputs, data, zone=SHANGHAI,
-                                       link=lambda name: f'[{name}](https://github.com/{name})')
-        # Frozen legacy plans keep their former display.
-        first = inputs['top'][0]
-        start_day, end_day = (datetime.fromtimestamp(first[k], SHANGHAI).date() for k in ('first_at', 'last_at'))
-        days = (end_day - start_day).days
-        lines = [f"GitHub 官方仓库搜索 · 已覆盖仓库净增长前 {len(inputs['top'])} 名（北京时间）",
-                 f'对比 {start_day} 和 {end_day} 的采集记录，相隔 {days} 个日历日。仅统计两次都采集到的仓库。',
-                 f"两端都有计数 {inputs['coverage']:,} 个，缺期初 {inputs['missing_start']} 个，缺期末 {inputs['missing_end']} 个。按实际观测时间比较。"]
-        if days != spec.get('period_days', days):
-            lines.append(f"未取得相隔 {spec['period_days']} 天的可比记录，本期按上述实际跨度排名。")
-        complete = True
-        for rank, row in enumerate(inputs['top'], 1):
-            name = row['name']
-            detail = data.get(name)
-            if not isinstance(detail, str) or not re.search('[一-龥]', detail) or re.search(r'[<>\[\]\n]|https?:', detail):
-                detail = '暂无经过核对的中文简介。'
-                complete = False
-            start, end = [datetime.fromtimestamp(row[k], SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
-                          for k in ('first_at', 'last_at')]
-            lines.append(f"### {rank}. [{name}](https://github.com/{name}) · {row['finish']-row['start']:+,} Star\n\n"
-                         f"{start} → {end} · {row['start']:,} → {row['finish']:,}\n\n{detail[:400]}")
-        return 'completed' if complete else 'insufficient', '\n\n'.join(lines)
+        return render_observations(spec, inputs, data, zone=SHANGHAI,
+                                   link=lambda name: f'[{name}](https://github.com/{name})')
 
 
 def preview_counts(text, options, *, custom):
@@ -380,6 +356,4 @@ def preview_counts(text, options, *, custom):
 REPOSITORIES = Source('github_stars', StarChanges.label,
                       lambda directory: StarChanges(GithubStars(directory / 'github-stars.sqlite3')),
                       lambda *_: None, preview_counts,
-                      lambda spec: Execution(title=spec['delivery_profile']['title']) if spec.get('declaration_version')
-                      else Execution(writer='github-growth-weekly', sampling=StarChanges.sampling_template,
-                                             transform=StarChanges.template), collector=True)
+                      lambda spec: Execution(title=spec['delivery_profile']['title']), collector=True)

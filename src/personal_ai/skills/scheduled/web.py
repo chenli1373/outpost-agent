@@ -4,7 +4,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from .contracts import Source
-from .profiles import packaged_document, weekly_sections, web_execution
+from .profiles import web_execution
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 
@@ -43,15 +43,3 @@ class PublicWeb:
 
 
 WEB = Source('web', PublicWeb.label, lambda _: PublicWeb(), match_web, preview_web, web_execution, network=True)
-
-
-class WebResearch(PublicWeb):
-    """Compatibility facade for direct pre-registry callers."""
-    def prompt(self, spec, inputs):
-        return super().prompt(spec, inputs) + packaged_document(web_execution(spec).protocol).strip()
-
-    def render(self, spec, inputs, data, pages, verify):
-        render = web_execution(spec).render
-        return (render and render(spec, inputs, data, pages, verify)) or super().render(spec, inputs, data, pages, verify)
-
-    _weekly_sections = staticmethod(weekly_sections)

@@ -23,15 +23,14 @@ from ..domain.skill_repair import VALIDATION_RULES_CHANGED
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
 from ..runtime.context.limits import REQUEST_OVERHEAD
-from ..workflows.weekly.revision import validate_weekly_revision, validation_contract
 from .repair_service import SKILL_REPAIR_MAX_ROUNDS
 
 logger = logging.getLogger(__name__)
 
 
-async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runner, context_budget=None, policy=None):
+async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runner, policy, context_budget=None):
     # Pre-registry callers still use the original validator.
-    validate, contract_digest = policy() if policy else (validate_weekly_revision, validation_contract)
+    validate, contract_digest = policy()
     checkpoint = job['checkpoint']
     checkpoint.pop('context_limit', None)
     checkpoint.pop('failure_kind', None)
@@ -62,9 +61,9 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         if budget is not None and not budget.fits(prompt):
             checkpoint['context_limit'] = {
                 'stage': stage, 'prompt_bytes': len(prompt.encode('utf-8')),
-                'input_budget_bytes': budget.context_window - budget.output_reserve - REQUEST_OVERHEAD,
+                'input_budget_bytes': max(0, budget.context_window - budget.output_reserve - REQUEST_OVERHEAD) * 3,
                 'context_window': budget.context_window, 'output_reserve': budget.output_reserve,
-                'estimate': 'utf8_byte_upper_bound',
+                'estimate': 'utf8_three_bytes_per_token',
             }
             raise ContextLimit(stage)
         if budget.thinking_level is not None:
@@ -98,7 +97,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         text = await execute_agent(store, selected_runner, prompt, kind='skill_auto_revision', owner=job['id'],
                                    attempt=1 + checkpoint.get('repairs', 0), model=identity, stage=stage,
                                    authorize=check_model_selection, authorize_in_transaction=authorize,
-                                   automatic=True, save_result=save_result,
+                                   automatic=True, save_result=save_result, context_budget=budget,
                                    save_cancelled=save_cancelled,
                                    dispatch_budget=(job['id'], 'validation', auto_revisions.validation_limit(checkpoint)))
         if review_requests is not None:

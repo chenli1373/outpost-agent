@@ -121,7 +121,7 @@ async def consolidate(records, job, resolve, busy, budget):
             return
         text = await execute_agent(store, runner, prompt, kind='work_dream', owner=job['owner'],
                                    attempt=(job['previous'] or {}).get('version', 0)+1, arm=str(job['number']),
-                                   model=model, stage='Dreaming', automatic=True, authorize=authorize,
+                                   model=model, stage='Dreaming', context_budget=budget, automatic=True, authorize=authorize,
                                    authorize_in_transaction=lambda db: dreams.claim(db, job, claimed['stamp']))
         authorize()
         facts = validate(job, text)

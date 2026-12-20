@@ -4,31 +4,9 @@ import re
 
 from .preference import practice_key
 
-_QUERY = re.compile(r'(?:请你?|麻烦你?)?(?:帮我)?(?:看看|查看|回顾一下|回顾|列出|列一下|说说)?'
-                    r'(?:这项工作|这个任务|我们|我)?(?:之前|当时|以前|最近|过去)?(?:我们|我)?'
-                    r'(?:做过哪些决定|做了哪些决定|有哪些决定|是怎么决定的|怎么决定的|为什么这么选|为什么这么决定|'
-                    r'为什么选这个|为什么这样选|为什么这么定|定了什么|的决定记录|工作事件|工作时间线|工作大事记|工作决定)')
 _STATEMENT = re.compile(r'^(?:(今天|昨天|前天)[，, ]*)?(?:我(?:们)?(?:当时)?|当时)?(?:最终|最后|已经|已)?'
                         r'(决定(?:了)?|确定采用|选定了?|选择了|就用|就按|改用|改为|取消了|撤销了|完成了|解决了|确认通过|反馈[：:])(.+)$')
 _UNCERTAIN = re.compile(r'如果|假设|要是|比如|例如|可能|也许|打算|建议|准备|还没|尚未|要不要|是否|能否|怎么|哪些|什么|[?？]|[吗呢吧]$')
-
-
-def practice_status_request(text):
-    return bool(re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我)?(?:看看|查看|查一下)?'
-                             r'(?:(?:之前|上次|刚才|这次|以前)的做法(?:记住了吗|用上了吗|生效了吗|现在怎么样了)|'
-                             r'这些做法后来怎么样了|哪些做法已经记住了)', text.strip().rstrip('。？?!！')))
-
-
-def event_request(text):
-    text = text.strip().rstrip('。？?!！')
-    if practice_status_request(text):
-        return 'patterns'
-    if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我)?(?:看看|查看|总结一下|总结)?(?:这些工作有哪些共同点|哪些做法反复有效|之前的做法记住了吗|这些做法后来怎么样了|哪些做法已经记住了|之前的做法用上了吗|以前哪些办法管用|哪些做法可以复用|之前有什么好办法|我常用的做法|有哪些做法值得保留|重复出现的做法|跨工作复盘)', text):
-        return 'patterns'
-    if re.fullmatch(r'(?:请你?|麻烦你?)?(?:帮我|给我|我们来)?(?:复盘(?:一下|下)?(?:这项工作|这个任务|这件事|这次工作)|(?:看看|查看)?工作复盘|这项工作怎么做成的)', text):
-        return 'review'
-    if _QUERY.fullmatch(text):
-        return 'timeline' if re.search('时间线|大事记|工作事件', text) else 'decisions'
 
 
 def events_from_statement(content, created_at):

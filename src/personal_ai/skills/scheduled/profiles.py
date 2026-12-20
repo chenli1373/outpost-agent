@@ -8,7 +8,6 @@ from .contracts import Execution
 from .weekly_reader import weekly_reader
 from ...runtime.report_search import passages
 from ...runtime.web_evidence import _dates
-from ...agents.executor import runtime_skill_prompt
 
 
 @lru_cache(maxsize=4)
@@ -20,44 +19,12 @@ def packaged_document(name):
     return _package(name).document.markdown
 
 
-def packaged_prompt(name):
-    package = _package(name)
-    return runtime_skill_prompt(package.digest, package.document.markdown)
-
-
-def standard_tech_weekly(text):
-    return bool(re.fullmatch(
-        r'(?:帮我|给我|来|做|出|写|生成|整理|制作|汇总|联网|一份|一篇|看看|最新的?|上周的?|\s)*(?:AI|人工智能)\s*(?:技术)?周报',
-        text, re.I))
-
-
-def profile_for(spec):
-    """Compatibility lookup for old callers. Source registrations own the defaults."""
-    if spec.get('skill'):
-        return spec['skill']['alias']
-    if not spec.get('profile_resolved'):
-        from .catalog import SOURCES
-        entry = SOURCES.get(spec.get('report_source'))
-        if entry:
-            return entry.execution(spec).writer
-    return None
-
-
 def web_execution(spec):
     if profile := spec.get('delivery_profile'):
         if profile['sections']:
             return Execution(indexed=True, protocol='indexed-research', title=profile['title'],
                              layout=weekly_reader, render=render_sections)
         return Execution(protocol='web-research', title=profile['title'])
-    if spec.get('declaration_version'):
-        return Execution(protocol='web-research')
-    # Historical plans retain their old interpretation until explicitly recreated.
-    binding = spec.get('skill')
-    selected = (binding['alias'] == 'ai-technology-weekly' if binding else
-                not spec.get('profile_resolved') and standard_tech_weekly(spec.get('text', '')))
-    if selected:
-        return Execution(writer='ai-technology-weekly', indexed=True, protocol='indexed-research',
-                         title='AI 技术周报', layout=weekly_reader, render=render_weekly)
     return Execution(protocol='web-research')
 
 
@@ -65,21 +32,11 @@ def render_sections(spec, inputs, data, pages, verify):
     if data.get('status') != 'completed' or not isinstance(data.get('items'), list):
         return 'insufficient', '本期没有取得能核对的资料。'
     return article_sections(inputs, data['items'], pages, verify, spec['delivery_profile']['sections'],
-                            locate_date=bool(spec.get('declaration_version')),
+                            locate_date=True,
                             curated=spec['delivery_profile'].get('selection') == 'curated')
 
 
-def render_weekly(spec, inputs, data, pages, verify):
-    if data.get('status') == 'completed' and isinstance(data.get('items'), list):
-        return weekly_sections(inputs, data['items'], pages, verify)
-    return None
-
-
 report_title = r'(?!提醒|暂停|取消)[\w ]{1,36}(?:周报|日报|简报|报告)'
-
-
-def combined(text):
-    return re.search(r'(?i:github)\s*(?:增长)?(?:周报|榜)?\s*[与和、&+]\s*(?:ai|人工智能)\s*(?:技术)?周报|(?:ai|人工智能)\s*(?:技术)?周报\s*[与和、&+]\s*github', text, re.I)
 
 
 def weekly_request(body):
@@ -87,12 +44,6 @@ def weekly_request(body):
     if re.search(r'提醒|取消|暂停|不想|不用|不要|如何|怎么|定时任务|下午|晚上|凌晨|中午|工作日', body):
         return False
     return bool(re.search(r'周报|简报|动态|进展|整理|汇总|总结|报告|观察|看看|增长榜|排名|趋势', body, re.I))
-
-
-def weekly_sections(inputs, items, pages, verify):
-    return article_sections(inputs, items, pages, verify, {
-        'brief': dict(title='动态速览', min=1, max=5),
-        'deep_dive': dict(title='技术精讲', min=1, max=2, primary=True)})
 
 
 def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, curated=False):

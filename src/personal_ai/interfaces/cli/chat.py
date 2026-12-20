@@ -15,7 +15,7 @@ from pathlib import Path
 from time import monotonic, perf_counter, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from ...domain.client_controls import WECHAT_ACTIONS as _WECHAT_ACTIONS, CONVERSATION_ACTIONS, conversation_parameters
+from ...domain.client_controls import WECHAT_ACTIONS as _WECHAT_ACTIONS, CONVERSATION_ACTIONS, conversation_parameters, MEMORY_ACTIONS, memory_parameters
 from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
@@ -2898,18 +2898,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             except _LOOKUP_ERRORS:
                                 print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                             continue
-                        try:
-                            if manage_personal_memory(prompt, call_api, permission_menu, print, session_project,
-                                    ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True)):
-                                continue
-                        except ValueError as error:
-                            print_error(str(error).translate(_TERMINAL_CONTROLS))
-                            continue
-                        except HTTPError as error:
-                            print_error('未确认更改。请检查内容、已有记忆或模型配置，再说“查看个人记忆”。')
-                            continue
-                        except _LOOKUP_ERRORS:
-                            print_error('连接中断。请先说“查看个人记忆”核对结果。')
+                        if prompt == '/memory manage':
+                            manage_personal_memory(('manage', '', ''), call_api, permission_menu, print, session_project,
+                                ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True))
                             continue
                     if version := version_request(prompt):
                         try:
@@ -5025,6 +5016,17 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         }
                         if control := result.get('client_control'):
                             channel, _, action = control['target'].partition('.')
+                            if channel == 'memory' and not queued_prompt:
+                                try:
+                                    params = memory_parameters(action, control.get('reference'), control.get('quote'))
+                                    if action in {'disable', 'wechat_disable', 'project_off', 'backup_off'}:
+                                        if permission_menu(MEMORY_ACTIONS[action] + '？', ['取消', '继续']) != 1:
+                                            continue
+                                    manage_personal_memory(params, call_api, permission_menu, print, session_project, message_id=result['message_id'],
+                                        ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True))
+                                except ValueError as error:
+                                    print_error(str(error).translate(_TERMINAL_CONTROLS))
+                                continue
                             if channel in {'watch', 'schedule'} and not queued_prompt:
                                 try:
                                     if channel == 'watch':

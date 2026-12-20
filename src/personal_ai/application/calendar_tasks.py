@@ -378,6 +378,8 @@ class CalendarTasks:
                     (plan_id, due)).fetchone() is not None
 
         try:
+            if not authorized():
+                return
             if source:
                 async with asyncio.timeout(max(0, end - time.time())):
                     result = await self.skills.execute(spec['transform'], inputs['payload'], authorized)
@@ -511,7 +513,7 @@ class CalendarTasks:
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
                 continue
-            if binding and spec.get('declaration_version'):
+            if binding:
                 try:
                     await asyncio.to_thread(self.skills.check, binding)
                     if spec.get('sampling'):

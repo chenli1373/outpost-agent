@@ -78,6 +78,9 @@ def validate_control(target, reference, quote):
     if target not in CLIENT_CONTROLS:
         raise ValueError('未开放的本机操作')
     group, _, action = target.partition('.')
+    if group == 'memory':
+        memory_parameters(action, reference, quote)
+        return
     if group == 'conversation':
         conversation_parameters(action, reference, quote or '')
         return
@@ -85,3 +88,43 @@ def validate_control(target, reference, quote):
                 or target in {'wechat.files-approve', 'wechat.files-deny'})
     if numbered != (reference is not None) or bool(quote) != (target in {'schedule.time', 'schedule.text'}):
         raise ValueError('本机操作的编号或内容不匹配')
+
+
+MEMORY_ACTIONS = {
+    'manage':'打开记忆管理', 'remember':'提议保存长期偏好，quote 必须保留适用范围、期限与完整内容',
+    'list':'查看个人记忆', 'wechat_list':'查看微信偏好', 'project_list':'查看项目偏好',
+    'source':'查看记忆来源', 'history':'查看记忆修改历史', 'check':'检查记忆冲突与有效期',
+    'profile':'查看个人画像', 'model_profile':'查看当前模型能读取的偏好', 'wechat_profile':'查看微信可见偏好',
+    'enable':'申请共享个人记忆', 'disable':'关闭个人记忆共享', 'wechat_enable':'申请共享微信记忆',
+    'wechat_disable':'关闭微信记忆共享', 'project_on':'申请共享项目记忆', 'project_off':'关闭项目记忆共享',
+    'project_status':'核对项目记忆共享', 'edit':'选择记忆进行修改', 'delete':'查看删除影响并申请删除',
+    'forget':'停用个人偏好', 'project_stop':'停用项目偏好', 'recent_stop':'查看最近使用的偏好以便停用',
+    'suggestions':'查看待确认记忆建议', 'project_rule':'将已选做法限定在当前项目', 'learning':'查看项目学习进度',
+    'classification':'核对项目分类', 'retry':'重试项目分类', 'reset':'撤销项目分类',
+    'archive':'查看历史偏好', 'expired':'查看过期偏好', 'disabled':'查看停用偏好',
+    'compare_versions':'比较新旧偏好', 'storage':'检查本机存储与备份状态',
+    'backup_on':'开启自动备份', 'backup_off':'关闭自动备份', 'recall':'查看上次回复使用的记忆',
+    'repeat_reply':'复述上一条助手回复原文', 'improvements':'查看改进建议', 'patterns':'查看反复认可的做法',
+    'review':'复盘已验收工作', 'timeline':'查看工作时间线', 'decisions':'查看工作决定',
+}
+CLIENT_CONTROLS.update({f'memory.{key}': value for key, value in MEMORY_ACTIONS.items()})
+
+
+def memory_parameters(action, number=None, quote=None):
+    if action not in MEMORY_ACTIONS or number and quote:
+        raise ValueError('请核对记忆操作与目标')
+    if number and action not in {'source', 'history', 'delete', 'forget', 'project_stop', 'edit'}:
+        raise ValueError('这项记忆操作不接受编号')
+    if quote and action not in {'remember', 'delete', 'forget', 'edit', 'archive', 'compare_versions'}:
+        raise ValueError('这项记忆操作不接受原文')
+    if action == 'remember' and not quote:
+        raise ValueError('请指定希望记住的完整内容')
+    if action in {'project_on', 'project_off', 'project_status'}:
+        return 'project_sharing', action.removeprefix('project_'), ''
+    if action in {'profile', 'model_profile', 'wechat_profile'}:
+        return 'profile', action.partition('_')[0] if '_' in action else 'local', ''
+    if action in {'retry', 'reset'}:
+        return 'classification', action, ''
+    if action in {'expired', 'disabled'}:
+        return 'archive', '', '过期' if action == 'expired' else '停用'
+    return action, str(number or quote or ''), ''

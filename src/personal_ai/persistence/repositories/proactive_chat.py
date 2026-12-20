@@ -725,12 +725,12 @@ class ProactiveChatRecords(WorkContext):
                     dependencies[row['message']] = ids
             return dependencies
 
-    def last_recall(self):
+    def last_recall(self, *, before=None):
         with self.store.session() as db:
             row = db.execute("""SELECT r.* FROM main_conversation_messages m
                 LEFT JOIN main_conversation_memory_recall r ON r.message=m.id
                 WHERE m.session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)
-                AND m.role='assistant' ORDER BY m.id DESC LIMIT 1""").fetchone()
+                AND m.role='assistant' AND (? IS NULL OR m.id<?) ORDER BY m.id DESC LIMIT 1""", (before, before)).fetchone()
             if row and row['message'] is not None:
                 diagnostics = json.loads(row['diagnostics'] or '{}')
                 if diagnostics.get('channel') == 'wechat':

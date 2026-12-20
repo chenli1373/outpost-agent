@@ -420,13 +420,11 @@ def _confirm_source(policy, choose, display, ask):
     return body
 
 
-def manage_personal_memory(prompt, call, choose, display, project_key=None, *, ask=None):
-    from ...application.memory_dialogue import candidates, intent, remember_request
+def manage_personal_memory(action, call, choose, display, project_key=None, *, ask=None, message_id=None):
+    from ...application.memory_dialogue import candidates, remember_request
     from .terminal import TERMINAL_CONTROLS
 
-    from ...domain.work_events import event_request
-
-    if re.fullmatch(r'(?:帮我|请)?(?:看看|查看|说说)?(?:最近)?(?:有哪些做法值得改进|从反馈里学到了什么|改进建议|改进进展)[？?。]?', prompt.strip()):
+    if action[0] == 'improvements':
         report = call('/learning/preferences')
         for item in report.get('items', []):
             display(f"待确认 · {item['project']} · {item['text']}".translate(TERMINAL_CONTROLS))
@@ -436,7 +434,8 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display('暂时没有需要确认的建议或改进记录。')
         return True
 
-    if request := event_request(prompt):
+    if action[0] in {'patterns', 'review', 'timeline', 'decisions'}:
+        request = action[0]
         if request == 'patterns':
             report = call('/main-conversation/work-patterns')
             groups = report['items']
@@ -502,11 +501,15 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 display(('  理由：' + (item['reason'] or '原话没有说明')).translate(TERMINAL_CONTROLS))
         display(f"可以说“查看原文 {data['items'][-1]['message']}”核对原始记录。")
         return True
-    action = intent(prompt)
-    if not action:
-        payload = remember_request(prompt, project_key=project_key)
-        if not payload:
-            return False
+    if action[0] == 'remember':
+        payload = remember_request('记住，' + action[1], project_key=project_key)
+        scope = {'channel:wechat':'微信专用', 'global':'全局'}.get(payload['scope'], '当前项目')
+        if not payload['scope']:
+            raise ValueError('没有保存，请先选择项目。')
+        expiry = payload.get('expires_at')
+        details = [payload['text'].translate(TERMINAL_CONTROLS), '有效期至 ' + expiry if expiry else '长期有效']
+        if choose(f'保存为{scope}偏好？', ['取消', '保存'], selected=0, details=details) != 1:
+            return True
         return _save_requested_preference(payload, project_key, call, choose, display)
     if action[0] == 'manage':
         action = _memory_menu(choose)
@@ -514,9 +517,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             return True
     operation, target, replacement = action
     if operation == 'repeat_reply':
-        messages = call('/main-conversation?limit=1')['messages']
-        if messages and messages[-1]['role'] == 'assistant':
-            display(messages[-1]['content'].translate(TERMINAL_CONTROLS))
+        messages = call('/main-conversation?limit=3')['messages']
+        if (len(messages) == 3 and messages[0]['role'] == 'assistant'
+                and (not message_id or messages[-1]['id'] == message_id)):
+            display(messages[0]['content'].translate(TERMINAL_CONTROLS))
         else:
             display('当前对话里没有可复述的上一条回复。')
         return True
@@ -845,7 +849,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         display('已停用这条偏好。从下一条消息起不再作为个人记忆使用。原来的聊天记录仍保留。')
         return True
     if operation == 'recall':
-        data = call('/main-conversation/memories/last-recall')
+        data = call('/main-conversation/memories/last-recall' + (f'?before={message_id}' if message_id else ''))
         record = data['record']
         if not record:
             display('当前对话的上一条消息没有可核对的个人记忆使用记录。')
