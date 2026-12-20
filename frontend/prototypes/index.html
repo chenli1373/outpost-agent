@@ -477,6 +477,11 @@
     }
     .area-item.active .area-detail { color:var(--muted); }
     .area-item:hover, .side-item:hover, .project-row:hover { background:color-mix(in srgb, var(--selected) 62%, transparent); }
+    .nested-nav-item { margin-left: 8px; width: calc(100% - 8px); border-left: 2px solid var(--line); padding-left: 14px; }
+    .nested-nav-item.active { border-left-color: var(--blue); }
+    .nested-nav-item::before { content: '↳'; color: var(--subtle); margin-right: 2px; }
+    .nested-nav-item.active::before { color: var(--blue); }
+    @media (prefers-reduced-transparency: reduce) { .topbar, .sidebar, .inspector { backdrop-filter: none; } }
     .message.user .message-text { background:var(--surface-soft); border-radius:14px 14px 5px; }
     .message.assistant .message-meta { color:var(--muted); font-weight:600; }
     .composer { background:var(--paper); border-color:var(--edge); box-shadow:none; border-radius:14px; }
@@ -782,11 +787,11 @@
   <div class="workspace">
     <aside class="sidebar" aria-label="导航">
       <div class="desktop-brand" aria-label="Outpost 个人工作台"><span class="desktop-brand-mark">O</span><span class="desktop-brand-copy"><strong>Outpost</strong><small>个人工作台</small></span></div>
-      <nav></nav><div id="sessionTitle" class="section-label">最近会话</div><div id="sessions"></div>
+      <nav></nav><div id="sessionTitle" class="section-label">主会话记录</div><div id="sessions"></div>
       <div class="prototype-switcher" aria-label="布局选择"><button data-layout="a">A 工作</button><button data-layout="b">B 专注</button><button data-layout="c">C 灵活</button></div>
     </aside>
     <main id="mainContent" class="main">
-      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">日常聊天</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
+      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">主会话</span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ 有新消息</button>
       <div class="composer">
@@ -794,7 +799,7 @@
         <p id="notice" role="status"></p>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
-        <input id="imagePicker" type="file" multiple hidden>
+        <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
         <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
