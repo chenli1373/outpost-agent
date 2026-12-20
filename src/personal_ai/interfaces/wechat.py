@@ -27,6 +27,28 @@ _FOLLOWUP_SECONDS = 300
 _REPORT_WINDOW = 24 * 3600
 _REPORT_EXCERPT_LENGTH = 240
 _MODE_REMINDER_SECONDS = 30 * 60
+# 微信只推送用户能理解、且可能持续一段时间的工具进度。
+# 内部工具名仍保留在桌面端和 Runtime 记录中，不直接暴露给手机用户。
+_WECHAT_TOOL_LABELS = {
+    'read': '读取文件',
+    'web_fetch': '读取网页',
+    'web_search': '搜索资料',
+    'bash': '执行操作',
+}
+
+
+def _wechat_tool_progress_text(tool, phase, status):
+    """Return a short, phone-friendly progress message."""
+    label = _WECHAT_TOOL_LABELS.get(tool, '处理')
+    if phase == 'start':
+        return f'正在{label}…'
+    if status == 'ok':
+        return f'{label}完成'
+    if status == 'cancelled':
+        return f'{label}已取消'
+    if status == 'unknown':
+        return f'{label}状态待确认'
+    return f'{label}失败'
 
 
 def _named_choices(answer, names):
@@ -1525,7 +1547,7 @@ class WeChatConnector:
                 JOIN runtime_tool_calls c ON c.session_id=i.session_id AND c.created_at>=m.created_at
                 LEFT JOIN wechat_tool_notices started ON started.input_id=i.id AND started.tool_id=c.id AND started.phase='start'
                 LEFT JOIN wechat_tool_notices ended ON ended.input_id=i.id AND ended.tool_id=c.id AND ended.phase='end'
-                WHERE i.status='accepted' AND i.context_token<>'' AND c.tool IN ('web_fetch','web_search')
+                WHERE i.status='accepted' AND i.context_token<>'' AND c.tool IN ('read','web_fetch','web_search','bash')
                     AND c.status IN ('dispatched','ok','failed','cancelled','unknown') AND ended.tool_id IS NULL
                     AND (started.tool_id IS NULL OR c.status<>'dispatched')
                     AND NOT EXISTS (SELECT 1 FROM runtime_messages n WHERE n.session_id=i.session_id
@@ -1650,9 +1672,7 @@ class WeChatConnector:
                 elif kind == 'approval':
                     text = row['text']
                 elif kind == 'tool':
-                    stage = {'ok': '已完成', 'failed': '未完成', 'unknown': '结果待核对', 'cancelled': '已取消'}
-                    label = '开始执行' if row['phase'] == 'start' else stage[row['status']]
-                    text = f"任务 #{row['task_id']} · 工具 #{row['tool_id']} · {row['tool']} {label}"
+                    text = _wechat_tool_progress_text(row['tool'], row['phase'], row['status'])
                 else:
                     label = f"[{row['title']} · 任务 #{row['task_id']}]\n" if row['reply'] else ''
                     text = label + (row['reply'] or row['text'])
@@ -1670,7 +1690,9 @@ class WeChatConnector:
                             'iteration_limit': '本轮已达到执行轮次上限',
                         }[row['finish_status']]
                         text = f"任务 #{row['task_id']} · {detail}。请在电脑端查看详情。"
-                text = self._decorate_mode(row, text)
+                # 工具进度只保留一行短状态，不叠加会话说明，避免手机窄屏换行。
+                if kind != 'tool':
+                    text = self._decorate_mode(row, text)
                 provider_id = None
                 status = 'unknown'
                 unified_delivery = None
