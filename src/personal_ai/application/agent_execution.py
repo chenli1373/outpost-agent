@@ -95,8 +95,7 @@ class AgentExecutionService:
                     tokens, tokens_partial = result.tokens, result.tokens_partial
                     token_usage = result.token_usage
             else:
-                dispatch()
-                text = await runner(request.prompt)
+                raise TypeError('AgentExecutionService requires a native PiRunner')
             if validate_result is not None:
                 validate_result()
             reason = 'completed'
