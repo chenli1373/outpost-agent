@@ -1318,6 +1318,35 @@ function activityFingerprintOf(data) {
     watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.type, item.last_check?.created_at])
   });
 }
+async function pollConversation() {
+  // 微信与桌面端共享同一 session。后台只读取当前会话，不自动切换
+  // 到微信停留的旧 session，避免把别的会话消息混进当前上下文。
+  if (!live || busy || !stamp || !current || current.work) return;
+  const previousStamp = stamp;
+  try {
+    const response = await fetch('/chat', {
+      headers:{'X-Preview':key,'X-Session':stamp},
+      cache:'no-store'
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (String(data.owner) !== String(current.id) || previousStamp !== stamp) return;
+    const incoming = data.messages || [];
+    const previousLast = current.messages.at(-1);
+    const incomingLast = incoming.at(-1);
+    if (!incomingLast || String(incomingLast.id) === String(previousLast?.id)) return;
+    const following = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+    current.messages = incoming;
+    stamp = `${current.id}:${incomingLast.id}`;
+    render();
+    if (following) feed.scrollTop = feed.scrollHeight;
+    $('#notice').textContent = incomingLast.role === 'assistant' ? '收到新的回复。' : '收到新的消息。';
+    await refreshNavigationSummary();
+  } catch {
+    // 主会话刷新是辅助链路，失败不打断输入；下一轮继续读取。
+  }
+}
+
 async function pollActivity() {
   if (!live || busy || !stamp) return;
   const previousStamp = stamp;
@@ -1635,6 +1664,7 @@ if (live) {
   loadWechatState();
   sync().finally(async()=>{ window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
+  setInterval(pollConversation, 1500);
 }
 
 function artifactFeedback(card, task, file) {
