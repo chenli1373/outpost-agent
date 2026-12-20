@@ -1093,7 +1093,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     composer.on_focus = lambda: refresh_proactive(force=True)
 
     def open_proactive(session_id=None):
-        nonlocal draft, watch_proactive
+        nonlocal draft, watch_proactive, routed_input
         unread = proactive_unread
         if session_id is None:
             entry = call_api('/proactive-chat/session')
@@ -1104,13 +1104,23 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             return
         path = f'/proactive-chat/session/{session_id}'
         history = call_api(path)['messages']
-        saved = draft, composer.status, composer.session_status, composer.history, watch_proactive, composer.activity
+        saved = (draft, composer.status, composer.session_status, composer.history,
+                 watch_proactive, composer.activity, composer.location, composer.header_key)
         draft = ''
         watch_proactive = False
-        composer.status, composer.session_status, composer.activity = 'Esc / /back 返回', '主动聊天', ''
+        saved_fields = composer.session_status.split(' · ', 2)
+        model_label = saved_fields[0] if saved_fields else '模型未知'
+        directory_label = saved_fields[1] if len(saved_fields) > 1 else ''
+        composer.status = '← 会话选择  ·  /back 返回'
+        composer.session_status = ' · '.join((model_label, directory_label, '主动聊天'))
+        composer.location = '主动聊天'
+        composer.header_key = None
         composer.history = []
         try:
-            print('已打开主动聊天。输入 /back 返回。')
+            # Render the proactive workspace header before its history. It is
+            # shell chrome, not another historical message.
+            composer.welcome('')
+            print('已打开主动聊天。左箭头选择会话，/back 返回。')
             for message in history:
                 display_history_message(message)
             last_proactive = next((message for message in reversed(history) if message['source'] == 'proactive'), None)
@@ -1135,6 +1145,15 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 if text is None or text.strip() in ('/back', '/exit'):
                     break
                 text = text.strip()
+                if text == '/resume':
+                    # The left arrow uses the same navigation rail as the
+                    # main workspace instead of forcing users to type /back.
+                    sessions = call_api('/runtime/sessions?picker=true&include_main_conversation=true')
+                    target = composer.navigate_spaces(
+                        sessions, refresh_navigation, f'proactive-chat:{session_id}', False)
+                    if target:
+                        routed_input = f'/resume {target}'
+                    break
                 if text == '/delete':
                     choice = composer.read('永久删除主动聊天？输入 y 确认 > ', '', lambda _: [], cancel_on_escape=True)
                     if (choice or '').lower().strip() != 'y':
@@ -1167,7 +1186,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         question_id = offer_question(message['content'], pending, message['id'])
                         break
         finally:
-            draft, composer.status, composer.session_status, composer.history, watch_proactive, composer.activity = saved
+            (draft, composer.status, composer.session_status, composer.history,
+             watch_proactive, composer.activity, composer.location, composer.header_key) = saved
+            composer.footer_frame = None
+            composer.drawn = False
 
 
     def skill_scope_path(path, **params):
