@@ -20,7 +20,6 @@ from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
 from ...application.intent import parse as parse_intent
-from ...application.conversation_intent import candidates as conversation_candidates
 from ...application.desktop_documents import snapshot as document_snapshot
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
@@ -196,23 +195,6 @@ def _wechat_intent(prompt):
     # or the work hub.
     if text in {'检查连接状态', '查看连接状态', '连接状态', '检查微信状态', '查看微信状态'}:
         return 'status'
-    # 共享候选层只负责召回；否定、方法询问和低置信度不进入控制分支。
-    for candidate in conversation_candidates(text):
-        if candidate.domain != 'wechat' or candidate.has_negation or candidate.is_how_to_question:
-            continue
-        if candidate.confidence < .80:
-            continue
-        shared_actions = {'connection_status': 'status', 'unbind': 'unbind', 'bind': 'bind',
-                          'reports_on': 'reports-on', 'reports_off': 'reports-off',
-                          'reports': 'reports', 'share_main': 'share-main',
-                          'unshare_main': 'unshare-main', 'share': 'share', 'unshare': 'unshare',
-                          'sessions': 'sessions', 'main': 'main'}
-        if candidate.action in shared_actions:
-            return shared_actions[candidate.action]
-    if _looks_like_wechat_status(text):
-        return 'status'
-    if loose := _wechat_loose_intent(text):
-        return loose
     if re.fullmatch(r'(?:查看|看看|列出|查询)?微信(?:文档|文件)(?:上传)?申请', text):
         return 'files'
     if match := re.fullmatch(r'(批准|同意|拒绝)微信(?:文档|文件)(?:上传)?申请#?([0-9]{1,12})', text):

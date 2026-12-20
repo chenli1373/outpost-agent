@@ -17,7 +17,7 @@ from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
 from ..application.memory_dialogue import intent as memory_intent
 from ..application.intent import parse as parse_intent
-from ..application.conversation_intent import best_safe_control, candidates as conversation_candidates
+
 from ..application.work_hub import ACTIONS as WORK_ACTIONS, classify as classify_work, preview as work_preview
 from ..domain.questions import model_question
 from ..domain.work_events import event_request, practice_status_request
@@ -799,44 +799,27 @@ class WeChatConnector:
         text = normalize('NFKC', text).strip()
         text = text.rstrip('。？！?！!')
         command_text = text.replace(' ', '').replace('\u3000', '')
-        # Shared candidate extraction handles ordinary wording before the
-        # legacy compact forms below. It never grants permission; this method
-        # only selects a local session-control branch.
-        for candidate in conversation_candidates(text):
-            if candidate.domain != 'wechat' or candidate.has_negation or candidate.is_how_to_question:
-                continue
-            if candidate.action == 'sessions' and candidate.confidence >= .80:
-                return 'list', None
-            if candidate.action == 'main' and candidate.confidence >= .80:
-                return 'main', None
-        prefixes = r'(?:请问|麻烦你|麻烦|请你|请|我想|我要|我需要|能不能|可不可以|可以)?(?:帮我|帮忙)?'
-        if command_text in {'/sessions', '/resume'} or (command_text != '会话' and re.fullmatch(
-                prefixes + r'(?:(?:看看|查看|显示|列出|查询)(?:一下)?)?(?:微信(?:上|里|端)?)?'
-                r'(?:还有哪些|有哪些|有什么|哪些)?(?:可用|已共享|可切换的)?会话(?:列表)?',
-                command_text)):
+        if command_text in {'/sessions', '有哪些会话', '查看会话', '查看会话列表', '微信有哪些会话'}:
             return 'list', None
         if command_text in {'/new', '新建会话', '新建一个会话', '新开会话', '开启新会话', '创建新会话', '开一个新会话'}:
             return 'new', None
-        if re.fullmatch(prefixes + r'(?:回到|切换到|切到|进入|返回|打开)?日常(?:聊天|对话)', command_text):
-            return 'daily', None
-        if re.fullmatch(prefixes + r'(?:回到|切换到|切到|进入|返回|打开)?工作(?:区|总会话|任务)', command_text):
-            return 'task_main', None
-        if command_text in {'回总会话', '回到总会话', '切回总会话', '返回总会话', '回主会话', '回到主会话',
-                    '让微信回总会话', '让微信回到总会话'}:
+        if command_text in {'回到主会话', '回主会话', '返回主会话', '回到总会话', '回总会话', '切回总会话', '回到日常聊天', '回到日常对话'}:
             return 'main', None
+        if command_text in {'打开工作会话', '打开任务会话', '打开微信任务会话', '进入工作总会话', '进入工作区'}:
+            return 'task_main', None
+        match = re.fullmatch(r'(?:切换到|切到|打开|进入)(?:微信)?(?:会话)?(.+)', command_text)
+        if match:
+            target = match.group(1).strip()
+            if target in {'总会话', '主会话'}:
+                return 'main', None
+            if target in {'任务会话', '微信任务会话', '工作会话'}:
+                return 'task_main', None
+            return 'select', target.removeprefix('#')
         match = re.fullmatch(r'(?:/resume\s+#?|#)([0-9]{1,18})', text)
         if match:
             return 'select', match.group(1)
         if re.fullmatch(r'[0-9]{1,18}', text):
             return 'number', text
-        match = re.fullmatch(prefixes + r'(?:切换到|切换|切到|打开|进入|继续|回到|返回)(?:微信)?(?:会话)?(.+)', command_text)
-        if match:
-            target = match.group(1).strip()
-            if target in {'总会话', '主会话'}:
-                return 'main', None
-            if target in {'任务会话', '微信任务会话'}:
-                return 'task_main', None
-            return 'select', target.removeprefix('#')
         return None
 
     def _status_text(self, db, binding, *, exclude=None):
@@ -1034,8 +1017,7 @@ class WeChatConnector:
     def _control(self, db, item):
         text = item['text'].strip()
         command = normalize('NFKC', text).rstrip('。.!！？?').strip()
-        if (item['selection'] == 'main' and re.fullmatch(r'(?:请|帮我)?(?:查看|看看|汇总|查询)?(?:当前|所有|已完成的|已共享的)?(?:工作|任务)(?:总览|进度|有哪些|状态|结果|清单)?', command)
-                and classify_work(command) in ('inspect', 'summarize')):
+        if (item['selection'] == 'main' and command in {'/work', '查看工作状态', '查看任务状态', '查看工作进度', '查看任务进度', '查看工作总览', '有哪些工作'}):
             visible = self._sessions(db, item['generation'])
             lines = []
             for row in visible:
@@ -1051,8 +1033,7 @@ class WeChatConnector:
             message = '微信可见的工作\n' + '\n'.join(lines[:12]) if lines else '微信里暂时没有符合条件的工作。'
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
             return True
-        if (command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}
-                or best_safe_control(text, domain='wechat', action='connection_status')):
+        if command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}:
             binding = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
             message = self._status_text(db, binding, exclude=item['id'])
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))

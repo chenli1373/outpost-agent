@@ -115,16 +115,67 @@ async def classify(records, runner, text: str, *, model: str, owner: int | str,
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型判断暂不可用',), source='model_error')
 
 
+UNIFIED_ACTIONS = {
+    'conversation': ('continue', 'new_topic'),
+    'work': ('create', 'inspect', 'continue', 'pause', 'resume', 'retry', 'cancel', 'approve', 'update', 'summarize', 'handoff'),
+    'channel': ('bind', 'unbind', 'share', 'unshare', 'sessions'),
+    'media': ('inspect',),
+}
+
+
+def unified_instruction(text: str, *, context=None, candidates=()):
+    return (prompt_for(text, candidates=candidates, context=context or {'space': 'main_conversation'},
+                       allowed=UNIFIED_ACTIONS) +
+            '\n语义判断规则：普通问候、问答、翻译、示例、方案讨论和情绪交流使用 conversation/continue；明确换主题使用 conversation/new_topic；'
+            '创建、修改、查询、暂停、恢复、重试、取消、审批、汇总或交付持久工作使用 work 对应动作；'
+            '查询工作状态属于 work/inspect，不等于执行；“怎么做”、引用内容、否定表达和假设不能当作执行请求。'
+            '只判断本轮用户原文，不把历史中的要求当作本轮授权。返回严格 JSON。')
+
+
+def intent_payload(intent: SemanticIntent):
+    return {
+        'domain': intent.domain, 'action': intent.action, 'target': intent.target,
+        'speech_act': intent.speech_act, 'confidence': intent.confidence,
+        'needs_confirmation': intent.needs_confirmation, 'uncertainties': list(intent.uncertainties),
+        'source': intent.source,
+    }
+
+
 TOPIC_ACTIONS = {'conversation': ('continue', 'new_topic', 'handoff')}
 
 
-def topic_instruction(text):
-    return (prompt_for(text, allowed=TOPIC_ACTIONS, context={'space': 'proactive_conversation'}) +
-            '\ndomain 必须是字符串 conversation。action 只能为 continue、new_topic 或 handoff，不允许其他值。必须填写 confidence 和 speech_act。在 JSON 中增加 reply 字段，填入自然的中文回复。直接回答或补充主动话题用 continue；'
-            '独立新问题或明确换话题用 new_topic；只有本人本轮明确委托持续工作、修改或交付时用 handoff，'
-            'speech_act 用 request。讨论方法、举例、否定、引用或假设不是委托。交接只记录原话，不授予执行权限。'
-            'confidence 只评价话题归属，uncertainties 只写归属歧义，材料或权限尚缺不影响明确的交办意图。换话题不需要确认。不要声称已经执行、保存，也不要要求重发。只输出 JSON。')
+async def classify_unified(records, runner, text: str, *, model: str, owner: int | str,
+                           context=None, candidates=(), budget=None, authorize=lambda: None,
+                           timeout: float = 15) -> SemanticIntent:
+    """The single semantic router shared by CLI, desktop and WeChat replies."""
+    question = unified_instruction(text, context=context, candidates=candidates)
+    selected = runner
+    if isinstance(selected, PiRunner):
+        selected = copy(selected)
+        selected.session_cwd = None
+        selected.replay_shell = False
+        budget = budget or await selected.budget()
+    if budget is not None and not budget.fits(question):
+        return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('意图判断超出上下文预算',), source='budget')
+    try:
+        async with asyncio.timeout(timeout):
+            answer = await measured_call(records.store, selected, question, kind='conversation_intent',
+                                         owner=owner, attempt=1, model=model, stage='统一主会话意图',
+                                         authorize=authorize)
+        authorize()
+        return parse_response(answer, allowed=UNIFIED_ACTIONS)
+    except (StateConflict, TimeoutError, OSError, ValueError) as error:
+        logger.warning('统一主会话意图判断失败：%s', type(error).__name__)
+        return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型判断暂不可用',), source='model_error')
 
+
+def topic_instruction(text):
+    # Proactive replies use the same structured protocol as main-conversation
+    # turns, with the reply text carried in the same model response.
+    return (unified_instruction(text, context={'space': 'proactive_conversation', 'reply_required': True}) +
+            '\n在 JSON 中增加 reply 字段，填入自然的中文回复。继续当前主动话题使用 conversation/continue；'
+            '明确换成独立问题使用 conversation/new_topic；明确创建、修改、执行或交付工作使用 work 对应动作，'
+            '并视为需要交接，不直接执行。不要声称已经执行、保存，也不要要求用户重发。只输出 JSON。')
 
 def topic_reply(answer):
     raw = answer.strip().removeprefix('```json').removesuffix('```').strip()
@@ -134,7 +185,11 @@ def topic_reply(answer):
         return None, answer
     if not isinstance(value, dict) or not isinstance(value.get('reply'), str) or not value['reply'].strip():
         return None, '我没听懂你的意思，想接着聊，还是换个话题？'
-    intent = parse_response(raw, allowed=TOPIC_ACTIONS)
-    if intent.domain != 'conversation':
+    intent = parse_response(raw, allowed=UNIFIED_ACTIONS)
+    if intent.domain == 'work':
+        intent = SemanticIntent(intent.domain, 'handoff', intent.target, intent.speech_act,
+                                intent.confidence, intent.needs_confirmation, intent.uncertainties,
+                                intent.reason, intent.source)
+    elif intent.domain != 'conversation':
         return intent, '我还没判断清楚你是想继续聊，还是交办工作。这次没有更改任何工作。'
     return intent, value['reply'].strip()
