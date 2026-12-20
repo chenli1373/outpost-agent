@@ -1,4 +1,4 @@
-"""把口语化的项目跟进请求整理成可核对的安排。识别本身不调用模型。"""
+"""展示模型提出的项目跟进安排，并核对用户授权。"""
 
 from datetime import datetime
 from pathlib import Path
@@ -17,55 +17,6 @@ _ACTIONS = {'pause': '暂停跟进', 'resume': '恢复跟进', 'cancel': '停止
             'interval': '调整检查频率', 'alerts': '调整提醒方式'}
 _DURATION = re.compile(r'(?:每隔?|隔|改成|改为)?\s*(半|[零一二两三四五六七八九十0-9]{1,7})\s*(个?小时|分钟|秒钟?|天)')
 _FILE = re.compile(r'[「“"]([^」”"\n]+\.(?:md|txt|csv|json|log|rst))[^\S\n]*[」”"]|(?:^|[\s、，,：:@])([^\s、，,。！？：:]+\.(?:md|txt|csv|json|log|rst))', re.I)
-
-
-def intent(text):
-    if not text or text.startswith(('/', '$')) or '\n' in text or len(text) > 360:
-        return None
-    s = re.sub(r'\s+', '', text).rstrip('。！？!?~～')
-    if re.search(r'提醒我.{0,8}(?:跟进|盯|关注)|新闻|股价|天气|快递|(?:设计|优化|开发|实现|测试).{0,12}(?:跟进|监控)', s):
-        return None
-    if re.search(r'怎么(?:用|做|实现|开发)|如何|是什么意思|(?:写|设计|实现|开发).{0,6}跟进功能|(?:不要|不用|别)再?跟进.*(?:功能|代码)', s):
-        return None
-    if re.search(r'提醒我(?:去|要|记得)?跟进|(?:不要|别|不用)(?:暂停|取消|停止|恢复)|跟进(?:这个)?功能|(?:写|生成|翻译|解释).*(?:跟进|盯)', s):
-        return None
-    if re.fullmatch(r'(?:请)?(?:帮我)?(?:看看|查一下)?(?:开机后|重启后|关机后)?[，,]?(?:你)?(?:之前|原来)?(?:的)?(?:项目)?跟进(?:还在吗|还在继续吗|还有效吗|正常吗|还在运行吗|停了吗|恢复了吗|有没有中断|有没有漏掉)', s):
-        return 'list'
-    if re.search(r'(?:查看|打开|读一下|看看|给我看|最新的?)(?:项目|跟进|第?[#＃]?\d+号?)*简报|跟进(?:到哪了|得怎么样|情况如何)', s):
-        return 'report'
-    if re.search(r'(?:有哪些|查查|查一下|查看|看看|列出|显示|什么|正在|还在).{0,10}跟进|跟进(?:列表|有哪些|了什么|哪些|什么项目)|在盯(?:着)?(?:什么|哪些)', s):
-        return 'list'
-    if re.fullmatch(r'(?:这个项目|项目|这次)?验收(?:已经)?结束了?|(?:项目)?跟进(?:任务|计划|列表|情况)', s):
-        return 'close' if '结束' in s else 'list'
-    if re.fullmatch(r'(?:[a-zA-Z0-9一-龥]{1,20}的?)?验收(?:已经)?结束了?', s) and not re.search('是否|什么时候|是不是|如果|等到|还没', s):
-        return 'close'
-    if re.search(_WATCH, s):
-        for pattern, action in ((r'暂停|先停|暂时别|先别|停一下|先不.{0,3}(?:盯|跟进)', 'pause'),
-                                (r'恢复跟进|恢复.{0,12}的跟进|继续(?:帮我)?(?:跟进|盯)|重新开始', 'resume'),
-                                (r'纠正|更正', 'correct'), (r'结案|收口|验收结束', 'close'),
-                                (r'(?:取消|停止|结束|不再|不用|不要|别再).{0,12}(?:盯|跟进|跟踪|关注)|别盯|别跟进|不跟进了', 'cancel'),
-                                (r'修改提醒|改提醒|改成静默|跟进[#＃]?\d+只.{0,8}提醒|这(?:个|项)跟进.{0,8}(?:提醒|通知)', 'alerts'),
-                                (r'改成|改为|调整为|改到', 'interval')):
-            if re.search(pattern, s):
-                return 'alerts' if action == 'interval' and re.search('提醒|静默', s) else action
-    if re.search(r'(?:提醒我|通知我|告诉我).{0,6}(?:去|要|记得)?跟进|(?:不要|不用|别).{0,3}(?:盯|关注|看着|留意)', s):
-        return None
-    if re.search(r'(?:定期|隔一段时间|隔一会儿|时不时|每.{0,5}(?:小时|分钟|天)).{0,10}(?:看|查|汇报).{0,10}(?:进度|进展|项目|验收)|(?:项目|验收).{0,12}(?:卡住|有变|出问题|进展).{0,6}(?:告诉我|喊我|通知我|提醒我)', s):
-        return 'start'
-    if re.search(_CHANGE + r'.{0,7}(?:叫我|跟我说|和我说|告诉我|提醒我|通知我|说一声|跟我讲|喊我)', s):
-        return 'start'
-    if re.search(r'跟进(?:一下|下)?.*(?:进度|进展|怎么样|如何|到哪了)$', s) and not re.search(
-            r'持续|定期|一直|自动|长期|每|以后|接下来|随时', s):
-        return None
-    if re.search(r'(?:关注|留意|留心|看着|跟踪|监控|追踪)', s) and not re.search(
-            r'项目|验收|任务|进度|进展|开发|目录|发布|文件|定期|持续|每|更新|里程碑', s):
-        return None
-    if re.search(r'(?:帮我|麻烦你|替我|给我|请你|你帮忙|帮忙|持续|长期|一直|定期|随时|自动|接下来|以后|你来)' +
-                 r'(?:持续|长期|一直|定期|多|再|继续|顺便|好好|帮我|随时|自动)?' + _WATCH, s):
-        return 'start'
-    if re.match(r'^(?:请|你|能不能|能帮我)?' + _WATCH, s) or (re.search(_WATCH, s) and re.search(r'每|项目|验收|进度', s)):
-        return 'start'
-    return None
 
 
 def interval(text):

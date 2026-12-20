@@ -1332,7 +1332,7 @@ class WeChatConnector:
 
     def _live_approvals(self, db, generation):
         for task_id, request in self.service.approval_requests():
-            origin = db.execute('''SELECT i.id, i.context_token FROM wechat_private_inputs i
+            origin = db.execute('''SELECT i.id, i.context_token, i.selection FROM wechat_private_inputs i
                 JOIN runtime_tasks t ON t.id=i.task_id
                 WHERE i.generation=? AND i.task_id=? AND i.status='accepted' AND i.context_token<>''
                     AND t.session_deleted_at IS NULL AND t.session_archived=0

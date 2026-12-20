@@ -15,7 +15,6 @@ HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今
         '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
 _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
                     r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
-_CONTROL = re.compile(r'^(查看(?:记录)?|暂停|恢复|取消|立即运行)\s*(?:定时任务|计划)\s*[#＃]?\s*(\d{1,12})$')
 _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 'pending': '排队', 'running': '执行中',
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
@@ -123,38 +122,27 @@ def _report_options(text):
     return report_options(text, _NUMBER, _number)
 
 
-def calendar_intent(text):
-    text = text.strip().rstrip('。')
-    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:订阅|创建|开启)\s*((?!每周).{1,60}周报)', text, re.I):
-        return '每周一上午九点帮我生成' + match[1]
-    text = _normalize_order(_weekly_order(_spoken_time(text)))
-    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:把)?(?:每天的?|每日的?)?(?:自动任务|定时任务)(?:的)?额度(?:设为|设置为|改为|改成|调到)\s*([1-9]\d{0,8})\s*次?', text):
-        return f'budget {match[1]}'
-    if text in ('查看定时任务额度', '查看自动任务额度'):
-        return 'budget'
-    if _CLOCK.fullmatch(text) or _RELATIVE.fullmatch(text) or _DAILY.fullmatch(text):
+def schedule_order(text):
+    """仅为已选定的创建操作规范化时间，不把消息改派为其他操作。"""
+    text = _normalize_order(_weekly_order(_spoken_time(text.strip().rstrip('。'))))
+    if any(pattern.fullmatch(text) for pattern in (_CLOCK, _RELATIVE, _DAILY, _ORDER)):
         return text
-    query = re.sub(r'\s+', '', text).rstrip('。？?!！')
-    query = re.sub(r'^(?:麻烦|请)?(?:你)?(?:帮我|给我)?(?:看看|看一下|查查|查一下|查看|列出|显示)?', '', query)
-    if re.fullmatch(r'(?:我的|我有哪些|有哪些)?(?:定时任务|定时计划|定时提醒)(?:列表|有哪些|都有哪些|执行情况|怎么样了|进度)?', query):
-        return ''
-    if re.fullmatch(r'(?:刚刚?|今天)?(?:开机|重启|关机|离线)?(?:后|期间)?[，,]?(?:有没有|有|有哪些|哪些|都有哪些)?'
-                    r'(?:什么|哪些)?(?:漏掉|遗漏|错过|没做完|没执行|没完成|补做|补跑|延迟|没跑)了?的?(?:定时)?(?:任务|计划|提醒)(?:吗|了没)?'
-                    r'|(?:定时任务|任务|计划|提醒)(?:有没有|有)?(?:漏掉|错过|补做|补跑|没执行|没完成)的?(?:吗|了没)?'
-                    r'|(?:重启|开机)后[，,]?(?:定时)?任务(?:都)?(?:怎么样了|执行了吗|做完了吗)', query):
-        return 'recovery'
-    if match := re.fullmatch(r'(?:第)?(?:计划|定时任务|定时提醒)[#＃]?(\d{1,12})号?(?:执行了吗|做完了吗|怎么没执行|怎么样了|的?执行记录|的?进度)', query):
-        return f'history {match[1]}'
-    if match := re.fullmatch(r'(?:请)?(?:帮我)?(?:现在|马上|立即)?(?:执行|运行|重跑|重新执行|再跑一次)(?:一下)?(?:计划|定时任务)[#＃]?(\d{1,12})', text.replace(' ', '')):
-        return f'run {match[1]}'
-    if match := _CONTROL.fullmatch(text):
-        action = {'查看': 'history', '查看记录': 'history', '暂停': 'pause', '恢复': 'resume', '取消': 'cancel', '立即运行': 'run'}[match[1]]
-        return f'{action} {match[2]}'
-    if _ORDER.fullmatch(text):
-        return text.rstrip('。')
-    if match := re.fullmatch(r'修改(?:定时任务|计划)\s*[#＃]?([0-9]{1,12})\s*的?\s*(时间|内容)\s*(?:为|成)\s*(.+)', text):
-        return f'{"time" if match[2] == "时间" else "text"} {match[1]} {match[3]}'
     return None
+
+
+def schedule_request(control, prompt):
+    action = control['target'].partition('.')[2]
+    if action == 'create':
+        request = schedule_order(prompt)
+        if request is None:
+            raise ValueError(HELP)
+        return request
+    if action == 'list':
+        return ''
+    if action in ('recovery', 'budget'):
+        return action
+    command = 'budget' if action == 'limit' else action
+    return f"{command} {control['reference']}" + (' ' + control['quote'] if control.get('quote') else '')
 
 
 def _due(match, now):
@@ -324,6 +312,10 @@ def show_calendar(call_api, request, *, display, confirm):
         action, number = match.groups()
         if action != 'history':
             fields = {}
+            if action in {'pause', 'resume'}:
+                display(('暂停' if action == 'pause' else '恢复') + f'计划 #{number}')
+                if not confirm():
+                    return
             if action == 'cancel':
                 display(f'取消计划 #{number} 的未来调度，保留历史记录。')
                 if not confirm():

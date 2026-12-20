@@ -1,105 +1,14 @@
-"""总会话交接入口。只匹配完整的管理请求。"""
+"""只展示并确认结构化的总会话交接提案。"""
 import re
 from urllib.parse import urlencode
 
-from ...domain.work_dialogue import parse_turn
 from .status import _chat_phase
-
-
-_ITEM_ACTIONS = {'新工作': 'start', '新建工作': 'start', '新建工作事项': 'start', '开始一项新工作': 'start',
-                 '重新打开': 'focus', '切回': 'focus', '恢复工作': 'focus', '继续工作事项': 'focus',
-                 '查看归档': 'inspect_item', '查看事项': 'inspect_item', '回顾工作': 'inspect_item',
-                 '搁置工作': 'hold', '归档工作': 'finish', '取消工作事项': 'cancel_item'}
-
-
-def _item_intent(text):
-    if re.fullmatch(r'(?:这个|这件事|这项工作|这个任务)?(?:先放一下|先放一放|先搁置|先放一边)[，,。 ]*(?:我)?(?:还有|有|想说)(?:另)?一?件?(?:个)?(?:别的)?事(?:情)?', text):
-        return 'hold', {}
-    if re.fullmatch(r'(?:查看|看看|显示|回顾)?(?:当前|这项)?工作(?:的)?(?:摘要|进展|进度|小结)|(?:现在|我们|这项工作)?(?:做到哪了|进展到哪了|还有什么没做完)[？?]?', text):
-        return 'summary', {}
-    if match := re.fullmatch(r'(引用|取消引用)(?:工作)?记录\s*#?(\d{1,18})', text):
-        return ('reference' if match[1] == '引用' else 'unreference'), {'number': int(match[2])}
-    if text in ('查看工作清单', '查看当前工作', '还有哪些工作没做完', '看看未完成的工作', '还有哪些工作没完成', '工作清单'):
-        return 'overview', {}
-    if text in ('查看归档', '查看工作档案', '我最近完成了哪些事情', '最近完成了哪些工作', '查看已完成的工作'):
-        return 'archives', {}
-    if text in ('撤销归档', '刚才那个任务还没做完', '刚才那个还没做完'):
-        return 'undo_finish', {}
-    if re.fullmatch(r'(?:这项工作|这个任务|这件事|这个|当前工作)(?:已经)?(?:做完了|完成了|可以归档了|归档吧)|归档当前工作|验收通过，归档', text):
-        return 'finish', {}
-    if text in ('取消这项工作', '这件事不做了', '这个任务不需要了', '这个工作取消了'):
-        return 'cancel_item', {}
-    if match := re.fullmatch(r'(?:这个任务|这项工作|这个|这件事)?(?:先放一放|先放一下|先搁置|暂时搁置|先放一边|等我验收|等待验收|等待确认|等待条件)(?:[，,：:](.{1,160}))?', text):
-        if match[1] and re.search('帮我|切回|回到|继续|另外|请|看看|能不能|[？?]', match[1]):
-            return None
-        head = re.split('[，,：:]', text)[0]
-        action = 'review' if '验收' in head else 'wait' if '等待' in head else 'hold'
-        return action, {'text': '\n' + (match[1] or '')}
-    for prefix in sorted(_ITEM_ACTIONS, key=len, reverse=True):
-        if text.startswith(prefix):
-            title = text[len(prefix):].lstrip(' ：:')
-            if re.fullmatch(r'[^，,。！？?：:\n]{1,64}', title):
-                if _ITEM_ACTIONS[prefix] != 'start' and re.fullmatch(r'#\d{1,18}', title):
-                    return _ITEM_ACTIONS[prefix], {'number': int(title[1:])}
-                return _ITEM_ACTIONS[prefix], {'text': title}
 
 
 def _display_works(display, works):
     for item in works:
         note = ' · ' + item['note'] if item['note'] else ''
         display(f"  #{item['number']} · {item['state']} · {item['title']}{note}")
-
-
-def handoff_intent(prompt):
-    text = re.sub(r'^(?:请|麻烦|帮我|我们|那就)+', '', prompt.strip().rstrip('。！!'))
-    query = text.rstrip('？?').removeprefix('帮我')
-    if re.fullmatch(r'(?:查看|看看|找找|列出|列一下|看一下)?(?:当前|这项|这个|刚才|这次|之前)?(?:工作|任务)?(?:的)?(?:工作成果|交付文件|工作材料|原始材料|产物|成果|生成的文件|做的文件|写的文件|保存的文件|刚保存的文件|稿件|所有版本|历史版本|交办记录)(?:在哪(?:里|儿)?|有哪些|放哪了)?', query) or re.fullmatch(
-            r'(?:当前|这项|这个|刚才|这次)(?:工作|任务)?(?:都)?(?:(?:用|参考|生成|交付|做)了(?:哪些|什么)(?:文件|材料|资料|图片)|做得怎么样了|做到哪了|做完了吗)', query):
-        return 'outputs', {}
-    if re.fullmatch(r'(?:(?:这段|这次|当前|这个)(?:聊天|对话|会话)(?:内容)?(?:请)?(?:不要|别|禁止)(?:再)?(?:被)?(?:拿去|用于|用来|参与|自动)?学习|(?:不要|别)(?:再)?(?:拿|用)(?:这段|这次|当前)(?:聊天|对话|会话)(?:内容)?(?:来|去)?学习)', text):
-        return 'dream_private', {}
-    for action, expressions in {
-        'dream_resume': ('恢复这段对话的学习', '允许学习这段对话', '恢复当前会话学习'),
-        'dream_on': ('开启空闲整理', '打开自动整理', '空闲时帮我整理工作摘要', '开启自动整理工作摘要', '有空就帮我整理工作进度'),
-        'dream_off': ('关闭空闲整理', '关闭自动整理', '不要自动整理工作摘要', '停止自动整理工作摘要'),
-        'dream_status': ('查看空闲整理', '查看整理状态', '工作摘要整理好了吗', '查看自动整理状态', '工作摘要怎么还没整理好', '为什么还没整理工作摘要', '工作摘要整理到哪了'),
-        'dream_retry': ('现在整理工作摘要', '整理一下工作摘要', '重新整理工作摘要', '现在整理一下工作进度'),
-        'dream_undo': ('撤销上次整理', '撤销上次工作摘要', '回退工作摘要'),
-        'dream_history': ('查看整理差异', '上次整理改了什么', '看看工作摘要变化', '摘要哪里变了', '上次整理了什么', '工作摘要有什么变化'),
-    }.items():
-        if text.rstrip('？?') in expressions:
-            return action, {}
-    if re.fullmatch(r'(?:这个|这项工作|这件事|这个任务)(?:已经|也)?(?:差不多了|基本完成了|基本做完了|应该可以了)', text):
-        return 'check_finish', {}
-    if turn := parse_turn(prompt.strip()):
-        if turn.has_request and turn.mode != 'known':
-            return None
-        if not turn.has_request and (turn.previous or turn.target or turn.reason or text.endswith(('先这样吧', '先到这里', '先不做了'))):
-            return 'transition', {'text': prompt.strip()}
-    if item := _item_intent(text.rstrip('？?') if '哪些' in text else text):
-        return item
-    if text in ('/handoff', '查看交接记录', '查看工作记录', '看看交接记录', '查看交接详情', '上次讨论到哪了', '上次讨论到哪了？'):
-        return 'show', {}
-    if text in ('导出交接文档', '导出工作记录', '导出交接记录'):
-        return 'export', {}
-    if text in ('清除交接记录', '断开交接', '停止接续之前的工作'):
-        return 'clear', {}
-    if re.fullmatch(r'(?:这个会话聊得太久了，?)?(?:换|开|切到|新开|新建)(?:一?个)?新?(?:总)?(?:会话|对话)[，, ]*(?:继续|接着|接续|接着聊|接着做)(?:当前工作|之前的工作|聊|做)?|/new continue', text):
-        return 'current', {}
-    if re.fullmatch(r'(?:继续|接续|接着|恢复)(?:上一个|上个|上一|上次)(?:总)?(?:会话|对话)(?:的工作|的内容|的任务)?', text):
-        return 'previous', {}
-    if text in ('接续其他历史工作', '继续之前的工作', '继续上次的工作', '接续历史工作', '继续以前的工作'):
-        return 'choose', {}
-    if match := re.fullmatch(r'(昨天|今天|前天)(?:那个|那件|的)?(?:还没做完的事(?:情)?|工作|会话)[，, ]*(?:我们)?(?:继续|接着弄|接着做)', text):
-        return 'choose', {'query': match[1]}
-    if match := re.fullmatch(r'(?:接续|继续)(?:之前的|上次的)?(.{1,60}?)(?:的会话|的工作)', text):
-        return 'choose', {'query': match[1]}
-    if match := re.fullmatch(r'(查看原文|移除工作记录|删除交接记录|更正工作记录|更正交接记录)\s*#?(\d{1,18})(?:[：: ]+(.+))?', text):
-        kind = 'correct' if match[1].startswith('更正') else 'original' if match[1] == '查看原文' else 'remove'
-        if (kind == 'correct') == bool(match[3]):
-            return kind, {'number': int(match[2]), 'text': match[3] or ''}
-    if match := re.fullmatch(r'(?:查找交接记录|查找工作记录)[：: ]+(.+)', text):
-        return 'show', {'text': match[1]}
 
 
 def _show_dream_changes(data, display):
@@ -197,7 +106,7 @@ def _dream_control(api, action, display, confirm):
     display('说“查看工作摘要”核对结果，问“上次整理改了什么”，或说“关闭空闲整理”。')
 
 
-def handle_handoff(api, intent, *, display, choose, confirm):
+def handle_handoff(api, intent, *, display, choose, confirm, message_id=None):
     action, params = intent
     if action == 'outputs':
         data = api('/main-conversation/work-outputs')
@@ -256,19 +165,10 @@ def handle_handoff(api, intent, *, display, choose, confirm):
             display('没有找到可接续的总会话。可以说“接续历史工作”查看其他会话。')
             return
         action, params = 'continue', {'source': selected['id'], 'last': selected['last']}
-    if action == 'check_finish':
-        options = api('/main-conversation/work', method='POST', body={'action': 'overview'})['works']
-        if not options or options[0]['state'] != '当前':
-            display('当前没有选中的工作。可以说“查看工作清单”。')
-            return
-        current = options[0]
-        index = choose('这件事接下来怎么安排？', [f"保留《{current['title']}》的进度，继续做", '先放一放', '已经做完，归档'])
-        if index in (None, 0):
-            display('已保留当前进度。')
-            return
-        action, params = ('hold' if index == 1 else 'finish'), {'number': current['number']}
     if action in ('remove', 'clear') and not confirm('仅移除此会话的交接引用，保留原聊天。输入“确认”继续，回车取消 › '):
         return
+    if message_id is not None:
+        params = dict(params, message_id=message_id)
     result = api('/main-conversation/work', method='POST', body={'action': action, **params})
     if action in ('continue', 'show', 'inspect_item'):
         _display_works(display, result.get('works', []))
@@ -293,12 +193,12 @@ def handle_handoff(api, intent, *, display, choose, confirm):
             display(f"  {fact['section']} · {fact['text']}  #{fact['id']}")
         number = result['summary'][-1]['id']
         display(f'可说“查看原文 {number}”或“更正工作记录 {number} …”。')
-    elif action == 'transition':
+    elif params.get('next_topic'):
         _display_works(display, result['works'])
         display('可以直接继续。' if result['works'][-1]['state'] == '当前' else '已记下。后台任务不受影响。')
     elif action in ('reference', 'unreference'):
         display('已引用到当前工作。' if action == 'reference' else '已取消引用。')
-    elif action in ('overview', 'archives', 'undo_finish', 'wait', 'review', *_ITEM_ACTIONS.values()) and action != 'inspect_item':
+    elif action in ('overview', 'archives', 'undo_finish', 'wait', 'review', 'start', 'focus', 'hold', 'finish', 'cancel_item'):
         _display_works(display, result['works'])
         if action == 'archives':
             display('可说“查看归档 #编号”回顾，或“重新打开 #编号”继续。' if result['works'] else '还没有归档工作。')

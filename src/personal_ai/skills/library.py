@@ -176,13 +176,6 @@ class SkillLibrary:
                     note TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
-                CREATE TABLE IF NOT EXISTS skill_package_files (
-                    version TEXT NOT NULL REFERENCES skill_installations(version),
-                    path TEXT NOT NULL,
-                    digest TEXT NOT NULL,
-                    content BLOB NOT NULL,
-                    PRIMARY KEY(version,path)
-                );
             ''')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(skill_library)')}
             if 'removed_at' not in columns:
@@ -197,7 +190,8 @@ class SkillLibrary:
                 db.execute('ALTER TABLE skill_installations ADD COLUMN office_kind TEXT')
             db.execute('''INSERT OR IGNORE INTO skill_install_sources(version,source,acquired_at)
                           SELECT version,source,created_at FROM skill_installations''')
-            self._migrate_installed_files(db)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_files'").fetchone():
+                self._migrate_installed_files(db)
         self._migrate_personal_pairs()
 
     def _migrate_personal_pairs(self):
@@ -1466,8 +1460,8 @@ class SkillLibrary:
         for row in versions:
             self._prepare_runtime_resources(self._legacy_snapshot(db, row['version'], row['digest']))
         if versions:
-            db.execute('DELETE FROM skill_package_files')
             db.execute("UPDATE skill_versions SET markdown='' WHERE id IN (SELECT version FROM skill_installations)")
+        db.execute('DROP TABLE skill_package_files')
 
     def _disk_package(self, digest):
         return read_installed_package(Path(self.store.path).resolve().parent, digest)

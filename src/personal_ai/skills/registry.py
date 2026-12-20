@@ -95,7 +95,7 @@ class SkillVersions:
                    for row in rows)
 
     def active(self, db, scope):
-        row = db.execute('SELECT value FROM settings WHERE key=?', (self.setting + scope,)).fetchone()
+        row = db.execute('SELECT value FROM settings JOIN skill_versions ON id=value WHERE key=? AND (scope IS NULL OR scope=?)', (self.setting + scope, scope)).fetchone()
         if row and not self.needs_review(db, row[0]):
             return row[0]
         return self.baseline if db.execute('SELECT 1 FROM skill_versions WHERE id=? AND (scope IS NULL OR scope=?)', (self.baseline, scope)).fetchone() else None
@@ -170,7 +170,7 @@ class SkillVersions:
             return {'active': self.active(db, scope), 'selected': configured[0] if configured else self.active(db, scope), 'items': [
                 dict(row) | {'needs_review': self.needs_review(db, row['id'])} for row in db.execute('''
                     SELECT id,parent,published_by_evaluation,rejected FROM skill_versions
-                    WHERE id=? OR (scope=? AND project_digest IS NULL) ORDER BY rowid''', (self.baseline, scope))]}
+                    WHERE (id=? AND scope IS NULL) OR (scope=? AND project_digest IS NULL) ORDER BY rowid''', (self.baseline, scope))]}
 
     def propose(self, scope, parent, markdown, evidence, memory_ids, *, repair_id=None):
         version = self.baseline.removesuffix('v1') + uuid4().hex
@@ -214,7 +214,7 @@ class SkillVersions:
         item = self.read(db, version)
         evidence = json.loads(item['evidence'])
         auto_revision = evidence.get('auto_revision') if isinstance(evidence, dict) else None
-        if (item['rejected'] or self.needs_review(db, version)
+        if (item['scope'] not in (None, scope) or item['rejected'] or self.needs_review(db, version)
                 or (item['project_digest'] is not None and item['project_digest'] != project_digest)
                 or (version != self.baseline and
                     (item['scope'] != scope or (item['published_by_evaluation'] is None and auto_revision is None)))):
@@ -358,7 +358,7 @@ class SkillVersions:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             item = self.read(db, version)
-            if (version != self.baseline and (item['scope'] != scope or item['published_by_evaluation'] is None or item['project_digest'] is not None)
+            if (item['scope'] not in (None, scope) or version != self.baseline and (item['scope'] != scope or item['published_by_evaluation'] is None or item['project_digest'] is not None)
                     or self.needs_review(db, version)):
                 raise StateConflict('Rollback requires a published Skill with valid memory dependencies')
             self.select(db, scope, version)

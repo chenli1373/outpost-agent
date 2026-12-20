@@ -1,10 +1,11 @@
 """主会话回复、交办建议与受限的主动聊天。"""
-from .agent_execution import execute_agent
+from .agent_execution import agent_budget, execute_agent
 from .network_consent import NetworkConsent
 from .work_progress import ACTIONS
 
 
 import asyncio
+import re
 import mimetypes
 from copy import copy
 import json
@@ -17,7 +18,7 @@ from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
-from ..runtime.context import ContextBudget, ContextLimit
+from ..runtime.context import ContextLimit
 from ..personalization.chat_recall import personal_fact_question, select_memories
 
 logger = logging.getLogger(__name__)
@@ -55,11 +56,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if not workspace_chat or source != 'reply' or proactive_session:
             runner.session_cwd = None
         runner.replay_shell = False
-        model_budget = budget = await runner.budget()
+        model_budget = budget = await agent_budget(runner, budget)
         if budget is None:
             raise StateConflict('聊天需要已配置的上下文和输出额度')
-        # Runtime 为请求封装另留 1024 token；组装历史时使用同一上限。
-        budget = ContextBudget(budget.context_window - 1024, budget.output_reserve)
         instruction = ('请在「主动聊天」会话中主动发起一条简短、自然的中文消息。可以接续话题、讨论兴趣或提出普通问题。'
                        '如果历史最后一条助手消息的来源为 proactive，且后面没有用户回复，'
                        '请换一个切入点，避免原样复述或换词重复同一招呼。'
@@ -109,8 +108,6 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
-        elif history and session_id is not None and not proactive_session:
-            history = records.shared_history(session_id, history)
         if previous and source == 'reply' and (draft_base or draft_request(previous['content'])):
             control += ('\n写稿时严格保留用户指定的分段、标题、序号、字数和其他格式。要求分若干部分时用对应数量的独立段落、明确编号。'
                         + DRAFT_GUIDE + '只要正文就直接写正文。'
@@ -285,6 +282,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if route and route.action == 'client_control':
             if not hints or not hints.get('client_controls') or route.target not in CLIENT_CONTROLS:
                 raise StateConflict('当前入口未开放这项操作。')
+            original = previous['content'] if previous and previous['role'] == 'user' else ''
+            if ((route.quote and route.quote not in original) or (route.next_topic and route.next_topic not in original) or
+                    (route.reference and str(route.reference) not in re.findall(r'[0-9]+', original))):
+                raise StateConflict('无法在本轮消息中核对目标。请重新指定。')
             hints['client_control'] = route.model_dump(exclude_none=True)
             text = '可在本机操作：' + CLIENT_CONTROLS[route.target] + '。'
         if route and route.action == 'manage_work':

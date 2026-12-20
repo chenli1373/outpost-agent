@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 
 # Covers the adapter's fixed system prompt and provider message framing.
-REQUEST_OVERHEAD = 1024
+REQUEST_OVERHEAD = 2048
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ class ContextLimit(ValueError):
 def runtime_context_bytes(selection):
     if selection and 'context_window' in selection and 'max_output_tokens' in selection:
         # Three UTF-8 bytes per token is the local estimate. Pi checks the final serialized request.
-        return max(1, selection['context_window'] - selection['max_output_tokens'] - 2048) * 3
+        return max(1, selection['context_window'] - selection['max_output_tokens'] - REQUEST_OVERHEAD) * 3
     return None
 
 

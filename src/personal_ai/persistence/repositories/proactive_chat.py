@@ -458,7 +458,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
     def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
-                      create_proactive_session=False, session_id=None, work_selection=None, answer_to=None, batch=None):
+                      create_proactive_session=False, session_id=None, answer_to=None):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -479,44 +479,14 @@ class ProactiveChatRecords(WorkContext):
             if content is not None:
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
-                changes = []
-                if batch:
-                    plan = work_items.batch_plan(db, self._current(db), content)
-                    if not plan or plan['stamp'] != batch['stamp'] or not 1 <= batch['number'] <= len(plan['works']):
-                        raise StateConflict('会话或工作清单已变化，请再发一次原话。')
-                    if batch['number'] < len(plan['works']):
-                        owner = self._active_session(db)
-                        chosen = plan['works'][batch['number']-1]
-                        requests = [part for part in plan['works'][:-1] if part != chosen] + [chosen]
-                        for part in requests:
-                            title = re.split(r'[，,。\n]', part['title'], 1)[0][:32] or part['title'][:32]
-                            if db.execute('SELECT 1 FROM main_work_items WHERE owner=? AND title=?', (owner, title)).fetchone():
-                                title += f"（{row['last_message_id'] + len(changes) + 1}）"
-                            item = work_items.update(db, owner, 'start', title)
-                            text = part['title']
-                            if part == chosen and batch['note'].strip():
-                                text += '\n补充要求：' + batch['note'].strip()
-                            self._append_message(db, 'user', 'user', text, now.isoformat(), work_number=item['number'])
-                            if part != chosen:
-                                item = work_items.update(db, owner, 'hold', '\n待处理', number=item['number'])
-                            changes.append(item)
-                        return changes
-                    if batch['note'].strip():
-                        content += '\n补充要求：' + batch['note'].strip()
                 if answer_to is not None:
                     owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
                     self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
                 message = self._append_message(db, 'user', 'user', content, now.isoformat(),
                                                proactive_session=proactive_session, image_count=image_count,
-                                               session_id=session_id, work_changes=changes, work_selection=work_selection)
+                                               session_id=session_id)
                 if answer_to is not None and not proactive_session:
                     db.execute('INSERT INTO main_question_answers VALUES (?,?)', (message, answer_to))
-                if answer_to is not None and session_id is not None and not proactive_session:
-                    db.execute('''INSERT INTO main_shared_questions(message,number)
-                        SELECT ?,number FROM main_shared_questions WHERE message=(SELECT max(id)
-                        FROM main_conversation_messages WHERE session_id=? AND id<?)''', (message, session_id, answer_to))
-                return changes
-
     @staticmethod
     def _validate_question(db, owner, answer_to, *, local):
         last = db.execute('''SELECT id,source,content FROM main_conversation_messages
@@ -619,7 +589,7 @@ class ProactiveChatRecords(WorkContext):
             return reply_id
 
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
-                        session_id=None, work_changes=None, work_selection=None, work_number=None):
+                        session_id=None):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
             self.require_main_session(session_id, db=db)
@@ -633,43 +603,10 @@ class ProactiveChatRecords(WorkContext):
             VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
         if not proactive_session:
             db.execute('INSERT INTO main_work_index VALUES (?,?)', (message_id, classify(role, content)))
-        if local_chat and work_number is not None:
-            db.execute('INSERT INTO main_work_members VALUES (?,?)', (message_id, work_number))
-            work_dreams.touch(db, session_id, work_number)
-        elif local_chat:
-            changes = work_items.attach(db, session_id, message_id, role, content, work_selection)
-            if number := work_items.focus(db, session_id):
-                work_dreams.touch(db, session_id, number)
-            if work_changes is not None:
-                work_changes.extend(changes)
-        elif work_selection and not proactive_session:
-            plan = work_items.recall_plan(db, session_id, work_selection.get('original', content), appended=True, shared=True)
-            if (not plan or plan['stamp'] != work_selection['stamp'] or
-                    work_selection['number'] not in {item['number'] for item in plan['works']}):
-                raise StateConflict('工作清单已变化，请重新提问。')
-            db.execute('INSERT INTO main_shared_questions VALUES (?,?)', (message_id, work_selection['number']))
+        if local_chat and (number := work_items.focus(db, session_id)):
+            db.execute('INSERT INTO main_work_members VALUES (?,?)', (message_id, number))
+            work_dreams.touch(db, session_id, number)
         return message_id
-
-    def shared_history(self, session_id, history):
-        # 手机选中的问题只读取共享会话中的原话，不读取电脑的接续摘要、资料或记忆。
-        with self.store.session() as db:
-            question = db.execute('SELECT number FROM main_shared_questions WHERE message=?', (history[-1]['id'],)).fetchone()
-            if not question:
-                return history
-            # 仅接续相邻且属于同一工作的微信问答，仍保持 64 条历史上限。
-            messages = {row[0] for row in db.execute('''SELECT message FROM main_shared_questions
-                WHERE number=? AND message BETWEEN ? AND ?''', (question[0], history[0]['id'], history[-1]['id']))}
-            start = len(history) - 1
-            while start >= 2 and history[start-1]['source'] == 'reply' and history[start-2]['id'] in messages:
-                start -= 2
-            thread = history[start:]
-            rows = db.execute("""SELECT m.id,m.role,m.source,substr(m.content,coalesce(s.start,0)+1) AS content
-                FROM main_conversation_messages m JOIN main_work_members w ON w.message=m.id
-                LEFT JOIN main_work_segments s ON s.message=m.id
-                LEFT JOIN main_work_changes c ON c.message=m.id AND c.owner=m.session_id
-                WHERE m.session_id=? AND w.number=? AND m.source IN ('user','reply') AND c.message IS NULL
-                ORDER BY m.id DESC LIMIT ?""", (session_id, question[0], 64 - len(thread)))
-            return list(reversed([dict(row) for row in rows])) + thread
 
     def _ready(self, row, now, count):
         awake, _, _, _ = self._window(row, now)

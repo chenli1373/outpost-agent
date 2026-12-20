@@ -5,6 +5,8 @@ Runtime、权限、预算、幂等审计和失败生命周期。业务模块不�
 """
 
 import asyncio
+import json
+from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -144,10 +146,11 @@ class AgentExecutionService:
         adapter.progress = on_event
         limit = 12 if foreground else 0
         task = runtime.create_task(request.profile.name, mode='interactive', model_call_limit=1,
-            tool_call_limit=limit, tool_proposal_limit=limit, context_chars_limit=budget.context_window,
+            tool_call_limit=limit, tool_proposal_limit=limit, context_chars_limit=None,
             model_selection={'model': request.model, 'context_window': budget.context_window,
                              'max_output_tokens': budget.output_reserve}, notify_completion=False,
             session_name='ephemeral-model-turn')
+        session = None
         try:
             session = runtime.create_session(task)
             if permission:
@@ -158,7 +161,7 @@ class AgentExecutionService:
             runtime.append_message(session, Message('user', request.prompt, images=request.images))
             runtime.event(task, session, 'user_message', {'chars': len(request.prompt)})
             result = await self.run_session(adapter, runtime, task, session, registry=registry, gateway=gateway, policy=policy,
-                             permission=permission, max_turns=1, max_context_chars=budget.context_window, hooks=hooks)
+                             permission=permission, max_turns=1, hooks=hooks)
             if denied is not None:
                 raise denied
             calls = runtime.model_calls(task)
@@ -176,8 +179,15 @@ class AgentExecutionService:
             try:
                 await adapter.close()
             finally:
+                receipts = {}
+                for message in runtime.messages(session) if session is not None else ():
+                    if message.role == 'tool':
+                        payload = json.loads(message.content)
+                        receipts[message.tool_call_id] = dict(payload.get('evidence', {}),
+                            result_digest=sha256(payload.get('summary', '').encode()).hexdigest())
                 for row in runtime.tool_calls(task):
-                    events.append({key: row[key] for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')})
+                    event = {key: row[key] for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')}
+                    events.append(dict(event, evidence=receipts.get(row['call_id'])))
 
     async def execute(self, request: AgentRequest, runner, *, authorize,
                       authorize_in_transaction=None, validate_result=None,
@@ -227,9 +237,9 @@ class AgentExecutionService:
             if call_id is not None:
                 def persist(db):
                     db.executemany("""INSERT INTO agent_tool_audit
-                        (model_call_id,call_id,tool,status,reason,arguments_digest)
-                        VALUES (:model_call_id,:call_id,:tool,:status,:reason,:arguments_digest)""",
-                        (dict(event, model_call_id=call_id) for event in events))
+                        (model_call_id,call_id,tool,status,reason,arguments_digest,evidence)
+                        VALUES (:model_call_id,:call_id,:tool,:status,:reason,:arguments_digest,:evidence)""",
+                        (dict(event, model_call_id=call_id, evidence=json.dumps(event['evidence']) if event['evidence'] else None) for event in events))
                     if reason == 'completed' and save_result is not None:
                         save_result(db, text)
                     elif reason == 'cancelled' and save_cancelled is not None:

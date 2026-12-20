@@ -15,7 +15,7 @@ from pathlib import Path
 from time import monotonic, perf_counter, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from ...domain.client_controls import WECHAT_ACTIONS as _WECHAT_ACTIONS
+from ...domain.client_controls import WECHAT_ACTIONS as _WECHAT_ACTIONS, CONVERSATION_ACTIONS, conversation_parameters
 from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
@@ -34,11 +34,11 @@ from ...rsi.queries import approval_query, change_request, long_term_feedback, t
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
 from .rsi import progress_path, revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
-from .handoff import handoff_intent, handle_handoff, select_version
+from .handoff import handle_handoff, select_version
 from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
-from .calendar import calendar_intent, show_calendar
-from .project_watch import intent as watch_intent, show_watch
+from .calendar import schedule_request, show_calendar
+from .project_watch import show_watch
 from .memory import show_project_learning, choose_practice, format_memories, manage_personal_memory, memory_query, storage_fields
 from .skill_management import authorize_skill_management, show_installation_receipts
 from .status import (format_account_balance, format_chat_activity, format_chat_footer, format_chat_status, format_context_usage, format_runtime_status,
@@ -2929,14 +2929,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             print_error('暂时无法核对版本，请查看工作成果后重试。')
                         if not draft_base:
                             continue
-                    if prompt in ('新建会话', '新开一个会话', '新建总会话', '换个会话', '开个新会话', '新开总会话'):
-                        selected = permission_menu('新会话从哪里开始？', ['延续当前工作', '开始空白对话', '接续其他历史工作'])
-                        if selected is None:
-                            continue
-                        prompt = ('换个新会话继续', '开始空白对话', '接续其他历史工作')[selected]
-                    if prompt in ('新建空白会话', '开始空白对话', '新开一个空白会话'):
-                        command, args = '/new', []
-                    if intent := handoff_intent(prompt):
+                    if prompt in ('/handoff', '/new continue'):
+                        intent = ('show' if prompt == '/handoff' else 'current', {})
                         try:
                             switched = handle_handoff(call_api, intent,
                                 choose=lambda title, labels: permission_menu(title, [s.translate(_TERMINAL_CONTROLS) for s in labels]),
@@ -2944,8 +2938,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 confirm=lambda label: composer.read(label, '', lambda _: []).strip() in ('确认', 'y'))
                         except HTTPError as error:
                             print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
-                            if intent[0] in ('transition', 'focus', 'start'):
-                                draft = submitted_draft
                             continue
                         except _LOOKUP_ERRORS:
                             print_error('未收到交接结果，请说“查看交接记录”核对。')
@@ -2960,25 +2952,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     count, unit, repeats = periodic.groups()
                     seconds = int(count) * {'秒': 1, '分钟': 60, '小时': 3600, '天': 86400}[unit]
                     command, args = '/periodic', [f'{seconds} {repeats}']
-                if (workspace_chat and not input_images and command != '/periodic'
-                        and (watch_action := watch_intent(prompt))):
-                    try:
-                        if watch_action in ('list', 'report'):
-                            watch_badge = ''
-                        show_watch(call_api, prompt, watch_action, project=(task or {}).get('project_directory'),
-                                   model_alias=model_alias or ((task or {}).get('model_selection') or {}).get('alias'),
-                                   display=lambda message: print(message.translate(_TERMINAL_CONTROLS)),
-                                   ask=lambda label: composer.read(label, '', lambda _: []))
-                    except HTTPError as error:
-                        print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
-                    except ValueError as error:
-                        print_error(str(error).translate(_TERMINAL_CONTROLS))
-                    except _LOOKUP_ERRORS:
-                        print_error('没能确认操作结果，请说“查看跟进”核对。')
-                    draft = previous_draft
-                    continue
-                calendar_request = (args[0] if args else '') if command == '/schedule' else (
-                    calendar_intent(prompt) if workspace_chat and not input_images else None)
+                calendar_request = (args[0] if args else '') if command == '/schedule' else None
                 if calendar_request is not None:
                     try:
                         show_calendar(call_api, calendar_request,
@@ -5043,9 +5017,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         result, duration = request_main_reply(body, queue=daily_queue)
                         # 统一协议不再返回工作候选菜单；需要交接时由主模型产生 handoff，
                         # CLI 只展示交接结果并等待确认，不重新拼接旧路由输入。
-                        if changes := result.get('work_changes'):
-                            notice = '  ·  '.join(f"{row['title']}（{row['state']}）" for row in changes)
-                            print(notice.translate(_TERMINAL_CONTROLS))
                         daily_title, daily_title_loaded = result.get('session_title'), True
                         last_main_reply = {
                             'status': 'main_reply', 'usage': result.get('usage'),
@@ -5054,6 +5025,46 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         }
                         if control := result.get('client_control'):
                             channel, _, action = control['target'].partition('.')
+                            if channel in {'watch', 'schedule'} and not queued_prompt:
+                                try:
+                                    if channel == 'watch':
+                                        if action in ('list', 'report'):
+                                            watch_badge = ''
+                                        show_watch(call_api, prompt, action, project=session_project, model_alias=model_alias,
+                                                   display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
+                                                   ask=lambda label: composer.read(label, '', lambda _: []))
+                                    else:
+                                        show_calendar(call_api, schedule_request(control, prompt),
+                                            display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
+                                            confirm=lambda: composer.read('输入“确认”继续，直接回车取消 › ', '', lambda _: []).strip() == '确认')
+                                except ValueError as error:
+                                    print_error(str(error).translate(_TERMINAL_CONTROLS))
+                                continue
+                            if channel == 'conversation' and not queued_prompt:
+                                params = conversation_parameters(action, control.get('reference'), control.get('quote', ''))
+                                if control.get('next_topic'):
+                                    params['next_topic'] = control['next_topic']
+                                label = CONVERSATION_ACTIONS[action]
+                                if action not in {'outputs', 'show', 'summary', 'original', 'overview', 'archives',
+                                                  'inspect_item', 'dream_status', 'dream_history', 'remove', 'clear'}:
+                                    target = ' · '.join(str(v) for v in params.values()).translate(_TERMINAL_CONTROLS)
+                                    if params.get('next_topic'):
+                                        label += '并切换到新话题'
+                                    if permission_menu(f'{label} {target}？', ['取消', '继续']) != 1:
+                                        print('已取消，没有更改会话。')
+                                        continue
+                                if action == 'new':
+                                    deferred_input = '/new'
+                                    continue
+                                if handle_handoff(call_api, (action, params), message_id=result['message_id'],
+                                        choose=lambda title, labels: permission_menu(title, [s.translate(_TERMINAL_CONTROLS) for s in labels]),
+                                        display=lambda text: print(text.translate(_TERMINAL_CONTROLS)),
+                                        confirm=lambda label: composer.read(label, '', lambda _: []).strip() in ('确认', 'y')):
+                                    daily_title, daily_title_loaded = None, False
+                                    model_alias, footer_models, last_main_reply = None, None, None
+                                    pending_session_name, opened_history = None, False
+                                    break
+                                continue
                             if channel != 'wechat' or action not in _WECHAT_ACTIONS or queued_prompt:
                                 print_error('当前入口无法办理这项操作。')
                                 continue

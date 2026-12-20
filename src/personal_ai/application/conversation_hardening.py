@@ -151,11 +151,11 @@ def resolve_target(*, proactive: bool = False, conversation_id: int | None = Non
 
 def input_digest(*, entry: str, prompt: str, target: ConversationTarget,
                  quoted_content: Any = None, attachments: Any = None,
-                 transcription: str | None = None) -> str:
+                 transcription: str | None = None, previous_context: Any = None) -> str:
     payload = {
         'entry': entry, 'prompt': prompt, 'target': target.dump(),
         'quoted_content': quoted_content, 'attachments': attachments,
-        'transcription': transcription,
+        'transcription': transcription, 'previous_context': previous_context,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return sha256(raw.encode()).hexdigest()
@@ -228,7 +228,7 @@ class ConversationRequest:
     def digest(self) -> str:
         return input_digest(entry=self.entry, prompt=self.user_current_text, target=self.target,
                             quoted_content=self.quoted_content, attachments=self.attachments,
-                            transcription=self.transcription)
+                            transcription=self.transcription, previous_context=self.previous_context)
 
 
 def make_request(*, request_id: str | None, entry: str, target: ConversationTarget,
@@ -355,9 +355,8 @@ class ConversationLedger:
             self._check_pending_snapshot(row, candidate_snapshot_digest)
             return row
 
-    def claim_pending(self, context_id: str, *, expected_revision: str | None = None,
-                      candidate_snapshot_digest: str | None = None):
-        """Atomically reserve a pending context before any side effect starts."""
+    def consume_pending(self, context_id: str, *, expected_revision: str | None = None,
+                        candidate_snapshot_digest: str | None = None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT * FROM conversation_pending_context
@@ -367,23 +366,5 @@ class ConversationLedger:
             if expected_revision is not None and row['expected_revision'] != expected_revision:
                 raise StateConflict('待处理上下文已变化，请重新确认。')
             self._check_pending_snapshot(row, candidate_snapshot_digest)
-            changed = db.execute("UPDATE conversation_pending_context SET status='claimed' WHERE context_id=? AND status='active'", (context_id,)).rowcount
-            return row if changed else None
-
-    def release_pending(self, context_id: str):
-        with self.store.session() as db:
-            db.execute("UPDATE conversation_pending_context SET status='active' WHERE context_id=? AND status='claimed'", (context_id,))
-
-    def consume_pending(self, context_id: str, *, expected_revision: str | None = None,
-                        candidate_snapshot_digest: str | None = None):
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT * FROM conversation_pending_context
-                WHERE context_id=? AND status IN ('active','claimed') AND expires_at>CURRENT_TIMESTAMP''', (context_id,)).fetchone()
-            if row is None:
-                return None
-            if expected_revision is not None and row['expected_revision'] != expected_revision:
-                raise StateConflict('待处理上下文已变化，请重新确认。')
-            self._check_pending_snapshot(row, candidate_snapshot_digest)
-            db.execute("UPDATE conversation_pending_context SET status='consumed',consumed_at=CURRENT_TIMESTAMP WHERE context_id=? AND status IN ('active','claimed')", (context_id,))
+            db.execute("UPDATE conversation_pending_context SET status='consumed',consumed_at=CURRENT_TIMESTAMP WHERE context_id=? AND status='active'", (context_id,))
             return row

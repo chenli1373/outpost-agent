@@ -10,7 +10,6 @@ import re
 
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
 from ...domain.preference import limits_previous_feedback, one_off_feedback
-from ...domain.work_dialogue import parse_turn
 from ...domain.work_summary import WorkSummary
 from ...domain.work_events import events_from_statement, repeated_methods, review_observations
 from ...personalization.privacy import ensure_memory_safe
@@ -452,16 +451,17 @@ class WorkContext:
             active = next((item for item in options if item['id'] == current), None)
             return {'current': active, 'others': [item for item in options if item != active]}
 
-    def work_action(self, action, *, source=None, last=None, number=None, text=''):
+    def work_action(self, action, *, source=None, last=None, number=None, text='', message_id=None, next_topic=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             owner = self._current(db)
+            if message_id is not None:
+                latest = db.execute('SELECT max(id) FROM main_conversation_messages WHERE session_id=?', (owner,)).fetchone()[0]
+                if latest != message_id:
+                    raise StateConflict('会话已变化，请重新核对操作。')
+            if next_topic and action not in ('hold', 'wait', 'review', 'finish', 'cancel_item'):
+                raise StateConflict('请先明确当前话题的处理方式。')
             work_items.archive_accepted(db, source if action == 'continue' else owner)
-            if action == 'transition':
-                turn = parse_turn(text)
-                if not turn or turn.has_request:
-                    raise StateConflict('请在总会话中发送完整请求。')
-                return {'works': work_items.transition(db, owner, turn)}
             if action in ('reference', 'unreference'):
                 current = work_items.focus(db, owner)
                 if not current or not number or not self._entries(db, owner, exact=number):
@@ -487,6 +487,12 @@ class WorkContext:
                 owner = self._active_session(db)
                 item = work_items.update(db, owner, action, text, number)
                 result = {'works': [item]}
+                if next_topic:
+                    target = work_items._resolve(db, owner, next_topic, exact=True)
+                    if target and target['number'] == item['number']:
+                        raise StateConflict('不能同时结束并切回同一话题。')
+                    result['works'].append(work_items.update(db, owner, 'focus', number=target['number']) if target
+                                           else work_items.update(db, owner, 'start', next_topic))
                 if action == 'inspect_item':
                     result.update(self._summary(db, owner, item['number']))
                     result['items'] = self._entries(db, owner, item_number=item['number'])

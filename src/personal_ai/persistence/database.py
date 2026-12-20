@@ -173,7 +173,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS agent_tool_audit (
                     model_call_id INTEGER NOT NULL REFERENCES model_calls(id) ON DELETE CASCADE,
                     call_id TEXT NOT NULL, tool TEXT NOT NULL, status TEXT NOT NULL,
-                    reason TEXT, arguments_digest TEXT, PRIMARY KEY(model_call_id,call_id)
+                    reason TEXT, arguments_digest TEXT, evidence TEXT, PRIMARY KEY(model_call_id,call_id)
                 );
                 CREATE TABLE IF NOT EXISTS conversation_decisions (
                     request_id TEXT PRIMARY KEY,
@@ -302,6 +302,8 @@ class Store:
                                      ('repair_history', "TEXT NOT NULL DEFAULT '[]'")):
                 if name not in trial_columns:
                     db.execute(f'ALTER TABLE skill_observation_trials ADD COLUMN {name} {definition}')
+            if 'evidence' not in {row['name'] for row in db.execute('PRAGMA table_info(agent_tool_audit)')}:
+                db.execute('ALTER TABLE agent_tool_audit ADD COLUMN evidence TEXT')
             if 'stage' not in {row['name'] for row in db.execute('PRAGMA table_info(model_calls)')}:
                 db.execute('ALTER TABLE model_calls ADD COLUMN stage TEXT')
             call_columns = {row['name'] for row in db.execute('PRAGMA table_info(model_calls)')}

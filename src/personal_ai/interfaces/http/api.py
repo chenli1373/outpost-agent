@@ -90,7 +90,7 @@ from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
 from ...runtime import RuntimeService, RuntimeStore
-from ...application.agent_execution import AgentExecutionService
+from ...application.agent_execution import AgentExecutionService, agent_budget
 from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
@@ -621,10 +621,13 @@ class DailyHandoffLink(BaseModel):
     task_id: int = Field(gt=0, le=2**63 - 1)
 
 
-class DailyWorkChange(BaseModel):
+class ConversationWorkChange(BaseModel):
+    model_config = {'extra': 'forbid'}
+    message_id: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
+    next_topic: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[^\n\r]+$')
     action: Literal['continue', 'show', 'correct', 'remove', 'clear', 'original', 'export',
                     'start', 'hold', 'wait', 'review', 'finish', 'cancel_item', 'focus', 'undo_finish',
-                    'overview', 'archives', 'inspect_item', 'reference', 'unreference', 'transition', 'summary']
+                    'overview', 'archives', 'inspect_item', 'reference', 'unreference', 'summary']
     source: int | None = Field(default=None, gt=0, le=2**63 - 1)
     last: int | None = Field(default=None, gt=0, le=2**63 - 1)
     number: int | None = Field(default=None, gt=0, le=2**63 - 1)
@@ -636,17 +639,10 @@ class MainConversationSessionChange(BaseModel):
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
-class WorkSelection(BaseModel):
-    note: str = Field(default='', max_length=4000)
-    stamp: str = Field(pattern=r'^[0-9a-f]{64}$')
-    number: int = Field(gt=0, le=2**63-1, strict=True)
-
-
 class MainConversationPrompt(RuntimePrompt):
-    batch_selection: WorkSelection | None = None
+    model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
-    work_selection: WorkSelection | None = None
     workspace_routing: bool = False
     client_controls: bool = Field(default=False, strict=True)
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
@@ -1004,7 +1000,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return Path(source).is_relative_to(inbox)
 
     async def model_budget():
-        return await runner.budget() if isinstance(runner, PiRunner) else context_budget
+        return await agent_budget(runner, context_budget) if runner is not None else context_budget
 
     def model_choice(alias):
         if model_catalog is None or alias not in model_catalog.models:
@@ -1351,7 +1347,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('冻结的评测预算已变化')
             return runner, model_id, budget
         selected, identity = frozen_runner(frozen['selection'])
-        budget = await selected.budget()
+        budget = await agent_budget(selected, context_budget)
         if (budget.context_window, budget.output_reserve, budget.thinking_level) != tuple(frozen['budget']):
             raise StateConflict('冻结的角色模型预算或推理级别已变化')
         return selected.for_evaluation(budget.thinking_level), identity, budget
@@ -1533,7 +1529,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         await execute_ticket(ticket, pause_generations, store=store, runner=runner, model_id=model_id,
             workflows=workflows, skill_sets=skill_sets, reviewer_environment=reviewer_environment,
             require_review_environment=require_review_environment, task_context=task_context, memory=memory,
-            intake_pause_generation=intake_pause_generation, reviewer_checks=reviewer_checks, persona=persona)
+            intake_pause_generation=intake_pause_generation, reviewer_checks=reviewer_checks, persona=persona,
+            context_budget=context_budget)
 
     async def execute_review_repair(queued, pause_generation):
         await run_queued_review_repair(
@@ -1900,7 +1897,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 async def probe_selected_budget(selection):
                     selected, _ = frozen_runner(selection)
                     try:
-                        return await selected.budget()
+                        return await agent_budget(selected, context_budget)
                     except WorkerError as error:
                         raise StateConflict('无法读取当前 Pi 模型的上下文窗口配置') from error
 
@@ -2546,7 +2543,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'prompt': request.prompt, 'original': request.prompt,
                 'candidates': [], 'message': assistant,
                 'requires_confirmation': False, 'routing': 'agent_loop',
-                'message_id': response.get('message_id'),
+                'message_id': response['message_id'], 'request_id': response['request_id'],
+                'decision_id': response['decision_id'], 'target': response['target'],
             }
 
         def work_progress_plan(request, suggestion, visible=None, route=None):
@@ -5122,7 +5120,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'handoff_link': proactive.handoff_link() if managed_runtime else None}
 
     @app.post('/main-conversation/work')
-    async def main_work(request: DailyWorkChange):
+    async def main_work(request: ConversationWorkChange):
         if main_reply_lock.locked():
             raise StateConflict('请等当前回复完成后再交接。')
         async with main_reply_lock:
@@ -5235,7 +5233,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_wechat_proactive(text, generation, *, answer_to=None, request_id=None):
         return await reply_wechat_chat(text, generation, answer_to=answer_to, request_id=request_id)
 
-    async def reply_wechat_main(text, generation, session_id, *, image_name=None, selection=None, answer_to=None, request_id=None):
+    async def reply_wechat_main(text, generation, session_id, *, image_name=None, answer_to=None, request_id=None):
         binding = clawbot.connector.binding()
         if not session_id or not binding or binding['generation'] != generation or binding['main_session_id'] != session_id:
             raise StateConflict('微信共享会话已变化。')
@@ -5245,7 +5243,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selected = daily_model_choice(session_id=session_id) if model_catalog else native_selection()
             images = [RuntimeImage(path=image.path, mime_type=image.mime_type)
                       for image in clawbot.connector.prepare_image(generation, image_name, selected)]
-        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection,
+        return await reply_wechat_chat(text, generation, session_id=session_id,
                                       answer_to=answer_to, request_id=request_id, images=images)
 
     handoff_choice = re.compile(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?')
@@ -5265,9 +5263,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return {'text': '这条交接不在当前聊天中或已处理，请核对编号。'}
             return {'item': item, 'text': '已放入工作总览，尚未执行。' if status == 'confirmed' else '已暂缓，我们继续聊。'}
 
-    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None, request_id=None, images=()):
+    async def reply_wechat_chat(text, generation, *, session_id=None, answer_to=None, request_id=None, images=()):
         try:
-            request = MainConversationPrompt(prompt=text, work_selection=selection, answer_to=answer_to, request_id=request_id)
+            request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id)
             if images:
                 # Only internal, binding-checked Inbox snapshots; HTTP clients still require clipboard provenance.
                 request = request.model_copy(update={'images': images})
@@ -5328,7 +5326,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 receipt = proactive.record_control_history(request.prompt, text, session_id=session_id)
                 return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=session_id),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
-            if (not is_proactive and not request.images and not request.work_selection and not request.batch_selection
+            if (not is_proactive and not request.images
                     and request.answer_to is None and handoff_choice.fullmatch(request.prompt.strip())):
                 owner = (proactive.proactive_session()['id'] if is_proactive else
                          session_id or proactive.active_session_id())
@@ -5357,16 +5355,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
-            selection = request.work_selection.model_dump() if request.work_selection else None
-            batch = request.batch_selection.model_dump() if request.batch_selection else None
-            if is_proactive and (selection or batch or request.workspace_routing):
+            if is_proactive and request.workspace_routing:
                 raise StateConflict('主动聊天不能创建或操作工作，请回到主会话继续。')
-            if selection and request.answer_to is not None:
-                raise StateConflict('请分别提交工作选择和问题回答。')
             # 主会话统一承载普通交流和工作控制。只有主动聊天保持纯对话，
             # 不把没有 task_id 当成不能聊天，也不要求用户手动切换工作空间。
             if request.draft_base is not None:
-                if is_proactive or wechat_generation or selection or batch or request.images:
+                if is_proactive or wechat_generation or request.images:
                     raise StateConflict('请在原稿所在的电脑总会话中单独提交改写要求。')
                 proactive.work_draft(request.draft_base)
                 identity = main_conversation_memory_identity(choice if model_catalog else native_selection())
@@ -5376,10 +5370,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 except DraftMemoryRestricted as error:
                     raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             content = request.prompt
-            work_changes = proactive.user_activity(
+            proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
-                work_selection=selection, answer_to=request.answer_to, batch=batch)
+                answer_to=request.answer_to)
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
             routing_enabled = not is_proactive and request.draft_base is None and (launch_directory is not None or request.workspace_routing)
             delegation_routes = [] if routing_enabled else None
@@ -5447,7 +5441,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'conversation_space': 'proactive' if is_proactive else 'main',
                     'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
                     **hints,
-                    **({'work_changes': work_changes} if work_changes else {}),
                     **({'handoff_link': proactive.handoff_link(message_id)} if hints.get('handoff') and wechat_generation is None else {})}
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
@@ -5458,31 +5451,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         target = resolve_target(
             proactive=is_proactive,
             conversation_id=proactive_session_id if is_proactive else session_id,
-            task_reference=(request.work_selection.number if request.work_selection else None),
-            source='explicit_reference' if request.work_selection else ('binding' if wechat_generation else 'default'),
-            explicit=bool(request.work_selection),
+            source='binding' if wechat_generation else 'default',
         )
         entry = ('wechat_text' if wechat_generation is not None else
                  'desktop' if request.workspace_routing else 'cli')
         envelope = make_request(
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
-            previous_context={'answer_to': request.answer_to, 'work_selection': request.work_selection.number
-                              if request.work_selection else None},
+            previous_context={'answer_to': request.answer_to, 'draft_base': request.draft_base,
+                              'controls': request.client_controls, 'model': request.model_alias},
         )
         ledger = ConversationLedger(store)
-        pending_key = f"choice:{entry}:{target.conversation_kind}:{target.conversation_id or 0}"
-        pending = None
-        if request.work_selection is not None:
-            pending = ledger.claim_pending(pending_key, expected_revision=request.work_selection.stamp)
-            if pending is None:
-                raise StateConflict('工作候选已过期或已变化，请重新查看后选择。')
-        try:
-            state, cached = ledger.begin(envelope)
-        except BaseException:
-            if pending is not None:
-                ledger.release_pending(pending_key)
-            raise
+        state, cached = ledger.begin(envelope)
         if state == 'completed':
             return cached
         try:
@@ -5490,8 +5470,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, conversation_hints=conversation_hints)
         except BaseException as error:
-            if pending is not None:
-                ledger.release_pending(pending_key)
             ledger.finish(envelope.request_id, status='failed', decision={
                 'protocol_version': 'conversation-1.5',
                 'target': target.dump(),
@@ -5504,8 +5482,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                       decision_id=envelope.request_id,
                       idempotency_key=envelope.request_id,
                       target=target.dump())
-        if pending is not None:
-            ledger.consume_pending(pending_key, expected_revision=request.work_selection.stamp)
         ledger.finish(envelope.request_id, status='completed',
                       decision={
                           'protocol_version': 'conversation-1.5',
@@ -6505,7 +6481,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             for role, alias in configured.items():
                 selection = model_choice(alias)
                 selected, _ = frozen_runner(selection)
-                role_budget = await selected.budget()
+                role_budget = await agent_budget(selected, context_budget)
                 roles[role] = {'selection': selection, 'budget': [role_budget.context_window,
                                role_budget.output_reserve, role_budget.thinking_level]}
             plan['role_models'] = roles
@@ -6886,7 +6862,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not isinstance(selected, PiRunner) or selected_id != metadata['model']:
                 raise StateConflict('原对照模型不可用')
             try:
-                budget = await selected.budget()
+                budget = await agent_budget(selected, context_budget)
             except WorkerError as error:
                 raise HTTPException(502, str(error)) from error
             new_id = await asyncio.to_thread(package_comparisons.submit, number, inbox, selected_id,
@@ -7032,7 +7008,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('评测条件或可用额度已变化，请重新核对。')
         selected, model = frozen_runner(package_candidates.baseline(number)['inputs']['model_selection'])
         try:
-            budget = await selected.budget()
+            budget = await agent_budget(selected, context_budget)
         except WorkerError as error:
             raise HTTPException(502, '暂时无法确认模型配置。') from error
 
@@ -7061,7 +7037,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if store.automatic_usage()['limit'] is None:
             raise StateConflict('请先用 model-budget --daily-model-limit N 配置每日自动模型调用额度')
         try:
-            budget = await selected.budget()
+            budget = await agent_budget(selected, context_budget)
         except WorkerError as error:
             raise HTTPException(502, str(error)) from error
         evaluation = await asyncio.to_thread(package_comparisons.submit, number, inbox, selected_id,

@@ -164,9 +164,7 @@ def copy_state(source, destination):
         if 'skill_installations' in tables:
             from ..skills.library import read_installed_package
 
-            # Old backups still carry their original package bytes in SQLite.
-            for digest, in original.execute("""SELECT DISTINCT i.digest FROM skill_installations i
-                WHERE NOT EXISTS (SELECT 1 FROM skill_package_files f WHERE f.version=i.version)"""):
+            for digest, in original.execute('SELECT DISTINCT digest FROM skill_installations'):
                 package = read_installed_package(source, digest)
                 for file in package.files:
                     target = destination / 'skill-resources' / digest / file.path

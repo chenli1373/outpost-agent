@@ -8,7 +8,7 @@ from sqlite3 import OperationalError
 
 from pydantic import ValidationError
 
-from .agent_execution import execute_agent
+from .agent_execution import agent_budget, execute_agent
 from .task_service import run_ticket
 from .harness_repair import review_contract, active_review_format
 from ..agents.experience import (SelfRepairFailed, SkillClarificationRequired, SkillEvidenceInsufficient,
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 async def execute_ticket(ticket, pause_generations, *, store, runner, model_id, workflows, skill_sets,
                          reviewer_environment, require_review_environment, task_context, memory,
-                         intake_pause_generation, reviewer_checks, persona):
+                         intake_pause_generation, reviewer_checks, persona, context_budget):
     inbox = next((root for root in workflows if Path(ticket['source']).is_relative_to(root)), None)
     if inbox is None:
         raise StateConflict('The ticket source is not configured')
@@ -73,6 +73,8 @@ async def execute_ticket(ticket, pause_generations, *, store, runner, model_id, 
                 if not pinned_memories <= current_ids:
                     raise WorkerError('Pinned memory is no longer active')
 
+        budget = await agent_budget(runner, context_budget)
+
         async def authorized_runner(prompt, provenance, stage):
             nonlocal retry_checkpoint, budget_checkpoint
             try:
@@ -80,7 +82,7 @@ async def execute_ticket(ticket, pause_generations, *, store, runner, model_id, 
                                            attempt=ticket['attempts'], model=model_id, stage=stage,
                                            authorize=lambda: authorize(provenance),
                                            dispatch_budget=(ticket['id'], 'draft', 4) if bounded else None,
-                                           automatic=bounded)
+                                           automatic=bounded, context_budget=budget)
                 require_review_environment(model_environment)
                 return response
             except DispatchBudgetReached as error:
@@ -116,7 +118,7 @@ async def execute_ticket(ticket, pause_generations, *, store, runner, model_id, 
                          or recovery['model'] != model_id):
             raise WorkerError('恢复审查时批准的修复或授权已变化')
         await run_ticket(store, ticket, authorized_runner, skill=skill['markdown'], selected=selected,
-                         budget=await runner.budget(), checks=checks,
+                         budget=budget, checks=checks,
                          persona=persona.prompt(), review_format=review_format, recovery=recovery,
                          observation=(inbox, workflows[inbox].name),
                          evidence_packet=(ticket['input'] if workflows[inbox].review_evidence == 'input' else None),

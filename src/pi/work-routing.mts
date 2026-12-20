@@ -48,7 +48,9 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     name: 'client_control', label: '本机控制', exposure: 'model-only', defaultActive: true,
     description: '仅当用户明确请求以下本机操作时选择。仅返回提案，不执行、不代表授权。说明、否定和讨论不调用。' + JSON.stringify(controls),
     parameters: {type: 'object', properties: {target: {type: 'string', enum: Object.keys(controls)},
-                 reference: {type: 'integer', minimum: 1, description: '仅办理具体文件申请时填写用户本轮明确指定的编号，不确定时只查看列表。'}},
+                 reference: {type: 'integer', minimum: 1, description: '仅填写本轮明确指定的记录、话题、文件申请、计划编号或额度次数。'},
+                 next_topic: {type: 'string', minLength: 1, maxLength: 64, description: '仅在用户要求搁置或结束当前聊天话题并切换时，逐字摘录下一话题标题。'},
+                 quote: {type: 'string', minLength: 1, maxLength: 2000, description: '仅在需要标题、查找词、更正内容或新时间时逐字引用用户本轮连续原文，不含命令和编号。'}},
                  required: ['target'], additionalProperties: false},
     async execute(_id, args) {
       return {content: [{type: 'text', text: '已交给本机核对。'}], details: {action: 'client_control', ...args}, terminate: true};

@@ -596,33 +596,28 @@ class PiModelAdapter:
         return f'{guidance}\n\n{prompt}'
 
     async def _send_once(self, messages, on_dispatch):
-        if not self._active_tools and (self._runtime is None or not self.supports_tools):
-            kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
-            if self.work_routing:
+        if self._active_tools and self._runtime is None:
+            raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
+        kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
+        if images := _image_parts(messages):
+            kwargs['images'] = images
+        plain = not self._active_tools and len(messages) == 1 and messages[0].role == 'user'
+        prompt = messages[0].content if plain else self._with_tool_permissions(runtime_prompt(messages))
+        # 无工具也需要 Pi 的上下文预检与审计。云文件使用专属扩展，不开放工具桥。
+        server = None
+        try:
+            if self._runtime is not None and not getattr(self.runner, 'document_id', None):
+                server = await asyncio.start_server(self._handle_connection, '127.0.0.1', 0, limit=PI_FRAME_LIMIT)
+                kwargs['extra_env'] = self._bridge_environment(server.sockets[0].getsockname()[1])
+            elif self.work_routing:
                 kwargs['extra_env'] = self._proposal_environment()
-            if images := _image_parts(messages):
-                kwargs['images'] = images
-            prompt = messages[0].content if len(messages) == 1 and messages[0].role == 'user' else runtime_prompt(messages)
             result = await self.runner.run(prompt, **kwargs)
             self.last_delegation = result.delegation
             return result
-        if self._runtime is None:
-            raise RuntimeError('PiModelAdapter requires a RuntimeStore for tool turns')
-
-        server = await asyncio.start_server(self._handle_connection, '127.0.0.1', 0, limit=PI_FRAME_LIMIT)
-        port = server.sockets[0].getsockname()[1]
-        try:
-            kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event,
-                      'extra_env': self._bridge_environment(port)}
-            images = _image_parts(messages)
-            if images:
-                kwargs['images'] = images
-            result = await self.runner.run(self._with_tool_permissions(runtime_prompt(messages)), **kwargs)
-            self.last_delegation = getattr(result, 'delegation', None)
-            return result
         finally:
-            server.close()
-            await server.wait_closed()
+            if server is not None:
+                server.close()
+                await server.wait_closed()
 
     @property
     def steering_ready(self):
@@ -945,6 +940,12 @@ class PiModelAdapter:
             if binding.pi_name == 'web_fetch' and call.arguments != request['arguments']:
                 result = replace(result, summary=result.summary + '\n已跳过本轮返回过 404 的地址，仅请求其余页面。')
             content = {'status': result.status, 'summary': result.summary}
+            if result.status == 'ok' and isinstance(result.data, dict):
+                if binding.pi_name == 'web_search':
+                    content['evidence'] = {'sources': [hit['url'] for hit in result.data.get('results', ())
+                                                      if isinstance(hit, dict) and isinstance(hit.get('url'), str)]}
+                elif binding.pi_name == 'web_fetch':
+                    content['evidence'] = {'sources': result.data.get('read_urls', [])}
             if binding.pi_name == 'web_fetch' and isinstance(result.data, dict):
                 self._missing_pages.update(fetch_identity(url) for url in result.data.get('missing_urls', ()))
             if binding.pi_name == 'web_fetch' and result.status == 'ok' and isinstance(result.data, dict):
@@ -1574,6 +1575,14 @@ class PiModelAdapter:
                         reason = 'tool_execution_failed' if was_dispatched else 'tool_not_dispatched'
                         if not was_dispatched:
                             side_effect = 'none'
+                    content = {'status': status, 'summary': summary}
+                    if name == 'read' and was_dispatched:
+                        details = result.get('details')
+                        truncation = details.get('truncation') if isinstance(details, dict) else None
+                        content['evidence'] = {
+                            'offset': tool_input.get('offset', 1), 'limit': tool_input.get('limit'),
+                            'truncated': bool(isinstance(truncation, dict) and truncation.get('truncated')),
+                        }
                     replay_write_output = self._runtime.finish_tool_call(
                         record_id, status=status, reason=reason,
                         side_effect=side_effect,
@@ -1583,7 +1592,7 @@ class PiModelAdapter:
                         skill_activations=(self._gateway.path_activations(project_file)
                                            if project_file is not None and isinstance(self._gateway, SkillInvocation)
                                            else ()),
-                        content=json.dumps({'status': status, 'summary': summary}, ensure_ascii=False))
+                        content=json.dumps(content, ensure_ascii=False))
                     if replay_write_output is not None:
                         self._policy.replay_write_results[Path(tool_input['path'])] = replay_write_output
                     if dispatched:

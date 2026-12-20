@@ -65,6 +65,8 @@ class WorkRoute(BaseModel):
     target: str = Field(default='', max_length=4096)
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
+    next_topic: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[^\n\r]+$')
+    quote: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r'\S')
     scope: Literal['all', 'focused', 'previous', 'latest'] | None = None
     state: Literal['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
@@ -74,9 +76,14 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
-        needs_reference = self.action == 'client_control' and self.target in {'wechat.files-approve', 'wechat.files-deny'}
-        if needs_reference != (self.reference is not None):
-            raise ValueError('请核对控制操作和申请编号')
+        if self.next_topic and (self.action != 'client_control' or self.target not in {
+                'conversation.hold', 'conversation.wait', 'conversation.review', 'conversation.finish', 'conversation.cancel_item'}):
+            raise ValueError('请先明确当前话题的处理方式')
+        if self.action == 'client_control':
+            from ...domain.client_controls import validate_control
+            validate_control(self.target, self.reference, self.quote)
+        elif self.quote is not None or self.reference is not None:
+            raise ValueError('工作提案不能携带本机控制参数')
         if (self.action == 'manage_work') != (self.operation is not None):
             raise ValueError('工作控制必须指定操作，委托不能附带控制操作')
         if self.action != 'manage_work' and any(v is not None for v in (self.scope, self.state, self.days_ago)):

@@ -1,8 +1,7 @@
 """总会话内的工作焦点。状态按接续线保存，原消息归属随消息冻结。"""
-from hashlib import sha256
 import re
 
-from ...domain.work_dialogue import parse_turn, recall_target, title_key
+from ...domain.work_dialogue import title_key
 from ..database import StateConflict
 
 SCHEMA = '''
@@ -19,10 +18,6 @@ CREATE TABLE IF NOT EXISTS main_work_segments (
     start INTEGER NOT NULL CHECK(start>0)
 );
 CREATE TABLE IF NOT EXISTS main_work_members (
-    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
-    number INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS main_shared_questions (
     message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     number INTEGER NOT NULL
 );
@@ -112,44 +107,6 @@ def _resolve(db, owner, title, *, exact=False):
     return matches[0] if matches else None
 
 
-def transition(db, owner, turn):
-    """跟状态变更和消息写入共用事务。不能确定目标时，两项工作均保持原样。"""
-    changed = []
-    current = focus(db, owner)
-    if turn.previous:
-        previous = _resolve(db, owner, turn.previous, exact=turn.action in ('finish', 'cancel_item'))
-        if not previous or previous['number'] != current:
-            raise StateConflict('前半句没有对应到当前工作。请说“查看工作清单”核对名称。')
-    target = _resolve(db, owner, turn.target, exact=turn.mode == 'start') if turn.target else None
-    if turn.mode == 'known' and not target:
-        return []
-    if turn.mode == 'resume' and not target:
-        raise StateConflict(f'没找到“{turn.target}”。可以说“查看工作清单”或“查看归档”，再用完整名称切回。')
-    if target and turn.action and current == target['number']:
-        raise StateConflict('两处说的是同一项工作。请说明要继续还是暂时放下。')
-    if target and target['state'] in CLOSED and turn.mode == 'start':
-        raise StateConflict('同名工作已经归档。可以说“重新打开工作名”，或给新工作换个名字。')
-    if turn.action:
-        changed.append(update(db, owner, turn.action, '\n' + turn.reason))
-    if target and target['number'] == current:
-        return changed
-    if target:
-        changed.append(update(db, owner, 'focus', number=target['number']))
-    elif turn.target:
-        changed.append(update(db, owner, 'start', turn.target))
-    return changed
-
-
-def attach(db, owner, message, role, text, selection=None):
-    # 落库只沿用明确选择的范围。消息正文不是控制指令，不能在模型判断前改变工作焦点。
-    changed = []
-    if role == 'user' and selection:
-        changed = select_recall(db, owner, text, selection)
-    if number := focus(db, owner):
-        db.execute('INSERT INTO main_work_members VALUES (?,?)', (message, number))
-    return changed
-
-
 def archive_accepted(db, owner):
     """仅独立交办、只有一次请求且最新产物已正式验收的事项可自动结束。"""
     if not owner or not db.execute('SELECT 1 FROM main_work_standalone WHERE owner=?', (owner,)).fetchone():
@@ -175,57 +132,3 @@ def archive_accepted(db, owner):
             AND json_extract(e.detail,'$.artifact_id')=(SELECT max(id) FROM runtime_artifacts
                 WHERE task_id=t.id AND kind='runtime_response')''', (task_id,)).fetchone():
             update(db, owner, 'finish', number=row['number'])
-
-
-def recall_plan(db, owner, text, *, appended=False, shared=False):
-    target = recall_target(text)
-    if target is None or not owner:
-        return None
-    turn = parse_turn(text)
-    if turn and turn.action:
-        return None
-    works = listing(db, owner)
-    if shared:
-        # 微信只能看到共享会话本身已经讨论过的工作，避免跨接续来源泄露标题。
-        visible = {row[0] for row in db.execute("""SELECT DISTINCT w.number FROM main_work_members w
-            JOIN main_conversation_messages m ON m.id=w.message JOIN main_work_items i ON i.number=w.number
-            WHERE m.session_id=? AND i.owner=? AND i.origin=? AND m.role='user'""", (owner, owner, owner))}
-        works = [item for item in works if item['number'] in visible]
-    if not works or (works[0]['state'] == '当前' and (not target or len(works) == 1)):
-        return None
-    exact = [item for item in works if title_key(item['title']) == target]
-    partial = [item for item in works if len(target) >= 2 and target in title_key(item['title'])]
-    matches = exact or partial
-    semantic = not matches and target not in ('', '*')
-    if len(matches) == 1 and matches[0]['state'] == '当前':
-        return None
-    options = matches or works[:8]
-    # 确认只适用于原话及当前会话的这一版工作清单。
-    revision = db.execute('SELECT count(*) FROM main_conversation_messages WHERE session_id=?', (owner,)).fetchone()[0]
-    stamp = sha256(repr((owner, revision - int(appended), text, works)).encode()).hexdigest()
-    return {'owner': owner, 'stamp': stamp, 'semantic': semantic,
-            'automatic': len(matches) == 1 and bool(exact) and len(target) > 1,
-            'works': [{key: row[key] for key in ('number', 'title', 'state')} for row in options]}
-
-
-def select_recall(db, owner, text, selection):
-    plan = recall_plan(db, owner, selection.get('original', text), appended=True)
-    if (not plan or plan['stamp'] != selection['stamp']
-            or selection['number'] not in {row['number'] for row in plan['works']}):
-        raise StateConflict('工作清单或消息已更新，请重新发送这句话。')
-    if focus(db, owner) == selection['number']:
-        return []
-    return [update(db, owner, 'focus', number=selection['number'])]
-
-
-def batch_plan(db, owner, text):
-    from ...domain.work_dialogue import independent_requests
-    parts = independent_requests(text)
-    if not parts:
-        return None
-    last = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
-    stamp = sha256(repr(('batch', owner, last, listing(db, owner), text)).encode()).hexdigest()
-    works = [{'number': i, 'title': part, 'state': '先做这件，其余记到工作清单'}
-             for i, part in enumerate(parts, 1)]
-    works.append({'number': len(parts)+1, 'title': '按原话一起处理', 'state': '保留在同一项工作里'})
-    return {'batch': True, 'stamp': stamp, 'works': works, 'suggested': None}
