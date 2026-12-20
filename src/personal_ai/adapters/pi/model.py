@@ -513,8 +513,12 @@ class PiModelAdapter:
         if (permission.project_access is not None and permission.state != 'revoked'
                 and self._granted_tools is not None and permission.project_access()):
             names.extend(name for name in self._granted_tools if name not in names and name in {'read', 'edit', 'write', 'bash'})
+        if self.work_routing:
+            names.extend(name for name in ('delegate_work', 'manage_work') if name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
+        if self.work_routing:
+            guidance += ' 只有用户明确要求创建、执行、落实或交办持久工作时才调用 delegate_work；查看、汇总或管理已有工作时调用 manage_work。即时读取、搜索、解释和普通聊天不要创建持久工作。'
         if self._can_request_web_fetch() or self._can_request_web_search():
             guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。调研时先单独发起搜索，已取得可信 content 正文时可直接核对，只有摘要或正文不足才逐条调用 web_fetch，逐字复制前十项中最相关的一条 url，禁止猜测或改写地址。纯联网任务无需探测目录或调用 bash。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
         if ('web_fetch' in names or self._can_request_web_fetch() or

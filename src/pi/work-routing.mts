@@ -4,7 +4,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确要求开始、执行、落实或交办持久工作时调用。只表达交接意图，不执行工作。当前目录用 current，另一个项目的新任务用 project，续办项目用 resume。即时读取、查询、解释和普通聊天直接用文字回答。',
+    description: '用户本轮明确要求开始、执行、落实或交办持久工作时调用。只表达交接意图，不执行工作。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，续办已有项目使用 resume。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替交接。即时读取、查询、解释和普通聊天直接用文字回答。',
     parameters: {
       type: 'object',
       properties: {
