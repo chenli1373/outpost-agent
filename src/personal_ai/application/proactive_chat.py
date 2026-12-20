@@ -23,6 +23,7 @@ from ..runtime.engine import AgentLoop
 from ..runtime.hooks import RuntimeHooks
 from ..persistence.repositories.runtime import RuntimeStore
 from ..domain.questions import QUESTION_GUIDE
+from ..domain.session import ImageAttachment, Message
 from ..domain.work_dialogue import chat_only
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -53,7 +54,7 @@ _SENSITIVE_PARTS = {'.git', '.env', '.aws', '.ssh', 'credentials', 'secrets', 'p
 
 
 async def run_foreground_agent(*, runtime_service, runner, prompt, history, execution_root, budget,
-                                model, on_event=None, gateway=None, delegation_routes=None):
+                                model, on_event=None, gateway=None, delegation_routes=None, images=()):
     """Run an immediate main-conversation turn through the same Pi/Runtime tool chain.
 
     The Runtime rows are deliberately ephemeral: they exist only for the duration of this
@@ -95,10 +96,16 @@ async def run_foreground_agent(*, runtime_service, runner, prompt, history, exec
         adapter.bind_tool_hooks(runtime_service.hooks if runtime_service is not None else RuntimeHooks())
         for message in history:
             runtime.append_message(session_id, message)
+        runtime.append_message(session_id, Message(
+            'user', prompt,
+            images=tuple(ImageAttachment(item['path'], item.get('mime_type') or 'image/png')
+                         for item in images),
+        ))
+        runtime.event(task_id, session_id, 'user_message', {'chars': len(prompt)})
         loop = AgentLoop(adapter, runtime, registry=registry, gateway=gateway, policy=policy,
                          permission=permission, max_turns=2, max_context_chars=budget.context_window,
                          hooks=runtime_service.hooks if runtime_service is not None else RuntimeHooks())
-        result = await loop.run(task_id, session_id, prompt)
+        result = await loop.run(task_id, session_id, append_prompt=False)
         if delegation_routes is not None and adapter.last_delegation is not None:
             delegation_routes.append(adapter.last_delegation)
         if result.status != 'completed' or not result.text:
@@ -344,7 +351,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 runtime_service=foreground, runner=runner, prompt=prompt, history=(),
                 execution_root=execution_root, budget=budget, model=model,
                 on_event=on_pi_event, gateway=network_gateway,
-                delegation_routes=delegation_routes,
+                delegation_routes=delegation_routes, images=images,
             )
         else:
             text = await execute_agent(records.store, runner, prompt, kind='main_conversation', owner=generation,

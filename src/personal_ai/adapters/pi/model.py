@@ -276,6 +276,7 @@ class PiModelAdapter:
             raise ModelDispatchBlocked('mcp_unavailable') from error
 
     async def _send(self, messages, tools, registry, gateway):
+        self.last_delegation = None
         self._observed_tool_calls.clear()
         self._missing_pages.clear()
         self._web_evidence = WebEvidence()
