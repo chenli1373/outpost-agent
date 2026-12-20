@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-export function registerWorkRouting(pi: ExtensionAPI) {
+export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',

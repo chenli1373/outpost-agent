@@ -6,7 +6,6 @@ import type { ApprovedOverwrite } from './create-only-write.mts';
 import { registerProjectFiles, type ProjectFile } from './project-files.mts';
 import { ContextProjectionLimit, contextBreakdown, projectToolContext, type SkillPage } from './tool-context.mts';
 import { registerReviewedBash } from './reviewed-bash.mts';
-import { registerWorkRouting } from './work-routing.mts';
 
 const host = process.env.PERSONAL_AI_TOOL_HOST ?? '127.0.0.1';
 const port = Number.parseInt(process.env.PERSONAL_AI_TOOL_PORT ?? '', 10);
@@ -68,7 +67,6 @@ const askPython = (request: Record<string, unknown>, signal?: AbortSignal, mcp =
   });
 
 export default function (pi: ExtensionAPI) {
-  if (process.env.PERSONAL_AI_WORK_ROUTING === '1') registerWorkRouting(pi);
   type ToolContent = Extract<ContextEvent['messages'][number], { role: 'toolResult' }>['content'];
   const fixedCalls = new Set<string>();
   const projectedResults = new Map<string, ToolContent>();
