@@ -54,6 +54,13 @@ class ProactiveChatRecords(WorkContext):
                     activity_at TEXT, started_at TEXT NOT NULL, message_id INTEGER,
                     error TEXT
                 );
+                CREATE TABLE IF NOT EXISTS main_conversation_tool_events (
+                    id INTEGER PRIMARY KEY, generation_id INTEGER NOT NULL REFERENCES main_conversation_generations(id) ON DELETE CASCADE,
+                    tool TEXT NOT NULL, phase TEXT NOT NULL, status TEXT, detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS main_conversation_tool_events_generation
+                    ON main_conversation_tool_events(generation_id,id);
                 CREATE TABLE IF NOT EXISTS main_conversation_sessions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
@@ -269,6 +276,35 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE main_conversation_handoff_records SET status=?,target_task_id=?,updated_at=? WHERE id=?',
                        (next_status, target, now, handoff_id))
             return self.handoff(handoff_id, db=db)
+
+    def record_tool_event(self, generation_id, event):
+        """Persist a compact, channel-neutral tool trace for the current conversation turn."""
+        if not isinstance(generation_id, int) or not isinstance(event, dict):
+            return
+        tool = event.get('tool') or event.get('toolName') or event.get('name') or 'tool'
+        phase = event.get('type') or ('completed' if 'status' in event else 'called')
+        status = event.get('status')
+        detail = json.dumps({key: value for key, value in event.items()
+                             if key not in {'content', 'result', 'arguments', 'input'}},
+                            ensure_ascii=False, default=str)[:4096]
+        with self.store.session() as db:
+            db.execute("""INSERT INTO main_conversation_tool_events
+                (generation_id,tool,phase,status,detail,created_at) VALUES (?,?,?,?,?,?)""",
+                       (generation_id, str(tool)[:120], str(phase)[:120],
+                        str(status)[:40] if status is not None else None, detail, self.clock().isoformat()))
+
+    def tool_events(self, generation_id=None, *, limit=100):
+        query = """SELECT generation_id,tool,phase,status,detail,created_at
+                   FROM main_conversation_tool_events"""
+        args = []
+        if generation_id is not None:
+            query += ' WHERE generation_id=?'
+            args.append(generation_id)
+        query += ' ORDER BY id DESC LIMIT ?'
+        args.append(max(1, min(int(limit), 500)))
+        with self.store.session() as db:
+            rows = db.execute(query, args).fetchall()
+        return [dict(row) | {'detail': json.loads(row['detail'])} for row in rows]
 
     def get(self):
         with self.store.session() as db:

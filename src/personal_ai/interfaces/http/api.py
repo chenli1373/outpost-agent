@@ -5197,6 +5197,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def main_conversation_web_reads():
         return {'items': proactive.lookups()}
 
+    @app.get('/main-conversation/tool-events')
+    def main_conversation_tool_events(generation_id: int | None = Query(default=None, gt=0), limit: int = Query(default=100, ge=1, le=500)):
+        return {'items': proactive.tool_events(generation_id, limit=limit)}
+
     @app.get('/main-conversation/handoffs')
     def daily_handoffs(session_id: int | None = Query(default=None, gt=0), status: str | None = None):
         if session_id is not None:

@@ -292,8 +292,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         bridge = None
         if isinstance(runner, PiRunner) and source == 'reply' and not proactive_session and workspace_chat:
             bridge = ConversationToolBridge(execution_root, network_gateway,
-                on_tool=lambda detail: records.record_lookup(previous['id'], generation, detail)
-                if previous is not None and detail.get('tool') in {'web_search', 'web_fetch'} else None)
+                on_tool=lambda detail: records.record_tool_event(generation, detail))
             port = await bridge.start()
             tool_env = {
                 'PERSONAL_AI_TOOL_PORT': str(port),
@@ -301,8 +300,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 'PERSONAL_AI_NETWORK_TOOLS': 'web_search,web_fetch',
             }
         try:
+            def on_pi_event(event):
+                if isinstance(event, dict):
+                    records.record_tool_event(generation, event)
             text = await measured_call(records.store, runner, prompt, kind='main_conversation', owner=generation,
                                        attempt=1, model=model, stage='AgentLoop', authorize=authorize,
+                                       on_event=on_pi_event,
                                        automatic=source == 'proactive', work_routes=work_routes,
                                        extra_env=tool_env,
                                        save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)
