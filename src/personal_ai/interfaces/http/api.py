@@ -2287,7 +2287,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return clawbot.prepare_image(generation, name)
 
                 clawbot.connector = WeChatConnector(
-                    runtime_service, clawbot, work_control=wechat_work_control,
+                    runtime_service,
                     select_model=lambda: model_choice(model_catalog.default) if model_catalog else native_selection(),
                     validate_model=require_task_model,
                     proactive_reply=reply_wechat_proactive,
@@ -2774,18 +2774,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 for task in result['candidates']:
                     task['needs_decision'] = [item['missing'] for item in pending if item['task_id'] == task['id']]
             return result
-
-        async def wechat_work_control(generation, payload):
-            connector = require_clawbot().connector
-            with connector.store.session() as db:
-                visible = {t['task_id'] for t in connector._sessions(db, generation) if t['task_id']}
-            request = WorkHubAction.model_validate(payload)
-            plan = await asyncio.to_thread(hub_plan, request, visible=visible)
-            binding = connector.binding()
-            if (not binding or binding['generation'] != generation or binding['selection'] != 'main'
-                    or not connector.is_shared(request.task_id)):
-                raise StateConflict('微信共享范围发生了变化。')
-            return await apply_work_action(request, plan)
 
         @app.post('/runtime/work-hub/confirm')
         async def confirm_work_action(request: WorkHubAction):

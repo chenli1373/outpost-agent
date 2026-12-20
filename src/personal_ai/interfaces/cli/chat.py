@@ -19,7 +19,6 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from ...application import inbox_dialogue, document_routing as documents
-from ...application.intent import parse as parse_intent
 from ...application.desktop_documents import snapshot as document_snapshot
 from ...application.inbox_mentions import has_inbox_filename, inbox_input_text
 from ...policy.permissions import protected_project_path
@@ -1367,7 +1366,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         names = list(dict.fromkeys(references))
         path = Path(names[0])
         question = _REFERENCE.sub('', prompt).strip()
-        interpreted = parse_intent(question)
+        interpreted = extract_constraints(question)
         suffix = path.suffix.lower()
         if (allow_upload and workspace_chat and len(names) == 1 and suffix in documents.FORMATS
                 and model.get('configuration') and 0 < len(question) <= 4000
@@ -2713,98 +2712,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 menu, inbox_menu = inbox_menu, None
                 just_received, inbox_deadline = inbox_deadline > monotonic(), 0
                 command, *args = prompt.split(maxsplit=1)
-                shared_intent = parse_intent(prompt)
-                delivery_query = workspace_chat and not input_images and shared_intent.delivery_query
-                artifact_query = workspace_chat and not input_images and shared_intent.artifact_query
-                background_query = workspace_chat and not input_images and shared_intent.background_query
-                recovery_query = bool(background_query and shared_intent.background_recovery)
-                background_restart = (workspace_chat and not args and not input_images and shared_intent.background_restart)
-                if delivery_query or artifact_query or background_query or background_restart:
-                    try:
-                        query_task = task
-                        resolved_reference = None
-                        if artifact_query or delivery_query:
-                            resolved = call_api('/runtime/references/resolve', method='POST', body={
-                                'text': prompt, 'task_id': task.get('id') if task else None})
-                            if resolved.get('status') == 'resolved' and resolved.get('resolved', {}).get('task_id'):
-                                resolved_reference = resolved['resolved']
-                                query_task = query_task or call_api(f"/runtime/tasks/{resolved_reference['task_id']}")
-                            elif resolved.get('status') == 'ambiguous':
-                                print('我找到多个可能的工作，请补充任务名称或编号：')
-                                for item in resolved.get('candidates', ())[:6]:
-                                    if item.get('type') == 'task':
-                                        print(f"  #{item['id']} · {item.get('title', '未命名')} · {item.get('status', '未知')}")
-                                continue
-                        if artifact_query and resolved_reference and resolved_reference.get('type') == 'artifact':
-                            print(f"第 {resolved_reference.get('version', '?')} 版 · {resolved_reference.get('location') or '位置待核对'} · {resolved_reference.get('status', '状态待核实')}".translate(_TERMINAL_CONTROLS))
-                        elif artifact_query and query_task is not None:
-                            report = call_api(f"/runtime/tasks/{query_task['id']}/delivery-summary")
-                            if not report:
-                                print('当前任务还没有可查看的产物记录。'.translate(_TERMINAL_CONTROLS))
-                            else:
-                                seen = set()
-                                for item in reversed(report):
-                                    location = item.get('artifact_location')
-                                    key = (item.get('artifact_id'), location)
-                                    if key in seen:
-                                        continue
-                                    seen.add(key)
-                                    print(f"第 {item.get('version', '?')} 版 · {location or '位置待核对'} · {item.get('artifact_status', '状态待核实')}".translate(_TERMINAL_CONTROLS))
-                        elif delivery_query and resolved_reference and resolved_reference.get('type') == 'artifact':
-                            deliveries = resolved_reference.get('deliveries') or []
-                            if not deliveries:
-                                print('这份结果目前没有外部发送记录，结果已保存在本机。'.translate(_TERMINAL_CONTROLS))
-                            else:
-                                for item in deliveries[:5]:
-                                    print(f"{item.get('channel_text', item.get('channel', '渠道'))} · {item.get('status_text', item.get('status', '状态待核实'))}".translate(_TERMINAL_CONTROLS))
-                        elif delivery_query and query_task is not None:
-                            report = call_api(f"/runtime/tasks/{query_task['id']}/delivery-summary")
-                            if not report:
-                                print('当前任务还没有记录可核对的外部发送。结果已经保存在本机。'.translate(_TERMINAL_CONTROLS))
-                            else:
-                                for item in report:
-                                    print(f"{item.get('channel_text', item.get('channel', '渠道'))} · {item.get('status_text', item.get('status', '状态待核实'))}".translate(_TERMINAL_CONTROLS))
-                        elif (artifact_query or delivery_query) and query_task is None:
-                            print('暂时无法确定你指的是哪项工作，请说出任务名称、文件名或任务编号。')
-                        elif background_restart:
-                            report = call_api('/runtime/background')
-                            targets = [row['name'] for row in report.get('workers', ())
-                                       if row.get('status') in {'paused', 'cancelled', 'previously_interrupted'}]
-                            restarted = []
-                            for name in targets:
-                                restarted.extend(call_api(f'/runtime/background/{name}/restart', method='POST').get('restarted', ()))
-                            print(f'已重新启动 {len(restarted)} 项后台服务。'.translate(_TERMINAL_CONTROLS))
-                        elif recovery_query:
-                            report = call_api('/runtime/background/recovery')
-                            print(f"事项核对：{report.get('summary', '未知')}".translate(_TERMINAL_CONTROLS))
-                            for item in report.get('items', ()):
-                                title = item.get('title') or item.get('kind', '后台事项')
-                                status = item.get('status', '未知')
-                                message = item.get('message', '')
-                                suggestion = item.get('suggestion', '')
-                                print(f"  {item.get('kind', '后台事项')} · {status} · {title}".translate(_TERMINAL_CONTROLS))
-                                if message:
-                                    print(f"    {message}".translate(_TERMINAL_CONTROLS))
-                                if suggestion:
-                                    print(f"    建议：{suggestion}".translate(_TERMINAL_CONTROLS))
-                        else:
-                            report = call_api('/runtime/background')
-                            print(f"后台状态：{report.get('summary', '未知')}".translate(_TERMINAL_CONTROLS))
-                            attention = report.get('attention', ())
-                            if attention:
-                                print('需要核对：' + '、'.join(row['name'] for row in attention))
-                            for worker in report.get('workers', ()):
-                                state = {'running': '运行中', 'starting': '启动中', 'recovering': '恢复中',
-                                         'paused': '已暂停', 'stopped': '已停止', 'registered': '已登记',
-                                         'cancelled': '已取消', 'previously_interrupted': '上次运行中断'}.get(
-                                             worker.get('status'), worker.get('status', '未知'))
-                                detail = f"{state} · 连续失败 {worker.get('consecutive_failures', 0)} 次"
-                                if worker.get('last_error'):
-                                    detail += f" · 最近错误 {worker['last_error']}"
-                                print(f"  {worker.get('name', '后台任务')}：{detail}".translate(_TERMINAL_CONTROLS))
-                    except _LOOKUP_ERRORS:
-                        print_error('暂时无法查询后台状态，请稍后再试。')
-                    continue
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
                 previous_feedback, viewed_feedback = viewed_feedback, []

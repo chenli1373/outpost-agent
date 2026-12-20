@@ -16,6 +16,7 @@ from ..domain.calls import ToolCall, ToolResult
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url, search_model_view, web_display_url
 from ..domain.work_dialogue import chat_only
 from .semantic_intent import intent_payload, main_reply_instruction, parse_reply_envelope, topic_instruction, topic_reply
+from .unified_conversation import decide
 from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -324,8 +325,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                    automatic=source == 'proactive', work_routes=work_routes,
                                    save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)
         authorize()
+        decision = None
         if source == 'reply' and not proactive_session:
             semantic_intent, text = parse_reply_envelope(text)
+            decision = decide(text, semantic_intent, proactive=False)
             if semantic_intent is None:
                 # A malformed envelope is a normal reply but never an execution
                 # grant. The model still answered the user; work proposals are
@@ -334,6 +337,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     work_routes = None
             elif hints is not None:
                 hints['semantic_intent'] = intent_payload(semantic_intent)
+                hints['conversation_route'] = decision.route if decision is not None else 'reply'
                 if work_routes is not None and not (
                         semantic_intent.domain == 'work'
                         and semantic_intent.confidence == 'high'
@@ -360,12 +364,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # route_work 工具是否被模型调用。这样 CLI、桌面端和微信使用同一
         # 语义协议，且普通回复不会因为模型误用工具而改变会话归属。
         draft = False
-        if semantic_intent is not None and hints is not None and hints.get('draft_route'):
-            draft = (semantic_intent.domain == 'work'
-                     and semantic_intent.action in {'create', 'update', 'handoff', 'continue', 'summarize'}
-                     and semantic_intent.speech_act == 'request'
-                     and semantic_intent.confidence == 'high'
-                     and not semantic_intent.needs_confirmation)
+        if decision is not None and hints is not None and hints.get('draft_route'):
+            draft = decision.route == 'handoff'
         if topic:
             intent, text = topic_reply(text)
             policy = evaluate(intent) if intent else None

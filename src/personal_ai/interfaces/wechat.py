@@ -15,14 +15,8 @@ from uuid import uuid4
 from . import wechat_inbox
 from ..application import document_routing as routing
 from ..application.desktop_documents import snapshot
-from ..application.memory_dialogue import intent as memory_intent
-from ..application.intent import parse as parse_intent
 
-from ..application.work_hub import ACTIONS as WORK_ACTIONS, classify as classify_work, preview as work_preview
 from ..domain.questions import model_question
-from ..domain.work_events import event_request, practice_status_request
-from ..rsi.queries import approval_request, change_request, progress_query, task_version_query
-from ..rsi.engine import task_progress_text
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
@@ -89,8 +83,7 @@ def _session_title(goal, limit):
 class WeChatConnector:
     def __init__(self, runtime_service, transport: WeChatTransport, *, select_model=lambda: None,
                  validate_model=lambda _: None, proactive_reply=None, proactive_latest=None, prepare_image=None,
-                 documents=None, daily_reply=None, document_runner=None, work_control=None):
-        self.work_control = work_control
+                 documents=None, daily_reply=None, document_runner=None):
         self.service = runtime_service
         self.runtime = runtime_service.runtime
         self.store = self.runtime.store
@@ -123,12 +116,6 @@ class WeChatConnector:
                     text TEXT NOT NULL, context_token TEXT NOT NULL, status TEXT NOT NULL,
                     UNIQUE(generation, source_id)
                 );
-                CREATE TABLE IF NOT EXISTS wechat_work_choices (
-                    input_id INTEGER PRIMARY KEY REFERENCES wechat_private_inputs(id) ON DELETE CASCADE,
-                    choices TEXT NOT NULL, expires REAL NOT NULL
-                );
-                UPDATE wechat_private_inputs SET status='notice',text='操作已中断，请核对工作进度后再决定。'
-                    WHERE status IN ('hub_confirmed','hub_processing');
                 CREATE TABLE IF NOT EXISTS wechat_private_outbox (
                     input_id INTEGER PRIMARY KEY REFERENCES wechat_private_inputs(id),
                     status TEXT NOT NULL, provider_id TEXT
@@ -530,47 +517,6 @@ class WeChatConnector:
                     db.execute('UPDATE wechat_private_inputs SET status=?,text=? WHERE id=?',
                                ('daily_reply' if daily else 'notice', answer, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
-                if item['selection'] == 'main' and self._work_choice(db, item):
-                    return WeChatReceipt(event.message_id, 'notice')
-                change = change_request(item['text'])
-                if change and change[0] == 'resume' and not change[1]:
-                    if not self._recent_revision(db, item):
-                        change = None
-                if change or approval_request(item['text'], []):
-                    action = change[0] if change else 'approve'
-                    if action in ('resume', 'approve'):
-                        example = '继续刚才的优化' if action == 'resume' else '审核这次改进'
-                        message = f'还没有更改。请在电脑上打开对应项目，查看这项技能修订，再说“{example}”并核对范围。'
-                    else:
-                        example = {'score': '给盲评打分', 'blind': '开始盲评', 'verify': '验证技能建议', 'stop': '暂停这次优化', 'rollback': '撤销上次优化'}.get(action, '查看自我优化进度')
-                        message = f'还没有更改。请在电脑上打开对应项目，说“{example}”，核对范围后确认。'
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                    return WeChatReceipt(event.message_id, 'notice')
-                memory = memory_intent(item['text'])
-                if memory and memory[0] in ('project_sharing', 'project_list', 'project_stop', 'project_rule', 'suggestions', 'classification'):
-                    command = {'project_sharing': '查看项目记忆共享', 'suggestions': '查看记忆建议',
-                               'classification': {'reset': '撤销项目分类', 'retry': '重试项目分类'}.get(memory[1], '查看项目分类')}.get(
-                        memory[0], '查看项目记忆')
-                    message = f'微信里没有更改任何设置。请在电脑上打开对应项目，在总会话里说“{command}”。'
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                    return WeChatReceipt(event.message_id, 'notice')
-                practice = practice_status_request(item['text'])
-                if not practice and event_request(item['text']) == 'patterns':
-                    message = '请在电脑的总会话里说“哪些做法反复有效”，核对项目偏好和工作原文。微信里可以切到对应任务，问“之前的做法用上了吗”。'
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                    return WeChatReceipt(event.message_id, 'notice')
-                if query := ('version' if practice or task_version_query(item['text']) else progress_query(item['text'])):
-                    task = db.execute("""SELECT w.task_id FROM wechat_private_sessions w
-                        JOIN runtime_tasks t ON t.id=w.task_id
-                        WHERE w.generation=? AND w.selection=? AND t.session_archived=0
-                        AND t.session_deleted_at IS NULL""", (item['generation'], item['selection'])).fetchone()
-                    displayed = []
-                    message = task_progress_text(db, task[0] if task else None, query, displayed=displayed)
-                    if practice:
-                        message += '\n这里只查当前任务的技能。要核对项目偏好，请在电脑总会话里问“之前的做法记住了吗”。'
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=?,revision_id=? WHERE id=?",
-                               (message, displayed[0] if len(displayed) == 1 else None, item['id']))
-                    return WeChatReceipt(event.message_id, 'notice')
             if not event.transcribed and self._approval_control(db, item):
                 return WeChatReceipt(event.message_id, 'notice')
             resume = None if event.transcribed else self._web_resume(db, item)
@@ -593,7 +539,7 @@ class WeChatConnector:
                 return WeChatReceipt(event.message_id, 'queued')
             # 旧版 main 可能仍指向一个执行中的任务。保留任务和回执，
             # 但新对话不能继承它的队列、工具或外发授权。
-            if resume is None and (daily or (item['selection'] == 'main' and self.daily_reply is not None)):
+            if resume is None and self.daily_reply is not None and item['selection'] != 'proactive':
                 if image_request or inline_image:
                     if daily or self.prepare_image is None:
                         notice = ('请先返回微信主会话，再发送图片和问题。' if daily else
@@ -939,82 +885,6 @@ class WeChatConnector:
         if menu['expires'] > time() and menu['selection'] == item['selection']:
             return menu['choices']
         return None
-
-    def _work_choice(self, db, item):
-        """只对本次本人私聊中明确的控制请求提供短时确认，不从引用或语音确认。"""
-        text = item['text'].strip()
-        generation = item['generation']
-        def notice(message):
-            db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-            return True
-
-        confirm = re.fullmatch(r'确认操作\s*([0-9]{1,18})[- ]([1-8])', text)
-        if confirm:
-            previous = db.execute("""SELECT c.*,i.text FROM wechat_work_choices c JOIN wechat_private_inputs i
-                ON i.id=c.input_id WHERE i.generation=? AND i.selection='main' AND c.input_id=?
-                AND c.expires>? AND i.id=(SELECT max(id) FROM wechat_private_inputs WHERE generation=? AND id<?)""",
-                (generation, int(confirm[1]), time(), generation, item['id'])).fetchone()
-            options = json.loads(previous['choices']) if previous else []
-            if not self.work_control or len(options) < int(confirm[2]):
-                return notice('这次确认已失效，请重新说明要处理的工作。')
-            payload = options[int(confirm[2])-1]
-            if payload['task_id'] not in {s['task_id'] for s in self._sessions(db, generation)}:
-                return notice('这项工作已不在微信共享范围内。')
-            db.execute("UPDATE wechat_private_inputs SET status='hub_confirmed',text=? WHERE id=?",
-                       (json.dumps(payload, ensure_ascii=False), item['id']))
-            db.execute('DELETE FROM wechat_work_choices WHERE input_id=?', (previous['input_id'],))
-            return True
-        if not self.work_control or len(text) > 4000 or text.startswith('/'):
-            return False
-        intent = classify_work(text)
-        if intent not in WORK_ACTIONS or not re.search(r'工作|任务|项目|#\d|^(?:暂停|继续|取消|重试|恢复|先放一下)[。！]?$', text):
-            return False
-        tasks = []
-        for row in self._sessions(db, generation):
-            if not row['task_id']:
-                continue
-            task = db.execute("""SELECT id,status,updated_at,(SELECT MAX(id) FROM runtime_events WHERE
-                 task_id=t.id AND type='work_hub_focus') AS focus_order FROM runtime_tasks t WHERE id=?""",
-                 (row['task_id'],)).fetchone()
-            tasks.append(dict(task, title=row['title'], project_label=None, has_artifacts=False, session_id=row['session_id']))
-        tasks.sort(key=lambda t: (t['updated_at'],t['id']), reverse=True)
-        current = max((t for t in tasks if t['focus_order'] and t['status'] not in ('completed','cancelled','succeeded')),
-                      key=lambda t:t['focus_order'], default=None)
-        if current:
-            current['focused'] = True
-        plan = work_preview(text, tasks, self.runtime, selection_only=True)
-        if not plan:
-            return notice('微信中没有可这样操作的工作。可以说“查看工作进度”。')
-        options = [dict(task_id=t['id'], prompt=text, revision=t['updated_at'], action=intent, confirmed=True) for t in plan]
-        db.execute('DELETE FROM wechat_work_choices WHERE expires<=?', (time(),))
-        db.execute('INSERT INTO wechat_work_choices VALUES(?,?,?)', (item['id'], json.dumps(options), time()+300))
-        lines = [f"{WORK_ACTIONS[intent][0]} · #{t['id']} {t['title']}\n回复「确认操作 {item['id']}-{i}」"
-                 for i,t in enumerate(plan, 1)]
-        return notice('请核对工作，5 分钟内回复，忽略即可取消。\n' + '\n'.join(lines))
-
-    async def _dispatch_work_choice(self, generation):
-        if not self.work_control:
-            return
-        with self.store.session() as db:
-            row = db.execute("""UPDATE wechat_private_inputs SET status='hub_processing'
-                WHERE id=(SELECT id FROM wechat_private_inputs WHERE generation=? AND status='hub_confirmed'
-                ORDER BY id LIMIT 1) RETURNING *""", (generation,)).fetchone()
-        if not row:
-            return
-        payload = json.loads(row['text'])
-        message = '工作状态或共享范围有变化，请重新查看工作进度。'
-        try:
-            binding = self.binding()
-            if (binding and binding['generation'] == generation and binding['selection'] == 'main'
-                    and self.is_shared(payload['task_id']) and self.runtime.task(payload['task_id'])['updated_at'] == payload['revision']):
-                result = await self.work_control(generation, payload)
-                message = result['message']
-        except (StateConflict, KeyError, ValueError, OSError):
-            pass
-        finally:
-            with self.store.session() as db:
-                db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=? AND status='hub_processing'",
-                           (message, row['id']))
 
     def _control(self, db, item):
         text = item['text'].strip()
@@ -1463,7 +1333,7 @@ class WeChatConnector:
             answer = json.loads(row['work_answer']) if row['work_answer'] else {}
             kwargs = {'selection': answer} if 'stamp' in answer else answer
             if row['status'] == 'daily_running':
-                session = None if row['selection'] == 'main' else int(row['selection'].split(':')[1])
+                session = int(row['selection'].split(':', 1)[1]) if row['selection'].startswith('daily:') else None
                 text = await self.daily_reply(row['text'], row['generation'], session, **kwargs)
                 if isinstance(text, dict) and 'work_question' in text:
                     menu = text['work_question']
@@ -1596,7 +1466,6 @@ class WeChatConnector:
         binding = self.binding()
         if binding is None:
             return []
-        await self._dispatch_work_choice(binding['generation'])
         with self.store.session() as db:
             rows = db.execute('''SELECT i.*, COALESCE(i.task_id, s.task_id) AS target
                 FROM wechat_private_inputs i LEFT JOIN wechat_private_sessions s
@@ -1616,71 +1485,6 @@ class WeChatConnector:
             queue_key = task_id if task_id is not None else item['selection']
             if queue_key in blocked:
                 continue
-            shared_intent = parse_intent(item['text'])
-            resolved_reference = None
-            if shared_intent.artifact_query or shared_intent.delivery_query:
-                if task_id is not None:
-                    resolved_reference = self.runtime.resolve_references(item['text'], current_task_id=task_id).get('resolved')
-            if task_id is None and (shared_intent.artifact_query or shared_intent.delivery_query):
-                with self.store.session() as db:
-                    visible_tasks = [row['task_id'] for row in db.execute(
-                        '''SELECT DISTINCT task_id FROM wechat_private_sessions
-                           WHERE generation=? AND task_id IS NOT NULL''', (item['generation'],))]
-                resolved = self.runtime.resolve_references(item['text'], allowed_task_ids=visible_tasks)
-                if resolved['status'] == 'resolved' and resolved.get('resolved', {}).get('task_id'):
-                    resolved_reference = resolved['resolved']
-                    task_id = resolved_reference['task_id']
-                elif resolved['status'] == 'ambiguous':
-                    labels = []
-                    for candidate in resolved.get('candidates', ())[:5]:
-                        if candidate.get('type') == 'task':
-                            labels.append(f"#{candidate['id']} · {candidate.get('title', '未命名')}")
-                    message = '我找到多个可能的工作，请补充任务名称或编号：' + '；'.join(labels)
-                    with self.store.session() as db:
-                        self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
-                        db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                    receipts.append(WeChatReceipt(item['source_id'], 'notice'))
-                    continue
-                elif resolved['status'] == 'not_found':
-                    with self.store.session() as db:
-                        self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
-                        db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", ('暂时找不到对应的工作，请补充任务名称或编号。', item['id']))
-                    receipts.append(WeChatReceipt(item['source_id'], 'notice'))
-                    continue
-            if task_id is not None and shared_intent.artifact_query:
-                if resolved_reference and resolved_reference.get('type') == 'artifact':
-                    message = (f"第 {resolved_reference.get('version', '?')} 版结果位置："
-                               f"{resolved_reference.get('location') or '位置待核对'}")
-                else:
-                    summary = self.runtime.delivery_summary(task_id)
-                    locations = []
-                    for row in reversed(summary):
-                        location = row.get('artifact_location')
-                        if location and location not in locations:
-                            locations.append(location)
-                    message = ('结果位置：' + '；'.join(locations[:5])) if locations else '当前还没有可查看的产物位置。'
-                with self.store.session() as db:
-                    self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                receipts.append(WeChatReceipt(item['source_id'], 'notice'))
-                continue
-            if task_id is not None and shared_intent.delivery_query:
-                if resolved_reference and resolved_reference.get('type') == 'artifact':
-                    deliveries = resolved_reference.get('deliveries') or []
-                    message = ('；'.join(f"{row['channel_text']}：{row['status_text']}" for row in deliveries[:5])
-                               if deliveries else '这份结果目前没有外部发送记录，结果已保存在本机。')
-                else:
-                    summary = self.runtime.delivery_summary(task_id)
-                    if summary:
-                        message = '；'.join(f"{row['channel_text']}：{row['status_text']}" for row in summary[-5:])
-                    else:
-                        message = '当前还没有可核对的外部发送记录。结果仍保存在本机。'
-                with self.store.session() as db:
-                    self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
-                    db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
-                receipts.append(WeChatReceipt(item['source_id'], 'notice'))
-                continue
-
             def record(db, task, session, message):
                 self._record_input(item, db, task, session, message)
 
