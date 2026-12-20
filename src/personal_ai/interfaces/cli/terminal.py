@@ -802,6 +802,23 @@ class Composer:
             self.edit(('text', self.paste_buffer.replace('\r\n', '\n').replace('\r', '\n')))
         self.paste_buffer = ''
 
+    def probe_background(self):
+        """在首次绘制历史消息前安全读取终端背景，避免回显控制序列。"""
+        if not self.available or self.palette_checked:
+            return
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            # OSC 11 的响应会从 stdin 返回；必须先关闭 canonical/echo，
+            # 否则响应内容会被终端当作普通输入回显到历史消息区域。
+            tty.setcbreak(fd, termios.TCSANOW)
+            active = termios.tcgetattr(fd)
+            active[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
+            termios.tcsetattr(fd, termios.TCSANOW, active)
+            self.read_background(fd)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
     def read_background(self, fd):
         self.palette_checked = True
         print('\x1b]11;?\x1b\\', end='', flush=True)
@@ -857,10 +874,9 @@ class Composer:
         self.recent = self.recent[-3:] + [(speaker, navigation.clean(text[:500]))]
 
     def message(self, speaker, text, *, markdown=False, image_count=0):
-        # 首次绘制历史消息前先读取终端真实背景，避免先用默认灰色缓存调色板，
-        # 而输入栏随后才切换到真实背景，造成启动时与重新进入会话颜色不一致。
-        if self.available and not self.palette_checked:
-            self.read_background(sys.stdin.fileno())
+        # 首次绘制历史消息前读取真实背景；probe_background 会临时关闭输入回显，
+        # 避免 OSC 11 响应被当作普通文字显示。
+        self.probe_background()
         console, code, (_, background) = self.transcript_console(self.size().columns)
         self.remember_line('Outpost' if markdown else '你', text)
         if markdown:
