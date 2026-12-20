@@ -61,6 +61,13 @@ def resolve_execution_mode(intent: SemanticIntent | None, facts: Mapping[str, An
                                      requires_confirmation=bool(intent.needs_confirmation))
     persistent_keys = ('background', 'multi_step', 'checkpoint', 'resume', 'approval', 'schedule', 'delivery', 'tracking')
     persistent = [key for key in persistent_keys if facts.get(key)]
+    # requested_mode is only a request from the model, never an authorization.
+    # Once the validated intent is explicit and asks for a durable work item,
+    # preserve that lifecycle even when no secondary fact has been populated yet.
+    if (requested == 'persistent' and intent.domain == 'work'
+            and intent.action not in {'inspect'}
+            and intent.speech_act in {'request', 'query'}):
+        persistent.append('requested_persistent')
     if persistent:
         evidence.extend(persistent)
         return ExecutionModeDecision(requested, 'persistent_work', '事实表明需要持久工作能力', tuple(evidence),
@@ -74,6 +81,24 @@ def resolve_execution_mode(intent: SemanticIntent | None, facts: Mapping[str, An
                                      requires_confirmation=bool(intent.needs_confirmation))
     return ExecutionModeDecision(requested, 'clarify', '无法从事实确定执行模式', ('facts_insufficient',),
                                  requires_confirmation=True)
+
+
+def should_create_persistent_handoff(decision: ConversationDecision | None,
+                                    mode: ExecutionModeDecision | None) -> bool:
+    """Return whether this turn may create a durable work handoff.
+
+    Intent routing is deliberately not enough.  The handoff boundary is a
+    program-owned side effect and therefore requires both a work proposal and
+    a resolved persistent lifecycle.  This keeps immediate operations and
+    normal conversation out of the durable work queue.
+    """
+    return bool(
+        decision is not None
+        and decision.route == 'handoff'
+        and mode is not None
+        and mode.resolved_mode == 'persistent_work'
+        and mode.requires_runtime
+    )
 
 
 def decide(reply: str, intent: SemanticIntent | None, *, proactive: bool = False) -> ConversationDecision:

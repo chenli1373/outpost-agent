@@ -17,7 +17,7 @@ from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validat
 from ..domain.work_dialogue import chat_only
 from .semantic_intent import (intent_payload, main_reply_instruction, parse_reply_envelope,
                               supports_structured_reply, topic_instruction, topic_reply)
-from .unified_conversation import decide, resolve_execution_mode
+from .unified_conversation import decide, resolve_execution_mode, should_create_persistent_handoff
 from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
 from ..persistence.database import DispatchBudgetReached, StateConflict
@@ -201,7 +201,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                            reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
             except OperationalError:
                 diagnostics['read_failed'] = True
-                logger.warning('主会话记忆读取失败，本轮使用空记忆继续')
+                logger.warning('日常聊天记忆读取失败（主会话上下文），本轮使用空记忆继续')
         # 只有发给模型的记忆编号可追溯，无法可靠定位旧回复中改写过的偏好。
         def reply_ids():
             replies = {row['id'] for row in history if row['role'] == 'assistant'}
@@ -327,6 +327,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                    save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)
         authorize()
         decision = None
+        mode = None
         if source == 'reply' and not proactive_session:
             semantic_intent, text = parse_reply_envelope(text)
             decision = decide(text, semantic_intent, proactive=False)
@@ -370,9 +371,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # 交接资格只由统一 envelope 中的意图决定；不再依赖旧的
         # route_work 工具是否被模型调用。这样 CLI、桌面端和微信使用同一
         # 语义协议，且普通回复不会因为模型误用工具而改变会话归属。
+        # Route and lifecycle are separate decisions.  A model may identify a
+        # work-shaped request, but only a program-resolved persistent lifecycle
+        # is allowed to create a durable handoff.  Immediate/read-only requests
+        # stay in the main conversation and must never appear as work items.
         draft = False
         if decision is not None and hints is not None and hints.get('draft_route'):
-            draft = decision.route == 'handoff'
+            draft = should_create_persistent_handoff(decision, mode)
+            if decision.route == 'handoff' and not draft:
+                hints['execution_boundary'] = 'immediate_no_persistent_work'
         if topic:
             intent, text = topic_reply(text)
             policy = evaluate(intent) if intent else None
