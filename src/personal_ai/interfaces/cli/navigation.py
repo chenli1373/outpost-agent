@@ -30,9 +30,13 @@ def heading(width, height, version, session, model, directory, badge):
     if height < 12:
         state.truncate(width // 2, overflow='ellipsis')
         return [pair(location, state, width)]
-    lines = [pair(title, location, width), pair(Text(model, style='dim'), state, width)]
+    # Model identity belongs to the input footer. Keep the top shell focused
+    # on where the user is and what the workspace is doing.
+    lines = [pair(title, location, width)]
     if directory:
-        lines.append(Text(directory, style='dim', overflow='ellipsis', no_wrap=True))
+        lines.append(pair(Text(directory, style='dim'), state, width))
+    else:
+        lines.append(state)
     return lines
 
 

@@ -1243,8 +1243,8 @@ class Composer:
         if self.session_status:
             margin = '  ' if label == '› ' and width >= 32 else ''
             width -= len(margin)
-            caption = self.location or self.session_status
-            if not self.location and cell_len(caption) > width and caption.count(' · ') == 2:
+            caption = self.session_status
+            if cell_len(caption) > width and caption.count(' · ') == 2:
                 model, directory, title = caption.split(' · ')
                 path_title = f'…/{directory.split("/")[-1]} · {title}'
                 caption = f'{model} · {path_title}'

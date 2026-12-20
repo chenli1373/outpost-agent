@@ -2634,6 +2634,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         history = call_api('/main-conversation')
                         daily_title = history.get('session_title')
                         daily_title_loaded = True
+                        update_session_status(None, active_project)
+                        model, folder, title = composer.session_status.split(' · ', 2)
+                        composer.location = '主会话' if title == '主会话' else f'主会话 · {title}'
+                        composer.welcome(folder if folder else '')
+                        composer.header_key = ('主会话', model, folder, title)
                         for message in history.get('messages', ()):
                             display_history_message(message)
                         work_progress_loaded = True
