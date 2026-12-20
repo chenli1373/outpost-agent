@@ -53,7 +53,7 @@ _SENSITIVE_PARTS = {'.git', '.env', '.aws', '.ssh', 'credentials', 'secrets', 'p
 
 
 async def run_foreground_agent(*, runtime_service, runner, prompt, history, execution_root, budget,
-                                model, on_event=None, gateway=None):
+                                model, on_event=None, gateway=None, delegation_routes=None):
     """Run an immediate main-conversation turn through the same Pi/Runtime tool chain.
 
     The Runtime rows are deliberately ephemeral: they exist only for the duration of this
@@ -88,7 +88,8 @@ async def run_foreground_agent(*, runtime_service, runner, prompt, history, exec
         )
         gateway = gateway or (runtime_service.gateway_factory() if runtime_service.gateway_factory else None)
         registry = ToolRegistry((*(ToolRegistry().list()), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL))
-        adapter = PiModelAdapter(runner, registry=registry)
+        adapter = PiModelAdapter(runner, registry=registry,
+                                 work_routing=delegation_routes is not None)
         adapter.bind_runtime(task_id=task_id, session_id=session_id, runtime=runtime,
                              gateway=gateway, policy=policy, permission=permission)
         adapter.bind_tool_hooks(runtime_service.hooks if runtime_service is not None else RuntimeHooks())
@@ -98,6 +99,8 @@ async def run_foreground_agent(*, runtime_service, runner, prompt, history, exec
                          permission=permission, max_turns=2, max_context_chars=budget.context_window,
                          hooks=runtime_service.hooks if runtime_service is not None else RuntimeHooks())
         result = await loop.run(task_id, session_id, prompt)
+        if delegation_routes is not None and adapter.last_delegation is not None:
+            delegation_routes.append(adapter.last_delegation)
         if result.status != 'completed' or not result.text:
             raise StateConflict(f'前台工具回合未完成：{result.reason or result.status}')
         if on_event is not None:
@@ -335,12 +338,13 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # an explicit, backend-validated handoff rather than a hidden task creation.
         foreground = getattr(records, 'foreground_runtime', None)
         if (foreground is not None and isinstance(runner, PiRunner) and source == 'reply'
-                and not proactive_session and workspace_chat and delegation_routes is None):
+                and not proactive_session and workspace_chat):
             authorize()
-            text = await _run_foreground_agent(
+            text = await run_foreground_agent(
                 runtime_service=foreground, runner=runner, prompt=prompt, history=(),
                 execution_root=execution_root, budget=budget, model=model,
                 on_event=on_pi_event, gateway=network_gateway,
+                delegation_routes=delegation_routes,
             )
         else:
             text = await execute_agent(records.store, runner, prompt, kind='main_conversation', owner=generation,

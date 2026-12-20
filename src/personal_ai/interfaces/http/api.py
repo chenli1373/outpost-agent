@@ -89,7 +89,7 @@ from ...application.conversation_hardening import (ConversationLedger, Execution
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, project_name as work_progress_project_name
-from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access)
+from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access, run_foreground_agent)
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue

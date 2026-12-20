@@ -95,7 +95,7 @@ class PiModelAdapter:
 
     def __init__(self, runner: PiRunner, *, registry=None, reuse_session=False, authorize_dispatch=None,
                  on_tool_review=None, mcp_registry=None, supports_tools=True, retry_transient=False,
-                 tool_hook_timeout=5.0):
+                 tool_hook_timeout=5.0, work_routing=False):
         self.runner = runner
         self.registry = registry or ToolRegistry()
         self.reuse_session = reuse_session
@@ -104,6 +104,8 @@ class PiModelAdapter:
         self.mcp_registry = mcp_registry
         self.supports_tools = supports_tools
         self.retry_transient = retry_transient
+        self.work_routing = work_routing
+        self.last_delegation = None
         if type(tool_hook_timeout) not in (int, float) or tool_hook_timeout <= 0:
             raise ValueError('tool_hook_timeout must be positive')
         self.tool_hook_timeout = float(tool_hook_timeout)
@@ -603,7 +605,9 @@ class PiModelAdapter:
             images = _image_parts(messages)
             if images:
                 kwargs['images'] = images
-            return await self.runner.run(self._with_tool_permissions(runtime_prompt(messages)), **kwargs)
+            result = await self.runner.run(self._with_tool_permissions(runtime_prompt(messages)), **kwargs)
+            self.last_delegation = getattr(result, 'delegation', None)
+            return result
         finally:
             server.close()
             await server.wait_closed()
@@ -632,13 +636,17 @@ class PiModelAdapter:
         images = _image_parts(messages[-1:] if continuing else messages)
         if images:
             kwargs['images'] = images
-        return await self._session.run(self._with_tool_permissions(prompt), **kwargs)
+        result = await self._session.run(self._with_tool_permissions(prompt), **kwargs)
+        self.last_delegation = getattr(result, 'delegation', None)
+        return result
 
     def _bridge_environment(self, port):
         native_names = [name for name in self._active_tools if self._turn_registry.get(name).adapter == 'pi']
         env = {'PERSONAL_AI_TOOL_HOST': '127.0.0.1', 'PERSONAL_AI_TOOL_PORT': str(port),
                'PERSONAL_AI_TOOL_NAMES': ','.join([*native_names, *self._mcp_tools]),
                'PERSONAL_AI_CONTEXT_TOKEN': self._mcp_token}
+        if self.work_routing:
+            env['PERSONAL_AI_WORK_ROUTING'] = '1'
         if self._tool_hooks is not None and 'after_tool_batch' in self._tool_hooks.handlers:
             env['PERSONAL_AI_TOOL_BATCH_TIMEOUT_MS'] = str(int(self.tool_hook_timeout * 2000) + 1000)
         if self._tool_hooks is not None:

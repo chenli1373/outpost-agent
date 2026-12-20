@@ -5171,7 +5171,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     start_new = True
                 elif (workspace_chat and task is None and (not command.startswith('/') or '/' in command[1:])
                       and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
-                      and (not inbox_paths or re.search(r'(?<![\w/])(?:~?/|\.\.?/)[^\s，。]+|项目|当前目录', prompt))):
+                      and not inbox_paths):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True}
                         if draft_base:
