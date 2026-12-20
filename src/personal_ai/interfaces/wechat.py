@@ -256,8 +256,6 @@ class WeChatConnector:
                 binding_columns.add('main_session_id')
             if 'main_session_id' not in binding_columns:
                 db.execute('ALTER TABLE wechat_private_binding ADD COLUMN main_session_id INTEGER')
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wechat_main_sessions'").fetchone():
-                raise StateConflict('检测到已废弃的微信会话表，请先按当前版本完成一次性数据升级。')
             # Break cleanly from the old selection/status vocabulary. These are
             # data values, not compatibility aliases kept in the new runtime.
             db.execute("UPDATE wechat_private_inputs SET selection='main:'||substr(selection,7) WHERE selection LIKE 'daily:%'")
