@@ -403,7 +403,7 @@ def session_picker_lines(sessions, selected, start, width, height, *, directory_
                       'failed': '失败', 'awaiting_user': '待确认', 'interrupted': '已中断',
                       'blocked': '受阻', 'context_limit': '上下文超限', 'output_limit': '输出达上限',
                       'iteration_limit': '回合达上限', 'completed_chat': ''}.get(item['status'], item['status'])
-            if identifier in ('main', 'progress') or identifier.startswith(('main-conversation:', 'proactive-chat:')):
+            if identifier in ('daily', 'hub') or identifier.startswith(('daily-chat:', 'proactive-chat:')):
                 identifier, status = '', ''
             else:
                 identifier = '#' + identifier
@@ -872,15 +872,16 @@ class Composer:
                 content.append(' ')
             content.append(text)
             lines = content.wrap(console, options.max_width)
-            console.print(Text(' ' * console.width, style=background), crop=False)
             for index, line in enumerate(lines):
-                prompt = Text('› ' if index == 0 else '  ', style=background)
+                prompt = Text('› ' if index == 0 else '  ')
                 if index == 0:
                     prompt.stylize('bold', 0, 2)
                 prompt.append_text(line)
-                prompt.pad_right(console.width - prompt.cell_len)
-                console.print(prompt, crop=False)
-            console.print(Text(' ' * console.width, style=background), crop=False)
+                # 背景只包住消息内容，不再用整行填充终端宽度。
+                # 整行填充会让历史消息看起来像渲染成了大块灰色条，并且在宽窗口中
+                # 挤压右侧正文的视觉层级。
+                prompt.stylize(background)
+                console.print(prompt, crop=False, no_wrap=True)
         console.print()
 
     @staticmethod
@@ -1439,7 +1440,7 @@ class Composer:
                 ('Ctrl+U', '清空草稿'), ('Ctrl+K', '删除后文'),
                 ('Delete', '向后删除'), ('Ctrl+V', '粘贴图片'), ('Ctrl+T', '粘贴文字'),
                 ('@', '引用文件'), ('$', '选择 Skill'),
-                *((('Ctrl+O', '打开主动聊天'),) if self.track_focus else ()),
+                *((('Ctrl+O', '打开主动消息'),) if self.track_focus else ()),
             )),
             ('任务执行中', (
                 ('Enter', '补充本轮'), ('Tab', '排到下轮'),
