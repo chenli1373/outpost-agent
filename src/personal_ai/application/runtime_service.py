@@ -1194,8 +1194,6 @@ class RuntimeService:
                 self._steering_adapters[task_id] = adapter
             result = await AgentExecutionService.run_session(
                 adapter, self.runtime, task_id, session_id, registry=management_registry,
-                gateway=gateway,
-                policy=policy,
                 permission=self._permissions.get(task_id),
                 max_turns=self.max_turns,
                 max_context_chars=self.max_context_chars,

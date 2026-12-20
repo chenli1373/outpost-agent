@@ -1,3 +1,4 @@
+import { proposalTools } from './work-routing.mts';
 import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { resolve } from 'node:path';
@@ -305,7 +306,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('tool_call', async (event, ctx) => {
     if (mcpNames.has(event.toolName)) return undefined;
     // These model-only tools return proposals; only Outpost can commit a confirmed handoff.
-    if (process.env.PERSONAL_AI_WORK_ROUTING === '1' && ['delegate_work', 'manage_work', 'client_control'].includes(event.toolName)) return undefined;
+    if (proposalTools.includes(event.toolName)) return undefined;
     const input = event.input as Record<string, unknown>;
     if (['read', 'edit', 'write'].includes(event.toolName) && typeof input.path === 'string' && input.path.trim() &&
         !/^(?:@|~|file:\/\/)/.test(input.path)) {

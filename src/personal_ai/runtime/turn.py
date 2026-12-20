@@ -91,7 +91,7 @@ class ModelTurnRunner:
             self.runtime.finish_model_call(model_call_id, status='failed', stop_reason=type(error).__name__)
             raise
         final_text = None
-        if (finalize_reply and not turn.tool_calls and turn.stop_reason == 'stop'
+        if (finalize_reply and turn.stop_reason == 'stop'
                 and self.permission is not None and self.permission.denied_operations):
             denials = '；'.join(f'{tool}（{reason}）' for tool, reason in self.permission.denied_operations)
             text = (turn.text or '').strip()
@@ -101,7 +101,7 @@ class ModelTurnRunner:
                                text=f'{text or "任务受阻"}\n\n{notice}')
             else:
                 turn = replace(turn, text=f'{notice}\n\n{text}')
-        if finalize_reply and not turn.tool_calls and turn.stop_reason == 'stop' and turn.text:
+        if finalize_reply and turn.stop_reason == 'stop' and turn.text:
             if not self.runtime.reconcile_interrupted_tools(task_id, session_id):
                 final_text = turn.text
         usage = {'tokens': turn.tokens, 'tokens_partial': turn.tokens_partial, 'token_usage': turn.token_usage}

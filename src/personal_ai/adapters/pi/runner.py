@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import re
 import signal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ...domain.usage import TokenUsage
 from ...runtime.context import ContextBudget, ContextLimit
@@ -56,13 +56,27 @@ def _provider_failure(record):
         return WorkerError(f'模型服务返回 HTTP {match[1]}', reason=code, **usage)
 
 
+class InboxSelection(BaseModel):
+    model_config = {'extra': 'forbid'}
+    source: Literal['search', 'shown']
+    positions: list[Annotated[int, Field(strict=True, ge=1, le=100)]] = Field(default_factory=list, max_length=16)
+    together: bool = Field(default=False, strict=True)
+
+    @model_validator(mode='after')
+    def check_positions(self):
+        if self.positions and (self.source != 'shown' or len(set(self.positions)) != len(self.positions)):
+            raise ValueError('只能引用当前列表中的不同材料')
+        return self
+
+
 class WorkRoute(BaseModel):
     model_config = ConfigDict(extra='forbid')
     # One envelope is shared by the main session, CLI, desktop and WeChat.
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
-    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control']
+    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft']
     target: str = Field(default='', max_length=4096)
+    materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     next_topic: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[^\n\r]+$')
@@ -76,6 +90,10 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.action == 'draft' and (self.target or self.progress is not None):
+            raise ValueError('文稿回复不能附带操作')
+        if (self.materials is not None) != (self.action == 'client_control' and self.target.startswith('inbox.')):
+            raise ValueError('收件箱提案必须且只能指定材料范围')
         if self.next_topic and (self.action != 'client_control' or self.target not in {
                 'conversation.hold', 'conversation.wait', 'conversation.review', 'conversation.finish', 'conversation.cancel_item'}):
             raise ValueError('请先明确当前话题的处理方式')
@@ -107,6 +125,21 @@ class WorkerResult(BaseModel):
 
 
 
+def _worker_result(record):
+    try:
+        if isinstance(record, (bytes, str)):
+            record = json.loads(record)
+        return WorkerResult.model_validate(record)
+    except (ValidationError, ValueError) as error:
+        usage = {}
+        if isinstance(record, dict):
+            for field in ('tokens', 'tokens_partial', 'token_usage'):
+                if field in record:
+                    with suppress(ValidationError):
+                        usage[field] = getattr(WorkerResult(text='-', **{field: record[field]}), field)
+        raise _provider_failure({'error': 'provider_protocol', **usage}) from error
+
+
 def _output_limit(record):
     partial = record.get('partial_text')
     if partial is not None:
@@ -130,8 +163,6 @@ class PiRunner:
         self.key = key
         self.agent_dir = agent_dir or state / 'pi'
         self.default_thinking_level = default_thinking_level
-        # All Pi-backed configured model adapters use the shared reply envelope.
-        self.supports_structured_reply = True
 
     def for_evaluation(self, thinking_level):
         runner = copy(self)
@@ -155,7 +186,7 @@ class PiRunner:
         records = [line for line in stdout.splitlines() if line.strip()]
         if not records:
             raise WorkerError('Pi returned no structured result')
-        return WorkerResult.model_validate_json(records[-1])
+        return _worker_result(records[-1])
 
     async def open_session(self, *, extra_env=None):
         return PiSession(self, self._prepare_environment(extra_env))
@@ -420,7 +451,7 @@ class PiSession:
                         raise WorkerError(str(record['error']),
                                           **{key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record})
                     elif 'text' in record:
-                        return WorkerResult.model_validate(record)
+                        return _worker_result(record)
         except asyncio.CancelledError:
             await self.close()
             raise

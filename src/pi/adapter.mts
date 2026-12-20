@@ -1,3 +1,4 @@
+import { proposalTools } from './work-routing.mts';
 import { RpcClient } from '@earendil-works/pi-coding-agent';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +7,7 @@ import { providerError } from './provider-error.mts';
 
 const cliPath = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent/rpc-entry'));
 const toolBridgePath = fileURLToPath(new URL('./tool-bridge.mts', import.meta.url));
-const workRouting = process.env.PERSONAL_AI_WORK_ROUTING === '1';
+const workRouting = proposalTools.length > 0;
 const bridgeMode = Boolean(process.env.PERSONAL_AI_TOOL_PORT);
 const bridgeTools = process.env.PERSONAL_AI_TOOL_NAMES;
 if (bridgeMode && !bridgeTools && !process.env.PERSONAL_AI_CONTEXT_TOKEN) throw new Error('Pi bridge requires an explicit tool allowlist');
@@ -26,13 +27,12 @@ if (budgetExtension) baseArgs.push('--extension', budgetExtension);
 if (workRouting) {
   baseArgs.push('--extension', fileURLToPath(new URL('./work-routing.mts', import.meta.url)));
 }
-const proposalTools = process.env.PERSONAL_AI_CLIENT_CONTROLS ? 'delegate_work,manage_work,client_control' : 'delegate_work,manage_work';
 const client = new RpcClient({
   cliPath,
   provider: process.env.PERSONAL_AI_PROVIDER,
   model: process.env.PERSONAL_AI_MODEL,
   args: bridgeMode ? [...baseArgs, '--no-skills', ...(bridgeTools ? ['--tools', bridgeTools] : ['--no-tools']), '--extension', toolBridgePath]
-    : [...baseArgs, ...(workRouting ? ['--tools', proposalTools] : ['--no-tools']), '--no-skills'],
+    : [...baseArgs, ...(workRouting ? ['--tools', proposalTools.join(',')] : ['--no-tools']), '--no-skills'],
 });
 
 let cancelling = false;
@@ -110,13 +110,15 @@ try {
         const messages = await client.getMessages();
         const last = messages.at(-1);
         const beforeTool = messages.at(-2);
-        const route = last?.role === 'toolResult' && ['delegate_work', 'manage_work', 'client_control'].includes(last.toolName) && !last.isError
+        const route = last?.role === 'toolResult' && proposalTools.includes(last.toolName) && !last.isError
           && beforeTool?.role === 'assistant' && beforeTool.content.filter(part => part.type === 'toolCall').length === 1
           ? last.details : undefined;
         const failure = budgetBlocked ? 'dev_model_budget'
           : last?.role === 'assistant' ? providerError(last.stopReason, last.errorMessage) : undefined;
         if (workRouting && route) {
-          console.log(JSON.stringify({ text: '正在核对任务去向。', delegation: route, ...usage.result() }));
+          const text = last?.role === 'toolResult' && last.toolName === 'compose_draft'
+            ? last.content.filter(part => part.type === 'text').map(part => part.text).join('') : '正在核对任务去向。';
+          console.log(JSON.stringify({ text, delegation: route, ...usage.result() }));
         } else if (failure) {
           console.log(JSON.stringify({ error: failure, ...usage.result() }));
           process.exitCode = 1;

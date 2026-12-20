@@ -343,6 +343,8 @@ def select_version(api, intent, *, choose, display, viewed=None):
             display('这是任务交付的文件。' + ('保存位置 ' + selected['path'] if selected['latest'] else '可说“查看' + label + '”核对历史正文。'))
         return
     if action == 'save':
+        if choose(f'将{label}另存到电脑？', ['取消', '确认另存']) != 1:
+            return
         result = api(f'/main-conversation/drafts/{message}/save', method='POST')
         display(f"{label}已另存到 {result['path']}")
     else:

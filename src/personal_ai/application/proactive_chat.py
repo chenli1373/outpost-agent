@@ -13,10 +13,10 @@ import logging
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError
-from ..domain.client_controls import CLIENT_CONTROLS
+from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
-from ..domain.work_versions import DRAFT_GUIDE, draft_request
+from ..domain.work_versions import DRAFT_GUIDE
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..runtime.context import ContextLimit
 from ..personalization.chat_recall import select_memories
@@ -95,7 +95,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。询问单项个人事实或习惯时，用一句话直接回答已知内容，不补充未问的细节、未记录的事项或存储情况。未列出不代表从未保存，也不能据此断言旧回复是猜测或错误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
                    + local_material_rule + '你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。'
                    + action_rule + '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
+        controls = ()
         if hints and hints.get('client_controls') and delegation_routes is not None:
+            controls = ((*INBOX_CONTROLS, *WECHAT_READ) if hints.get('channel') == 'wechat' else tuple(CLIENT_CONTROLS))
+            if count := hints.get('shown_materials'):
+                control += f'本机刚展示了 {count} 份收件箱材料。若本轮指代这些材料，使用 inbox 工具，source=shown。文件正文未共享。'
+        if 'memory.recall' in controls:
             control += '需要核实本机状态、历史操作或某次回复实际使用的记忆时，必须通过 client_control 请求对应记录，不能从本轮上下文推断。'
         if hints and 'work_status' in hints:
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
@@ -107,7 +112,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
-        if previous and source == 'reply' and (draft_base or draft_request(previous['content'])):
+        if delegation_routes is not None:
+            control += '在会话中代拟新文稿使用 compose_draft，不创建任务或文件。'
+        if 'draft.revise' in controls:
+            control += '指定版本的稿件操作用 draft_version 核对原稿，不凭聊天历史重写。'
+        if draft_base or delegation_routes is not None:
             control += ('\n写稿时严格保留用户指定的分段、标题、序号、字数和其他格式。要求分若干部分时用对应数量的独立段落、明确编号。'
                         + DRAFT_GUIDE + '只要正文就直接写正文。'
                         '提交前逐项核对，不要把多项合并成一段，也不要输出核对过程。')
@@ -253,7 +262,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             attempt=1, model=model, stage='AgentLoop', authorize=authorize,
             on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
             delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
-            client_controls=bool(hints and hints.get('client_controls') and delegation_routes is not None),
+            client_controls=controls,
             save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
         authorize()
         if not text.strip():
@@ -277,9 +286,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if network and network.proposal and not network.executed:
             route = None
             text = network.preview()
+        new_draft = bool(route and route.action == 'draft')
+        if new_draft:
+            route = None
         handoff = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume'} else None
         if route and route.action == 'client_control':
-            if not hints or not hints.get('client_controls') or route.target not in CLIENT_CONTROLS:
+            if route.target not in controls:
                 raise StateConflict('当前入口未开放这项操作。')
             original = previous['content'] if previous and previous['role'] == 'user' else ''
             if ((route.quote and route.quote not in original) or (route.next_topic and route.next_topic not in original) or
@@ -289,7 +301,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 from .memory_dialogue import validate_memory_quote
                 validate_memory_quote(original, route.quote)
             hints['client_control'] = route.model_dump(exclude_none=True)
-            text = '可在本机操作：' + CLIENT_CONTROLS[route.target] + '。'
+            text = '正在本机核对这项请求。'
         if route and route.action == 'manage_work':
             if hints is not None and (preview := hints.get('preview_work')):
                 plan = hints['work_preview'] = preview(route)
@@ -312,7 +324,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 text = '当前无法核对工作进度，未执行操作。'
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
-            handoff=handoff)
+            handoff=handoff, new_draft=new_draft)
         if network and network.proposal and not network.executed:
             network.offer(message_id)
         if network and network.receipt and previous:

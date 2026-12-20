@@ -96,7 +96,7 @@ class PiModelAdapter:
 
     def __init__(self, runner: PiRunner, *, registry=None, reuse_session=False, authorize_dispatch=None,
                  on_tool_review=None, mcp_registry=None, supports_tools=True, retry_transient=False,
-                 tool_hook_timeout=5.0, work_routing=False, client_controls=False):
+                 tool_hook_timeout=5.0, work_routing=False, client_controls=()):
         self.runner = runner
         self.registry = registry or ToolRegistry()
         self.reuse_session = reuse_session
@@ -106,7 +106,14 @@ class PiModelAdapter:
         self.supports_tools = supports_tools
         self.retry_transient = retry_transient
         self.work_routing = work_routing
-        self.proposals = ('delegate_work', 'manage_work') + (('client_control',) if client_controls else ())
+        self.client_controls = {key: CLIENT_CONTROLS[key] for key in client_controls}
+        self.proposals = ('delegate_work', 'manage_work', 'compose_draft')
+        if any(name.startswith('inbox.') for name in self.client_controls):
+            self.proposals += ('inbox',)
+        if any(name.startswith('draft.') for name in self.client_controls):
+            self.proposals += ('draft_version',)
+        if any(not name.startswith(('inbox.', 'draft.')) for name in self.client_controls):
+            self.proposals += ('client_control',)
         self.last_delegation = None
         if type(tool_hook_timeout) not in (int, float) or tool_hook_timeout <= 0:
             raise ValueError('tool_hook_timeout must be positive')
@@ -644,13 +651,13 @@ class PiModelAdapter:
         if images:
             kwargs['images'] = images
         result = await self._session.run(self._with_tool_permissions(prompt), **kwargs)
-        self.last_delegation = getattr(result, 'delegation', None)
+        self.last_delegation = result.delegation
         return result
 
     def _proposal_environment(self):
-        env = {'PERSONAL_AI_WORK_ROUTING': '1'}
-        if 'client_control' in self.proposals:
-            env['PERSONAL_AI_CLIENT_CONTROLS'] = json.dumps(CLIENT_CONTROLS, ensure_ascii=False)
+        env = {'PERSONAL_AI_PROPOSAL_TOOLS': ','.join(self.proposals)}
+        if self.client_controls:
+            env['PERSONAL_AI_CLIENT_CONTROLS'] = json.dumps(self.client_controls, ensure_ascii=False)
         return env
 
     def _bridge_environment(self, port):

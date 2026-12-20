@@ -1400,6 +1400,15 @@ class RuntimeStore:
             detail['reference_entries'] = reference_entries
         self._event(db, task_id, session_id, 'user_message', detail)
 
+    def turn_detail(self, model_call_id, turn, stop_reason, tokens, *, db=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.turn_detail(model_call_id, turn, stop_reason, tokens, db=connection)
+        count = db.execute("""SELECT count(*) FROM runtime_tool_calls
+                              WHERE model_call_id=? AND status!='denied'""", (model_call_id,)).fetchone()[0]
+        return {'turn': turn, 'model_call_id': model_call_id, 'tool_calls': count,
+                'stop_reason': stop_reason, 'tokens': tokens}
+
     def finish_model_call(self, model_call_id, *, status, stop_reason=None, tokens=None, tokens_partial=False,
                           token_usage=None, final_text=None, partial_text=None, interrupted_text=None):
         with self.store.session() as db:
@@ -1410,9 +1419,6 @@ class RuntimeStore:
                                token_usage.model_dump_json() if token_usage is not None else None, model_call_id)).fetchone()
             if call is None:
                 raise KeyError(model_call_id)
-            if stop_reason == 'tool_calls':
-                db.execute('UPDATE runtime_output_continuations SET target_call_id=NULL WHERE target_call_id=?',
-                           (model_call_id,))
             if partial_text:
                 if stop_reason != 'length' or final_text is not None:
                     raise ValueError('未完成正文只属于输出上限，不能同时保存为最终回复')
@@ -1430,7 +1436,7 @@ class RuntimeStore:
                     self._event(db, call['task_id'], call['session_id'], 'output_continuation_completed',
                                 {'source_call_id': continuation['source_call_id'], 'model_call_id': model_call_id,
                                  'prefix_chars': len(continuation['prefix'])})
-                detail = {'turn': call['turn'], 'tool_calls': 0, 'stop_reason': stop_reason, 'tokens': tokens}
+                detail = self.turn_detail(model_call_id, call['turn'], stop_reason, tokens, db=db)
                 return self.complete_reply(call['task_id'], call['session_id'], final_text, turn_detail=detail, db=db)
 
     @staticmethod

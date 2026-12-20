@@ -1,11 +1,12 @@
-"""本人私聊内的材料选择。只允许最近一次已经送达的菜单接收序号。"""
+"""本人私聊的材料提案仅可引用同一绑定、同一会话已送达的有效清单。"""
 
 import json
 from pathlib import Path
-import re
 from time import time
 
 from ..application import inbox_dialogue as dialogue
+from ..domain.client_controls import INBOX_CONTROLS
+from ..persistence.database import StateConflict
 from ..application.inbox_mentions import has_inbox_filename, inbox_input_text, inbox_requests
 
 
@@ -42,7 +43,7 @@ def batch_notice(connector, db, item, original):
     ids = [i for i in ids if i in records and not records[i]['deferred'] and not history(db, records[i])]
     if not ids:
         return original
-    menu = {'ids': ids, 'instruction': '', 'expires': now + 300, 'batch_until': now + 30}
+    menu = {'ids': ids, 'expires': now + 300, 'batch_until': now + 30}
     db.execute('UPDATE wechat_private_inputs SET inbox_menu=? WHERE id=?', (json.dumps(menu), item['id']))
     if len(ids) == 1:
         return original
@@ -51,57 +52,63 @@ def batch_notice(connector, db, item, original):
     return f'已收到 {len(ids)} 份材料。\n' + '\n'.join(lines) + '\n可以说“第二个，总结一下”或“这几份先留着”。'
 
 
-def handle(connector, db, item, *, attachment=None):
+def shown(db, item):
+    previous = db.execute("""SELECT i.id,i.inbox_menu,i.selection,o.status FROM wechat_private_inputs i
+        LEFT JOIN wechat_private_outbox o ON o.input_id=i.id WHERE i.generation=? AND i.id<?
+        ORDER BY i.id DESC LIMIT 1""", (item['generation'], item['id'])).fetchone()
+    if previous and previous['selection'] == (item['control_selection'] or item['selection']) and previous['status'] == 'sent' and previous['inbox_menu']:
+        receipt = json.loads(previous['inbox_menu'])
+        if receipt['expires'] > time():
+            return dict(receipt, input_id=previous['id'])
+
+
+def caption(connector, db, item, name):
     inbox = getattr(connector.documents, 'inbox', None)
-    if inbox is None or inbox.store.path != connector.store.path:
+    if not inbox or inbox.store.path != connector.store.path or not item['text'].strip():
         return False
+    rows = [row for row in inbox.for_chat(db, item['generation'], ids=received_ids(db, item))
+            if Path(row['path']).name == name]
+    if len(rows) != 1 or connector.document_runner is None:
+        return False
+    connector._request_document(db, item, None, name, item['text'], material_id=rows[0]['id'])
+    return True
+
+
+def apply(connector, db, item, proposal, snapshot):
+    inbox = connector.documents.inbox
     text = item['text'].strip()
     generation = item['generation']
-    def notify(message, rows=(), instruction=''):
-        menu = json.dumps({'ids': [row['id'] for row in rows], 'instruction': instruction,
+    if proposal['target'] not in INBOX_CONTROLS or item['control_selection'] != item['selection']:
+        raise StateConflict('文件操作已失效')
+    selection = proposal['materials']
+    intent = proposal['target'].split('.')[1]
+    together = selection.get('together', False) or len(selection.get('positions', ())) > 1
+
+    def notify(message, rows=()):
+        menu = json.dumps({'ids': [row['id'] for row in rows],
                            'expires': time() + 300}) if rows else None
         db.execute("UPDATE wechat_private_inputs SET status='notice',text=?,inbox_menu=? WHERE id=?",
                    (message, menu, item['id']))
         return True
 
-    if not text or len(text) > 4000 or text.startswith('/') or re.search('发给我|回传|用.*DeepSeek', text, re.I):
-        return False
-    previous = db.execute('''SELECT i.inbox_menu,i.selection,o.status FROM wechat_private_inputs i
-        LEFT JOIN wechat_private_outbox o ON o.input_id=i.id WHERE i.generation=? AND i.id<?
-        ORDER BY i.id DESC LIMIT 1''', (generation, item['id'])).fetchone()
-    menu = None
-    if previous and previous['selection'] == item['selection'] and previous['status'] == 'sent' and previous['inbox_menu']:
-        menu = json.loads(previous['inbox_menu'])
-        if menu['expires'] <= time():
-            menu = None
-    # Only a delivered, unexpired single-file receipt can supply implicit material.
-    # The model sees the suffix and question only; it may return the turn to chat.
-    followup = (not attachment and menu and menu.get('batch_until') and len(menu['ids']) == 1
-                and connector.document_runner and item['selection'] != 'proactive'
-                and not re.match(r'^(?:不要|别|不用|禁止|不需要|暂不)', text))
-    if attachment:
-        rows = [row for row in inbox.for_chat(db, generation, ids=received_ids(db, item))
-                if Path(row['path']).name == attachment]
-        if len(rows) != 1:
-            return False
-    elif menu and (dialogue.choices(text) or dialogue.followup(text) or followup):
+    if selection['source'] == 'shown':
+        menu = shown(db, item)
+        if not snapshot or snapshot != menu or snapshot['input_id'] != item['shown_input']:
+            return notify('原清单已失效，请重新查看收件箱。')
         ids = menu['ids']
-        if choice := dialogue.choices(text):
-            positions, instruction = choice
-            if any(not 0 <= pos < len(ids) for pos in positions):
-                return notify('没有这个编号。请说“看看收件箱”重新选择。')
-            ids = [ids[pos] for pos in positions]
-            text = instruction or menu['instruction'] or '看看结果'
-            if len(ids) > 1:
-                text = '这几份一起' + text.removeprefix('一起')
+        positions = selection.get('positions', [])
+        if any(not 1 <= pos <= len(ids) for pos in positions):
+            return notify('清单里没有这个编号，请重新选择。')
+        if positions:
+            ids = [ids[pos-1] for pos in positions]
         records = {row['id']: row for row in inbox.for_chat(db, generation, ids=ids)}
         rows = [records[i] for i in ids if i in records]
         if len(rows) != len(ids):
             return notify('文件已经变化，请说“看看收件箱”重新选择。')
-        if (menu.get('batch_until') and dialogue.action(text) != 'history'
+        if (menu.get('batch_until') and intent != 'history'
                 and any(row['deferred'] or history(db, row) for row in rows)):
             return notify('这些材料的处理状态有变化。请说“看看收件箱”重新选择。')
-    elif dialogue.lookup(text):
+    else:
         query = inbox_input_text(text)
         rows = list(inbox.for_chat(db, generation, **dialogue.filters(query)))
         if has_inbox_filename(query):
@@ -110,24 +117,18 @@ def handle(connector, db, item, *, attachment=None):
                 return notify('没有找到指定文件，请核对日期、来源和文件名。')
             rows = [row for _, matches in groups for row in matches]
         else:
-            if re.search('没处理|未处理|待处理|待交办|还没交办', query):
+            if dialogue.pending_only(query):
                 pending = inbox.upload_requests(db, rows, generation)
                 rows = [row for row in rows if not row['deferred'] and row['id'] not in pending and not history(db, row)]
-            rows = dialogue.narrow(query, rows)
-    else:
-        return False
+            rows = dialogue.narrow(query, rows, pending_checked=True)
     if not rows:
         return notify('没有找到符合条件的材料。可以说“看看收件箱”，也可以换个日期或来源。')
-    intent = dialogue.action(text)
-    if intent == 'hold' and (len(rows) == 1 or re.search('这几|这些|全部|都先', text)):
+    if intent == 'hold' and (len(rows) == 1 or together):
         db.executemany('UPDATE inbox_materials SET deferred=1 WHERE id=?', ((row['id'],) for row in rows))
         return notify(f'已留好 {len(rows)} 份原件。以后说“看看收件箱”就能找到。')
-    if intent == 'work' and len(rows) > 1 and re.search(r'一起|对比|合并|比较|全部', text):
+    if intent == 'work' and len(rows) > 1 and together:
         return notify('微信文档问答目前一次处理一份。多份合并或比较，请在电脑说“看看收件箱”，再说“把这几份合并一下”。')
-    caption = (attachment and connector.document_runner and not re.search(r'不要|别再|先别|不用|不需要|暂不|禁止|不想', text))
-    if (intent == 'work' or (intent == 'show' and (caption or followup))) and len(rows) == 1:
-        if item['selection'] == 'proactive':
-            return notify('文件已保留。可以直接说“看看收件箱”选择文件，或告诉我你想如何处理。')
+    if intent == 'work' and len(rows) == 1:
         row = rows[0]
         connector._request_document(db, item, None, row['name'], text, material_id=row['id'])
         return True
@@ -162,4 +163,4 @@ def handle(connector, db, item, *, attachment=None):
         lines.append('可以说“总结一下”“提取重点”或“先留着”，我会自动选择合适的处理方式。')
     else:
         lines.append('可以说“先留着”，或在电脑上继续处理。')
-    return notify('\n'.join(lines), rows[:10], text if intent in {'work', 'hold'} else '')
+    return notify('\n'.join(lines), rows[:10])

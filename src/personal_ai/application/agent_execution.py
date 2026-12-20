@@ -55,7 +55,7 @@ class AgentRequest:
     automatic: bool = False
     images: tuple[ImageAttachment, ...] = ()
     work_routing: bool = False
-    client_controls: bool = False
+    client_controls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -169,8 +169,8 @@ class AgentExecutionService:
             adapter.bind_tool_hooks(hooks)
             runtime.append_message(session, Message('user', request.prompt, images=request.images))
             runtime.event(task, session, 'user_message', {'chars': len(request.prompt)})
-            result = await self.run_session(adapter, runtime, task, session, registry=registry, gateway=gateway, policy=policy,
-                             permission=permission, max_turns=1, hooks=hooks)
+            result = await self.run_session(adapter, runtime, task, session, registry=registry,
+                                            permission=permission, max_turns=1, hooks=hooks)
             if denied is not None:
                 raise denied
             calls = runtime.model_calls(task)
@@ -270,7 +270,7 @@ class AgentExecutionService:
 
 async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
-                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, foreground=None, gateway=None, on_event=None, client_controls=False, context_budget=None, network_consent=None):
+                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, foreground=None, gateway=None, on_event=None, client_controls=(), context_budget=None, network_consent=None):
     """统一执行入口；业务层只拿正文，生命周期由 AgentExecutionService 管理。"""
     profile = (AgentProfile(name=kind, tools=('read', 'bash', 'web_fetch', 'web_search'),
                             capabilities=('document.read', 'shell.command', 'network.read'),

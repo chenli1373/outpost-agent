@@ -646,6 +646,7 @@ class MainConversationPrompt(RuntimePrompt):
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     workspace_routing: bool = False
     client_controls: bool = Field(default=False, strict=True)
+    shown_materials: int = Field(default=0, ge=0, le=100, strict=True)
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
     request_id: str | None = Field(default=None, max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$')
 
@@ -4963,7 +4964,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                      if model_catalog is not None else native_selection())
         identity = selected_model_id(selection)
         memory_identity = main_conversation_memory_identity(selection)
-        return {'messages': proactive.messages(limit=limit, session_id=session_id), 'status': proactive.get(),
+        return {'messages': proactive.messages(limit=limit, session_id=session_id, display=True), 'status': proactive.get(),
                 'session_title': proactive.current_session_title() if session_id is None else None,
                 'session_model': selection,
                 'memory_sharing': {'enabled': memory.sharing('main-conversation', memory_identity),
@@ -5235,7 +5236,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_wechat_proactive(text, generation, *, answer_to=None, request_id=None):
         return await reply_wechat_chat(text, generation, answer_to=answer_to, request_id=request_id)
 
-    async def reply_wechat_main(text, generation, session_id, *, image_name=None, answer_to=None, request_id=None):
+    async def reply_wechat_main(text, generation, session_id, *, image_name=None, answer_to=None, request_id=None, shown_materials=None):
         binding = clawbot.connector.binding()
         if not session_id or not binding or binding['generation'] != generation or binding['main_session_id'] != session_id:
             raise StateConflict('微信共享会话已变化。')
@@ -5246,7 +5247,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             images = [RuntimeImage(path=image.path, mime_type=image.mime_type)
                       for image in clawbot.connector.prepare_image(generation, image_name, selected)]
         return await reply_wechat_chat(text, generation, session_id=session_id,
-                                      answer_to=answer_to, request_id=request_id, images=images)
+                                      answer_to=answer_to, request_id=request_id, images=images, shown_materials=shown_materials)
 
     handoff_choice = re.compile(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?')
 
@@ -5265,9 +5266,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return {'text': '这条交接不在当前聊天中或已处理，请核对编号。'}
             return {'item': item, 'text': '已放入工作总览，尚未执行。' if status == 'confirmed' else '已暂缓，我们继续聊。'}
 
-    async def reply_wechat_chat(text, generation, *, session_id=None, answer_to=None, request_id=None, images=()):
+    async def reply_wechat_chat(text, generation, *, session_id=None, answer_to=None, request_id=None, images=(), shown_materials=None):
         try:
-            request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id)
+            request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id,
+                                             client_controls=shown_materials is not None, shown_materials=shown_materials or 0)
             if images:
                 # Only internal, binding-checked Inbox snapshots; HTTP clients still require clipboard provenance.
                 request = request.model_copy(update={'images': images})
@@ -5281,6 +5283,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
+        if proposal := result.get('client_control'):
+            return {'client_control': proposal, 'message_id': result['message_id']}
         if model_question(reply):
             return {'question_id': result['message_id'], 'text': reply}
         return reply
@@ -5380,8 +5384,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             routing_enabled = not is_proactive and request.draft_base is None and (launch_directory is not None or request.workspace_routing)
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
-            if request.client_controls and wechat_generation is None and not is_proactive:
-                hints['client_controls'] = True
+            if request.client_controls and not is_proactive and not request.images:
+                hints.update(client_controls=True, shown_materials=request.shown_materials)
             if conversation_hints:
                 hints.update(conversation_hints)
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
@@ -5436,7 +5440,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
-            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=session_id), 'persona_name': persona_name,
+            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=session_id, display=True), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
@@ -5463,7 +5467,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
             previous_context={'answer_to': request.answer_to, 'draft_base': request.draft_base,
-                              'controls': request.client_controls, 'model': request.model_alias},
+                              'controls': request.client_controls, 'shown_materials': request.shown_materials, 'model': request.model_alias},
         )
         ledger = ConversationLedger(store)
         state, cached = ledger.begin(envelope)

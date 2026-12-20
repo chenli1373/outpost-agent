@@ -13,7 +13,6 @@ from ...config import settings
 from ..database import StateConflict
 from .. import chat_schema
 from . import work_dreams, work_items, work_outputs
-from ...domain.work_versions import draft_request
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -151,6 +150,10 @@ class ProactiveChatRecords(WorkContext):
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
             chat_schema.finish_upgrade(db, upgrade)
+            # 本机回执可能含文件名，只用于界面；模型历史、摘要和记忆不读取它。
+            db.execute("""CREATE TABLE IF NOT EXISTS local_reply_receipts (
+                message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                wechat_input INTEGER UNIQUE, content TEXT NOT NULL)""")
             # 派生索引随对应摘要删除，不修改已有会话表的校验记录。
             db.execute("""CREATE TABLE IF NOT EXISTS work_practice_candidates (
                 owner INTEGER, number INTEGER, version INTEGER, evidence TEXT NOT NULL,
@@ -758,7 +761,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
         return message
 
-    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None):
+    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None, new_draft=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -792,9 +795,8 @@ class ProactiveChatRecords(WorkContext):
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
                                            json.dumps(recall.get('diagnostics', {}))))
-            if source == 'reply' and not proactive_session and session_id is None and handoff is None:
-                owner = self._current(db)
-                request = db.execute("SELECT content FROM main_conversation_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (owner,)).fetchone()
+            if source == 'reply' and not proactive_session and handoff is None:
+                owner = session_id or self._current(db)
                 if draft_base:
                     versions = work_outputs.drafts(db, owner)
                     base = next((v for v in versions if v['id'] == draft_base), None)
@@ -802,7 +804,7 @@ class ProactiveChatRecords(WorkContext):
                         raise StateConflict('原稿已经移除或工作已切换，请重新选择。')
                     latest = max(v['version'] for v in versions if v['root'] == base['root'])
                     db.execute('INSERT INTO main_work_drafts VALUES (?,?,?,?)', (message_id, base['root'], draft_base, latest + 1))
-                elif request and draft_request(request[0]):
+                elif new_draft:
                     db.execute('INSERT INTO main_work_drafts VALUES (?,?,NULL,1)', (message_id, message_id))
             db.execute("UPDATE main_conversation_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
             proactive = row['source'] == 'proactive'
@@ -1000,13 +1002,15 @@ class ProactiveChatRecords(WorkContext):
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None, session_id=None, proactive_session=False):
+    def messages(self, *, limit=None, session_id=None, proactive_session=False, display=False):
         with self.store.session() as db:
             if proactive_session:
                 session_id = self._proactive_session(db) or 0
             elif session_id is not None and session_id == self._proactive_session(db):
                 raise KeyError(session_id)
-            visible = """SELECT id,role,source,content,created_at,image_count FROM main_conversation_messages
+            content = ('coalesce((SELECT content FROM local_reply_receipts WHERE message=main_conversation_messages.id),content)'
+                       if display else 'content')
+            visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             if limit is None:
                 return [dict(row) for row in db.execute(visible + ' ORDER BY id', (session_id,))]

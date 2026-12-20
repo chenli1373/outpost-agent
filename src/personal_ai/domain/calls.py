@@ -84,7 +84,6 @@ class ToolCall:
 @dataclass(frozen=True)
 class ModelTurn:
     text: str | None = None
-    tool_calls: tuple[ToolCall, ...] = ()
     stop_reason: str = 'stop'
     tokens: int | None = None
     tokens_partial: bool = False
@@ -103,7 +102,7 @@ class ToolResult:
 
 class ModelAdapter(Protocol):
     async def send(self, messages: list[Any], tools: tuple[Any, ...]) -> ModelTurn:
-        """Return one model turn; the runtime owns the next-turn decision."""
+        """Return the terminal outcome of a Pi run, never pending tool requests."""
 
 
 class ToolGateway(Protocol):

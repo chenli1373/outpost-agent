@@ -30,12 +30,12 @@ from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
+from ...domain.client_controls import RSI_CHANGE, RSI_READ
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
 from ...rsi.timing import timing_text
 from .revision_approval import approval_request, review_skill_revision
 from .rsi import progress_path, revision_api, plan_request, policy_request, repair_query, repair_text, manage_revision, experience_text, explanation_query, explanation_text, version_query, version_answer, progress_query, progress_text, quality_text, show_rsi_panel
 from .handoff import handle_handoff, select_version
-from ...domain.work_versions import version_request
 from ...domain.work_dialogue import answer_from_history, uses_current_directory
 from .calendar import schedule_request, show_calendar
 from .project_watch import show_watch
@@ -803,6 +803,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     inbox_deadline = 0
     inbox_next_page = None
     inbox_menu = None
+    pending_control = None
 
     def artifact_label(item, failures):
         location = item.get('archive_path') or item.get('file_path')
@@ -1264,7 +1265,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             verdict = call_api('/runtime/document-route', method='POST', body={
                 'suffix': suffix, 'question': question, 'alias': model.get('alias'),
                 'configuration': model['configuration']})['verdict']
-            if verdict in {'HOLD', 'CHAT'}:
+            if verdict == 'HOLD':
                 print('没有读取或上传附件。请说明希望如何处理这份文件。')
                 return None
             purpose = documents.route(suffix, question, verdict)
@@ -2513,12 +2514,21 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 startup_resume = resume is not None or open_latest
                 input_images = ()
                 queued_prompt = False
+                materials = revision_control = version_intent = None
                 answer_to = None
                 if startup_resume:
                     raw_prompt = f'/resume {resume or ""}'
                     resume = None
                 elif deferred_input is not None:
                     raw_prompt, deferred_input = deferred_input, None
+                    if pending_control:
+                        if pending_control['target'].startswith('inbox.'):
+                            materials = pending_control
+                        elif pending_control['target'].startswith('draft.'):
+                            version_intent = pending_control['target'].partition('.')[2], pending_control.get('quote', '最新版')
+                        else:
+                            revision_control = pending_control
+                        pending_control = None
                     input_images, routed_images = routed_images, ()
                 elif task is None and daily_queue:
                     raw_prompt = daily_queue.popleft()
@@ -2604,7 +2614,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 if not prompt:
                     continue
                 menu, inbox_menu = inbox_menu, None
-                just_received, inbox_deadline = inbox_deadline > monotonic(), 0
+                if not menu and inbox_question and inbox_deadline > monotonic():
+                    menu = (task_id, inbox_deadline, inbox_question[:100])
+                inbox_deadline = 0
+                if menu and (menu[0] != task_id or menu[1] <= monotonic()):
+                    menu = None
                 command, *args = prompt.split(maxsplit=1)
                 draft_base = None
                 previous_revisions, viewed_revisions = viewed_revisions, []
@@ -2617,7 +2631,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查看自我优化进度，稍后可以再问一次。')
                     continue
-                query = progress_query(prompt) if workspace_chat and not input_images and answer_to is None and not queued_prompt else None
+                operation = revision_control['target'].partition('.')[2] if revision_control else None
+                number = str(revision_control['reference']) if revision_control and revision_control.get('reference') else None
+                query = operation if operation in RSI_READ else None
+                if (task or command == '/rsi') and workspace_chat and not input_images and answer_to is None and not queued_prompt:
+                    query = progress_query(prompt)
                 if query in ('task', 'week', 'recent_week', 'previous_week', 'experience', 'active_experience'):
                     try:
                         if (query != 'task' and task and task.get('project_digest') and active_project
@@ -2663,8 +2681,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                     else '暂时无法查看这次改进，请核对当前会话。')
                     continue
                 if (workspace_chat and not input_images and answer_to is None and not queued_prompt
-                        and (task is None or task['status'] == 'completed') and (change := plan_request(prompt, previous_revisions) or policy_request(prompt, previous_revisions) or change_request(
-                            prompt, revision_context=bool(previous_revisions)))):
+                        and (task is None or task['status'] == 'completed') and (change := (
+                            (operation, number) if operation in RSI_CHANGE else task and (
+                                plan_request(prompt, previous_revisions) or policy_request(prompt, previous_revisions)
+                                or change_request(prompt, revision_context=bool(previous_revisions)))))):
                     if change[0] in ('stop', 'resume') and (change[1] or len(previous_revisions) == 1):
                         viewed_revisions = [change[1]] if change[1] else previous_revisions
                     if change[0] in ('policy', 'ask', 'auto', 'record', 'plan', 'blind', 'sample', 'outputs', 'score', 'checks'):
@@ -2688,6 +2708,16 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         and (task is None or task['status'] == 'completed')):
                     from .rsi import trial_request, try_round, release_query, repair_followup, trial_usage_query
                     from .review_history import review_request, show_review
+                    if operation == 'version':
+                        if len(previous_revisions) != 1:
+                            print('请先查看一项技能修订。')
+                        else:
+                            try:
+                                viewed_revisions = previous_revisions
+                                print(version_answer(scoped_revision('/skill-library/revisions/' + previous_revisions[0])).translate(_TERMINAL_CONTROLS))
+                            except _LOOKUP_ERRORS:
+                                print_error('无法核对这项改进的版本。')
+                        continue
                     if numbers := approval_request(prompt, previous_revisions):
                         viewed_revisions = numbers
                         try:
@@ -2808,7 +2838,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except _LOOKUP_ERRORS:
                         print_error('暂时无法查询这次任务的耗时。')
                     continue
-                if workspace_chat and not input_images and answer_to is None and not queued_prompt and approval_query(prompt):
+                if workspace_chat and not input_images and answer_to is None and not queued_prompt and (query == 'approvals' or task and approval_query(prompt)):
                     try:
                         params = '?' + urlencode({'task_id': task['id']}) if task else ''
                         _approval_explanation(call_api('/runtime/approval-review' + params))
@@ -2902,9 +2932,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             manage_personal_memory(('manage', '', ''), call_api, permission_menu, print, session_project,
                                 ask=lambda label: composer.read(label, '', lambda _: [], cancel_on_escape=True))
                             continue
-                    if version := version_request(prompt):
+                    if version_intent:
                         try:
-                            draft_base = select_version(call_api, version, viewed=viewed_versions,
+                            draft_base = select_version(call_api, version_intent, viewed=viewed_versions,
                                 choose=lambda title, labels: permission_menu(title, [s.translate(_TERMINAL_CONTROLS) for s in labels]),
                                 display=lambda text: print(text.translate(_TERMINAL_CONTROLS)))
                             if isinstance(draft_base, dict):
@@ -3316,7 +3346,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     except HTTPError as error:
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                     continue
-                if (workspace_chat and task is None and not args and len(command) <= 50
+                if (not materials and workspace_chat and task is None and not args and len(command) <= 50
                         and not command.startswith('/') and not _WEB_SCHEME.search(command)):
                     try:
                         target = call_api('/runtime/project-short-name?' + urlencode({'name': command}))
@@ -4333,8 +4363,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             print('摘要达到模型输出上限。可缩小摘要重点后重试。')
                         elif reason == 'empty_summary':
                             print('模型返回空摘要。')
-                        elif reason == 'summary_tool_calls':
-                            print('模型提出了工具调用，摘要未生效。')
                         elif reason == 'incomplete_summary':
                             print('模型未正常结束摘要，继续使用原上下文。')
                         else:
@@ -4773,40 +4801,26 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 if inbox_next_page and prompt in {'下一页', '还有吗', '还有吗？', '看看下一页'} and menu and menu[0] == task_id and menu[1] > monotonic():
                     command, args = '/inbox', ['next']
                 inbox_lookup = command == '/inbox'
-                explicit_inbox = inbox_dialogue.lookup(prompt)
-                chosen_rows = None
-                if unified_inbox and menu and not input_images and menu[0] == task_id and menu[1] > monotonic():
-                    rows, original = menu[2:]
-                    picked = inbox_dialogue.choices(prompt)
-                    if picked:
-                        positions, instruction = picked
-                        if any(not 0 <= pos < len(rows) for pos in positions):
-                            inbox_menu = menu
-                            print(f'请在 1 到 {len(rows)} 之间选一份，或说“算了”。')
-                            continue
-                        chosen_rows = [rows[pos] for pos in positions]
-                        prompt = instruction or original or '看看结果'
-                        if len(positions) > 1 and inbox_dialogue.action(prompt) in {'work', 'hold'}:
-                            prompt = '这几份一起' + prompt.removeprefix('一起')
-                    elif inbox_dialogue.followup(prompt):
-                        chosen_rows = rows
-                    elif prompt in {'取消', '算了', '不用了'}:
-                        print('已收起选择，文件仍在收件箱。')
+                intent = materials['target'].partition('.')[2] if materials else 'show'
+                selection = materials['materials'] if materials else {}
+                pending_reply = selection.get('source') == 'shown'
+                if pending_reply:
+                    if not menu:
+                        print('原清单已失效，请重新查看收件箱。')
                         continue
-                if chosen_rows:
-                    explicit_inbox = True
+                    rows = menu[2]
+                    positions = selection.get('positions', [])
+                    if any(not 1 <= pos <= len(rows) for pos in positions):
+                        print('清单里没有这个编号，请重新选择。')
+                        inbox_menu = menu
+                        continue
+                    chosen_rows = [rows[pos-1] for pos in positions] if positions else rows
                 local_references = _REFERENCE.findall(prompt)
                 input_text = inbox_input_text(_REFERENCE.sub(' ', prompt))
                 names_mentioned = has_inbox_filename(input_text)
                 receipt_date = next((match for match in _INBOX_RECEIPT_DATE.finditer(input_text) if match[1]), None)
-                explicit_inbox = explicit_inbox or receipt_date is not None
                 comparing = bool(re.search(r'对比|比较|比对|比一比|比一下|看看.{0,6}差别', input_text))
-                pending_reply = bool(chosen_rows or (task is None and just_received and inbox_question and not input_images
-                                      and inbox_dialogue.followup(prompt)))
-                can_find_inbox = not command.startswith('/') or command == '/work'
-                # A filename on its own belongs to the project when working in a task.
-                filename_lookup = task is None and names_mentioned and not _REFERENCE.search(prompt)
-                if unified_inbox and (inbox_lookup or (can_find_inbox and (explicit_inbox or pending_reply or filename_lookup))):
+                if unified_inbox and (inbox_lookup or materials):
                     next_page = inbox_lookup and args == ['next']
                     if next_page and inbox_next_page is None:
                         print('当前没有更多 Inbox 材料。')
@@ -4832,9 +4846,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     mentioned = []
                     try:
                         following = None
-                        if pending_reply and inbox_dialogue.action(prompt) == 'history':
+                        if pending_reply:
                             # 列表后的编号指向展示时的材料，处理状态则以两端共享的最新记录为准。
-                            ids = [row['id'] for row in (chosen_rows or inbox_question)]
+                            ids = [row['id'] for row in chosen_rows]
                             fresh = {}
                             remaining = set(ids)
                             while remaining:
@@ -4848,15 +4862,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 print('文件列表已变化，请说“看看收件箱”重新选择。')
                                 continue
                             items = [fresh[number] for number in ids]
-                        elif pending_reply:
-                            items = list(chosen_rows or inbox_question)
-                            if not chosen_rows:
-                                active = {row['id'] for row in call_api('/runtime/inbox')
-                                          if inbox_dialogue.pending_material(row)}
-                                if any(row['id'] not in active for row in items):
-                                    print('待处理文件已变化，请说“看看收件箱”重新选择。')
-                                    inbox_question.clear()
-                                    continue
                         elif names_mentioned and not inbox_lookup:
                             mentioned = call_api('/runtime/inbox/mentions', method='POST', body={'text': input_text, **filters})
                             items = [item for entry in mentioned for item in entry['items']]
@@ -4875,12 +4880,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                     break
                                 page = filters | {'before': batch[-1]['id']}
                     except (*_LOOKUP_ERRORS, HTTPError):
-                        if inbox_lookup or explicit_inbox or pending_reply:
-                            print_error('暂时无法查看 Inbox，原输入已保留。')
-                            draft = submitted_draft
-                            continue
-                        items = []
-                    explicit_files = bool(mentioned and (items or explicit_inbox))
+                        print_error('暂时无法查看收件箱，原输入已保留。')
+                        draft = submitted_draft
+                        continue
+                    explicit_files = bool(mentioned)
                     if explicit_files:
                         missing = [entry['name'] for entry in mentioned if not entry['items']]
                         if missing:
@@ -4890,25 +4893,19 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             else:
                                 print(f'还缺 {names}。请告诉我文件在哪，或放进 Inbox 后重试。')
                             continue
-                    if (comparing and (explicit_inbox or explicit_files) and len(mentioned or items) + len(local_references) < 2
-                            and inbox_dialogue.action(prompt) == 'work'):
+                    if comparing and len(mentioned or items) + len(local_references) < 2 and intent == 'work':
                         print('请指出要对比的两份材料。')
                         continue
-                    if not items and (inbox_lookup or explicit_inbox):
+                    if not items:
                         inbox_next_page = None
                         print('没找到符合条件的文件。可以说“看看收件箱”，或告诉我文件名、日期和来源。')
                         continue
                     if items:
-                        intent = 'show' if inbox_lookup else inbox_dialogue.action(prompt)
-                        multiple = bool(re.search(r'全部|这几份|这几个|一起|都(?:用|处理|整理|总结|分析|留|先)|合并', prompt))
-                        if comparing and len(items) == 2:
-                            multiple = True
-                        if intent == 'hold' and pending_reply and not chosen_rows:
-                            multiple = True
+                        multiple = selection.get('together', False) or len(selection.get('positions', ())) > 1
                         ambiguous = len(items) > 1 and not multiple and not explicit_files
                         if intent in {'show', 'history'} or ambiguous:
                             inbox_next_page = following or None
-                            inbox_menu = (task_id, monotonic() + 300, items, prompt if intent in {'work', 'hold'} else '')
+                            inbox_menu = (task_id, monotonic() + 300, items)
                             if ambiguous and intent in {'work', 'hold'}:
                                 print('找到几份可能的材料，你指哪一份？')
                             for index, item in enumerate(items, 1):
@@ -4971,6 +4968,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 inbox_question[:] = [item for item in inbox_question if item not in items]
                                 print('已保留原件，之后说“看看收件箱”就能找到。')
                             continue
+                        if permission_menu('确认使用这些原件？', ['取消', '继续'], details=[
+                                item['name'].translate(_TERMINAL_CONTROLS) for item in items]) != 1:
+                            continue
                         inbox_paths = tuple(item['path'] for item in items)
                         if len(inbox_paths) > 16:
                             print('请缩小材料范围，每次最多交办 16 份。')
@@ -4995,6 +4995,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                       and not inbox_paths):
                     try:
                         body = {'prompt': prompt, 'workspace_routing': True, 'client_controls': not queued_prompt}
+                        if unified_inbox and menu and not queued_prompt:
+                            body['shown_materials'] = len(menu[2])
                         if draft_base:
                             body['draft_base'] = draft_base
                         if answer_to is not None:
@@ -5016,6 +5018,17 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         }
                         if control := result.get('client_control'):
                             channel, _, action = control['target'].partition('.')
+                            if channel in {'rsi', 'draft'}:
+                                pending_control, deferred_input = control, prompt
+                                viewed_revisions, viewed_feedback = previous_revisions, previous_feedback
+                                viewed_repairs, viewed_review = previous_repairs, previous_review
+                                continue
+                            if channel == 'inbox':
+                                if not unified_inbox or queued_prompt:
+                                    print_error('当前入口无法访问收件箱。')
+                                    continue
+                                pending_control, deferred_input, inbox_menu = control, prompt, menu
+                                continue
                             if channel == 'memory' and not queued_prompt:
                                 try:
                                     params = memory_parameters(action, control.get('reference'), control.get('quote'))

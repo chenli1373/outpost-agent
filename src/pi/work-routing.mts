@@ -1,6 +1,19 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
+// Only native, non-executing proposals may skip the execution bridge.
+const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'client_control', 'inbox', 'draft_version']);
+export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
+
 export default function registerWorkRouting(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: 'compose_draft', label: '在会话中起草', exposure: 'model-only', defaultActive: true,
+    description: '仅首次起草新文稿时，提交完整正文作为回复。只在本会话保留版本，不写文件、不交办任务。已有稿件的版本操作不调用。普通问答、讨论写法或要求创建文件不调用。',
+    parameters: {type: 'object', properties: {text: {type: 'string', minLength: 1, maxLength: 100000}},
+                 additionalProperties: false, required: ['text']},
+    async execute(_id, {text}) {
+      return {content: [{type: 'text', text}], details: {action: 'draft'}, terminate: true};
+    },
+  });
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
@@ -43,7 +56,35 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       return { content: [{ type: 'text', text: '已将工作进展请求交给 Outpost 核对。' }], details: { action: 'manage_work', ...args }, terminate: true };
     },
   });
-  const controls = JSON.parse(process.env.PERSONAL_AI_CLIENT_CONTROLS ?? '{}');
+  const all = Object.entries(JSON.parse(process.env.PERSONAL_AI_CLIENT_CONTROLS ?? '{}'));
+  const inbox = Object.fromEntries(all.filter(([key]) => key.startsWith('inbox.')));
+  const versions = all.filter(([key]) => key.startsWith('draft.')).map(([key]) => key.slice(6));
+  const controls = Object.fromEntries(all.filter(([key]) => !key.startsWith('inbox.') && !key.startsWith('draft.')));
+  if (versions.length) pi.registerTool({
+    name: 'draft_version', label: '使用已有稿件', exposure: 'model-only', defaultActive: true,
+    description: '用户指定已有稿件时按最终目的选择：revise 从指定版本改写，view 只看原文，save 另存，others 列出其他稿件。改写无需先查看，本机会读取选定底稿。',
+    parameters: {type: 'object', additionalProperties: false, required: ['operation'], properties: {
+      operation: {type: 'string', enum: versions},
+      quote: {type: 'string', minLength: 1, maxLength: 64, description: '除 others 外必填，只逐字引用本轮版本称呼，如“初稿”。'},
+    }},
+    async execute(_id, {operation, quote}) {
+      return {content: [{type: 'text', text: '已交给本机核对稿件。'}],
+              details: {action: 'client_control', target: 'draft.' + operation, quote}, terminate: true};
+    },
+  });
+  if (Object.keys(inbox).length) pi.registerTool({
+    name: 'inbox', label: '收件箱材料', exposure: 'model-only', defaultActive: true,
+    description: '用户明确要求查找、选择、留存或处理收件箱材料时使用。仅提案，不执行。说明、否定和讨论不调用。' + JSON.stringify(inbox),
+    parameters: {type: 'object', additionalProperties: false, required: ['target', 'source'], properties: {
+      target: {type: 'string', enum: Object.keys(inbox)},
+      source: {type: 'string', enum: ['search', 'shown'], description: 'search 按本轮原文查找；shown 引用刚展示的清单或附件。'},
+      positions: {type: 'array', maxItems: 16, uniqueItems: true, items: {type: 'integer', minimum: 1, maximum: 100}, description: '仅 shown：按指定顺序填写清单序号，从 1 开始，不猜编号。'},
+      together: {type: 'boolean', description: '用户明确选择多份材料一起操作时为真。'},
+    }},
+    async execute(_id, {target, ...materials}) {
+      return {content: [{type: 'text', text: '已交给本机核对材料。'}], details: {action: 'client_control', target, materials}, terminate: true};
+    },
+  });
   if (Object.keys(controls).length) pi.registerTool({
     name: 'client_control', label: '本机控制', exposure: 'model-only', defaultActive: true,
     description: '仅当用户明确请求以下本机操作时选择。仅返回提案，不执行、不代表授权。说明、否定和讨论不调用。' + JSON.stringify(controls),

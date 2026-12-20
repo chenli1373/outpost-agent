@@ -20,6 +20,40 @@ WECHAT_ACTIONS = {
 
 CLIENT_CONTROLS = {f'wechat.{key}': value for key, value in WECHAT_ACTIONS.items()}
 
+INBOX_CONTROLS = {
+    'inbox.show': '查找或列出收件箱原件，不处理；讨论收件箱功能不是查找文件',
+    'inbox.history': '核对收件箱材料的处理历史或结果，不重新执行',
+    'inbox.hold': '只留存已收到的材料，收起提醒，不上传',
+    'inbox.work': '使用收件箱原件处理本轮请求，仍须核对材料和权限',
+}
+CLIENT_CONTROLS.update(INBOX_CONTROLS)
+CLIENT_CONTROLS.update({
+    'draft.view': '查看已有稿件某版正文，quote 逐字引用版本如“第一版”',
+    'draft.save': '请求另存已存在的稿件，quote 逐字引用版本',
+    'draft.revise': '以指定版本为底稿修改，quote 逐字引用版本，不直接重写',
+    'draft.others': '查看其余两份稿件，不附带参数',
+})
+
+# 进度查询与修订操作分开授权。微信不能查看全局记录或修改修订。
+RSI_READ = {
+    'all': '自我优化进度和近期学到的改进', 'pending': '等我确认的改进',
+    'task': '本次任务的技能改进进度', 'version': '当前改进是否已生效',
+    'week': '本周重复反馈', 'previous_week': '上周重复反馈', 'recent_week': '近七天重复反馈',
+    'quality': '审核质量统计', 'recent_quality': '近七天审核质量',
+    'experience': '当前项目积累的经验', 'active_experience': '已生效的项目改进',
+    'approvals': '只读查看本机审批原因和记录，不代表批准',
+}
+RSI_CHANGE = {
+    'plan': '仅制定技能修订验证计划', 'generate': '按已保存的计划生成修订方案',
+    'verify': '验证技能修订建议', 'resume': '继续中断的修订', 'stop': '停止技能修订',
+    'rollback': '回退已应用的技能改进', 'blind': '申请正式盲评', 'score': '核对盲评结果或打分',
+    'sample': '比较新旧样稿', 'outputs': '查看新旧样稿原文', 'checks': '核对保存验收要求',
+    'combine': '合并修订方案', 'time': '尝试更快的修订方案', 'tokens': '尝试更省用量的修订方案',
+    'policy': '查询改进策略', 'record': '只记录建议', 'ask': '改动前确认', 'auto': '申请格式调整自动生效',
+}
+CLIENT_CONTROLS.update({f'rsi.{key}': value for key, value in (RSI_READ | RSI_CHANGE).items()})
+WECHAT_READ = ('rsi.all', 'rsi.pending', 'rsi.task', 'rsi.version')
+
 # 总会话里的资料与话题不是 Runtime 任务。模型只能提议，不能自行切换、引用或修改。
 CONVERSATION_ACTIONS = {
     'new': '新建空白总会话', 'current': '在新会话中接续当前工作', 'previous': '接续上一个会话',
@@ -78,6 +112,13 @@ def validate_control(target, reference, quote):
     if target not in CLIENT_CONTROLS:
         raise ValueError('未开放的本机操作')
     group, _, action = target.partition('.')
+    if group == 'draft':
+        from .work_versions import valid_version
+        if reference or (quote is not None if action == 'others' else not valid_version(quote)):
+            raise ValueError('请明确要查看或改写的版本')
+        return
+    if group == 'rsi' and action in RSI_CHANGE and not quote:
+        return
     if group == 'memory':
         memory_parameters(action, reference, quote)
         return

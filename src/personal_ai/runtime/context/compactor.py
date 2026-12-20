@@ -166,7 +166,7 @@ def skill_result_version(message):
     return identity['version'] if identity is not None else None
 
 
-def project_skill_repetitions(messages, fixed_messages=(), *, batch_calls=()):
+def project_skill_repetitions(messages, fixed_messages=()):
     seen = set()
     projected = messages
     for index, message in enumerate(messages):
@@ -180,7 +180,7 @@ def project_skill_repetitions(messages, fixed_messages=(), *, batch_calls=()):
             continue
         key = (skill['version'], invocation, offset, page)
         if key in seen:
-            if message in fixed_messages or message.tool_call_id in batch_calls:
+            if message in fixed_messages:
                 continue
             note = header + '\n[相同正文页已在当前上下文中]'
             content = json.dumps(result | {'summary': note}, ensure_ascii=False, separators=(',', ':'))
@@ -282,22 +282,21 @@ def retained_skill_results(messages, max_chars, max_bytes, *, tail_identity=None
 
 
 def compact_messages(messages, max_chars, *, tool_result_chars=TOOL_RESULT_DEFAULT_LIMIT, max_bytes=None,
-                     deduplicate_skills=False, batch_calls=(), fixed_messages=()):
+                     deduplicate_skills=False, fixed_messages=()):
     """Keep the explicit character limit and the model byte estimate independent."""
     fixed_messages = frozenset(fixed_messages)
     if deduplicate_skills:
-        # A batch observer can add context and cause its historical source page to be removed.
-        view = project_skill_repetitions(messages, fixed_messages, batch_calls=batch_calls)
+        view = project_skill_repetitions(messages, fixed_messages)
         if (view is not messages and sum(len(item.content) for item in view) <= max_chars
                 and (max_bytes is None or sum(len(item.content.encode()) for item in view) <= max_bytes)):
             return view, None
     projected, detail = _compact_messages(messages, max_chars, tool_result_chars=tool_result_chars,
-                                          batch_calls=batch_calls, fixed_messages=fixed_messages)
+                                          fixed_messages=fixed_messages)
     if max_bytes is not None and sum(len(item.content.encode('utf-8')) for item in projected) > max_bytes:
         projected, byte_detail = _compact_messages(
             projected, max_bytes, tool_result_chars=tool_result_chars, byte_budget=True,
             excerpt_char_limit=max_chars,
-            batch_calls=batch_calls, fixed_messages=fixed_messages,
+            fixed_messages=fixed_messages,
         )
         detail = dict(detail or {})
         for key, value in (byte_detail or {}).items():
@@ -313,7 +312,7 @@ def compact_messages(messages, max_chars, *, tool_result_chars=TOOL_RESULT_DEFAU
 
 
 def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=False, excerpt_char_limit=None,
-                      batch_calls=(), fixed_messages=()):
+                      fixed_messages=()):
     """Build a bounded model view without changing the stored transcript."""
     measure = (lambda text: len(text.encode('utf-8'))) if byte_budget else len
     unit = 'bytes' if byte_budget else 'chars'
@@ -323,11 +322,6 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
     # Every user turn can contain a correction or constraint; excerpts cannot replace its role.
     kept = {i for i, message in enumerate(messages)
             if message.role in {'system', 'confirmation', 'user'} or message in fixed_messages}
-    batch = {i for i, message in enumerate(messages) if message.role == 'tool' and message.tool_call_id in batch_calls}
-    batch_limit = 0
-    if batch:
-        room = max_chars - sum(measure(messages[i].content) for i in kept)
-        batch_limit = room // len(batch)
     tail = len(messages) - 1
 
     def preview_tool(message, limit):
@@ -338,13 +332,7 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
 
     projected = list(messages)
     tool_previews = {}
-    for i in batch:
-        message = messages[i]
-        if message not in fixed_messages and measure(message.content) > batch_limit:
-            tool_previews[i] = preview_tool(message, max(0, batch_limit))
-    kept.update(batch)
-    room = max_chars - sum(measure(tool_previews[i][0] if i in tool_previews else messages[i].content)
-                           for i in kept)
+    room = max_chars - sum(measure(messages[i].content) for i in kept)
     if tail not in kept:
         tail_size = measure(messages[tail].content)
         if messages[tail].role == 'tool' and tail_size > room:
@@ -355,11 +343,6 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
         room -= tail_size
     kept.add(tail)
     fixed_results = {message.tool_call_id: message for message in fixed_messages if message.role == 'tool'}
-    for i in batch:
-        message = messages[i]
-        if i in tool_previews:
-            message = Message(message.role, tool_previews[i][0], message.name, message.tool_call_id)
-        fixed_results[message.tool_call_id] = message
     attachments = retained_skill_results(messages[:-1], room, room if byte_budget else room * 4,
                                          tail_identity=_skill_result_identity(messages[tail]), fixed_results=fixed_results)
     discarded = set()
@@ -374,7 +357,7 @@ def _compact_messages(messages, max_chars, *, tool_result_chars, byte_budget=Fal
             pass
         elif i in tool_previews:
             content, changed = tool_previews[i]
-        elif i in batch or i == tail:
+        elif i == tail:
             pass
         elif i in attachments:
             content = attachments[i].content
