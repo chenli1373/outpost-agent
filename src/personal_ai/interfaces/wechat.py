@@ -752,10 +752,12 @@ class WeChatConnector:
         if command_text in {'/new', '新建会话', '新建一个会话', '新开会话', '开启新会话', '创建新会话', '开一个新会话'}:
             return 'new', None
         if command_text in {'回到日常聊天', '回到日常对话'}:
-            return 'daily', None
+            # 旧命令保留为兼容别名，但统一回到主会话，不再暴露日常聊天空间。
+            return 'main', None
         if command_text in {'回到主会话', '回主会话', '返回主会话', '回到总会话', '回总会话', '切回总会话', '请帮我切换到总会话', '帮我切换到总会话'}:
             return 'main', None
         if command_text in {'打开工作会话', '打开任务会话', '打开微信任务会话', '进入工作总会话', '进入工作区'}:
+            # 旧命令只作为定位主会话的兼容别名，工作不是第三个聊天空间。
             return 'task_main', None
         match = re.fullmatch(r'(?:切换到|切到|打开|进入)(?:微信)?(?:会话)?(.+)', command_text)
         if match:
@@ -921,7 +923,7 @@ class WeChatConnector:
                        '• 试用原生工具进度 / 恢复文字工具进度\n'
                        '• 把简报 #编号 全文发给我')
             if item['selection'].startswith('daily:'):
-                message += '\n• 打开微信任务会话（交办任务、问图或处理文档）'
+                message += '\n• 直接在主会话交办任务、问图或处理文档；需要时再查看工作进展'
             if self.documents is not None:
                 message += '\n• 看看收件箱 / 昨天电脑上放的文件 / 第二个，总结一下'
                 message += '\n• 读文档「报告.pdf」：请总结结论（上传前在电脑确认）'
@@ -955,11 +957,8 @@ class WeChatConnector:
         document = re.fullmatch(r'(?:读|分析)(?:文档|文件)(?:\s*[（(](图文|纯文字)[）)])?'
                                 r'\s*[「『]([^」』]+)[」』]\s*[：:]\s*(\S.*)', text, re.DOTALL)
         if self.documents is not None and item['selection'] != 'proactive' and document:
-            if item['selection'].startswith('daily:'):
-                db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
-                           ('处理文档请先说「打开微信任务会话」，然后发送文档问题。', item['id']))
-            else:
-                self._request_document(db, item, *document.groups())
+            # 日常会话是旧数据命名下的主会话兼容路径，同样允许直接处理文档。
+            self._request_document(db, item, *document.groups())
             return True
         if command in {'开启微信语音识别', '关闭微信语音识别'}:
             enabled = command.startswith('开启')
@@ -1066,8 +1065,8 @@ class WeChatConnector:
             result = self._select_session(db, item['generation'], matches[0])
             if action == 'daily':
                 result = '已回到电脑共享主会话，后台工作会继续。'
-            elif action == 'task_main' and '工作' in command:
-                result = '已进入工作进展。可以直接交代新工作，或说“查看工作进度”。'
+            elif action == 'task_main':
+                result = '已回到主会话。你可以直接聊天、查询或交代工作；工作进展只作为辅助查看。'
             if matches[0]['selection'] == 'proactive' and self.proactive_latest is not None:
                 latest = self.proactive_latest()
                 if latest:
