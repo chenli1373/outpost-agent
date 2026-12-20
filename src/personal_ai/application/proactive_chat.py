@@ -98,6 +98,11 @@ async def run_foreground_agent(*, runtime_service, runner, prompt, history, exec
         result = await loop.run(task_id, session_id, prompt)
         if result.status != 'completed' or not result.text:
             raise StateConflict(f'前台工具回合未完成：{result.reason or result.status}')
+        if on_event is not None:
+            for event in runtime.events(task_id):
+                detail = event.get('detail') if isinstance(event, dict) else None
+                if isinstance(detail, dict) and event.get('type', '').startswith('tool_'):
+                    on_event({'type': event['type'], **detail})
         return result.text
     finally:
         if adapter is not None:
