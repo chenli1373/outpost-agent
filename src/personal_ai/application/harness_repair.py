@@ -1,4 +1,6 @@
 """Isolated replay for repair proposals targeting the review response format."""
+from .agent_execution import execute_agent
+
 
 import asyncio
 from hashlib import sha256
@@ -22,7 +24,7 @@ from .repair_service import SKILL_REPAIR_MAX_ROUNDS
 from ..rsi.diagnosis import RevisionLoop
 from ..rsi.experiments import composition_outcome, probe
 from ..rsi.review import review_decision
-from ..adapters.pi.runner import WorkerError, measured_call
+from ..adapters.pi.runner import WorkerError
 from ..domain.calls import NON_PATCHABLE_RUNTIME_REASONS, is_non_patchable_runtime_reason
 from ..agents.reviewer import Review, ReviewFormat, can_unwrap_json_fence, review_prompt, review_response_schema
 from ..agents.review_evidence import evidence_documents, evidence_diagnostics
@@ -811,7 +813,7 @@ async def run_queued_review_repair(store, runner, queued, *, model, workflows,
             raise WorkerError('自动模型调用额度已用完', reason='automatic_call_limit')
 
     async def run(repair_id, attempt, stage, prompt):
-        return await measured_call(store, runner, prompt, kind='repair', owner=repair_id,
+        return await execute_agent(store, runner, prompt, kind='repair', owner=repair_id,
                                    attempt=attempt, model=model, stage=stage, authorize=reserve_dispatch)
 
     try:

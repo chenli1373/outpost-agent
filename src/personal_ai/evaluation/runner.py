@@ -13,7 +13,8 @@ from ..agents.experience import SkillPatchError, _validate_skill_text
 from ..agents.executor import SKILL_INVOCATION_SEPARATOR, execution_prompt, runtime_skill_prompt
 from ..agents.reviewer import REVISION_CHECK, Review, ReviewFormat, assess_artifact
 from ..adapters.pi.model import runtime_prompt
-from ..adapters.pi.runner import WorkerError, measured_call
+from ..adapters.pi.runner import WorkerError
+from ..application.agent_execution import execute_agent
 from ..domain.session import Message
 from ..observability.diagnostics import evaluation_diagnostic
 from ..persistence.database import StateConflict, comparable_packet, holdout_material_key
@@ -840,7 +841,7 @@ class Evaluations:
                         db.execute('''UPDATE evaluation_package_calls SET response=?,replay_state=?
                             WHERE origin=? AND case_number=? AND arm=? AND stage=? AND ordinal=?''',
                                    (text, replay_state, *slot))
-                return await measured_call(self.store, active_runner, prompt, kind='evaluation', owner=evaluation_id,
+                return await execute_agent(self.store, active_runner, prompt, kind='evaluation', owner=evaluation_id,
                                            attempt=index + 1, arm=label, model=active_model,
                                            stage=f'Preflight {stage}' if is_preflight else stage,
                                            authorize=lambda: (authorize_call or check_context)(case, provenance),

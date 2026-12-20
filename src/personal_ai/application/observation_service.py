@@ -1,4 +1,6 @@
 """Runtime 任务分类、产物独立审查与观察证据登记。"""
+from .agent_execution import execute_agent
+
 
 import json
 from hashlib import sha256
@@ -6,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ValidationError
 
-from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
+from ..adapters.pi.runner import PiRunner, WorkerError
 from ..agents.reviewer import FileReview, fenced_json, review_prompt
 from ..agents.review_evidence import evidence_diagnostics, evidence_documents
 from ..persistence.database import StateConflict
@@ -88,7 +90,7 @@ async def review_runtime_artifact(store, runtime, runner, task_id, artifact_id, 
         if read_results and runtime.observation_read_results(task_id, artifact_id, scope, read_result_ids) != read_results:
             raise StateConflict('审查期间读取证据已变化')
 
-    raw = await measured_call(store, runner, prompt, kind='runtime_observation_review', owner=artifact_id,
+    raw = await execute_agent(store, runner, prompt, kind='runtime_observation_review', owner=artifact_id,
                               attempt=1, model=model, stage='Review', authorize=authorize_review)
     try:
         review = behavior.parse(raw, documents=documents, paired_findings=documents is not None)
@@ -172,7 +174,7 @@ async def review_runtime_file(store, runtime, runner, task_id, artifact_id, scop
 
     kind = 'runtime_file_review_comparison' if compare_saved else 'runtime_file_review'
     prompt_digest = sha256(prompt.encode()).hexdigest()
-    raw = await measured_call(store, runner, prompt, kind=kind, owner=artifact_id,
+    raw = await execute_agent(store, runner, prompt, kind=kind, owner=artifact_id,
                               attempt=1, model=model, stage='Review', authorize=authorize,
                               authorize_in_transaction=reserve_comparison if compare_saved else None)
     try:
@@ -252,7 +254,7 @@ async def propose_runtime_classification(store, runtime, runner, task_id, scope,
         if retry_guard:
             retry_guard(db)
 
-    raw = await measured_call(store, runner, prompt, kind='runtime_classification', owner=task_id,
+    raw = await execute_agent(store, runner, prompt, kind='runtime_classification', owner=task_id,
                               attempt=1, model=model, stage='Classification', authorize=lambda: None,
                               authorize_in_transaction=authorize_dispatch, automatic=automatic)
     # 先核对授权，已撤回的结果不再解析。写入时还会在事务内复核。

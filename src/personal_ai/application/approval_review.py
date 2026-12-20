@@ -1,4 +1,6 @@
 """独立审查联网、项目局部编辑和断网单测。授权只属于本次电脑端交办，不写入任务能力。"""
+from .agent_execution import execute_agent
+
 
 import asyncio
 from dataclasses import dataclass, field
@@ -10,7 +12,6 @@ from time import monotonic
 from urllib.parse import urlsplit
 from unicodedata import normalize
 
-from ..adapters.pi.runner import measured_call
 from ..policy.approval_flow import decision
 from ..policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE
 from ..runtime.context import runtime_context_bytes
@@ -314,7 +315,7 @@ class ApprovalReviewer:
                         return None
             self.remaining -= 1
             async with asyncio.timeout(self.timeout):
-                text = await measured_call(
+                text = await execute_agent(
                     self.runtime.store, runner, prompt, kind='approval_review', owner=task_id,
                     attempt=session, model=model, stage=tool, authorize=authorize,
                     dispatch_budget=(session, 'runtime_session', limit if limit is not None else 2**31), authorize_in_transaction=reserve)

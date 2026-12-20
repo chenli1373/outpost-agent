@@ -1,4 +1,6 @@
 """Coordinate low-risk Skill validation, recovery, and project publication."""
+from .agent_execution import execute_agent
+
 
 import asyncio
 from difflib import unified_diff
@@ -9,7 +11,7 @@ import logging
 from pydantic import ValidationError
 
 from ..rsi.diagnosis import decision
-from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
+from ..adapters.pi.runner import PiRunner, WorkerError
 from ..agents.experience import (
     SkillClarificationRequired,
     SkillConsistencyConflict,
@@ -93,7 +95,7 @@ async def run_skill_revision(store, auto_revisions, skills, job, *, resolve_runn
         def save_cancelled(db):
             auto_revisions.save(job, checkpoint, status='waiting', diagnostic='service_interrupted', db=db)
 
-        text = await measured_call(store, selected_runner, prompt, kind='skill_auto_revision', owner=job['id'],
+        text = await execute_agent(store, selected_runner, prompt, kind='skill_auto_revision', owner=job['id'],
                                    attempt=1 + checkpoint.get('repairs', 0), model=identity, stage=stage,
                                    authorize=check_model_selection, authorize_in_transaction=authorize,
                                    automatic=True, save_result=save_result,

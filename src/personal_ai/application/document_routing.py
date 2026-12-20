@@ -1,10 +1,11 @@
 """只使用任务描述与格式选择工具，材料和执行权限由原审批流程决定。"""
+from .agent_execution import execute_agent
+
 import asyncio
 import json
 from pathlib import Path
 import re
 
-from ..adapters.pi.runner import measured_call
 from ..persistence.database import StateConflict
 
 FORMATS = {'.pdf', '.docx', '.pptx', '.xlsx'}
@@ -62,7 +63,7 @@ async def classify(connector, row):
                 raise StateConflict('开发额度不足')
 
     async with asyncio.timeout(20):
-        verdict = await measured_call(connector.store, runner, prompt, kind='document_route', owner=row['input_id'],
+        verdict = await execute_agent(connector.store, runner, prompt, kind='document_route', owner=row['input_id'],
                                       attempt=1, model=model, stage='文件处理方式', authorize=lambda: None,
                                       authorize_in_transaction=check,
                                       dispatch_budget=(session, 'runtime_session', limit or 2**31) if session else None)

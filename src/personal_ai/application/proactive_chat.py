@@ -1,4 +1,6 @@
 """主会话回复、交办建议与受限的主动聊天。"""
+from .agent_execution import execute_agent
+
 
 import asyncio
 import base64
@@ -11,7 +13,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from sqlite3 import OperationalError
 
-from ..adapters.pi.runner import PiRunner, WorkerError, measured_call
+from ..adapters.pi.runner import PiRunner, WorkerError
 from ..adapters.pi.model import PiModelAdapter
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
@@ -341,7 +343,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 on_event=on_pi_event, gateway=network_gateway,
             )
         else:
-            text = await measured_call(records.store, runner, prompt, kind='main_conversation', owner=generation,
+            text = await execute_agent(records.store, runner, prompt, kind='main_conversation', owner=generation,
                                        attempt=1, model=model, stage='AgentLoop', authorize=authorize,
                                        on_event=on_pi_event, automatic=source == 'proactive',
                                        delegation_routes=delegation_routes,

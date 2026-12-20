@@ -1,6 +1,7 @@
+from .agent_execution import execute_agent
 import asyncio
 
-from ..adapters.pi.runner import WorkerError, measured_call
+from ..adapters.pi.runner import WorkerError
 from ..agents.experience import (
     SelfRepairFailed, SkillClarificationRequired, SkillEvidenceInsufficient, draft_skill_with_repair, review_skill_revision,
 )
@@ -28,7 +29,7 @@ async def propose_skill_with_repair(skills, scope, parent, evidence, memory_ids,
     attempt = 1
 
     async def run(prompt, stage='Skill candidate'):
-        return await measured_call(store, runner, prompt, kind='repair', owner=repair_id,
+        return await execute_agent(store, runner, prompt, kind='repair', owner=repair_id,
                                    attempt=attempt, model=model_id, stage=stage, authorize=authorize)
 
     async def record_attempt(record):

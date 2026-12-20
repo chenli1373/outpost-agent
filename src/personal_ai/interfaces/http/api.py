@@ -1,3 +1,4 @@
+from ...application.agent_execution import execute_agent
 import asyncio
 from copy import copy
 from contextlib import asynccontextmanager, suppress
@@ -98,7 +99,7 @@ from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
 from ...adapters.pi.balance import balance_route, query_balance
-from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, authorized_call, measured_call
+from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError
 from ...workflows import Workflow
 from ...workflows.research import SPEC as RESEARCH_WORKFLOW
 from ...workflows.weekly import SPEC as WEEKLY_WORKFLOW
@@ -1570,7 +1571,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             async def authorized_runner(prompt, provenance, stage):
                 nonlocal retry_checkpoint, budget_checkpoint
                 try:
-                    response = await measured_call(store, runner, prompt, kind='ticket', owner=ticket['id'],
+                    response = await execute_agent(store, runner, prompt, kind='ticket', owner=ticket['id'],
                                                attempt=ticket['attempts'], model=model_id, stage=stage,
                                                authorize=lambda: authorize(provenance),
                                                dispatch_budget=(ticket['id'], 'draft', 4) if bounded else None,
@@ -1697,7 +1698,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selected, identity, stage_budget = review_model if stage == 'Skill consistency review' else candidate_model
             if stage_budget is not None and not stage_budget.fits(prompt):
                 raise ContextLimit(stage)
-            return await measured_call(store, selected, prompt, kind='observation_extraction', owner=batch_id,
+            return await execute_agent(store, selected, prompt, kind='observation_extraction', owner=batch_id,
                                        attempt=attempt, model=identity, stage=stage, authorize=authorize_dispatch,
                                        automatic=True)
 
@@ -4080,7 +4081,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 store.check_runtime_repair_origin(current['trigger'])
 
             async def run(attempt, prompt):
-                return await measured_call(store, runner, prompt, kind='repair', owner=repair_id,
+                return await execute_agent(store, runner, prompt, kind='repair', owner=repair_id,
                                            attempt=attempt, model=model, stage='Harness proposal',
                                            authorize=authorize)
 
@@ -4865,7 +4866,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                   f'用户变更要求：{request.change}')
         try:
             async with auxiliary:
-                proposed = PersonaChange.model_validate_json(await authorized_call(runner, prompt, lambda: None))
+                proposed = PersonaChange.model_validate_json(await execute_agent(
+                    store, runner, prompt, kind='persona_proposal', owner='global', attempt=1,
+                    model=model_id, stage='人格提案', authorize=lambda: None))
         except (WorkerError, ValidationError, ValueError) as error:
             raise HTTPException(502, '人格提案生成失败，请检查模型输出') from error
         profile = PersonaStore.dump(proposed.profile)
@@ -6842,10 +6845,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if store.authorization_epoch(inbox, model_id) != epoch:
                 raise StateConflict('Inbox authorization was withdrawn')
 
+        learning_attempt = 0
+
         async def authorized_runner(prompt):
-            result = await authorized_call(runner, prompt, authorize)
-            authorize()
-            return result
+            nonlocal learning_attempt
+            learning_attempt += 1
+            return await execute_agent(
+                store, runner, prompt, kind='ticket_learning', owner=str(ticket_id),
+                attempt=learning_attempt, model=model_id, stage='反馈学习', authorize=authorize,
+            )
 
         try:
             async with auxiliary:
@@ -7528,7 +7536,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('Inbox authorization was withdrawn')
 
         async def run(repair_id, attempt, stage, prompt):
-            return await measured_call(store, runner, prompt, kind='repair', owner=repair_id,
+            return await execute_agent(store, runner, prompt, kind='repair', owner=repair_id,
                                        attempt=attempt, model=model_id, stage=stage, authorize=authorize)
 
         try:

@@ -1,10 +1,12 @@
 """个人包候选的计量生成与已完成回包恢复；不执行发布。"""
+from .agent_execution import execute_agent
+
 
 import asyncio
 from hashlib import sha256
 import json
 
-from ..adapters.pi.runner import WorkerError, measured_call
+from ..adapters.pi.runner import WorkerError
 from ..agents.experience import SkillPatchError, SkillEvidenceInsufficient
 from ..agents.reviewer import fenced_json
 from ..agents.skill_package import draft_package
@@ -109,7 +111,7 @@ async def _package_call(candidates, number, prompt, *, stage, attempt, runner, m
         db.execute('''UPDATE skill_package_candidate_calls SET response=?
             WHERE candidate=? AND stage=? AND attempt=?''', (text, number, stage, attempt))
 
-    return await measured_call(store, runner, prompt, kind='skill_package_revision', owner=number,
+    return await execute_agent(store, runner, prompt, kind='skill_package_revision', owner=number,
         attempt=attempt, model=model_id, stage='Skill package ' + stage,
         authorize=before_dispatch or (lambda: None),
         authorize_in_transaction=dispatch, automatic=True,
