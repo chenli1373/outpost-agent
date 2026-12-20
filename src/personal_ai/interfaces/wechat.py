@@ -799,11 +799,13 @@ class WeChatConnector:
         text = normalize('NFKC', text).strip()
         text = text.rstrip('。？！?！!')
         command_text = text.replace(' ', '').replace('\u3000', '')
-        if command_text in {'/sessions', '有哪些会话', '查看会话', '查看会话列表', '微信有哪些会话'}:
+        if command_text in {'/sessions', '有哪些会话', '查看会话', '查看会话列表', '微信有哪些会话', '微信上有哪些可用会话'}:
             return 'list', None
         if command_text in {'/new', '新建会话', '新建一个会话', '新开会话', '开启新会话', '创建新会话', '开一个新会话'}:
             return 'new', None
-        if command_text in {'回到主会话', '回主会话', '返回主会话', '回到总会话', '回总会话', '切回总会话', '回到日常聊天', '回到日常对话'}:
+        if command_text in {'回到日常聊天', '回到日常对话'}:
+            return 'daily', None
+        if command_text in {'回到主会话', '回主会话', '返回主会话', '回到总会话', '回总会话', '切回总会话', '请帮我切换到总会话', '帮我切换到总会话'}:
             return 'main', None
         if command_text in {'打开工作会话', '打开任务会话', '打开微信任务会话', '进入工作总会话', '进入工作区'}:
             return 'task_main', None
@@ -1191,7 +1193,7 @@ class WeChatConnector:
         if len(matches) == 1:
             result = self._select_session(db, item['generation'], matches[0])
             if action == 'daily':
-                result = '已回到主会话，后台工作会继续。'
+                result = '已回到电脑共享主会话，后台工作会继续。'
             elif action == 'task_main' and '工作' in command:
                 result = '已进入工作进展。可以直接交代新工作，或说“查看工作进度”。'
             if matches[0]['selection'] == 'proactive' and self.proactive_latest is not None:

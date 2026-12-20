@@ -169,6 +169,29 @@ async def classify_unified(records, runner, text: str, *, model: str, owner: int
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型判断暂不可用',), source='model_error')
 
 
+def parse_reply_envelope(answer: str):
+    """Parse the one-call main-chat envelope: reply plus the same intent schema."""
+    raw = answer.strip().removeprefix('```json').removesuffix('```').strip()
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None, answer
+    if not isinstance(value, dict) or not isinstance(value.get('reply'), str) or not value['reply'].strip():
+        return None, answer
+    intent_value = value.get('intent')
+    if not isinstance(intent_value, dict):
+        return None, value['reply'].strip()
+    intent = parse_response(json.dumps(intent_value, ensure_ascii=False), allowed=UNIFIED_ACTIONS)
+    return intent, value['reply'].strip()
+
+
+def main_reply_instruction():
+    return ('只输出严格 JSON：{"reply":"中文回复","intent":{"domain":"conversation|work|channel|media",'
+            '"action":"...","target":null,"speech_act":"...","confidence":"high|medium|low",'
+            '"needs_confirmation":false,"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天用 '
+            'conversation/continue；持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。')
+
+
 def topic_instruction(text):
     # Proactive replies use the same structured protocol as main-conversation
     # turns, with the reply text carried in the same model response.

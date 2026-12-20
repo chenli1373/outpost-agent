@@ -5512,8 +5512,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 所有主会话用同一个无执行权限的提议工具。只有支持后续授权的客户端
             # 接收原始提议；其余入口落为可核对草稿，绝不把工具结果当成执行授权。
             routing_enabled = not is_proactive and launch_directory is not None
-            work_routes = [] if routing_enabled else None
-            hints = {'draft_route': not request.workspace_routing or wechat_generation is not None, 'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
+            # 自然语言归属只由主模型 envelope 决定；不再向模型暴露旧的
+            # route_work 工具，避免入口各自形成第二套意图识别。
+            work_routes = None
+            hints = {'draft_route': True, 'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
             if is_proactive and wechat_generation is not None:
                 hints['main_destination'] = proactive.wechat_main(wechat_generation, create=True)
             if (managed_runtime and not is_proactive and wechat_generation is None
