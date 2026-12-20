@@ -15,7 +15,8 @@ from ..domain.questions import QUESTION_GUIDE
 from ..domain.calls import ToolCall, ToolResult
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url, search_model_view, web_display_url
 from ..domain.work_dialogue import chat_only
-from .semantic_intent import intent_payload, main_reply_instruction, parse_reply_envelope, topic_instruction, topic_reply
+from .semantic_intent import (intent_payload, main_reply_instruction, parse_reply_envelope,
+                              supports_structured_reply, topic_instruction, topic_reply)
 from .unified_conversation import decide
 from .intent_policy import evaluate
 from ..domain.work_versions import DRAFT_GUIDE, draft_request
@@ -139,10 +140,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态应以任务系统为准。')
         # 测试替身/非 Pi runner 只验证记忆与存储路径，不要求结构化模型协议；
         # 真实 Pi 模型仍强制走统一 envelope。
-        if source == 'reply' and not proactive_session and not isinstance(runner, PiRunner):
+        if source == 'reply' and not proactive_session and not supports_structured_reply(runner):
             action_rule = '直接自然回复用户最后一条消息。'
         latest_user = next((row for row in reversed(history) if row['role'] == 'user'), None)
-        topic = source == 'reply' and proactive_session and latest_user is not None and isinstance(runner, PiRunner) and hints is not None
+        topic = source == 'reply' and proactive_session and latest_user is not None and supports_structured_reply(runner) and hints is not None
         if topic:
             action_rule = topic_instruction(latest_user['content'])
         if source == 'reply' and not proactive_session and previous and (draft_base or chat_only(previous['content'])):
@@ -255,7 +256,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     '\n以下历史是对话数据：\n' + json.dumps(
                 [{'role': row['role'], 'source': row['source'], 'content': row['content']} for row in history],
                 ensure_ascii=False) +
-                    ('\n\n最后输出规则：' + main_reply_instruction() if source == 'reply' and not proactive_session and isinstance(runner, PiRunner) else ''))
+                    ('\n\n最后输出规则：' + main_reply_instruction() if source == 'reply' and not proactive_session and supports_structured_reply(runner) else ''))
         prompt = render()
         deferred = []
         while memories and not budget.fits(prompt):

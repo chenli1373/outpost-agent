@@ -20,6 +20,23 @@ from ..persistence.database import StateConflict
 logger = logging.getLogger(__name__)
 
 
+def supports_structured_reply(runner) -> bool:
+    """Use an adapter capability, not a concrete runner class, for the envelope.
+
+    Adapters that cannot guarantee the JSON envelope may still return ordinary
+    text, but their output is never allowed to create work or side effects.
+    """
+    capabilities = getattr(runner, 'capabilities', None)
+    if isinstance(capabilities, dict):
+        return bool(capabilities.get('structured_reply'))
+    if capabilities is not None:
+        try:
+            return 'structured_reply' in capabilities
+        except TypeError:
+            pass
+    return bool(getattr(runner, 'supports_structured_reply', False))
+
+
 @dataclass(frozen=True)
 class SemanticIntent:
     domain: str
@@ -66,12 +83,18 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型未返回有效 JSON',), source='model_invalid')
     if not isinstance(value, dict):
         return SemanticIntent('unknown', 'ambiguous', confidence='low', uncertainties=('模型返回格式无效',), source='model_invalid')
-    domain = str(value.get('domain') or 'unknown')
-    action = str(value.get('action') or 'ambiguous')
+    domain = str(value.get('domain') or 'unknown').lower()
+    action = str(value.get('action') or 'ambiguous').lower()
+    domain_aliases = {'task': 'work', 'project': 'work', 'job': 'work', 'chat': 'conversation'}
+    domain = domain_aliases.get(domain, domain)
     aliases = {
-        'create_work_draft': 'create', 'create_task': 'create', 'start': 'create',
+        'create_work_draft': 'create', 'create_work': 'create', 'create_task': 'create', 'start': 'create',
+        'organize': 'create', '整理': 'create', 'plan': 'create', 'execute': 'create',
+        'do': 'create', 'build': 'create', 'generate': 'create',
         'progress': 'inspect', 'status': 'inspect', 'check': 'inspect',
-        'summarize_work': 'summarize', 'deliver': 'handoff',
+        'query': 'inspect', '查看': 'inspect', '查询': 'inspect',
+        'summarize_work': 'summarize', 'deliver': 'handoff', 'delegate': 'handoff',
+        '交办': 'handoff',
     }
     action = aliases.get(action, action)
     if allowed and (domain not in allowed or action not in allowed[domain]):

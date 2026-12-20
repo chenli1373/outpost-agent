@@ -457,7 +457,9 @@ class WeChatConnector:
                        (binding['generation'], event.message_id, binding['selection'], binding['task_id'],
                         event.text, event.context_token)).fetchone()
             daily = item['selection'].startswith('daily:')
-            task_chat = not daily and item['selection'] != 'proactive'
+            # 当前选中的任务只提供上下文，不是自然语言消息的硬路由。
+            # 普通文字由主会话处理；附件也允许在主会话直接理解。
+            task_chat = item['selection'] != 'proactive'
             attachment = event.attachment
             inline_image = document = image_request = None
             if not event.transcribed:
@@ -468,10 +470,10 @@ class WeChatConnector:
                 document = re.fullmatch(r'(?:读|分析)(?:这[个份]|刚才的)?(?:文档|文件)(?:\s*[（(](图文|纯文字)[）)])?'
                                         r'\s*[：:]\s*(\S.*)', event.text.strip(), re.DOTALL)
             if (inline_image or document) and not event.intake_notice and not attachment:
-                if task_chat and not event.quotes:
+                if not event.quotes:
                     attachment = self._previous_attachment(db, item)
                 if not attachment:
-                    result = ('请先说「打开微信任务会话」，再发送附件和问题。' if not task_chat else
+                    result = ('主动聊天暂不直接处理附件，请回到主会话后再发送。' if not task_chat else
                               '无法确定你指的是哪份附件。请重新发送单个附件，或用文件名指定。')
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (result, item['id']))
                     return WeChatReceipt(event.message_id, 'notice')
@@ -480,7 +482,7 @@ class WeChatConnector:
                 can_use = task_chat and ((kind == 'image' and self.prepare_image is not None)
                                          or (kind == 'document' and self.documents is not None))
                 if not can_use or (inline_image and kind != 'image') or (document and kind != 'document'):
-                    reason = ('请先说「打开微信任务会话」，再按文件名交办。' if not task_chat else
+                    reason = ('主动聊天暂不直接处理附件，请回到主会话后再发送。' if not task_chat else
                               '附件类型与请求不匹配或当前服务不可用，请核对文件名。')
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
                                ((event.intake_notice + '\n' + reason).strip(), item['id']))
@@ -1520,7 +1522,10 @@ class WeChatConnector:
                     self.runtime.inputs.release_external(db, f"wechat:{item['id']}")
                     db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=? AND status='queued'",
                                ('这张图片暂时无法处理。请核对文件名、接收时间，并确认当前会话使用 DeepSeek 官方 Flash 模型。'
-                                if item['image_name'] else '这条消息暂时无法续办，请在电脑端查看会话状态，或发送 /new 新建会话。',
+                                if item['image_name'] else (
+                                    '原任务当前无法继续，请先查看任务状态并选择恢复、重试或新建工作。'
+                                    if item['task_id'] is not None or item['selection'].startswith('task:')
+                                    else '主会话暂时无法回复，请稍后再试。'),
                                 item['id']))
                 receipts.append(WeChatReceipt(item['source_id'], 'notice'))
             else:

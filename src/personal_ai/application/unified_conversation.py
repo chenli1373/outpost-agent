@@ -10,7 +10,7 @@ from typing import Literal
 
 from .semantic_intent import SemanticIntent
 
-Route = Literal['reply', 'clarify', 'handoff', 'work_control', 'proactive_continue', 'main_conversation']
+Route = Literal['reply', 'clarify', 'handoff', 'work_control', 'work_inspect', 'proactive_continue', 'main_conversation']
 
 @dataclass(frozen=True)
 class ConversationDecision:
@@ -31,9 +31,11 @@ def decide(reply: str, intent: SemanticIntent | None, *, proactive: bool = False
         if proactive and intent.action == 'new_topic':
             return ConversationDecision(reply, intent, 'main_conversation', '主动话题已明确换题')
         return ConversationDecision(reply, intent, 'proactive_continue' if proactive else 'reply', '普通对话')
+    if intent.domain == 'work' and intent.action in {'inspect', 'status', 'query'} and intent.confidence in {'high', 'medium'}:
+        return ConversationDecision(reply, intent, 'work_inspect', '只读工作查询，不创建或恢复工作')
     if (
         intent.domain == 'work'
-        and intent.confidence == 'high'
+        and intent.confidence in {'high', 'medium'}
         and intent.action in {'create', 'update', 'continue', 'handoff', 'summarize'}
         and intent.speech_act not in {'discussion', 'how_to', 'unknown'}
     ):

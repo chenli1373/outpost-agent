@@ -96,6 +96,8 @@ class PiRunner:
         self.key = key
         self.agent_dir = agent_dir or state / 'pi'
         self.default_thinking_level = default_thinking_level
+        # All Pi-backed configured model adapters use the shared reply envelope.
+        self.supports_structured_reply = True
 
     def for_evaluation(self, thinking_level):
         runner = copy(self)
