@@ -857,7 +857,11 @@ class Composer:
         self.recent = self.recent[-3:] + [(speaker, navigation.clean(text[:500]))]
 
     def message(self, speaker, text, *, markdown=False, image_count=0):
-        console, code, (background, _) = self.transcript_console(self.size().columns)
+        # 首次绘制历史消息前先读取终端真实背景，避免先用默认灰色缓存调色板，
+        # 而输入栏随后才切换到真实背景，造成启动时与重新进入会话颜色不一致。
+        if self.available and not self.palette_checked:
+            self.read_background(sys.stdin.fileno())
+        console, code, (_, background) = self.transcript_console(self.size().columns)
         self.remember_line('Outpost' if markdown else '你', text)
         if markdown:
             self.markdown(console, code, text)
