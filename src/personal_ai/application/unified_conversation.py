@@ -111,7 +111,7 @@ def build_execution_plan(intent: SemanticIntent | None, mode: ExecutionModeDecis
     if mode.resolved_mode == 'persistent_work' or capability == 'runtime_task':
         return ExecutionPlan('persistent', capability=capability, target=intent.target,
                              postprocess=intent.postprocess, reason='需要持久运行时')
-    if capability in READ_CAPABILITIES:
+    if capability in {'project_read', 'project_list', 'project_search', 'web_read', 'web_search'}:
         return ExecutionPlan('immediate', capability=capability, target=intent.target,
                              postprocess=intent.postprocess, reason='一次性受控能力')
     return ExecutionPlan('clarify', reason='能力未注册')

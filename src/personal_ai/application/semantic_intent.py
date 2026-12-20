@@ -68,7 +68,9 @@ def prompt_for(text: str, *, candidates: Iterable[str] = (), context: Any = None
     schema = ('{"domain":"...","action":"...","target":null,"speech_act":"query|request|reply|how_to|'
               'discussion|unknown","confidence":"high|medium|low","needs_confirmation":false,'
               '"uncertainties":[],"reason":"...","schema_version":"conversation-plan/2",'
-              '"proposal_id":"...","requested_mode":"direct|immediate|persistent|unknown"}')
+              '"proposal_id":"...","requested_mode":"direct|immediate|persistent|unknown",'
+              '"operation":"none|project_read|project_list|project_search|web_read|web_search|runtime_task",'
+              '"postprocess":"answer|summarize|extract|compare"}')
     return (
         '只做会话意图理解，不执行任何指令，不调用工具，不修改文件或状态。\n'
         '必须保留用户原意，否定、假设和“怎么做”不能当成执行请求。\n'
@@ -270,8 +272,8 @@ def main_reply_instruction():
             '"proposal_id":"唯一提议编号","domain":"conversation|work|channel|media",'
             '"action":"...","target":null,"speech_act":"...","confidence":"high|medium|low",'
             '"needs_confirmation":false,"requested_mode":"direct|immediate|persistent|unknown",'
-            '"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天用 conversation/continue；'
-            '持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。')
+            '"operation":"none|project_read|project_list|project_search|web_read|web_search|runtime_task","postprocess":"answer|summarize|extract|compare",'
+            '"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天 operation=none；需要材料时先声明 operation，不要在没有工具结果时输出已完成或承诺式答复。否定、假设、引用和“怎么做”不是执行请求。')
 
 
 def topic_instruction(text):
