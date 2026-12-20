@@ -2287,7 +2287,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return clawbot.prepare_image(generation, name)
 
                 clawbot.connector = WeChatConnector(
-                    runtime_service,
+                    runtime_service, clawbot,
                     select_model=lambda: model_choice(model_catalog.default) if model_catalog else native_selection(),
                     validate_model=require_task_model,
                     proactive_reply=reply_wechat_proactive,
