@@ -282,11 +282,11 @@ class Memory:
             items = self.personal_history(memory_id, db=db)
             if not items or items[0]['scope'] != 'global':
                 return items
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='daily_memory_recall'").fetchone():
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='main_conversation_memory_recall'").fetchone():
                 return items
             stats = {row['id']: row for row in db.execute("""SELECT ids.value AS id,
                 count(*) AS sent, max(m.created_at) AS latest
-                FROM daily_memory_recall r JOIN daily_chat_messages m ON m.id=r.message,
+                FROM main_conversation_memory_recall r JOIN main_conversation_messages m ON m.id=r.message,
                      json_each(r.memory_ids) ids
                 WHERE json_extract(r.diagnostics, '$.channel') IS NULL
                   AND ids.value IN (SELECT value FROM json_each(?)) GROUP BY ids.value""",
@@ -377,7 +377,7 @@ class Memory:
         origin, focus = key
         current = WorkContext._current(db)
         owners = [origin]
-        if current != origin and db.execute('SELECT 1 FROM daily_work_sources WHERE owner=? AND origin=?',
+        if current != origin and db.execute('SELECT 1 FROM main_work_sources WHERE owner=? AND origin=?',
                                              (current, origin)).fetchone():
             owners.append(current)
         for owner in owners:
@@ -446,14 +446,14 @@ class Memory:
             return [row for row in current.values() if not (local_slots and row['scope'] == 'global'
                     and row['key'].startswith('natural_') and preference_slot(row['value']) in local_slots)]
 
-    def daily_context(self, model):
-        if not self.sharing('daily-chat', model):
+    def main_context(self, model):
+        if not self.sharing('main-conversation', model):
             return []
         return [row for row in self.active_for('global')
                 if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
 
     def shared_context(self, model, binding, session_id):
-        if (not session_id or not binding or not binding['active'] or binding['daily_session_id'] != session_id
+        if (not session_id or not binding or not binding['active'] or binding['main_session_id'] != session_id
                 or binding['memory_identity'] != model or binding['memory_mode'] not in ('combined', 'channel')):
             return []
         include_global = binding['memory_mode'] == 'combined'

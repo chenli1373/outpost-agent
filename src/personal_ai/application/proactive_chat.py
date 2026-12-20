@@ -1,4 +1,4 @@
-"""日常会话回复、交办建议与受限的主动聊天。"""
+"""主会话回复、交办建议与受限的主动聊天。"""
 
 import asyncio
 import base64
@@ -184,7 +184,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         def read_memories():
             if shared_binding is not None:
                 return memory.shared_context(memory_model, shared_binding(), session_id)
-            return memory.daily_context(memory_model)
+            return memory.main_context(memory_model)
 
         available, memories, diagnostics = [], [], {}
         reasons = {}
@@ -299,7 +299,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 validate_model()
             records.validate(generation, has_runnable_work=bool(busy()))
             if memories or history_ids:
-                if shared_binding is None and not memory.sharing('daily-chat', memory_model):
+                if shared_binding is None and not memory.sharing('main-conversation', memory_model):
                     raise StateConflict('主会话个人记忆共享已撤回或模型已变化')
                 current = {row['id']: row for row in read_memories()}
                 if not history_ids.issubset(current):
@@ -321,7 +321,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             path = Path(image['path'])
             image_parts.append({'type': 'image', 'data': base64.b64encode(path.read_bytes()).decode('ascii'),
                                 'mimeType': image.get('mime_type') or mimetypes.guess_type(path.name)[0] or 'image/png'})
-        text = await measured_call(records.store, runner, prompt, kind='daily_chat', owner=generation,
+        text = await measured_call(records.store, runner, prompt, kind='main_conversation', owner=generation,
                                    attempt=1, model=model, stage='Chat', authorize=authorize,
                                    automatic=source == 'proactive', work_routes=work_routes,
                                    save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=image_parts)

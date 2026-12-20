@@ -29,7 +29,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
             return json.load(response)
 
     def owner():
-        return call('/daily-chat/work-link')['work_link']['owner']
+        return call('/main-conversation/work-link')['work_link']['owner']
 
     def memory_expiry(value):
         if value is None or value == '':
@@ -202,12 +202,12 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
-            elif self.path == '/daily-chat/handoffs':
+            elif self.path == '/main-conversation/handoffs':
                 try:
-                    self.reply(json.dumps(call('/daily-chat/handoffs')).encode())
+                    self.reply(json.dumps(call('/main-conversation/handoffs')).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{"items":[]}', status=502)
-            elif re.fullmatch(r'/daily-chat/handoffs(?:/[1-9][0-9]*)?', self.path):
+            elif re.fullmatch(r'/main-conversation/handoffs(?:/[1-9][0-9]*)?', self.path):
                 try:
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
@@ -230,18 +230,18 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
         def do_POST(self):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
-            allowed = ('/runtime/work-hub/dialogue', '/runtime/work-hub/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
+            allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
-                       '/artifact-feedback', '/artifact-revise', '/daily-chat/handoffs',
+                       '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
-            handoff_match = re.fullmatch(r'/daily-chat/handoffs/([1-9][0-9]*)(/link)?', self.path)
+            handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
-            start = re.fullmatch(r'/runtime/work-hub/[1-9][0-9]{0,18}/start', self.path)
+            start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             if ((self.path not in allowed and not handoff_match and not start and not wechat_match)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if self.path.startswith('/runtime/work-hub/'):
+            if self.path.startswith('/runtime/work-progress/'):
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
                     if not 0 < size <= 65536:
@@ -265,7 +265,7 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error':'微信操作暂时无法确认'}).encode(), status=502)
-            if self.path == '/daily-chat/handoffs' or handoff_match:
+            if self.path == '/main-conversation/handoffs' or handoff_match:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
                     if not 0 < size <= 65536:
@@ -273,9 +273,9 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     payload = json.loads(self.rfile.read(size))
                     if handoff_match:
                         handoff_id, suffix = handoff_match.groups()
-                        path = f'/daily-chat/handoffs/{handoff_id}' + ('/link' if suffix else '')
+                        path = f'/main-conversation/handoffs/{handoff_id}' + ('/link' if suffix else '')
                     else:
-                        path = '/daily-chat/handoffs'
+                        path = '/main-conversation/handoffs'
                     result = call(path, 'POST', payload)
                 except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(b'{}', status=409)
@@ -541,19 +541,19 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                 return self.reply(b'{}', status=409)
             try:
                 if data is not None:
-                    if self.path.startswith('/runtime/work-hub/'):
+                    if self.path.startswith('/runtime/work-progress/'):
                         result = call(self.path, 'POST', data)
                         if self.path.endswith('/start'):
                             result = {'task_id': result['task_id']}
                         return self.reply(json.dumps(result).encode())
                     active = owner()
-                    last = call('/daily-chat?limit=1')['messages']
+                    last = call('/main-conversation?limit=1')['messages']
                     if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
                         return self.reply(b'{}', status=409)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':
-                        task_payload = dict(prompt=prompt, mode='background', from_work_hub=True,
+                        task_payload = dict(prompt=prompt, mode='background', from_work_progress=True,
                                             tool_call_limit=0, notify_completion=False)
                         if isinstance(data, dict):
                             task_payload['images'] = data.get('images', [])
@@ -569,17 +569,17 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                             change = {'action': 'open', 'session_id': int(prompt)}
                         else:
                             return self.send_error(400)
-                        call('/daily-chat/session', 'PUT', change)
+                        call('/main-conversation/session', 'PUT', change)
                         data = None
                 request = ({'prompt': prompt, 'images': images, 'references': data.get('references', [])}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
-                result = call('/daily-chat', 'POST', request) if request else call('/daily-chat')
+                result = call('/main-conversation', 'POST', request) if request else call('/main-conversation')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
-                rows = call('/runtime/sessions?picker=true&include_daily_chat=true')
+                rows = call('/runtime/sessions?picker=true&include_main_conversation=true')
                 sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
-                            for row in rows if str(row['session_id']).startswith('daily-chat:')]
+                            for row in rows if str(row['session_id']).startswith('main-conversation:')]
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
                                model=result.get('model_alias') or (result.get('session_model') or {}).get('model'),

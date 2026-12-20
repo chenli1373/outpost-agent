@@ -59,7 +59,7 @@ def main(root, argv=(), *, development=False):
     parser.add_argument('--desktop', action='store_true', help='启动 Outpost 桌面应用')
     if development:
         parser.add_argument('--max-model-calls', type=int, default=3, help='本轮模型请求上限，默认 3')
-        parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的日常对话')
+        parser.add_argument('--preview', action='store_true', help='在本机浏览器预览隔离的主会话')
         parser.add_argument('--desktop-notifications', action='store_true', help='本轮启用桌面通知')
         parser.add_argument('--skill-install-root', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -95,14 +95,32 @@ def main(root, argv=(), *, development=False):
             parser.error('--max-model-calls 必须为正整数')
         base = root / '.acceptance' / 'dev-runtime'
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        run = Path(mkdtemp(prefix='run-', dir=base))
+        # Development is isolated from the daily installation, but its own
+        # acceptance state is intentionally stable across CLI restarts. This
+        # keeps a real WeChat binding and conversation available after a UI
+        # change while the daily app continues using root/.personal-ai.
+        current = base / 'current'
+        if not current.exists() and current.is_symlink():
+            current.unlink()
+        if not current.exists():
+            previous = sorted(
+                (path for path in base.glob('run-*') if path.is_dir()),
+                key=lambda path: path.stat().st_mtime, reverse=True,
+            )
+            if previous:
+                # Adopt the most recent pre-change acceptance run once; do not
+                # move it while an older process may still have it open.
+                current.symlink_to(previous[0].name, target_is_directory=True)
+            else:
+                current.mkdir(mode=0o700)
+        run = current
         state = run / 'state'
-        state.mkdir(mode=0o700)
+        state.mkdir(mode=0o700, exist_ok=True)
         budget = state / 'dev-model-budget'
-        budget.mkdir(mode=0o700)
+        budget.mkdir(mode=0o700, exist_ok=True)
         (budget / 'limit').write_text(str(args.max_model_calls))
         for name in ('workspace', 'outputs'):
-            (run / name).mkdir()
+            (run / name).mkdir(exist_ok=True)
         inbox = run / 'inbox'
         os.chdir(run / 'workspace')
         port = 0
@@ -137,7 +155,7 @@ def main(root, argv=(), *, development=False):
                     'port': port, 'model_call_limit': args.max_model_calls,
                     'desktop_notifications': args.desktop_notifications,
                 }, indent=2) + '\n')
-                banner = f'开发验收目录：{run}，端口：{port}，模型请求上限：{args.max_model_calls}'
+                banner = f'开发验收目录（重启复用）：{run}，端口：{port}，模型请求上限：{args.max_model_calls}'
                 if sys.stdout.isatty() and os.environ.get('TERM') != 'dumb':
                     print_terminal_block(banner, flush=True)
                 else:

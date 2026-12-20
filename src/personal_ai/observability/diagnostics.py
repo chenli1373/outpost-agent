@@ -322,11 +322,11 @@ def _memory_changes(source, db):
             elif status != 'disabled' and status != current[0]:
                 disabled.append((number,))
         exclusions = []
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_learning_exclusions'").fetchone():
-            restricted = {row[0] for row in live.execute('SELECT owner FROM daily_learning_exclusions')}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='main_learning_exclusions'").fetchone():
+            restricted = {row[0] for row in live.execute('SELECT owner FROM main_learning_exclusions')}
             if restricted:
-                exclusions = [(owner,) for owner, in db.execute('''SELECT id FROM daily_chat_sessions
-                    EXCEPT SELECT owner FROM daily_learning_exclusions''') if owner in restricted]
+                exclusions = [(owner,) for owner, in db.execute('''SELECT id FROM main_conversation_sessions
+                    EXCEPT SELECT owner FROM main_learning_exclusions''') if owner in restricted]
     return disabled, deleted, exclusions
 
 
@@ -341,7 +341,7 @@ def _reconcile_memories(source, db):
     db.executemany("UPDATE memories SET status='disabled' WHERE id=?", disabled)
     db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?", deleted)
     if exclusions:
-        db.executemany('INSERT INTO daily_learning_exclusions(owner) VALUES (?)', exclusions)
+        db.executemany('INSERT INTO main_learning_exclusions(owner) VALUES (?)', exclusions)
     return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted), 'restricted': len(exclusions)}
 
 
@@ -401,20 +401,20 @@ def restore(source, destination):
                 # 旧绑定可能在备份后被撤回。新绑定会分配新的 generation，旧投递不再生效。
                 columns = {row[1] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}
                 reset = ['active=0']
-                reset.extend(f'{name}=NULL' for name in ('daily_session_id', 'memory_mode', 'memory_identity',
+                reset.extend(f'{name}=NULL' for name in ('main_session_id', 'memory_mode', 'memory_identity',
                                                          'memory_epoch') if name in columns)
                 db.execute('UPDATE wechat_private_binding SET ' + ','.join(reset))
                 if 'runtime_input_queue' in tables:
                     db.execute("DELETE FROM runtime_input_queue WHERE source='external' AND request_id GLOB 'wechat:[0-9]*'")
                 if any(row[1] == 'work_question' for row in db.execute('PRAGMA table_info(wechat_private_inputs)')):
                     db.execute('UPDATE wechat_private_inputs SET work_question=NULL WHERE work_question IS NOT NULL')
-            if 'daily_dream_policy' in tables:
-                db.execute('DELETE FROM daily_dream_policy')
-            if 'daily_dream_versions' in tables:
-                db.execute('DELETE FROM daily_dream_versions')
-            if 'daily_dream_queue' in tables:
-                db.execute("UPDATE daily_dream_queue SET status='uncertain' WHERE status='running'")
-                db.execute("DELETE FROM daily_dream_queue WHERE status!='uncertain'")
+            if 'main_dream_policy' in tables:
+                db.execute('DELETE FROM main_dream_policy')
+            if 'main_dream_versions' in tables:
+                db.execute('DELETE FROM main_dream_versions')
+            if 'main_dream_queue' in tables:
+                db.execute("UPDATE main_dream_queue SET status='uncertain' WHERE status='running'")
+                db.execute("DELETE FROM main_dream_queue WHERE status!='uncertain'")
             if 'proactive_chat_state' in tables:
                 db.execute('UPDATE proactive_chat_state SET enabled=0,next_due_at=NULL WHERE id=1')
             if 'skill_observation_trials' in tables and 'status' in {row[1] for row in db.execute(

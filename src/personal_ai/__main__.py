@@ -89,9 +89,9 @@ def main(argv=None):
                                                         'preference', 'project_fact', 'temporary_constraint'))
     memories_command.add_argument('--status', choices=('candidate', 'confirmed', 'disabled', 'deleted'))
     memories_command.add_argument('--scope')
-    daily_chat = sub.add_parser('daily-chat', help='查看固定日常会话或发送回复')
-    daily_chat.add_argument('message_id', nargs='?', type=int)
-    daily_chat.add_argument('--reply', help='发送日常会话回复')
+    main_conversation = sub.add_parser('main-conversation', help='查看主会话或发送回复')
+    main_conversation.add_argument('message_id', nargs='?', type=int)
+    main_conversation.add_argument('--reply', help='发送主会话回复')
     proactive_chat = sub.add_parser('proactive-chat', help='设置空闲主动聊天')
     proactive_chat.add_argument('action', choices=('status', 'enable', 'disable', 'pause', 'resume'), default='status', nargs='?')
     proactive_chat.add_argument('--daily-limit', type=int)
@@ -127,7 +127,7 @@ def main(argv=None):
     learn.add_argument('--allow-feedback-sharing', action='store_true', required=True)
     share_memory = sub.add_parser('share-memory')
     share_memory.add_argument('setting', choices=('on', 'off'))
-    daily_memory = sub.add_parser('daily-chat-memory', help='授权当前聊天模型使用全局个人记忆，默认关闭')
+    daily_memory = sub.add_parser('main-conversation-memory', help='授权当前聊天模型使用全局个人记忆，默认关闭')
     daily_memory.add_argument('setting', choices=('on', 'off'))
     sub.add_parser('wiki').add_argument('query', nargs='?', default='')
     evaluate = sub.add_parser('evaluate')
@@ -678,12 +678,12 @@ def main(argv=None):
             path = '/tickets'
         case 'attention':
             path = '/attention'
-        case 'daily-chat':
-            path = '/daily-chat'
+        case 'main-conversation':
+            path = '/main-conversation'
             if args.reply:
                 method, body, timeout = 'POST', {'prompt': args.reply}, 360
             elif args.message_id is not None:
-                path = f'/daily-chat/{args.message_id}'
+                path = f'/main-conversation/{args.message_id}'
         case 'proactive-chat':
             path = '/proactive-chat'
             proactive_fields = ('daily_limit', 'awake_start', 'awake_end', 'sleep_limit',
@@ -1216,8 +1216,8 @@ def main(argv=None):
                     'evaluation_id': getattr(args, 'evaluation', None)}
         case 'rollback-skill':
             method, path = 'POST', f'/skills/{parse.quote(args.version, safe="")}/rollback'
-        case 'daily-chat-memory':
-            method, path = 'PUT', '/daily-chat/memories/sharing'
+        case 'main-conversation-memory':
+            method, path = 'PUT', '/main-conversation/memories/sharing'
             body = {'enabled': args.setting == 'on'}
         case 'share-memory':
             method, path = 'PUT', '/memories/sharing'
@@ -1274,8 +1274,8 @@ def main(argv=None):
             ):
                 lookup = shell_join((*prefix, 'installed-skills'))
                 sys.exit(f'Skill 安装提交结果未确认。请先查询安装列表，按来源和别名核对版本；未查到时也可能仍在处理，不要立即重复提交。\n{lookup}')
-            if args.command == 'daily-chat' and method == 'POST' and not isinstance(failure, url_error.HTTPError):
-                lookup = shell_join((*prefix, 'daily-chat'))
+            if args.command == 'main-conversation' and method == 'POST' and not isinstance(failure, url_error.HTTPError):
+                lookup = shell_join((*prefix, 'main-conversation'))
                 sys.exit(f'主会话提交结果未确认。请先查看原会话，核对消息和回复是否已保存。\n{lookup}')
             if args.command == 'runtime-review' and method == 'POST' and not isinstance(failure, url_error.HTTPError):
                 mode = ('--compare-saved',) if args.compare_saved else ()

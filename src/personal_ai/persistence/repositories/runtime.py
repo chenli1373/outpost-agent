@@ -204,7 +204,7 @@ class RuntimeStore:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS runtime_hub_focus ON runtime_events(task_id,id) WHERE type='work_hub_focus';
+                CREATE INDEX IF NOT EXISTS runtime_progress_focus ON runtime_events(task_id,id) WHERE type='work_progress_focus';
                 CREATE TABLE IF NOT EXISTS runtime_model_calls (
                     id INTEGER PRIMARY KEY,
                     task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
@@ -358,6 +358,8 @@ class RuntimeStore:
                 CREATE INDEX IF NOT EXISTS runtime_artifact_task ON runtime_artifacts(task_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_delivery_task ON runtime_delivery_attempts(task_id, id);
             ''')
+            db.execute('DROP INDEX IF EXISTS runtime_progress_focus')
+            db.execute("UPDATE runtime_events SET type=replace(type,'work_hub_','work_progress_') WHERE type LIKE 'work_hub_%'")
             from ...personalization.learning import SCHEMA
             db.executescript(SCHEMA)
             db.execute('BEGIN IMMEDIATE')
@@ -902,7 +904,7 @@ class RuntimeStore:
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None, images=(),
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
-                        existing_material_only=False, record_input=None, hub_revision=None):
+                        existing_material_only=False, record_input=None, work_progress_revision=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -914,9 +916,9 @@ class RuntimeStore:
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
-            if hub_revision is not None:
+            if work_progress_revision is not None:
                 if (not existing_material_only or task['status'] != 'completed' or task['session_archived']
-                        or task['updated_at'] != hub_revision):
+                        or task['updated_at'] != work_progress_revision):
                     raise StateConflict('任务已变化，请核对最新结果再修改。')
             elif task['mode'] != 'interactive':
                 return None
@@ -2986,7 +2988,7 @@ class RuntimeStore:
     def feedback_scope(db, task_id):
         row = db.execute("""SELECT observation_scope, project_digest FROM runtime_tasks
             WHERE id=? AND (skill_scope IN ('weekly','research') OR EXISTS (SELECT 1 FROM runtime_project_sessions p WHERE p.task_id=runtime_tasks.id)
-                OR EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=runtime_tasks.id AND e.type='work_hub_project'))""", (task_id,)).fetchone()
+                OR EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=runtime_tasks.id AND e.type='work_progress_project'))""", (task_id,)).fetchone()
         return tuple(row) if row and all(row) else None
 
     @staticmethod

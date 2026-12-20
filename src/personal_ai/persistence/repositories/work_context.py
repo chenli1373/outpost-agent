@@ -19,22 +19,22 @@ from . import work_dreams, work_items, work_outputs
 
 
 SCHEMA = work_outputs.SCHEMA + '''
-CREATE TABLE IF NOT EXISTS daily_work_sources (
-    owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
-    origin INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_sources (
+    owner INTEGER REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+    origin INTEGER REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
     through INTEGER NOT NULL, PRIMARY KEY(owner,origin)
 );
-CREATE TABLE IF NOT EXISTS daily_work_index (
-    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_index (
+    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     kind TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_question_answers (
-    answer INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
-    question INTEGER NOT NULL REFERENCES daily_chat_messages(id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS main_question_answers (
+    answer INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+    question INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS daily_work_changes (
-    owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
-    message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_changes (
+    owner INTEGER REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+    message INTEGER REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     replacement TEXT NOT NULL, changed_at TEXT, PRIMARY KEY(owner,message)
 );
 '''
@@ -59,7 +59,7 @@ def _terms(text):
 
 
 def _task_info(db, message, text):
-    link = db.execute('SELECT task FROM daily_work_tasks WHERE receipt=?', (message,)).fetchone()
+    link = db.execute('SELECT task FROM main_work_tasks WHERE receipt=?', (message,)).fetchone()
     number = link[0] if link else work_outputs.task_number(text)
     if not number or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return text
@@ -89,14 +89,14 @@ class WorkContext:
         if item_number is None and not exact and not search:
             item_number = work_items.focus(db, owner)
         rows = db.execute('''WITH scope(origin,through) AS (
-              SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+              SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
             SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question
-            FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-            LEFT JOIN daily_work_segments seg ON seg.message=m.id
-            LEFT JOIN daily_work_members w ON w.message=m.id
-            LEFT JOIN daily_work_index i ON i.message=m.id
-            LEFT JOIN daily_question_answers q ON q.answer=m.id
-            LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+            FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+            LEFT JOIN main_work_segments seg ON seg.message=m.id
+            LEFT JOIN main_work_members w ON w.message=m.id
+            LEFT JOIN main_work_index i ON i.message=m.id
+            LEFT JOIN main_question_answers q ON q.answer=m.id
+            LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
             WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
               AND m.source NOT IN ('work_route','proactive') AND (c.replacement IS NULL OR c.replacement!='')
             ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1, after))
@@ -163,7 +163,7 @@ class WorkContext:
     def _references(self, db, owner, current):
         if not current:
             return []
-        refs = db.execute("""SELECT message FROM daily_work_refs WHERE owner=? AND number=?
+        refs = db.execute("""SELECT message FROM main_work_refs WHERE owner=? AND number=?
             ORDER BY message LIMIT 4""", (owner, current))
         return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
                 for ref in refs for item in self._entries(db, owner, exact=ref[0])]
@@ -171,11 +171,11 @@ class WorkContext:
     def conversation_context(self, history, *, identity=None, byte_limit=24000, hints=None):
         with self.store.session() as db:
             owner = self._current(db)
-            changes = dict(db.execute('SELECT message,replacement FROM daily_work_changes WHERE owner=?', (owner,)))
+            changes = dict(db.execute('SELECT message,replacement FROM main_work_changes WHERE owner=?', (owner,)))
             current = work_items.focus(db, owner)
-            members = dict(db.execute('SELECT message,number FROM daily_work_members WHERE message BETWEEN ? AND ?',
+            members = dict(db.execute('SELECT message,number FROM main_work_members WHERE message BETWEEN ? AND ?',
                                       (history[0]['id'], history[-1]['id'])))
-            segments = dict(db.execute('SELECT message,start FROM daily_work_segments WHERE message BETWEEN ? AND ?',
+            segments = dict(db.execute('SELECT message,start FROM main_work_segments WHERE message BETWEEN ? AND ?',
                                        (history[0]['id'], history[-1]['id'])))
             history = [dict(row, content=row['content'][segments[row['id']]:]) if row['id'] in segments else row
                        for row in history]
@@ -187,7 +187,7 @@ class WorkContext:
                 recent = recent[recent_start(recent, byte_limit):]
                 history = recent
             snapshot = None
-            if current and db.execute('SELECT 1 FROM daily_dream_policy WHERE owner=? AND identity=?',
+            if current and db.execute('SELECT 1 FROM main_dream_policy WHERE owner=? AND identity=?',
                                       (owner, identity)).fetchone():
                 snapshot = work_dreams.latest(db, owner, current)
             through = snapshot['through'] if snapshot else 0
@@ -245,7 +245,7 @@ class WorkContext:
 
     def record_draft_path(self, message, path):
         with self.store.session() as db:
-            db.execute('INSERT INTO daily_saved_drafts VALUES (?,?)', (message, str(path)))
+            db.execute('INSERT INTO main_saved_drafts VALUES (?,?)', (message, str(path)))
 
     def work_draft(self, message):
         with self.store.session() as db:
@@ -263,13 +263,13 @@ class WorkContext:
     @staticmethod
     def _event_sources(db, owner, number, *, numbers=None):
         rows = db.execute("""WITH scope(origin,through) AS (
-            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
             SELECT coalesce(w.number,0) AS work,m.id,m.session_id,m.created_at,c.replacement,c.changed_at,
                    substr(m.content,coalesce(seg.start,0)+1) AS content
-            FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-            LEFT JOIN daily_work_members w ON w.message=m.id
-            LEFT JOIN daily_work_segments seg ON seg.message=m.id
-            LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+            FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+            LEFT JOIN main_work_members w ON w.message=m.id
+            LEFT JOIN main_work_segments seg ON seg.message=m.id
+            LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
             WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0) IN (SELECT value FROM json_each(?))
             AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""",
             (owner, owner, owner, json.dumps([number] if numbers is None else numbers)))
@@ -318,12 +318,12 @@ class WorkContext:
             return {'items': [], 'reason': 'unaccepted'}
         # 包括未验收的关联任务，不能把混合项目的反馈归入某一个项目。
         items = db.execute("""WITH scope(origin,through) AS (
-            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+            SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
             SELECT i.number, min(p.directory) AS directory FROM scope s
-            JOIN daily_chat_messages m ON m.session_id=s.origin AND m.id<=s.through
-            JOIN daily_work_members w ON w.message=m.id
-            JOIN daily_work_items i ON i.number=w.number AND i.owner=?
-            LEFT JOIN daily_work_tasks link ON link.receipt=m.id
+            JOIN main_conversation_messages m ON m.session_id=s.origin AND m.id<=s.through
+            JOIN main_work_members w ON w.message=m.id
+            JOIN main_work_items i ON i.number=w.number AND i.owner=?
+            LEFT JOIN main_work_tasks link ON link.receipt=m.id
             LEFT JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
             LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
             WHERE m.source='work_receipt' AND i.state!='已取消'
@@ -340,7 +340,7 @@ class WorkContext:
             if one_off_feedback(text):
                 entries = by_work.get(number)
                 if entries and limits_previous_feedback(text):
-                    previous = db.execute("""SELECT id FROM daily_chat_messages WHERE session_id=? AND id<?
+                    previous = db.execute("""SELECT id FROM main_conversation_messages WHERE session_id=? AND id<?
                         AND role='user' AND source='user' ORDER BY id DESC LIMIT 1""", (row['session_id'],row['id'])).fetchone()
                     while previous and entries and entries[-1][1]['message'] == previous['id']:
                         entries.pop()
@@ -443,9 +443,9 @@ class WorkContext:
         with self.store.session() as db:
             current = self._current(db)
             options = [dict(row) for row in db.execute('''SELECT s.id,max(m.id) AS last,
-                max(m.created_at) AS updated_at,(SELECT substr(content,1,72) FROM daily_chat_messages
+                max(m.created_at) AS updated_at,(SELECT substr(content,1,72) FROM main_conversation_messages
                 WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS title
-                FROM daily_chat_sessions s JOIN daily_chat_messages m ON m.session_id=s.id
+                FROM main_conversation_sessions s JOIN main_conversation_messages m ON m.session_id=s.id
                 WHERE s.archived=0 AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
                 GROUP BY s.id HAVING max(m.created_at LIKE ? AND instr(lower(m.content),lower(?))>0)
                 ORDER BY last DESC''', (stamp + '%', query))]
@@ -468,13 +468,13 @@ class WorkContext:
                     raise StateConflict('先选择当前工作，再指定要引用的工作记录编号。')
                 if action == 'reference':
                     existing = {row[0] for row in db.execute(
-                        'SELECT message FROM daily_work_refs WHERE owner=? AND number=?', (owner, current))}
+                        'SELECT message FROM main_work_refs WHERE owner=? AND number=?', (owner, current))}
                     if number not in existing and len(existing) >= 4:
                         raise StateConflict('每项工作最多引用四条资料。可先说“取消引用记录 编号”，已引用 ' +
                                             '、'.join(map(str, sorted(existing))))
-                    db.execute('INSERT OR IGNORE INTO daily_work_refs VALUES (?,?,?)', (owner, current, number))
+                    db.execute('INSERT OR IGNORE INTO main_work_refs VALUES (?,?,?)', (owner, current, number))
                 else:
-                    db.execute('DELETE FROM daily_work_refs WHERE owner=? AND number=? AND message=?', (owner, current, number))
+                    db.execute('DELETE FROM main_work_refs WHERE owner=? AND number=? AND message=?', (owner, current, number))
                 return {'session': owner}
             if action == 'summary':
                 current = work_items.focus(db, owner)
@@ -492,22 +492,22 @@ class WorkContext:
                     result['items'] = self._entries(db, owner, item_number=item['number'])
                 return result
             if action == 'continue':
-                self.require_daily_session(source, db=db)
-                row = db.execute('SELECT max(id) FROM daily_chat_messages WHERE session_id=?', (source,)).fetchone()
+                self.require_main_session(source, db=db)
+                row = db.execute('SELECT max(id) FROM main_conversation_messages WHERE session_id=?', (source,)).fetchone()
                 if not last or row[0] != last:
                     raise StateConflict('原会话已更新，请重新选择。')
-                owner = db.execute('''INSERT INTO daily_chat_sessions(model_selection)
-                    SELECT model_selection FROM daily_chat_sessions WHERE id=? RETURNING id''', (source,)).fetchone()[0]
-                db.execute('''INSERT INTO daily_work_items SELECT ?,number,title,state,note,revision,origin
-                    FROM daily_work_items WHERE owner=?''', (owner, source))
-                db.execute('INSERT INTO daily_work_standalone SELECT ?,number FROM daily_work_standalone WHERE owner=?',
+                owner = db.execute('''INSERT INTO main_conversation_sessions(model_selection)
+                    SELECT model_selection FROM main_conversation_sessions WHERE id=? RETURNING id''', (source,)).fetchone()[0]
+                db.execute('''INSERT INTO main_work_items SELECT ?,number,title,state,note,revision,origin
+                    FROM main_work_items WHERE owner=?''', (owner, source))
+                db.execute('INSERT INTO main_work_standalone SELECT ?,number FROM main_work_standalone WHERE owner=?',
                            (owner, source))
-                db.execute('INSERT INTO daily_work_refs SELECT ?,number,message FROM daily_work_refs WHERE owner=?',
+                db.execute('INSERT INTO main_work_refs SELECT ?,number,message FROM main_work_refs WHERE owner=?',
                            (owner, source))
-                db.execute('INSERT INTO daily_work_sources SELECT ?,origin,through FROM daily_work_sources WHERE owner=?',
+                db.execute('INSERT INTO main_work_sources SELECT ?,origin,through FROM main_work_sources WHERE owner=?',
                            (owner, source))
-                db.execute('INSERT INTO daily_work_sources VALUES (?,?,?)', (owner, source, last))
-                db.execute('INSERT INTO daily_work_changes(owner,message,replacement,changed_at) SELECT ?,message,replacement,changed_at FROM daily_work_changes WHERE owner=?',
+                db.execute('INSERT INTO main_work_sources VALUES (?,?,?)', (owner, source, last))
+                db.execute('INSERT INTO main_work_changes(owner,message,replacement,changed_at) SELECT ?,message,replacement,changed_at FROM main_work_changes WHERE owner=?',
                            (owner, source))
                 work_dreams.inherit(db, owner, source)
                 db.execute('UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1 WHERE id=1', (owner,))
@@ -515,22 +515,22 @@ class WorkContext:
                 if not number or not self._entries(db, owner, exact=number):
                     raise StateConflict('找不到这条工作记录，请先说“查看交接记录”。')
                 if action == 'original':
-                    row = db.execute('SELECT content FROM daily_chat_messages WHERE id=?', (number,)).fetchone()
+                    row = db.execute('SELECT content FROM main_conversation_messages WHERE id=?', (number,)).fetchone()
                     return {'original': row[0]}
                 if action == 'correct' and not text.strip():
                     raise StateConflict('请写明更正后的内容。')
-                db.execute('INSERT OR REPLACE INTO daily_work_changes(owner,message,replacement,changed_at) VALUES (?,?,?,?)',
+                db.execute('INSERT OR REPLACE INTO main_work_changes(owner,message,replacement,changed_at) VALUES (?,?,?,?)',
                            (owner, number, text.strip() if action == 'correct' else '', self.clock().isoformat()))
-                member = db.execute('SELECT number FROM daily_work_members WHERE message=?', (number,)).fetchone()
-                if member and db.execute('SELECT 1 FROM daily_work_items WHERE owner=? AND number=?', (owner, member[0])).fetchone():
+                member = db.execute('SELECT number FROM main_work_members WHERE message=?', (number,)).fetchone()
+                if member and db.execute('SELECT 1 FROM main_work_items WHERE owner=? AND number=?', (owner, member[0])).fetchone():
                     work_dreams.touch(db, owner, member[0], invalidate=True)
             if action == 'clear':
-                db.execute('''DELETE FROM daily_work_refs WHERE owner=? AND message IN
-                    (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
-                db.execute('DELETE FROM daily_work_items WHERE owner=? AND origin!=?', (owner, owner))
-                db.execute('''DELETE FROM daily_work_changes WHERE owner=? AND message IN
-                    (SELECT id FROM daily_chat_messages WHERE session_id!=?)''', (owner, owner))
-                db.execute('DELETE FROM daily_work_sources WHERE owner=?', (owner,))
+                db.execute('''DELETE FROM main_work_refs WHERE owner=? AND message IN
+                    (SELECT id FROM main_conversation_messages WHERE session_id!=?)''', (owner, owner))
+                db.execute('DELETE FROM main_work_items WHERE owner=? AND origin!=?', (owner, owner))
+                db.execute('''DELETE FROM main_work_changes WHERE owner=? AND message IN
+                    (SELECT id FROM main_conversation_messages WHERE session_id!=?)''', (owner, owner))
+                db.execute('DELETE FROM main_work_sources WHERE owner=?', (owner,))
             current = work_items.focus(db, owner)
             details = self._summary(db, owner, current) if action in ('continue', 'export') and current else {'summary': []}
             items = self._entries(db, owner, query=text, search=bool(text and action == 'show'))

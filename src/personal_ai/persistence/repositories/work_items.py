@@ -6,36 +6,36 @@ from ...domain.work_dialogue import new_topic, parse_turn, recall_target, title_
 from ..database import StateConflict
 
 SCHEMA = '''
-CREATE TABLE IF NOT EXISTS daily_work_items (
-    owner INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_items (
+    owner INTEGER REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
     number INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
     note TEXT NOT NULL, revision INTEGER NOT NULL,
-    origin INTEGER REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+    origin INTEGER REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
     PRIMARY KEY(owner,number)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS daily_work_focus ON daily_work_items(owner) WHERE state='当前';
-CREATE TABLE IF NOT EXISTS daily_work_segments (
-    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE UNIQUE INDEX IF NOT EXISTS main_work_focus ON main_work_items(owner) WHERE state='当前';
+CREATE TABLE IF NOT EXISTS main_work_segments (
+    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     start INTEGER NOT NULL CHECK(start>0)
 );
-CREATE TABLE IF NOT EXISTS daily_work_members (
-    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_members (
+    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     number INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_shared_questions (
-    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_shared_questions (
+    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     number INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_work_standalone (
+CREATE TABLE IF NOT EXISTS main_work_standalone (
     owner INTEGER, number INTEGER, PRIMARY KEY(owner,number),
-    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+    FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS daily_work_refs (
-    owner INTEGER, number INTEGER, message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_refs (
+    owner INTEGER, number INTEGER, message INTEGER REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     PRIMARY KEY(owner,number,message),
-    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+    FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS daily_work_member_lookup ON daily_work_members(number,message);
+CREATE INDEX IF NOT EXISTS main_work_member_lookup ON main_work_members(number,message);
 '''
 STATES = {'hold': '搁置', 'wait': '等待条件', 'review': '等待验收', 'finish': '已完成',
           'cancel_item': '已取消', 'focus': '当前', 'start': '当前', 'undo_finish': '当前'}
@@ -44,13 +44,13 @@ ACTIONS = {*STATES, 'overview', 'archives', 'inspect_item'}
 
 
 def listing(db, owner, *, archived=False, limit=-1):
-    return [dict(row) for row in db.execute('''SELECT number,title,state,note FROM daily_work_items
+    return [dict(row) for row in db.execute('''SELECT number,title,state,note FROM main_work_items
         WHERE owner=? AND (state IN ('已完成','已取消'))=?
         ORDER BY state='当前' DESC,revision DESC LIMIT ?''', (owner, archived, limit))]
 
 
 def focus(db, owner):
-    row = db.execute("SELECT number FROM daily_work_items WHERE owner=? AND state='当前'", (owner,)).fetchone()
+    row = db.execute("SELECT number FROM main_work_items WHERE owner=? AND state='当前'", (owner,)).fetchone()
     return row[0] if row else 0
 
 
@@ -60,12 +60,12 @@ def update(db, owner, action, text='', number=None):
     if action == 'start':
         if not title or len(title) > 64:
             raise StateConflict('请给工作起个简短的名字，例如“新工作：春游安排”。')
-        if db.execute('SELECT 1 FROM daily_work_items WHERE owner=? AND title=?', (owner, title)).fetchone():
+        if db.execute('SELECT 1 FROM main_work_items WHERE owner=? AND title=?', (owner, title)).fetchone():
             raise StateConflict('已有同名工作。可以说“切回' + title + '”，或换个名字。')
         # 已删除来源留下的消息编号也不能分配给其他工作。
-        number = db.execute('''SELECT 1+max(coalesce((SELECT max(number) FROM daily_work_items WHERE owner=?),0),
-            coalesce((SELECT max(number) FROM daily_work_members),0))''', (owner,)).fetchone()[0]
-        db.execute("INSERT INTO daily_work_items VALUES (?,?,?,'进行中','',0,?)", (owner, number, title, owner))
+        number = db.execute('''SELECT 1+max(coalesce((SELECT max(number) FROM main_work_items WHERE owner=?),0),
+            coalesce((SELECT max(number) FROM main_work_members),0))''', (owner,)).fetchone()[0]
+        db.execute("INSERT INTO main_work_items VALUES (?,?,?,'进行中','',0,?)", (owner, number, title, owner))
     else:
         if action == 'undo_finish':
             candidates = listing(db, owner, archived=True, limit=1)
@@ -83,12 +83,12 @@ def update(db, owner, action, text='', number=None):
             raise StateConflict('这项工作已经归档。需要继续时请说“重新打开' + item['title'] + '”。')
         number, title = item['number'], item['title']
     if action in ('finish', 'cancel_item', 'hold', 'wait', 'review'):
-        db.execute('DELETE FROM daily_work_standalone WHERE owner=? AND number=?', (owner, number))
+        db.execute('DELETE FROM main_work_standalone WHERE owner=? AND number=?', (owner, number))
     state = STATES[action]
     if state == '当前':
-        db.execute("UPDATE daily_work_items SET state='进行中' WHERE owner=? AND state='当前'", (owner,))
-    db.execute('''UPDATE daily_work_items SET state=?,note=?,revision=(
-        SELECT coalesce(max(revision),0)+1 FROM daily_work_items WHERE owner=?) WHERE owner=? AND number=?''',
+        db.execute("UPDATE main_work_items SET state='进行中' WHERE owner=? AND state='当前'", (owner,))
+    db.execute('''UPDATE main_work_items SET state=?,note=?,revision=(
+        SELECT coalesce(max(revision),0)+1 FROM main_work_items WHERE owner=?) WHERE owner=? AND number=?''',
                (state, note[:160], owner, owner, number))
     return dict(number=number, title=title, state=state, note=note[:160])
 
@@ -98,9 +98,9 @@ def _resolve(db, owner, title, *, exact=False):
     if not key:
         return None
     if re.fullmatch(r'#[1-9]\d{0,17}', key):
-        return db.execute('SELECT * FROM daily_work_items WHERE owner=? AND number=?', (owner, int(key[1:]))).fetchone()
+        return db.execute('SELECT * FROM main_work_items WHERE owner=? AND number=?', (owner, int(key[1:]))).fetchone()
     matches = []
-    for item in db.execute('SELECT * FROM daily_work_items WHERE owner=?', (owner,)):
+    for item in db.execute('SELECT * FROM main_work_items WHERE owner=?', (owner,)):
         name = title_key(item['title'])
         if name == key or (not exact and len(key) >= 2 and key in name):
             matches.append(item)
@@ -172,12 +172,12 @@ def attach(db, owner, message, role, text, selection=None):
         elif turn and turn.has_request:
             changed = transition(db, owner, turn)
             if turn.offset:
-                db.execute('INSERT INTO daily_work_segments VALUES (?,?)', (message, turn.offset))
+                db.execute('INSERT INTO main_work_segments VALUES (?,?)', (message, turn.offset))
         else:
             _start_topic(db, owner, message, text)
     if number := focus(db, owner):
         if should_attach_to_work(text):
-            db.execute('INSERT INTO daily_work_members VALUES (?,?)', (message, number))
+            db.execute('INSERT INTO main_work_members VALUES (?,?)', (message, number))
     return changed
 
 
@@ -191,33 +191,33 @@ def _start_topic(db, owner, message, text):
     match = re.match(r'^(?:我们)?(?:独立任务[：:]|新工作[：:]|另一个任务[：:]|(?:先|另外|现在|接下来)(?:讨论|聊聊|说说|谈谈|处理|准备))\s*([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
     switch = re.match(r'^(?:我们)?(?:切回|回到|继续讨论|接着聊)([^，,。！？：:\n]{1,48})(?:[，,。：:]|$)', text)
     if (not match and not switch and not focus(db, owner)
-            and not db.execute('SELECT 1 FROM daily_work_sources WHERE owner=?', (owner,)).fetchone()
-            and not db.execute('SELECT 1 FROM daily_chat_messages WHERE session_id=? AND id<?',
+            and not db.execute('SELECT 1 FROM main_work_sources WHERE owner=?', (owner,)).fetchone()
+            and not db.execute('SELECT 1 FROM main_conversation_messages WHERE session_id=? AND id<?',
                                (owner, message)).fetchone()):
         match = re.match(r'^(?:请|麻烦)?(?:帮我|替我|给我)((?:整理|准备|写|制作|修改|安排|规划|分析|调查|核对)[^，,。！？：:\n]{1,30})(?:[，,。：:]|$)', text)
     if match or switch:
         title = (match or switch)[1].strip()
-        row = db.execute('SELECT number,state FROM daily_work_items WHERE owner=? AND title=?', (owner, title)).fetchone()
+        row = db.execute('SELECT number,state FROM main_work_items WHERE owner=? AND title=?', (owner, title)).fetchone()
         if row and (switch or row['state'] not in CLOSED):
             update(db, owner, 'focus', number=row[0])
         elif not row and match and title:
             created = update(db, owner, 'start', title)
             if text.startswith(('独立任务：', '独立任务:')):
-                db.execute('INSERT INTO daily_work_standalone VALUES (?,?)', (owner, created['number']))
+                db.execute('INSERT INTO main_work_standalone VALUES (?,?)', (owner, created['number']))
 
 
 def archive_accepted(db, owner):
     """仅独立交办、只有一次请求且最新产物已正式验收的事项可自动结束。"""
-    if not owner or not db.execute('SELECT 1 FROM daily_work_standalone WHERE owner=?', (owner,)).fetchone():
+    if not owner or not db.execute('SELECT 1 FROM main_work_standalone WHERE owner=?', (owner,)).fetchone():
         return
     rows = db.execute('''WITH scope(origin,through) AS (
-        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
         SELECT i.number, max(m.content) FILTER(WHERE m.role='user') AS request,
             max(m.content) FILTER(WHERE m.source='work_receipt') AS receipt, max(link.task) AS linked
-        FROM daily_work_standalone i JOIN daily_work_members w ON w.number=i.number
-        JOIN daily_chat_messages m ON m.id=w.message JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
-        LEFT JOIN daily_work_changes c ON c.owner=i.owner AND c.message=m.id
-        LEFT JOIN daily_work_tasks link ON link.receipt=m.id
+        FROM main_work_standalone i JOIN main_work_members w ON w.number=i.number
+        JOIN main_conversation_messages m ON m.id=w.message JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
+        LEFT JOIN main_work_changes c ON c.owner=i.owner AND c.message=m.id
+        LEFT JOIN main_work_tasks link ON link.receipt=m.id
         WHERE i.owner=?
         GROUP BY i.number HAVING count(*)=2 AND count(c.message)=0 AND receipt IS NOT NULL''', (owner, owner, owner))
     for row in rows.fetchall():
@@ -244,8 +244,8 @@ def recall_plan(db, owner, text, *, appended=False, shared=False):
     works = listing(db, owner)
     if shared:
         # 微信只能看到共享会话本身已经讨论过的工作，避免跨接续来源泄露标题。
-        visible = {row[0] for row in db.execute("""SELECT DISTINCT w.number FROM daily_work_members w
-            JOIN daily_chat_messages m ON m.id=w.message JOIN daily_work_items i ON i.number=w.number
+        visible = {row[0] for row in db.execute("""SELECT DISTINCT w.number FROM main_work_members w
+            JOIN main_conversation_messages m ON m.id=w.message JOIN main_work_items i ON i.number=w.number
             WHERE m.session_id=? AND i.owner=? AND i.origin=? AND m.role='user'""", (owner, owner, owner))}
         works = [item for item in works if item['number'] in visible]
     if not works or (works[0]['state'] == '当前' and (not target or len(works) == 1)):
@@ -258,7 +258,7 @@ def recall_plan(db, owner, text, *, appended=False, shared=False):
         return None
     options = matches or works[:8]
     # 确认只适用于原话及当前会话的这一版工作清单。
-    revision = db.execute('SELECT count(*) FROM daily_chat_messages WHERE session_id=?', (owner,)).fetchone()[0]
+    revision = db.execute('SELECT count(*) FROM main_conversation_messages WHERE session_id=?', (owner,)).fetchone()[0]
     stamp = sha256(repr((owner, revision - int(appended), text, works)).encode()).hexdigest()
     return {'owner': owner, 'stamp': stamp, 'semantic': semantic,
             'automatic': len(matches) == 1 and bool(exact) and len(target) > 1,

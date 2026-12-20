@@ -6,17 +6,17 @@ import re
 from . import deliveries, work_items
 
 SCHEMA = '''
-CREATE TABLE IF NOT EXISTS daily_saved_drafts (
-    message INTEGER REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_saved_drafts (
+    message INTEGER REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     path TEXT PRIMARY KEY
 );
-CREATE INDEX IF NOT EXISTS saved_draft_message ON daily_saved_drafts(message);
-CREATE TABLE IF NOT EXISTS daily_work_drafts (
-    message INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS saved_draft_message ON main_saved_drafts(message);
+CREATE TABLE IF NOT EXISTS main_work_drafts (
+    message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     root INTEGER NOT NULL, base INTEGER, version INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_work_tasks (
-    receipt INTEGER PRIMARY KEY REFERENCES daily_chat_messages(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_work_tasks (
+    receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
     task INTEGER NOT NULL, input_id INTEGER
 );
 '''
@@ -70,11 +70,11 @@ def _accepted_rows(db, owner, numbers, limit):
     if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return
     yield from db.execute("""WITH scope(origin,through) AS (
-        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
         SELECT coalesce(w.number,0) AS work,m.id,m.session_id,e.created_at,e.id AS event,a.id AS artifact,a.version,t.id AS task
-        FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-        JOIN daily_work_tasks link ON link.receipt=m.id
-        LEFT JOIN daily_work_members w ON w.message=m.id
+        FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+        JOIN main_work_tasks link ON link.receipt=m.id
+        LEFT JOIN main_work_members w ON w.message=m.id
         JOIN runtime_tasks t ON t.id=link.task AND t.session_deleted_at IS NULL
         JOIN runtime_events e ON e.task_id=t.id AND e.type='artifact_accepted'
         JOIN runtime_artifacts a ON a.task_id=t.id AND a.id=json_extract(e.detail,'$.artifact_id')
@@ -82,7 +82,7 @@ def _accepted_rows(db, owner, numbers, limit):
         JOIN runtime_messages reply ON reply.session_id=a.session_id
             AND a.content_ref='runtime-message://'||reply.id AND reply.role='assistant'
         WHERE m.source='work_receipt' AND coalesce(w.number,0) IN (SELECT value FROM json_each(?))
-        AND NOT EXISTS (SELECT 1 FROM daily_work_changes WHERE message=m.id AND owner=?)
+        AND NOT EXISTS (SELECT 1 FROM main_work_changes WHERE message=m.id AND owner=?)
         AND link.input_id=(SELECT max(id) FROM runtime_messages WHERE session_id=a.session_id
                            AND role='user' AND id<reply.id)
         ORDER BY e.id DESC LIMIT ?""", (owner, owner, json.dumps(numbers), owner, limit))
@@ -92,11 +92,11 @@ def outputs(db, owner):
     if not owner or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
         return []
     rows = db.execute('''WITH scope(origin,through) AS (
-        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
-        SELECT m.id,m.content,l.task FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-        LEFT JOIN daily_work_tasks l ON l.receipt=m.id
-        LEFT JOIN daily_work_members w ON w.message=m.id
-        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
+        SELECT m.id,m.content,l.task FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+        LEFT JOIN main_work_tasks l ON l.receipt=m.id
+        LEFT JOIN main_work_members w ON w.message=m.id
+        LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
         WHERE m.source='work_receipt' AND c.message IS NULL AND coalesce(w.number,0)=? ORDER BY m.id DESC''',
         (owner, owner, owner, work_items.focus(db, owner)))
     tasks = {}
@@ -165,13 +165,13 @@ def drafts(db, owner, *, message=None):
     if not owner:
         return []
     rows = db.execute('''WITH scope(origin,through) AS (
-        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
         SELECT m.id,d.root,d.base,d.version,CASE WHEN m.id=? THEN m.content ELSE substr(m.content,1,128) END AS content,
-            (SELECT path FROM daily_saved_drafts s WHERE s.message=m.id ORDER BY rowid DESC LIMIT 1) AS saved
-        FROM scope JOIN daily_chat_messages m ON m.session_id=origin AND m.id<=through
-        JOIN daily_work_drafts d ON d.message=m.id
-        LEFT JOIN daily_work_members w ON w.message=m.id
-        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+            (SELECT path FROM main_saved_drafts s WHERE s.message=m.id ORDER BY rowid DESC LIMIT 1) AS saved
+        FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+        JOIN main_work_drafts d ON d.message=m.id
+        LEFT JOIN main_work_members w ON w.message=m.id
+        LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
         WHERE c.message IS NULL AND coalesce(w.number,0)=? AND (? IS NULL OR m.id=?) ORDER BY m.id''',
         (owner, owner, message, owner, work_items.focus(db, owner), message, message))
     result = []

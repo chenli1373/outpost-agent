@@ -126,7 +126,7 @@ def handle(connector, db, item, *, attachment=None):
         return notify('微信文档问答目前一次处理一份。多份合并或比较，请在电脑说“看看收件箱”，再说“把这几份合并一下”。')
     caption = (attachment and connector.document_runner and not re.search(r'不要|别再|先别|不用|不需要|暂不|禁止|不想', text))
     if (intent == 'work' or (intent == 'show' and (caption or document_job(text)))) and len(rows) == 1:
-        if item['selection'].startswith('daily:') or item['selection'] == 'proactive':
+        if item['selection'].startswith('main:') or item['selection'] == 'proactive':
             return notify('文件已保留。可以直接说“看看收件箱”选择文件，或告诉我你想如何处理。')
         row = rows[0]
         connector._request_document(db, item, None, row['name'], text, material_id=row['id'])

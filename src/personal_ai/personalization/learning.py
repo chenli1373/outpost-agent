@@ -134,7 +134,7 @@ def origin(db, link):
     if not tasks:
         return dict(project='原项目', tasks=[])
     label = db.execute("""SELECT json_extract(detail,'$.label') FROM runtime_events
-                       WHERE task_id=? AND type='work_hub_project' ORDER BY id DESC LIMIT 1""", (tasks[0],)).fetchone()
+                       WHERE task_id=? AND type='work_progress_project' ORDER BY id DESC LIMIT 1""", (tasks[0],)).fetchone()
     directory = db.execute('SELECT directory FROM runtime_project_sessions WHERE task_id=?', (tasks[0],)).fetchone()
     name = label[0] if label else Path(directory[0]).name if directory else f'任务 #{tasks[0]} 所在的项目'
     return dict(project=name, tasks=tasks)

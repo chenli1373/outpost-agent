@@ -522,12 +522,12 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
     viewed_repairs = []
     viewed_review = None
     suggested_handoffs = set()
-    last_daily_reply = None
+    last_main_reply = None
     daily_title = None
     # 统一会话模型下，工作台默认进入主会话。工作进展是主会话中的
-    # 工作视图，用户可以通过导航或自然语言打开，不再强迫启动时进入工作总会话。
-    in_work_hub = False
-    work_hub_loaded = False
+    # 工作视图，用户可以通过导航或自然语言打开，不再强迫启动时进入工作进展。
+    in_work_progress = False
+    work_progress_loaded = False
     daily_title_loaded = False
     footer_models = None
     shown_briefings = set()
@@ -544,7 +544,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def print(text='', *, end='\n', flush=False):
         if styled_chat and text and end == '\n':
-            if (in_work_hub and composer.location == '工作进展 · 总会话' and composer.recent
+            if (in_work_progress and composer.location == '工作进展 · 总会话' and composer.recent
                     and composer.recent[-1][0] == '你' and not composer.command_input):
                 composer.remember_line('Outpost', text)
             print_terminal_block(text, flush=flush)
@@ -560,7 +560,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def record_natural_control(prompt, result):
         try:
-            call_api('/daily-chat/control-history', method='POST', body={
+            call_api('/main-conversation/control-history', method='POST', body={
                 'prompt': prompt, 'result': result,
             })
         except _LOOKUP_ERRORS:
@@ -587,7 +587,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 thinking = footer_models.get('thinking_levels', {}).get(model_alias)
             if workspace_chat and not daily_title_loaded:
                 try:
-                    daily_title = call_api('/daily-chat?limit=1').get('session_title')
+                    daily_title = call_api('/main-conversation?limit=1').get('session_title')
                 except _LOOKUP_ERRORS:
                     pass
                 daily_title_loaded = True
@@ -677,7 +677,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             parts.extend(item)
         return tuple(parts)
 
-    def request_daily_reply(body, endpoint='/daily-chat', *, queue):
+    def request_main_reply(body, endpoint='/main-conversation', *, queue):
         nonlocal draft
         if not styled_chat:
             return call_api(endpoint, method='POST', body=body, timeout=90), None
@@ -1072,7 +1072,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         except _LOOKUP_ERRORS:
             navigation_summary = None
         unread, approval, attention, running = counts(navigation_summary or {})
-        values = (approval, attention, running, unread) if task is not None or in_work_hub else (approval, attention)
+        values = (approval, attention, running, unread) if task is not None or in_work_progress else (approval, attention)
         badge = ' · '.join(filter(None, values)) if navigation_summary is not None else '状态暂不可用'
         if badge != composer.badge:
             composer.badge = badge
@@ -1148,7 +1148,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     body = {'prompt': text}
                     if answer_to is not None:
                         body['answer_to'] = answer_to
-                    result, duration = request_daily_reply(body, path, queue=pending)
+                    result, duration = request_main_reply(body, path, queue=pending)
                 except HTTPError as error:
                     print_error(str(http_error_detail(error)))
                     continue
@@ -1366,11 +1366,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         names = list(dict.fromkeys(references))
         path = Path(names[0])
         question = _REFERENCE.sub('', prompt).strip()
-        interpreted = extract_constraints(question)
         suffix = path.suffix.lower()
         if (allow_upload and workspace_chat and len(names) == 1 and suffix in documents.FORMATS
                 and model.get('configuration') and 0 < len(question) <= 4000
-                and not interpreted.local_only
                 and not documents.PRIVATE.search(str(path) + question)):
             purpose = documents.route(suffix, question)
             explicit = re.search('deepseek|云端|图文解析', question, re.I)
@@ -1530,9 +1528,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         return True
 
     def preview_session(session_id, *, styled=False):
-        daily = str(session_id).startswith('daily-chat:')
+        daily = str(session_id).startswith('main-conversation:')
         proactive_chat = str(session_id).startswith('proactive-chat:')
-        target = (f'/daily-chat?limit=6&session_id={str(session_id).split(":", 1)[1]}' if daily
+        target = (f'/main-conversation?limit=6&session_id={str(session_id).split(":", 1)[1]}' if daily
                   else f'/proactive-chat/session/{str(session_id).split(":", 1)[1]}' if proactive_chat
                   else f'/runtime/sessions/{session_id}')
         try:
@@ -1542,7 +1540,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 raise
             print_error('暂时无法预览会话。')
             return
-        title = '主动聊天预览' if proactive_chat else '日常聊天预览' if daily else f'会话 #{session_id} 预览'
+        title = '主动聊天预览' if proactive_chat else '主会话预览' if daily else f'会话 #{session_id} 预览'
         print(f'  {title}\n' if styled else title)
         if 'resume_messages' in history:
             print('对话已压缩。')
@@ -1573,11 +1571,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
         if quick_picker and full_screen:
             return composer.navigate_spaces(sessions, refresh_navigation, str((task or {}).get('session_id') or ''),
-                                            in_work_hub or task is not None)
+                                            in_work_progress or task is not None)
         if full_screen and workspace_chat and navigation_summary and not archived and not filter_term and scope == '所有项目':
             sessions, _ = space_sessions(sessions)
         else:
-            sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('daily-chat:'))
+            sessions = sorted(sessions, key=lambda item: not str(item['session_id']).startswith('main-conversation:'))
         if not full_screen:
             for item in sessions:
                 print(label(item))
@@ -1607,7 +1605,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         def directory_label(item):
             if str(item['session_id']).startswith('proactive-chat:'):
                 return '主动消息'
-            return '主会话' if str(item['session_id']).startswith('daily-chat:') else item.get('directory')
+            return '主会话' if str(item['session_id']).startswith('main-conversation:') else item.get('directory')
 
         if full_screen:
             groups = {}
@@ -1727,7 +1725,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 finally:
                     composer.recent = recent
                 continue
-            if str(item['session_id']).startswith(('daily-chat:', 'proactive-chat:')):
+            if str(item['session_id']).startswith(('main-conversation:', 'proactive-chat:')):
                 notice = '总会话使用固定名称。'
                 continue
             name = composer.read('新会话名称，留空取消 > ', '', lambda _: [])
@@ -1766,7 +1764,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
             if full_screen or (workspace_chat and composer.available):
                 query = query | {'picker': 'true'}
                 if workspace_chat:
-                    query['include_daily_chat'] = 'true'
+                    query['include_main_conversation'] = 'true'
             return call_api('/runtime/sessions' + ('?' + urlencode(query, doseq=True) if query else ''))
 
         while True:
@@ -1861,7 +1859,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
 
     def status_pages(task):
         snapshot = task or {}
-        daily = task is None and workspace_chat and not in_work_hub
+        daily = task is None and workspace_chat and not in_work_progress
         choices = footer_models or {}
         default = (choices.get('daily_model') if daily else None) or choices.get('current') or {}
         alias = model_alias or default.get('alias')
@@ -1889,14 +1887,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 if task is not None and current is not None:
                     snapshot = current
                 fields = [('当前模型', model), ('思考程度', thinking or '未知')]
-                source = (last_daily_reply or {}) if daily else snapshot
+                source = (last_main_reply or {}) if daily else snapshot
                 usage = source.get('usage') or {}
                 count = usage.get('reported_tokens')
                 if count is None:
                     tokens = '未知'
                 else:
                     tokens = f'{count:,}' + ('（部分）' if usage.get('token_status') == 'partial' else '')
-                if daily and last_daily_reply:
+                if daily and last_main_reply:
                     previous = source.get('model_selection') or {}
                     previous_model = previous.get('model') or previous.get('alias')
                     if previous_model:
@@ -2087,8 +2085,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         return load
 
     def show_status(task):
-        daily = task is None and workspace_chat and not in_work_hub
-        if daily:
+        daily = task is None and workspace_chat and not in_work_progress
+        if main:
             print('当前会话：主会话')
             choices = footer_models or {}
             if not choices:
@@ -2106,15 +2104,15 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 models[saved['alias']] = saved.get('model')
             print(f"当前模型：{models.get(selected) or selected or default.get('model') or '未知'}"
                   .translate(_TERMINAL_CONTROLS))
-            if last_daily_reply is not None:
-                selection = last_daily_reply['model_selection']
+            if last_main_reply is not None:
+                selection = last_main_reply['model_selection']
                 actual = selection['alias']
                 actual_name = models.get(actual) or actual or '模型未知'
-                previous = last_daily_reply | {'model_selection': selection | {'alias': actual_name}}
+                previous = last_main_reply | {'model_selection': selection | {'alias': actual_name}}
                 print(('上一轮用量：' + format_chat_status(previous)).translate(_TERMINAL_CONTROLS))
             else:
                 print('上一轮用量：未知')
-        elif in_work_hub:
+        elif in_work_progress:
             print('当前会话：工作进展 · 总会话')
         status_path = status_endpoint(task, selected if daily else model_alias)
         try:
@@ -2131,7 +2129,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         except (URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError):
             print_error('暂时无法查询任务状态，可再次输入 /status。')
             return
-        if daily:
+        if main:
             print(format_account_balance(current).translate(_TERMINAL_CONTROLS))
         else:
             status_line = ('尚未提交任务。 | ' + format_account_balance(current) if task is None
@@ -2606,14 +2604,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 next_skill_check = 0.0
             scoped_revision = revision_api(call_api, active_project, unresolved=unresolved_project)
             while True:
-                if styled_chat and workspace_chat and task is None and not work_hub_loaded and resume is None and not continue_latest:
+                if styled_chat and workspace_chat and task is None and not work_progress_loaded and resume is None and not continue_latest:
                     try:
-                        history = call_api('/daily-chat')
+                        history = call_api('/main-conversation')
                         daily_title = history.get('session_title')
                         daily_title_loaded = True
                         for message in history.get('messages', ()):
                             display_history_message(message)
-                        work_hub_loaded = True
+                        work_progress_loaded = True
                     except _LOOKUP_ERRORS:
                         # 首屏历史读取失败不阻断输入，下一轮空闲时仍可恢复。
                         pass
@@ -2667,7 +2665,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             else:
                                 composer.wechat_connect_shortcut = connection.get('bound') is False
                         refresh_activity(task)
-                        status = format_chat_footer(task if task is not None else last_daily_reply)
+                        status = format_chat_footer(task if task is not None else last_main_reply)
                         if composer.wechat_connect_shortcut:
                             status = 'Alt+Enter 连接微信  ·  ' + status
                         composer.status = status.translate(_TERMINAL_CONTROLS)
@@ -2677,14 +2675,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             composer.status = watch_badge + composer.status
                         update_session_status(task, active_project)
                         summary_state = refresh_navigation(force=True)
-                        work = task is not None or in_work_hub
+                        work = task is not None or in_work_progress
                         model, folder, title = composer.session_status.split(' · ', 2)
                         space = '工作进展' if work else '主会话'
-                        if in_work_hub and task is None:
+                        if in_work_progress and task is None:
                             title = '工作进展'
                         composer.location = space if title == space else f'{space} · {title}'
                         header_key = (space, (task or {}).get('session_id') if work else
-                                      summary_state.get('main_conversation', summary_state.get('daily_chat', {})).get('active_session_id'))
+                                      summary_state.get('main_conversation', summary_state.get('main_conversation', {})).get('active_session_id'))
                         if composer.header_key != header_key:
                             if composer.header_key and (work or composer.header_key[0] != space or composer.header_key[1]):
                                 composer.recent.clear()
@@ -3058,7 +3056,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             continue
                         if switched:
                             daily_title, daily_title_loaded = None, False
-                            model_alias, footer_models, last_daily_reply = None, None, None
+                            model_alias, footer_models, last_main_reply = None, None, None
                             pending_session_name, opened_history = None, False
                             break
                         continue
@@ -3618,8 +3616,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         and task.get('attempts')):
                     command, args = '/retry', []
                 if command in ('/delete', '/archive'):
-                    if in_work_hub and task is None:
-                        print('当前是工作总会话。请先切换到要管理的日常聊天或具体工作。')
+                    if in_work_progress and task is None:
+                        print('当前是工作进展。请先切换到要管理的主会话或具体工作。')
                         continue
                     deleting = command == '/delete'
                     verb = '删除' if deleting else '归档'
@@ -3630,8 +3628,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         target = f"/runtime/sessions/{task['session_id']}"
                         label = f"项目会话 #{task['session_id']}"
                     elif task is None and workspace_chat:
-                        target = '/daily-chat'
-                        label = '当前日常聊天记录'
+                        target = '/main-conversation'
+                        label = '当前主会话记录'
                     else:
                         print(f'当前没有可{verb}的会话。')
                         continue
@@ -3644,7 +3642,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         if deleting:
                             call_api(target, method='DELETE')
                         elif task is None:
-                            call_api('/daily-chat/session', method='PUT', body={'action': 'archive'})
+                            call_api('/main-conversation/session', method='PUT', body={'action': 'archive'})
                         else:
                             call_api(target + '/archive?archived=true', method='PUT')
                     except HTTPError as error:
@@ -3661,7 +3659,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     watched_tasks.discard(task_id)
                     detached_inputs.pop(task_id, None)
                     task_id, opened_history, pending_session_name = None, False, None
-                    last_daily_reply = None
+                    last_main_reply = None
                     if styled_chat:
                         print('\x1b[2J\x1b[H', end='')
                     print(f'已{verb}当前会话，已打开空白对话。')
@@ -3679,14 +3677,14 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     elif command == '/new':
                         if workspace_chat:
                             try:
-                                call_api('/daily-chat/session', method='PUT', body={'action': 'new'})
+                                call_api('/main-conversation/session', method='PUT', body={'action': 'new'})
                             except HTTPError as error:
                                 print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
                                 continue
                             except _LOOKUP_ERRORS:
                                 print_error('未收到新建会话结果，请重试 /new。')
                                 continue
-                            last_daily_reply = None
+                            last_main_reply = None
                             daily_title, daily_title_loaded = None, True
                             model_alias, footer_models = None, None
                         pending_session_name = None
@@ -4325,11 +4323,11 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         if task is None:
                             if (daily_endpoint and alias in options
                                     and options[alias].get('endpoint') != daily_endpoint):
-                                print_error('日常聊天只能切换同一端点的模型。请在新任务中使用其他端点。')
+                                print_error('主会话只能切换同一端点的模型。请在新任务中使用其他端点。')
                                 continue
                             if workspace_chat:
                                 try:
-                                    selection = call_api('/daily-chat/model', method='PUT', body={'alias': alias})
+                                    selection = call_api('/main-conversation/model', method='PUT', body={'alias': alias})
                                 except HTTPError as error:
                                     if error.code not in (404, 409, 422):
                                         raise
@@ -4519,7 +4517,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                     continue
                             choice = None
                             if workspace_chat and not open_latest and not composer.available:
-                                query.update(picker='true', include_daily_chat='true')
+                                query.update(picker='true', include_main_conversation='true')
                             route = '/runtime/sessions'
                             if query:
                                 route += '?' + urlencode(query, doseq=True)
@@ -4533,10 +4531,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             if open_latest:
                                 choice = str(sessions[0]['session_id'])
                         elif workspace_chat and not startup_resume and choice == '总会话':
-                            rows = call_api('/runtime/sessions?picker=true&include_daily_chat=true')
-                            choice = next((row['session_id'] for row in rows if str(row['session_id']).startswith('daily-chat:')), None)
+                            rows = call_api('/runtime/sessions?picker=true&include_main_conversation=true')
+                            choice = next((row['session_id'] for row in rows if str(row['session_id']).startswith('main-conversation:')), None)
                             if choice is None:
-                                print('日常聊天暂无记录。')
+                                print('主会话暂无记录。')
                                 continue
                         elif not (choice.isascii() and choice.isdecimal()):
                             if len(choice) > 200:
@@ -4582,39 +4580,39 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         if full_screen and workspace_chat and choice in ('hub', 'daily'):
                             if choice == 'hub':
                                 # The work hub is the persistent total conversation
-                                # used for work routing. Reload its daily-chat history
+                                # used for work routing. Reload its main-conversation history
                                 # when returning from the navigation rail; otherwise
                                 # the rail switch would show a blank transcript.
-                                history = call_api('/daily-chat')
+                                history = call_api('/main-conversation')
                                 daily_title, daily_title_loaded = history.get('session_title'), True
-                                in_work_hub = True
+                                in_work_progress = True
                                 for message in history.get('messages', ()):
                                     display_history_message(message)
                             else:
-                                in_work_hub = False
+                                in_work_progress = False
                             task_id, opened_history, pending_session_name = None, False, None
-                            last_daily_reply = None
+                            last_main_reply = None
                             break
                         selected_startup_session = startup_resume
                         if choice.startswith('proactive-chat:'):
                             draft = previous_draft
                             open_proactive(int(choice.split(':', 1)[1]))
                             continue
-                        if choice.startswith('daily-chat:'):
+                        if choice.startswith('main-conversation:'):
                             daily_id = int(choice.split(':', 1)[1])
                             try:
-                                opened = call_api('/daily-chat/session', method='PUT', body={'action': 'open', 'session_id': daily_id})
+                                opened = call_api('/main-conversation/session', method='PUT', body={'action': 'open', 'session_id': daily_id})
                             except HTTPError as error:
                                 if error.code not in (409, 422):
                                     raise
                                 print_error(str(http_error_detail(error)))
                                 draft = previous_draft
                                 continue
-                            history = call_api('/daily-chat')
+                            history = call_api('/main-conversation')
                             daily_title, daily_title_loaded = history.get('session_title'), True
                             messages = history['messages']
-                            in_work_hub = False
-                            print('已打开日常聊天。')
+                            in_work_progress = False
+                            print('已打开主会话。')
                             selection = opened.get('model_selection') or history.get('session_model') or {}
                             model_alias, footer_models = selection.get('alias'), None
                             if opened.get('api_changed'):
@@ -4622,7 +4620,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             for message in messages:
                                 display_history_message(message)
                             task_id, opened_history, pending_session_name = None, False, None
-                            last_daily_reply = None
+                            last_main_reply = None
                             break
                         if not choice.isascii() or not choice.isdecimal() or len(choice) > 19:
                             print_error('请输入有效的会话 ID。')
@@ -4896,7 +4894,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                     if pending_session_name:
                         body['session_name'] = pending_session_name
                     try:
-                        if not office_request and workspace_chat and task_id is None and (link := call_api('/daily-chat/work-link').get('work_link')):
+                        if not office_request and workspace_chat and task_id is None and (link := call_api('/main-conversation/work-link').get('work_link')):
                             body['work_link'] = link
                         submitted = call_api('/runtime/tasks', method='POST', body=body)
                         task_id = submitted['task_id']
@@ -5153,7 +5151,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             body['model_alias'] = model_alias
                         if queued_prompt:
                             draft = previous_draft
-                        result, duration = request_daily_reply(body, queue=daily_queue)
+                        result, duration = request_main_reply(body, queue=daily_queue)
                         if question := result.get('work_question'):
                             works = question['works']
                             choices = [(row['title'].translate(_TERMINAL_CONTROLS), row['state'] +
@@ -5186,13 +5184,13 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 prompt = user_input = works[index]['title']
                             if note:
                                 prompt = user_input = prompt + '\n补充要求：' + note
-                            result, duration = request_daily_reply(body, queue=daily_queue)
+                            result, duration = request_main_reply(body, queue=daily_queue)
                         if changes := result.get('work_changes'):
                             notice = '  ·  '.join(f"{row['title']}（{row['state']}）" for row in changes)
                             print(notice.translate(_TERMINAL_CONTROLS))
                         daily_title, daily_title_loaded = result.get('session_title'), True
-                        last_daily_reply = {
-                            'status': 'daily_reply', 'usage': result.get('usage'),
+                        last_main_reply = {
+                            'status': 'main_reply', 'usage': result.get('usage'),
                             'model_selection': {'alias': result.get('model_alias'),
                                                 'context_window': result.get('context_window')},
                         }
@@ -5292,8 +5290,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 continue
                             if selection == len(choices) - 2:
                                 if workspace_chat:
-                                    call_api('/daily-chat/session', method='PUT', body={'action': 'new'})
-                                    last_daily_reply = None
+                                    call_api('/main-conversation/session', method='PUT', body={'action': 'new'})
+                                    last_main_reply = None
                                     daily_title, daily_title_loaded = None, True
                                 task_id, opened_history, pending_session_name = None, False, None
                                 model_alias, footer_models = None, None
@@ -5381,7 +5379,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         continue
                     body = {'prompt': prompt} | references
                     if workspace_chat and task is None and not background_handoff:
-                        link = result.get('work_link') if work_route else call_api('/daily-chat/work-link').get('work_link')
+                        link = result.get('work_link') if work_route else call_api('/main-conversation/work-link').get('work_link')
                         if link:
                             body['work_link'] = link
                     if input_images:

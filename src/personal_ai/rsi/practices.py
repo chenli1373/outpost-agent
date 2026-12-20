@@ -101,13 +101,13 @@ def invalid_practices(db, root, project):
             continue
         evidence = anchors + exceptions + [source]
         tasks = json.dumps([item['task'] for item in evidence])
-        receipt = db.execute("""SELECT max(t.receipt) FROM daily_work_tasks t
-            JOIN daily_chat_messages m ON m.id=t.receipt WHERE m.session_id=?
+        receipt = db.execute("""SELECT max(t.receipt) FROM main_work_tasks t
+            JOIN main_conversation_messages m ON m.id=t.receipt WHERE m.session_id=?
             AND t.task IN (SELECT value FROM json_each(?))""", (origin, tasks)).fetchone()[0]
         through = max(receipt or 0, max(item['message'] for item in evidence))
         owners = [origin]
         owners.extend(item[0] for item in db.execute(
-            'SELECT owner FROM daily_work_sources WHERE origin=? AND through>=?', (origin, through)))
+            'SELECT owner FROM main_work_sources WHERE origin=? AND through>=?', (origin, through)))
         for owner in dict.fromkeys(owners):
             report = get_report(owner)
             current = next((item for item in report['items']

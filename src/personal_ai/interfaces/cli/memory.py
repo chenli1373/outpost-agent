@@ -301,7 +301,7 @@ def _save_requested_preference(payload, project_key, call, choose, display):
         display('这条记忆将在 ' + datetime.fromisoformat(payload['expires_at']).astimezone().strftime('%Y-%m-%d %H:%M') + ' 失效，到期后不再用于新对话。')
     if channel:
         display('电脑聊天不使用这条偏好。可说“查看微信记忆”或“开启微信记忆共享”。')
-    elif not project and not call('/daily-chat?limit=1')['memory_sharing']['enabled']:
+    elif not project and not call('/main-conversation?limit=1')['memory_sharing']['enabled']:
         display('聊天模型还不能读取个人记忆。想在新对话中使用，可以说“开启记忆共享”。')
     return True
 
@@ -438,7 +438,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
 
     if request := event_request(prompt):
         if request == 'patterns':
-            report = call('/daily-chat/work-patterns')
+            report = call('/main-conversation/work-patterns')
             groups = report['items']
             if not groups:
                 reasons = {
@@ -476,7 +476,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(f"说“查看原文 {groups[0]['support'][0]['message']}”核对当时的说法。")
             return True
         query = {'decisions': '?decisions_only=true', 'review': '?review=true'}.get(request, '')
-        data = call('/daily-chat/work-events' + query)
+        data = call('/main-conversation/work-events' + query)
         if request == 'review' and not data['items']:
             display('当前工作还没有可核对的正式验收记录。说“查看工作时间线”可以先回顾讨论和进度。')
             return True
@@ -514,7 +514,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             return True
     operation, target, replacement = action
     if operation == 'repeat_reply':
-        messages = call('/daily-chat?limit=1')['messages']
+        messages = call('/main-conversation?limit=1')['messages']
         if messages and messages[-1]['role'] == 'assistant':
             display(messages[-1]['content'].translate(TERMINAL_CONTROLS))
         else:
@@ -524,7 +524,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not project_key:
             display('请先打开对应的项目，再说“查看项目记忆共享”。')
             return True
-        path = '/daily-chat/memories/project-sharing?' + urlencode({'project_key': project_key})
+        path = '/main-conversation/memories/project-sharing?' + urlencode({'project_key': project_key})
         policy = call(path)
         display(f"当前项目 · {project_key} · {policy['model']}".translate(TERMINAL_CONTROLS))
         display('适用于普通项目对话和个人技能。其他工作流、微信和个人聊天有各自的设置。')
@@ -571,7 +571,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         if not project_key:
             display('请先打开对应的项目，再说“查看项目记忆”。')
             return True
-        items = call('/daily-chat/memories/project?' + urlencode({'project_key': project_key, 'source': 'all'}))['items']
+        items = call('/main-conversation/memories/project?' + urlencode({'project_key': project_key, 'source': 'all'}))['items']
         now = datetime.now(timezone.utc).timestamp()
         labels = []
         numbers = []
@@ -621,7 +621,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             else:
                 params['before'] = pages[-1]
             query = '?' + urlencode(params) if params else ''
-            report = call('/daily-chat/memories/suggestions' + query)
+            report = call('/main-conversation/memories/suggestions' + query)
             items = report['items']
             methods = report.get('methods', [])
             if not items and not methods:
@@ -670,7 +670,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                                    '只补全来源记录，不启动验证、不发布，也不改变共享设置。']) != 1:
                     return True
                 try:
-                    call('/daily-chat/work-patterns/confirm-source', method='POST', body=dict(
+                    call('/main-conversation/work-patterns/confirm-source', method='POST', body=dict(
                         project_key=project_key, revision=group['revision'], candidate=number, confirm=True))
                 except HTTPError as error:
                     if error.code != 409:
@@ -702,7 +702,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 if not rule or choose('仅在当前项目记住这条要求吗？', ['确认记住', '取消'], selected=1,
                                       details=[rule.translate(TERMINAL_CONTROLS)]) != 0:
                     return True
-            result = call('/daily-chat/work-patterns/confirm', method='POST',
+            result = call('/main-conversation/work-patterns/confirm', method='POST',
                           body=dict(project_key=project_key, revision=group['revision'], rule=rule))
             display(f"已在当前项目保存记忆 #{result['id']}。共享设置保持不变。可以说“查看项目记忆”。")
             return True
@@ -831,7 +831,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         show_project_learning(project_key, call, display)
         return True
     if operation == 'recent_stop':
-        items = call('/daily-chat/memories/last-recall').get('items', [])
+        items = call('/main-conversation/memories/last-recall').get('items', [])
         if not items:
             display('上次回复没有可核对的个人偏好。没有修改记忆。可以告诉我具体想改什么。')
             return True
@@ -845,7 +845,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
         display('已停用这条偏好。从下一条消息起不再作为个人记忆使用。原来的聊天记录仍保留。')
         return True
     if operation == 'recall':
-        data = call('/daily-chat/memories/last-recall')
+        data = call('/main-conversation/memories/last-recall')
         record = data['record']
         if not record:
             display('当前对话的上一条消息没有可核对的个人记忆使用记录。')
@@ -881,7 +881,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display('这里只能确认发送了哪些记忆，无法判断模型实际采纳了哪一条。')
         return True
     if operation == 'check':
-        report = call('/daily-chat/memories/check')
+        report = call('/main-conversation/memories/check')
         display(f"已检查本机个人记忆 {report['checked']} 条，包含微信专用偏好。没有修改任何记录。")
         if not report['items']:
             display('没有发现明显的重复、冲突、过期或来源问题。' if report['checked'] else '目前还没有已确认的个人记忆。')
@@ -892,10 +892,10 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
             display(f"可以说“查看记忆 {report['items'][0]['ids'][0]} 的来源”核对原话。")
         return True
     if operation == 'profile':
-        _show_profile(call('/daily-chat/memories/profile?view=' + target), target, display)
+        _show_profile(call('/main-conversation/memories/profile?view=' + target), target, display)
         return True
     if operation in ('wechat_enable', 'wechat_disable'):
-        path = '/daily-chat/memories/wechat'
+        path = '/main-conversation/memories/wechat'
         if operation == 'wechat_disable':
             call(path, method='PUT', body={'mode': 'off'})
             display('已关闭微信记忆共享。已有聊天记录仍保留。')
@@ -915,7 +915,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
     if operation in ('enable', 'disable'):
         body = {'enabled': operation == 'enable'}
         if body['enabled']:
-            policy = call('/daily-chat?limit=1')['memory_sharing']
+            policy = call('/main-conversation?limit=1')['memory_sharing']
             if policy['enabled']:
                 display('当前聊天模型已可使用个人记忆。')
                 return True
@@ -924,7 +924,7 @@ def manage_personal_memory(prompt, call, choose, display, project_key=None, *, a
                 display('未开启共享。')
                 return True
             body['expected_identity'] = policy['memory_identity']
-        result = call('/daily-chat/memories/sharing', method='PUT', body=body)
+        result = call('/main-conversation/memories/sharing', method='PUT', body=body)
         display('已开启个人记忆共享。可以随时说“关闭记忆共享”。' if result['sharing'] else '已关闭记忆共享。本机记忆仍保留。')
         return True
     def show_history(number):

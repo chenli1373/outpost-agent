@@ -8,7 +8,7 @@ def clean(value):
 
 
 def counts(summary):
-    proactive = summary.get('proactive_messages', summary.get('daily_chat', {}))
+    proactive = summary.get('proactive_messages', summary.get('main_conversation', {}))
     work = summary.get('work_tasks', {})
     return tuple(f'{n} {label}' if n else '' for n, label in (
         (proactive.get('unread_count'), '未读'), (work.get('pending_approval'), '待审批'),
@@ -47,12 +47,12 @@ def space_sessions(sessions):
         identifier = str(item['session_id'])
         if identifier.startswith('proactive-chat:'):
             proactive.append(item)
-        elif identifier.startswith('daily-chat:'):
+        elif identifier.startswith('main-conversation:'):
             main.append(item)
         else:
             projects.setdefault(item.get('directory'), []).append(item)
     if not main:
-        main.insert(0, dict(session_id='daily', title='当前主会话', status='', directory='主会话'))
+        main.insert(0, dict(session_id='main', title='当前主会话', status='', directory='主会话'))
     hub = dict(session_id='hub', title='工作总览', status='', directory='工作进展')
     return main + proactive + [hub] + [item for group in projects.values() for item in group], len(main) + len(proactive)
 
@@ -61,8 +61,8 @@ def destinations(sessions, summary, current, work):
     items, split = space_sessions(sessions)
     rows = [(str(item['session_id']), clean(item['title']), item.get('status') == '未读') for item in items]
     if not current:
-        owner = summary.get('main_conversation', summary.get('daily_chat', {})).get('active_session_id')
-        current = 'hub' if work else f'daily-chat:{owner}'
+        owner = summary.get('main_conversation', summary.get('main_conversation', {})).get('active_session_id')
+        current = 'hub' if work else f'main-conversation:{owner}'
     index = next((i for i, row in enumerate(rows) if row[0] == current), split if work else 0)
     return rows, split, index
 

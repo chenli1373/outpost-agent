@@ -113,14 +113,14 @@ def _chat_phase(task, *, responding=False):
             'interrupted': '已中断', 'paused': '已暂停', 'cancelled': '已取消',
             'failed': '失败', 'blocked': '受阻', 'awaiting_user': '待确认',
             'context_limit': '上下文超限', 'output_limit': '输出达上限',
-            'iteration_limit': '回合达上限', 'daily_reply': '闲聊上轮'}.get(status, status or '就绪')
+            'iteration_limit': '回合达上限', 'main_reply': '闲聊上轮'}.get(status, status or '就绪')
 
 
 def format_chat_status(task, model_alias=None, *, responding=False):
     task = task or {}
     usage = task.get('usage') or {}
     token = usage.get('reported_tokens')
-    daily = task.get('status') == 'daily_reply'
+    daily = task.get('status') == 'main_reply'
     selection = task.get('model_selection') or {}
     token_status = '未知' if daily else '—'
     if token is not None:
@@ -147,7 +147,7 @@ def format_chat_status(task, model_alias=None, *, responding=False):
     remaining, limit = usage.get('context_chars_remaining'), usage.get('context_chars_limit')
     if remaining is not None and limit:
         fields.append(f'上下文余 {remaining:,}/{limit:,} 字符')
-    elif daily:
+    elif main:
         if (window := selection.get('context_window')) is not None:
             fields.append(f'模型窗口 {window:,} Token')
     elif task:
@@ -166,7 +166,7 @@ def format_chat_footer(task):
     task = task or {}
     usage = task.get('usage') or {}
     fields = []
-    if task.get('interrupted_web_resume_available') or task.get('status') not in (None, 'running', 'completed', 'daily_reply'):
+    if task.get('interrupted_web_resume_available') or task.get('status') not in (None, 'running', 'completed', 'main_reply'):
         fields.append(_chat_phase(task))
     if (tokens := usage.get('reported_tokens')) is not None:
         suffix = '（部分）' if usage.get('token_status') == 'partial' else ''

@@ -1,4 +1,4 @@
-"""工作总会话只路由和展示摘要，执行及权限留给 Runtime。"""
+"""工作进展只路由和展示摘要，执行及权限留给 Runtime。"""
 import json
 import re
 
@@ -135,8 +135,8 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
                         AND role='assistant' AND content<>'' ORDER BY id DESC LIMIT 1''', (row['session_id'],)).fetchone()
                     row['result_summary'] = answer[0] if answer else None
     messages = {'create': '确认后将按这段要求新建工作。', 'approve': '请核对具体操作和影响，再决定是否允许。',
-                'discuss': '没有更改任何工作。可以在日常聊天中讨论方案。',
-                'route': '这是新工作吗？也可以补充要继续或查看的工作名称。', 'handoff': '请核对从日常聊天交来的要求。',
+                'discuss': '没有更改任何工作。可以在主会话中讨论方案。',
+                'route': '这是新工作吗？也可以补充要继续或查看的工作名称。', 'handoff': '请核对从主会话交来的要求。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
     if intent == 'inspect' and not count:
         messages[intent] = ('没有符合这次查询的工作。' if tasks else '目前还没有工作。直接告诉我想做什么，我会在这里跟进。')
@@ -148,7 +148,7 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
         messages[intent] = f'请选择要{ACTIONS[intent][0]}的工作。' if rows else '没有找到当前能这样操作的工作。请查看进度或待处理事项。'
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
-    return dict(space='work', session_role='work_hub', intent=intent, prompt=text, candidates=rows,
+    return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'route', 'approve', 'handoff'))
 

@@ -11,27 +11,27 @@ from . import work_items
 
 
 SCHEMA = '''
-CREATE TABLE IF NOT EXISTS daily_learning_exclusions (
-    owner INTEGER PRIMARY KEY REFERENCES daily_chat_sessions(id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS main_learning_exclusions (
+    owner INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS daily_dream_policy (
-    owner INTEGER PRIMARY KEY REFERENCES daily_chat_sessions(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS main_dream_policy (
+    owner INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
     identity TEXT NOT NULL, idle INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS daily_dream_queue (
+CREATE TABLE IF NOT EXISTS main_dream_queue (
     owner INTEGER, number INTEGER, stamp TEXT NOT NULL, status TEXT NOT NULL,
     updated REAL NOT NULL, PRIMARY KEY(owner,number),
-    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+    FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS daily_dream_versions (
+CREATE TABLE IF NOT EXISTS main_dream_versions (
     owner INTEGER, number INTEGER, version INTEGER, through INTEGER NOT NULL,
     facts TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY(owner,number,version),
-    FOREIGN KEY(owner,number) REFERENCES daily_work_items(owner,number) ON DELETE CASCADE
+    FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
 );
-CREATE TRIGGER IF NOT EXISTS dream_source_removed AFTER DELETE ON daily_work_sources BEGIN
-    DELETE FROM daily_dream_versions WHERE owner=OLD.owner;
-    UPDATE daily_dream_queue SET stamp=hex(randomblob(16)),status='pending' WHERE owner=OLD.owner;
+CREATE TRIGGER IF NOT EXISTS dream_source_removed AFTER DELETE ON main_work_sources BEGIN
+    DELETE FROM main_dream_versions WHERE owner=OLD.owner;
+    UPDATE main_dream_queue SET stamp=hex(randomblob(16)),status='pending' WHERE owner=OLD.owner;
 END;
 '''
 
@@ -58,7 +58,7 @@ def _version(row):
 def latest(db, owner, number):
     if not number:
         return None
-    row = db.execute('''SELECT version,through,facts,created FROM daily_dream_versions
+    row = db.execute('''SELECT version,through,facts,created FROM main_dream_versions
         WHERE owner=? AND number=? ORDER BY version DESC LIMIT 1''', (owner, number)).fetchone()
     if row:
         return _version(row)
@@ -69,7 +69,7 @@ def history(records):
         db.execute('BEGIN')
         owner = records._current(db)
         number = work_items.focus(db, owner)
-        rows = db.execute("""SELECT version,through,facts,created FROM daily_dream_versions
+        rows = db.execute("""SELECT version,through,facts,created FROM main_dream_versions
             WHERE owner=? AND number=? ORDER BY version DESC LIMIT 2""", (owner, number)).fetchall()
     versions = [_version(row) for row in rows]
     current = versions[0] if versions else None
@@ -83,35 +83,35 @@ def history(records):
 
 def touch(db, owner, number, *, invalidate=False):
     if invalidate:
-        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=?', (owner, number))
-    if db.execute("SELECT 1 FROM daily_dream_queue WHERE owner=? AND number=? AND status='uncertain'",
+        db.execute('DELETE FROM main_dream_versions WHERE owner=? AND number=?', (owner, number))
+    if db.execute("SELECT 1 FROM main_dream_queue WHERE owner=? AND number=? AND status='uncertain'",
                   (owner, number)).fetchone():
         return
-    db.execute('''INSERT OR REPLACE INTO daily_dream_queue
-        SELECT owner,?,?,'pending',unixepoch() FROM daily_dream_policy WHERE owner=?''',
+    db.execute('''INSERT OR REPLACE INTO main_dream_queue
+        SELECT owner,?,?,'pending',unixepoch() FROM main_dream_policy WHERE owner=?''',
                (number, uuid4().hex, owner))
 
 
 def excluded(db, owner):
-    return bool(db.execute('SELECT 1 FROM daily_learning_exclusions WHERE owner=?', (owner,)).fetchone())
+    return bool(db.execute('SELECT 1 FROM main_learning_exclusions WHERE owner=?', (owner,)).fetchone())
 
 
 def exclude(db, owner):
     # 已接续会话可以引用本会话的原话，需要同步清除它们的派生摘要。
-    db.execute("""INSERT OR IGNORE INTO daily_learning_exclusions(owner)
-        SELECT ? UNION SELECT owner FROM daily_work_sources WHERE origin=?""", (owner, owner))
-    for table in ('daily_dream_versions', 'daily_dream_queue', 'daily_dream_policy'):
-        db.execute(f'DELETE FROM {table} WHERE owner IN (SELECT owner FROM daily_learning_exclusions)')
+    db.execute("""INSERT OR IGNORE INTO main_learning_exclusions(owner)
+        SELECT ? UNION SELECT owner FROM main_work_sources WHERE origin=?""", (owner, owner))
+    for table in ('main_dream_versions', 'main_dream_queue', 'main_dream_policy'):
+        db.execute(f'DELETE FROM {table} WHERE owner IN (SELECT owner FROM main_learning_exclusions)')
 
 
 def inherit(db, owner, source):
     if excluded(db, source):
         exclude(db, owner)
         return
-    for table, fields in (('daily_dream_policy', 'identity,idle'),
-                          ('daily_dream_versions', 'number,version,through,facts,created'),
+    for table, fields in (('main_dream_policy', 'identity,idle'),
+                          ('main_dream_versions', 'number,version,through,facts,created'),
                           ('work_practice_candidates', 'number,version,evidence'),
-                          ('daily_dream_queue', "number,hex(randomblob(16)),CASE WHEN status='running' THEN 'uncertain' ELSE status END,updated")):
+                          ('main_dream_queue', "number,hex(randomblob(16)),CASE WHEN status='running' THEN 'uncertain' ELSE status END,updated")):
         db.execute(f'INSERT INTO {table} SELECT ?,{fields} FROM {table} WHERE owner=?', (owner, source))
 
 
@@ -127,14 +127,14 @@ def manage(records, action, model, identity, confirmation, idle=300):
         if action == 'dream_private':
             owner = records._active_session(db)
             exclude(db, owner)
-        source_private = bool(db.execute('''SELECT 1 FROM daily_work_sources s
-            JOIN daily_learning_exclusions e ON e.owner=s.origin WHERE s.owner=?''', (owner,)).fetchone())
+        source_private = bool(db.execute('''SELECT 1 FROM main_work_sources s
+            JOIN main_learning_exclusions e ON e.owner=s.origin WHERE s.owner=?''', (owner,)).fetchone())
         if action == 'dream_resume':
             if confirmation != token:
                 raise StateConflict('会话或模型已变化，请重新确认。')
             if source_private:
                 raise StateConflict('接续来源仍禁止学习。请先打开原会话恢复学习，或开始空白对话。')
-            db.execute('DELETE FROM daily_learning_exclusions WHERE owner=?', (owner,))
+            db.execute('DELETE FROM main_learning_exclusions WHERE owner=?', (owner,))
         if action == 'dream_on' and excluded(db, owner):
             raise StateConflict('本段对话已禁止学习。请先说“恢复这段对话的学习”。')
         result = control(db, owner, work_items.focus(db, owner), action, identity, idle)
@@ -143,45 +143,45 @@ def manage(records, action, model, identity, confirmation, idle=300):
 
 
 def control(db, owner, number, action, identity, idle):
-    policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
+    policy = db.execute('SELECT * FROM main_dream_policy WHERE owner=?', (owner,)).fetchone()
     unchanged = action == 'dream_on' and bool(policy) and policy['identity'] == identity and policy['idle'] == idle
     if action == 'dream_on' and not unchanged:
         if policy and policy['identity'] != identity:
-            db.execute('DELETE FROM daily_dream_versions WHERE owner=?', (owner,))
-        db.execute('INSERT OR REPLACE INTO daily_dream_policy VALUES (?,?,?)', (owner, identity, idle))
-        for row in db.execute('SELECT number FROM daily_work_items WHERE owner=?', (owner,)):
+            db.execute('DELETE FROM main_dream_versions WHERE owner=?', (owner,))
+        db.execute('INSERT OR REPLACE INTO main_dream_policy VALUES (?,?,?)', (owner, identity, idle))
+        for row in db.execute('SELECT number FROM main_work_items WHERE owner=?', (owner,)):
             touch(db, owner, row[0])
     elif action == 'dream_off':
-        db.execute('DELETE FROM daily_dream_versions WHERE owner=?', (owner,))
-        db.execute('DELETE FROM daily_dream_policy WHERE owner=?', (owner,))
-        db.execute('DELETE FROM daily_dream_queue WHERE owner=?', (owner,))
+        db.execute('DELETE FROM main_dream_versions WHERE owner=?', (owner,))
+        db.execute('DELETE FROM main_dream_policy WHERE owner=?', (owner,))
+        db.execute('DELETE FROM main_dream_queue WHERE owner=?', (owner,))
     elif action == 'dream_retry':
         if not policy or identity != policy['identity'] or not number:
             raise StateConflict('请先选择工作并为当前模型开启空闲整理。')
-        if db.execute("SELECT 1 FROM daily_dream_queue WHERE owner=? AND number=? AND status='running'",
+        if db.execute("SELECT 1 FROM main_dream_queue WHERE owner=? AND number=? AND status='running'",
                       (owner, number)).fetchone():
             raise StateConflict('这项工作正在整理，请稍后说“查看整理状态”。')
         touch(db, owner, number)
-        db.execute("UPDATE daily_dream_queue SET status='requested',stamp=? WHERE owner=? AND number=?",
+        db.execute("UPDATE main_dream_queue SET status='requested',stamp=? WHERE owner=? AND number=?",
                    (uuid4().hex, owner, number))
     elif action == 'dream_undo':
         previous = latest(db, owner, number)
         if not previous:
             raise StateConflict('当前工作没有可回退的模型摘要。')
-        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version=?',
+        db.execute('DELETE FROM main_dream_versions WHERE owner=? AND number=? AND version=?',
                    (owner, number, previous['version']))
-        db.execute("UPDATE daily_dream_queue SET status='paused', stamp=? WHERE owner=? AND number=?",
+        db.execute("UPDATE main_dream_queue SET status='paused', stamp=? WHERE owner=? AND number=?",
                    (uuid4().hex, owner, number))
-    policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
-    rows = db.execute('''SELECT i.title,q.number,q.status FROM daily_dream_queue q
-        JOIN daily_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
+    policy = db.execute('SELECT * FROM main_dream_policy WHERE owner=?', (owner,)).fetchone()
+    rows = db.execute('''SELECT i.title,q.number,q.status FROM main_dream_queue q
+        JOIN main_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
     queue = [dict(r) for r in rows]
     for item in queue:
         if item['status'] == 'suggestions':
             pending = {}
             if item['number'] == number:
                 saved = {row[0] for row in db.execute('''SELECT evidence FROM work_practice_candidates
-                    WHERE owner=? AND number=? AND version=(SELECT max(version) FROM daily_dream_versions
+                    WHERE owner=? AND number=? AND version=(SELECT max(version) FROM main_dream_versions
                     WHERE owner=? AND number=?)''', (owner, number, owner, number))}
                 # 旧版队列只保留提示，沿用实时核对。
                 pending = {key: conflict for key, conflict in _candidates(db, owner, number).items()
@@ -209,26 +209,26 @@ def legacy_through(db):
 
 def _messages(db, owner, number, after):
     return db.execute(f'''WITH scope(origin,through) AS (
-        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM daily_work_sources WHERE owner=?)
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
         SELECT m.id,CASE WHEN c.replacement IS NULL THEN m.role ELSE 'user' END role,
             (m.role='user' AND c.replacement IS NULL AND EXISTS (
-                SELECT 1 FROM daily_work_drafts draft
-                JOIN daily_chat_messages reply ON reply.id=draft.message
-                JOIN daily_work_members member ON member.message=reply.id
-                WHERE draft.message=(SELECT min(next.id) FROM daily_chat_messages next
+                SELECT 1 FROM main_work_drafts draft
+                JOIN main_conversation_messages reply ON reply.id=draft.message
+                JOIN main_work_members member ON member.message=reply.id
+                WHERE draft.message=(SELECT min(next.id) FROM main_conversation_messages next
                     WHERE next.session_id=m.session_id AND next.id>m.id)
                 AND member.number=w.number
-                AND reply.id<=s.through AND NOT EXISTS (SELECT 1 FROM daily_work_changes changed
+                AND reply.id<=s.through AND NOT EXISTS (SELECT 1 FROM main_work_changes changed
                     WHERE changed.owner=? AND changed.message=reply.id)
             )) AS drafted,
             coalesce(c.replacement,substr(m.content,coalesce(seg.start,0)+1)) AS text
-        FROM daily_work_members w JOIN daily_chat_messages m ON m.id=w.message
+        FROM main_work_members w JOIN main_conversation_messages m ON m.id=w.message
         JOIN scope s ON s.origin=m.session_id AND m.id<=s.through
-        LEFT JOIN daily_work_segments seg ON seg.message=m.id
-        LEFT JOIN daily_work_changes c ON c.owner=? AND c.message=m.id
+        LEFT JOIN main_work_segments seg ON seg.message=m.id
+        LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
         WHERE w.number=? AND m.id>?
-        AND (m.role='user' OR m.id>? OR EXISTS (SELECT 1 FROM daily_memory_recall WHERE message=m.id))
-        AND NOT EXISTS (SELECT 1 FROM daily_memory_recall r WHERE r.message=m.id AND {_LINKED})
+        AND (m.role='user' OR m.id>? OR EXISTS (SELECT 1 FROM main_conversation_memory_recall WHERE message=m.id))
+        AND NOT EXISTS (SELECT 1 FROM main_conversation_memory_recall r WHERE r.message=m.id AND {_LINKED})
         AND m.source IN ('user','reply') AND coalesce(c.replacement,'x')!=''
         ORDER BY m.id LIMIT 25''', (owner, owner, owner, owner, number, after, legacy_through(db)))
 
@@ -248,7 +248,7 @@ def _pages(db, owner, number, after):
 def next_batch(records):
     with records.store.session() as db:
         owner = records._current(db)
-        policy = db.execute('SELECT * FROM daily_dream_policy WHERE owner=?', (owner,)).fetchone()
+        policy = db.execute('SELECT * FROM main_dream_policy WHERE owner=?', (owner,)).fetchone()
         if not policy or excluded(db, owner):
             return
         state = db.execute('SELECT activity_revision,activity_at FROM proactive_chat_state WHERE id=1').fetchone()
@@ -258,7 +258,7 @@ def next_batch(records):
         budget = records.store.daily_budget(db)
         if budget['used'] >= (budget['limit'] or 0):
             return
-        row = db.execute('''SELECT q.*,i.state,i.title FROM daily_dream_queue q JOIN daily_work_items i USING(owner,number)
+        row = db.execute('''SELECT q.*,i.state,i.title FROM main_dream_queue q JOIN main_work_items i USING(owner,number)
             WHERE q.owner=? AND (q.status='requested' OR (q.status='pending' AND q.updated<=? AND ?<=?))
             ORDER BY q.status='requested' DESC,i.state='当前' DESC,q.updated,i.revision DESC LIMIT 1''',
                          (owner, cutoff, last, cutoff)).fetchone()
@@ -269,7 +269,7 @@ def next_batch(records):
             # 老版本摘要中可能保存了带个人记忆的方案标题，保留用户自己的决定。
             for fact in previous['facts']:
                 if proposal := fact.get('proposal'):
-                    receipt = db.execute(f'SELECT {_LINKED} FROM daily_memory_recall r WHERE r.message=?',
+                    receipt = db.execute(f'SELECT {_LINKED} FROM main_conversation_memory_recall r WHERE r.message=?',
                                          (proposal['id'],)).fetchone()
                     restricted = bool(receipt[0]) if receipt else proposal['id'] <= legacy_through(db)
                     if restricted:
@@ -288,7 +288,7 @@ def next_batch(records):
         else:
             message = None
         if not messages or (not message and not any(m['role']=='user' for m in messages)):
-            db.execute('UPDATE daily_dream_queue SET status=? WHERE stamp=?',
+            db.execute('UPDATE main_dream_queue SET status=? WHERE stamp=?',
                        ('oversize' if message else 'sensitive' if skipped else 'done', row['stamp']))
             return
         # 用户对上批最后一条建议的简短确认需要保留建议原文。
@@ -305,14 +305,14 @@ def next_batch(records):
 def claim(db, job, stamp):
     # 与额度预留同事务。另一派发者即使已读取相同批次，也无法再次领取。
     check(db, job)
-    db.execute("UPDATE daily_dream_queue SET status='running',stamp=? WHERE stamp=?", (stamp, job['stamp']))
+    db.execute("UPDATE main_dream_queue SET status='running',stamp=? WHERE stamp=?", (stamp, job['stamp']))
 
 
 def check(db, job, *, dispatched=False):
-    if not db.execute('''SELECT 1 FROM daily_dream_queue q JOIN daily_dream_policy p USING(owner)
+    if not db.execute('''SELECT 1 FROM main_dream_queue q JOIN main_dream_policy p USING(owner)
         JOIN proactive_chat_state s ON s.session_id=q.owner AND s.id=1
         WHERE q.owner=? AND q.number=? AND q.stamp=? AND (q.status='running' AND ? OR q.status IN ('pending','requested') AND NOT ?) AND p.identity=?
-        AND NOT EXISTS (SELECT 1 FROM daily_learning_exclusions WHERE owner=q.owner)
+        AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions WHERE owner=q.owner)
         AND s.activity_revision=?''', (job['owner'], job['number'], job['stamp'],
                 dispatched, dispatched, job['identity'], job['activity'])).fetchone():
         raise StateConflict('空闲整理依据已变更')
@@ -352,19 +352,19 @@ def save(store, job, facts, *, dispatched=False, suggestions=False):
         check(db, job, dispatched=dispatched)
         version = (job['previous'] or {}).get('version', 0) + 1
         pair = job['owner'], job['number']
-        db.execute('''INSERT INTO daily_dream_versions(owner,number,version,through,facts) VALUES (?,?,?,?,?)''',
+        db.execute('''INSERT INTO main_dream_versions(owner,number,version,through,facts) VALUES (?,?,?,?,?)''',
                    (*pair, version, job['messages'][-1]['id'], json.dumps(facts, ensure_ascii=False)))
-        db.execute('DELETE FROM daily_dream_versions WHERE owner=? AND number=? AND version<=?', (*pair, version-3))
+        db.execute('DELETE FROM main_dream_versions WHERE owner=? AND number=? AND version<=?', (*pair, version-3))
         if suggestions and not job['more']:
             if suggestions is True:
                 suggestions = tuple(_candidates(db, *pair))
             db.executemany('INSERT INTO work_practice_candidates(owner,number,version,evidence) VALUES (?,?,?,?)',
                            ((*pair, version, key) for key in suggestions))
-        db.execute("UPDATE daily_dream_queue SET status=?,stamp=? WHERE stamp=?",
+        db.execute("UPDATE main_dream_queue SET status=?,stamp=? WHERE stamp=?",
                    ('pending' if job['more'] else 'suggestions' if suggestions else 'done', uuid4().hex, job['stamp']))
 
 
 def defer(store, job, status):
     with store.session() as db:
-        db.execute("""UPDATE daily_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?
+        db.execute("""UPDATE main_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?
                       AND status IN ('pending','requested','running')""", (status, job['stamp']))

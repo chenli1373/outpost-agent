@@ -130,7 +130,7 @@ def _show_dream_changes(data, display):
 
 def _dream_control(api, action, display, confirm):
     def request(name, **fields):
-        return api('/daily-chat/dreaming', method='POST', body={'action': name, **fields})
+        return api('/main-conversation/dreaming', method='POST', body={'action': name, **fields})
 
     if action == 'dream_resume':
         state = request('dream_status')
@@ -200,7 +200,7 @@ def _dream_control(api, action, display, confirm):
 def handle_handoff(api, intent, *, display, choose, confirm):
     action, params = intent
     if action == 'outputs':
-        data = api('/daily-chat/work-outputs')
+        data = api('/main-conversation/work-outputs')
         tasks, drafts = data['tasks'], data.get('drafts', [])
         if drafts:
             numbers = {item['id']: item['version'] for item in drafts}
@@ -234,11 +234,11 @@ def handle_handoff(api, intent, *, display, choose, confirm):
                 display('  提交的材料  ' + '、'.join(names))
         return
     if action == 'dream_history':
-        return _show_dream_changes(api('/daily-chat/dreaming/history'), display)
+        return _show_dream_changes(api('/main-conversation/dreaming/history'), display)
     if action.startswith('dream_'):
         return _dream_control(api, action, display, confirm)
     if action in ('current', 'previous', 'choose'):
-        options = api('/daily-chat/work-options?' + urlencode(params))
+        options = api('/main-conversation/work-options?' + urlencode(params))
         others = options['others']
         if action == 'current' and not options['current']:
             display('当前总会话还没有新消息。可以直接继续，或说“继续上一个会话的工作”。')
@@ -257,7 +257,7 @@ def handle_handoff(api, intent, *, display, choose, confirm):
             return
         action, params = 'continue', {'source': selected['id'], 'last': selected['last']}
     if action == 'check_finish':
-        options = api('/daily-chat/work', method='POST', body={'action': 'overview'})['works']
+        options = api('/main-conversation/work', method='POST', body={'action': 'overview'})['works']
         if not options or options[0]['state'] != '当前':
             display('当前没有选中的工作。可以说“查看工作清单”。')
             return
@@ -269,7 +269,7 @@ def handle_handoff(api, intent, *, display, choose, confirm):
         action, params = ('hold' if index == 1 else 'finish'), {'number': current['number']}
     if action in ('remove', 'clear') and not confirm('仅移除此会话的交接引用，保留原聊天。输入“确认”继续，回车取消 › '):
         return
-    result = api('/daily-chat/work', method='POST', body={'action': action, **params})
+    result = api('/main-conversation/work', method='POST', body={'action': action, **params})
     if action in ('continue', 'show', 'inspect_item'):
         _display_works(display, result.get('works', []))
     if action == 'summary':
@@ -365,15 +365,15 @@ def handle_handoff(api, intent, *, display, choose, confirm):
 
 def _show_version(api, selected, display):
     message = selected['id']
-    path = (f"/daily-chat/work-files/{selected['task']}/{message}" if selected.get('task')
-            else f'/daily-chat/drafts/{message}')
+    path = (f"/main-conversation/work-files/{selected['task']}/{message}" if selected.get('task')
+            else f'/main-conversation/drafts/{message}')
     display(f"{selected['title']} · 第{selected['version']}版\n" + api(path)['content'])
 
 
 def select_version(api, intent, *, choose, display, viewed=None):
     from ...domain.work_versions import version_index
     action, ref = intent
-    data = api('/daily-chat/work-outputs')
+    data = api('/main-conversation/work-outputs')
     versions = list(data.get('drafts', []))
     for task in data.get('tasks', []):
         for file in task['files']:
@@ -430,7 +430,7 @@ def select_version(api, intent, *, choose, display, viewed=None):
             viewed[scope] = selected['root']
         return
     if task_id := selected.get('task'):
-        path = f'/daily-chat/work-files/{task_id}/{message}'
+        path = f'/main-conversation/work-files/{task_id}/{message}'
         if action == 'revise':
             model = api(f'/runtime/tasks/{task_id}/models')['current'] or {}
             if not model.get('configuration'):
@@ -443,7 +443,7 @@ def select_version(api, intent, *, choose, display, viewed=None):
             display('这是任务交付的文件。' + ('保存位置 ' + selected['path'] if selected['latest'] else '可说“查看' + label + '”核对历史正文。'))
         return
     if action == 'save':
-        result = api(f'/daily-chat/drafts/{message}/save', method='POST')
+        result = api(f'/main-conversation/drafts/{message}/save', method='POST')
         display(f"{label}已另存到 {result['path']}")
     else:
         display(f"以{label}为底稿，原来的版本都会保留。")

@@ -216,7 +216,7 @@ def main():
     window.connect('delete-event', hide)
     window.connect('configure-event', configure)
     app.connect('activate', lambda *_: window.present())
-    action('daily', '日常聊天', lambda: evaluate("setArea('daily')"), '<Primary>1')
+    action('daily', '主会话', lambda: evaluate("setArea('daily')"), '<Primary>1')
     action('work', '工作任务', lambda: evaluate("setArea('work')"), '<Primary>2')
     for value, label in [('system', '跟随系统'), ('light', '浅色'), ('dark', '深色')]:
         item = Gio.SimpleAction.new('theme-' + value, None)

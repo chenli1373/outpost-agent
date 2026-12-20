@@ -10,9 +10,9 @@ from .memory_schema import memory_version, verify_memory_schema
 # 迁移时保留原编号与秒级时间。JSON 保持文本编码，便于保留原始版本。
 _FIELDS = {
     'memory_deletion_audit': {'id': 'BIGINT', 'memory_id': 'BIGINT', 'key_digest': 'TEXT', 'scope_digest': 'TEXT'},
-    'daily_chat_messages': {'id': 'BIGINT', 'session_id': 'BIGINT', 'source': 'TEXT'},
-    'daily_work_sources': {'owner': 'BIGINT', 'origin': 'BIGINT', 'through': 'BIGINT'},
-    'daily_dream_queue': {'owner': 'BIGINT', 'number': 'BIGINT', 'stamp': 'TEXT', 'status': 'TEXT',
+    'main_conversation_messages': {'id': 'BIGINT', 'session_id': 'BIGINT', 'source': 'TEXT'},
+    'main_work_sources': {'owner': 'BIGINT', 'origin': 'BIGINT', 'through': 'BIGINT'},
+    'main_dream_queue': {'owner': 'BIGINT', 'number': 'BIGINT', 'stamp': 'TEXT', 'status': 'TEXT',
                           'updated': 'DOUBLE PRECISION'},
     'runtime_tasks': {'id': 'BIGINT', 'previous_task_id': 'BIGINT', 'status': 'TEXT'},
     'runtime_sessions': {'id': 'BIGINT', 'task_id': 'BIGINT', 'attempt_id': 'BIGINT', 'status': 'TEXT'},
@@ -23,10 +23,10 @@ _FIELDS = {
     'wechat_web_approvals': {'id': 'BIGINT', 'input_id': 'BIGINT', 'request_id': 'TEXT', 'delivery_status': 'TEXT'},
     'memories': {'id': 'BIGINT', 'recorded_at': 'BIGINT', 'expires_at': 'BIGINT',
                  'source_ticket': 'BIGINT', 'source_batch': 'BIGINT', 'replaced_id': 'BIGINT'},
-    'daily_memory_recall': {'message': 'BIGINT', 'available': 'INTEGER', 'selected': 'INTEGER',
+    'main_conversation_memory_recall': {'message': 'BIGINT', 'available': 'INTEGER', 'selected': 'INTEGER',
                             'estimated_tokens': 'INTEGER', 'memory_ids': 'TEXT', 'diagnostics': 'TEXT'},
-    'daily_learning_exclusions': {'owner': 'BIGINT'},
-    'daily_dream_versions': {'owner': 'BIGINT', 'number': 'BIGINT', 'version': 'BIGINT',
+    'main_learning_exclusions': {'owner': 'BIGINT'},
+    'main_dream_versions': {'owner': 'BIGINT', 'number': 'BIGINT', 'version': 'BIGINT',
                              'through': 'BIGINT', 'facts': 'TEXT', 'created': 'TEXT'},
 }
 _OPTIONAL = {'runtime_': ('runtime_tasks', 'runtime_sessions', 'runtime_input_queue'),
@@ -34,19 +34,19 @@ _OPTIONAL = {'runtime_': ('runtime_tasks', 'runtime_sessions', 'runtime_input_qu
 _UNIQUE = {'runtime_input_queue': ['source', 'request_id'], 'wechat_private_inputs': ['generation', 'source_id'],
            'wechat_web_approvals': ['request_id']}
 _NULLABLE = {'memories': {'recorded_at', 'expires_at', 'source_ticket', 'source_batch', 'replaced_id'},
-             'daily_memory_recall': {'diagnostics'}, 'daily_chat_messages': {'session_id'},
+             'main_conversation_memory_recall': {'diagnostics'}, 'main_conversation_messages': {'session_id'},
              'runtime_tasks': {'previous_task_id'}, 'runtime_sessions': {'attempt_id'},
              'wechat_private_inputs': {'task_id', 'session_id', 'input_id'}}
-_KEYS = {'daily_dream_queue': ['owner', 'number'], 'daily_work_sources': ['owner', 'origin'],
-         'daily_memory_recall': ['message'], 'daily_learning_exclusions': ['owner'],
-         'daily_dream_versions': ['owner', 'number', 'version']}
+_KEYS = {'main_dream_queue': ['owner', 'number'], 'main_work_sources': ['owner', 'origin'],
+         'main_conversation_memory_recall': ['message'], 'main_learning_exclusions': ['owner'],
+         'main_dream_versions': ['owner', 'number', 'version']}
 _REFERENCES = {
     'memory_deletion_audit': [],
-    'daily_chat_messages': [('session_id', 'daily_chat_sessions', 'id', 'NO ACTION')],
-    'daily_work_sources': [('owner', 'daily_chat_sessions', 'id', 'CASCADE'),
-                           ('origin', 'daily_chat_sessions', 'id', 'CASCADE')],
-    'daily_dream_queue': [('owner', 'daily_work_items', 'owner', 'CASCADE'),
-                          ('number', 'daily_work_items', 'number', 'CASCADE')],
+    'main_conversation_messages': [('session_id', 'main_conversation_sessions', 'id', 'NO ACTION')],
+    'main_work_sources': [('owner', 'main_conversation_sessions', 'id', 'CASCADE'),
+                           ('origin', 'main_conversation_sessions', 'id', 'CASCADE')],
+    'main_dream_queue': [('owner', 'main_work_items', 'owner', 'CASCADE'),
+                          ('number', 'main_work_items', 'number', 'CASCADE')],
     'runtime_tasks': [('previous_task_id', 'runtime_tasks', 'id', 'NO ACTION')],
     'runtime_sessions': [('task_id', 'runtime_tasks', 'id', 'NO ACTION'),
                          ('attempt_id', 'runtime_attempts', 'id', 'NO ACTION')],
@@ -57,13 +57,13 @@ _REFERENCES = {
     'memories': [('source_ticket', 'tickets', 'id', 'NO ACTION'),
                  ('source_batch', 'skill_observation_batches', 'id', 'NO ACTION'),
                  ('replaced_id', 'memories', 'id', 'NO ACTION')],
-    'daily_memory_recall': [('message', 'daily_chat_messages', 'id', 'CASCADE')],
-    'daily_learning_exclusions': [('owner', 'daily_chat_sessions', 'id', 'CASCADE')],
-    'daily_dream_versions': [('owner', 'daily_work_items', 'owner', 'CASCADE'),
-                             ('number', 'daily_work_items', 'number', 'CASCADE')],
+    'main_conversation_memory_recall': [('message', 'main_conversation_messages', 'id', 'CASCADE')],
+    'main_learning_exclusions': [('owner', 'main_conversation_sessions', 'id', 'CASCADE')],
+    'main_dream_versions': [('owner', 'main_work_items', 'owner', 'CASCADE'),
+                             ('number', 'main_work_items', 'number', 'CASCADE')],
 }
-_JSON = {'daily_memory_recall': {'memory_ids': 'array', 'diagnostics': 'object'},
-         'daily_dream_versions': {'facts': 'array'}}
+_JSON = {'main_conversation_memory_recall': {'memory_ids': 'array', 'diagnostics': 'object'},
+         'main_dream_versions': {'facts': 'array'}}
 
 
 def schema_snapshot(db):
@@ -94,7 +94,7 @@ def _check_table(db, schema, table, fields):
     if (sorted(actual, key=str) != sorted(_REFERENCES[table], key=str)
             or any(fk['table'] not in schema['tables'] or fk['on_update'] != 'NO ACTION' for fk in links)):
         issues.append('外键或级联规则不匹配')
-    elif table in ('daily_dream_versions', 'daily_dream_queue') and len({fk['id'] for fk in links}) != 1:
+    elif table in ('main_dream_versions', 'main_dream_queue') and len({fk['id'] for fk in links}) != 1:
         issues.append('工作编号需要组合外键')
     if unique := _UNIQUE.get(table):
         if not any([part['name'] for part in index['parts'] if part['key']] == unique
@@ -133,7 +133,7 @@ def migration_contract(db):
     schema = schema_snapshot(db)
     payload = json.dumps(schema, sort_keys=True, separators=(',', ':')).encode()
     skipped = [table for prefix, group in _OPTIONAL.items()
-               if not any(name.startswith(prefix) for name in schema['tables']) for table in group]
+               if not any(name in group for name in schema['tables']) for table in group]
     checked = {table: fields for table, fields in _FIELDS.items() if table not in skipped}
     findings = {table: issues for table, fields in checked.items()
                 if (issues := _check_table(db, schema, table, fields))}
@@ -148,7 +148,7 @@ def migration_contract(db):
     try:
         daily = chat_version(db)
     except StateConflict as error:
-        findings['daily_schema_versions'] = [str(error)]
+        findings['main_conversation_schema_versions'] = [str(error)]
     return dict(chat_version=daily, memory_version=version, status='needs_review' if findings else 'source_checks_passed',
                 source_engine='sqlite', target_engine='postgresql', postgresql_instance_tested=False,
                 schema_digest=sha256(payload).hexdigest(), table_count=len(schema['tables']),
