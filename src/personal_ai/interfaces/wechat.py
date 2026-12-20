@@ -26,6 +26,7 @@ from ..application.conversation_hardening import ExecutionAdmission
 _FOLLOWUP_SECONDS = 300
 _REPORT_WINDOW = 24 * 3600
 _REPORT_EXCERPT_LENGTH = 240
+_MODE_REMINDER_SECONDS = 30 * 60
 
 
 def _named_choices(answer, names):
@@ -104,7 +105,7 @@ class WeChatConnector:
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     generation TEXT NOT NULL, chat_id TEXT NOT NULL, account_id TEXT NOT NULL,
                     active INTEGER NOT NULL, selection TEXT NOT NULL, task_id INTEGER, main_session_id INTEGER,
-                    cursor TEXT NOT NULL DEFAULT ''
+                    cursor TEXT NOT NULL DEFAULT '', last_user_activity REAL NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS wechat_private_sessions (
                     generation TEXT NOT NULL, selection TEXT NOT NULL, task_id INTEGER NOT NULL,
@@ -115,6 +116,7 @@ class WeChatConnector:
                     selection TEXT NOT NULL, task_id INTEGER, session_id INTEGER,
                     input_id INTEGER REFERENCES runtime_messages(id) ON DELETE SET NULL,
                     text TEXT NOT NULL, context_token TEXT NOT NULL, status TEXT NOT NULL,
+                    mode_reminder INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(generation, source_id)
                 );
                 CREATE TABLE IF NOT EXISTS wechat_private_outbox (
@@ -195,6 +197,14 @@ class WeChatConnector:
                 UPDATE wechat_private_inputs SET status='notice',text='总会话回复已中断，请在电脑端查看历史。'
                     WHERE status='main_running';
             ''')
+
+            # 这两列用于微信端的可见会话身份提示，不改变会话归属或执行协议。
+            binding_columns = {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_binding)')}
+            if 'last_user_activity' not in binding_columns:
+                db.execute('ALTER TABLE wechat_private_binding ADD COLUMN last_user_activity REAL NOT NULL DEFAULT 0')
+            input_columns = {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}
+            if 'mode_reminder' not in input_columns:
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN mode_reminder INTEGER NOT NULL DEFAULT 0')
 
             db.execute('BEGIN IMMEDIATE')
             if 'revision_id' not in {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}:
@@ -473,10 +483,15 @@ class WeChatConnector:
             if existing is not None:
                 return WeChatReceipt(event.message_id, 'duplicate', task_id=existing['task_id'],
                                      session_id=existing['session_id'])
+            now = time()
+            last_activity = float(binding['last_user_activity'] or 0)
+            mode_reminder = int(last_activity > 0 and now - last_activity >= _MODE_REMINDER_SECONDS)
             item = db.execute('''INSERT INTO wechat_private_inputs
-                (generation,source_id,selection,task_id,text,context_token,status) VALUES (?,?,?,?,?,?,'queued') RETURNING *''',
+                (generation,source_id,selection,task_id,text,context_token,status,mode_reminder) VALUES (?,?,?,?,?,?, 'queued', ?) RETURNING *''',
                        (binding['generation'], event.message_id, binding['selection'], binding['task_id'],
-                        event.text, event.context_token)).fetchone()
+                        event.text, event.context_token, mode_reminder)).fetchone()
+            db.execute('UPDATE wechat_private_binding SET last_user_activity=? WHERE generation=? AND active=1',
+                       (now, binding['generation']))
             daily = item['selection'].startswith('main:')
             # 当前选中的任务只提供上下文，不是自然语言消息的硬路由。
             # 普通文字由主会话处理；附件也允许在主会话直接理解。
@@ -922,7 +937,7 @@ class WeChatConnector:
             message = '微信可见的工作\n' + '\n'.join(lines[:12]) if lines else '微信里暂时没有符合条件的工作。'
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
             return True
-        if command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '查看排队'}:
+        if command in {'/status', '微信状态', '查看微信状态', '当前会话', '我在哪个会话', '我现在在哪个会话', '现在在哪个会话', '当前是什么状态', '现在是什么状态', '我现在是什么状态', '查看排队'}:
             binding = db.execute('SELECT * FROM wechat_private_binding WHERE active=1').fetchone()
             message = self._status_text(db, binding, exclude=item['id'])
             db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?", (message, item['id']))
@@ -1068,6 +1083,9 @@ class WeChatConnector:
                     return False
         if len(matches) == 1:
             result = self._select_session(db, item['generation'], matches[0])
+            # 这条切换确认属于切换后的会话，确保微信端的状态锚点与新归属一致。
+            db.execute('UPDATE wechat_private_inputs SET selection=?,task_id=? WHERE id=?',
+                       (matches[0]['selection'], matches[0]['task_id'], item['id']))
             if matches[0]['selection'] == 'proactive' and self.proactive_latest is not None:
                 latest = self.proactive_latest()
                 if latest:
@@ -1444,12 +1462,14 @@ class WeChatConnector:
                 db.execute("UPDATE wechat_web_approvals SET delivery_status='sending' WHERE id=?", (row['id'],))
                 return {'id': row['id'], 'chat_id': binding['chat_id'], 'generation': binding['generation'],
                         'delivery_kind': 'approval', 'context_token': origin['context_token'],
+                        'selection': origin['selection'], 'mode_reminder': 0,
                         'text': self._approval_text(row['id'], task_id, request)}
 
     def _claim_tool_notice(self):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT i.id, i.generation, i.context_token, b.chat_id, i.task_id, 'tool' AS delivery_kind,
+            row = db.execute('''SELECT i.id, i.generation, i.context_token, b.chat_id, i.task_id, i.selection,
+                t.session_name AS title, 'tool' AS delivery_kind,
                 c.id AS tool_id, c.tool, c.status, b.native_tool_progress,
                 CASE WHEN started.tool_id IS NULL THEN 'start' ELSE 'end' END AS phase
                 FROM wechat_private_inputs i JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
@@ -1540,6 +1560,33 @@ class WeChatConnector:
                 blocked.add(handle.task_id)
         return receipts
 
+    @staticmethod
+    def _mode_context(row):
+        keys = set(row.keys()) if hasattr(row, 'keys') else set(row)
+        selection = row['selection'] if 'selection' in keys else None
+        title = row['title'] if 'title' in keys and row['title'] else None
+        if selection == 'proactive':
+            return '主动聊天', '这里适合普通交流，不会创建工作任务。需要安排任务时，直接说目标即可。'
+        if selection == 'main' or (selection and selection.startswith('main:')):
+            return '总会话', '这里可以直接下达任务或指令，我会自动分配到对应工作目录。'
+        if selection:
+            detail = f'「{title}」' if title else '当前工作任务'
+            return '工作进展', f'你正在查看{detail}的工作进展。新的任务会回到总会话处理。'
+        return None, None
+
+    def _decorate_mode(self, row, text):
+        if not text:
+            return text
+        mode, reminder = self._mode_context(row)
+        if mode is None:
+            return text
+        # 主动聊天旧的内部标记只用于路由判断，不再直接暴露给微信用户。
+        text = text.removeprefix('[主动聊天]\n')
+        prefix = f'【当前：{mode}】\n'
+        if 'mode_reminder' in set(row.keys()) and row['mode_reminder']:
+            prefix += reminder + '\n\n'
+        return prefix + text
+
     async def sync_replies(self):
         async with self._delivery_lock:
             count = 0
@@ -1576,6 +1623,7 @@ class WeChatConnector:
                             'iteration_limit': '本轮已达到执行轮次上限',
                         }[row['finish_status']]
                         text = f"任务 #{row['task_id']} · {detail}。请在电脑端查看详情。"
+                text = self._decorate_mode(row, text)
                 provider_id = None
                 status = 'unknown'
                 unified_delivery = None
