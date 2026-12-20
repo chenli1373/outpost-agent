@@ -457,16 +457,25 @@ async def measured_call(store, runner, prompt, *, kind, owner, attempt, arm='', 
 
     try:
         if isinstance(runner, PiRunner):
-            options = {'images': images} if images else {}
-            environment = dict(extra_env or {})
-            if delegation_routes is not None:
-                environment['PERSONAL_AI_WORK_ROUTING'] = '1'
-            result = await runner.run(prompt, dispatch, extra_env=environment or None, on_event=on_event, **options)
-            if delegation_routes is not None and result.delegation is not None:
-                delegation_routes.append(result.delegation)
-            text = result.text
-            tokens, tokens_partial = result.tokens, result.tokens_partial
-            token_usage = result.token_usage
+            # User-facing routing/tool turns keep the native work-routing envelope so
+            # delegate_work/manage_work can be captured. Every other Pi call uses the
+            # same application AgentLoop through a short-lived Runtime session.
+            if delegation_routes is None and not images and not extra_env:
+                from .agent_loop import run_single_turn
+                dispatch()
+                text, tokens, tokens_partial, token_usage = await run_single_turn(
+                    store=store, runner=runner, prompt=prompt, model=model)
+            else:
+                options = {'images': images} if images else {}
+                environment = dict(extra_env or {})
+                if delegation_routes is not None:
+                    environment['PERSONAL_AI_WORK_ROUTING'] = '1'
+                result = await runner.run(prompt, dispatch, extra_env=environment or None, on_event=on_event, **options)
+                if delegation_routes is not None and result.delegation is not None:
+                    delegation_routes.append(result.delegation)
+                text = result.text
+                tokens, tokens_partial = result.tokens, result.tokens_partial
+                token_usage = result.token_usage
         else:
             dispatch()
             text = await runner(prompt)
