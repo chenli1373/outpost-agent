@@ -253,10 +253,12 @@ def parse_reply_envelope(answer: str):
 
 
 def main_reply_instruction():
-    return ('只输出严格 JSON：{"reply":"中文回复","intent":{"domain":"conversation|work|channel|media",'
+    return ('只输出严格 JSON：{"reply":"中文回复","intent":{"schema_version":"conversation-intent/1",'
+            '"proposal_id":"唯一提议编号","domain":"conversation|work|channel|media",'
             '"action":"...","target":null,"speech_act":"...","confidence":"high|medium|low",'
-            '"needs_confirmation":false,"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天用 '
-            'conversation/continue；持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。')
+            '"needs_confirmation":false,"requested_mode":"direct|immediate|persistent|unknown",'
+            '"uncertainties":[],"reason":"..."}}。只判断本轮原文；普通聊天用 conversation/continue；'
+            '持久工作才用 work。否定、假设、引用和“怎么做”不是执行请求。')
 
 
 def topic_instruction(text):
