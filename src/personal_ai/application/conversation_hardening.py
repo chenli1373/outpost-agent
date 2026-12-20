@@ -130,28 +130,6 @@ def normalize_request_id(value: str | None) -> str:
     return value
 
 
-def target_from_selection(selection: str | None, *, visible_task_ids: set[int] | None = None) -> ConversationTarget:
-    """Normalize legacy binding values at the adapter boundary only."""
-    value = (selection or 'main').strip()
-    if value == 'proactive':
-        return ConversationTarget('proactive', None, 'binding', 'explicit')
-    if value == 'main':
-        return ConversationTarget('main', None, 'binding', 'explicit')
-    match = re.fullmatch(r'main:([1-9][0-9]{0,18})', value)
-    if match:
-        return ConversationTarget('main', int(match[1]), 'binding', 'explicit')
-    match = re.fullmatch(r'task:([1-9][0-9]{0,18})', value)
-    if match:
-        task_id = int(match[1])
-        return resolve_target(task_reference=task_id, visible_task_ids=visible_task_ids)
-    # Old daily values are read-only migration input. They normalize to main;
-    # callers must never write them back or route them as a task conversation.
-    match = re.fullmatch(r'daily(?::([1-9][0-9]{0,18}))?', value)
-    if match:
-        return ConversationTarget('main', int(match[1]) if match[1] else None, 'binding', 'explicit')
-    return ConversationTarget('main', None, 'binding', 'explicit', resolution='missing')
-
-
 def resolve_target(*, proactive: bool = False, conversation_id: int | None = None,
                    task_reference: int | None = None, source: str = 'default',
                    explicit: bool = False, visible_task_ids: set[int] | None = None,
