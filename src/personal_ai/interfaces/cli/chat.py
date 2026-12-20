@@ -77,11 +77,11 @@ _WECHAT_ACTIONS = {
     'status': '查看连接、当前会话和排队状态',
     'bind': '用本人微信扫码绑定',
     'sessions': '列出手机可以切换的会话',
-    'main': '让微信回到总会话',
+    'main': '让微信回到主会话',
     'share': '开放当前任务会话',
     'unshare': '撤回当前任务会话的共享',
-    'share-main': '共享当前电脑总会话并切换',
-    'unshare-main': '撤回电脑总会话共享',
+    'share-main': '共享当前电脑主会话并切换',
+    'unshare-main': '撤回电脑主会话共享',
     'files': '查看待确认的文件处理申请',
     'voice': '查看转写、朗读用量和回执',
     'reports': '查看当前任务的简报投递',
@@ -1171,6 +1171,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 except HTTPError as error:
                     print_error(str(http_error_detail(error)))
                     continue
+                if result.get('conversation_space') == 'main':
+                    print('新话题已在主会话中回复。')
+                    display_history_message(next(m for m in result['messages'] if m['id'] == result['message_id']))
+                    break
                 for message in result['messages']:
                     if message['id'] == result['message_id']:
                         display_history_message(message)
@@ -2621,7 +2625,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 next_skill_check = 0.0
             scoped_revision = revision_api(call_api, active_project, unresolved=unresolved_project)
             while True:
-                if styled_chat and in_work_hub and task is None and not work_hub_loaded:
+                if styled_chat and workspace_chat and task is None and not work_hub_loaded and resume is None and not continue_latest:
                     try:
                         history = call_api('/daily-chat')
                         daily_title = history.get('session_title')
@@ -2696,7 +2700,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         model, folder, title = composer.session_status.split(' · ', 2)
                         space = '工作进展' if work else '主会话'
                         if in_work_hub and task is None:
-                            title = '总会话'
+                            title = '工作进展'
                         composer.location = space if title == space else f'{space} · {title}'
                         header_key = (space, (task or {}).get('session_id') if work else
                                       summary_state.get('main_conversation', summary_state.get('daily_chat', {})).get('active_session_id'))
@@ -3319,10 +3323,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 print('已撤回此会话的微信共享。' if result['unshared'] else '此会话当前未通过此入口共享给微信。')
                         elif action == 'share-main':
                             call_api(f'{endpoint}/sessions/main/share', method='PUT')
-                            print('当前日常总会话已共享给微信，微信已切换到这份会话。')
+                            print('当前主会话已共享给微信，微信已切换到这份会话。')
                         elif action == 'unshare-main':
                             call_api(f'{endpoint}/sessions/main/share', method='DELETE')
-                            print('已取消总会话共享，微信已切回微信任务会话。')
+                            print('已取消共享，微信已返回独立的主会话。')
                         elif action in {'reports', 'reports-on', 'reports-off'}:
                             if task_id is None:
                                 print('请先打开对应的项目会话。')
@@ -5467,7 +5471,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 reason, _ = options
                                 draft = submitted_draft
                                 if not continued_project.get('session_deleted_at') and permission_menu(
-                                        reason, ['打开项目会话并带上这条消息', '留在总会话'], selected=1) == 0:
+                                        reason, ['打开项目会话并带上这条消息', '留在主会话'], selected=1) == 0:
                                     task_id, opened_history = continued_project['id'], True
                                     resumed_task = continued_project
                                     break

@@ -467,7 +467,9 @@ def preview_server(directory, state, port, *, mode='development', desktop=False)
                     result = call(f"/proactive-chat/session/{int(body['session_id'])}", 'POST', {'prompt': body['prompt']})
                     result = {'message_id': result.get('message_id'), 'messages': [
                         {'id': m['id'], 'role': m['role'], 'content': m['content'], 'created_at': m.get('created_at')}
-                        for m in result.get('messages', []) if m.get('role') in ('user', 'assistant')]}
+                        for m in result.get('messages', []) if m.get('role') in ('user', 'assistant')],
+                              'conversation_space': result.get('conversation_space', 'proactive'),
+                              'session_kind': result.get('session_kind', 'proactive_message')}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())

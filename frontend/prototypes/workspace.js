@@ -10,6 +10,8 @@ const imagePicker = $('#imagePicker');
 const feed = $('.main-content');
 const jumpLatest = $('#jumpLatest');
 const thread = $('.conversation');
+const mainConversationLabel = '主会话';
+const workProgressLabel = '工作进展';
 const panel = $('#details');
 const dialog = $('dialog');
 const search = $('dialog input');
@@ -65,20 +67,21 @@ function interactive(parent, action, className='') {
   };
   return node;
 }
-const sessions = live ? [{id:0,title:'日常对话', work:false, messages:[]}] : [
+const sessions = live ? [{id:0,title:'主会话', work:false, messages:[]}] : [
   {title:'整理调研报告', work:true, messages:[{role:'user', content:'把这次调研的变化整理一下，先给我看结论。'},
     {role:'assistant', content:'第二版已经保存在本机。多数人希望先看到结论，再按需查看原始记录。\n\n还有一份扫描件需要核对。你可以先读报告，再决定是否上传。'}]},
   {title:'下周安排', work:true, messages:[{role:'assistant',content:'周一上午留给资料整理，周三下午再一起回顾。'}]},
-  {title:'日常聊天', work:false, messages:[]}
+  {title:'主会话', work:false, messages:[]}
 ];
 const workThreads = [];
 function newThread() {
-  const thread = {id:`work-${workThreads.length+1}`, title:'工作总会话', work:true, messages:[]};
+  const thread = {id:`work-${workThreads.length+1}`, title:workProgressLabel, work:true, messages:[]};
   workThreads.unshift(thread);
   return thread;
 }
 let hub = newThread();
-let current = sessions[0];
+hub.title = workProgressLabel;
+let current = sessions.find(session => !session.work) || sessions[0];
 let dailySession = current;
 let decision = '';
 let version = 2;
@@ -90,8 +93,8 @@ let livePendingCount = 0;
 let proactiveUnread = false;
 let wechatState = null;
 let wechatBinding = null;
-let navigationSummary = {daily_chat:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
-let area = live ? 'daily' : 'work';
+let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},daily_chat:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
+let area = 'daily';
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
@@ -106,7 +109,7 @@ const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '工作任务' : '日常聊天', theme: document.documentElement.dataset.theme, area
+    title: 'Outpost', subtitle: area === 'work' ? '主会话 · 工作进展' : '主会话', theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
@@ -115,7 +118,7 @@ function updateDesktopChrome() {
   const state = $('#desktopState');
   const next = $('#desktopNext');
   if (!space || !state) return;
-  space.textContent = area === 'work' ? '工作任务' : '日常聊天';
+  space.textContent = area === 'work' ? '主会话 · 工作进展' : '主会话';
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -135,7 +138,7 @@ function updateDesktopChrome() {
   state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
   if (next) next.textContent = area === 'work' ? '直接描述下一步' : '直接输入问题';
 }
-$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '日常对话' : '开发会话') : '离线演示';
+$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '主会话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
 function renderAttachments() {
   attachmentTray.replaceChildren();
@@ -263,7 +266,7 @@ $('#menu').onclick = () => {
 };
 $('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
 function navigationLabel(kind) {
-  const summary = navigationSummary[kind] || {};
+  const summary = navigationSummary[kind] || (kind === 'daily_chat' ? (navigationSummary.main_conversation || {}) : {});
   if (kind === 'daily_chat') {
     const count = Number(summary.unread_count || 0);
     return count ? `${count} 条新消息` : '没有新消息';
@@ -304,24 +307,33 @@ function navigate() {
   const nav = $('nav');
   nav.replaceChildren();
   $('#sessions').replaceChildren();
+  // The only two top-level conversation types are the user's main
+  // conversation and agent-initiated messages. Work remains a view inside
+  // the main conversation, not a third conversation space.
   const groups = [
-    ['daily_chat', '日常聊天', navigationLabel('daily_chat'), 'daily'],
-    ['work_tasks', '工作任务', navigationLabel('work_tasks'), 'work'],
+    ['main_conversation', '主会话', navigationLabel('main_conversation'), 'main'],
+    ['proactive_messages', '主动消息', navigationLabel('proactive_messages'), 'proactive'],
   ];
   for (const [kind, title, detail, value] of groups) {
-    const item = button(nav, '', () => setArea(value), 'area-item');
-    item.classList.toggle('active', area === value);
-    item.setAttribute('aria-current', String(area === value));
+    const active = value === 'main' ? opened !== '主动消息' : opened === '主动消息';
+    const item = button(nav, '', () => value === 'proactive' ? show('主动消息') : setArea('daily'), 'area-item');
+    item.classList.toggle('active', active);
+    item.setAttribute('aria-current', String(active));
     item.setAttribute('aria-label', `${title}，${detail}`);
     element(item, 'strong', title);
     element(item, 'span', detail, 'area-detail');
-    if (value === 'daily' && navigationSummary.daily_chat.unread) element(item, 'span', '新', 'badge');
+    if (value === 'proactive' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
+  const workView = button(nav, workProgressLabel, () => setArea('work'), 'side-item nested-nav-item');
+  workView.classList.toggle('active', area === 'work');
+  workView.setAttribute('aria-current', String(area === 'work'));
+  workView.setAttribute('aria-label', '主会话中的工作进展');
+  element(workView, 'span', navigationLabel('work_tasks'), 'area-detail');
   const wechat = button(nav, '微信连接', () => show('微信连接'), 'side-item');
   if (opened === '微信连接') wechat.classList.add('active');
   wechat.setAttribute('aria-label', '微信连接与管理');
   element(wechat, 'span', wechatState?.bound ? '已连接' : '未连接', 'area-detail');
-  element(nav, 'div', area === 'work' ? '工作' : '对话', 'section-label');
+  element(nav, 'div', area === 'work' ? '工作进展' : '主会话工具', 'section-label');
   for (const name of pagesForArea()) {
     if (name === '长期记忆' || name === '提醒设置') element(nav,'div','管理','section-label');
     const item = button(nav, pageTitle(name), () => show(name), 'side-item');
@@ -331,7 +343,7 @@ function navigate() {
   }
   const work = live && area === 'work';
   const visible = work ? workThreads : sessions.filter(session => nextSessionArea(session) === area);
-  $('#sessionTitle').textContent = work ? (desktop ? '最近工作对话' : '本窗口的工作对话') : '最近会话';
+  $('#sessionTitle').textContent = work ? '工作记录' : '主会话记录';
   const more = visible.length > 5 ? element($('#sessions'),'details') : null;
   if (more) element(more,'summary','查看全部会话');
   for (const [index, session] of visible.entries()) {
@@ -341,10 +353,10 @@ function navigate() {
     item.setAttribute('aria-current', String(session === current));
   }
   if (more) $('#sessions').append(more);
-  if (area === 'daily' && live) button($('#sessions'), '＋ 新建日常聊天', () => switchSession({id:0, title:'日常对话'})).disabled = busy;
+  if (area === 'daily' && live) button($('#sessions'), '＋ 新建主会话', () => switchSession({id:0, title:'主会话'})).disabled = busy;
 
-  if (work) button($('#sessions'),'＋ 新建工作对话',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
-  if (!live && area === 'work') button($('#sessions'), '＋ 新建工作会话', () => {
+  if (work) button($('#sessions'),'＋ 开始一项新工作',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
+  if (!live && area === 'work') button($('#sessions'), '＋ 开始一项新工作', () => {
     sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
     switchSession(sessions.at(-1));
   });
@@ -469,7 +481,7 @@ function readReply(node,text) {
   }
 }
 function handoffStatusLabel(status) {
-  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作任务', declined:'已暂缓'})[status] || status;
+  return ({draft:'待确认', confirmed:'已确认，等待关联工作', linked:'已关联工作', declined:'已暂缓'})[status] || status;
 }
 function renderHandoffCard(parent, item) {
   const card = element(parent, 'section', '', `handoff-card ${item.status}`);
@@ -491,7 +503,7 @@ function renderHandoffCard(parent, item) {
   } else if (item.status === 'confirmed') {
     if (item.excluded_content?.length) element(card,'p',`不包含 ${item.excluded_content.join('、')}`,'handoff-note');
     if (area === 'daily') {
-      button(card,'到工作总会话核对',()=>setArea('work'),'secondary');
+      button(card,'到工作进展核对',()=>setArea('work'),'secondary');
       return card;
     }
     element(card,'p','开始后按这份摘要新建工作。也可以只关联已有工作。','handoff-note');
@@ -501,11 +513,11 @@ function renderHandoffCard(parent, item) {
     if (candidates.length) {
       const actions = element(card, 'div', '', 'handoff-task-list');
       for (const task of candidates.slice(0, 5)) {
-        button(actions, `${task.title || `工作任务 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
+        button(actions, `${task.title || `工作 #${task.id}`} · ${taskStage(task)}`, () => linkHandoff(item, task.id), 'secondary');
       }
     }
   } else if (item.status === 'linked') {
-    element(card, 'p', `已关联工作任务 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
+    element(card, 'p', `已关联工作 #${item.target_task_id}，交接本身不会代替任务授权。`, 'handoff-note');
   }
   return card;
 }
@@ -521,7 +533,7 @@ function editHandoff(card, item) {
   });
   const fields = [['目标', item.goal, 'input'], ['已确认要求（每行一条）', (item.confirmed_requirements || []).join('\n'), 'textarea'],
                   ['待确认问题（每行一条）', (item.open_questions || []).join('\n'), 'textarea'],
-                  ['不交给工作任务的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
+                  ['不交给工作的内容（每行一条）', (item.excluded_content || []).join('\n'), 'textarea']];
   for (const [label, value, tag] of fields) {
     const labelNode = element(form, 'label', '', 'handoff-edit-field');
     element(labelNode, 'span', label);
@@ -559,7 +571,7 @@ async function linkHandoff(item, taskId) {
     }
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
-    $('#notice').textContent = '已关联工作任务。交接摘要不会替代任务权限确认。';
+    $('#notice').textContent = '已关联工作。交接摘要不会替代任务权限确认。';
     render();
   } catch (error) { $('#notice').textContent = error.message || '关联状态暂时没有保存，请重试。'; }
 }
@@ -570,7 +582,7 @@ async function changeHandoff(item, status, changes = null) {
     if (!response.ok) throw Error();
     const updated = await response.json();
     handoffs = handoffs.map(value => value.id === updated.id ? updated : value);
-    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在日常聊天，继续讨论即可。';
+    $('#notice').textContent = status === 'confirmed' ? '交接摘要已确认，请在工作区选择任务。' : status==='draft' ? '修改已保存，请重新确认摘要。' : '已保留在主会话，继续讨论即可。';
     render();
   } catch (error) { $('#notice').textContent = error.message || '交接状态暂时没有保存，请重试。'; }
 }
@@ -596,31 +608,31 @@ async function createHandoff(message) {
     if (button) { button.textContent = '已生成交接草稿'; button.classList.add('handoff-done'); }
     render();
   } catch {
-    if (button) { button.disabled = false; button.textContent = '交给工作区'; }
+    if (button) { button.disabled = false; button.textContent = '交给工作'; }
     $('#notice').textContent = '交接未保存，请重试。';
   }
 }
 function render() {
   saveDesktop();
   if (live) {
-    editor.placeholder = current === hub ? '交代工作、查进度或继续上次的任务' : '和 Outpost 聊聊';
+    editor.placeholder = current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情';
     $('#delegate').hidden = current === hub;
     $('#delegate').style.display = current === hub ? 'none' : '';
-    $('#delegate').textContent = '转到工作任务';
-    $('#delegate').title = '把草稿带到工作总会话，暂不执行';
+    $('#delegate').textContent = '交给工作';
+    $('#delegate').title = '把这段内容带到工作进展中，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
-  $('#context').textContent = live ? (area === 'work' ? '工作任务 · '+navigationLabel('work_tasks') : '日常聊天') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
+  $('#context').textContent = live ? (area === 'work' ? '主会话 · 工作进展 · '+navigationLabel('work_tasks') : '主会话 · 可以继续聊天') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
-    element(empty,'span',current === hub ? '工作任务' : '日常聊天','empty-kicker');
+    element(empty,'span',current === hub ? '工作进展' : '主会话','empty-kicker');
     element(empty,'h2',current === hub ? '接下来处理什么？' : '有什么想聊的？');
-    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作任务。' : '输入一句话开始，也可以从左侧切换会话。');
+    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再交给工作。' : '输入一句话开始，也可以从左侧切换会话。');
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
-      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('当前工作有哪些？'),'secondary');
+      button(actions,'查看未完成的工作',()=>submitWorkHubDialogue('现在有哪些工作？'),'secondary');
       button(actions,'查看最近结果',()=>submitWorkHubDialogue('查看最近的结果'),'secondary');
       button(actions,'待我处理',()=>show('待我处理'));
     }
@@ -634,7 +646,7 @@ function render() {
     if (user) {
       element(content,'div',message.content,'message-text');
       if (live && area === 'daily' && message.id) {
-        const handoff = button(content,'交给工作区',()=>createHandoff(message),'handoff-button');
+        const handoff = button(content,'交给工作',()=>createHandoff(message),'handoff-button');
         handoff.dataset.handoffMessage = String(message.id);
         handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
       }
@@ -665,11 +677,11 @@ function render() {
   navigate();
 }
 function handoffPage() {
-  element(panel, 'p', '日常聊天里明确交给工作区的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
+  element(panel, 'p', '主会话里明确交给工作的内容会保存在这里。确认只表示同意这份摘要，不会自动修改文件或启动任务。', 'inspector-intro');
   const visible = handoffs.filter(item => item.source_session_id === current.id);
   if (!visible.length) {
     element(panel, 'p', '还没有交接记录。', 'empty-note');
-    element(panel, 'p', '在日常聊天中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建任务。', 'empty-note');
+    element(panel, 'p', '在主会话中明确表达执行目标后，可以从消息下方创建交接摘要。确认前不会创建工作。', 'empty-note');
     return;
   }
   for (const item of visible) renderHandoffCard(panel, item);
@@ -838,6 +850,8 @@ document.onkeydown = event=>{
 };
 let stamp = '';
 const drafts = new Map();
+const proactiveDrafts = new Map();
+const sendingProactive = new Set();
 const dailyPositions = new Map();
 // Only persist display text. Never replay a pending operation or reattach a file.
 let desktopReady = false, saveTimer;
@@ -886,7 +900,7 @@ async function refreshNavigationSummary() {
     const response = await fetch('/navigation-summary', {headers:{'X-Preview':key,'X-Session':stamp}});
     if (!response.ok) return;
     navigationSummary = await response.json();
-    proactiveUnread = Boolean(navigationSummary.daily_chat?.unread);
+    proactiveUnread = Boolean((navigationSummary.proactive_messages || navigationSummary.daily_chat)?.unread);
     navigate();
   } catch {}
 }
@@ -931,7 +945,7 @@ async function sync(text, target, sentImages=[]) {
     sessions.push(...data.sessions.map(item=>({...item,work:false})));
     current = sessions.find(item=>item.id===data.owner);
     if (!current) {
-      current = {id:data.owner,title:'日常对话'};
+      current = {id:data.owner,title:'主会话'};
       sessions.unshift(current);
     }
     current.messages = data.messages;
@@ -970,7 +984,7 @@ async function sync(text, target, sentImages=[]) {
 }
 async function hubRequest(path, data) {
   const response = await fetch(path, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Content-Type':'application/json'}, body:JSON.stringify(data)});
-  if (!response.ok) throw Error(response.status === 409 ? '工作状态有变化，请重新核对。' : '暂时无法连接工作总会话。');
+  if (!response.ok) throw Error(response.status === 409 ? '工作状态有变化，请重新核对。' : '暂时无法连接工作进展。');
   return response.json();
 }
 function hubChoices(content, plan) {
@@ -1010,7 +1024,7 @@ function hubChoices(content, plan) {
         }
       }
       for (const source of row.sources || []) {
-        element(details,'p',`来自日常聊天 · ${source.goal}`);
+        element(details,'p',`来自主会话 · ${source.goal}`);
         if (source.confirmed_requirements?.length) element(details,'p','已确认 · '+source.confirmed_requirements.join('、'));
         if (source.open_questions?.length) element(details,'p','待确认 · '+source.open_questions.join('、'));
         if (source.excluded_content.length) element(details,'small','不包含 · '+source.excluded_content.join('、'));
@@ -1404,7 +1418,7 @@ async function activity(name) {
         for (const choice of filters.children) choice.setAttribute('aria-pressed',String(choice.textContent===label));
         work.replaceChildren();
         const items = statuses ? tasks.filter(t=>statuses.includes(t.status)) : tasks;
-        if (!items.length) element(work,'p', tasks.length ? `没有符合「${label}」的工作。` : '当前还没有工作。可以直接在工作总会话里交代要求。','empty-note');
+        if (!items.length) element(work,'p', tasks.length ? `没有符合「${label}」的工作。` : '当前还没有工作。可以直接在工作进展里交代要求。','empty-note');
         for (const task of items) goalCard(work,task,()=>detail(task));
       }
       for (const [label,statuses] of groups) button(filters,label,()=>selectGroup(label,statuses));
@@ -1610,7 +1624,7 @@ function delegate() {
   hub.attachments = attachments;
   editor.value = ''; attachments = [];
   setArea('work');
-  $('#notice').textContent = '已带入工作总会话，核对后再发送。';
+  $('#notice').textContent = '已带入工作进展，核对后再发送。';
 }
 if (live) {
   $('#delegate').hidden = false;
@@ -1884,7 +1898,7 @@ async function wechatPage() {
 async function settingsPage() {
   const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
-    element(box,'p','主动提醒只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
+    element(box,'p','主动消息只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
     const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
     element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
     const actions=element(status,'div','','button-row');
@@ -1915,14 +1929,14 @@ async function proactivePage() {
     const summary=element(box,'section','','detail-card proactive-summary');
     element(summary,'span','','status-dot'+(state.unread?' unread':''));
     const summaryCopy=element(summary,'span');
-    element(summaryCopy,'strong',state.unread?'有一条新的主动提醒':'主动提醒记录');
-    element(summaryCopy,'small',state.unread?'先阅读内容，再决定是否回复。':'这里保留后台主动联系你的记录。');
+    element(summaryCopy,'strong',state.unread?'有一条新的主动消息':'主动消息记录');
+    element(summaryCopy,'small',state.unread?'先阅读内容，再决定是否回复。':'这里保留 Agent 主动联系你的记录。');
     if (!messages.length) element(box,'p','暂无主动消息。');
     for (const message of messages) {
       const role=message.role==='assistant'?'assistant':'user';
       const card=element(box,'article', '', `detail-card proactive-message ${role}`);
       const meta=element(card,'div','','message-meta');
-      element(meta,'strong',role==='assistant'?'Outpost · 主动提醒':'你');
+      element(meta,'strong',role==='assistant'?'Outpost · 主动消息':'你');
       if (message.created_at) element(meta,'small',shortTime(message.created_at));
       element(card,'p',message.content);
     }
@@ -1933,8 +1947,42 @@ async function proactivePage() {
     },'primary');
     if (state.id) {
       const composer=element(box,'div','','proactive-reply');
-      const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复这条主动提醒…'; input.setAttribute('aria-label','回复主动消息');
-      button(composer,'发送回复',async()=>{ const prompt=input.value.trim(); if(!prompt){input.focus();return} const send=await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})}); if(send.ok){input.value='';show('主动消息')} else {element(composer,'small','回复状态待核实，请重新读取。')} },'primary');
+      const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复这条主动消息…'; input.setAttribute('aria-label','回复主动消息');
+      input.value = proactiveDrafts.get(state.id) || '';
+      input.oninput = () => proactiveDrafts.set(state.id,input.value);
+      const status = element(composer,'small','');
+      status.setAttribute('role','status');
+      const send = button(composer,'发送回复',async()=>{
+        const prompt = input.value.trim();
+        if (!prompt) { input.focus(); return; }
+        if (sendingProactive.has(state.id)) return;
+        sendingProactive.add(state.id);
+        send.disabled = input.readOnly = true;
+        send.textContent = '发送中…';
+        try {
+          const response = await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})});
+          if (!response.ok) throw Error();
+          const data = await response.json();
+          if (proactiveDrafts.get(state.id)?.trim() === prompt) proactiveDrafts.delete(state.id);
+          if (!input.isConnected) return;
+          input.value = '';
+          if (data.conversation_space === 'main') {
+            if (busy || attachmentBusy) {
+              status.textContent = '已在主会话中回复，当前操作结束后可查看。';
+              return;
+            }
+            setArea('daily');
+            await sync();
+            if (stamp) $('#notice').textContent = '新话题已在主会话中回复';
+          } else show('主动消息');
+        } catch {
+          status.textContent = '暂时无法确认是否送达。草稿已保留，请先查看记录。';
+        } finally {
+          sendingProactive.delete(state.id);
+          send.disabled = input.readOnly = false;
+          send.textContent = '发送回复';
+        }
+      },'primary');
     }
   } catch {
     box.replaceChildren();
