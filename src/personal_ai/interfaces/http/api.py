@@ -87,6 +87,7 @@ from ...application.work_intent import recommend
 from ...application.text_normalization import prepare as prepare_text
 from ...application.semantic_intent import classify as classify_semantic_intent
 from ...application.intent_policy import evaluate as evaluate_intent
+from ...application.conversation_hardening import ConversationLedger, make_request, resolve_target
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import inline_prompt, ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, classify as work_progress_classify, project_name as work_progress_project_name
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
@@ -637,6 +638,7 @@ class MainConversationPrompt(RuntimePrompt):
     work_selection: WorkSelection | None = None
     workspace_routing: bool = False
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
+    request_id: str | None = Field(default=None, max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$')
 
 
 class ControlHistoryRequest(BaseModel):
@@ -5351,21 +5353,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'deleted': True}
 
     @app.post('/proactive-chat/session/{session_id}')
-    async def reply_proactive_session(session_id: int, request: MainConversationPrompt):
-        return await reply_main_conversation(request, proactive_session_id=session_id)
+    async def reply_proactive_session(session_id: int, request: MainConversationPrompt, http_request: Request):
+        return await reply_main_conversation(request, proactive_session_id=session_id,
+                                             request_id=http_request.headers.get('X-Request-ID') or request.request_id)
 
     @app.post('/main-conversation')
-    async def reply_main_chat(request: MainConversationPrompt):
-        return await reply_main_conversation(request)
+    async def reply_main_chat(request: MainConversationPrompt, http_request: Request):
+        return await reply_main_conversation(request, request_id=http_request.headers.get('X-Request-ID') or request.request_id)
 
     @app.post('/main-conversation/control-history')
     async def record_control_history(request: ControlHistoryRequest):
         return proactive.record_control_history(request.prompt, request.result, session_id=request.session_id)
 
-    async def reply_wechat_proactive(text, generation, *, answer_to=None):
-        return await reply_wechat_chat(text, generation, answer_to=answer_to)
+    async def reply_wechat_proactive(text, generation, *, answer_to=None, request_id=None):
+        return await reply_wechat_chat(text, generation, answer_to=answer_to, request_id=request_id)
 
-    async def reply_wechat_main(text, generation, session_id, *, selection=None, answer_to=None):
+    async def reply_wechat_main(text, generation, session_id, *, selection=None, answer_to=None, request_id=None):
         binding = clawbot.connector.binding()
         private = session_id is None
         if not binding or binding['generation'] != generation or (not private and binding['main_session_id'] != session_id):
@@ -5377,7 +5380,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             notice = handoff_dialogue(text, session_id)
             if notice:
                 return notice['text']
-        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to, private=private)
+        return await reply_wechat_chat(text, generation, session_id=session_id, selection=selection, answer_to=answer_to, private=private, request_id=request_id)
 
     handoff_choice = re.compile(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?')
 
@@ -5419,15 +5422,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(422, '请说明要交给工作区的要求。')
         return result
 
-    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None, private=False):
+    async def reply_wechat_chat(text, generation, *, session_id=None, selection=None, answer_to=None, private=False, request_id=None):
         try:
-            result = await reply_main_conversation(MainConversationPrompt(prompt=text, work_selection=selection, answer_to=answer_to),
-                                            wechat_generation=generation, session_id=session_id, private=private)
+            result = await reply_main_conversation(MainConversationPrompt(prompt=text, work_selection=selection, answer_to=answer_to, request_id=request_id),
+                                            wechat_generation=generation, session_id=session_id, private=private, request_id=request_id)
             if 'work_question' in result:
                 return result
         except StaleQuestion as error:
             return str(error)
         except HTTPException as error:
+            print('WECHAT_HTTP_ERROR', error.status_code, error.detail, flush=True)
             raise StateConflict('微信聊天回复失败') from error
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
@@ -5438,7 +5442,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'question_id': result['message_id'], 'text': reply}
         return reply
 
-    async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, private=False):
+    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, private=False):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
@@ -5562,6 +5566,69 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     **hints,
                     **({'work_changes': work_changes} if work_changes else {}),
                     **({'work_route': work_routes[0].model_dump(exclude_none=True), 'work_link': proactive.work_link(message_id)} if work_routes and wechat_generation is None else {})}
+
+    async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
+                                      wechat_generation=None, session_id=None, private=False,
+                                      request_id=None):
+        request_id = request_id or request.request_id
+        is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
+        target = resolve_target(
+            proactive=is_proactive,
+            conversation_id=proactive_session_id if is_proactive else session_id,
+            task_reference=(request.work_selection.number if request.work_selection else None),
+            source='explicit_reference' if request.work_selection else ('binding' if wechat_generation else 'default'),
+            explicit=bool(request.work_selection),
+        )
+        entry = ('wechat_text' if wechat_generation is not None else
+                 'desktop' if request.workspace_routing else 'cli')
+        envelope = make_request(
+            request_id=request_id, entry=entry, target=target, text=request.prompt,
+            attachments=tuple(item.model_dump() for item in request.images),
+            previous_context={'answer_to': request.answer_to, 'work_selection': request.work_selection.number
+                              if request.work_selection else None},
+        )
+        ledger = ConversationLedger(store)
+        pending_key = f"choice:{entry}:{target.conversation_kind}:{target.conversation_id or 0}"
+        pending = None
+        if request.work_selection is not None:
+            pending = ledger.peek_pending(pending_key, expected_revision=request.work_selection.stamp)
+            if pending is None:
+                raise StateConflict('工作候选已过期或已变化，请重新查看后选择。')
+        state, cached = ledger.begin(envelope)
+        if state == 'completed':
+            return cached
+        try:
+            result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
+                                                    wechat_generation=wechat_generation,
+                                                    session_id=session_id, private=private)
+        except BaseException:
+            ledger.finish(envelope.request_id, status='failed',
+                          decision={'target': target.dump(), 'status': 'failed'})
+            raise
+        result = dict(result, request_id=envelope.request_id,
+                      decision_id=envelope.request_id,
+                      target=target.dump())
+        if pending is not None:
+            ledger.consume_pending(pending_key, expected_revision=request.work_selection.stamp)
+        question = result.get('work_question')
+        if isinstance(question, dict) and question.get('stamp') and question.get('works'):
+            ledger.record_pending(context_id=pending_key, owner=entry,
+                                  conversation_id=target.conversation_id, kind='choice',
+                                  candidates=question['works'], prompt_digest=envelope.digest,
+                                  expected_revision=question['stamp'])
+        ledger.finish(envelope.request_id, status='completed',
+                      decision={
+                          'protocol_version': 'conversation-1.5',
+                          'target': target.dump(),
+                          'intent_proposal': result.get('semantic_intent'),
+                          'route_decision': result.get('conversation_route'),
+                          'policy_decision': result.get('policy_decision', 'reply'),
+                          'side_effect_plan': result.get('work_changes') or result.get('work_route'),
+                          'final_reply': next((row.get('content') for row in reversed(result.get('messages', ()))
+                                               if row.get('role') == 'assistant'), None),
+                          'user_correction': None,
+                      }, response=result)
+        return result
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

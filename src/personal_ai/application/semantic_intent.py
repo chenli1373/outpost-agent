@@ -102,19 +102,35 @@ def parse_response(answer: str, *, allowed: dict[str, Iterable[str]] | None = No
     confidence = str(value.get('confidence') or 'low').lower()
     if confidence not in {'high', 'medium', 'low'}:
         confidence = 'low'
+    speech_act = str(value.get('speech_act') or 'unknown').lower()
+    if speech_act not in {'query', 'request', 'reply', 'how_to', 'discussion', 'unknown'}:
+        speech_act = 'unknown'
     uncertainty = value.get('uncertainties') or ()
     if isinstance(uncertainty, str):
         uncertainty = (uncertainty,)
     elif not isinstance(uncertainty, (list, tuple)):
         uncertainty = ('模型不确定性格式无效',)
+    uncertainty = [str(item)[:160] for item in uncertainty[:5]]
+    raw_confirmation = value.get('needs_confirmation', False)
+    if not isinstance(raw_confirmation, bool):
+        uncertainty.append('needs_confirmation 字段格式无效')
+        raw_confirmation = True
+    target = value.get('target')
+    if target is not None and (not isinstance(target, (str, int)) or len(str(target)) > 256):
+        uncertainty.append('target 字段格式无效')
+        target = None
+    if action in {'create', 'update', 'pause', 'resume', 'retry', 'cancel', 'approve', 'handoff'} \
+            and speech_act in {'query', 'how_to', 'discussion'}:
+        uncertainty.append('询问、方法或讨论不能直接作为执行动作')
+        raw_confirmation = True
     return SemanticIntent(
         domain=domain,
         action=action,
-        target=str(value['target']) if value.get('target') is not None else None,
-        speech_act=str(value.get('speech_act') or 'unknown'),
+        target=str(target) if target is not None else None,
+        speech_act=speech_act,
         confidence=confidence,
-        needs_confirmation=bool(value.get('needs_confirmation')),
-        uncertainties=tuple(str(item)[:160] for item in uncertainty[:5]),
+        needs_confirmation=raw_confirmation,
+        uncertainties=tuple(uncertainty),
         reason=str(value.get('reason') or '')[:240],
     )
 

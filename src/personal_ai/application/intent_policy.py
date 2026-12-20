@@ -45,6 +45,9 @@ def evaluate(intent: SemanticIntent, *, allowed_actions: Iterable[str] = (),
         return IntentPolicyDecision('clarify', '模型对目标或动作仍不确定', intent.action)
     if intent.action in HIGH_RISK_ACTIONS or intent.needs_confirmation:
         return IntentPolicyDecision('confirm', '该动作可能产生不可逆或外发副作用', intent.action)
-    if intent.action in READ_ONLY_ACTIONS or intent.confidence == 'high':
+    if intent.action in READ_ONLY_ACTIONS:
         return IntentPolicyDecision('execute', '低风险且目标明确', intent.action)
-    return IntentPolicyDecision('clarify', '置信度不足以直接执行', intent.action)
+    # High confidence is not authority. Unknown or mutating actions remain
+    # behind an explicit confirmation/policy path even when the model sounds
+    # certain.
+    return IntentPolicyDecision('clarify', '动作可能产生副作用，需经过专门策略或确认', intent.action)

@@ -170,6 +170,35 @@ class Store:
                     attempt INTEGER NOT NULL, arm TEXT NOT NULL, model TEXT NOT NULL, stage TEXT,
                     stop_reason TEXT NOT NULL DEFAULT 'pending', tokens INTEGER, elapsed_seconds REAL
                 );
+                CREATE TABLE IF NOT EXISTS conversation_decisions (
+                    request_id TEXT PRIMARY KEY,
+                    input_digest TEXT NOT NULL,
+                    target_json TEXT NOT NULL,
+                    entry TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    decision_json TEXT,
+                    response_json TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS conversation_decision_status
+                    ON conversation_decisions(status, created_at);
+                CREATE TABLE IF NOT EXISTS conversation_pending_context (
+                    context_id TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    conversation_id INTEGER,
+                    kind TEXT NOT NULL,
+                    candidates TEXT NOT NULL,
+                    prompt_digest TEXT NOT NULL,
+                    expected_revision TEXT,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    consumed_at TEXT,
+                    status TEXT NOT NULL DEFAULT 'active'
+                );
+                CREATE INDEX IF NOT EXISTS conversation_pending_active
+                    ON conversation_pending_context(owner, status, expires_at);
                 CREATE INDEX IF NOT EXISTS model_call_owner ON model_calls(kind, owner);
                 CREATE TABLE IF NOT EXISTS dispatch_budget_additions (
                     kind TEXT NOT NULL, owner INTEGER NOT NULL, calls INTEGER NOT NULL,

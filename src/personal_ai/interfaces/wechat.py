@@ -1333,6 +1333,12 @@ class WeChatConnector:
         try:
             answer = json.loads(row['work_answer']) if row['work_answer'] else {}
             kwargs = {'selection': answer} if 'stamp' in answer else answer
+            # source_id 在接收时以 generation 唯一约束保存；把它作为稳定请求键，
+            # 这样微信重投、进程重启或发送失败重试不会再次执行同一轮模型调用。
+            request_id = 'wechat:' + sha256(
+                f"{row['generation']}:{row['source_id']}".encode('utf-8')
+            ).hexdigest()
+            kwargs['request_id'] = request_id
             if row['status'] == 'main_running':
                 session = int(row['selection'].split(':', 1)[1]) if row['selection'].startswith('main:') else None
                 text = await self.main_reply(row['text'], row['generation'], session, **kwargs)
@@ -1356,7 +1362,8 @@ class WeChatConnector:
                         (row['generation'], row['generation'], row['id']))
             elif row['status'] == 'proactive_running':
                 text = f'[主动聊天]\n{text}'
-        except (StateConflict, ValueError):
+        except (StateConflict, ValueError) as error:
+            print('WECHAT_PROCESS_ERROR', type(error).__name__, repr(error), flush=True)
             text = ('主会话暂时无法回复，请稍后再试。' if row['status'] == 'main_running'
                     else '主动聊天暂时无法回复，请在电脑端查看会话。')
         with self.store.session() as db:
