@@ -59,9 +59,14 @@ def _provider_failure(record):
 
 class WorkRoute(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    action: Literal['current', 'project', 'resume', 'web']
-    target: str = Field(max_length=4096)
+    # One envelope is shared by the main session, CLI, desktop and WeChat.
+    # `manage_work` uses the same envelope for read-only work navigation and
+    # confirmation-gated task controls; it never executes the control itself.
+    action: Literal['current', 'project', 'resume', 'web', 'manage_work']
+    target: str = Field(default='', max_length=4096)
     progress: bool | None = Field(default=None, strict=True)
+    operation: Literal['inspect', 'summarize', 'create', 'pause', 'resume', 'retry',
+                       'cancel', 'update', 'focus', 'approve', 'handoff'] | None = None
 
 
 class WorkerResult(BaseModel):

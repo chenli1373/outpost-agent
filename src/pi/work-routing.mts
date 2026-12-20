@@ -4,7 +4,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确要求开始、执行、落实或交办时调用；只在用户明确要求创建、执行、落实或交办持久工作时调用；即时读取、查询、解释和普通聊天不要调用。当前目录用 current，另一个项目的新任务用 project，续办该项目的任务用 resume。公开网页的即时读取必须走受控联网工具，不要用本工具。日常聊天、询问做法和假设场景直接用文字回答。目标不明确时先问用户。',
+    description: '用户本轮明确要求开始、执行、落实或交办持久工作时调用。只表达交接意图，不执行工作。当前目录用 current，另一个项目的新任务用 project，续办项目用 resume。即时读取、查询、解释和普通聊天直接用文字回答。',
     parameters: {
       type: 'object',
       properties: {
@@ -17,6 +17,23 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     exposure: 'model-only',
     async execute(_id, args) {
       return { content: [{ type: 'text', text: '已将任务去向交给 Outpost 核对。' }], details: args, terminate: true };
+    },
+  });
+  pi.registerTool({
+    name: 'manage_work',
+    label: '查看或管理工作',
+    description: '只用于工作进展中的查看、汇总或确认前的控制选择。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'handoff'] },
+        target: { type: 'string', maxLength: 4096, description: '用户本轮明确指向的工作名称、编号或“当前工作”；无法确定时留空。' },
+      },
+      required: ['operation', 'target'], additionalProperties: false,
+    },
+    exposure: 'model-only',
+    async execute(_id, args) {
+      return { content: [{ type: 'text', text: '已将工作进展请求交给 Outpost 核对。' }], details: { action: 'manage_work', ...args }, terminate: true };
     },
   });
 }

@@ -88,8 +88,7 @@ from ...application.conversation_hardening import (ConversationLedger, Execution
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams, work_items
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, preview as work_progress_preview, project_name as work_progress_project_name
-from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access,
-                                                    run_foreground_agent)
+from ...application.proactive_chat import (DraftMemoryRestricted, generate_proactive_chat, require_draft_access)
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
@@ -2700,51 +2699,70 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/work-progress/dialogue')
         async def work_progress_dialogue(request: WorkProgressDialogue):
-            suggestion = None
-            routing = 'rules'
-            if managed_runtime and runner:
-                prepared = prepare_text(request.prompt)
-                question = ('你是 Outpost 的工作台助手。只理解用户本轮自然语言，不执行任何工作。'
-                            '请输出严格 JSON：{\"action\":\"reply|inspect|summarize|create|discuss|route\",\"reply\":\"\"}。'
-                            'reply 表示只需在当前对话中回答或改写文字；inspect 表示查看工作状态；summarize 表示汇总已完成工作；'
-                            'create 表示明确要求创建或开始一项持久工作；discuss 表示明确只讨论、不执行；route 表示信息不足或无法安全判断。'
-                            '否定、假设、询问方法、历史引用不能当成执行请求。不要使用关键词替代语义判断。'
-                            '如果 action=reply，reply 必须是自然中文正文；其他 action 的 reply 留空。用户原文：' +
-                            json.dumps(prepared.safe_text, ensure_ascii=False))
-                try:
-                    selection = model_choice(model_catalog.default) if model_catalog else native_selection()
-                    selected, identity = frozen_runner(selection)
-                    budget = context_budget
-                    if isinstance(selected, PiRunner):
-                        selected = copy(selected)
-                        selected.session_cwd = None
-                        selected.replay_shell = False
-                        budget = await selected.budget()
-                    if budget and budget.fits(question):
-                        def validate():
-                            if model_catalog and model_choice(model_catalog.default) != selection:
-                                raise StateConflict('工作模型已改变，请重新核对。')
-                        if not isinstance(selected, PiRunner) or not isinstance(runtime_service, RuntimeService):
-                            raise StateConflict('工作台语义判断必须使用统一 Pi Agent Loop')
-                        raw = await asyncio.wait_for(run_foreground_agent(
-                            runtime_service=runtime_service, runner=selected, prompt=question, history=(),
-                            execution_root=Path(getattr(selected, 'session_cwd', None) or Path.cwd()),
-                            budget=budget, model=identity), timeout=60)
-                        candidate = json.loads(raw.strip().removeprefix('```json').removesuffix('```').strip())
-                        action = candidate.get('action') if isinstance(candidate, dict) else None
-                        if action == 'reply' and isinstance(candidate.get('reply'), str) and candidate['reply'].strip():
-                            return dict(space='work', session_role='work_progress', intent='reply', message=candidate['reply'].strip(),
-                                        original=request.prompt, candidates=[], requires_confirmation=False, routing='model')
-                        if action in {'inspect', 'summarize', 'create', 'discuss', 'route'}:
-                            suggestion = action
-                            routing = 'model'
-                except (json.JSONDecodeError, KeyError, TypeError, WorkerError, DispatchBudgetReached, TimeoutError, StateConflict, OSError, ContextLimit):
-                    suggestion = 'route'
-            result = await asyncio.to_thread(work_progress_plan, request, suggestion)
-            result['routing'] = routing
-            return result
+            """Use the same Pi loop as the main conversation.
 
-        def work_progress_plan(request, suggestion=None, visible=None):
+            The workbench is a state/confirmation view, not a second intent engine.
+            The model can answer normally, delegate persistent work, or call the
+            confirmation-gated `manage_work` tool. Only the resulting structured
+            route is converted into a work preview here.
+            """
+            if not managed_runtime or runner is None:
+                raise StateConflict('工作台需要已配置的聊天模型')
+            session_id = proactive.active_session_id() if proactive is not None else None
+            tasks = work_sessions()
+            catalog = [
+                {'id': item['id'], 'title': item['title'], 'status': item['status'],
+                 'focused': bool(item.get('focused')), 'updated_at': item['updated_at']}
+                for item in tasks
+            ]
+            hints = {
+                'channel': 'desktop',
+                'work_status': {
+                    'total': len(catalog),
+                    'running': sum(item['status'] in {'running', 'pending'} for item in catalog),
+                    'pending_approval': 0,
+                    'needs_attention': sum(item['status'] in {'blocked', 'failed', 'interrupted', 'awaiting_user'}
+                                           for item in catalog),
+                },
+                'work_catalog': catalog,
+            }
+            # The normal helper needs the user prompt as a stored turn. Keep the
+            # actual request construction in the shared reply path so idempotency,
+            # target resolution and error handling stay identical to CLI/WeChat.
+            main_request = MainConversationPrompt(prompt=request.prompt, request_id=None, workspace_routing=True)
+            response = await reply_main_conversation(main_request, session_id=session_id, conversation_hints=hints)
+            route = response.get('delegation')
+            if route and route.get('action') == 'manage_work':
+                suggestion = route.get('operation') or 'inspect'
+                result = await asyncio.to_thread(
+                    work_progress_plan, request, suggestion, None, route.get('target') or '')
+                result['routing'] = 'agent_loop'
+                result['message_id'] = response.get('message_id')
+                return result
+            if route and route.get('action') in {'current', 'project', 'resume'}:
+                result = await asyncio.to_thread(
+                    work_progress_plan, request, 'inspect', None, route.get('target') or '')
+                result['routing'] = 'agent_loop'
+                result['message_id'] = response.get('message_id')
+                return result
+            handoff = response.get('handoff')
+            if handoff:
+                result = await asyncio.to_thread(work_progress_plan, request, 'create')
+                result['routing'] = 'agent_loop'
+                result['message_id'] = response.get('message_id')
+                result['handoff'] = handoff
+                return result
+            assistant = next((item['content'] for item in reversed(response.get('messages', ()))
+                              if item.get('role') == 'assistant'), response.get('message', ''))
+            return {
+                'space': 'work', 'session_role': 'work_progress', 'intent': 'reply',
+                'prompt': request.prompt, 'original': request.prompt,
+                'candidates': [], 'message': assistant,
+                'requires_confirmation': False, 'routing': 'agent_loop',
+                'message_id': response.get('message_id'),
+            }
+
+        def work_progress_plan(request, suggestion=None, visible=None, route_target=''):
             tasks = [t for t in work_sessions() if visible is None or t['id'] in visible]
             with runtime_service.runtime.store.session() as db:
                 order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
@@ -2758,7 +2776,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 tasks = [t for t in tasks if t['id'] == request.task_id]
                 if not tasks:
                     raise HTTPException(404, '找不到这项工作')
-            result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime, suggestion=suggestion)
+            result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
+                                           suggestion=suggestion, target=route_target)
             if proactive is not None:
                 if result['intent'] == 'handoff':
                     result['handoffs'] = proactive.handoffs(status='confirmed')[:8]
@@ -5489,7 +5508,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'question_id': result['message_id'], 'text': reply}
         return reply
 
-    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, private=False):
+    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, private=False, conversation_hints=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
@@ -5549,9 +5568,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 work_selection=selection, answer_to=request.answer_to, batch=batch)
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
-            routing_enabled = not is_proactive and launch_directory is not None
+            routing_enabled = not is_proactive and (launch_directory is not None or request.workspace_routing)
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
+            if conversation_hints:
+                hints.update(conversation_hints)
             if is_proactive and wechat_generation is not None:
                 hints['main_destination'] = proactive.wechat_main(wechat_generation, create=True)
             try:
@@ -5609,7 +5630,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None, private=False,
-                                      request_id=None):
+                                      request_id=None, conversation_hints=None):
         request_id = request_id or request.request_id
         is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
         target = resolve_target(
@@ -5645,7 +5666,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         try:
             result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
-                                                    session_id=session_id, private=private)
+                                                    session_id=session_id, private=private, conversation_hints=conversation_hints)
         except BaseException as error:
             if pending is not None:
                 ledger.release_pending(pending_key)

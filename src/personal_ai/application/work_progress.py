@@ -24,9 +24,10 @@ def project_name(text):
     return None
 
 
-def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
+def preview(text, tasks, runtime, *, suggestion=None, selection_only=False, target=''):
     intent = suggestion or 'route'
-    ids = {int(n) for n in re.findall(r'(?:#|任务编号|任务)\s*([0-9]{1,19})', text)}
+    reference = target or text
+    ids = {int(n) for n in re.findall(r'(?:#|任务编号|任务)\s*([0-9]{1,19})', text + ' ' + reference)}
     rows = [t for t in tasks if t['id'] in ids] if ids else tasks
     if not ids and '昨天' in text:
         yesterday = datetime.now().date() - timedelta(days=1)
@@ -56,7 +57,7 @@ def preview(text, tasks, runtime, *, suggestion=None, selection_only=False):
     elif rows and not ids and recent:
         rows = rows[:1]
     elif rows and not ids:
-        target = re.sub(r'^(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|昨天的?|这个|那个|这项|那项|刚才的?|上次的?|切回|回到|设为当前)+', '', text)
+        target = re.sub(r'^(?:请|帮我|麻烦|把|先|再|给我|暂停|继续|恢复|取消|重试|接着做|昨天的?|这个|那个|这项|那项|刚才的?|上次的?|切回|回到|设为当前)+', '', reference)
         target = re.sub(r'(?:工作|任务|一下|[了吧。！？? ])+$', '', target)
         terms = runtime._reference_terms(target)
         matches = [t for t in rows if any(term in (t['title']+' '+(t['project_label'] or '')).lower() for term in terms)]
