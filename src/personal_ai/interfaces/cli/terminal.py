@@ -506,6 +506,7 @@ class Composer:
         self.recent = []
         self.badge = ''
         self.header_key = None
+        self.header_rows = 0
         self.activity = ''
         self.queued_messages = ()
         self.pending_steers = ()
@@ -945,7 +946,28 @@ class Composer:
         console, _, _ = self.transcript_console(width)
         model = self.session_status.split(' · ', 1)[0].removesuffix(' 思考未知')
         lines = navigation.heading(width, self.size().lines, outpost_version(), self.location, model, directory, self.badge)
-        console.print(*lines, Text('─' * width, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
+        with console.capture() as capture:
+            console.print(*lines, Text('─' * width, style='dim'), sep='\n', no_wrap=True, overflow='ellipsis')
+        header = capture.get().rstrip('\n')
+        header_rows = header.count('\n') + 1
+        # ``welcome`` used to print at the current transcript cursor, which
+        # placed the workbench identity below the conversation. Insert the
+        # shell header at the top and restore the cursor afterward so history
+        # remains below it instead of being mistaken for another message.
+        old_rows = self.header_rows
+        delta = header_rows - old_rows
+        sequence = ['\x1b7', '\x1b[H']
+        if old_rows:
+            sequence.append(f'\x1b[{old_rows}M')
+        sequence.append(f'\x1b[{header_rows}L')
+        sequence.append(header)
+        sequence.append('\x1b8')
+        if delta > 0:
+            sequence.append(f'\x1b[{delta}B')
+        elif delta < 0:
+            sequence.append(f'\x1b[{-delta}A')
+        print(''.join(sequence), end='', flush=True)
+        self.header_rows = header_rows
 
     def skill_popup_lines(self, width, height):
         if height < 1:
@@ -1616,6 +1638,7 @@ class Composer:
         # over the restored conversation. The next render repaints the chat/input.
         print('\x1b[2J\x1b[H', end='', flush=True)
         self.header_key = None
+        self.header_rows = 0
         self.footer = False
         self.drawn = False
 
