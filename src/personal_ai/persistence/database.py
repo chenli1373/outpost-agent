@@ -270,6 +270,12 @@ class Store:
                     evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS regression_case_runs_case ON regression_case_runs(case_id, id);
+                CREATE TABLE IF NOT EXISTS bad_case_repairs (
+                    case_id INTEGER NOT NULL REFERENCES bad_cases(id), repair_id INTEGER NOT NULL REFERENCES repair_runs(id),
+                    role TEXT NOT NULL DEFAULT 'fix', created_at TEXT NOT NULL,
+                    PRIMARY KEY(case_id, repair_id)
+                );
+                CREATE INDEX IF NOT EXISTS bad_case_repairs_case ON bad_case_repairs(case_id, repair_id);
                 CREATE TABLE IF NOT EXISTS mcp_servers (
                     name TEXT PRIMARY KEY, version TEXT NOT NULL, identity TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}',
                     status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL

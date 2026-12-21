@@ -3933,6 +3933,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 case_id, input_fixture=request['input_fixture'], expected_summary=request['expected_summary'],
                 dependency_snapshot=request.get('dependency_snapshot') or {}, actor=str(request.get('actor', 'reviewer')))
 
+        @app.post('/bad-cases/{case_id}/repairs/{repair_id}')
+        async def link_bad_case_repair(case_id: int, repair_id: int, request: dict | None = None):
+            request = request or {}
+            return BadCaseRegistry(store).link_repair(
+                case_id, repair_id, role=str(request.get('role', 'fix')),
+                actor=str(request.get('actor', 'rsi')))
+
+        @app.get('/bad-cases/{case_id}/repairs')
+        async def list_bad_case_repairs(case_id: int):
+            return {'repairs': BadCaseRegistry(store).list_repairs(case_id)}
+
         @app.post('/bad-cases/{case_id}/regression/replay')
         async def record_bad_case_replay(case_id: int, request: dict):
             for key in ('lane', 'status', 'version'):

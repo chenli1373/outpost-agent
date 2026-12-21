@@ -318,6 +318,28 @@ class BadCaseRegistry:
                 self._audit(db, case_id, 'accepted', 'regression_candidate', actor, '回归输入和预期已补齐', {})
             return dict(db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone())
 
+    def link_repair(self, case_id, repair_id, *, role='fix', actor='rsi'):
+        if role not in {'diagnosis', 'fix', 'verification'}:
+            raise ValueError('invalid repair role')
+        with self.store.session() as db:
+            case = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
+            repair = db.execute('SELECT id,kind,status FROM repair_runs WHERE id=?', (repair_id,)).fetchone()
+            if case is None or repair is None:
+                raise KeyError(case_id if case is None else repair_id)
+            if case['status'] not in {'regression', 'in_fix', 'fixed', 'verified', 'reopened'}:
+                raise ValueError('Bad Case must be accepted as a regression before linking RSI repair')
+            db.execute('INSERT OR IGNORE INTO bad_case_repairs(case_id,repair_id,role,created_at) VALUES (?,?,?,?)',
+                       (case_id, repair_id, role, _now()))
+            self._audit(db, case_id, case['status'], case['status'], actor,
+                        '关联 RSI repair run', {'repair_id': repair_id, 'role': role, 'repair_kind': repair['kind']})
+            return dict(repair) | {'case_id': case_id, 'role': role}
+
+    def list_repairs(self, case_id):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute(
+                '''SELECT r.*,b.role,b.created_at AS linked_at FROM repair_runs r
+                   JOIN bad_case_repairs b ON b.repair_id=r.id WHERE b.case_id=? ORDER BY r.id DESC''', (case_id,))]
+
     def record_replay(self, case_id, *, lane, status, version, evidence=None, actor='release-gate'):
         """Record replay evidence; only required passing lanes may verify a case."""
         if lane not in {'original', 'adjacent', 'holdout', 'reverse'}:
