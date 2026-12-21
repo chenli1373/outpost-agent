@@ -1232,6 +1232,7 @@ class RuntimeService:
             else:
                 reason = getattr(error, 'reason', type(error).__name__)
             self._update_execution_step(task_id, session_id, 'failed', failure=reason)
+            self._record_failure_observation(task_id, session_id, reason)
             await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
                                   status='failed', reason=reason)
             raise
@@ -1239,7 +1240,9 @@ class RuntimeService:
             if result.status == 'completed':
                 self._update_execution_step(task_id, session_id, 'completed')
             elif result.status not in {'awaiting_user', 'blocked'}:
-                self._update_execution_step(task_id, session_id, 'failed', failure=result.reason or result.status)
+                failure_reason = result.reason or result.status
+                self._update_execution_step(task_id, session_id, 'failed', failure=failure_reason)
+                self._record_failure_observation(task_id, session_id, failure_reason)
             if result.status == 'completed' or result.reason == 'unattended_permission_blocked':
                 bound = self.runtime.project_directory(task_id)
                 if bound or self.inbox_archive is not None:
@@ -1847,6 +1850,26 @@ class RuntimeService:
 
     def call_trace(self, task_id, *, attempt_id=None):
         return self.runtime.call_trace(task_id, attempt_id=attempt_id)
+
+    def _record_failure_observation(self, task_id, session_id, reason):
+        """Persist a failure fact without classifying it or starting RSI."""
+        if not reason:
+            return
+        try:
+            from ..observability.trace_context import BadCaseIntake, TraceStore
+            attempts = self.runtime.attempts(task_id)
+            attempt_id = attempts[-1]['id'] if attempts else None
+            traces = TraceStore(self.runtime.store).lookup(None, task_id, attempt_id)
+            trace = traces[0] if traces else None
+            BadCaseIntake(self.runtime.store).record_observation(
+                source='runtime', summary=str(reason), trace_id=trace['trace_id'] if trace else None,
+                request_id=trace['request_id'] if trace else None, task_id=task_id, session_id=session_id,
+                category='runtime_failure', evidence={'attempt_id': attempt_id, 'status': 'failed',
+                                                       'reason': str(reason)[:400]},
+                dedupe_key=f'runtime-failure:{task_id}:{attempt_id}:{reason}')
+        except Exception:
+            # Failure recording must never replace the original Runtime failure.
+            return
 
     def diagnose(self, task_id, *, validate_frozen_model=None, review_sources=None):
         """Summarize persisted failure evidence without retrying or changing the task."""
