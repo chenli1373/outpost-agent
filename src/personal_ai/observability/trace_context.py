@@ -31,7 +31,8 @@ def initialize(db):
     db.executescript('''
         CREATE TABLE IF NOT EXISTS traces(
             trace_id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, entry TEXT NOT NULL,
-            session_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+            session_id INTEGER, parent_trace_id TEXT REFERENCES traces(trace_id),
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS trace_tasks(
             task_id INTEGER PRIMARY KEY, trace_id TEXT NOT NULL REFERENCES traces);
         CREATE TABLE IF NOT EXISTS trace_operations(
@@ -45,6 +46,9 @@ def initialize(db):
         CREATE INDEX IF NOT EXISTS trace_receipt ON trace_operations(kind,receipt);
     ''')
     # Existing development databases predate the descriptive operation columns.
+    trace_columns = {row['name'] for row in db.execute('PRAGMA table_info(traces)')}
+    if 'parent_trace_id' not in trace_columns:
+        db.execute('ALTER TABLE traces ADD COLUMN parent_trace_id TEXT')
     columns = {row['name'] for row in db.execute('PRAGMA table_info(trace_operations)')}
     if 'summary' not in columns:
         db.execute('ALTER TABLE trace_operations ADD COLUMN summary TEXT')
@@ -121,10 +125,12 @@ def initialize_runtime(db):
     ''')
 
 
-def start(db, request_id, entry, session_id=None, *, status='running'):
+def start(db, request_id, entry, session_id=None, *, status='running', parent_trace_id=None):
     trace_id = uuid4().hex
-    if db.execute('INSERT INTO traces(trace_id,request_id,entry,session_id) VALUES (?,?,?,?) '
-                  'ON CONFLICT(request_id) DO NOTHING', (trace_id, request_id, entry, session_id)).rowcount:
+    if parent_trace_id and not db.execute('SELECT 1 FROM traces WHERE trace_id=?', (parent_trace_id,)).fetchone():
+        parent_trace_id = None
+    if db.execute('INSERT INTO traces(trace_id,request_id,entry,session_id,parent_trace_id) VALUES (?,?,?,?,?) '
+                  'ON CONFLICT(request_id) DO NOTHING', (trace_id, request_id, entry, session_id, parent_trace_id)).rowcount:
         db.execute("INSERT INTO trace_operations(trace_id,kind,status) VALUES (?,'request',?)", (trace_id, status))
         return trace_id
     return db.execute('SELECT trace_id FROM traces WHERE request_id=?', (request_id,)).fetchone()[0]
@@ -357,9 +363,9 @@ class TraceStore:
     def __init__(self, store):
         self.store = store
 
-    def start(self, request_id, entry, session_id=None):
+    def start(self, request_id, entry, session_id=None, *, parent_trace_id=None):
         with self.store.session() as db:
-            return start(db, request_id, entry, session_id)
+            return start(db, request_id, entry, session_id, parent_trace_id=parent_trace_id)
 
     def get_or_start(self, *, request_id, entry, task_id=None, session_id=None, metadata=None):
         with self.store.session() as db:
