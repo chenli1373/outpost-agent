@@ -91,10 +91,25 @@ class McpRemoteClient:
         return snapshot
 
     async def _list_tools(self):
-        result = await self._request('tools/list', {})
-        if not isinstance(result, dict) or not isinstance(result.get('tools'), list):
-            raise McpError('MCP 远程 Server 返回了无效工具列表')
-        return [McpClient._tool_from_payload(item) for item in result['tools']]
+        tools, cursor, seen = [], None, set()
+        for _ in range(64):
+            params = {} if cursor is None else {'cursor': cursor}
+            result = await self._request('tools/list', params)
+            if not isinstance(result, dict) or not isinstance(result.get('tools'), list):
+                raise McpError('MCP 远程 Server 返回了无效工具列表')
+            for item in result['tools']:
+                tool = McpClient._tool_from_payload(item)
+                if any(existing.name == tool.name for existing in tools):
+                    raise McpError('MCP 远程工具列表包含重复名称')
+                tools.append(tool)
+            next_cursor = result.get('nextCursor')
+            if next_cursor is None:
+                return tools
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen:
+                raise McpError('MCP 远程工具 cursor 无效或重复')
+            seen.add(next_cursor)
+            cursor = next_cursor
+        raise McpError('MCP 远程工具发现超过分页上限')
 
     async def call_tool(self, name, arguments):
         if self.snapshot is None:
