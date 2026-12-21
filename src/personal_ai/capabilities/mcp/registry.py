@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+from urllib.parse import urlsplit
 from pathlib import Path
 
 
@@ -19,8 +20,10 @@ class McpServerSpec:
     def __post_init__(self):
         if not self.name.strip() or ':' in self.name or (not self.command.strip() and not self.endpoint):
             raise ValueError('MCP server name and command or endpoint are required')
-        if self.endpoint is not None and not (self.endpoint.startswith('http://') or self.endpoint.startswith('https://')):
-            raise ValueError('MCP server endpoint must use HTTP or HTTPS')
+        if self.endpoint is not None:
+            parsed = urlsplit(self.endpoint)
+            if parsed.scheme not in {'http', 'https'} or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:
+                raise ValueError('MCP server endpoint must use HTTP(S) without embedded credentials or fragments')
         if self.cwd is not None and not self.cwd.is_absolute():
             raise ValueError('MCP server cwd must be absolute')
         if (len(dict(self.tool_risks)) != len(self.tool_risks)
