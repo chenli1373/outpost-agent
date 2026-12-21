@@ -285,7 +285,7 @@ class Store:
             initialize(db)
             mcp_event_columns = {row['name'] for row in db.execute('PRAGMA table_info(mcp_events)')}
             if 'task_id' not in mcp_event_columns:
-                db.execute('ALTER TABLE mcp_events ADD COLUMN task_id INTEGER REFERENCES runtime_tasks(id)')
+                db.execute('ALTER TABLE mcp_events ADD COLUMN task_id INTEGER')
             decision_columns = {row['name'] for row in db.execute('PRAGMA table_info(conversation_decisions)')}
             if 'request_json' not in decision_columns:
                 db.execute('ALTER TABLE conversation_decisions ADD COLUMN request_json TEXT')

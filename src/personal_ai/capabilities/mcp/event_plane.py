@@ -162,7 +162,7 @@ class McpEventPlane:
         if status not in {'executed', 'delivered', 'failed', 'unknown'}:
             raise ValueError('invalid MCP event execution status')
         with self.store.session() as db:
-            changed = db.execute("UPDATE mcp_events SET status=?,failure_reason=?,updated_at=? WHERE id=? AND status IN ('task_created','executed','unknown')",
+            changed = db.execute("UPDATE mcp_events SET status=?,failure_reason=?,updated_at=? WHERE id=? AND status IN ('creating_task','task_created','executed','unknown')",
                                  (status, _safe_summary(reason), _now(), event_id)).rowcount
             if changed:
                 db.execute("UPDATE trace_operations SET status=?,error_category=?,finished_at=? WHERE kind='mcp_event' AND receipt=?",
