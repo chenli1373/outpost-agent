@@ -1232,6 +1232,8 @@ def main(argv=None):
             method, path, body = 'DELETE', f'/memories/{args.id}', {'confirmation': args.confirm}
     try:
         headers = {'Authorization': f'Bearer {token_file.read_text()}', 'Content-Type': 'application/json'}
+        if args.command == 'runtime-chat':
+            headers['X-Outpost-Entry'] = 'cli'
         opener = request.build_opener(request.ProxyHandler({}))
 
         def call_api(path, *, method='GET', body=None, timeout=15):

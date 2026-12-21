@@ -936,6 +936,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if spec.replay_mounts or spec.endpoint
         for tool, _ in spec.tool_risks
     )
+    allowed_trace_entries = frozenset({'desktop', 'cli', 'wechat', 'wechat_text', 'scheduler', 'connector'})
+
+    def ingress_entry(value):
+        value = (value or 'desktop').strip().lower()
+        return value if value in allowed_trace_entries else 'desktop'
     active: dict[int, asyncio.Task] = {}
     evaluation_job: tuple[int, asyncio.Task] | None = None
     repair_job: asyncio.Task | None = None
@@ -3477,7 +3482,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                              record_trial=link, entry='wechat_text' if wechat else 'desktop')
 
         @app.post('/runtime/tasks', status_code=202)
-        async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox):
+        async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox,
+                                      x_outpost_entry: Annotated[str | None, Header(alias='X-Outpost-Entry')] = None):
             if request.from_work_progress:
                 if request.handoff_link or request.wechat_office or request.skill_trial:
                     raise StateConflict('此来源需要原来的授权流程。')
@@ -3487,8 +3493,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         runtime_service.runtime._event(db, task_id, session_id, 'work_progress_project', {'label': label})
                 if request.mode != 'background':
                     raise StateConflict('工作进展仅接受后台交办。')
-                return await submit_runtime_task(request, inbox, record_trial=focus)
-            return await submit_runtime_task(request, inbox)
+                return await submit_runtime_task(request, inbox, record_trial=focus, entry=ingress_entry(x_outpost_entry))
+            return await submit_runtime_task(request, inbox, entry=ingress_entry(x_outpost_entry))
 
         def begin_runtime_admission(request, *, operation, task_id=None, entry='desktop'):
             request_id = normalize_request_id(getattr(request, 'request_id', None))
@@ -4439,7 +4445,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                        total_limit=request.total_limit)
 
         @app.post('/runtime/tasks/{task_id}/followup', status_code=202)
-        async def runtime_followup(task_id: int, request: RuntimeFollowupRequest):
+        async def runtime_followup(task_id: int, request: RuntimeFollowupRequest,
+                                  x_outpost_entry: Annotated[str | None, Header(alias='X-Outpost-Entry')] = None):
             current = require_task_model(task_id, check_reference=request.reference_configuration is not None)
             if request.reference_configuration is not None:
                 if not current or current['configuration'] != request.reference_configuration:
@@ -4470,7 +4477,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not request.reference_configuration:
                     raise StateConflict('请核对文件和模型。')
                 reference_options['upload'] = request.upload
-            ledger, envelope, admission = begin_runtime_admission(request, operation='followup', task_id=task_id)
+            ledger, envelope, admission = begin_runtime_admission(
+                request, operation='followup', task_id=task_id, entry=ingress_entry(x_outpost_entry))
             trace = None
             try:
                 trace = TraceStore(store).start(envelope.request_id, envelope.entry)
