@@ -123,17 +123,31 @@ class McpEventPlane:
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
 
 
+    def claim_task(self, event_id: int):
+        """Atomically reserve task creation; only one caller may dispatch."""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()
+            if row is None:
+                raise KeyError(event_id)
+            if row['status'] == 'task_created':
+                return dict(row) | {'already_created': True}
+            if row['status'] != 'accepted':
+                raise ValueError('MCP 事件必须先经过审批')
+            db.execute("UPDATE mcp_events SET status='creating_task',updated_at=? WHERE id=? AND status='accepted'", (_now(), event_id))
+            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'already_created': False}
+
     def begin_task(self, event_id: int, *, task_id: int):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()
             if row is None:
                 raise KeyError(event_id)
-            if row['status'] != 'accepted':
-                raise ValueError('MCP 事件必须先经过审批')
-            if row['task_id'] is not None:
+            if row['status'] == 'task_created':
                 return dict(row)
-            db.execute("UPDATE mcp_events SET status='task_created',task_id=?,updated_at=? WHERE id=? AND status='accepted'",
+            if row['status'] != 'creating_task':
+                raise ValueError('MCP 事件未被当前请求预留')
+            db.execute("UPDATE mcp_events SET status='task_created',task_id=?,updated_at=? WHERE id=? AND status='creating_task'",
                        (task_id, _now(), event_id))
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
 

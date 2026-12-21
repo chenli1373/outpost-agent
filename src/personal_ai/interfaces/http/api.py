@@ -3959,9 +3959,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 event = db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()
             if event is None:
                 raise HTTPException(404, 'MCP 事件不存在')
-            if event['status'] != 'accepted':
-                raise HTTPException(409, 'MCP 事件尚未审批或已创建任务')
-            trace = event['trace_id']
+            try:
+                claim = plane.claim_task(event_id)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+            if claim.get('already_created'):
+                return claim
+            trace = claim['trace_id']
             try:
                 with trace_scope(trace):
                     handle = await runtime_service.submit(
@@ -3972,8 +3976,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except BaseException as error:
                 BadCaseIntake(store).record_observation(
                     source='mcp_event', summary=getattr(error, 'reason', type(error).__name__),
-                    trace_id=trace, task_id=event['task_id'], category='mcp_task_creation',
+                    trace_id=trace, task_id=claim.get('task_id'), category='mcp_task_creation',
                     evidence={'event_id': event_id, 'error_type': type(error).__name__})
+                plane.mark_execution(event_id, status='failed', reason=getattr(error, 'reason', type(error).__name__))
                 raise
 
         @app.post('/mcp/events/batch')
