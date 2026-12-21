@@ -54,7 +54,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
     observe_tick = observe_tick or records.observe_tick
     if source == 'proactive':
         observe_tick()
-    generation = records.reserve(has_runnable_work=bool(busy()), source=source)
+    generation = records.reserve(has_runnable_work=bool(busy()), source=source, proactive_session=proactive_session)
     if generation is None:
         return None
     try:
@@ -76,6 +76,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        if source == 'proactive' else '请自然地回复用户最后一条消息。')
         history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id)
         previous = history[-1] if history else None
+        if proactive_session:
+            proactive_meta = records.proactive_session()
+            handoff = proactive_meta.get('handoff_summary') or ''
+            if handoff:
+                instruction += ('\n这是主动聊天的新会话。以下接续资料只来自上一段主动聊天，'
+                                '不包含任何工作上下文。请自然接续，不要提及会话、摘要或内部实现：\n' + handoff)
         network = None
         if source == 'reply' and (workspace_chat or proactive_session):
             channel = (hints or {}).get('network_owner', 'local') if workspace_chat else 'proactive'

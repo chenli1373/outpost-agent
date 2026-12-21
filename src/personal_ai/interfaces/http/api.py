@@ -5200,14 +5200,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = result | {'watch_notices': notices}
         return result | {'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
-    def require_proactive_session(session_id):
-        if proactive.proactive_session()['id'] != session_id:
-            raise HTTPException(404, '主动聊天会话不存在')
+    def require_proactive_session(session_id, *, writable=False):
+        try:
+            return proactive.require_proactive_session(session_id, writable=writable)
+        except KeyError as error:
+            raise HTTPException(404, '主动聊天会话不存在') from error
+        except StateConflict as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.get('/proactive-chat/sessions')
+    async def proactive_session_list():
+        return {'sessions': proactive.proactive_sessions(),
+                'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
+
+    @app.post('/proactive-chat/sessions')
+    async def create_proactive_chat_session():
+        async with main_reply_lock:
+            cancel_proactive_chat()
+            session = proactive.create_proactive_session()
+        return session | {'current': True, 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     @app.get('/proactive-chat/session/{session_id}')
     async def proactive_session_history(session_id: int):
         require_proactive_session(session_id)
-        return {'messages': proactive.messages(proactive_session=True),
+        return {'session': next((row for row in proactive.proactive_sessions() if row['id'] == session_id), None),
+                'messages': proactive.proactive_history(session_id),
                 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     @app.put('/proactive-chat/session/{session_id}/read/{through}')
@@ -5226,6 +5243,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/proactive-chat/session/{session_id}')
     async def reply_proactive_session(session_id: int, request: MainConversationPrompt, http_request: Request):
+        require_proactive_session(session_id, writable=True)
         return await reply_main_conversation(request, proactive_session_id=session_id,
                                              request_id=http_request.headers.get('X-Request-ID') or request.request_id)
 
