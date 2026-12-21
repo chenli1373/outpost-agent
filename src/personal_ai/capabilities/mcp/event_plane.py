@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from hashlib import sha256
+from hmac import compare_digest
 import json
 from typing import Any, Iterable
 
@@ -30,20 +31,25 @@ class McpEventPlane:
         self.store = store
 
     def register_server(self, *, name: str, version: str = 'unknown', identity: str = '',
-                        capabilities: dict[str, Any] | None = None) -> dict[str, Any]:
+                        capabilities: dict[str, Any] | None = None, webhook_token: str | None = None) -> dict[str, Any]:
         name, identity = _safe_summary(name), _safe_summary(identity)
         if not name or ':' in name:
             raise ValueError('MCP server name is invalid')
         capabilities = capabilities or {}
+        if webhook_token is not None and (not isinstance(webhook_token, str) or not webhook_token.strip()):
+            raise ValueError('MCP webhook token must be a non-empty string')
+        webhook_digest = sha256(webhook_token.encode()).hexdigest() if webhook_token is not None else None
         if not isinstance(capabilities, dict):
             raise ValueError('MCP capabilities must be an object')
         with self.store.session() as db:
-            db.execute('''INSERT INTO mcp_servers(name,version,identity,capabilities_json,status,updated_at)
-                         VALUES (?,?,?,?,?,?)
+            db.execute('''INSERT INTO mcp_servers(name,version,identity,capabilities_json,webhook_token_digest,status,updated_at)
+                         VALUES (?,?,?,?,?,?,?)
                          ON CONFLICT(name) DO UPDATE SET version=excluded.version,identity=excluded.identity,
-                         capabilities_json=excluded.capabilities_json,status='active',updated_at=excluded.updated_at''',
+                         capabilities_json=excluded.capabilities_json,
+                         webhook_token_digest=coalesce(excluded.webhook_token_digest,mcp_servers.webhook_token_digest),
+                         status='active',updated_at=excluded.updated_at''',
                        (name, _safe_summary(version) or 'unknown', identity or '',
-                        json.dumps(capabilities, ensure_ascii=False, sort_keys=True)[:4000], 'active', _now()))
+                        json.dumps(capabilities, ensure_ascii=False, sort_keys=True)[:4000], webhook_digest, 'active', _now()))
             return dict(db.execute('SELECT * FROM mcp_servers WHERE name=?', (name,)).fetchone())
 
     def revoke_server(self, name: str, *, reason='revoked'):
@@ -98,7 +104,8 @@ class McpEventPlane:
             results.append(self.ingest(server=server, account=account, cursor=cursor, **event))
         return {'events': results, 'cursor': cursor}
 
-    def ingest_webhook(self, *, server: str, account: str, body: dict[str, Any], cursor: str | None = None):
+    def ingest_webhook(self, *, server: str, account: str, body: dict[str, Any], cursor: str | None = None,
+                       token: str | None = None):
         """Normalize one authenticated ingress payload into the same event plane.
 
         Authentication belongs to the HTTP boundary. This method deliberately
@@ -107,6 +114,14 @@ class McpEventPlane:
         """
         if not isinstance(body, dict):
             raise ValueError('MCP webhook body must be an object')
+        with self.store.session() as db:
+            server_row = db.execute('SELECT status,webhook_token_digest FROM mcp_servers WHERE name=?', (server,)).fetchone()
+        if server_row is None or server_row['status'] != 'active':
+            raise PermissionError('MCP server is not registered or has been revoked')
+        if server_row['webhook_token_digest'] is not None:
+            if not isinstance(token, str) or not compare_digest(
+                    server_row['webhook_token_digest'], sha256(token.encode()).hexdigest()):
+                raise PermissionError('MCP webhook token is invalid')
         event_type = body.get('event_type') or body.get('type')
         source_id = body.get('source_id') or body.get('id')
         if not isinstance(event_type, str) or not isinstance(source_id, str):

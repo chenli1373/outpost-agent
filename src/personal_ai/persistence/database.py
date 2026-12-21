@@ -278,7 +278,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS bad_case_repairs_case ON bad_case_repairs(case_id, repair_id);
                 CREATE TABLE IF NOT EXISTS mcp_servers (
                     name TEXT PRIMARY KEY, version TEXT NOT NULL, identity TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}',
-                    status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL
+                    webhook_token_digest TEXT, status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS mcp_cursors (
                     server TEXT NOT NULL, account TEXT NOT NULL, cursor TEXT, updated_at TEXT NOT NULL,
@@ -298,6 +298,9 @@ class Store:
             mcp_event_columns = {row['name'] for row in db.execute('PRAGMA table_info(mcp_events)')}
             if 'task_id' not in mcp_event_columns:
                 db.execute('ALTER TABLE mcp_events ADD COLUMN task_id INTEGER')
+            mcp_server_columns = {row['name'] for row in db.execute('PRAGMA table_info(mcp_servers)')}
+            if 'webhook_token_digest' not in mcp_server_columns:
+                db.execute('ALTER TABLE mcp_servers ADD COLUMN webhook_token_digest TEXT')
             decision_columns = {row['name'] for row in db.execute('PRAGMA table_info(conversation_decisions)')}
             if 'request_json' not in decision_columns:
                 db.execute('ALTER TABLE conversation_decisions ADD COLUMN request_json TEXT')

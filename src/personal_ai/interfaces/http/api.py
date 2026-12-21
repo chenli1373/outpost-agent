@@ -3974,7 +3974,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return McpEventPlane(store).register_server(name=request['name'].strip(),
                                                         version=str(request.get('version', 'unknown')),
                                                         identity=str(request.get('identity', '')),
-                                                        capabilities=request.get('capabilities') or {})
+                                                        capabilities=request.get('capabilities') or {},
+                                                        webhook_token=request.get('webhook_token'))
 
         @app.get('/mcp/servers')
         async def list_mcp_servers():
@@ -4033,9 +4034,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise
 
         @app.post('/mcp/webhook/{server}/{account}')
-        async def ingest_mcp_webhook(server: str, account: str, request: dict):
+        async def ingest_mcp_webhook(server: str, account: str, request: dict,
+                                     x_mcp_webhook_token: Annotated[str | None, Header(alias='X-MCP-Webhook-Token')] = None):
             return McpEventPlane(store).ingest_webhook(
-                server=server, account=account, body=request, cursor=request.get('cursor'))
+                server=server, account=account, body=request, cursor=request.get('cursor'), token=x_mcp_webhook_token)
 
         @app.get('/mcp/cursors/{server}/{account}')
         async def get_mcp_cursor(server: str, account: str):
