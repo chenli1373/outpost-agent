@@ -122,6 +122,8 @@ class ProjectFollowup:
             trace_id = trace_store.start(f"schedule:{task_id}:{due:.6f}", 'scheduler',
                                          session_id=self.runtime.latest_session(task_id)['id'])
             operation_id = trace_store.operation(trace_id, kind='scheduler_tick', status='running',
+                                                task_id=task_id,
+                                                session_id=self.runtime.latest_session(task_id)['id'],
                                                 summary=f'task={task_id};due={due:.6f}')
 
             def skip(reason):

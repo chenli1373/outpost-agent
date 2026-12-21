@@ -13,4 +13,4 @@ fi
 export PYTHONPATH="$root/src"
 export PATH="$root/node_modules/.bin:$PATH"
 exec uv run --no-config --no-project --env-file "$root/.env" \
-    "$root/.venv/bin/python" -P -m personal_ai.interfaces.cli.launcher "$root" "${OUTPOST_LAUNCH_MODE:-daily}" "$@"
+    "$root/.venv/bin/python" -P -m personal_ai.interfaces.cli.product_launcher "$root" "$@"

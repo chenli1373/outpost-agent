@@ -524,7 +524,7 @@ class ClawBot:
         await self.document_client.delete(key, item['file_id'])
 
     def _check_document_budget(self):
-        budget = self.path.parent.parent / 'dev-model-budget'
+        budget = self.path.parent.parent / 'model-budget'
         if not budget.is_dir():
             return
         limit = int((budget / 'limit').read_text())

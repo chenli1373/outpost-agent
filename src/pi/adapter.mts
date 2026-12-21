@@ -21,8 +21,8 @@ if (process.env.PERSONAL_AI_DOCUMENT_ID) {
   if (bridgeMode || workRouting || process.env.PERSONAL_AI_PROVIDER !== 'personal-deepseek') throw new Error('Invalid document scope');
   baseArgs.push('--extension', fileURLToPath(new URL('./document.mts', import.meta.url)));
 }
-const budgetExtension = process.env.PERSONAL_AI_DEV_MODEL_BUDGET
-  ? fileURLToPath(new URL('./dev-model-budget.mts', import.meta.url)) : undefined;
+const budgetExtension = process.env.PERSONAL_AI_MODEL_BUDGET
+  ? fileURLToPath(new URL('./model-budget.mts', import.meta.url)) : undefined;
 if (budgetExtension) baseArgs.push('--extension', budgetExtension);
 if (workRouting) {
   baseArgs.push('--extension', fileURLToPath(new URL('./work-routing.mts', import.meta.url)));
@@ -91,7 +91,7 @@ try {
       const usage = trackUsage();
       const unsubscribe = client.onEvent(event => {
         if (event.type === 'extension_error' && event.extensionPath === budgetExtension
-            && event.event === 'context_with_system' && event.error === 'dev_model_budget') budgetBlocked = true;
+            && event.event === 'context_with_system' && event.error === 'model_budget') budgetBlocked = true;
         usage.onEvent(event);
         if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
           console.log(JSON.stringify({ event }));
@@ -113,7 +113,7 @@ try {
         const route = last?.role === 'toolResult' && proposalTools.includes(last.toolName) && !last.isError
           && beforeTool?.role === 'assistant' && beforeTool.content.filter(part => part.type === 'toolCall').length === 1
           ? last.details : undefined;
-        const failure = budgetBlocked ? 'dev_model_budget'
+        const failure = budgetBlocked ? 'model_budget'
           : last?.role === 'assistant' ? providerError(last.stopReason, last.errorMessage) : undefined;
         if (workRouting && route) {
           const text = last?.role === 'toolResult' && last.toolName === 'compose_draft'

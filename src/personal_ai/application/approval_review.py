@@ -307,7 +307,7 @@ class ApprovalReviewer:
         try:
             runner, model = self.resolve_runner(task['model_selection'])
             if hasattr(runner, 'state'):
-                budget = runner.state / 'dev-model-budget'
+                budget = runner.state / 'model-budget'
                 if budget.is_dir():
                     slots = int((budget / 'limit').read_text())
                     if slots < 2 or (budget / str(slots - 1)).exists():

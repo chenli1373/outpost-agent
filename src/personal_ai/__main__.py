@@ -539,11 +539,11 @@ def main(argv=None):
             except ValueError as error:
                 chat.error(str(error))
     state = args.state.resolve()
-    development = (state / 'dev-model-budget').is_dir()
-    output_root = (state.parent / 'outputs' if development else (deployment.path(deployment.output_dir, Path.cwd()) if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs'))
-    if development and (destination := getattr(args, 'destination', None)) is not None and args.command.startswith(('export', 'runtime-export')):
+    limited_mode = (state / 'model-budget').is_dir()
+    output_root = (state.parent / 'outputs' if limited_mode else (deployment.path(deployment.output_dir, Path.cwd()) if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs'))
+    if limited_mode and (destination := getattr(args, 'destination', None)) is not None and args.command.startswith(('export', 'runtime-export')):
         if not destination.resolve().is_relative_to(output_root):
-            parser.error(f'开发验收的导出目标须位于 {output_root}')
+            parser.error(f'受限运行的导出目标须位于 {output_root}')
     if args.command in {'doctor', 'backup', 'restore', 'clear-runtime-index'}:
         def new_path(path):
             return path.parent.resolve() / path.name

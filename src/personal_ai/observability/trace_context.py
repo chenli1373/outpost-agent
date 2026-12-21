@@ -5,6 +5,7 @@ from uuid import uuid4
 from datetime import datetime, timezone
 import json
 import re
+import hashlib
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
@@ -21,6 +22,20 @@ def _safe_summary(value):
     text = str(value).replace('\x00', ' ')
     text = _SECRET_PATTERN.sub(lambda match: match.group(1) + '[redacted]', text)
     return text[:300]
+
+
+def _bounded_json(value, limit=2000):
+    """Serialize evidence without ever storing truncated, invalid JSON."""
+    raw = json.dumps(value or {}, ensure_ascii=False, sort_keys=True, default=str)
+    raw_bytes = raw.encode('utf-8')
+    if len(raw_bytes) <= limit:
+        return raw
+    marker = {
+        'truncated': True,
+        'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+        'bytes': len(raw_bytes),
+    }
+    return json.dumps(marker, ensure_ascii=False, sort_keys=True)
 
 _current = ContextVar('outpost_trace', default=None)
 
@@ -206,7 +221,7 @@ class BadCaseIntake:
                 (trace_id,request_id,task_id,session_id,source,category,actual_summary,expected_summary,evidence_json,dedupe_key,status,created_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) RETURNING id""",
                 (trace_id, request_id, task_id, session_id, _safe_summary(source), _safe_summary(category),
-                 _safe_summary(summary), _safe_summary(expected), json.dumps(evidence or {}, ensure_ascii=False)[:2000],
+                 _safe_summary(summary), _safe_summary(expected), _bounded_json(evidence),
                  dedupe_key, 'observed')).fetchone()['id']
 
     def suggest_classification(self, observation_id, *, suggestion, evidence=None):
@@ -217,8 +232,8 @@ class BadCaseIntake:
                 raise KeyError(observation_id)
             review_id = db.execute('''INSERT INTO bad_case_reviews(observation_id,suggestion_json,evidence_json,created_at)
                                       VALUES (?,?,?,?) RETURNING id''',
-                                   (observation_id, json.dumps(suggestion, ensure_ascii=False, sort_keys=True)[:2000],
-                                    json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)[:2000], _now())).fetchone()[0]
+                                   (observation_id, _bounded_json(suggestion),
+                                    _bounded_json(evidence), _now())).fetchone()[0]
             return review_id
 
     def list_observations(self, *, status=None, limit=100):
@@ -255,7 +270,7 @@ class BadCaseRegistry:
                 raise KeyError(review_id)
             db.execute('''UPDATE bad_case_reviews SET reviewer=?,decision=?,rationale=?,evidence_json=? WHERE id=?''',
                        (_safe_summary(reviewer) or 'reviewer', decision, _safe_summary(rationale),
-                        json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)[:2000], review_id))
+                        _bounded_json(evidence), review_id))
             if decision == 'rejected':
                 db.execute("UPDATE bad_case_observations SET status='rejected' WHERE id=? AND status='observed'", (row['observation_id'],))
             elif decision == 'needs_evidence':
@@ -282,6 +297,11 @@ class BadCaseRegistry:
             return case_id
 
     def transition(self, case_id, status, *, actor='reviewer', reason='', evidence=None):
+        # ``verified`` is a release-gate result, never a manual label.  The
+        # only writer allowed to produce it is record_replay(), after the fix
+        # repair and required lanes have been checked in one transaction.
+        if status == 'verified':
+            raise ValueError('verified 必须由回归发布门禁在完整回放后登记')
         with self.store.session() as db:
             row = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
             if row is None:
@@ -300,7 +320,7 @@ class BadCaseRegistry:
         db.execute('''INSERT INTO bad_case_transitions(case_id,from_status,to_status,actor,reason,evidence_json,created_at)
                       VALUES (?,?,?,?,?,?,?)''',
                    (case_id, old, new, _safe_summary(actor) or 'unknown', _safe_summary(reason) or 'unspecified',
-                    json.dumps(evidence or {}, ensure_ascii=False)[:2000], _now()))
+                    _bounded_json(evidence), _now()))
 
     def add_occurrence(self, case_id, observation_id, *, actor='system', reason='复发'):
         with self.store.session() as db:
@@ -327,7 +347,7 @@ class BadCaseRegistry:
                           VALUES (?,?,?,?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET input_fixture=excluded.input_fixture,
                           expected_summary=excluded.expected_summary,dependency_snapshot=excluded.dependency_snapshot,updated_at=excluded.updated_at''',
                        (case_id, _safe_summary(input_fixture), _safe_summary(expected_summary),
-                        json.dumps(dependency_snapshot or {}, ensure_ascii=False)[:2000], 'candidate', now, now))
+                        _bounded_json(dependency_snapshot), 'candidate', now, now))
             if case['status'] == 'accepted':
                 db.execute("UPDATE bad_cases SET status='regression_candidate',updated_at=? WHERE id=?", (now, case_id))
                 self._audit(db, case_id, 'accepted', 'regression_candidate', actor, '回归输入和预期已补齐', {})
@@ -372,7 +392,7 @@ class BadCaseRegistry:
             db.execute("""INSERT INTO regression_case_runs(case_id,lane,status,version,evidence_json,created_at)
                           VALUES (?,?,?,?,?,?)""",
                        (case_id, lane, status, _safe_summary(version),
-                        json.dumps(payload, ensure_ascii=False, sort_keys=True)[:4000], _now()))
+                        _bounded_json(payload, limit=4000), _now()))
             if status == 'passed':
                 passed = {row['lane'] for row in db.execute(
                     "SELECT lane FROM regression_case_runs WHERE case_id=? AND status='passed'", (case_id,))}
@@ -458,10 +478,25 @@ class TraceStore:
             row = db.execute("SELECT trace_id FROM traces WHERE request_id=?", (request_id,)).fetchone()
             return row["trace_id"] if row else start(db, request_id, entry, session_id)
 
-    def operation(self, trace_id, *, kind, status="started", parent_operation_id=None, summary=None, error_category=None):
+    def operation(self, trace_id, *, kind, status="started", parent_operation_id=None,
+                  receipt=None, task_id=None, session_id=None, attempt_id=None,
+                  summary=None, error_category=None):
         with self.store.session() as db:
-            return db.execute("INSERT INTO trace_operations(trace_id,parent_operation_id,kind,status,summary,error_category) VALUES (?,?,?,?,?,?) RETURNING operation_id",
-                              (trace_id, parent_operation_id, kind, status, _safe_summary(summary), error_category)).fetchone()[0]
+            if db.execute('SELECT 1 FROM traces WHERE trace_id=?', (trace_id,)).fetchone() is None:
+                raise KeyError(trace_id)
+            if parent_operation_id:
+                parent = db.execute(
+                    'SELECT trace_id FROM trace_operations WHERE operation_id=?',
+                    (parent_operation_id,),
+                ).fetchone()
+                if parent is None or parent['trace_id'] != trace_id:
+                    raise ValueError('parent operation must belong to the same trace')
+            return db.execute("""INSERT INTO trace_operations(
+                    trace_id,parent_operation_id,kind,receipt,task_id,session_id,attempt_id,
+                    status,summary,error_category)
+                VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING operation_id""",
+                (trace_id, parent_operation_id, kind, receipt, task_id, session_id, attempt_id,
+                 status, _safe_summary(summary), _safe_summary(error_category))).fetchone()[0]
 
     def finish_operation(self, operation_id, *, status, summary=None, error_category=None):
         with self.store.session() as db:
@@ -476,9 +511,14 @@ class TraceStore:
             if request_id is not None:
                 rows = db.execute('SELECT * FROM traces WHERE request_id=?', (request_id,))
             else:
+                # A task remains discoverable while admission is pending and
+                # before it has produced a child operation.
                 rows = db.execute('''SELECT * FROM traces WHERE trace_id IN (
-                    SELECT trace_id FROM trace_operations WHERE task_id=? AND (? IS NULL OR attempt_id=?))
-                    ORDER BY rowid DESC''', (task_id, attempt_id, attempt_id))
+                    SELECT trace_id FROM trace_tasks WHERE task_id=?
+                    UNION
+                    SELECT trace_id FROM trace_operations
+                    WHERE task_id=? AND (? IS NULL OR attempt_id=?))
+                    ORDER BY rowid DESC''', (task_id, task_id, attempt_id, attempt_id))
             return [dict(row) for row in rows]
 
     def find(self, trace_id):

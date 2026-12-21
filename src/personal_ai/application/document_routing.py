@@ -50,7 +50,7 @@ async def classify(connector, row):
         used = connector.runtime.model_call_progress(session, db=db)[0] if session else 0
         if limit is not None and limit - used < 3:
             raise StateConflict('预留问答和回复额度')
-        budget = connector.store.path.parent / 'dev-model-budget'
+        budget = connector.store.path.parent / 'model-budget'
         if budget.is_dir():
             cap = int((budget / 'limit').read_text())
             if cap < 3 or (budget / str(cap - 2)).exists():

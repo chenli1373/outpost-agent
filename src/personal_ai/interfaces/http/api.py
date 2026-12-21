@@ -1591,7 +1591,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 用户在分类过程中删除了会话，不再写入该任务的诊断事件。
             return
         except (DispatchBudgetReached, WorkerError, ValidationError, StateConflict, ContextLimit) as error:
-            if isinstance(error, DispatchBudgetReached) or (isinstance(error, WorkerError) and error.reason == 'dev_model_budget'):
+            if isinstance(error, DispatchBudgetReached) or (isinstance(error, WorkerError) and error.reason == 'model_budget'):
                 error_code = 'dispatch_budget_exhausted'
             elif isinstance(error, ClassificationAuthorizationChanged):
                 error_code = 'authorization_changed'
@@ -5661,7 +5661,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'provider_quota_exhausted': (502, '模型供应商额度已耗尽'),
                     'provider_overloaded': (503, '模型供应商在响应流中报告过载'),
                     'provider_http_503': (503, '模型供应商暂不可用（HTTP 503）'),
-                    'dev_model_budget': (503, '本轮开发验收模型请求上限已达到'),
+                    'model_budget': (503, '模型请求额度上限已达到'),
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, '模型调用失败'))
                 raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error

@@ -1,4 +1,4 @@
-"""Development-only loopback bridge. Never expose the Runtime credential to the page."""
+"""正式桌面工作台的 loopback bridge；永不向页面暴露 Runtime 凭据。"""
 import base64
 import binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from threading import Lock
 
 
-def preview_server(directory, state, port, *, mode='development', desktop=False):
+def desktop_server(directory, state, port, *, mode='product', desktop=True):
     key = token_urlsafe(32)
     runtime = f'http://127.0.0.1:{port}'
     lock = Lock()

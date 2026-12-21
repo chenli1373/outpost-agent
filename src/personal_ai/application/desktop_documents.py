@@ -134,7 +134,7 @@ class DesktopDocuments:
                     VALUES (?,?,?,?,?,'uploading')''', (owner, session, digest, request.purpose, path.name)).lastrowid
             if limit is not None and limit - self.runtime.model_call_progress(session, db=db)[0] < 2:
                 raise StateConflict('文档问答和回复需要两次模型额度。')
-            budget = self.store.path.parent / 'dev-model-budget'
+            budget = self.store.path.parent / 'model-budget'
             if budget.is_dir():
                 cap = int((budget / 'limit').read_text())
                 if cap < 2 or (budget / str(cap - 1)).exists():
