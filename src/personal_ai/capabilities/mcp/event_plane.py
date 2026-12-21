@@ -91,20 +91,28 @@ class McpEventPlane:
         db.execute("""INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,error_category)
                       VALUES (?,?,?,?,?,NULL)""",
                    (trace_id, 'mcp_event', event_id, 'candidate', event_type))
-        if cursor is not None:
-            db.execute("""INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
-                          ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at""",
-                       (server, account, _safe_summary(cursor), _now()))
         return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'duplicate': False}
+
+    @staticmethod
+    def _save_cursor(db, server, account, cursor):
+        if cursor is None:
+            return
+        if not isinstance(cursor, str) or not cursor.strip():
+            raise ValueError('MCP cursor must be a non-empty string')
+        db.execute("""INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
+                      ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at""",
+                   (server, account, _safe_summary(cursor), _now()))
 
     def ingest(self, *, server: str, account: str, event_type: str, source_id: str,
                payload: dict[str, Any] | None = None, trace_id: str | None = None,
                permission_snapshot: dict[str, Any] | None = None, cursor: str | None = None) -> dict[str, Any]:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            return self._ingest_in_transaction(db, server=server, account=account, event_type=event_type,
-                                               source_id=source_id, payload=payload, trace_id=trace_id,
-                                               permission_snapshot=permission_snapshot, cursor=cursor)
+            result = self._ingest_in_transaction(db, server=server, account=account, event_type=event_type,
+                                                 source_id=source_id, payload=payload, trace_id=trace_id,
+                                                 permission_snapshot=permission_snapshot)
+            self._save_cursor(db, server, account, cursor)
+            return result
 
     def ingest_batch(self, *, server, account, events: Iterable[dict[str, Any]], cursor=None):
         # Validate the complete envelope before opening the write transaction, then
@@ -122,8 +130,9 @@ class McpEventPlane:
                 raise ValueError('MCP batch permission snapshot must be an object')
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            results = [self._ingest_in_transaction(db, server=server, account=account, cursor=cursor, **event)
+            results = [self._ingest_in_transaction(db, server=server, account=account, **event)
                        for event in batch]
+            self._save_cursor(db, server, account, cursor)
             return {'events': results, 'cursor': cursor}
 
     async def poll_once(self, *, server: str, account: str, fetch, permission_snapshot=None):
