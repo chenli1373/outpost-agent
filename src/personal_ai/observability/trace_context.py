@@ -389,6 +389,52 @@ class BadCaseRegistry:
                                 {'lanes': sorted(passed), 'version': _safe_summary(version)})
             return dict(db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone())
 
+    def run_replay(self, case_id, *, version, runner, lanes=('original', 'adjacent', 'holdout', 'reverse'), actor='release-gate'):
+        """Execute a supplied, isolated regression runner and persist every lane.
+
+        The registry owns the evidence boundary, not the execution policy: ``runner``
+        receives one lane and the frozen regression row, and may call the existing
+        Runtime/Pi replay machinery. It must return ``True``/``False`` or a mapping
+        with ``status`` and optional ``evidence``. A runner exception is recorded as
+        ``blocked`` and is then re-raised; it never turns into a pass.
+        """
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError('replay version is required')
+        if not callable(runner):
+            raise TypeError('replay runner must be callable')
+        allowed = {'original', 'adjacent', 'holdout', 'reverse'}
+        lanes = tuple(lanes)
+        if not lanes or any(lane not in allowed for lane in lanes) or len(set(lanes)) != len(lanes):
+            raise ValueError('invalid or duplicate regression lanes')
+        with self.store.session() as db:
+            regression = db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone()
+            if regression is None:
+                raise KeyError(case_id)
+            frozen = dict(regression)
+        results = []
+        for lane in lanes:
+            try:
+                outcome = runner(lane, frozen)
+                if isinstance(outcome, bool):
+                    status, evidence = ('passed' if outcome else 'failed'), {}
+                elif isinstance(outcome, dict):
+                    status = outcome.get('status')
+                    evidence = outcome.get('evidence') or {}
+                else:
+                    raise TypeError('replay runner must return bool or mapping')
+                if status not in {'passed', 'failed', 'blocked'}:
+                    raise ValueError('replay runner returned invalid status')
+            except BaseException as error:
+                self.record_replay(case_id, lane=lane, status='blocked', version=version,
+                                   evidence={'error_type': type(error).__name__, 'error': _safe_summary(str(error))},
+                                   actor=actor)
+                raise
+            results.append(self.record_replay(case_id, lane=lane, status=status, version=version,
+                                              evidence=evidence, actor=actor))
+            if status != 'passed':
+                break
+        return {'case_id': case_id, 'version': version, 'runs': results}
+
     def replay_runs(self, case_id, limit=100):
         with self.store.session() as db:
             return [dict(row) for row in db.execute(
