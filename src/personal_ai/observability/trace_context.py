@@ -362,6 +362,9 @@ class BadCaseRegistry:
                 passed = {row['lane'] for row in db.execute(
                     "SELECT lane FROM regression_case_runs WHERE case_id=? AND status='passed'", (case_id,))}
                 required = {'original', 'holdout', 'reverse'}
+                linked_fix = db.execute("SELECT 1 FROM bad_case_repairs WHERE case_id=? AND role='fix' LIMIT 1", (case_id,)).fetchone()
+                if required <= passed and case['status'] == 'fixed' and linked_fix is None:
+                    raise ValueError('verified 前必须关联至少一个 RSI fix repair run')
                 if required <= passed and case['status'] == 'fixed':
                     now = _now()
                     db.execute("UPDATE bad_cases SET status='verified',updated_at=? WHERE id=?", (now, case_id))
