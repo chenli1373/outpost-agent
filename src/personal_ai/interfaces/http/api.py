@@ -930,8 +930,12 @@ class PersonaBindingRequest(BaseModel):
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
                context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
                work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None, skill_install_root=None, wechat_client=None):
-    registered_mcp_tools = frozenset(f'mcp:{spec.name}:{tool}' for spec in mcp_registry.list() if spec.replay_mounts
-                                     for tool, _ in spec.tool_risks) if mcp_registry is not None else frozenset()
+    registered_mcp_tools = frozenset(
+        f'mcp:{spec.name}:{tool}'
+        for spec in (mcp_registry.list() if mcp_registry is not None else ())
+        if spec.replay_mounts or spec.endpoint
+        for tool, _ in spec.tool_risks
+    )
     active: dict[int, asyncio.Task] = {}
     evaluation_job: tuple[int, asyncio.Task] | None = None
     repair_job: asyncio.Task | None = None

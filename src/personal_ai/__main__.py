@@ -637,7 +637,7 @@ def main(argv=None):
                     mcp_registry.register(McpServerSpec(
                         item['name'], item.get('command', ''), tuple(item.get('args', ())), version=item['version'],
                         endpoint=item.get('endpoint'), tool_risks=tuple(item['tools'].items()),
-                        replay_mounts=tuple(Path(path) for path in item['mounts'])))
+                        replay_mounts=tuple(Path(path) for path in item.get('mounts', ()))))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 parser.error('无法读取 MCP 回放配置，请检查 Server 名称、程序、版本、工具及挂载路径')
         identity = f'{runner.provider}/{runner.model}' if runner else 'None/None'
