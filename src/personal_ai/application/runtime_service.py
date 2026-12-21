@@ -374,6 +374,7 @@ class RuntimeService:
         project_access = self._project_access_record(access)
         task_id, session_id = self.runtime.create_submission(
             task_goal, prompt, mode=mode, skill_version=skill_version, skill_scope=skill_scope,
+            trace_entry='scheduler' if calendar_permission is not None else None,
             input_text=input_text, reference_entries=reference_entries, images=images, session_name=session_name,
             observation_scope=observation_scope, project_key=project_key, worktree_location=worktree_location,
             preference_ids=[row['id'] for row in preferences],

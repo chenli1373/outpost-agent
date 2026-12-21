@@ -546,6 +546,8 @@ class RuntimeStore:
                 db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('fork_installed_skill_selection')")
 
         with store.session() as db:
+            from ...observability.trace_context import initialize_runtime
+            initialize_runtime(db)
             initialize_history_index(db)
         self.inputs = SessionInputs(store)
 
@@ -621,7 +623,7 @@ class RuntimeStore:
                     tool_proposal_limit=None, context_chars_limit=None, memory_chars_used=None,
                     memory_token_estimate=None, observation_scope=None,
                     project_key=None, preference_ids=(), notify_completion=True, previous_task_id=None,
-                    model_selection=None, worktree_location=None, session_name=None, db=None):
+                    model_selection=None, worktree_location=None, session_name=None, trace_entry=None, db=None):
         if model_call_limit is not None and model_call_limit < 0:
             raise ValueError('model_call_limit must be non-negative')
         if tool_call_limit is not None and tool_call_limit < 0:
@@ -650,6 +652,8 @@ class RuntimeStore:
                                   json.dumps(preference_ids), notify_completion, previous_task_id,
                                   json.dumps(model_selection) if model_selection else None,
                                   json.dumps(worktree_location) if worktree_location else None, session_name)).fetchone()[0]
+            from ...observability.trace_context import bind_task
+            bind_task(db, task_id, trace_entry or mode)
             if preference_ids and skill_scope in (None, 'installed'):
                 db.execute('UPDATE runtime_tasks SET project_preference_source=? WHERE id=?',
                            (observation_scope or '', task_id))
@@ -916,6 +920,11 @@ class RuntimeStore:
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
+            # Bind only after the task has been validated, inside this transaction.
+            # A rejected follow-up must not mutate trace ownership. bind_task is
+            # idempotent for the task and therefore safe for retries/concurrency.
+            from ...observability.trace_context import bind_task
+            bind_task(db, task_id, 'scheduler' if scheduled_due else 'followup')
             if work_progress_revision is not None:
                 if (not existing_material_only or task['status'] != 'completed' or task['session_archived']
                         or task['updated_at'] != work_progress_revision):

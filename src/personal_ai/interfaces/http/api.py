@@ -118,6 +118,8 @@ from ...policy.approvals import ConfirmationResolution
 from ...observability import automatic_backup
 from ...personalization import maintenance as memory_maintenance
 from ...observability.diagnostics import doctor
+from ...observability.trace_context import TraceStore, BadCaseIntake, BadCaseRegistry, scope as trace_scope
+from ...capabilities.mcp.event_plane import McpEventPlane
 
 logger = logging.getLogger(__name__)
 _SERVICE_PROCESS_ID = uuid4().hex
@@ -3690,12 +3692,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['record_input'] = require_clawbot().connector.office_receipt(
                     receipt.number, receipt.digest, request.references[0], request.prompt)
             ledger, envelope, admission = begin_runtime_admission(request, operation='submit', entry=entry)
+            trace = None
             try:
-                handle = await runtime_service.submit(request.prompt, admission=admission, **submit_kwargs)
+                trace = TraceStore(store).start(envelope.request_id, envelope.entry)
+                with trace_scope(trace):
+                    handle = await runtime_service.submit(request.prompt, admission=admission, **submit_kwargs)
             except BaseException as error:
+                BadCaseIntake(store).record_observation(source=envelope.entry, summary=getattr(error, 'reason', type(error).__name__),
+                                                        trace_id=trace, request_id=envelope.request_id,
+                                                        task_id=getattr(error, 'task_id', None), category='request_failure',
+                                                        evidence={'error_type': type(error).__name__})
                 finish_runtime_admission(ledger, envelope, status='failed', error=error)
                 raise
-            result = {'task_id': handle.task_id, 'session_id': handle.session_id,
+            result = {'task_id': handle.task_id, 'session_id': handle.session_id, 'trace_id': trace,
                       'status': runtime_service.status(handle.task_id)['status'],
                       **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
                       **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
@@ -3854,9 +3863,97 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'source_session_id': handle.source_session_id}
 
+        @app.get('/traces')
+        async def traces(request_id: str | None = None, task_id: int | None = None):
+            if (request_id is None) == (task_id is None):
+                raise HTTPException(422, '请指定一个请求编号或任务编号')
+            return TraceStore(store).lookup(request_id, task_id)
+
+        @app.get('/traces/{trace_id}')
+        async def trace_detail(trace_id: str):
+            return TraceStore(store).find(trace_id)
+
+        @app.get('/bad-cases/observations')
+        async def bad_case_observations(status: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):
+            return {'observations': BadCaseIntake(store).list_observations(status=status, limit=limit)}
+
+        @app.get('/bad-cases')
+        async def bad_cases(limit: Annotated[int, Query(ge=1, le=200)] = 50):
+            return {'cases': BadCaseRegistry(store).list_cases(limit)}
+
+        @app.post('/bad-cases/{observation_id}/accept')
+        async def accept_bad_case(observation_id: int, request: dict):
+            for key in ('case_key', 'category'):
+                if not isinstance(request.get(key), str) or not request[key].strip():
+                    raise HTTPException(422, f'缺少 {key}')
+            case_id = BadCaseRegistry(store).accept(observation_id, case_key=request['case_key'], category=request['category'], expected=request.get('expected'))
+            return {'case_id': case_id}
+
+        @app.post('/bad-cases/{case_id}/transition')
+        async def transition_bad_case(case_id: int, request: dict):
+            status = request.get('status', '')
+            if not isinstance(status, str) or not status.strip():
+                raise HTTPException(422, '缺少状态')
+            return BadCaseRegistry(store).transition(
+                case_id, status, actor=str(request.get('actor', 'reviewer')),
+                reason=str(request.get('reason', '')), evidence=request.get('evidence') or {})
+
+        @app.post('/bad-cases/{case_id}/regression')
+        async def register_bad_case_regression(case_id: int, request: dict):
+            for key in ('input_fixture', 'expected_summary'):
+                if not isinstance(request.get(key), str) or not request[key].strip():
+                    raise HTTPException(422, f'缺少 {key}')
+            return BadCaseRegistry(store).register_regression(
+                case_id, input_fixture=request['input_fixture'], expected_summary=request['expected_summary'],
+                dependency_snapshot=request.get('dependency_snapshot') or {}, actor=str(request.get('actor', 'reviewer')))
+
+        @app.post('/mcp/servers')
+        async def register_mcp_server(request: dict):
+            if not isinstance(request.get('name'), str) or not request['name'].strip():
+                raise HTTPException(422, 'MCP Server 名称不能为空')
+            return McpEventPlane(store).register_server(name=request['name'].strip(),
+                                                        version=str(request.get('version', 'unknown')),
+                                                        identity=str(request.get('identity', '')),
+                                                        capabilities=request.get('capabilities') or {})
+
+        @app.get('/mcp/servers')
+        async def list_mcp_servers():
+            with store.session() as db:
+                return {'servers': [dict(row) for row in db.execute('SELECT * FROM mcp_servers ORDER BY name')]}
+
+        @app.post('/mcp/servers/{name}/revoke')
+        async def revoke_mcp_server(name: str, request: dict | None = None):
+            return McpEventPlane(store).revoke_server(name, reason=str((request or {}).get('reason', 'revoked')))
+
+        @app.get('/mcp/events')
+        async def mcp_events(status: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):
+            return {'events': McpEventPlane(store).list_events(status=status, limit=limit)}
+
+        @app.post('/mcp/events')
+        async def ingest_mcp_event(request: dict):
+            required = ('server', 'account', 'event_type', 'source_id')
+            if any(not isinstance(request.get(key), str) or not request[key].strip() for key in required):
+                raise HTTPException(422, 'MCP 事件缺少来源、账号、类型或对象编号')
+            return McpEventPlane(store).ingest(**request)
+
+        @app.post('/mcp/events/{event_id}/accept')
+        async def accept_mcp_event(event_id: int):
+            return McpEventPlane(store).accept(event_id)
+
+        @app.post('/mcp/events/batch')
+        async def ingest_mcp_event_batch(request: dict):
+            for key in ('server', 'account', 'events'):
+                if key not in request:
+                    raise HTTPException(422, f'缺少 {key}')
+            if not isinstance(request['events'], list):
+                raise HTTPException(422, 'events 必须是数组')
+            return McpEventPlane(store).ingest_batch(server=request['server'], account=request['account'],
+                                                    events=request['events'], cursor=request.get('cursor'))
+
         @app.get('/runtime/tasks/{task_id}/trace')
         async def runtime_call_trace(task_id: int, attempt_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
-            return runtime_service.call_trace(task_id, attempt_id=attempt_id)
+            result = runtime_service.call_trace(task_id, attempt_id=attempt_id)
+            return dict(result, traces=TraceStore(store).lookup(None, task_id, attempt_id))
 
         @app.get('/runtime/tasks/{task_id}/partial-response')
         async def runtime_partial_response(task_id: int, latest_only: bool = False):
@@ -4279,9 +4376,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('请核对文件和模型。')
                 reference_options['upload'] = request.upload
             ledger, envelope, admission = begin_runtime_admission(request, operation='followup', task_id=task_id)
+            trace = None
             try:
-                handle = await runtime_service.followup(task_id, request.prompt, admission=admission, **reference_options)
+                trace = TraceStore(store).start(envelope.request_id, envelope.entry)
+                with trace_scope(trace):
+                    handle = await runtime_service.followup(task_id, request.prompt, admission=admission, **reference_options)
             except BaseException as error:
+                BadCaseIntake(store).record_observation(source=envelope.entry, summary=getattr(error, 'reason', type(error).__name__),
+                                                        trace_id=trace, request_id=envelope.request_id,
+                                                        task_id=task_id, category='request_failure',
+                                                        evidence={'error_type': type(error).__name__})
                 finish_runtime_admission(ledger, envelope, status='failed', error=error)
                 raise
             if handle and managed_runtime and request.approval_review:
@@ -4290,7 +4394,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 error = StateConflict('这条消息未发送。请确认任务状态，原输入仍可编辑。')
                 finish_runtime_admission(ledger, envelope, status='failed', error=error)
                 raise error
-            result = {'task_id': handle.task_id, 'session_id': handle.session_id,
+            result = {'task_id': handle.task_id, 'session_id': handle.session_id, 'trace_id': trace,
                       'status': 'paused' if request.start_paused else 'running',
                       **({'global_rules_updated': True} if getattr(handle, 'global_rules_updated', False) else {}),
                       **({'project_rules_updated': True} if getattr(handle, 'project_rules_updated', False) else {})}
@@ -5489,8 +5593,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         state, cached = ledger.begin(envelope)
         if state == 'completed':
             return cached
+        trace = TraceStore(store).start(envelope.request_id, entry, session_id=proactive_session_id or session_id)
         try:
-            result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
+            with trace_scope(trace):
+                result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, conversation_hints=conversation_hints)
         except BaseException as error:
@@ -5502,7 +5608,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'error': str(error)[:300],
             })
             raise
-        result = dict(result, request_id=envelope.request_id,
+        result = dict(result, trace_id=trace, request_id=envelope.request_id,
                       decision_id=envelope.request_id,
                       idempotency_key=envelope.request_id,
                       target=target.dump())

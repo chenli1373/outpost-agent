@@ -232,6 +232,50 @@ class Store:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS bad_case_observations (
+                    id INTEGER PRIMARY KEY, trace_id TEXT, request_id TEXT, task_id INTEGER, session_id INTEGER,
+                    source TEXT NOT NULL, category TEXT NOT NULL, actual_summary TEXT NOT NULL, expected_summary TEXT,
+                    evidence_json TEXT NOT NULL DEFAULT '{}', dedupe_key TEXT, status TEXT NOT NULL DEFAULT 'observed',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS bad_case_observation_status ON bad_case_observations(status, id);
+                CREATE TABLE IF NOT EXISTS bad_cases (
+                    id INTEGER PRIMARY KEY, case_key TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'accepted',
+                    category TEXT NOT NULL, root_cause TEXT, expected_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bad_case_occurrences (
+                    case_id INTEGER NOT NULL REFERENCES bad_cases(id), observation_id INTEGER NOT NULL REFERENCES bad_case_observations(id),
+                    PRIMARY KEY(case_id, observation_id)
+                );
+                CREATE TABLE IF NOT EXISTS bad_case_transitions (
+                    id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL REFERENCES bad_cases(id),
+                    from_status TEXT, to_status TEXT NOT NULL, actor TEXT NOT NULL,
+                    reason TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS regression_cases (
+                    id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL UNIQUE REFERENCES bad_cases(id),
+                    input_fixture TEXT NOT NULL, expected_summary TEXT NOT NULL, dependency_snapshot TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'candidate', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mcp_servers (
+                    name TEXT PRIMARY KEY, version TEXT NOT NULL, identity TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mcp_cursors (
+                    server TEXT NOT NULL, account TEXT NOT NULL, cursor TEXT, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(server, account)
+                );
+                CREATE TABLE IF NOT EXISTS mcp_events (
+                    id INTEGER PRIMARY KEY, server TEXT NOT NULL, account TEXT NOT NULL, event_type TEXT NOT NULL, source_id TEXT NOT NULL,
+                    dedupe_key TEXT UNIQUE NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', permission_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    trace_id TEXT, status TEXT NOT NULL DEFAULT 'candidate', approved_by TEXT, failure_reason TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS mcp_event_status ON mcp_events(status, id);
+            """)
+            from ..observability.trace_context import initialize
+            initialize(db)
             decision_columns = {row['name'] for row in db.execute('PRAGMA table_info(conversation_decisions)')}
             if 'request_json' not in decision_columns:
                 db.execute('ALTER TABLE conversation_decisions ADD COLUMN request_json TEXT')
@@ -1958,9 +2002,13 @@ class Store:
                     raise DispatchBudgetReached('dispatch_budget_exhausted', stage)
             if automatic and not self._reserve_automatic_call(db):
                 raise DispatchBudgetReached('daily_dispatch_budget_exhausted', stage)
-            return db.execute('''INSERT INTO model_calls(kind,owner,attempt,arm,model,stage,budget_owner,budget_bucket)
+            call_id = db.execute('''INSERT INTO model_calls(kind,owner,attempt,arm,model,stage,budget_owner,budget_bucket)
                               VALUES (?,?,?,?,?,?,?,?)''',
                               (kind, owner, attempt, arm, model, stage, budget_owner, bucket)).lastrowid
+
+            from ..observability.trace_context import record_dispatch
+            record_dispatch(db, call_id, kind, automatic)
+            return call_id
 
     @staticmethod
     def dispatch_budget(db, kind, owner, bucket, limit):

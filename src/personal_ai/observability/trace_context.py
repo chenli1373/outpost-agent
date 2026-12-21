@@ -1,0 +1,303 @@
+"""Correlate control-plane receipts in the transaction that produced them."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import uuid4
+from datetime import datetime, timezone
+import json
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_summary(value):
+    # Trace is a control-plane index, not a transcript or an error dump.
+    if value is None:
+        return None
+    return str(value).replace('\x00', ' ')[:300]
+
+_current = ContextVar('outpost_trace', default=None)
+
+
+@contextmanager
+def scope(trace_id):
+    token = _current.set(trace_id)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+def initialize(db):
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS traces(
+            trace_id TEXT PRIMARY KEY, request_id TEXT UNIQUE NOT NULL, entry TEXT NOT NULL,
+            session_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS trace_tasks(
+            task_id INTEGER PRIMARY KEY, trace_id TEXT NOT NULL REFERENCES traces);
+        CREATE TABLE IF NOT EXISTS trace_operations(
+            operation_id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+            trace_id TEXT NOT NULL REFERENCES traces, parent_operation_id TEXT REFERENCES trace_operations,
+            kind TEXT NOT NULL, receipt INTEGER, task_id INTEGER, session_id INTEGER, attempt_id INTEGER,
+            status TEXT NOT NULL, summary TEXT, error_category TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, finished_at TEXT);
+        CREATE INDEX IF NOT EXISTS trace_tree ON trace_operations(trace_id);
+        CREATE INDEX IF NOT EXISTS trace_task ON trace_operations(task_id,attempt_id);
+        CREATE INDEX IF NOT EXISTS trace_receipt ON trace_operations(kind,receipt);
+    ''')
+    # Existing development databases predate the descriptive operation columns.
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(trace_operations)')}
+    if 'summary' not in columns:
+        db.execute('ALTER TABLE trace_operations ADD COLUMN summary TEXT')
+    if 'error_category' not in columns:
+        db.execute('ALTER TABLE trace_operations ADD COLUMN error_category TEXT')
+    if 'finished_at' not in columns:
+        db.execute('ALTER TABLE trace_operations ADD COLUMN finished_at TEXT')
+    db.executescript('''
+        CREATE TRIGGER IF NOT EXISTS trace_request_done AFTER UPDATE OF status ON conversation_decisions BEGIN
+            UPDATE trace_operations SET status=new.status WHERE kind='request'
+              AND trace_id=(SELECT trace_id FROM traces WHERE request_id=new.request_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trace_dispatch_done AFTER UPDATE OF stop_reason ON model_calls BEGIN
+            UPDATE trace_operations SET status=CASE WHEN new.stop_reason IN ('completed','cancelled')
+                THEN new.stop_reason ELSE 'failed' END WHERE kind='dispatch' AND receipt=new.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trace_agent_tools AFTER INSERT ON agent_tool_audit BEGIN
+            INSERT INTO trace_operations(trace_id,parent_operation_id,kind,status)
+                SELECT trace_id,operation_id,'agent_tool',new.status FROM trace_operations
+                WHERE kind='dispatch' AND receipt=new.model_call_id;
+        END;
+    ''')
+
+
+def initialize_runtime(db):
+    # Bind once at insert. Late updates (especially delivery) must never follow a newer turn.
+    for table, kind, parent, reference in (
+        ('model_calls', 'model', 'run', 'new.task_id'),
+        ('tool_calls', 'tool', 'model', 'new.model_call_id'),
+        ('artifacts', 'artifact', 'run', 'new.task_id'),
+        ('delivery_attempts', 'delivery', 'artifact', 'new.artifact_id'),
+    ):
+        session = 'p.session_id' if kind == 'delivery' else 'new.session_id'
+        condition = ('p.trace_id=(SELECT trace_id FROM trace_tasks WHERE task_id=new.task_id)'
+                     if parent == 'run' else '1')
+        db.executescript(f'''
+            CREATE TRIGGER IF NOT EXISTS trace_{kind}_insert AFTER INSERT ON runtime_{table} BEGIN
+                INSERT INTO trace_operations(trace_id,parent_operation_id,kind,receipt,task_id,session_id,attempt_id,status)
+                    SELECT p.trace_id,p.operation_id,'{kind}',new.id,new.task_id,{session},s.attempt_id,new.status
+                    FROM trace_operations p LEFT JOIN runtime_sessions s ON s.id={session}
+                    WHERE p.kind='{parent}' AND p.receipt={reference} AND p.task_id=new.task_id AND {condition}
+                    ORDER BY p.rowid DESC LIMIT 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trace_{kind}_update AFTER UPDATE OF status ON runtime_{table} BEGIN
+                UPDATE trace_operations SET status=new.status WHERE kind='{kind}' AND receipt=new.id
+                    AND task_id=new.task_id;
+            END;
+        ''')
+    db.executescript('''
+        CREATE TRIGGER IF NOT EXISTS trace_runtime_failure AFTER UPDATE OF status ON runtime_tasks
+        WHEN new.status IN ('failed','blocked','context_limit','iteration_limit') AND old.status != new.status BEGIN
+            INSERT INTO bad_case_observations(trace_id,task_id,source,category,actual_summary,evidence_json,status,created_at)
+            SELECT trace_id,new.id,'runtime','execution_failure','Runtime 任务未成功完成',
+                   json_object('status',new.status),'observed',CURRENT_TIMESTAMP
+            FROM trace_tasks WHERE task_id=new.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trace_run_status AFTER UPDATE OF status ON runtime_tasks BEGIN
+            UPDATE trace_operations SET status=new.status WHERE kind='run' AND task_id=new.id
+                AND trace_id=(SELECT trace_id FROM trace_tasks WHERE task_id=new.id);
+        END;
+    ''')
+
+
+def start(db, request_id, entry, session_id=None, *, status='running'):
+    trace_id = uuid4().hex
+    if db.execute('INSERT INTO traces(trace_id,request_id,entry,session_id) VALUES (?,?,?,?) '
+                  'ON CONFLICT(request_id) DO NOTHING', (trace_id, request_id, entry, session_id)).rowcount:
+        db.execute("INSERT INTO trace_operations(trace_id,kind,status) VALUES (?,'request',?)", (trace_id, status))
+        return trace_id
+    return db.execute('SELECT trace_id FROM traces WHERE request_id=?', (request_id,)).fetchone()[0]
+
+
+def _resolve(db, entry):
+    trace = _current.get()
+    if trace and db.execute('SELECT 1 FROM traces WHERE trace_id=?', (trace,)).fetchone():
+        return trace
+    return start(db, uuid4().hex, entry, status='accepted')
+
+
+def bind_task(db, task_id, entry):
+    # A task is bound exactly once. Follow-ups and retries stay on the original
+    # business trace; a new request gets a task_link operation instead of
+    # replacing ownership or losing the request's own trace.
+    current = _resolve(db, entry)
+    existing = db.execute('SELECT trace_id FROM trace_tasks WHERE task_id=?', (task_id,)).fetchone()
+    if existing is None:
+        trace = current
+        db.execute('INSERT INTO trace_tasks(task_id,trace_id) VALUES (?,?)', (task_id, trace))
+        db.execute('''INSERT INTO trace_operations(trace_id,parent_operation_id,kind,receipt,task_id,status)
+            SELECT trace_id,operation_id,'run',?,?,'running' FROM trace_operations
+            WHERE trace_id=? AND kind='request' ''', (task_id, task_id, trace))
+        return trace
+    trace = existing['trace_id']
+    if trace != current:
+        linked = db.execute("SELECT 1 FROM trace_operations WHERE trace_id=? AND task_id=? AND kind='task_link'",
+                            (current, task_id)).fetchone()
+        if linked is None:
+            db.execute('''INSERT INTO trace_operations(trace_id,parent_operation_id,kind,task_id,status)
+                          SELECT ?,operation_id,'task_link',?,'accepted' FROM trace_operations
+                          WHERE trace_id=? AND kind='request' ORDER BY rowid DESC LIMIT 1''',
+                       (current, task_id, current))
+    return trace
+
+
+def record_dispatch(db, call_id, kind, automatic):
+    trace = _resolve(db, 'scheduler' if automatic else kind)
+    db.execute('''INSERT INTO trace_operations(trace_id,parent_operation_id,kind,receipt,status)
+        SELECT trace_id,operation_id,'dispatch',?,'started' FROM trace_operations
+        WHERE trace_id=? AND kind='request' ''', (call_id, trace))
+
+
+class BadCaseIntake:
+    """Record immutable facts; classification and RSI remain separate decisions."""
+    def __init__(self, store):
+        self.store = store
+
+    def record_observation(self, *, source, summary, trace_id=None, request_id=None, task_id=None,
+                           session_id=None, category='unknown', expected=None, evidence=None, dedupe_key=None):
+        with self.store.session() as db:
+            if dedupe_key:
+                existing = db.execute('SELECT id FROM bad_case_observations WHERE dedupe_key=?', (dedupe_key,)).fetchone()
+                if existing:
+                    return existing['id']
+            return db.execute("""INSERT INTO bad_case_observations
+                (trace_id,request_id,task_id,session_id,source,category,actual_summary,expected_summary,evidence_json,dedupe_key,status,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) RETURNING id""",
+                (trace_id, request_id, task_id, session_id, _safe_summary(source), _safe_summary(category),
+                 _safe_summary(summary), _safe_summary(expected), json.dumps(evidence or {}, ensure_ascii=False)[:2000],
+                 dedupe_key, 'observed')).fetchone()['id']
+
+    def list_observations(self, *, status=None, limit=100):
+        with self.store.session() as db:
+            query = 'SELECT * FROM bad_case_observations'; args = []
+            if status:
+                query += ' WHERE status=?'; args.append(status)
+            query += ' ORDER BY id DESC LIMIT ?'; args.append(limit)
+            return [dict(row) for row in db.execute(query, args)]
+
+
+class BadCaseRegistry:
+    _transitions = {
+        'accepted': {'regression_candidate', 'in_fix', 'withdrawn'},
+        'regression_candidate': {'regression', 'accepted', 'withdrawn'},
+        'regression': {'in_fix', 'withdrawn'},
+        'in_fix': {'fixed', 'withdrawn'},
+        'fixed': {'verified', 'in_fix'},
+        'verified': {'reopened'},
+        'reopened': {'in_fix', 'withdrawn'},
+    }
+
+    def __init__(self, store):
+        self.store = store
+
+    def accept(self, observation_id, *, case_key, category, expected=None, actor='reviewer'):
+        with self.store.session() as db:
+            observation = db.execute('SELECT * FROM bad_case_observations WHERE id=?', (observation_id,)).fetchone()
+            if observation is None:
+                raise KeyError(observation_id)
+            if observation['status'] in {'rejected', 'withdrawn'}:
+                raise ValueError('不可从已拒绝或撤回的观察创建 Bad Case')
+            now = _now()
+            case_id = db.execute("""INSERT INTO bad_cases(case_key,category,expected_summary,created_at,updated_at)
+                VALUES (?,?,?,?,?) ON CONFLICT(case_key) DO UPDATE SET category=excluded.category,
+                expected_summary=coalesce(excluded.expected_summary,bad_cases.expected_summary),updated_at=excluded.updated_at
+                RETURNING id""", (case_key, category, expected, now, now)).fetchone()[0]
+            db.execute('INSERT OR IGNORE INTO bad_case_occurrences(case_id,observation_id) VALUES (?,?)', (case_id, observation_id))
+            db.execute("UPDATE bad_case_observations SET status='accepted' WHERE id=?", (observation_id,))
+            self._audit(db, case_id, None, 'accepted', actor, 'observation accepted', {'observation_id': observation_id})
+            return case_id
+
+    def transition(self, case_id, status, *, actor='reviewer', reason='', evidence=None):
+        with self.store.session() as db:
+            row = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
+            if row is None:
+                raise KeyError(case_id)
+            current = row['status']
+            if status not in self._transitions.get(current, set()):
+                raise ValueError(f'不允许的 Bad Case 状态迁移: {current} -> {status}')
+            if status in {'regression', 'fixed', 'verified'} and not reason.strip():
+                raise ValueError('该状态迁移必须提供依据')
+            now = _now()
+            db.execute('UPDATE bad_cases SET status=?,updated_at=? WHERE id=?', (status, now, case_id))
+            self._audit(db, case_id, current, status, actor, reason or 'status transition', evidence or {})
+            return dict(db.execute('SELECT * FROM bad_cases WHERE id=?', (case_id,)).fetchone())
+
+    def _audit(self, db, case_id, old, new, actor, reason, evidence):
+        db.execute('''INSERT INTO bad_case_transitions(case_id,from_status,to_status,actor,reason,evidence_json,created_at)
+                      VALUES (?,?,?,?,?,?,?)''',
+                   (case_id, old, new, _safe_summary(actor) or 'unknown', _safe_summary(reason) or 'unspecified',
+                    json.dumps(evidence or {}, ensure_ascii=False)[:2000], _now()))
+
+    def register_regression(self, case_id, *, input_fixture, expected_summary, dependency_snapshot=None, actor='reviewer'):
+        with self.store.session() as db:
+            case = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
+            if case is None: raise KeyError(case_id)
+            if case['status'] not in {'accepted', 'regression_candidate'}:
+                raise ValueError('只有已接受案例才能晋级回归候选')
+            now = _now()
+            db.execute('''INSERT INTO regression_cases(case_id,input_fixture,expected_summary,dependency_snapshot,status,created_at,updated_at)
+                          VALUES (?,?,?,?,?,?,?) ON CONFLICT(case_id) DO UPDATE SET input_fixture=excluded.input_fixture,
+                          expected_summary=excluded.expected_summary,dependency_snapshot=excluded.dependency_snapshot,updated_at=excluded.updated_at''',
+                       (case_id, _safe_summary(input_fixture), _safe_summary(expected_summary),
+                        json.dumps(dependency_snapshot or {}, ensure_ascii=False)[:2000], 'candidate', now, now))
+            if case['status'] == 'accepted':
+                db.execute("UPDATE bad_cases SET status='regression_candidate',updated_at=? WHERE id=?", (now, case_id))
+                self._audit(db, case_id, 'accepted', 'regression_candidate', actor, '回归输入和预期已补齐', {})
+            return dict(db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone())
+
+    def list_cases(self, limit=100):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute('SELECT * FROM bad_cases ORDER BY id DESC LIMIT ?', (limit,))]
+
+
+class TraceStore:
+    def __init__(self, store):
+        self.store = store
+
+    def start(self, request_id, entry, session_id=None):
+        with self.store.session() as db:
+            return start(db, request_id, entry, session_id)
+
+    def get_or_start(self, *, request_id, entry, task_id=None, session_id=None, metadata=None):
+        with self.store.session() as db:
+            row = db.execute("SELECT trace_id FROM traces WHERE request_id=?", (request_id,)).fetchone()
+            return row["trace_id"] if row else start(db, request_id, entry, session_id)
+
+    def operation(self, trace_id, *, kind, status="started", parent_operation_id=None, summary=None, error_category=None):
+        with self.store.session() as db:
+            return db.execute("INSERT INTO trace_operations(trace_id,parent_operation_id,kind,status,summary,error_category) VALUES (?,?,?,?,?,?) RETURNING operation_id",
+                              (trace_id, parent_operation_id, kind, status, _safe_summary(summary), error_category)).fetchone()[0]
+
+    def finish_operation(self, operation_id, *, status, summary=None, error_category=None):
+        with self.store.session() as db:
+            db.execute("UPDATE trace_operations SET status=?,summary=coalesce(?,summary),error_category=coalesce(?,error_category),finished_at=? WHERE operation_id=?",
+                       (status, _safe_summary(summary), error_category, _now(), operation_id))
+
+    def by_request(self, request_id):
+        return self.lookup(request_id, None)
+
+    def lookup(self, request_id, task_id, attempt_id=None):
+        with self.store.session() as db:
+            if request_id is not None:
+                rows = db.execute('SELECT * FROM traces WHERE request_id=?', (request_id,))
+            else:
+                rows = db.execute('''SELECT * FROM traces WHERE trace_id IN (
+                    SELECT trace_id FROM trace_operations WHERE task_id=? AND (? IS NULL OR attempt_id=?))
+                    ORDER BY rowid DESC''', (task_id, attempt_id, attempt_id))
+            return [dict(row) for row in rows]
+
+    def find(self, trace_id):
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM traces WHERE trace_id=?', (trace_id,)).fetchone()
+            if not row:
+                raise KeyError(trace_id)
+            return dict(row, operations=[dict(op) for op in db.execute(
+                'SELECT * FROM trace_operations WHERE trace_id=? ORDER BY rowid', (trace_id,))])

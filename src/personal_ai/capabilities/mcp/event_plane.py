@@ -1,0 +1,130 @@
+"""MCP event bridge: verified facts become candidates, never implicit executions."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from typing import Any, Iterable
+
+from ...observability.trace_context import _safe_summary, start
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _dedupe_key(server, account, event_type, source_id):
+    value = json.dumps([server, account, event_type, source_id], ensure_ascii=False, separators=(',', ':'))
+    return sha256(value.encode()).hexdigest()
+
+
+def _bounded_payload(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('MCP event payload must be an object')
+    # Event plane stores a bounded normalized summary, never an arbitrary transcript.
+    return json.loads(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+class McpEventPlane:
+    def __init__(self, store):
+        self.store = store
+
+    def register_server(self, *, name: str, version: str = 'unknown', identity: str = '',
+                        capabilities: dict[str, Any] | None = None) -> dict[str, Any]:
+        name, identity = _safe_summary(name), _safe_summary(identity)
+        if not name or ':' in name:
+            raise ValueError('MCP server name is invalid')
+        capabilities = capabilities or {}
+        if not isinstance(capabilities, dict):
+            raise ValueError('MCP capabilities must be an object')
+        with self.store.session() as db:
+            db.execute('''INSERT INTO mcp_servers(name,version,identity,capabilities_json,status,updated_at)
+                         VALUES (?,?,?,?,?,?)
+                         ON CONFLICT(name) DO UPDATE SET version=excluded.version,identity=excluded.identity,
+                         capabilities_json=excluded.capabilities_json,status='active',updated_at=excluded.updated_at''',
+                       (name, _safe_summary(version) or 'unknown', identity or '',
+                        json.dumps(capabilities, ensure_ascii=False, sort_keys=True)[:4000], 'active', _now()))
+            return dict(db.execute('SELECT * FROM mcp_servers WHERE name=?', (name,)).fetchone())
+
+    def revoke_server(self, name: str, *, reason='revoked'):
+        with self.store.session() as db:
+            changed = db.execute("UPDATE mcp_servers SET status='revoked',updated_at=? WHERE name=? AND status='active'",
+                                 (_now(), name)).rowcount
+            if not changed:
+                raise KeyError(name)
+            db.execute("UPDATE mcp_events SET status='withdrawn',failure_reason=?,updated_at=? WHERE server=? AND status IN ('candidate','awaiting_approval','accepted')",
+                       (_safe_summary(reason), _now(), name))
+            return dict(db.execute('SELECT * FROM mcp_servers WHERE name=?', (name,)).fetchone())
+
+    def ingest(self, *, server: str, account: str, event_type: str, source_id: str,
+               payload: dict[str, Any] | None = None, trace_id: str | None = None,
+               permission_snapshot: dict[str, Any] | None = None, cursor: str | None = None) -> dict[str, Any]:
+        required = (server, account, event_type, source_id)
+        if any(not isinstance(value, str) or not value.strip() for value in required):
+            raise ValueError('MCP event requires server, account, type and source id')
+        payload = _bounded_payload(payload or {})
+        if permission_snapshot is not None and not isinstance(permission_snapshot, dict):
+            raise ValueError('permission snapshot must be an object')
+        key = _dedupe_key(server, account, event_type, source_id)
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            registered = db.execute("SELECT status FROM mcp_servers WHERE name=?", (server,)).fetchone()
+            if registered is None or registered['status'] != 'active':
+                raise PermissionError('MCP server is not registered or has been revoked')
+            existing = db.execute('SELECT * FROM mcp_events WHERE dedupe_key=?', (key,)).fetchone()
+            if existing is not None:
+                return dict(existing) | {'duplicate': True}
+            if trace_id is None:
+                trace_id = start(db, 'mcp_evt_' + key, 'mcp_event')
+            event_id = db.execute('''INSERT INTO mcp_events(server,account,event_type,source_id,dedupe_key,payload_json,
+                         permission_snapshot_json,trace_id,status,created_at,updated_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                       (server, account, event_type, source_id, key,
+                        json.dumps(payload, ensure_ascii=False, sort_keys=True)[:8000],
+                        json.dumps(permission_snapshot or {}, ensure_ascii=False, sort_keys=True)[:2000], trace_id,
+                        'candidate', _now(), _now())).fetchone()[0]
+            if cursor is not None:
+                db.execute('''INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
+                              ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
+                           (server, account, _safe_summary(cursor), _now()))
+            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'duplicate': False}
+
+    def ingest_batch(self, *, server, account, events: Iterable[dict[str, Any]], cursor=None):
+        results = []
+        for event in events:
+            results.append(self.ingest(server=server, account=account, cursor=cursor, **event))
+        return {'events': results, 'cursor': cursor}
+
+    def cursor(self, server, account):
+        with self.store.session() as db:
+            row = db.execute('SELECT cursor FROM mcp_cursors WHERE server=? AND account=?', (server, account)).fetchone()
+            return row['cursor'] if row else None
+
+    def list_events(self, *, status: str | None = None, limit: int = 100):
+        with self.store.session() as db:
+            query, args = 'SELECT * FROM mcp_events', []
+            if status:
+                query += ' WHERE status=?'; args.append(status)
+            query += ' ORDER BY id DESC LIMIT ?'; args.append(limit)
+            return [dict(row) for row in db.execute(query, args)]
+
+    def accept(self, event_id: int, *, approved_by: str = 'user') -> dict[str, Any]:
+        with self.store.session() as db:
+            row = db.execute('''SELECT e.*,s.status AS server_status FROM mcp_events e
+                               JOIN mcp_servers s ON s.name=e.server WHERE e.id=?''', (event_id,)).fetchone()
+            if row is None:
+                raise KeyError(event_id)
+            if row['server_status'] != 'active':
+                raise PermissionError('MCP server has been revoked')
+            if row['status'] not in {'candidate', 'awaiting_approval'}:
+                return dict(row)
+            db.execute("UPDATE mcp_events SET status='accepted',approved_by=?,updated_at=? WHERE id=?",
+                       (_safe_summary(approved_by) or 'user', _now(), event_id))
+            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
+
+    def withdraw(self, event_id: int, reason: str):
+        with self.store.session() as db:
+            changed = db.execute("UPDATE mcp_events SET status='withdrawn',failure_reason=?,updated_at=? WHERE id=? AND status NOT IN ('executed','delivered')",
+                                 (_safe_summary(reason), _now(), event_id)).rowcount
+            if not changed:
+                raise ValueError('事件不存在或已完成，不能撤回')
