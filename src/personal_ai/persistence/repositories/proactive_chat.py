@@ -492,6 +492,10 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             replied = proactive_session and content is not None
+            # 先核对目标和回答关系，再修改活动版本；失败请求不能污染当前会话或使在途生成失效。
+            if content is not None and answer_to is not None:
+                owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
+                self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
             db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
                 unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
                 activity_revision=activity_revision+CASE WHEN ? AND EXISTS (
@@ -505,9 +509,6 @@ class ProactiveChatRecords(WorkContext):
             if content is not None:
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
-                if answer_to is not None:
-                    owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
-                    self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
                 message = self._append_message(db, 'user', 'user', content, now.isoformat(),
                                                proactive_session=proactive_session, image_count=image_count,
                                                session_id=session_id)
@@ -673,6 +674,10 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            owner = session_id or (self._proactive_session(db) if proactive_session else self._active_session(db))
+            if proactive_session and owner != self._proactive_session(db):
+                raise StateConflict('主动消息会话已变化。')
+            # 目标检查必须发生在状态写入之前，旧 session 的失败请求不能改变 revision。
             db.execute("""UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
                 activity_revision=activity_revision+1,
                 paused=CASE WHEN pause_reason='unanswered' THEN 0 ELSE paused END,
@@ -681,9 +686,6 @@ class ProactiveChatRecords(WorkContext):
                        (now.isoformat(), now.isoformat(),
                         self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0)),
                         now.isoformat()))
-            owner = session_id or (self._proactive_session(db) if proactive_session else self._active_session(db))
-            if proactive_session and owner != self._proactive_session(db):
-                raise StateConflict('主动消息会话已变化。')
             destination = {'proactive_session': True} if proactive_session else {'session_id': owner}
             user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), **destination)
             reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
