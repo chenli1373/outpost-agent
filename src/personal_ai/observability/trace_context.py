@@ -108,6 +108,16 @@ def initialize_runtime(db):
             UPDATE trace_operations SET status=new.status WHERE kind='run' AND task_id=new.id
                 AND trace_id=(SELECT trace_id FROM trace_tasks WHERE task_id=new.id);
         END;
+        CREATE TRIGGER IF NOT EXISTS trace_runtime_event AFTER INSERT ON runtime_events BEGIN
+            INSERT INTO trace_operations(trace_id,parent_operation_id,kind,receipt,task_id,session_id,attempt_id,status,summary,error_category)
+                SELECT trace_id,operation_id,'runtime_event',new.id,new.task_id,new.session_id,s.attempt_id,
+                       CASE WHEN new.type LIKE '%failed%' OR new.type LIKE '%error%' THEN 'failed' ELSE 'recorded' END,
+                       new.type,CASE WHEN new.type LIKE '%failed%' OR new.type LIKE '%error%' THEN new.type ELSE NULL END
+                FROM trace_operations p LEFT JOIN runtime_sessions s ON s.id=new.session_id
+                WHERE p.kind='run' AND p.task_id=new.task_id
+                  AND p.trace_id=(SELECT trace_id FROM trace_tasks WHERE task_id=new.task_id)
+                ORDER BY p.rowid DESC LIMIT 1;
+        END;
     ''')
 
 
