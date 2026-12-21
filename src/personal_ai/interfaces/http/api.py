@@ -3980,7 +3980,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.get('/mcp/servers')
         async def list_mcp_servers():
             with store.session() as db:
-                return {'servers': [dict(row) for row in db.execute('SELECT * FROM mcp_servers ORDER BY name')]}
+                rows = db.execute('''SELECT name,version,identity,capabilities_json,status,updated_at
+                                     FROM mcp_servers ORDER BY name''')
+                return {'servers': [dict(row) for row in rows]}
 
         @app.post('/mcp/servers/{name}/revoke')
         async def revoke_mcp_server(name: str, request: dict | None = None):
