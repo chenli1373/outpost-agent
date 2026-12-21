@@ -98,6 +98,26 @@ class McpEventPlane:
             results.append(self.ingest(server=server, account=account, cursor=cursor, **event))
         return {'events': results, 'cursor': cursor}
 
+    def ingest_webhook(self, *, server: str, account: str, body: dict[str, Any], cursor: str | None = None):
+        """Normalize one authenticated ingress payload into the same event plane.
+
+        Authentication belongs to the HTTP boundary. This method deliberately
+        only validates the normalized event envelope and never dispatches a
+        model or creates a task.
+        """
+        if not isinstance(body, dict):
+            raise ValueError('MCP webhook body must be an object')
+        event_type = body.get('event_type') or body.get('type')
+        source_id = body.get('source_id') or body.get('id')
+        if not isinstance(event_type, str) or not isinstance(source_id, str):
+            raise ValueError('MCP webhook requires event_type/type and source_id/id')
+        payload = body.get('payload', body)
+        if not isinstance(payload, dict):
+            raise ValueError('MCP webhook payload must be an object')
+        return self.ingest(server=server, account=account, event_type=event_type,
+                           source_id=source_id, payload=payload, cursor=cursor,
+                           permission_snapshot=body.get('permission_snapshot'))
+
     def cursor(self, server, account):
         with self.store.session() as db:
             row = db.execute('SELECT cursor FROM mcp_cursors WHERE server=? AND account=?', (server, account)).fetchone()

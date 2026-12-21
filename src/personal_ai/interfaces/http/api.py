@@ -4011,6 +4011,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 plane.mark_execution(event_id, status='failed', reason=getattr(error, 'reason', type(error).__name__))
                 raise
 
+        @app.post('/mcp/webhook/{server}/{account}')
+        async def ingest_mcp_webhook(server: str, account: str, request: dict):
+            return McpEventPlane(store).ingest_webhook(
+                server=server, account=account, body=request, cursor=request.get('cursor'))
+
+        @app.get('/mcp/cursors/{server}/{account}')
+        async def get_mcp_cursor(server: str, account: str):
+            return {'server': server, 'account': account, 'cursor': McpEventPlane(store).cursor(server, account)}
+
         @app.post('/mcp/events/batch')
         async def ingest_mcp_event_batch(request: dict):
             for key in ('server', 'account', 'events'):
