@@ -178,6 +178,18 @@ class BadCaseIntake:
                  _safe_summary(summary), _safe_summary(expected), json.dumps(evidence or {}, ensure_ascii=False)[:2000],
                  dedupe_key, 'observed')).fetchone()['id']
 
+    def suggest_classification(self, observation_id, *, suggestion, evidence=None):
+        if not isinstance(suggestion, dict) or not suggestion:
+            raise ValueError('classification suggestion must be an object')
+        with self.store.session() as db:
+            if db.execute('SELECT 1 FROM bad_case_observations WHERE id=?', (observation_id,)).fetchone() is None:
+                raise KeyError(observation_id)
+            review_id = db.execute('''INSERT INTO bad_case_reviews(observation_id,suggestion_json,evidence_json,created_at)
+                                      VALUES (?,?,?,?) RETURNING id''',
+                                   (observation_id, json.dumps(suggestion, ensure_ascii=False, sort_keys=True)[:2000],
+                                    json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)[:2000], _now())).fetchone()[0]
+            return review_id
+
     def list_observations(self, *, status=None, limit=100):
         with self.store.session() as db:
             query = 'SELECT * FROM bad_case_observations'; args = []
@@ -200,6 +212,26 @@ class BadCaseRegistry:
 
     def __init__(self, store):
         self.store = store
+
+    def review(self, review_id, *, decision, reviewer, rationale, evidence=None):
+        if decision not in {'accepted', 'rejected', 'needs_evidence'}:
+            raise ValueError('invalid review decision')
+        if not rationale.strip():
+            raise ValueError('review rationale is required')
+        with self.store.session() as db:
+            row = db.execute('SELECT * FROM bad_case_reviews WHERE id=?', (review_id,)).fetchone()
+            if row is None:
+                raise KeyError(review_id)
+            db.execute('''UPDATE bad_case_reviews SET reviewer=?,decision=?,rationale=?,evidence_json=? WHERE id=?''',
+                       (_safe_summary(reviewer) or 'reviewer', decision, _safe_summary(rationale),
+                        json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)[:2000], review_id))
+            if decision == 'rejected':
+                db.execute("UPDATE bad_case_observations SET status='rejected' WHERE id=? AND status='observed'", (row['observation_id'],))
+            elif decision == 'needs_evidence':
+                db.execute("UPDATE bad_case_observations SET status='needs_evidence' WHERE id=? AND status='observed'", (row['observation_id'],))
+            else:
+                db.execute("UPDATE bad_case_observations SET status='classified' WHERE id=? AND status='observed'", (row['observation_id'],))
+            return dict(db.execute('SELECT * FROM bad_case_reviews WHERE id=?', (review_id,)).fetchone())
 
     def accept(self, observation_id, *, case_key, category, expected=None, actor='reviewer'):
         with self.store.session() as db:

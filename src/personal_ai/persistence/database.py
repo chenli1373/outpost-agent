@@ -248,6 +248,12 @@ class Store:
                     case_id INTEGER NOT NULL REFERENCES bad_cases(id), observation_id INTEGER NOT NULL REFERENCES bad_case_observations(id),
                     PRIMARY KEY(case_id, observation_id)
                 );
+                CREATE TABLE IF NOT EXISTS bad_case_reviews (
+                    id INTEGER PRIMARY KEY, observation_id INTEGER NOT NULL REFERENCES bad_case_observations(id),
+                    suggestion_json TEXT NOT NULL DEFAULT '{}', reviewer TEXT, decision TEXT,
+                    rationale TEXT, evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS bad_case_review_observation ON bad_case_reviews(observation_id, id);
                 CREATE TABLE IF NOT EXISTS bad_case_transitions (
                     id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL REFERENCES bad_cases(id),
                     from_status TEXT, to_status TEXT NOT NULL, actor TEXT NOT NULL,

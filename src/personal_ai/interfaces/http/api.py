@@ -3877,6 +3877,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def bad_case_observations(status: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):
             return {'observations': BadCaseIntake(store).list_observations(status=status, limit=limit)}
 
+        @app.post('/bad-cases/observations/{observation_id}/suggest')
+        async def suggest_bad_case_classification(observation_id: int, request: dict):
+            suggestion = request.get('suggestion')
+            if not isinstance(suggestion, dict) or not suggestion:
+                raise HTTPException(422, '缺少分类建议')
+            return {'review_id': BadCaseIntake(store).suggest_classification(
+                observation_id, suggestion=suggestion, evidence=request.get('evidence') or {})}
+
+        @app.post('/bad-cases/reviews/{review_id}')
+        async def review_bad_case(review_id: int, request: dict):
+            for key in ('decision', 'rationale'):
+                if not isinstance(request.get(key), str) or not request[key].strip():
+                    raise HTTPException(422, f'缺少 {key}')
+            return BadCaseRegistry(store).review(
+                review_id, decision=request['decision'], reviewer=str(request.get('reviewer', 'reviewer')),
+                rationale=request['rationale'], evidence=request.get('evidence') or {})
+
         @app.get('/bad-cases')
         async def bad_cases(limit: Annotated[int, Query(ge=1, le=200)] = 50):
             return {'cases': BadCaseRegistry(store).list_cases(limit)}
@@ -3971,7 +3988,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     handle = await runtime_service.submit(
                         prompt, goal=str(request.get('goal') or '处理已批准的 MCP 事件'), mode='background',
                         notify_completion=bool(request.get('notify_completion', False)),
-                        admission=ExecutionAdmission.system('mcp_event'))
+                        admission=ExecutionAdmission.system('submit'))
                 return plane.begin_task(event_id, task_id=handle.task_id) | {'session_id': handle.session_id, 'trace_id': trace}
             except BaseException as error:
                 BadCaseIntake(store).record_observation(
