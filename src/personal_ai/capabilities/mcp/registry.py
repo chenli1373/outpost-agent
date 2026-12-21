@@ -16,10 +16,13 @@ class McpServerSpec:
     tool_risks: tuple[tuple[str, str], ...] = ()
     replay_mounts: tuple[Path, ...] = ()
     endpoint: str | None = None
+    auth_env: str | None = None
 
     def __post_init__(self):
         if not self.name.strip() or ':' in self.name or (not self.command.strip() and not self.endpoint):
             raise ValueError('MCP server name and command or endpoint are required')
+        if self.auth_env is not None and (not self.auth_env.isidentifier() or self.auth_env.upper() != self.auth_env):
+            raise ValueError('MCP auth_env must be an uppercase environment variable name')
         if self.endpoint is not None:
             parsed = urlsplit(self.endpoint)
             if parsed.scheme not in {'http', 'https'} or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:

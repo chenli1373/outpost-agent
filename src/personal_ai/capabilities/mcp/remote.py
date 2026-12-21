@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -55,9 +56,13 @@ class McpRemoteClient:
             return result.get('result', {})
 
     def _post(self, payload):
-        request = Request(self.spec.endpoint, data=payload, method='POST', headers={
-            'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json',
-        })
+        headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
+        if self.spec.auth_env:
+            token = os.getenv(self.spec.auth_env)
+            if not token:
+                raise McpError('MCP 远程 Server 凭据环境变量未配置')
+            headers['Authorization'] = f'Bearer {token}'
+        request = Request(self.spec.endpoint, data=payload, method='POST', headers=headers)
         with urlopen(request, timeout=self.timeout) as response:
             body = response.read()
         # JSON is the required first transport; SSE envelopes are accepted when
