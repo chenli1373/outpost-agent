@@ -1552,6 +1552,10 @@ class RuntimeStore:
                                json.dumps(sorted(arguments), ensure_ascii=False),
                                self.arguments_digest(arguments), now, status, side_effect, reason,
                                now if status == 'denied' else None)).fetchone()[0]
+            self._event(db, task_id, session_id, 'tool_proposed', {
+                'record': record_id, 'call_id': call.id, 'tool': call.name,
+                'model_call_id': model_call_id, 'argument_keys': sorted(arguments),
+            }, created_at=now)
             if status in ('dispatched', 'denied'):
                 self._approval_event(db, task_id, session_id, record_id, call.name, status, reason, now)
             self._save_edit_preview(db, record_id, edit_preview, edit_snapshot)
@@ -1568,12 +1572,6 @@ class RuntimeStore:
                 db.execute('INSERT INTO runtime_script_inputs VALUES (?,?,?,?,?)',
                            (record_id, json.dumps(manifest, ensure_ascii=False, sort_keys=True), raw,
                             sha256(raw).hexdigest() if raw is not None else None, failure))
-            if status == 'dispatched' and call.name in {'write', 'edit'}:
-                path = str(arguments.get('path', ''))
-                suffix = path.rsplit('.', 1)[-1].lower() if '.' in path else 'txt'
-                format = {'md': 'text/markdown', 'html': 'text/html'}.get(suffix, 'text/plain')
-                self._record_artifact(db, task_id, session_id, 'runtime_file', format,
-                                      f'runtime-file-pending://{record_id}', 1, now, 'building')
             return record_id
 
     @staticmethod
@@ -1587,8 +1585,13 @@ class RuntimeStore:
         if review is None:
             review = Review()
             review.operation(tool)
-        self._event(db, task, session, 'approval_decision',
-                    {'record': record, **review.details(status, reason)}, created_at=now)
+        if db.execute(
+                "SELECT 1 FROM runtime_events WHERE task_id=? AND session_id=? AND type='approval_decision'"
+                " AND json_extract(detail,'$.record')=? LIMIT 1",
+                (task, session, record),
+        ).fetchone() is None:
+            self._event(db, task, session, 'approval_decision',
+                        {'record': record, **review.details(status, reason)}, created_at=now)
 
     def dispatch_tool_call(self, tool_record_id, *, side_effect, edit_preview=None, edit_snapshot=None):
         with self.store.session() as db:
@@ -1809,6 +1812,10 @@ class RuntimeStore:
             if content is not None:
                 self._append_message(db, call['session_id'],
                                      Message('tool', content, call['tool'], call['call_id']), now)
+                if status == 'failed':
+                    self._event(db, call['task_id'], call['session_id'], 'tool_failed', {
+                        'tool': call['tool'], 'call_id': call['call_id'], 'reason': reason,
+                    })
                 self._event(db, call['task_id'], call['session_id'], 'tool_finished', {
                     'tool': call['tool'], 'call_id': call['call_id'], 'status': status, 'side_effect': side_effect,
                 })

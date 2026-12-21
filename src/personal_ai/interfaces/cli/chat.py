@@ -4994,7 +4994,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                       and not any(Path(q or f).suffix.lower() in documents.FORMATS for q, f in local_references)
                       and not inbox_paths):
                     try:
-                        body = {'prompt': prompt, 'workspace_routing': True, 'client_controls': not queued_prompt}
+                        body = {'prompt': prompt, 'entry': 'desktop', 'client_controls': not queued_prompt}
                         if unified_inbox and menu and not queued_prompt:
                             body['shown_materials'] = len(menu[2])
                         if draft_base:

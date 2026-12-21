@@ -644,7 +644,7 @@ class MainConversationPrompt(RuntimePrompt):
     model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
-    workspace_routing: bool = False
+    entry: Literal['cli', 'desktop', 'wechat'] = 'cli'
     client_controls: bool = Field(default=False, strict=True)
     shown_materials: int = Field(default=0, ge=0, le=100, strict=True)
     model_alias: str | None = Field(default=None, max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
@@ -2526,7 +2526,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # The normal helper needs the user prompt as a stored turn. Keep the
             # actual request construction in the shared reply path so idempotency,
             # target resolution and error handling stay identical to CLI/WeChat.
-            main_request = MainConversationPrompt(prompt=request.prompt, request_id=request.request_id, workspace_routing=True)
+            main_request = MainConversationPrompt(prompt=request.prompt, request_id=request.request_id, entry='desktop')
             response = await reply_main_conversation(main_request, session_id=session_id, conversation_hints=hints)
             if plan := response.get('work_preview'):
                 return dict(plan, routing='agent_loop', message_id=response['message_id'],
@@ -5268,7 +5268,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def reply_wechat_chat(text, generation, *, session_id=None, answer_to=None, request_id=None, images=(), shown_materials=None):
         try:
-            request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id,
+            request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id, entry='wechat',
                                              client_controls=shown_materials is not None, shown_materials=shown_materials or 0)
             if images:
                 # Only internal, binding-checked Inbox snapshots; HTTP clients still require clipboard provenance.
@@ -5361,8 +5361,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 chat_job.cancel()
                 await asyncio.gather(chat_job, return_exceptions=True)
                 chat_job = None
-            if is_proactive and request.workspace_routing:
-                raise StateConflict('主动聊天不能创建或操作工作，请回到主会话继续。')
             # 主会话统一承载普通交流和工作控制。只有主动聊天保持纯对话，
             # 不把没有 task_id 当成不能聊天，也不要求用户手动切换工作空间。
             if request.draft_base is not None:
@@ -5381,9 +5379,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 answer_to=request.answer_to)
             # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
-            routing_enabled = not is_proactive and request.draft_base is None and (launch_directory is not None or request.workspace_routing)
+            routing_enabled = not is_proactive and request.draft_base is None
             delegation_routes = [] if routing_enabled else None
-            hints = {'channel': 'wechat' if wechat_generation is not None else 'desktop' if request.workspace_routing else 'cli'}
+            hints = {'channel': 'wechat' if wechat_generation is not None else request.entry}
             if request.client_controls and not is_proactive and not request.images:
                 hints.update(client_controls=True, shown_materials=request.shown_materials)
             if conversation_hints:
@@ -5462,7 +5460,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             source='binding' if wechat_generation else 'default',
         )
         entry = ('wechat_text' if wechat_generation is not None else
-                 'desktop' if request.workspace_routing else 'cli')
+                 request.entry)
         envelope = make_request(
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
