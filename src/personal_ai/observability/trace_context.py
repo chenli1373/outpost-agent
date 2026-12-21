@@ -129,6 +129,14 @@ def initialize_runtime(db):
                   AND p.trace_id=(SELECT trace_id FROM trace_tasks WHERE task_id=new.task_id)
                 ORDER BY p.rowid DESC LIMIT 1;
         END;
+        CREATE TRIGGER IF NOT EXISTS trace_mcp_failure_observation AFTER INSERT ON runtime_events
+        WHEN new.type IN ('mcp_tool_call_failed','mcp_schema_changed') BEGIN
+            INSERT INTO bad_case_observations(trace_id,task_id,session_id,source,category,actual_summary,evidence_json,dedupe_key,status,created_at)
+            SELECT trace_id,new.task_id,new.session_id,'mcp','mcp_failure',
+                   'MCP 运行事件失败或工具快照变化',json_object('event_type',new.type,'event_id',new.id),
+                   'mcp-event:' || new.id,'observed',CURRENT_TIMESTAMP
+            FROM trace_tasks WHERE task_id=new.task_id;
+        END;
     ''')
 
 
