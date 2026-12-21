@@ -4,16 +4,23 @@ from contextvars import ContextVar
 from uuid import uuid4
 from datetime import datetime, timezone
 import json
+import re
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+_SECRET_PATTERN = re.compile(
+    r'(?i)(bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+')
 
 
 def _safe_summary(value):
     # Trace is a control-plane index, not a transcript or an error dump.
     if value is None:
         return None
-    return str(value).replace('\x00', ' ')[:300]
+    text = str(value).replace('\x00', ' ')
+    text = _SECRET_PATTERN.sub(lambda match: match.group(1) + '[redacted]', text)
+    return text[:300]
 
 _current = ContextVar('outpost_trace', default=None)
 
