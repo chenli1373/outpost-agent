@@ -100,9 +100,20 @@ class McpEventPlane:
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'duplicate': False}
 
     def ingest_batch(self, *, server, account, events: Iterable[dict[str, Any]], cursor=None):
-        results = []
-        for event in events:
-            results.append(self.ingest(server=server, account=account, cursor=cursor, **event))
+        # Validate the whole envelope before writing any event. A malformed
+        # item must not leave a partially advanced batch cursor behind.
+        batch = list(events)
+        for event in batch:
+            if not isinstance(event, dict):
+                raise ValueError('MCP batch event must be an object')
+            for key in ('event_type', 'source_id'):
+                if not isinstance(event.get(key), str) or not event[key].strip():
+                    raise ValueError(f'MCP batch event requires {key}')
+            if event.get('payload') is not None and not isinstance(event['payload'], dict):
+                raise ValueError('MCP batch event payload must be an object')
+            if event.get('permission_snapshot') is not None and not isinstance(event['permission_snapshot'], dict):
+                raise ValueError('MCP batch permission snapshot must be an object')
+        results = [self.ingest(server=server, account=account, cursor=cursor, **event) for event in batch]
         return {'events': results, 'cursor': cursor}
 
     async def poll_once(self, *, server: str, account: str, fetch, permission_snapshot=None):
