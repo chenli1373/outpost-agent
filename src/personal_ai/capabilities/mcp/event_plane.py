@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import inspect
 from typing import Any, Iterable
 
 from ...observability.trace_context import _safe_summary, start
@@ -103,6 +104,30 @@ class McpEventPlane:
         for event in events:
             results.append(self.ingest(server=server, account=account, cursor=cursor, **event))
         return {'events': results, 'cursor': cursor}
+
+    async def poll_once(self, *, server: str, account: str, fetch, permission_snapshot=None):
+        """Run one generic cursor poll; ``fetch`` owns only MCP read access.
+
+        The callback receives the last stored cursor and must return
+        ``{'events': [...], 'cursor': next_cursor}``. No task or model is
+        started here; the result is always candidate events.
+        """
+        previous = self.cursor(server, account)
+        result = fetch(previous)
+        if inspect.isawaitable(result):
+            result = await result
+        if not isinstance(result, dict) or not isinstance(result.get('events'), list):
+            raise ValueError('MCP poller must return an events array')
+        next_cursor = result.get('cursor')
+        if next_cursor is not None and not isinstance(next_cursor, str):
+            raise ValueError('MCP poll cursor must be a string')
+        normalized = []
+        for item in result['events']:
+            if not isinstance(item, dict):
+                raise ValueError('MCP poll event must be an object')
+            normalized.append(item | ({'permission_snapshot': permission_snapshot}
+                                      if permission_snapshot is not None and 'permission_snapshot' not in item else {}))
+        return self.ingest_batch(server=server, account=account, events=normalized, cursor=next_cursor)
 
     def ingest_webhook(self, *, server: str, account: str, body: dict[str, Any], cursor: str | None = None,
                        token: str | None = None):
