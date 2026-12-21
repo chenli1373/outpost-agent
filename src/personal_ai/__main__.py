@@ -63,7 +63,7 @@ def main(argv=None):
     serve.add_argument('--skill-install-root', type=Path, help='共享外部 Skill 安装目录')
     serve.add_argument('--persona-file', type=Path, help='当前全局人格 JSON 的路径，默认在状态目录内')
     serve.add_argument('--launch-directory', type=Path, help=argparse.SUPPRESS)
-    serve.add_argument('--mcp-replay-config', type=Path)
+    serve.add_argument('--mcp-config', type=Path, help='受控 MCP Server 配置 JSON')
     serve.add_argument('--provider')
     serve.add_argument('--model')
     serve.add_argument('--key-env', help='Name of the one credential variable to pass to Pi')
@@ -628,18 +628,18 @@ def main(argv=None):
             else:
                 runner = PiRunner(state, args.provider, args.model, key, session_cwd=workspace)
         mcp_registry = None
-        if args.mcp_replay_config:
+        if args.mcp_config:
             from .capabilities.mcp import McpRegistry, McpServerSpec
 
             mcp_registry = McpRegistry()
             try:
-                for item in json.loads(args.mcp_replay_config.read_text()):
+                for item in json.loads(args.mcp_config.read_text()):
                     mcp_registry.register(McpServerSpec(
                         item['name'], item.get('command', ''), tuple(item.get('args', ())), version=item['version'],
                         endpoint=item.get('endpoint'), auth_env=item.get('auth_env'), tool_risks=tuple(item['tools'].items()),
                         replay_mounts=tuple(Path(path) for path in item.get('mounts', ()))))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                parser.error('无法读取 MCP 回放配置，请检查 Server 名称、程序、版本、工具及挂载路径')
+                parser.error('无法读取 MCP 配置，请检查 Server 名称、程序、endpoint、版本、工具及挂载路径')
         identity = f'{runner.provider}/{runner.model}' if runner else 'None/None'
         app = create_app(state, inbox, token_file.read_text(), runner, interval=deployment.scheduler_interval_seconds, model_id=identity, model_catalog=model_catalog,
                          weekly_inbox=weekly_inbox, mcp_registry=mcp_registry,
