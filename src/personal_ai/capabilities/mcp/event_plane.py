@@ -24,7 +24,17 @@ def _bounded_payload(payload):
     if not isinstance(payload, dict):
         raise ValueError('MCP event payload must be an object')
     # Event plane stores a bounded normalized summary, never an arbitrary transcript.
-    return json.loads(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    if len(encoded) > 8000:
+        raise ValueError('MCP event payload exceeds the 8000 character limit')
+    return json.loads(encoded)
+
+
+def _bounded_json(value, label, limit):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    if len(encoded) > limit:
+        raise ValueError(f'{label} exceeds the {limit} character limit')
+    return encoded
 
 
 class McpEventPlane:
@@ -42,6 +52,7 @@ class McpEventPlane:
         webhook_digest = sha256(webhook_token.encode()).hexdigest() if webhook_token is not None else None
         if not isinstance(capabilities, dict):
             raise ValueError('MCP capabilities must be an object')
+        capabilities_json = _bounded_json(capabilities, 'MCP capabilities', 4000)
         with self.store.session() as db:
             db.execute('''INSERT INTO mcp_servers(name,version,identity,capabilities_json,webhook_token_digest,status,updated_at)
                          VALUES (?,?,?,?,?,?,?)
@@ -50,7 +61,7 @@ class McpEventPlane:
                          webhook_token_digest=coalesce(excluded.webhook_token_digest,mcp_servers.webhook_token_digest),
                          status='active',updated_at=excluded.updated_at''',
                        (name, _safe_summary(version) or 'unknown', identity or '',
-                        json.dumps(capabilities, ensure_ascii=False, sort_keys=True)[:4000], webhook_digest, 'active', _now()))
+                        capabilities_json, webhook_digest, 'active', _now()))
             return dict(db.execute('SELECT * FROM mcp_servers WHERE name=?', (name,)).fetchone())
 
     def revoke_server(self, name: str, *, reason='revoked'):
@@ -72,6 +83,7 @@ class McpEventPlane:
         payload = _bounded_payload(payload or {})
         if permission_snapshot is not None and not isinstance(permission_snapshot, dict):
             raise ValueError('permission snapshot must be an object')
+        permission_json = _bounded_json(permission_snapshot or {}, 'MCP permission snapshot', 2000)
         key = _dedupe_key(server, account, event_type, source_id)
         registered = db.execute("SELECT status FROM mcp_servers WHERE name=?", (server,)).fetchone()
         if registered is None or registered['status'] != 'active':
@@ -86,7 +98,7 @@ class McpEventPlane:
                      VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
                    (server, account, event_type, source_id, key,
                     json.dumps(payload, ensure_ascii=False, sort_keys=True)[:8000],
-                    json.dumps(permission_snapshot or {}, ensure_ascii=False, sort_keys=True)[:2000], trace_id,
+                    permission_json, trace_id,
                     'candidate', _now(), _now())).fetchone()[0]
         db.execute("""INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,error_category)
                       VALUES (?,?,?,?,?,NULL)""",
