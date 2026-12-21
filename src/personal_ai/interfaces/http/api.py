@@ -4003,6 +4003,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def accept_mcp_event(event_id: int):
             return McpEventPlane(store).accept(event_id)
 
+        @app.post('/mcp/events/{event_id}/withdraw')
+        async def withdraw_mcp_event(event_id: int, request: dict | None = None):
+            reason = str((request or {}).get('reason', 'withdrawn')).strip()
+            if not reason:
+                raise HTTPException(422, '撤回原因不能为空')
+            return McpEventPlane(store).withdraw(event_id, reason)
+
         @app.post('/mcp/events/{event_id}/task', status_code=202)
         async def create_mcp_event_task(event_id: int, request: dict):
             prompt = request.get('prompt')
