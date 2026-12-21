@@ -3933,6 +3933,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 case_id, input_fixture=request['input_fixture'], expected_summary=request['expected_summary'],
                 dependency_snapshot=request.get('dependency_snapshot') or {}, actor=str(request.get('actor', 'reviewer')))
 
+        @app.post('/bad-cases/{case_id}/regression/replay')
+        async def record_bad_case_replay(case_id: int, request: dict):
+            for key in ('lane', 'status', 'version'):
+                if not isinstance(request.get(key), str) or not request[key].strip():
+                    raise HTTPException(422, f'缺少 {key}')
+            return BadCaseRegistry(store).record_replay(
+                case_id, lane=request['lane'], status=request['status'], version=request['version'],
+                evidence=request.get('evidence') or {}, actor=str(request.get('actor', 'release-gate')))
+
+        @app.get('/bad-cases/{case_id}/regression/replays')
+        async def list_bad_case_replays(case_id: int, limit: Annotated[int, Query(ge=1, le=200)] = 100):
+            return {'runs': BadCaseRegistry(store).replay_runs(case_id, limit)}
+
         @app.post('/mcp/servers')
         async def register_mcp_server(request: dict):
             if not isinstance(request.get('name'), str) or not request['name'].strip():

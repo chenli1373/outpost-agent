@@ -264,6 +264,12 @@ class Store:
                     input_fixture TEXT NOT NULL, expected_summary TEXT NOT NULL, dependency_snapshot TEXT NOT NULL DEFAULT '{}',
                     status TEXT NOT NULL DEFAULT 'candidate', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS regression_case_runs (
+                    id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL REFERENCES bad_cases(id),
+                    lane TEXT NOT NULL, status TEXT NOT NULL, version TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS regression_case_runs_case ON regression_case_runs(case_id, id);
                 CREATE TABLE IF NOT EXISTS mcp_servers (
                     name TEXT PRIMARY KEY, version TEXT NOT NULL, identity TEXT NOT NULL, capabilities_json TEXT NOT NULL DEFAULT '{}',
                     status TEXT NOT NULL DEFAULT 'active', updated_at TEXT NOT NULL

@@ -16,6 +16,9 @@ from .project_work import ProjectWork
 
 
 from .conversation_hardening import ExecutionAdmission
+from ..observability.trace_context import TraceStore, scope as trace_scope
+
+
 class MaterialUnavailable(StateConflict):
     """本轮材料未核实，不能覆盖上次成功检查的证据。"""
 
@@ -112,15 +115,30 @@ class ProjectFollowup:
             task_id, due = plan['task_id'], plan['due_at']
             watching = plan['watch_files'] is not None
             config = plan.get('settings') or {}
+            # A scheduled tick is its own trace root.  The follow-up task may
+            # already belong to an older interactive trace; bind_task will
+            # retain that ownership and add a task_link instead of overwriting it.
+            trace_store = TraceStore(self.runtime.store)
+            trace_id = trace_store.start(f"schedule:{task_id}:{due:.6f}", 'scheduler',
+                                         session_id=self.runtime.latest_session(task_id)['id'])
+            operation_id = trace_store.operation(trace_id, kind='scheduler_tick', status='running',
+                                                summary=f'task={task_id};due={due:.6f}')
 
             def skip(reason):
                 self.runtime.skip_project_schedule(task_id, due, now, reason, revision=plan['revision'])
+                trace_store.finish_operation(operation_id, status='skipped', summary=reason,
+                                             error_category='schedule_skip')
+
+            def wait(reason):
+                trace_store.finish_operation(operation_id, status='waiting', summary=reason,
+                                             error_category='schedule_wait')
 
             if not watching and now - due > min(grace_seconds, plan['interval_seconds']):
                 skip('outside_window')
                 continue
             task = self.runtime.task(task_id)
             if self.runtime.inputs.has_pending(task_id) or task['status'] in {'running', 'paused'}:
+                wait('session_not_ready')
                 continue
             if watching and task['status'] != 'completed':
                 skip('session_not_ready')
@@ -140,8 +158,10 @@ class ProjectFollowup:
                 if watching:
                     evidence = await self.snapshot(plan, Path(bound), broker, trusted)
                     if not self.runtime.schedule_is_current(plan):
+                        wait('schedule_changed')
                         continue
                     if self.runtime.inputs.has_pending(task_id) or self.runtime.task(task_id)['status'] != 'completed':
+                        wait('session_not_ready')
                         continue
                     if self.runtime.permission_broker(task_id).effective_state in {'expired', 'revoked'} and not trusted:
                         raise StateConflict('检查期间授权已失效')
@@ -150,21 +170,34 @@ class ProjectFollowup:
                         skip('unchanged')
                         continue
                     prompt = self.prompt(evidence, previous, config)
-                    handle = await self.service.followup(task_id, prompt, admission=ExecutionAdmission.system('followup'), scheduled_due=due,
-                        record_input=self.record_check(plan, now, evidence, previous),
-                        watch_files=plan['watch_files'] if config else None)
+                    with trace_scope(trace_id):
+                        handle = await self.service.followup(
+                            task_id, prompt, admission=ExecutionAdmission.system('followup'), scheduled_due=due,
+                            record_input=self.record_check(plan, now, evidence, previous),
+                            watch_files=plan['watch_files'] if config else None)
+
                 else:
-                    handle = await self.service.followup(task_id,
-                        '按已确认的定时计划跟进本项目进度。根据本会话记录及现有只读授权整理简报。'
-                        '资料不足时说明缺口。', scheduled_due=due,
-                        admission=ExecutionAdmission.system('followup', task_id=task_id))
+                    with trace_scope(trace_id):
+                        handle = await self.service.followup(
+                            task_id,
+                            '按已确认的定时计划跟进本项目进度。根据本会话记录及现有只读授权整理简报。'
+                            '资料不足时说明缺口。',
+                            scheduled_due=due,
+                            admission=ExecutionAdmission.system('followup', task_id=task_id))
             except MaterialUnavailable:
                 skip('material_unavailable')
             except (StateConflict, OSError):
                 skip('confirmation_or_configuration')
+            except BaseException as error:
+                trace_store.finish_operation(operation_id, status='failed',
+                                             summary=type(error).__name__, error_category='scheduler_error')
+                raise
             else:
                 if handle is None:
                     skip('session_not_ready')
+                else:
+                    trace_store.finish_operation(operation_id, status='dispatched',
+                                                 summary=f'task={handle.task_id};session={handle.session_id}')
 
     async def snapshot(self, plan, root, broker, trusted):
         task_id = plan['task_id']

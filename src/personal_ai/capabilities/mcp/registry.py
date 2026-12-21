@@ -14,10 +14,13 @@ class McpServerSpec:
     version: str = 'unknown'
     tool_risks: tuple[tuple[str, str], ...] = ()
     replay_mounts: tuple[Path, ...] = ()
+    endpoint: str | None = None
 
     def __post_init__(self):
-        if not self.name.strip() or ':' in self.name or not self.command.strip():
-            raise ValueError('MCP server name and command are required')
+        if not self.name.strip() or ':' in self.name or (not self.command.strip() and not self.endpoint):
+            raise ValueError('MCP server name and command or endpoint are required')
+        if self.endpoint is not None and not (self.endpoint.startswith('http://') or self.endpoint.startswith('https://')):
+            raise ValueError('MCP server endpoint must use HTTP or HTTPS')
         if self.cwd is not None and not self.cwd.is_absolute():
             raise ValueError('MCP server cwd must be absolute')
         if (len(dict(self.tool_risks)) != len(self.tool_risks)

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .adapter import McpClient, McpError, McpToolGateway
+from .remote import McpRemoteClient
 from .registry import McpToolSnapshot
 
 
@@ -21,6 +22,8 @@ def isolated_client(registry, server, workspace, *, expected=None, event_sink=No
     if registry is None:
         raise McpError('未配置本地 MCP 回放 Server')
     spec = registry.get(server)
+    if spec.endpoint:
+        return McpRemoteClient(spec, expected_snapshot=expected, event_sink=event_sink), 'remote:' + spec.endpoint
     command = Path(spec.command)
     mounts = spec.replay_mounts
     if (not mounts or not command.is_absolute() or spec.env or spec.cwd is not None

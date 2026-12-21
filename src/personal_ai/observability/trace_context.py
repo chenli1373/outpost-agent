@@ -312,6 +312,42 @@ class BadCaseRegistry:
                 self._audit(db, case_id, 'accepted', 'regression_candidate', actor, '回归输入和预期已补齐', {})
             return dict(db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone())
 
+    def record_replay(self, case_id, *, lane, status, version, evidence=None, actor='release-gate'):
+        """Record replay evidence; only required passing lanes may verify a case."""
+        if lane not in {'original', 'adjacent', 'holdout', 'reverse'}:
+            raise ValueError('invalid regression lane')
+        if status not in {'passed', 'failed', 'blocked'}:
+            raise ValueError('invalid replay status')
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError('replay version is required')
+        with self.store.session() as db:
+            case = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
+            regression = db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone()
+            if case is None or regression is None:
+                raise KeyError(case_id)
+            payload = evidence if isinstance(evidence, dict) else {}
+            db.execute("""INSERT INTO regression_case_runs(case_id,lane,status,version,evidence_json,created_at)
+                          VALUES (?,?,?,?,?,?)""",
+                       (case_id, lane, status, _safe_summary(version),
+                        json.dumps(payload, ensure_ascii=False, sort_keys=True)[:4000], _now()))
+            if status == 'passed':
+                passed = {row['lane'] for row in db.execute(
+                    "SELECT lane FROM regression_case_runs WHERE case_id=? AND status='passed'", (case_id,))}
+                required = {'original', 'holdout', 'reverse'}
+                if required <= passed and case['status'] == 'fixed':
+                    now = _now()
+                    db.execute("UPDATE bad_cases SET status='verified',updated_at=? WHERE id=?", (now, case_id))
+                    db.execute("UPDATE regression_cases SET status='verified',updated_at=? WHERE case_id=?", (now, case_id))
+                    self._audit(db, case_id, 'fixed', 'verified', actor,
+                                '原案例、留出案例和反向条件均通过发布门禁',
+                                {'lanes': sorted(passed), 'version': _safe_summary(version)})
+            return dict(db.execute('SELECT * FROM regression_cases WHERE case_id=?', (case_id,)).fetchone())
+
+    def replay_runs(self, case_id, limit=100):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute(
+                'SELECT * FROM regression_case_runs WHERE case_id=? ORDER BY id DESC LIMIT ?', (case_id, limit))]
+
     def list_cases(self, limit=100):
         with self.store.session() as db:
             return [dict(row) for row in db.execute('SELECT * FROM bad_cases ORDER BY id DESC LIMIT ?', (limit,))]
