@@ -263,7 +263,16 @@ class McpEventPlane:
                            (status, _safe_summary(reason) if status in {'failed','unknown'} else None, _now(), event_id))
             if not changed:
                 raise ValueError('MCP 事件当前状态不允许更新')
-            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
+            event = dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
+        if status in {'failed', 'unknown'}:
+            # Store a fact only; classification and RSI remain an independent review step.
+            from ...observability.trace_context import BadCaseIntake
+            BadCaseIntake(self.store).record_observation(
+                source='mcp_event', summary=reason or status, trace_id=event.get('trace_id'),
+                task_id=event.get('task_id'), category='mcp_event_execution',
+                evidence={'event_id': event_id, 'status': status},
+                dedupe_key=f'mcp-event:{event_id}:{status}:{reason or status}')
+        return event
 
     def withdraw(self, event_id: int, reason: str):
         with self.store.session() as db:
