@@ -83,6 +83,9 @@ class McpEventPlane:
                         json.dumps(payload, ensure_ascii=False, sort_keys=True)[:8000],
                         json.dumps(permission_snapshot or {}, ensure_ascii=False, sort_keys=True)[:2000], trace_id,
                         'candidate', _now(), _now())).fetchone()[0]
+            db.execute('''INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,error_category)
+                          VALUES (?,?,?,?,?,NULL)''',
+                       (trace_id, 'mcp_event', event_id, 'candidate', event_type))
             if cursor is not None:
                 db.execute('''INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
                               ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
@@ -120,6 +123,8 @@ class McpEventPlane:
                 return dict(row)
             db.execute("UPDATE mcp_events SET status='accepted',approved_by=?,updated_at=? WHERE id=?",
                        (_safe_summary(approved_by) or 'user', _now(), event_id))
+            db.execute("UPDATE trace_operations SET status='accepted',finished_at=? WHERE kind='mcp_event' AND receipt=?",
+                       (_now(), event_id))
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
 
 
@@ -149,6 +154,8 @@ class McpEventPlane:
                 raise ValueError('MCP 事件未被当前请求预留')
             db.execute("UPDATE mcp_events SET status='task_created',task_id=?,updated_at=? WHERE id=? AND status='creating_task'",
                        (task_id, _now(), event_id))
+            db.execute("UPDATE trace_operations SET status='task_created',task_id=?,finished_at=? WHERE kind='mcp_event' AND receipt=?",
+                       (task_id, _now(), event_id))
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
 
     def mark_execution(self, event_id: int, *, status: str, reason: str | None = None):
@@ -157,6 +164,9 @@ class McpEventPlane:
         with self.store.session() as db:
             changed = db.execute("UPDATE mcp_events SET status=?,failure_reason=?,updated_at=? WHERE id=? AND status IN ('task_created','executed','unknown')",
                                  (status, _safe_summary(reason), _now(), event_id)).rowcount
+            if changed:
+                db.execute("UPDATE trace_operations SET status=?,error_category=?,finished_at=? WHERE kind='mcp_event' AND receipt=?",
+                           (status, _safe_summary(reason) if status in {'failed','unknown'} else None, _now(), event_id))
             if not changed:
                 raise ValueError('MCP 事件当前状态不允许更新')
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
@@ -165,5 +175,8 @@ class McpEventPlane:
         with self.store.session() as db:
             changed = db.execute("UPDATE mcp_events SET status='withdrawn',failure_reason=?,updated_at=? WHERE id=? AND status NOT IN ('executed','delivered')",
                                  (_safe_summary(reason), _now(), event_id)).rowcount
+            if changed:
+                db.execute("UPDATE trace_operations SET status='withdrawn',error_category='withdrawn',finished_at=? WHERE kind='mcp_event' AND receipt=?",
+                           (_now(), event_id))
             if not changed:
                 raise ValueError('事件不存在或已完成，不能撤回')
