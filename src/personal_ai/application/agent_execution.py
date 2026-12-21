@@ -270,18 +270,21 @@ class AgentExecutionService:
 
 async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
-                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, foreground=None, gateway=None, on_event=None, client_controls=(), context_budget=None, network_consent=None):
+                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, foreground=None, gateway=None, on_event=None, client_controls=(), context_budget=None, network_consent=None, profile=None):
     """统一执行入口；业务层只拿正文，生命周期由 AgentExecutionService 管理。"""
-    profile = (AgentProfile(
-                name=kind,
-                # Workspace conversations expose the same native Pi capability set as
-                # Runtime tasks.  PolicyReview/PermissionBroker still gate every
-                # side effect; omitting edit/write here silently made the main
-                # conversation unable to use the already-implemented file tools.
-                tools=('read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'),
-                capabilities=('document.read', 'artifact.edit', 'artifact.write',
-                              'shell.command', 'network.read'),
-                side_effect='controlled', approval='policy_required') if foreground else AgentProfile(name=kind))
+    if profile is None:
+        profile = (AgentProfile(
+                    name=kind,
+                    # Workspace conversations expose the same native Pi capability set as
+                    # Runtime tasks.  PolicyReview/PermissionBroker still gate every
+                    # side effect; omitting edit/write here silently made the main
+                    # conversation unable to use the already-implemented file tools.
+                    tools=('read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'),
+                    capabilities=('document.read', 'artifact.edit', 'artifact.write',
+                                  'shell.command', 'network.read'),
+                    side_effect='controlled', approval='policy_required') if foreground else AgentProfile(name=kind))
+    elif profile.tools and foreground is None:
+        raise ValueError('tool-enabled agent profiles require a foreground runtime')
     request = AgentRequest(
         profile=profile, prompt=prompt, model=model, kind=kind, owner=owner, attempt=attempt,
         context_budget=context_budget, network_consent=network_consent,

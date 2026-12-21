@@ -1,5 +1,5 @@
 """主会话回复、交办建议与受限的主动聊天。"""
-from .agent_execution import agent_budget, execute_agent
+from .agent_execution import AgentProfile, agent_budget, execute_agent
 from .network_consent import NetworkConsent
 from .work_progress import ACTIONS
 
@@ -22,6 +22,16 @@ from ..runtime.context import ContextLimit
 from ..personalization.chat_recall import select_memories
 
 logger = logging.getLogger(__name__)
+
+
+# 主动聊天只允许无工作上下文的公开网络查询；本地文件、Shell、任务和写入工具不在此能力集合中。
+PROACTIVE_CHAT_PROFILE = AgentProfile(
+    name='proactive_chat',
+    tools=('web_search', 'web_fetch'),
+    capabilities=('network.read',),
+    side_effect='controlled',
+    approval='policy_required',
+)
 
 
 class DraftMemoryRestricted(StateConflict):
@@ -67,13 +77,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id)
         previous = history[-1] if history else None
         network = None
-        if workspace_chat and not proactive_session and source == 'reply':
-            channel = (hints or {}).get('network_owner', 'local')
+        if source == 'reply' and (workspace_chat or proactive_session):
+            channel = (hints or {}).get('network_owner', 'local') if workspace_chat else 'proactive'
             network = NetworkConsent(records.store, channel, session_id or records.active_session_id(), history, model)
             if network.approved:
                 instruction += '用户只批准调用一次以下工具，逐字使用这些参数，不添加任何信息：' + json.dumps(network.approved, ensure_ascii=False)
         if proactive_session:
-            action_rule = '这里是主动消息。只能交流，不直接执行工作。'
+            action_rule = ('这里是主动聊天。只处理当前主动聊天中的普通交流，不读取、不引用、不查询任何工作区、总会话、任务、日志或 Runtime 信息。'
+                           '如需查询公开网页，可使用受控的 web_search 或 web_fetch；除此之外不要调用工具，不创建任务，不执行工作。')
         elif workspace_chat:
             action_rule = ('你正在当前工作目录中运行。普通聊天直接回答；需要查看、搜索或核对本地材料时，直接使用已授权的 read 或 bash 工具，'
                            '根据工具结果继续循环，直到能够可靠回答。不要凭空声称读过文件。只有用户明确要求创建或执行持久工作时，才调用 delegate_work；'
@@ -102,9 +113,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 control += f'本机刚展示了 {count} 份收件箱材料。若本轮指代这些材料，使用 inbox 工具，source=shown。文件正文未共享。'
         if 'memory.recall' in controls:
             control += '需要核实本机状态、历史操作或某次回复实际使用的记忆时，必须通过 client_control 请求对应记录，不能从本轮上下文推断。'
-        if hints and 'work_status' in hints:
+        if not proactive_session and hints and 'work_status' in hints:
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
-        if hints and 'work_catalog' in hints:
+        if not proactive_session and hints and 'work_catalog' in hints:
             control += ('\n本轮可用于定位工作的只读目录（仅用于选择，不代表已执行任何操作）：'
                         + json.dumps(hints['work_catalog'], ensure_ascii=False))
         memory_model = memory_model or model
@@ -252,8 +263,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     raise StateConflict('历史回复关联的个人记忆已变化，请重新发送。')
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
                     raise StateConflict('主会话使用的个人记忆已失效或变更')
-        foreground = (getattr(records, 'foreground_runtime', None)
-                      if workspace_chat and source == 'reply' and not proactive_session else None)
+        foreground_runtime = getattr(records, 'foreground_runtime', None)
+        tool_profile = (PROACTIVE_CHAT_PROFILE
+                        if proactive_session and source == 'reply' and foreground_runtime is not None else None)
+        foreground = (foreground_runtime
+                      if ((workspace_chat and source == 'reply' and not proactive_session)
+                          or (tool_profile is not None)) else None)
         attachments = tuple(ImageAttachment(item['path'], item.get('mime_type') or
                             mimetypes.guess_type(item['path'])[0] or 'image/png') for item in images)
         text = await execute_agent(
@@ -262,7 +277,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             attempt=1, model=model, stage='AgentLoop', authorize=authorize,
             on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
             delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
-            client_controls=controls,
+            client_controls=controls, profile=tool_profile,
             save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
         authorize()
         if not text.strip():
