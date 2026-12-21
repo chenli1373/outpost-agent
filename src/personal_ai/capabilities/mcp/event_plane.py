@@ -123,6 +123,10 @@ class McpEventPlane:
         ``{'events': [...], 'cursor': next_cursor}``. No task or model is
         started here; the result is always candidate events.
         """
+        with self.store.session() as db:
+            registered = db.execute('SELECT status FROM mcp_servers WHERE name=?', (server,)).fetchone()
+        if registered is None or registered['status'] != 'active':
+            raise PermissionError('MCP server is not registered or has been revoked')
         previous = self.cursor(server, account)
         result = fetch(previous)
         if inspect.isawaitable(result):
