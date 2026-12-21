@@ -115,7 +115,7 @@ class McpEventPlane:
         if not isinstance(payload, dict):
             raise ValueError('MCP webhook payload must be an object')
         return self.ingest(server=server, account=account, event_type=event_type,
-                           source_id=source_id, payload=payload, cursor=cursor,
+                           source_id=source_id, payload=payload, cursor=cursor or body.get('cursor'),
                            permission_snapshot=body.get('permission_snapshot'))
 
     def cursor(self, server, account):
