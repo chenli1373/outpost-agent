@@ -270,12 +270,16 @@ class Store:
                     id INTEGER PRIMARY KEY, server TEXT NOT NULL, account TEXT NOT NULL, event_type TEXT NOT NULL, source_id TEXT NOT NULL,
                     dedupe_key TEXT UNIQUE NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', permission_snapshot_json TEXT NOT NULL DEFAULT '{}',
                     trace_id TEXT, status TEXT NOT NULL DEFAULT 'candidate', approved_by TEXT, failure_reason TEXT,
+                    task_id INTEGER,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS mcp_event_status ON mcp_events(status, id);
             """)
             from ..observability.trace_context import initialize
             initialize(db)
+            mcp_event_columns = {row['name'] for row in db.execute('PRAGMA table_info(mcp_events)')}
+            if 'task_id' not in mcp_event_columns:
+                db.execute('ALTER TABLE mcp_events ADD COLUMN task_id INTEGER REFERENCES runtime_tasks(id)')
             decision_columns = {row['name'] for row in db.execute('PRAGMA table_info(conversation_decisions)')}
             if 'request_json' not in decision_columns:
                 db.execute('ALTER TABLE conversation_decisions ADD COLUMN request_json TEXT')

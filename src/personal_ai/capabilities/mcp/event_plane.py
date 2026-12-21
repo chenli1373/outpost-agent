@@ -122,6 +122,31 @@ class McpEventPlane:
                        (_safe_summary(approved_by) or 'user', _now(), event_id))
             return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
 
+
+    def begin_task(self, event_id: int, *, task_id: int):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()
+            if row is None:
+                raise KeyError(event_id)
+            if row['status'] != 'accepted':
+                raise ValueError('MCP 事件必须先经过审批')
+            if row['task_id'] is not None:
+                return dict(row)
+            db.execute("UPDATE mcp_events SET status='task_created',task_id=?,updated_at=? WHERE id=? AND status='accepted'",
+                       (task_id, _now(), event_id))
+            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
+
+    def mark_execution(self, event_id: int, *, status: str, reason: str | None = None):
+        if status not in {'executed', 'delivered', 'failed', 'unknown'}:
+            raise ValueError('invalid MCP event execution status')
+        with self.store.session() as db:
+            changed = db.execute("UPDATE mcp_events SET status=?,failure_reason=?,updated_at=? WHERE id=? AND status IN ('task_created','executed','unknown')",
+                                 (status, _safe_summary(reason), _now(), event_id)).rowcount
+            if not changed:
+                raise ValueError('MCP 事件当前状态不允许更新')
+            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone())
+
     def withdraw(self, event_id: int, reason: str):
         with self.store.session() as db:
             changed = db.execute("UPDATE mcp_events SET status='withdrawn',failure_reason=?,updated_at=? WHERE id=? AND status NOT IN ('executed','delivered')",

@@ -3898,6 +3898,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 case_id, status, actor=str(request.get('actor', 'reviewer')),
                 reason=str(request.get('reason', '')), evidence=request.get('evidence') or {})
 
+        @app.post('/bad-cases/{case_id}/occurrences')
+        async def add_bad_case_occurrence(case_id: int, request: dict):
+            observation_id = request.get('observation_id')
+            if not isinstance(observation_id, int) or observation_id <= 0:
+                raise HTTPException(422, '缺少 observation_id')
+            return BadCaseRegistry(store).add_occurrence(
+                case_id, observation_id, actor=str(request.get('actor', 'system')),
+                reason=str(request.get('reason', '复发')))
+
         @app.post('/bad-cases/{case_id}/regression')
         async def register_bad_case_regression(case_id: int, request: dict):
             for key in ('input_fixture', 'expected_summary'):
@@ -3939,6 +3948,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/mcp/events/{event_id}/accept')
         async def accept_mcp_event(event_id: int):
             return McpEventPlane(store).accept(event_id)
+
+        @app.post('/mcp/events/{event_id}/task', status_code=202)
+        async def create_mcp_event_task(event_id: int, request: dict):
+            prompt = request.get('prompt')
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise HTTPException(422, '必须明确提供任务内容')
+            plane = McpEventPlane(store)
+            with store.session() as db:
+                event = db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()
+            if event is None:
+                raise HTTPException(404, 'MCP 事件不存在')
+            if event['status'] != 'accepted':
+                raise HTTPException(409, 'MCP 事件尚未审批或已创建任务')
+            trace = event['trace_id']
+            try:
+                with trace_scope(trace):
+                    handle = await runtime_service.submit(
+                        prompt, goal=str(request.get('goal') or '处理已批准的 MCP 事件'), mode='background',
+                        notify_completion=bool(request.get('notify_completion', False)),
+                        admission=ExecutionAdmission.system('mcp_event'))
+                return plane.begin_task(event_id, task_id=handle.task_id) | {'session_id': handle.session_id, 'trace_id': trace}
+            except BaseException as error:
+                BadCaseIntake(store).record_observation(
+                    source='mcp_event', summary=getattr(error, 'reason', type(error).__name__),
+                    trace_id=trace, task_id=event['task_id'], category='mcp_task_creation',
+                    evidence={'event_id': event_id, 'error_type': type(error).__name__})
+                raise
 
         @app.post('/mcp/events/batch')
         async def ingest_mcp_event_batch(request: dict):

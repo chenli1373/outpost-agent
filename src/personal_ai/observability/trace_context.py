@@ -53,6 +53,7 @@ def initialize(db):
     if 'finished_at' not in columns:
         db.execute('ALTER TABLE trace_operations ADD COLUMN finished_at TEXT')
     db.executescript('''
+        DROP TRIGGER IF EXISTS trace_agent_tools;
         CREATE TRIGGER IF NOT EXISTS trace_request_done AFTER UPDATE OF status ON conversation_decisions BEGIN
             UPDATE trace_operations SET status=new.status WHERE kind='request'
               AND trace_id=(SELECT trace_id FROM traces WHERE request_id=new.request_id);
@@ -61,10 +62,12 @@ def initialize(db):
             UPDATE trace_operations SET status=CASE WHEN new.stop_reason IN ('completed','cancelled')
                 THEN new.stop_reason ELSE 'failed' END WHERE kind='dispatch' AND receipt=new.id;
         END;
-        CREATE TRIGGER IF NOT EXISTS trace_agent_tools AFTER INSERT ON agent_tool_audit BEGIN
-            INSERT INTO trace_operations(trace_id,parent_operation_id,kind,status)
-                SELECT trace_id,operation_id,'agent_tool',new.status FROM trace_operations
-                WHERE kind='dispatch' AND receipt=new.model_call_id;
+        CREATE TRIGGER trace_agent_tools AFTER INSERT ON agent_tool_audit BEGIN
+            INSERT INTO trace_operations(trace_id,parent_operation_id,kind,task_id,session_id,attempt_id,status,summary,error_category)
+                SELECT trace_id,operation_id,'agent_tool',task_id,session_id,attempt_id,new.status,
+                       new.tool,new.reason FROM trace_operations
+                WHERE kind='dispatch' AND receipt=new.model_call_id
+                ORDER BY rowid DESC LIMIT 1;
         END;
     ''')
 
@@ -89,16 +92,16 @@ def initialize_runtime(db):
                     ORDER BY p.rowid DESC LIMIT 1;
             END;
             CREATE TRIGGER IF NOT EXISTS trace_{kind}_update AFTER UPDATE OF status ON runtime_{table} BEGIN
-                UPDATE trace_operations SET status=new.status WHERE kind='{kind}' AND receipt=new.id
-                    AND task_id=new.task_id;
+                UPDATE trace_operations SET status=new.status,finished_at=CASE WHEN new.status IN ('completed','failed','cancelled','sent','unknown','ready','blocked') THEN CURRENT_TIMESTAMP ELSE finished_at END
+                    WHERE kind='{kind}' AND receipt=new.id AND task_id=new.task_id;
             END;
         ''')
     db.executescript('''
         CREATE TRIGGER IF NOT EXISTS trace_runtime_failure AFTER UPDATE OF status ON runtime_tasks
         WHEN new.status IN ('failed','blocked','context_limit','iteration_limit') AND old.status != new.status BEGIN
-            INSERT INTO bad_case_observations(trace_id,task_id,source,category,actual_summary,evidence_json,status,created_at)
+            INSERT INTO bad_case_observations(trace_id,task_id,source,category,actual_summary,evidence_json,dedupe_key,status,created_at)
             SELECT trace_id,new.id,'runtime','execution_failure','Runtime 任务未成功完成',
-                   json_object('status',new.status),'observed',CURRENT_TIMESTAMP
+                   json_object('status',new.status),'runtime:' || new.id || ':' || new.status,'observed',CURRENT_TIMESTAMP
             FROM trace_tasks WHERE task_id=new.id;
         END;
         CREATE TRIGGER IF NOT EXISTS trace_run_status AFTER UPDATE OF status ON runtime_tasks BEGIN
@@ -235,6 +238,20 @@ class BadCaseRegistry:
                       VALUES (?,?,?,?,?,?,?)''',
                    (case_id, old, new, _safe_summary(actor) or 'unknown', _safe_summary(reason) or 'unspecified',
                     json.dumps(evidence or {}, ensure_ascii=False)[:2000], _now()))
+
+    def add_occurrence(self, case_id, observation_id, *, actor='system', reason='复发'):
+        with self.store.session() as db:
+            case = db.execute('SELECT status FROM bad_cases WHERE id=?', (case_id,)).fetchone()
+            observation = db.execute('SELECT status FROM bad_case_observations WHERE id=?', (observation_id,)).fetchone()
+            if case is None or observation is None:
+                raise KeyError(case_id if case is None else observation_id)
+            db.execute('INSERT OR IGNORE INTO bad_case_occurrences(case_id,observation_id) VALUES (?,?)',
+                       (case_id, observation_id))
+            if case['status'] == 'verified':
+                now = _now()
+                db.execute("UPDATE bad_cases SET status='reopened',updated_at=? WHERE id=?", (now, case_id))
+                self._audit(db, case_id, 'verified', 'reopened', actor, reason, {'observation_id': observation_id})
+            return dict(db.execute('SELECT * FROM bad_cases WHERE id=?', (case_id,)).fetchone())
 
     def register_regression(self, case_id, *, input_fixture, expected_summary, dependency_snapshot=None, actor='reviewer'):
         with self.store.session() as db:
