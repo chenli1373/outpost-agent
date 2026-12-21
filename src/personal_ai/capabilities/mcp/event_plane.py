@@ -63,9 +63,9 @@ class McpEventPlane:
                        (_safe_summary(reason), _now(), name))
             return dict(db.execute('SELECT * FROM mcp_servers WHERE name=?', (name,)).fetchone())
 
-    def ingest(self, *, server: str, account: str, event_type: str, source_id: str,
-               payload: dict[str, Any] | None = None, trace_id: str | None = None,
-               permission_snapshot: dict[str, Any] | None = None, cursor: str | None = None) -> dict[str, Any]:
+    def _ingest_in_transaction(self, db, *, server: str, account: str, event_type: str,
+                               source_id: str, payload=None, trace_id=None,
+                               permission_snapshot=None, cursor=None):
         required = (server, account, event_type, source_id)
         if any(not isinstance(value, str) or not value.strip() for value in required):
             raise ValueError('MCP event requires server, account, type and source id')
@@ -73,35 +73,42 @@ class McpEventPlane:
         if permission_snapshot is not None and not isinstance(permission_snapshot, dict):
             raise ValueError('permission snapshot must be an object')
         key = _dedupe_key(server, account, event_type, source_id)
+        registered = db.execute("SELECT status FROM mcp_servers WHERE name=?", (server,)).fetchone()
+        if registered is None or registered['status'] != 'active':
+            raise PermissionError('MCP server is not registered or has been revoked')
+        existing = db.execute('SELECT * FROM mcp_events WHERE dedupe_key=?', (key,)).fetchone()
+        if existing is not None:
+            return dict(existing) | {'duplicate': True}
+        if trace_id is None:
+            trace_id = start(db, 'mcp_evt_' + key, 'mcp_event')
+        event_id = db.execute("""INSERT INTO mcp_events(server,account,event_type,source_id,dedupe_key,payload_json,
+                     permission_snapshot_json,trace_id,status,created_at,updated_at)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+                   (server, account, event_type, source_id, key,
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True)[:8000],
+                    json.dumps(permission_snapshot or {}, ensure_ascii=False, sort_keys=True)[:2000], trace_id,
+                    'candidate', _now(), _now())).fetchone()[0]
+        db.execute("""INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,error_category)
+                      VALUES (?,?,?,?,?,NULL)""",
+                   (trace_id, 'mcp_event', event_id, 'candidate', event_type))
+        if cursor is not None:
+            db.execute("""INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
+                          ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at""",
+                       (server, account, _safe_summary(cursor), _now()))
+        return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'duplicate': False}
+
+    def ingest(self, *, server: str, account: str, event_type: str, source_id: str,
+               payload: dict[str, Any] | None = None, trace_id: str | None = None,
+               permission_snapshot: dict[str, Any] | None = None, cursor: str | None = None) -> dict[str, Any]:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            registered = db.execute("SELECT status FROM mcp_servers WHERE name=?", (server,)).fetchone()
-            if registered is None or registered['status'] != 'active':
-                raise PermissionError('MCP server is not registered or has been revoked')
-            existing = db.execute('SELECT * FROM mcp_events WHERE dedupe_key=?', (key,)).fetchone()
-            if existing is not None:
-                return dict(existing) | {'duplicate': True}
-            if trace_id is None:
-                trace_id = start(db, 'mcp_evt_' + key, 'mcp_event')
-            event_id = db.execute('''INSERT INTO mcp_events(server,account,event_type,source_id,dedupe_key,payload_json,
-                         permission_snapshot_json,trace_id,status,created_at,updated_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
-                       (server, account, event_type, source_id, key,
-                        json.dumps(payload, ensure_ascii=False, sort_keys=True)[:8000],
-                        json.dumps(permission_snapshot or {}, ensure_ascii=False, sort_keys=True)[:2000], trace_id,
-                        'candidate', _now(), _now())).fetchone()[0]
-            db.execute('''INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,error_category)
-                          VALUES (?,?,?,?,?,NULL)''',
-                       (trace_id, 'mcp_event', event_id, 'candidate', event_type))
-            if cursor is not None:
-                db.execute('''INSERT INTO mcp_cursors(server,account,cursor,updated_at) VALUES (?,?,?,?)
-                              ON CONFLICT(server,account) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at''',
-                           (server, account, _safe_summary(cursor), _now()))
-            return dict(db.execute('SELECT * FROM mcp_events WHERE id=?', (event_id,)).fetchone()) | {'duplicate': False}
+            return self._ingest_in_transaction(db, server=server, account=account, event_type=event_type,
+                                               source_id=source_id, payload=payload, trace_id=trace_id,
+                                               permission_snapshot=permission_snapshot, cursor=cursor)
 
     def ingest_batch(self, *, server, account, events: Iterable[dict[str, Any]], cursor=None):
-        # Validate the whole envelope before writing any event. A malformed
-        # item must not leave a partially advanced batch cursor behind.
+        # Validate the complete envelope before opening the write transaction, then
+        # insert every event and the cursor atomically. No partial batch can survive.
         batch = list(events)
         for event in batch:
             if not isinstance(event, dict):
@@ -113,8 +120,11 @@ class McpEventPlane:
                 raise ValueError('MCP batch event payload must be an object')
             if event.get('permission_snapshot') is not None and not isinstance(event['permission_snapshot'], dict):
                 raise ValueError('MCP batch permission snapshot must be an object')
-        results = [self.ingest(server=server, account=account, cursor=cursor, **event) for event in batch]
-        return {'events': results, 'cursor': cursor}
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            results = [self._ingest_in_transaction(db, server=server, account=account, cursor=cursor, **event)
+                       for event in batch]
+            return {'events': results, 'cursor': cursor}
 
     async def poll_once(self, *, server: str, account: str, fetch, permission_snapshot=None):
         """Run one generic cursor poll; ``fetch`` owns only MCP read access.
