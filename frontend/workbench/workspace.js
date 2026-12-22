@@ -394,9 +394,38 @@ function navigate() {
   }
   updateDesktopChrome();
 }
+function rememberVisibleSession() {
+  if (!current) return;
+  current.draft = editor.value;
+  current.scroll = feed.scrollTop;
+  current.attachments = attachments;
+  if (area === 'daily') dailySession = current;
+  if (area === 'proactive') proactiveCurrent = current;
+  if (area === 'work') hub = current;
+}
 function createWorkSession() {
   if (busy || attachmentBusy) return;
-  if (live) { setArea('work'); switchSession(null); return; }
+  if (live) {
+    // Creating a work conversation is a local workspace action. Do not route
+    // through switchSession(null): that path intentionally keeps an already
+    // empty conversation focused, which made the new-session button appear to
+    // do nothing and left the old draft/messages on screen.
+    rememberVisibleSession();
+    const session = newThread();
+    hub = current = session;
+    area = 'work';
+    opened = '';
+    editor.value = '';
+    attachments = [];
+    $('#notice').textContent = '已新建工作对话，不会自动启动后台任务。';
+    renderAttachments();
+    navigate();
+    render();
+    feed.scrollTop = 0;
+    editor.focus();
+    saveDesktop(true);
+    return;
+  }
   const session = {id:`work-${workThreads.length + sessions.length + 1}`, title:'新工作对话', work:true, messages:[]};
   sessions.unshift(session);
   setArea('work');
