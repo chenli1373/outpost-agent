@@ -241,13 +241,11 @@ imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePic
 
 function setConnectionState(state) {
   connectionState = state;
-  const status = $('#connectionStatus');
   const retry = $('#connectionRetry');
-  status.hidden = !live;
-  status.className = `connection-status ${state}`;
-  status.textContent = {connected:'已连接', connecting:'正在连接…', offline:'暂时断开', stale:'待核对'}[state];
-  retry.hidden = state !== 'offline' && state !== 'stale';
-  retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
+  if (retry) {
+    retry.hidden = state !== 'offline' && state !== 'stale';
+    retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
+  }
   updateDesktopChrome();
 }
 
@@ -285,6 +283,7 @@ function drawer(show) {
     drawerReturnFocus = null;
   }
 }
+$('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
@@ -292,7 +291,6 @@ $('#menu').onclick = () => {
     saveDesktop();
   } else drawer(!document.body.classList.contains('drawer'));
 };
-$('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
 function navigationLabel(kind) {
   const summary = navigationSummary[kind] || (kind === 'main_conversation' ? (navigationSummary.main_conversation || {}) : {});
   if (kind === 'main_conversation') {
@@ -1135,17 +1133,14 @@ function show(name,focus=true) {
     return;
   }
   const header = element(panel,'header');
+  if (name === '工作环境') header.className = 'environment-header';
   const heading = element(header, 'div', '', 'inspector-heading');
   if (name === '工作环境') {
     const activeChat = area === 'proactive';
     const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
     icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
     element(heading,'h2',activeChat ? '聊天环境' : '沙箱');
-    const headerMeta = element(heading, 'div', '', 'environment-header-meta');
-    const sessionLabel = activeChat ? (proactiveCurrent?.title || '聊天 Session') : (current?.title || (area === 'work' ? '工作 Session' : '总会话'));
-    const [runtimeState] = runtimeDisplayState();
-    element(headerMeta, 'span', activeChat ? `${sessionLabel} · 独立上下文` : `${sessionLabel} · 当前目录`);
-    element(headerMeta, 'span', activeChat ? '工作内容已隔离' : `● ${runtimeState}`);
+
   } else element(heading,'h2',pageTitle(name));
   const close = button(header, name === '工作环境' ? `收起${area === 'proactive' ? '聊天环境' : '工作环境'}` : '关闭',()=>show(''));
   if (name === '工作环境') {

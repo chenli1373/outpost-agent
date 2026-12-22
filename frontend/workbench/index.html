@@ -68,13 +68,6 @@
     .wechat-status .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex: 0 0 auto; }
     .wechat-status .status-dot.waiting { background: var(--amber); }
     .wechat-status .status-dot.stale { background: var(--amber); }
-    .connection-status { display: inline-flex; align-items: center; gap: 7px; min-height: 30px; padding: 0 9px; border-radius: 999px; color: var(--muted); font-size: 12px; white-space: nowrap; }
-    .connection-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex: 0 0 auto; }
-    .connection-status.stale::before, .connection-status.connecting::before { background: var(--amber); }
-    .connection-status.offline { color: var(--red); background: var(--red-soft); }
-    .connection-status.offline::before { background: var(--red); }
-    .connection-status.connecting { color: var(--amber); background: var(--amber-soft); }
-    .connection-retry { color: var(--blue); }
     .icon-button, .quiet-button { min-height: 34px; padding: 0 11px; border-radius: 9px; background: transparent; color: var(--muted); }
     .icon-button:hover, .quiet-button:hover { background: var(--surface-soft); color: var(--text); }
     .theme-button { border: 1px solid var(--line); }
@@ -365,9 +358,6 @@
       .topbar-actions {gap:0}
       .brand-mark,.wide {display:none}
       .brand {gap:4px;flex-wrap:wrap}
-    .connection-status {padding:0 4px;gap:4px}
-      #connectionRetry {white-space:nowrap}
-      .topbar:has(#connectionRetry:not([hidden])) #connectionStatus {display:none}
       @media(max-width:440px){.brand #mode {display:none}}
       .quiet-button,.icon-button {padding:0 7px}
       .main-header {padding-top:12px}
@@ -505,9 +495,14 @@
     [data-desktop=true] .topbar #searchButton,
     [data-desktop=true] .topbar #theme {display:inline-flex;}
     [data-desktop=true] .topbar #menu {order:-1;}
-    [data-desktop=true] .topbar-actions {gap:4px;}
-    [data-desktop=true] .topbar .connection-status {display:inline-flex;}
-    [data-desktop=true] .topbar .connection-status[hidden] {display:none;}
+    [data-desktop=true] .topbar-actions {gap:8px;}
+    .connection-retry { color:var(--blue); }
+    .search-trigger { display:inline-flex; align-items:center; gap:8px; min-height:34px; padding:0 11px; border:1px solid var(--line); border-radius:10px; background:var(--surface-soft); color:var(--muted); transition:background .16s ease,border-color .16s ease,color .16s ease; }
+    .search-trigger:hover { background:var(--surface-solid); border-color:color-mix(in srgb, var(--blue) 30%, var(--line)); color:var(--text); }
+    .search-trigger:active { transform:translateY(1px); }
+    .search-trigger-icon { position:relative; width:13px; height:13px; border:1.5px solid currentColor; border-radius:50%; flex:0 0 13px; }
+    .search-trigger-icon::after { content:''; position:absolute; width:6px; height:1.5px; right:-5px; bottom:-2px; transform:rotate(45deg); border-radius:2px; background:currentColor; }
+    .search-trigger kbd { min-width:42px; padding:2px 5px; border:1px solid var(--line); border-radius:5px; background:var(--surface-solid); color:var(--subtle); font-size:10px; line-height:1.2; }
     [data-desktop=true] .main-header {min-height:68px}
     [data-desktop=true] .sidebar {padding-top:20px}
     [data-desktop=true] .main {min-width:0}
@@ -995,12 +990,11 @@
 [data-desktop=true] .inspector > header { flex:0 0 auto; align-items:flex-start; padding-bottom:12px; border-bottom:1px solid var(--line); }
 [data-desktop=true] .inspector > .environment-document-split { flex:1 1 auto; min-height:0; margin-top:10px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
 [data-desktop=true] .inspector > .environment-document-split .environment-pane { overflow:auto; }
-[data-desktop=true] .inspector-heading { align-items:flex-start; }
-[data-desktop=true] .inspector-heading h2 { margin-top:1px; }
+[data-desktop=true] .inspector > header.environment-header { position:relative; }
+[data-desktop=true] .environment-header .inspector-heading { flex:1 1 auto; justify-content:center; align-items:center; gap:10px; }
+[data-desktop=true] .environment-header .inspector-heading h2 { margin-top:0; }
+[data-desktop=true] .environment-header > .quiet-button { position:absolute; top:-2px; right:0; }
 [data-desktop=true] .inspector-heading h2 { flex:0 0 auto; white-space:nowrap; }
-[data-desktop=true] .environment-header-meta { display:grid; flex:1 1 auto; gap:2px; margin-left:1px; min-width:0; }
-[data-desktop=true] .environment-header-meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:11px; line-height:1.35; }
-[data-desktop=true] .environment-header-meta span:last-child { color:var(--green); }
 [data-desktop=true] .environment-card { border-top:1px solid var(--line); border-radius:0; }
 [data-desktop=true] .environment-session-card { padding-top:14px; }
 [data-desktop=true] .environment-sandbox-card { padding-bottom:14px; }
@@ -1037,9 +1031,10 @@
     <button class="quiet-button" id="menu" aria-label="工作空间导航" aria-expanded="false">☰</button>
     <div class="brand"><div class="brand-mark">O</div><strong>Outpost</strong><span id="mode"></span></div>
     <div class="topbar-actions">
-      <span id="connectionStatus" class="connection-status" role="status" hidden>正在连接…</span>
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
-      <button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
+      <button class="search-trigger" id="searchButton" type="button" aria-label="打开快速查找">
+        <span class="search-trigger-icon" aria-hidden="true"></span><span>查找</span><kbd class="wide">Ctrl K</kbd>
+      </button>
       <select class="theme-button icon-button" aria-label="外观" id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
     </div>
   </header>
