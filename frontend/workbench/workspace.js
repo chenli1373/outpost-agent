@@ -722,6 +722,35 @@ function handoffPage() {
   }
   for (const item of visible) renderHandoffCard(panel, item);
 }
+function renderWorkspaceEnvironment(parent) {
+  const activeChat = opened === '主动消息';
+  const sessionCard = element(parent, 'section', '', 'environment-card');
+  element(sessionCard, 'strong', activeChat ? '聊天环境' : '当前会话');
+  const meta = element(sessionCard, 'div', '', 'environment-meta');
+  const sessionLabel = activeChat ? '聊天 Session · 独立上下文' : `${area === 'work' ? '工作 Session' : '总会话'} · ${current?.title || '当前会话'}`;
+  const rows = activeChat ? [['上下文', '仅主动聊天历史'], ['工作内容', '已隔离'], ['持久任务', '不会在此创建']] : [['归属', sessionLabel], ['工作任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['执行状态', busy ? '正在处理' : '可以继续交流']];
+  for (const [label, value] of rows) { const row = element(meta, 'div'); element(row, 'span', label); element(row, 'span', value); }
+  if (activeChat) {
+    element(sessionCard, 'p', '主动聊天不读取工作目录、工作 Session、任务上下文或工作产物。', 'environment-empty');
+    return;
+  }
+  const workspaceCard = element(parent, 'section', '', 'environment-card');
+  element(workspaceCard, 'strong', '工作目录');
+  const workspaceMeta = element(workspaceCard, 'div', '', 'environment-meta');
+  const directoryName = live ? '由本机 Runtime 管理' : '研究项目';
+  const directoryState = busy ? '本轮使用中' : '可按需查看';
+  for (const [label, value] of [['目录', directoryName], ['状态', directoryState]]) { const row = element(workspaceMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
+  const tree = element(workspaceCard, 'div', '', 'file-tree');
+  const files = live ? [] : [['AGENTS.md', '项目规则', '已加载'], ['artifacts', '产物', '2 项'], ['knowledge', '资料', '只读'], ['uploads', '收件箱', '空']];
+  if (!files.length) {
+    element(tree, 'p', '文件列表将在 Runtime 返回真实授权范围后显示。', 'environment-empty');
+  } else {
+    for (const [name, kind, status] of files) {
+      const item = button(tree, '', () => { $('#notice').textContent = `${name} · ${kind}，当前仅支持在工作环境中查看`; }, 'quiet-button');
+      element(item, 'span', '▸', 'file-icon'); element(item, 'span', name); element(item, 'span', status, 'file-status');
+    }
+  }
+}
 function show(name,focus=true) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
@@ -739,7 +768,9 @@ function show(name,focus=true) {
   const header = element(panel,'header');
   element(header,'h2',pageTitle(name));
   const close = button(header,'关闭',()=>show(''));
-  if (name === '对话详情') {
+  if (name === '工作环境') {
+    renderWorkspaceEnvironment(panel);
+  } else if (name === '对话详情') {
     element(panel,'p',model || '模型信息待核实');
     element(panel,'p',`会话记录 ${current.messages.length} 条`);
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
@@ -779,7 +810,7 @@ function show(name,focus=true) {
   panel.scrollTop = current.positions?.[name] || 0;
   if (focus) close.focus({preventScroll:true});
 }
-$('#panelButton').onclick = ()=>show(opened ? '' : pagesForArea()[0]);
+$('#panelButton').onclick = ()=>show(opened ? '' : '工作环境');
 function openTask(task) {
   if (live && area !== 'work') { setArea('work'); if (area !== 'work') return; }
   drawer(false);
@@ -2000,6 +2031,7 @@ async function proactivePage() {
     const summaryCopy=element(summary,'span');
     element(summaryCopy,'strong',state.unread?'有一条新的主动消息':'主动消息记录');
     element(summaryCopy,'small',state.unread?'先阅读内容，再决定是否回复。':'这里保留 Agent 主动联系你的记录。');
+    button(summary, '新建聊天', () => createProactiveChat(), 'secondary');
     if (!messages.length) element(box,'p','暂无主动消息。');
     for (const message of messages) {
       const role=message.role==='assistant'?'assistant':'user';

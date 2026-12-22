@@ -520,6 +520,18 @@
     .space-caption { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .space-caption .area-detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .session-space-note { margin: 2px 12px 8px; color: var(--subtle); font-size: 11px; line-height: 1.45; }
+    .environment-card { display: grid; gap: 12px; padding: 14px 0; border-top: 1px solid var(--line); }
+    .environment-card:first-of-type { border-top: 0; padding-top: 4px; }
+    .environment-card > strong { font-size: 13px; }
+    .environment-meta { display: grid; gap: 7px; color: var(--muted); font-size: 13px; }
+    .environment-meta div { display: flex; justify-content: space-between; gap: 16px; }
+    .environment-meta span:last-child { color: var(--text); text-align: right; }
+    .file-tree { display: grid; gap: 2px; }
+    .file-tree button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 9px; border-radius: 8px; background: transparent; text-align: left; }
+    .file-tree button:hover { background: var(--surface-soft); }
+    .file-tree .file-icon { flex: 0 0 auto; }
+    .file-tree .file-status { margin-left: auto; color: var(--subtle); font-size: 11px; }
+    .environment-empty { color: var(--muted); line-height: 1.65; }
     [data-desktop=true] .desktop-meta {display:flex}
     [data-desktop=true] .desktop-meta #desktopState {color:var(--blue)}
     [data-desktop=true] .desktop-meta #desktopState[data-tone=waiting] {color:var(--amber)}
