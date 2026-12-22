@@ -422,6 +422,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
             return f'本机服务返回 HTTP {error.code}'
 
         def chat(self, data):
+            proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             if self.path == '/proactive':
