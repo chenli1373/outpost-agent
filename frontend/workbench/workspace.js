@@ -914,14 +914,20 @@ function renderWorkspaceEnvironment(parent) {
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
   const directoryHeading = element(directoryPane, 'div', '', 'file-pane-heading');
+  element(directoryHeading, 'span', '', 'file-pane-folder-icon');
   const directoryTitle = element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
-  const directoryRoot = element(directoryHeading, 'span', '当前会话范围', 'file-pane-context');
   const directoryTools = element(directoryHeading, 'div', '', 'file-pane-tools');
   const newFolder = button(directoryTools, '+', () => {
     $('#notice').textContent = '新建文件夹需要当前会话明确授权，工作台不会直接扩大或写入工作目录。';
   }, 'icon-button');
   newFolder.setAttribute('aria-label', '新建文件夹');
   newFolder.title = '新建文件夹（需会话授权）';
+  const searchFiles = button(directoryTools, '⌕', () => {
+    directorySearch.classList.toggle('is-visible');
+    if (directorySearch.classList.contains('is-visible')) directorySearch.focus();
+  }, 'icon-button');
+  searchFiles.setAttribute('aria-label', '搜索工作目录');
+  searchFiles.title = '搜索工作目录';
   const refreshFiles = button(directoryTools, '↻', () => show('工作环境', false), 'icon-button');
   refreshFiles.setAttribute('aria-label', '刷新工作目录');
   refreshFiles.title = '刷新工作目录';
@@ -929,9 +935,6 @@ function renderWorkspaceEnvironment(parent) {
   directorySearch.type = 'search';
   directorySearch.placeholder = '搜索文件和文件夹';
   directorySearch.setAttribute('aria-label', '搜索工作目录');
-  const directoryMeta = element(directoryPane, 'div', '', 'environment-meta file-pane-meta');
-  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '范围'); element(directoryRow, 'span', '正在核对…');
-  const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', live ? '正在核对…' : '离线演示');
   const tree = element(directoryPane, 'div', '', 'file-tree');
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
   documentResizer.setAttribute('role', 'separator');
@@ -945,8 +948,7 @@ function renderWorkspaceEnvironment(parent) {
   const preview = element(previewPane, 'div', '', 'file-preview');
   element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
-  directorySearch.addEventListener('input', () => tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase());
-  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow, directoryTitle, directoryRoot, directorySearch);
+  if (live) loadEnvironmentData(tree, preview, directoryTitle, directorySearch);
   else {
     directoryTitle.textContent = '当前工作目录';
     element(tree, 'p', '开发预览中不会读取本机目录。', 'environment-empty');
@@ -1038,7 +1040,8 @@ function renderEnvironmentTree(tree, root, preview, directorySearch) {
       row.style.paddingInlineStart = `${8 + depth * 14}px`;
       row.setAttribute('aria-label', `${child.name}，${environmentEntryMeta(child)}`);
       if (isDirectory) row.setAttribute('aria-expanded', String(expanded.has(child.path)));
-      element(row, 'span', isDirectory ? (expanded.has(child.path) ? '▾' : '▸') : '·', 'file-tree-caret');
+      element(row, 'span', isDirectory ? (expanded.has(child.path) ? '▾' : '▸') : '', 'file-tree-caret');
+      element(row, 'span', '', `file-tree-kind ${isDirectory ? 'folder' : 'file'}`);
       element(row, 'span', child.name, 'file-tree-name');
       element(row, 'span', environmentEntryMeta(child), 'file-status');
       if (isDirectory && (expanded.has(child.path) || query)) draw(parent, child, depth + 1);
@@ -1047,7 +1050,7 @@ function renderEnvironmentTree(tree, root, preview, directorySearch) {
   const drawTree = () => { tree.replaceChildren(); draw(tree, root, 0); if (!tree.children.length) element(tree, 'p', query ? '没有匹配的文件。' : '当前授权范围没有可展示的文件。', 'environment-empty'); };
   drawTree();
 }
-async function loadEnvironmentData(tree, preview, directoryRow, stateRow, directoryTitle, directoryRoot, directorySearch) {
+async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch) {
   tree.replaceChildren();
   element(tree, 'p', '正在核对当前 Runtime 的工作范围…', 'environment-empty');
   try {
@@ -1066,8 +1069,6 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, direct
       const message = tasks.length ? '当前任务没有返回已确认的文件范围。' : '当前没有已确认的工作目录。';
       element(tree, 'p', message, 'environment-empty');
       element(tree, 'small', '目录和文件只在 Runtime 明确返回后显示。', 'environment-empty');
-      directoryRow.lastElementChild.textContent = '未确认';
-      stateRow.lastElementChild.textContent = '等待工作范围';
       return;
     }
 
@@ -1076,10 +1077,7 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, direct
     const directory = environment.directory || '当前工作目录';
     const directoryName = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
     directoryTitle.textContent = directoryName;
-    directoryRoot.textContent = directory;
-    directoryRoot.title = directory;
-    directoryRow.lastElementChild.textContent = directory;
-    stateRow.lastElementChild.textContent = environment.directory ? '已确认授权范围' : '未确认';
+    directoryTitle.title = directory;
     const model = environmentTreeModel(environment.items || [], environment.rules || {}, directory);
     model.item = {task_id:primary.task.id};
     for (const node of model.children.values()) {
@@ -1087,14 +1085,15 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, direct
     }
     tree.dataset.selected = '';
     const render = () => renderEnvironmentTree(tree, model, preview, directorySearch);
-    directorySearch.addEventListener('input', render);
+    directorySearch.addEventListener('input', () => {
+      tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase();
+      render();
+    });
     render();
     if (environments.length > 1) element(tree, 'small', `其余 ${environments.length - 1} 个工作范围未混入当前目录。`, 'environment-empty');
   } catch {
     if (!tree.isConnected) return;
     tree.replaceChildren();
-    directoryRow.lastElementChild.textContent = '无法确认';
-    stateRow.lastElementChild.textContent = '核对失败';
     element(tree, 'p', '工作范围暂时无法核对。', 'environment-empty');
     button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }

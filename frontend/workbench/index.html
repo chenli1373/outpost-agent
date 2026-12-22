@@ -538,11 +538,15 @@
     .file-tree-entry { min-width: 0; border: 0; color: var(--text); }
     .file-tree-entry.selected { background: var(--blue-soft); color: var(--blue); }
     .file-tree-entry:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
-    .file-tree-caret { width: 12px; flex: 0 0 12px; color: var(--muted); text-align: center; }
+    .file-tree-caret { width: 12px; flex: 0 0 12px; color: var(--muted); text-align: center; font-size: 12px; }
+    .file-tree-kind { position: relative; width: 14px; height: 11px; flex: 0 0 14px; color: var(--muted); }
+    .file-tree-kind.folder { border: 1.2px solid currentColor; border-radius: 2px; margin-top: 2px; }
+    .file-tree-kind.folder::before { content: ''; position: absolute; left: 1px; top: -4px; width: 6px; height: 4px; border: 1.2px solid currentColor; border-bottom: 0; border-radius: 2px 2px 0 0; }
+    .file-tree-kind.file::before { content: '↓'; position: absolute; inset: -4px 0 0; color: var(--blue); font-size: 13px; font-weight: 700; line-height: 15px; text-align: center; }
     .file-tree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .file-tree-search { width: 100%; min-height: 30px; margin: 0 0 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); color: var(--text); font-size: 12px; }
+    .file-tree-search { display: none; width: 100%; min-height: 30px; margin: 0 0 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); color: var(--text); font-size: 12px; }
+    .file-tree-search.is-visible { display: block; }
     .file-tree-search:focus { border-color: var(--blue); outline: 2px solid color-mix(in srgb, var(--blue) 22%, transparent); }
-    .file-pane-context { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
     .environment-empty { color: var(--muted); line-height: 1.65; }
     .environment-scope { display: grid; gap: 3px; padding: 8px 0 10px; border-top: 1px solid var(--line); }
     .environment-scope:first-child { border-top: 0; padding-top: 0; }
@@ -1020,14 +1024,15 @@
 [data-desktop=true] .environment-sandbox-card { padding-bottom:14px; }
 [data-desktop=true] .environment-document-split { min-height:300px; }
 [data-desktop=true] .environment-document-split .environment-pane { overflow:hidden; }
-[data-desktop=true] .environment-document-split .file-pane-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-[data-desktop=true] .environment-document-split .file-pane-title { flex:0 0 auto; white-space:nowrap; }
+[data-desktop=true] .environment-document-split .file-pane-heading { display:flex; align-items:center; justify-content:space-between; gap:7px; min-height:26px; }
+[data-desktop=true] .environment-document-split .file-pane-folder-icon { position:relative; width:15px; height:11px; flex:0 0 15px; border:1.2px solid var(--muted); border-radius:2px; }
+[data-desktop=true] .environment-document-split .file-pane-folder-icon::before { content:''; position:absolute; left:1px; top:-4px; width:6px; height:4px; border:1.2px solid var(--muted); border-bottom:0; border-radius:2px 2px 0 0; }
+[data-desktop=true] .environment-document-split .file-pane-title { flex:1 1 auto; min-width:0; margin:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 [data-desktop=true] .environment-document-split .file-pane-heading .file-status { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 [data-desktop=true] .environment-document-split .file-pane-heading .file-pane-title { margin:0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-[data-desktop=true] .environment-document-split .file-pane-context { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-[data-desktop=true] .environment-document-split .file-tree-search { box-sizing:border-box; margin:8px 0 10px; }
+[data-desktop=true] .environment-document-split .file-tree-search { box-sizing:border-box; margin:7px 0 9px; }
 [data-desktop=true] .environment-document-split .file-tree { max-height:calc(100% - 104px); overflow:auto; padding-right:2px; }
-[data-desktop=true] .environment-document-split .file-tree-entry { min-height:30px; padding-block:5px; }
+[data-desktop=true] .environment-document-split .file-tree-entry { min-height:28px; padding-block:3px; gap:6px; }
 [data-desktop=true] .file-pane-tools { display:flex; flex:0 0 auto; gap:3px; }
 [data-desktop=true] .file-pane-tools .icon-button { min-width:26px; min-height:26px; padding:0; border:1px solid var(--line); border-radius:7px; font-size:14px; }
 [data-desktop=true] .file-tree { min-width:0; max-height:360px; overflow:auto; }
