@@ -69,7 +69,7 @@ def main(root, argv=()):
                    if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs')
     knowledge = launch_directory / 'knowledge'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    inbox.mkdir(exist_ok=True)
+    inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     service = None
     lifetime_read, lifetime_write = os.pipe()
     def interrupt(_signum, _frame):
