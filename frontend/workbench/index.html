@@ -739,8 +739,11 @@
       [data-desktop=true] .sidebar { padding-inline: 10px; }
     }
 
-    /* The host may change the window shell, but not the workbench geometry. */
-    [data-desktop=true] .workspace { grid-template-columns: 224px minmax(0, 1fr); }
+    /* The host may change the window shell, but not the workbench geometry.
+       Keep the hidden resizer and inspector as zero-width grid tracks. If this
+       collapses to two columns, closing the inspector places those grid items
+       on extra rows and scrambles the whole desktop layout. */
+    [data-desktop=true] .workspace { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 0 0; }
     [data-desktop=true] .sidebar { background: var(--surface); }
     [data-desktop=true] .main-header { padding-inline: clamp(16px, 4vw, 56px); }
     [data-desktop=true] .main-content { padding-inline: clamp(16px, 4vw, 56px); }
