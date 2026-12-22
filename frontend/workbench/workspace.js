@@ -1106,7 +1106,8 @@ function show(name,focus=true) {
   panel.hidden = !name;
   $('.workspace').classList.toggle('expanded',!!name);
   applyLayoutPreferences();
-  $('#panelButton').textContent = name ? '收起工作环境' : '工作环境';
+  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
+  $('#panelButton').textContent = name ? `收起${name === '工作环境' ? environmentLabel : '详情'}` : environmentLabel;
   $('#panelButton').setAttribute('aria-expanded',String(!!name));
   navigate();
   panel.replaceChildren();
@@ -1117,10 +1118,11 @@ function show(name,focus=true) {
   const header = element(panel,'header');
   const heading = element(header, 'div', '', 'inspector-heading');
   if (name === '工作环境') {
-    const icon = element(heading, 'span', '', 'environment-header-icon');
-    icon.setAttribute('aria-label', '沙箱工作区');
+    const activeChat = area === 'proactive';
+    const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
+    icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
   }
-  element(heading,'h2',name === '工作环境' ? '沙箱' : pageTitle(name));
+  element(heading,'h2',name === '工作环境' ? (area === 'proactive' ? '聊天环境' : '沙箱') : pageTitle(name));
   const close = button(header,'关闭',()=>show(''));
   if (name === '工作环境') {
     renderWorkspaceEnvironment(panel);
