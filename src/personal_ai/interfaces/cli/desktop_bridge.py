@@ -206,11 +206,23 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             path = (root.joinpath(*parts[1:])).resolve(strict=True)
             if path != root and root not in path.parents:
                 raise FileNotFoundError(relative)
-        if path is None or path.is_symlink() or not path.is_file() or path.name.startswith('.') or path.stat().st_size > 1024 * 1024:
+        if path is None or path.is_symlink() or not path.is_file() or path.name.startswith('.') or path.stat().st_size > 16 * 1024 * 1024:
             raise FileNotFoundError(relative)
-        content = path.read_bytes().decode('utf-8', errors='replace')
-        return {'name': path.name, 'path': '/'.join(parts),
-                'mime_type': mimetypes.guess_type(path.name)[0] or 'text/plain', 'content': content}
+        raw = path.read_bytes()
+        mime_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        if mime_type == 'application/pdf' or path.suffix.casefold() == '.pdf':
+            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': 'application/pdf',
+                    'preview_type': 'pdf', 'content_base64': base64.b64encode(raw).decode('ascii')}
+        if mime_type.startswith('image/'):
+            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
+                    'preview_type': 'image', 'content_base64': base64.b64encode(raw).decode('ascii')}
+        try:
+            content = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
+                    'preview_type': 'binary', 'size': len(raw)}
+        return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
+                'preview_type': 'text', 'content': content}
 
     def environment_scope(task_id, relative=''):
         """Return only files covered by the task's persisted read grant.
