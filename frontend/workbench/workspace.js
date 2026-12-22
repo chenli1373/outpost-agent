@@ -92,6 +92,7 @@ let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
 let wechatState = null;
+let wechatSessionSnapshot = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = 'daily';
@@ -122,9 +123,19 @@ function updateDesktopChrome() {
   const state = $('#desktopState');
   const next = $('#desktopNext');
   if (!space || !state) return;
-  space.textContent = area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话');
+  const sessionName = session => {
+    const title = session?.messages?.find(message => message.role === 'user')?.content || session?.title;
+    return title ? String(title).replace(/\s+/g, ' ').trim().slice(0, 28) : '';
+  };
+  const currentName = area === 'work' ? (sessionName(current) || '新工作对话')
+    : area === 'proactive' ? (sessionName(proactiveCurrent) || '主动聊天') : '总会话';
+  space.textContent = area === 'work' ? `工作 · ${currentName}` : currentName;
   const binding = $('#desktopBinding');
-  if (binding) binding.textContent = area === 'proactive' ? '独立上下文' : '';
+  if (binding) {
+    if (area === 'proactive') binding.textContent = '独立上下文';
+    else if (wechatState?.bound) binding.textContent = `微信绑定 · ${wechatSessionSnapshot?.current_title || '当前会话待核对'}`;
+    else binding.textContent = '';
+  }
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -1916,6 +1927,7 @@ if (live) {
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
+  setInterval(loadWechatSessionSnapshot, 12000);
   setInterval(pollConversation, 1500);
   setInterval(pollProactiveSession, 1500);
 }
@@ -2128,11 +2140,20 @@ async function startWechatBinding(box) {
     wechatBinding = null; box.replaceChildren(); stateCard(box, '无法生成绑定二维码', error.message || '微信连接暂时不可用。', '重新尝试', () => startWechatBinding(box), 'error');
   }
 }
+async function loadWechatSessionSnapshot() {
+  if (!live || !wechatState?.bound) { wechatSessionSnapshot = null; updateDesktopChrome(); return null; }
+  try {
+    wechatSessionSnapshot = await wechatRequest('/integrations/wechat/sessions');
+  } catch { wechatSessionSnapshot = null; }
+  updateDesktopChrome();
+  return wechatSessionSnapshot;
+}
 async function loadWechatState() {
   try { wechatState = await wechatRequest('/integrations/wechat'); }
   catch { wechatState = null; }
   const button = $('#wechatButton');
   if (button) { button.classList.toggle('connected', !!wechatState?.bound); button.classList.toggle('unbound', wechatState && !wechatState.bound); button.textContent = wechatState?.bound ? '微信已连接' : '微信'; }
+  await loadWechatSessionSnapshot();
   if (live) navigate();
   return wechatState;
 }
@@ -2157,12 +2178,18 @@ async function wechatPage() {
         catch (error) { $('#notice').textContent = error.message; }
       }, 'secondary');
     }
-    const sessions = await wechatRequest('/integrations/wechat/sessions');
+    const sessions = await loadWechatSessionSnapshot() || await wechatRequest('/integrations/wechat/sessions');
     const sessionCard = element(box, 'section', '', 'detail-card');
     element(sessionCard, 'strong', '微信可用会话');
     const rows = Array.isArray(sessions) ? sessions : (sessions.items || sessions.sessions || []);
+    const currentSelection = Array.isArray(sessions) ? null : sessions.current_selection;
     if (!rows.length) element(sessionCard, 'p', '还没有共享会话。');
-    for (const row of rows) element(sessionCard, 'p', `${row.title || row.name || `会话 #${row.id || row.session_id}`} · ${row.shared === false ? '未共享' : '可用'}`);
+    for (const row of rows) {
+      const title = row.title || row.name || `会话 #${row.id || row.session_id}`;
+      const current = currentSelection && row.selection === currentSelection;
+      element(sessionCard, 'p', `${title} · ${current ? '当前绑定' : row.shared === false ? '未共享' : '可用'}`);
+    }
+    if (currentSelection) element(sessionCard, 'small', `微信当前绑定：${sessions.current_title || '会话待核对'}`, 'environment-empty');
     if (state?.bound) button(sessionCard, '共享主会话', async () => { try { await wechatRequest('/integrations/wechat/sessions/main', 'POST'); $('#notice').textContent='主会话已共享。'; wechatPage(); } catch(error) { $('#notice').textContent=error.message; } }, 'secondary');
     const files = await wechatRequest('/integrations/wechat/files');
     const fileRows = Array.isArray(files) ? files : (files.items || files.requests || []);
