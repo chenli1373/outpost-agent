@@ -709,7 +709,14 @@
     [data-desktop=true] .session-history::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
     [data-desktop=true] .session-history .session-group { min-height: 0; }
     [data-desktop=true] .session-history .session-group + .session-group { margin-top: 6px; }
-    [data-desktop=true] .session-history .session-group-label { position: sticky; top: 0; z-index: 1; margin: 0; padding: 3px 10px 4px; background: var(--surface-solid); }
+    [data-desktop=true] .session-history .session-group-label { position: sticky; top: 0; z-index: 1; margin: 0; padding: 2px 8px 3px; background: var(--surface-solid); font-size:10px; line-height:1.2; }
+    [data-desktop=true] .session-history .project-row { min-height:34px; padding:5px 8px; border-radius:7px; }
+    [data-desktop=true] .session-history .project-row-title { gap:5px; line-height:1.25; }
+    [data-desktop=true] .session-history .project-row-title strong { font-size:11px; font-weight:520; }
+    [data-desktop=true] .session-history .project-row-title time { font-size:9px; }
+    [data-desktop=true] .session-history .project-row-meta { margin-top:1px; gap:4px; font-size:9px; line-height:1.2; }
+    [data-desktop=true] .session-history .session-status { font-size:9px; }
+    [data-desktop=true] .session-history .project-row-meta > span:first-child { color:var(--subtle); }
     [data-desktop=true] .session-space-note { margin: 3px 10px 4px; font-size: 11px; color: var(--subtle); }
     [data-desktop=true] .nav-section.nav-tools .side-item { min-height:40px; display:grid; grid-template-columns:20px minmax(0,1fr); align-items:center; column-gap:10px; padding-block:7px; }
     [data-desktop=true] .nav-section.nav-tools .side-item::before { content:attr(data-tool-icon); width:20px; height:20px; display:grid; place-items:center; color:var(--muted); font-size:15px; line-height:1; grid-row:1 / span 2; }
