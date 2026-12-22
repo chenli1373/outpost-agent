@@ -672,8 +672,14 @@
     /* Information architecture pass: the desktop sidebar is a calm, grouped
        navigation surface. History scrolls inside its own region instead of
        pushing product actions below the fold. */
-    [data-desktop=true] .workspace { grid-template-columns: 252px minmax(0, 1fr); }
-    [data-desktop=true] .workspace.expanded { grid-template-columns: 252px minmax(0, 1fr) 348px; }
+    [data-desktop=true] .workspace { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 0 0; }
+    [data-desktop=true] .workspace.expanded { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 6px var(--inspector-width, 348px); }
+    [data-desktop=true] .pane-resizer { display: block; position: relative; z-index: 2; cursor: col-resize; touch-action: none; }
+    [data-desktop=true] .pane-resizer::after { content: ''; position: absolute; inset: 0 2px; background: transparent; transition: background .16s ease; }
+    [data-desktop=true] .pane-resizer:hover::after,
+    [data-desktop=true] .pane-resizer:focus-visible::after,
+    [data-desktop=true] .pane-resizer.is-dragging::after { background: var(--blue); opacity: .45; }
+    [data-desktop=true] .workspace:not(.expanded) #inspectorResizer { visibility: hidden; pointer-events: none; }
     [data-desktop=true] .sidebar { padding: 18px 12px 16px; overflow: hidden; }
     [data-desktop=true] .sidebar nav { min-height: 0; display: flex; flex-direction: column; gap: 0; }
     [data-desktop=true] .nav-section { min-height: 0; margin-top: 14px; gap: 2px; }
@@ -716,6 +722,18 @@
     [data-desktop=true] .environment-scope summary .file-status { margin-left: auto; flex: 0 0 auto; }
     [data-desktop=true] .environment-scope > .quiet-button { width: calc(100% - 10px); margin: 0 5px; }
     [data-desktop=true] .file-preview-content { max-height: 300px; }
+    [data-desktop=true] .environment-document-split { display: grid; grid-template-columns: minmax(145px, var(--document-pane-width, 40%)) 6px minmax(0, 1fr); min-width: 0; align-items: start; }
+    [data-desktop=true] .environment-document-split > .file-tree,
+    [data-desktop=true] .environment-document-split > .file-preview { min-width: 0; }
+    [data-desktop=true] .environment-document-split > .file-preview { margin-top: 0; padding-top: 0; border-top: 0; }
+    [data-desktop=true] .inner-pane-resizer { position: relative; min-height: 220px; cursor: col-resize; touch-action: none; }
+    [data-desktop=true] .inner-pane-resizer::after { content: ''; position: absolute; inset: 0 2px; background: transparent; transition: background .16s ease; }
+    [data-desktop=true] .inner-pane-resizer:hover::after,
+    [data-desktop=true] .inner-pane-resizer:focus-visible::after,
+    [data-desktop=true] .inner-pane-resizer.is-dragging::after { background: var(--blue); opacity: .45; }
+    [data-desktop=true] .inspector-heading { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    [data-desktop=true] .environment-header-icon { position: relative; width: 20px; height: 20px; flex: 0 0 20px; border: 1.5px solid currentColor; border-radius: 5px; color: var(--blue); }
+    [data-desktop=true] .environment-header-icon::after { content: ''; position: absolute; width: 7px; height: 7px; right: -3px; bottom: -3px; border: 1.5px solid currentColor; border-radius: 3px; background: var(--surface-solid); }
     @media (max-width: 1200px) and (min-width: 1021px) {
       [data-desktop=true] .workspace.expanded { grid-template-columns: 236px minmax(0, 1fr) 316px; }
       [data-desktop=true] .sidebar { padding-inline: 10px; }
@@ -729,7 +747,9 @@
     [data-desktop=true] .conversation,
     [data-desktop=true] .composer { width: min(760px, calc(100% - 32px)); }
     @media (max-width: 1020px) {
-      [data-desktop=true] .workspace { grid-template-columns: minmax(0, 1fr); }
+      [data-desktop=true] .workspace,
+      [data-desktop=true] .workspace.expanded { grid-template-columns: minmax(0, 1fr); }
+      [data-desktop=true] .pane-resizer { display: none; }
       [data-desktop=true] .sidebar { display: none; }
       [data-desktop=true] body.drawer .sidebar { display: flex; position: absolute; inset: 0 auto 0 0; width: min(290px, 100%); z-index: 5; box-shadow: var(--shadow); }
     }
@@ -876,6 +896,7 @@
       <div class="desktop-brand" aria-label="Outpost 个人工作台"><span class="desktop-brand-mark">O</span><span class="desktop-brand-copy"><strong>Outpost</strong><small>个人工作台</small></span></div>
       <nav></nav>
     </aside>
+    <div id="sidebarResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整导航栏宽度" tabindex="0"></div>
     <main id="mainContent" class="main">
       <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">总会话</span><span id="desktopBinding" class="desktop-meta-binding"></span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
       <div class="main-content"><div class="conversation"></div></div>
@@ -889,6 +910,7 @@
         <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
+    <div id="inspectorResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作环境宽度" tabindex="0"></div>
     <aside class="inspector" id="details" aria-label="工作环境" hidden></aside>
   </div>
 </div>

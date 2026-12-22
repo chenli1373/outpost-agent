@@ -13,6 +13,12 @@ const thread = $('.conversation');
 const mainConversationLabel = '主会话';
 const workProgressLabel = '工作进展';
 const panel = $('#details');
+const workspace = $('.workspace');
+const sidebarResizer = $('#sidebarResizer');
+const inspectorResizer = $('#inspectorResizer');
+const layoutPreferenceKey = 'outpost.workbench.layout.v2';
+let layoutPreferences = {sidebar:252, inspector:348, documents:40};
+try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
 const dialog = $('dialog');
 const search = $('dialog input');
 const system = matchMedia('(prefers-color-scheme: dark)');
@@ -852,8 +858,15 @@ function renderWorkspaceEnvironment(parent) {
 
   const documentCard = element(parent, 'section', '', 'environment-card');
   element(documentCard, 'strong', '文档导览');
-  const tree = element(documentCard, 'div', '', 'file-tree');
-  const preview = element(documentCard, 'div', '', 'file-preview');
+  const documentSplit = element(documentCard, 'div', '', 'environment-document-split');
+  const tree = element(documentSplit, 'div', '', 'file-tree');
+  const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
+  documentResizer.setAttribute('role', 'separator');
+  documentResizer.setAttribute('aria-orientation', 'vertical');
+  documentResizer.setAttribute('aria-label', '调整工作目录和文档预览宽度');
+  documentResizer.tabIndex = 0;
+  const preview = element(documentSplit, 'div', '', 'file-preview');
+  bindResizer(documentResizer, 'documents');
   if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
   else {
     element(tree, 'small', '演示数据 · 未连接 Runtime', 'environment-empty');
@@ -929,12 +942,88 @@ async function previewEnvironmentFile(taskId, path, name, preview) {
   }
 }
 
+function saveLayoutPreferences() {
+  try { localStorage.setItem(layoutPreferenceKey, JSON.stringify(layoutPreferences)); } catch {}
+}
+function clampLayout(value, min, max) { return Math.max(min, Math.min(max, value)); }
+function applyLayoutPreferences() {
+  if (!workspace) return;
+  workspace.style.setProperty('--sidebar-width', `${layoutPreferences.sidebar}px`);
+  workspace.style.setProperty('--inspector-width', `${layoutPreferences.inspector}px`);
+  document.querySelectorAll('.environment-document-split').forEach(split => {
+    split.style.setProperty('--document-pane-width', `${layoutPreferences.documents}%`);
+  });
+  if (sidebarResizer) sidebarResizer.setAttribute('aria-valuenow', String(Math.round(layoutPreferences.sidebar)));
+  if (inspectorResizer) inspectorResizer.setAttribute('aria-valuenow', String(Math.round(layoutPreferences.inspector)));
+}
+function resetLayout(kind) {
+  if (kind === 'sidebar') layoutPreferences.sidebar = 252;
+  else if (kind === 'inspector') layoutPreferences.inspector = 348;
+  else layoutPreferences.documents = 40;
+  applyLayoutPreferences();
+  saveLayoutPreferences();
+}
+function bindResizer(node, kind) {
+  if (!node || node.dataset.bound === 'true') return;
+  node.dataset.bound = 'true';
+  const adjust = (clientX, rect) => {
+    if (kind === 'sidebar') {
+      const max = Math.min(380, Math.max(260, rect.width * .34));
+      layoutPreferences.sidebar = clampLayout(clientX - rect.left, 220, max);
+    } else if (kind === 'inspector') {
+      const max = Math.min(720, Math.max(440, rect.width * .44));
+      layoutPreferences.inspector = clampLayout(rect.right - clientX, 380, max);
+    } else {
+      const split = node.closest('.environment-document-split');
+      if (!split) return;
+      const width = split.getBoundingClientRect().width;
+      layoutPreferences.documents = clampLayout(((clientX - split.getBoundingClientRect().left) / width) * 100, 28, 62);
+    }
+    applyLayoutPreferences();
+  };
+  const start = event => {
+    event.preventDefault();
+    node.classList.add('is-dragging');
+    const rect = (kind === 'documents' ? node.closest('.environment-document-split') : workspace).getBoundingClientRect();
+    const move = next => adjust(next.clientX, rect);
+    const end = () => {
+      node.classList.remove('is-dragging');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      saveLayoutPreferences();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end, {once:true});
+    window.addEventListener('pointercancel', end, {once:true});
+  };
+  node.addEventListener('pointerdown', start);
+  node.addEventListener('dblclick', () => resetLayout(kind));
+  node.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); resetLayout(kind); return; }
+    const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    if (!direction) return;
+    event.preventDefault();
+    if (kind === 'sidebar') layoutPreferences.sidebar += direction * 16;
+    else if (kind === 'inspector') layoutPreferences.inspector -= direction * 16;
+    else layoutPreferences.documents += direction * 3;
+    applyLayoutPreferences(); saveLayoutPreferences();
+  });
+}
+function bindPaneResizers() {
+  bindResizer(sidebarResizer, 'sidebar');
+  bindResizer(inspectorResizer, 'inspector');
+  document.querySelectorAll('.inner-pane-resizer').forEach(node => bindResizer(node, 'documents'));
+  applyLayoutPreferences();
+}
+
 function show(name,focus=true) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   opened = name;
   panel.hidden = !name;
   $('.workspace').classList.toggle('expanded',!!name);
+  applyLayoutPreferences();
   $('#panelButton').textContent = name ? '收起工作环境' : '工作环境';
   $('#panelButton').setAttribute('aria-expanded',String(!!name));
   navigate();
@@ -944,7 +1033,12 @@ function show(name,focus=true) {
     return;
   }
   const header = element(panel,'header');
-  element(header,'h2',pageTitle(name));
+  const heading = element(header, 'div', '', 'inspector-heading');
+  if (name === '工作环境') {
+    const icon = element(heading, 'span', '', 'environment-header-icon');
+    icon.setAttribute('aria-label', '沙箱工作区');
+  }
+  element(heading,'h2',name === '工作环境' ? '沙箱' : pageTitle(name));
   const close = button(header,'关闭',()=>show(''));
   if (name === '工作环境') {
     renderWorkspaceEnvironment(panel);
@@ -1440,6 +1534,7 @@ $('#sendButton').onclick = send;
 layout('c');
 setConnectionState(connectionState);
 render();
+bindPaneResizers();
 if (desktop) show('工作环境', false);
 
 const states = {running:'正在处理',completed:'已完成',awaiting_user:'等待确认',pending:'排队中',scheduled:'等待开始',
