@@ -2407,7 +2407,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/integrations/wechat/sessions')
     async def list_wechat_sessions():
-        return {'message': require_clawbot().connector.local_session_control()}
+        connector = require_clawbot().connector
+        snapshot = connector.local_session_snapshot()
+        return snapshot | {'message': connector._session_list(snapshot['sessions'], snapshot['current_selection'])}
 
     @app.post('/integrations/wechat/sessions/main')
     async def select_wechat_main_session():
