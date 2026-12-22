@@ -198,7 +198,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
             elif self.path == '/settings':
                 self.chat(None)
-            elif self.path == '/proactive':
+            elif self.path in ('/proactive', '/proactive-sessions') or re.fullmatch(r'/proactive-session/[1-9][0-9]*', self.path):
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
@@ -231,13 +231,14 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
-                       '/settings/action', '/proactive-read', '/proactive-send', '/artifact-action',
+                       '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
+            proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
-            if ((self.path not in allowed and not handoff_match and not start and not wechat_match)
+            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
@@ -413,6 +414,19 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                         for m in messages if m.get('role') in ('user', 'assistant')] }).encode())
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
+            if self.path == '/proactive-sessions':
+                try:
+                    result = call('/proactive-chat/sessions')
+                    current = call('/proactive-chat/session')
+                    return self.reply(json.dumps({**result, 'current_session_id': current.get('id')}).encode())
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+            history_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)', self.path)
+            if history_match:
+                try:
+                    return self.reply(json.dumps(call(f'/proactive-chat/session/{history_match.group(1)}')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
             if self.path == '/settings':
                 try:
                     result = call('/proactive-chat')
@@ -461,6 +475,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode())
+            if self.path == '/proactive-create':
+                try:
+                    return self.reply(json.dumps(call('/proactive-chat/sessions', 'POST', {})).encode(), status=201)
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
+            if proactive_send_match:
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    result = call(f'/proactive-chat/session/{proactive_send_match.group(1)}', 'POST', {'prompt': body['prompt']})
+                    return self.reply(json.dumps(result).encode(), status=202)
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=409)
             if self.path == '/proactive-send':
                 try:
                     body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
