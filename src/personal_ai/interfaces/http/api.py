@@ -3128,6 +3128,99 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             runtime_service.forget_project_reads(task_id)
             return {'paths': []}
 
+        def project_read_file(task_id: int, relative_path: str):
+            runtime_service.runtime.task(task_id)
+            bound = runtime_service.runtime.project_directory(task_id)
+            if bound is None:
+                raise HTTPException(404, '任务没有绑定项目目录')
+            root = Path(bound).resolve(strict=True)
+            relative = Path(relative_path)
+            if (not relative_path or relative.is_absolute() or '..' in relative.parts
+                    or str(relative) != relative_path):
+                raise HTTPException(400, '文件路径必须是项目内的相对路径')
+            try:
+                target = (root / relative).resolve(strict=True)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise HTTPException(404, '文件不存在或无法读取') from error
+            if not target.is_file() or not target.is_relative_to(root):
+                raise HTTPException(404, '文件不存在或无法读取')
+            allowed = []
+            for value in runtime_service.runtime.project_read_roots(task_id):
+                try:
+                    allowed.append(Path(value).resolve(strict=True))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+            if not any(target == item or target.is_relative_to(item) and item.is_dir() for item in allowed):
+                raise HTTPException(403, '文件不在当前任务的已授权读取范围内')
+            try:
+                size = target.stat().st_size
+                if size > 256 * 1024:
+                    raise HTTPException(413, '文件超过预览大小限制')
+                content = target.read_bytes().decode('utf-8')
+            except UnicodeDecodeError as error:
+                raise HTTPException(415, '当前文件不是可预览的文本格式') from error
+            except OSError as error:
+                raise HTTPException(404, '文件读取失败') from error
+            return {'path': str(target.relative_to(root)), 'name': target.name, 'content': content,
+                    'read_only': True, 'source': 'project_read_scope'}
+
+        @app.get('/runtime/tasks/{task_id}/project-files')
+        def list_project_files(task_id: int):
+            runtime_service.runtime.task(task_id)
+            bound = runtime_service.runtime.project_directory(task_id)
+            if bound is None:
+                return {'directory': None, 'rules': {'present': False, 'loaded': False}, 'items': []}
+            root = Path(bound).resolve(strict=True)
+            roots = []
+            for value in runtime_service.runtime.project_read_roots(task_id):
+                try:
+                    candidate = Path(value).resolve(strict=True)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if candidate == root or candidate.is_relative_to(root):
+                    roots.append(candidate)
+            items = []
+            seen = set()
+            for candidate in roots:
+                relative = str(candidate.relative_to(root)) if candidate != root else ''
+                if candidate.is_file():
+                    if relative and relative not in seen:
+                        items.append({'path': relative, 'name': candidate.name, 'kind': 'file', 'read_only': True})
+                        seen.add(relative)
+                    continue
+                try:
+                    children = sorted(candidate.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))[:200]
+                except OSError:
+                    continue
+                for child in children:
+                    if child.name.startswith('.') or child.is_symlink():
+                        continue
+                    child_relative = str(child.relative_to(root))
+                    if child_relative in seen:
+                        continue
+                    try:
+                        is_file = child.is_file()
+                        is_dir = child.is_dir()
+                    except OSError:
+                        continue
+                    if not (is_file or is_dir):
+                        continue
+                    items.append({'path': child_relative, 'name': child.name,
+                                  'kind': 'file' if is_file else 'directory', 'read_only': True})
+                    seen.add(child_relative)
+            loaded = False
+            try:
+                loaded = bool(runtime_service.runtime.project_rules(task_id))
+            except (KeyError, OSError, ValueError):
+                pass
+            rules = root / 'AGENTS.md'
+            return {'directory': root.name, 'rules': {'present': rules.is_file(), 'loaded': loaded},
+                    'items': items[:200]}
+
+        @app.get('/runtime/tasks/{task_id}/project-file')
+        def read_project_file(task_id: int, path: str):
+            return project_read_file(task_id, path)
+
         def require_calendar():
             if calendar_tasks is None:
                 raise StateConflict('当前运行服务未启用本地定时调度')

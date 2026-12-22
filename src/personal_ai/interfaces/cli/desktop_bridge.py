@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import re
 from secrets import token_urlsafe, compare_digest
 from urllib.request import build_opener, ProxyHandler, Request
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 import mimetypes
 from urllib.error import HTTPError
 from threading import Lock
@@ -170,6 +170,26 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                 return self.send_error(403)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            environment_match = re.fullmatch(r'/environment/([1-9][0-9]*)', self.path)
+            if environment_match:
+                try:
+                    result = call(f'/runtime/tasks/{environment_match.group(1)}/project-files')
+                    return self.reply(json.dumps(result).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+            environment_file = urlsplit(self.path)
+            file_match = re.fullmatch(r'/environment-file/([1-9][0-9]*)', environment_file.path)
+            if file_match:
+                values = parse_qs(environment_file.query).get('path', [])
+                if len(values) != 1 or not values[0]:
+                    return self.send_error(400)
+                try:
+                    result = call(f'/runtime/tasks/{file_match.group(1)}/project-file?path={quote(values[0], safe="")}')
+                    return self.reply(json.dumps(result).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': f'HTTP {error.code}'}).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
             if self.path.startswith('/artifact-file/'):
                 if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                     return self.send_error(403)
