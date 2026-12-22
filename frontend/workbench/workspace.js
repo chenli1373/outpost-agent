@@ -80,8 +80,12 @@ const sessions = live ? [{id:0,title:'主会话', work:false, messages:[]}] : [
   {title:'主会话', work:false, messages:[]}
 ];
 const workThreads = [];
+function touchSession(session) {
+  if (session) session.updated_at = new Date().toISOString();
+}
 function newThread() {
-  const thread = {id:`work-${workThreads.length+1}`, title:workProgressLabel, work:true, messages:[]};
+  const now = new Date().toISOString();
+  const thread = {id:`work-${workThreads.length+1}`, title:workProgressLabel, work:true, created_at:now, updated_at:now, messages:[]};
   workThreads.unshift(thread);
   return thread;
 }
@@ -370,6 +374,14 @@ function sessionTime(session) {
   if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
   return date.toLocaleDateString('zh-CN', {month:'numeric', day:'numeric'});
 }
+function sessionStatus(session, active=false) {
+  if (session.needs_attention || session.pending_approval || session.awaiting_user) return '待处理';
+  const unread = Number(session.unread_count || 0);
+  if (session.unread === true || unread > 0) return unread > 0 ? `${unread} 条新消息` : '有新消息';
+  if (active && busy) return '处理中';
+  if (active) return '当前';
+  return '';
+}
 function sessionRow(parent, session, label, action, active=false, detail='', status='') {
   const item = button(parent, '', action, 'project-row');
   item.classList.toggle('active', active);
@@ -415,8 +427,8 @@ function navigate() {
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
   renderSessionGroups(work, workSessions, (parent, session) => {
     const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
-    const status = session === current && busy ? '处理中' : (session === current ? '当前' : '');
-    sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session', status);
+    const active = area === 'work' && session === current;
+    sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作 Session', sessionStatus(session, active));
   });
   const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
   createWork.disabled = busy || attachmentBusy > 0;
@@ -431,8 +443,8 @@ function navigate() {
   element(proactive, 'span', proactiveUnread ? '有新消息' : '不读取工作上下文', 'area-detail');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
   renderSessionGroups(chat, proactiveSessions, (parent, session) => {
-    const status = area === 'proactive' && session.id === proactiveCurrent?.id ? '当前' : '';
-    sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), area === 'proactive' && session.id === proactiveCurrent?.id, '独立聊天 Session', status);
+    const active = area === 'proactive' && session.id === proactiveCurrent?.id;
+    sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), active, '独立聊天 Session', sessionStatus(session, active));
   });
   const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
   createChat.disabled = busy;
@@ -1538,6 +1550,7 @@ async function submitMaterialTask(text, sentImages) {
     editor.value = '';
     current.messages.push({role:'user', content:text});
     current.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
+    touchSession(current);
     $('#notice').textContent = '已交给后台，可以继续聊天。';
     await pollActivity();
     show('工作总览', false);
