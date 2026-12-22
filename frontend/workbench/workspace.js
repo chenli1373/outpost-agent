@@ -421,15 +421,14 @@ function navigate() {
   const nav = $('nav');
   nav.replaceChildren();
 
-  const directory = navSection(nav, '当前目录');
-  const total = button(directory, '', () => { setArea('daily'); }, 'area-item');
+  const work = navSection(nav, '工作对话', '当前目录');
+  const total = button(work, '', () => { setArea('daily'); }, 'area-item');
   const totalActive = area === 'daily';
   total.classList.toggle('active', totalActive);
   total.setAttribute('aria-current', String(totalActive));
   element(total, 'strong', '总会话');
   element(total, 'span', '工作指令与进度', 'area-detail');
 
-  const work = navSection(nav, '工作对话', '当前目录');
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
   renderSessionGroups(work, workSessions, (parent, session) => {
     const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
