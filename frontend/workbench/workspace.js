@@ -792,11 +792,13 @@ function renderWorkspaceEnvironment(parent) {
   const workspaceCard = element(parent, 'section', '', 'environment-card');
   element(workspaceCard, 'strong', '工作目录');
   const workspaceMeta = element(workspaceCard, 'div', '', 'environment-meta');
-  const directoryName = live ? '由本机 Runtime 管理' : '研究项目';
+  const directoryName = live ? '等待 Runtime 核对' : '研究项目';
   const directoryState = busy ? '本轮使用中' : '可按需查看';
-  for (const [label, value] of [['目录', directoryName], ['状态', directoryState]]) { const row = element(workspaceMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
+  const directoryRow = element(workspaceMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', directoryName);
+  const stateRow = element(workspaceMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', directoryState);
   const tree = element(workspaceCard, 'div', '', 'file-tree');
-  if (live) loadEnvironmentData(tree);
+  const preview = element(workspaceCard, 'div', '', 'file-preview');
+  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
   else {
     const files = [['AGENTS.md', '项目规则', '已加载'], ['artifacts', '产物', '2 项'], ['knowledge', '资料', '只读'], ['uploads', '收件箱', '空']];
     for (const [name, kind, status] of files) {
@@ -805,26 +807,40 @@ function renderWorkspaceEnvironment(parent) {
     }
   }
 }
-async function loadEnvironmentData(tree) {
+async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
   tree.replaceChildren();
   element(tree, 'p', '正在核对当前 Runtime 的工作状态…', 'environment-empty');
   try {
     const data = await readActivity('');
     if (!tree.isConnected) return;
-    tree.replaceChildren();
     const tasks = (data.tasks || []).slice(0, 5);
-    if (!tasks.length) {
-      element(tree, 'p', '当前没有已确认的后台任务或产物。', 'environment-empty');
-      element(tree, 'small', '目录和规则只在 Runtime 返回真实授权范围后显示。', 'environment-empty');
+    const environments = (await Promise.all(tasks.map(async task => {
+      try {
+        const response = await fetch(`/environment/${task.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+        if (!response.ok) return null;
+        return {task, data:await response.json()};
+      } catch { return null; }
+    }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
+    tree.replaceChildren();
+    if (!environments.length) {
+      element(tree, 'p', tasks.length ? '当前任务没有返回可展示的授权文件范围。' : '当前没有已确认的后台任务或产物。', 'environment-empty');
+      element(tree, 'small', '只显示 Runtime 已确认的读取范围，不会自行扫描目录。', 'environment-empty');
       return;
     }
-    for (const task of tasks) {
-      const status = task.needs_attention ? '待处理' : ({running:'运行中',completed:'已完成',failed:'失败',paused:'已暂停',cancelled:'已取消'}[task.status] || '状态待核对');
-      const item = button(tree, '', () => openTask(task), 'quiet-button environment-task');
-      element(item, 'span', '▸', 'file-icon');
-      const copy = element(item, 'span');
-      element(copy, 'strong', task.title || `任务 ${task.id}`);
-      element(copy, 'small', `${status}${task.has_artifacts ? ' · 有产物' : ' · 暂无产物'}`, 'file-status');
+    for (const {task, data:environment} of environments) {
+      const group = element(tree, 'section', '', 'environment-scope');
+      element(group, 'strong', task.title || `任务 ${task.id}`);
+      if (environment.directory) {
+        directoryRow.lastElementChild.textContent = environment.directory;
+        stateRow.lastElementChild.textContent = '已返回授权范围';
+      }
+      const rules = environment.rules || {};
+      const rule = button(group, '', () => { $('#notice').textContent = rules.loaded ? 'AGENTS.md 已加载到该任务上下文。' : rules.present ? 'AGENTS.md 存在，但尚未确认已加载。' : '当前项目没有 AGENTS.md。'; }, 'quiet-button');
+      element(rule, 'span', '▸', 'file-icon'); element(rule, 'span', 'AGENTS.md'); element(rule, 'span', rules.loaded ? '项目规则 · 已加载' : rules.present ? '项目规则 · 未加载' : '项目规则 · 不存在', 'file-status');
+      for (const item of environment.items || []) {
+        const entry = button(group, '', () => item.kind === 'file' ? previewEnvironmentFile(task.id, item.path, item.name, preview) : ($('#notice').textContent = `${item.path} · 目录，仅显示已授权范围`), 'quiet-button');
+        element(entry, 'span', item.kind === 'directory' ? '▾' : '▸', 'file-icon'); element(entry, 'span', item.path); element(entry, 'span', item.kind === 'file' ? '只读预览' : '目录', 'file-status');
+      }
     }
   } catch {
     if (!tree.isConnected) return;
@@ -833,6 +849,25 @@ async function loadEnvironmentData(tree) {
     button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }
 }
+async function previewEnvironmentFile(taskId, path, name, preview) {
+  preview.replaceChildren();
+  element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
+  try {
+    const response = await fetch(`/environment-file/${taskId}?path=${encodeURIComponent(path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    preview.replaceChildren();
+    element(preview, 'strong', data.name || name);
+    element(preview, 'small', `${data.path || path} · 只读预览`, 'file-status');
+    const content = element(preview, 'pre', '', 'file-preview-content');
+    content.textContent = data.content || '';
+  } catch {
+    preview.replaceChildren();
+    element(preview, 'p', `无法预览 ${name}。`, 'environment-empty');
+    element(preview, 'small', '文件可能不是支持的文本格式，或授权已失效。', 'environment-empty');
+  }
+}
+
 function show(name,focus=true) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
