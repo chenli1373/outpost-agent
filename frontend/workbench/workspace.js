@@ -400,17 +400,15 @@ function navigate() {
   const lowFrequency = navSection(nav, '其他功能');
   const tools = [
     ['定时任务', '查看计划中的工作', ''],
-    ['微信连接', wechatState?.bound ? '已连接' : '未连接', ''],
+    ['收件箱', '查看待处理材料', ''],
     ['产物', '', ''],
-    ['交接记录', '工作摘要与交接', ''],
-    ['长期记忆', '已确认的长期信息', ''],
-    ['提醒设置', '主动消息提醒', '']
+    ['设置', '连接与提醒', '']
   ];
   for (const [name, detail] of tools) {
     const item = button(lowFrequency, name, () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
     if (detail) element(item, 'span', detail, 'area-detail');
-    if (name === '提醒设置' && proactiveUnread) element(item, 'span', '新', 'badge');
+    if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
 
   updateDesktopChrome();
@@ -830,6 +828,10 @@ function handoffPage() {
 }
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
+  const intro = element(parent, 'p', '', 'environment-intro');
+  intro.textContent = activeChat
+    ? '独立聊天 · 不读取工作上下文'
+    : (live ? `${area === 'work' ? '工作 Session' : '总会话'} · 当前目录 · 状态由 Runtime 核对` : '本地工作区 · 开发预览');
   const sessionCard = element(parent, 'section', '', 'environment-card');
   element(sessionCard, 'strong', activeChat ? '聊天环境' : '当前会话');
   const meta = element(sessionCard, 'div', '', 'environment-meta');
@@ -848,24 +850,27 @@ function renderWorkspaceEnvironment(parent) {
     const row = element(sandboxMeta, 'div'); element(row, 'span', label); element(row, 'span', value);
   }
 
-  const workspaceCard = element(parent, 'section', '', 'environment-card');
-  element(workspaceCard, 'strong', '工作目录');
-  const workspaceMeta = element(workspaceCard, 'div', '', 'environment-meta');
+  // The directory and preview are one horizontal work area. They are not two
+  // unrelated cards: the selected file on the left owns the preview on the
+  // right, and the divider between them is independently resizable.
+  const documentSplit = element(parent, 'section', '', 'environment-document-split');
+  const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
+  element(directoryPane, 'strong', '工作目录', 'file-pane-title');
+  const directoryMeta = element(directoryPane, 'div', '', 'environment-meta file-pane-meta');
   const directoryName = live ? '等待 Runtime 核对' : '演示目录 · 未连接 Runtime';
   const directoryState = live ? '等待核对' : '仅用于界面预览';
-  const directoryRow = element(workspaceMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', directoryName);
-  const stateRow = element(workspaceMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', directoryState);
-
-  const documentCard = element(parent, 'section', '', 'environment-card');
-  element(documentCard, 'strong', '文档导览');
-  const documentSplit = element(documentCard, 'div', '', 'environment-document-split');
-  const tree = element(documentSplit, 'div', '', 'file-tree');
+  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', directoryName);
+  const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', directoryState);
+  const tree = element(directoryPane, 'div', '', 'file-tree');
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
   documentResizer.setAttribute('role', 'separator');
   documentResizer.setAttribute('aria-orientation', 'vertical');
   documentResizer.setAttribute('aria-label', '调整工作目录和文档预览宽度');
   documentResizer.tabIndex = 0;
-  const preview = element(documentSplit, 'div', '', 'file-preview');
+  const previewPane = element(documentSplit, 'section', '', 'environment-pane');
+  element(previewPane, 'strong', '文档预览', 'file-pane-title');
+  const preview = element(previewPane, 'div', '', 'file-preview');
+  element(preview, 'p', '选择左侧文件后，在这里查看只读预览。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
   if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
   else {
@@ -1048,7 +1053,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else activity(name);
+    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -2325,8 +2330,16 @@ async function wechatPage() {
     box.replaceChildren(); stateCard(box, '暂时无法读取微信状态', error.message || '本机服务暂时不可用。', '重新读取', () => show('微信连接'), 'error');
   }
 }
+function inboxPage() {
+  const box = element(panel, 'section');
+  element(box, 'p', '收件箱用于查看从微信或桌面端提交、等待处理的材料。', 'inspector-intro');
+  const card = element(box, 'section', '', 'detail-card');
+  element(card, 'strong', '待处理材料');
+  element(card, 'p', live ? '正在读取当前授权范围…' : '开发预览中暂无待处理材料。');
+  if (!live) element(card, 'small', '真实运行时只显示后端确认可读的文件，不会伪造目录内容。');
+}
 async function settingsPage() {
-  const box=element(panel,'section'); element(box,'p','正在读取提醒设置…');
+  const box=element(panel,'section'); element(box,'p','正在读取设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动消息只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
     const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
@@ -2340,12 +2353,15 @@ async function settingsPage() {
     element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
     if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
     element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
+    const links = element(box, 'div', '', 'button-row');
+    button(links, '微信连接', () => show('微信连接'), 'secondary');
+    button(links, '查看主动聊天', () => setArea('proactive'), 'quiet-button');
   } catch {
     box.replaceChildren();
-    stateCard(box,'暂时无法读取提醒设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('提醒设置'),'error');
+    stateCard(box,'暂时无法读取设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('设置'),'error');
   }
 }
 async function settingsAction(operation) {
-  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('提醒设置'); }
-  catch {$('#notice').textContent='提醒设置状态待核实，请重新打开设置。'}
+  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('设置'); }
+  catch {$('#notice').textContent='设置状态待核实，请重新打开设置。'}
 }
