@@ -102,6 +102,7 @@ let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
 let wechatState = null;
+let wechatStateError = false;
 let wechatSessionSnapshot = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
@@ -462,10 +463,12 @@ function navigate() {
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
     if (kind === 'wechat') {
       item.classList.add('wechat-nav-item');
-      item.dataset.connected = String(!!wechatState?.bound);
+      const connection = wechatState?.bound ? 'connected' : wechatStateError ? 'unknown' : 'disconnected';
+      item.dataset.connected = String(connection === 'connected');
+      item.dataset.connectionState = connection;
       const status = element(item, 'span', '', 'wechat-nav-connection');
       element(status, 'span', '', 'wechat-status-dot');
-      element(status, 'span', wechatState?.bound ? '已连接' : '未连接');
+      element(status, 'span', connection === 'connected' ? '已连接' : connection === 'unknown' ? '无法确认' : '未连接');
     }
     if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
@@ -2339,7 +2342,7 @@ async function startWechatBinding(box) {
     element(card, 'p', '扫码后按手机提示确认。二维码有效期约 5 分钟。');
     renderWechatQr(card, start.qr_content);
     const status = element(card, 'p', '等待扫码…', 'wechat-binding-status');
-    const cancel = button(card, '取消连接', () => { wechatBinding.cancelled = true; wechatBinding = null; wechatPage(); }, 'secondary');
+    const cancel = button(card, '取消绑定', () => { wechatBinding.cancelled = true; wechatBinding = null; wechatPage(box); }, 'secondary');
     let pin = null;
     while (wechatBinding && !wechatBinding.cancelled) {
       const result = await wechatRequest('/integrations/wechat/binding/poll', 'POST', {pin});
@@ -2353,14 +2356,14 @@ async function startWechatBinding(box) {
       if (result.status === 'wait') status.textContent = '等待扫码…';
       else if (result.status === 'scaned') status.textContent = '已扫码，等待手机确认…';
       else if (result.status === 'confirmed') {
-        wechatBinding = null; $('#notice').textContent = '微信已连接。'; await loadWechatState(); wechatPage(); return;
+        wechatBinding = null; $('#notice').textContent = '微信已连接。'; await loadWechatState(); wechatPage(box); return;
       } else {
         wechatBinding = null; status.textContent = result.status === 'expired' ? '二维码已过期，请重新生成。' : '本次绑定未完成。';
         cancel.textContent = '重新生成二维码'; cancel.onclick = () => startWechatBinding(box); return;
       }
     }
   } catch (error) {
-    wechatBinding = null; box.replaceChildren(); stateCard(box, '无法生成绑定二维码', error.message || '微信连接暂时不可用。', '重新尝试', () => startWechatBinding(box), 'error');
+    wechatBinding = null; box.replaceChildren(); stateCard(box, '暂时无法绑定微信', '二维码暂时没有生成，请稍后重新尝试。', '重新尝试', () => startWechatBinding(box), 'error');
   }
 }
 async function loadWechatSessionSnapshot() {
@@ -2372,33 +2375,45 @@ async function loadWechatSessionSnapshot() {
   return wechatSessionSnapshot;
 }
 async function loadWechatState() {
+  wechatStateError = false;
   try { wechatState = await wechatRequest('/integrations/wechat'); }
-  catch { wechatState = null; }
+  catch { wechatState = null; wechatStateError = true; }
   await loadWechatSessionSnapshot();
   if (live) navigate();
   return wechatState;
 }
-async function wechatPage() {
-  const box = element(panel, 'section');
+async function wechatPage(existingBox = null) {
+  const box = existingBox || element(panel, 'section');
   if (wechatBinding) { startWechatBinding(box); return; }
-  element(box, 'p', '桌面版与 CLI 共用同一微信连接状态。连接后可管理共享会话、文件申请和投递状态。', 'inspector-intro');
+  element(box, 'p', '电脑和 CLI 共用同一微信连接。', 'inspector-intro');
   try {
     const state = await loadWechatState();
     box.replaceChildren();
     const statusCard = element(box, 'section', '', 'detail-card');
     const statusLine = element(statusCard, 'div', '', 'wechat-status');
-    element(statusLine, 'span', '', `status-dot${state?.bound ? '' : ' waiting'}`);
-    element(statusLine, 'strong', state?.bound ? '微信已连接' : '微信尚未连接');
-    element(statusCard, 'p', state?.summary || (state?.bound ? '可以从微信接收和发送已授权的会话消息。' : '连接后可以在微信中继续使用 Outpost。'));
-    if (!state?.bound) {
-      button(statusCard, '连接微信', () => { panel.replaceChildren(); wechatPage(); }, 'primary').onclick = () => startWechatBinding(statusCard);
-    } else {
-      button(statusCard, '解除微信连接', async () => {
-        if (!confirm('解除连接后，微信端将不能继续使用 Outpost。确定吗？')) return;
-        try { await wechatRequest('/integrations/wechat/binding', 'DELETE'); $('#notice').textContent = '微信已解除连接。'; await loadWechatState(); wechatPage(); }
-        catch (error) { $('#notice').textContent = error.message; }
-      }, 'secondary');
+    const unknown = !state && wechatStateError;
+    element(statusLine, 'span', '', `status-dot${state?.bound ? '' : unknown ? ' stale' : ' waiting'}`);
+    element(statusLine, 'strong', state?.bound ? '微信已连接' : unknown ? '暂时无法确认' : '微信未连接');
+    element(statusCard, 'p', state?.summary || (state?.bound ? '微信消息可以正常收发。' : unknown ? '连接状态暂时无法读取，请稍后重试。' : '绑定后可以在微信中继续使用 Outpost。'));
+    if (unknown) {
+      button(statusCard, '重新检查', () => wechatPage(box), 'primary');
+      return;
     }
+    if (!state?.bound) {
+      button(statusCard, '绑定微信', () => startWechatBinding(box), 'primary');
+      return;
+    }
+    button(statusCard, '解绑微信', async () => {
+      if (!confirm('解绑后，微信端将不能继续使用 Outpost。确定解绑吗？')) return;
+      try {
+        await wechatRequest('/integrations/wechat/binding', 'DELETE');
+        $('#notice').textContent = '微信已解绑。';
+        await loadWechatState();
+        wechatPage(box);
+      } catch {
+        $('#notice').textContent = '解绑暂时没有完成，请稍后重试。';
+      }
+    }, 'secondary');
     const sessions = await loadWechatSessionSnapshot() || await wechatRequest('/integrations/wechat/sessions');
     const sessionCard = element(box, 'section', '', 'detail-card');
     element(sessionCard, 'strong', '微信可用会话');
