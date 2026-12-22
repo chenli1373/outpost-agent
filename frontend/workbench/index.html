@@ -1027,6 +1027,10 @@
 [data-desktop=true] .environment-document-split { min-height:300px; }
 [data-desktop=true] .environment-document-split .environment-pane { overflow:hidden; }
 [data-desktop=true] .environment-document-split .file-pane-heading { display:flex; align-items:center; justify-content:space-between; gap:7px; min-height:26px; }
+[data-desktop=true] .file-tree-root-toggle { flex:0 0 16px; width:16px; min-height:24px; padding:0; border:0; border-radius:5px; background:transparent; color:var(--muted); font-size:12px; line-height:1; }
+[data-desktop=true] .file-tree-root-toggle:hover { background:var(--surface-soft); color:var(--text); }
+[data-desktop=true] .file-tree-root-toggle:focus-visible { outline:2px solid var(--blue); outline-offset:-2px; }
+
 [data-desktop=true] .environment-document-split .file-pane-folder-icon { position:relative; width:15px; height:11px; flex:0 0 15px; border:1.2px solid var(--muted); border-radius:2px; }
 [data-desktop=true] .environment-document-split .file-pane-folder-icon::before { content:''; position:absolute; left:1px; top:-4px; width:6px; height:4px; border:1.2px solid var(--muted); border-bottom:0; border-radius:2px 2px 0 0; }
 [data-desktop=true] .environment-document-split .file-pane-title { flex:1 1 auto; min-width:0; margin:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
