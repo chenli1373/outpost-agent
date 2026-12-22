@@ -400,16 +400,22 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
   return item;
 }
 function renderSessionGroups(parent, list, rowFactory) {
+  if (!list.length) {
+    element(parent, 'p', '还没有对话', 'session-empty');
+    return;
+  }
+  // Keep the history viewport fixed and scroll the complete history as one
+  // list. Splitting the scroll container by date made every date group expand
+  // independently and pushed the following navigation out of view.
+  const history = element(parent, 'div', '', 'session-history');
   const groups = new Map([['今天', []], ['昨天', []], ['更早', []]]);
   list.forEach(session => groups.get(sessionGroup(sessionDate(session))).push(session));
   for (const [name, entries] of groups) {
     if (!entries.length) continue;
-    const group = element(parent, 'section', '', 'session-group');
+    const group = element(history, 'section', '', 'session-group');
     element(group, 'h3', name, 'session-group-label');
-    const body = sessionList(group);
-    entries.forEach(session => rowFactory(body, session));
+    entries.forEach(session => rowFactory(group, session));
   }
-  if (!list.length) element(parent, 'p', '还没有对话', 'session-empty');
 }
 function navigate() {
   const nav = $('nav');
