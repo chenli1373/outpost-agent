@@ -979,7 +979,12 @@ function environmentEntryMeta(node) {
   return `${environmentType(item)} · ${environmentStatus(item)}`;
 }
 function environmentTreeModel(items, rules, directory) {
-  const root = {name: String(directory || '当前工作目录').split(/[\\/]/).pop(), path:'', kind:'directory', rawPath:directory, children:new Map(), item:null};
+  const root = {name: String(directory || '当前工作目录').split(/[\\/]/).pop(), path:'', kind:'directory', rawPath:directory, children:new Map(), item:null, loaded:true};
+  appendEnvironmentItems(root, items, directory);
+  if (rules?.present) appendEnvironmentItems(root, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', loaded:rules.loaded === true, status:rules.loaded ? '已加载' : '规则文件'}], directory);
+  return root;
+}
+function appendEnvironmentItems(root, items, directory) {
   const add = item => {
     const rawPath = item.path || item.name;
     const relative = environmentRelativePath(rawPath, directory);
@@ -990,22 +995,21 @@ function environmentTreeModel(items, rules, directory) {
       const path = parent.path ? `${parent.path}/${part}` : part;
       let node = parent.children.get(part);
       if (!node) {
-        node = {name:part, path, kind:index === parts.length - 1 ? (item.kind || 'file') : 'directory', rawPath:index === parts.length - 1 ? rawPath : path, children:new Map(), item:null};
+        node = {name:part, path, kind:index === parts.length - 1 ? (item.kind || 'file') : 'directory', rawPath:index === parts.length - 1 ? rawPath : path, children:new Map(), item:null, loaded:false};
         parent.children.set(part, node);
       }
       if (index === parts.length - 1) {
         node.kind = item.kind || node.kind;
         node.rawPath = rawPath;
         node.item = item;
+        if (node.kind === 'file') node.loaded = true;
       }
       parent = node;
     });
   };
   for (const item of Array.isArray(items) ? items : []) add(item);
-  if (rules?.present) add({name:'AGENTS.md', path:'AGENTS.md', kind:'file', loaded:rules.loaded === true, status:rules.loaded ? '已加载' : '规则文件'});
-  return root;
 }
-function renderEnvironmentTree(tree, root, preview, directorySearch) {
+function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory) {
   const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'Skills', 'uploads'];
   const query = String(tree.dataset.query || '').trim();
   const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
@@ -1027,10 +1031,26 @@ function renderEnvironmentTree(tree, root, preview, directorySearch) {
     for (const child of sortNodes(node.children.values())) {
       if (!hasVisible(child)) continue;
       const isDirectory = child.kind === 'directory';
-      const row = button(parent, '', () => {
+      const row = button(parent, '', async () => {
         if (isDirectory) {
-          if (expanded.has(child.path)) expanded.delete(child.path); else expanded.add(child.path);
-          persistExpanded(); drawTree();
+          if (!child.loaded && !child.loading) {
+            child.loading = true;
+            drawTree();
+            try {
+              await loadDirectory(child);
+              child.loaded = true;
+              expanded.add(child.path);
+            } catch {
+              child.loadError = true;
+            } finally {
+              child.loading = false;
+              persistExpanded();
+              drawTree();
+            }
+          } else if (expanded.has(child.path)) expanded.delete(child.path);
+          else expanded.add(child.path);
+          persistExpanded();
+          drawTree();
         } else {
           tree.dataset.selected = child.path;
           drawTree();
@@ -1040,19 +1060,20 @@ function renderEnvironmentTree(tree, root, preview, directorySearch) {
       row.style.paddingInlineStart = `${8 + depth * 14}px`;
       row.setAttribute('aria-label', `${child.name}，${environmentEntryMeta(child)}`);
       if (isDirectory) row.setAttribute('aria-expanded', String(expanded.has(child.path)));
-      element(row, 'span', isDirectory ? (expanded.has(child.path) ? '▾' : '▸') : '', 'file-tree-caret');
+      element(row, 'span', isDirectory ? (child.loading ? '…' : (expanded.has(child.path) ? '▾' : '▸')) : '', 'file-tree-caret');
       element(row, 'span', '', `file-tree-kind ${isDirectory ? 'folder' : 'file'}`);
       element(row, 'span', child.name, 'file-tree-name');
-      element(row, 'span', environmentEntryMeta(child), 'file-status');
+      element(row, 'span', child.loading ? '读取中' : child.loadError ? '读取失败' : environmentEntryMeta(child), 'file-status');
       if (isDirectory && (expanded.has(child.path) || query)) draw(parent, child, depth + 1);
     }
   };
   const drawTree = () => { tree.replaceChildren(); draw(tree, root, 0); if (!tree.children.length) element(tree, 'p', query ? '没有匹配的文件。' : '当前授权范围没有可展示的文件。', 'environment-empty'); };
   drawTree();
 }
+
 async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch) {
   tree.replaceChildren();
-  element(tree, 'p', '正在核对当前 Runtime 的工作范围…', 'environment-empty');
+  element(tree, 'p', '正在读取授权范围…', 'environment-empty');
   try {
     const data = await readActivity('');
     if (!tree.isConnected) return;
@@ -1080,11 +1101,14 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
     directoryTitle.title = directory;
     const model = environmentTreeModel(environment.items || [], environment.rules || {}, directory);
     model.item = {task_id:primary.task.id};
-    for (const node of model.children.values()) {
-      if (['artifacts', 'knowledge', 'Skills', 'uploads'].includes(node.name)) tree.dataset.expanded = JSON.stringify([...(JSON.parse(tree.dataset.expanded || '[]')), node.path]);
-    }
     tree.dataset.selected = '';
-    const render = () => renderEnvironmentTree(tree, model, preview, directorySearch);
+    const fetchDirectory = async node => {
+      const response = await fetch(`/environment/${primary.task.id}?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      appendEnvironmentItems(model, data.items || [], directory);
+    };
+    const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory);
     directorySearch.addEventListener('input', () => {
       tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase();
       render();
@@ -1098,6 +1122,7 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
     button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }
 }
+
 async function previewEnvironmentFile(taskId, path, name, preview) {
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
