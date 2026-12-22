@@ -1096,7 +1096,12 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
     const directoryName = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
     directoryTitle.textContent = directoryName;
     directoryTitle.title = directory;
-    const model = environmentTreeModel([], {}, directory);
+    // 先把工作区的固定入口画出来；具体内容仍以 Runtime 返回结果为准。
+    // 这样用户能立即看到可展开的工作区结构，网络返回后再替换为真实授权内容。
+    const model = environmentTreeModel([
+      {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
+      ...['artifacts', 'knowledge', 'Skills', 'uploads'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
+    ], {}, directory);
     model.item = {task_id:primary.task.id};
     tree.dataset.selected = '';
     let rootExpanded = false;
@@ -1106,23 +1111,41 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
       const response = await fetch(`/environment/${primary.task.id}?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
       if (!response.ok) throw Error();
       const data = await response.json();
+      // 根目录和子目录都以本次 Runtime 响应为准，避免保留未授权的前端预置项。
+      if (node === model) model.children.clear();
+      else node.children.clear();
       appendEnvironmentItems(model, data.items || [], directory);
-      if (data.rules?.present) appendEnvironmentItems(model, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'规则文件'}], directory);
+      if (node === model && data.rules?.present) {
+        appendEnvironmentItems(model, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'规则文件'}], directory);
+      }
       node.loaded = true;
     };
     const toggleRoot = async () => {
-      if (!rootExpanded && !model.loaded && !rootLoading) {
+      if (rootExpanded) {
+        rootExpanded = false;
+        directoryToggle.textContent = '▸';
+        directoryToggle.setAttribute('aria-label', '展开工作目录');
+        directoryToggle.title = '展开工作目录';
+        render();
+        return;
+      }
+      rootExpanded = true;
+      directoryToggle.textContent = '▾';
+      directoryToggle.setAttribute('aria-label', '收起工作目录');
+      directoryToggle.title = '收起工作目录';
+      render();
+      if (!model.loaded && !rootLoading) {
         rootLoading = true;
         directoryToggle.textContent = '…';
         directoryToggle.title = '正在读取工作目录';
-        try { await fetchDirectory(model); } catch { /* 保持空白，下一次可重试 */ }
+        render();
+        try { await fetchDirectory(model); } catch { /* 保持当前内容，下一次展开时可重试 */ }
         rootLoading = false;
+        directoryToggle.textContent = rootExpanded ? '▾' : '▸';
+        directoryToggle.setAttribute('aria-label', rootExpanded ? '收起工作目录' : '展开工作目录');
+        directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
+        render();
       }
-      rootExpanded = !rootExpanded;
-      directoryToggle.textContent = rootExpanded ? '▾' : '▸';
-      directoryToggle.setAttribute('aria-label', rootExpanded ? '收起工作目录' : '展开工作目录');
-      directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
-      render();
     };
     setRootToggle(toggleRoot);
     directorySearch.addEventListener('input', () => {
