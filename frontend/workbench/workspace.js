@@ -890,18 +890,14 @@ function handoffPage() {
   for (const item of visible) renderHandoffCard(panel, item);
 }
 function runtimeDisplayState() {
-  if (connectionState === 'offline') return ['无法连接', 'error'];
+  if (connectionState === 'offline') return ['未连接', 'error'];
   if (connectionState === 'connecting') return ['连接中', 'waiting'];
-  if (busy) return ['处理中', 'active'];
-  return ['已连接', 'ready'];
+  if (connectionState === 'released') return ['已释放', 'released'];
+  if (busy) return ['工作中', 'active'];
+  return ['空闲', 'ready'];
 }
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
-  const [runtimeState, runtimeTone] = runtimeDisplayState();
-  const intro = element(parent, 'p', '', 'environment-intro');
-  intro.textContent = activeChat
-    ? '只保留主动聊天历史，不读取工作目录、任务或工作规则。'
-    : '只显示当前会话已确认的工作范围，不自行扫描目录。';
 
   const sessionCard = element(parent, 'section', '', 'environment-card environment-session-card');
   const sessionHeading = element(sessionCard, 'div', '', 'environment-card-heading');
@@ -914,16 +910,6 @@ function renderWorkspaceEnvironment(parent) {
     : [['会话', sessionLabel], ['任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['状态', busy ? '正在处理' : '可以继续交流']];
   for (const [label, value] of rows) { const row = element(meta, 'div'); element(row, 'span', label); element(row, 'span', value); }
   if (activeChat) return;
-
-  const sandboxCard = element(parent, 'section', '', 'environment-card environment-sandbox-card');
-  const sandboxHeading = element(sandboxCard, 'div', '', 'environment-card-heading');
-  element(sandboxHeading, 'strong', '沙箱');
-  const stateBadge = element(sandboxHeading, 'span', runtimeState, `environment-badge ${runtimeTone}`);
-  stateBadge.id = 'environmentRuntimeState';
-  element(sandboxCard, 'p', '当前会话的运行环境与授权范围', 'environment-subtitle');
-  const sandboxMeta = element(sandboxCard, 'div', '', 'environment-meta');
-  const rows2 = [['Runtime', runtimeState], ['权限', busy ? '本轮正在使用' : '按请求核对'], ['目录', '正在核对…']];
-  for (const [label, value] of rows2) { const row = element(sandboxMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
 
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
@@ -949,16 +935,13 @@ function renderWorkspaceEnvironment(parent) {
   const preview = element(previewPane, 'div', '', 'file-preview');
   element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow, sandboxMeta);
+  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
   else {
-    element(tree, 'small', '离线演示 · 未连接 Runtime', 'environment-empty');
-    for (const [name, kind] of [['AGENTS.md', '规则文件 · 演示'], ['outputs/', '产物目录 · 演示'], ['inbox/', '收件箱 · 演示']]) {
-      const item = button(tree, '', () => { $('#notice').textContent = `${name} · ${kind}；连接 Runtime 后将替换为真实授权范围`; }, 'quiet-button');
-      element(item, 'span', name.endsWith('/') ? '▾' : '▸', 'file-icon'); element(item, 'span', name); element(item, 'span', kind, 'file-status');
-    }
+    element(tree, 'p', '开发预览中不会读取本机目录。', 'environment-empty');
+    element(tree, 'small', '正式运行时只显示 Runtime 已确认的工作范围。', 'environment-empty');
   }
 }
-async function loadEnvironmentData(tree, preview, directoryRow, stateRow, sandboxMeta) {
+async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
   tree.replaceChildren();
   element(tree, 'p', '正在核对当前 Runtime 的工作范围…', 'environment-empty');
   try {
@@ -979,7 +962,6 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, sandbo
       element(tree, 'small', '目录和文件只在 Runtime 明确返回后显示。', 'environment-empty');
       directoryRow.lastElementChild.textContent = '未确认';
       stateRow.lastElementChild.textContent = '等待工作范围';
-      sandboxMeta.lastElementChild.lastElementChild.textContent = '未确认';
       return;
     }
 
@@ -989,7 +971,6 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, sandbo
     const environment = primary.data;
     directoryRow.lastElementChild.textContent = environment.directory || '未确认';
     stateRow.lastElementChild.textContent = environment.directory ? '已确认授权范围' : '未确认';
-    sandboxMeta.lastElementChild.lastElementChild.textContent = environment.directory ? '已确认' : '未确认';
 
     const root = element(tree, 'div', '', 'file-tree-root');
     element(root, 'strong', environment.directory || '当前工作目录');
@@ -1009,7 +990,6 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow, sandbo
     tree.replaceChildren();
     directoryRow.lastElementChild.textContent = '无法确认';
     stateRow.lastElementChild.textContent = '核对失败';
-    sandboxMeta.lastElementChild.lastElementChild.textContent = '无法确认';
     element(tree, 'p', '工作范围暂时无法核对。', 'environment-empty');
     button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }
@@ -1140,7 +1120,10 @@ function show(name,focus=true) {
     const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
     icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
     element(heading,'h2',activeChat ? '聊天环境' : '沙箱');
-
+    const [runtimeState, runtimeTone] = runtimeDisplayState();
+    const status = element(heading, 'span', '', `environment-header-status ${runtimeTone}`);
+    element(status, 'span', '', 'environment-status-dot');
+    element(status, 'span', runtimeState);
   } else element(heading,'h2',pageTitle(name));
   const close = button(header, name === '工作环境' ? `收起${area === 'proactive' ? '聊天环境' : '工作环境'}` : '关闭',()=>show(''));
   if (name === '工作环境') {
