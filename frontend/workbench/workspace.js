@@ -914,13 +914,23 @@ function renderWorkspaceEnvironment(parent) {
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
   const directoryHeading = element(directoryPane, 'div', '', 'file-pane-heading');
-  element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
+  const directoryTitle = element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
+  const directoryRoot = element(directoryHeading, 'span', '当前会话范围', 'file-pane-context');
   const directoryTools = element(directoryHeading, 'div', '', 'file-pane-tools');
+  const newFolder = button(directoryTools, '+', () => {
+    $('#notice').textContent = '新建文件夹需要当前会话明确授权，工作台不会直接扩大或写入工作目录。';
+  }, 'icon-button');
+  newFolder.setAttribute('aria-label', '新建文件夹');
+  newFolder.title = '新建文件夹（需会话授权）';
   const refreshFiles = button(directoryTools, '↻', () => show('工作环境', false), 'icon-button');
-  refreshFiles.setAttribute('aria-label', '重新读取工作目录');
-  refreshFiles.title = '重新读取工作目录';
+  refreshFiles.setAttribute('aria-label', '刷新工作目录');
+  refreshFiles.title = '刷新工作目录';
+  const directorySearch = element(directoryPane, 'input', '', 'file-tree-search');
+  directorySearch.type = 'search';
+  directorySearch.placeholder = '搜索文件和文件夹';
+  directorySearch.setAttribute('aria-label', '搜索工作目录');
   const directoryMeta = element(directoryPane, 'div', '', 'environment-meta file-pane-meta');
-  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', live ? '正在核对…' : '开发预览目录');
+  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '范围'); element(directoryRow, 'span', '正在核对…');
   const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', live ? '正在核对…' : '离线演示');
   const tree = element(directoryPane, 'div', '', 'file-tree');
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
@@ -935,13 +945,109 @@ function renderWorkspaceEnvironment(parent) {
   const preview = element(previewPane, 'div', '', 'file-preview');
   element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
+  directorySearch.addEventListener('input', () => tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase());
+  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow, directoryTitle, directoryRoot, directorySearch);
   else {
+    directoryTitle.textContent = '当前工作目录';
     element(tree, 'p', '开发预览中不会读取本机目录。', 'environment-empty');
     element(tree, 'small', '正式运行时只显示 Runtime 已确认的工作范围。', 'environment-empty');
   }
 }
-async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
+function environmentRelativePath(value, directory) {
+  let path = String(value || '').replaceAll('\\', '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  const root = String(directory || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+  if (root && (path === root || path.startsWith(`${root}/`))) path = path.slice(root.length).replace(/^\/+/, '');
+  return path || String(value || '').split(/[\\/]/).pop() || '';
+}
+function environmentType(item) {
+  if (item.kind === 'directory') return '文件夹';
+  const name = String(item.name || item.path || '');
+  const suffix = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toUpperCase() : '文件';
+  return suffix.length > 8 ? '文件' : suffix;
+}
+function environmentStatus(item) {
+  if (item?.status) return String(item.status);
+  if (item?.authorized === false || item?.allowed === false) return '未授权';
+  if (item?.loaded === true) return '已加载';
+  return item?.kind === 'directory' ? '已授权' : '只读';
+}
+function environmentEntryMeta(node) {
+  if (node.kind === 'directory') return `文件夹 · ${environmentStatus(node.item)}`;
+  const item = node.item || node;
+  return `${environmentType(item)} · ${environmentStatus(item)}`;
+}
+function environmentTreeModel(items, rules, directory) {
+  const root = {name: String(directory || '当前工作目录').split(/[\\/]/).pop(), path:'', kind:'directory', rawPath:directory, children:new Map(), item:null};
+  const add = item => {
+    const rawPath = item.path || item.name;
+    const relative = environmentRelativePath(rawPath, directory);
+    if (!relative) return;
+    const parts = relative.split('/').filter(Boolean);
+    let parent = root;
+    parts.forEach((part, index) => {
+      const path = parent.path ? `${parent.path}/${part}` : part;
+      let node = parent.children.get(part);
+      if (!node) {
+        node = {name:part, path, kind:index === parts.length - 1 ? (item.kind || 'file') : 'directory', rawPath:index === parts.length - 1 ? rawPath : path, children:new Map(), item:null};
+        parent.children.set(part, node);
+      }
+      if (index === parts.length - 1) {
+        node.kind = item.kind || node.kind;
+        node.rawPath = rawPath;
+        node.item = item;
+      }
+      parent = node;
+    });
+  };
+  for (const item of Array.isArray(items) ? items : []) add(item);
+  if (rules?.present) add({name:'AGENTS.md', path:'AGENTS.md', kind:'file', loaded:rules.loaded === true, status:rules.loaded ? '已加载' : '规则文件'});
+  return root;
+}
+function renderEnvironmentTree(tree, root, preview, directorySearch) {
+  const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'Skills', 'uploads'];
+  const query = String(tree.dataset.query || '').trim();
+  const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
+  const selected = tree.dataset.selected || '';
+  const hasVisible = node => {
+    if (!query) return true;
+    if (node.path.toLocaleLowerCase().includes(query)) return true;
+    return [...node.children.values()].some(hasVisible);
+  };
+  const sortNodes = nodes => [...nodes].sort((a, b) => {
+    const ai = a.path.split('/').length === 1 ? priority.indexOf(a.name) : -1;
+    const bi = b.path.split('/').length === 1 ? priority.indexOf(b.name) : -1;
+    if (ai !== bi) return (ai < 0 ? priority.length : ai) - (bi < 0 ? priority.length : bi);
+    if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name, 'zh-CN', {numeric:true, sensitivity:'base'});
+  });
+  const persistExpanded = () => { tree.dataset.expanded = JSON.stringify([...expanded]); };
+  const draw = (parent, node, depth) => {
+    for (const child of sortNodes(node.children.values())) {
+      if (!hasVisible(child)) continue;
+      const isDirectory = child.kind === 'directory';
+      const row = button(parent, '', () => {
+        if (isDirectory) {
+          if (expanded.has(child.path)) expanded.delete(child.path); else expanded.add(child.path);
+          persistExpanded(); drawTree();
+        } else {
+          tree.dataset.selected = child.path;
+          drawTree();
+          previewEnvironmentFile(child.item?.task_id || root.item?.task_id, child.rawPath, child.name, preview);
+        }
+      }, `file-tree-entry${selected === child.path ? ' selected' : ''}`);
+      row.style.paddingInlineStart = `${8 + depth * 14}px`;
+      row.setAttribute('aria-label', `${child.name}，${environmentEntryMeta(child)}`);
+      if (isDirectory) row.setAttribute('aria-expanded', String(expanded.has(child.path)));
+      element(row, 'span', isDirectory ? (expanded.has(child.path) ? '▾' : '▸') : '·', 'file-tree-caret');
+      element(row, 'span', child.name, 'file-tree-name');
+      element(row, 'span', environmentEntryMeta(child), 'file-status');
+      if (isDirectory && (expanded.has(child.path) || query)) draw(parent, child, depth + 1);
+    }
+  };
+  const drawTree = () => { tree.replaceChildren(); draw(tree, root, 0); if (!tree.children.length) element(tree, 'p', query ? '没有匹配的文件。' : '当前授权范围没有可展示的文件。', 'environment-empty'); };
+  drawTree();
+}
+async function loadEnvironmentData(tree, preview, directoryRow, stateRow, directoryTitle, directoryRoot, directorySearch) {
   tree.replaceChildren();
   element(tree, 'p', '正在核对当前 Runtime 的工作范围…', 'environment-empty');
   try {
@@ -965,26 +1071,25 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
       return;
     }
 
-    // The right panel is a workspace, not an activity feed. Use the newest
-    // confirmed scope as the current file tree and keep other scopes implicit.
     const primary = environments.find(item => item.data?.directory) || environments[0];
     const environment = primary.data;
-    directoryRow.lastElementChild.textContent = environment.directory || '未确认';
+    const directory = environment.directory || '当前工作目录';
+    const directoryName = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
+    directoryTitle.textContent = directoryName;
+    directoryRoot.textContent = directory;
+    directoryRoot.title = directory;
+    directoryRow.lastElementChild.textContent = directory;
     stateRow.lastElementChild.textContent = environment.directory ? '已确认授权范围' : '未确认';
-
-    const root = element(tree, 'div', '', 'file-tree-root');
-    element(root, 'strong', environment.directory || '当前工作目录');
-    element(root, 'small', '当前 Session 可读 · 只读预览');
-    const rules = environment.rules || {};
-    if (rules.present || rules.loaded) {
-      const rule = button(tree, '', () => { $('#notice').textContent = rules.loaded ? 'AGENTS.md 已加载到当前工作范围。' : 'AGENTS.md 存在，但尚未确认已加载。'; }, 'quiet-button');
-      element(rule, 'span', '▸', 'file-icon'); element(rule, 'span', 'AGENTS.md'); element(rule, 'span', rules.loaded ? '项目规则 · 已加载' : '项目规则 · 未加载', 'file-status');
+    const model = environmentTreeModel(environment.items || [], environment.rules || {}, directory);
+    model.item = {task_id:primary.task.id};
+    for (const node of model.children.values()) {
+      if (['artifacts', 'knowledge', 'Skills', 'uploads'].includes(node.name)) tree.dataset.expanded = JSON.stringify([...(JSON.parse(tree.dataset.expanded || '[]')), node.path]);
     }
-    for (const item of environment.items || []) {
-      const entry = button(tree, '', () => item.kind === 'file' ? previewEnvironmentFile(primary.task.id, item.path, item.name, preview) : ($('#notice').textContent = `${item.path} · 目录，仅显示已授权范围`), 'quiet-button');
-      element(entry, 'span', item.kind === 'directory' ? '▾' : '▸', 'file-icon'); element(entry, 'span', item.path || item.name); element(entry, 'span', item.kind === 'file' ? '只读预览' : '目录', 'file-status');
-    }
-    if (environments.length > 1) element(tree, 'small', `另有 ${environments.length - 1} 个已确认工作范围，未混入当前目录。`, 'environment-empty');
+    tree.dataset.selected = '';
+    const render = () => renderEnvironmentTree(tree, model, preview, directorySearch);
+    directorySearch.addEventListener('input', render);
+    render();
+    if (environments.length > 1) element(tree, 'small', `其余 ${environments.length - 1} 个工作范围未混入当前目录。`, 'environment-empty');
   } catch {
     if (!tree.isConnected) return;
     tree.replaceChildren();
