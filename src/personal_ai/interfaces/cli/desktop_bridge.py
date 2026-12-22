@@ -14,6 +14,8 @@ import mimetypes
 from urllib.error import HTTPError
 from threading import Lock
 
+from ...domain.session import protected_project_path
+
 
 def desktop_server(directory, state, port, *, mode='product', desktop=True):
     key = token_urlsafe(32)
@@ -127,6 +129,130 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                     issue=task.get('document_error') or task.get('recovery_block_message') or
                           ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
 
+    def environment_scope(task_id, relative=''):
+        """Return only files covered by the task's persisted read grant.
+
+        The bridge never walks a project just because it is the launch directory.
+        A directory is listed only when the Runtime permission record covers it or
+        when it contains an explicitly granted file/root. Paths returned to the
+        browser are relative to the project root; the absolute root is not used
+        for any subsequent client-side path expansion.
+        """
+        task = call(f'/runtime/tasks/{int(task_id)}')
+        root_value = task.get('project_directory')
+        permission = task.get('permission') or {}
+        if (not root_value or permission.get('state') != 'authorized'
+                or 'document.read' not in set(permission.get('capabilities') or ())):
+            return {'directory': root_value, 'items': [], 'rules': {}}
+        try:
+            root = Path(root_value).resolve(strict=True)
+            if not root.is_dir():
+                return {'directory': str(root), 'items': [], 'rules': {}}
+        except (OSError, RuntimeError, ValueError):
+            return {'directory': root_value, 'items': [], 'rules': {}}
+
+        def resolve_grant(value):
+            try:
+                path = Path(value).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                return None
+            return path if path == root or root in path.parents else None
+
+        roots = {path for value in permission.get('read_roots') or () if (path := resolve_grant(value)) is not None}
+        files = {path for value in permission.get('read_files') or () if (path := resolve_grant(value)) is not None}
+        granted = roots | files
+
+        def relative_path(path):
+            return path.relative_to(root).as_posix()
+
+        def visible_path(path):
+            if protected_project_path(path.relative_to(root)) or any(part.startswith('.') for part in path.relative_to(root).parts):
+                return False
+            return True
+
+        def has_granted_descendant(path):
+            return any(path == candidate or path in candidate.parents for candidate in granted)
+
+        def permitted(path):
+            return any(path == grant or grant in path.parents for grant in roots) or path in files
+
+        requested = str(relative or '').strip().replace('\\', '/')
+        if requested in ('.', './'):
+            requested = ''
+        parts = [part for part in requested.split('/') if part]
+        if any(part in ('.', '..') for part in parts):
+            raise ValueError('invalid relative path')
+        target = (root.joinpath(*parts)).resolve(strict=False)
+        if ((target != root and root not in target.parents)
+                or not target.is_dir() or not (permitted(target) or has_granted_descendant(target))):
+            return {'directory': str(root), 'items': [], 'rules': {}}
+
+        items = []
+        try:
+            children = sorted(target.iterdir(), key=lambda path: (not path.is_dir(), path.name.casefold()))
+        except OSError:
+            children = []
+        for child in children:
+            if child.is_symlink() or not visible_path(child):
+                continue
+            if child.is_dir():
+                if not (permitted(child) or has_granted_descendant(child)):
+                    continue
+                kind = 'directory'
+            elif child.is_file():
+                if not permitted(child):
+                    continue
+                kind = 'file'
+            else:
+                continue
+            rel = relative_path(child)
+            items.append({'name': child.name, 'path': rel, 'kind': kind,
+                          'status': '已授权' if kind == 'directory' else '只读'})
+
+        agents = root / 'AGENTS.md'
+        agents_visible = agents.is_file() and not agents.is_symlink() and visible_path(agents) and permitted(agents)
+        return {'directory': str(root), 'items': items,
+                'rules': {'present': agents_visible, 'loaded': False}}
+
+    def environment_file(task_id, relative):
+        data = environment_scope(task_id, '')
+        root_value = data.get('directory')
+        if not root_value:
+            raise FileNotFoundError(relative)
+        root = Path(root_value).resolve(strict=True)
+        permission = call(f'/runtime/tasks/{int(task_id)}').get('permission') or {}
+        if (permission.get('state') != 'authorized'
+                or 'document.read' not in set(permission.get('capabilities') or ())):
+            raise FileNotFoundError(relative)
+        requested = str(relative or '').replace('\\', '/').strip('/')
+        parts = [part for part in requested.split('/') if part]
+        if not parts or any(part in ('.', '..') for part in parts):
+            raise FileNotFoundError(relative)
+        path = (root.joinpath(*parts)).resolve(strict=True)
+        if path == root or root not in path.parents or path.is_symlink() or protected_project_path(path.relative_to(root)):
+            raise FileNotFoundError(relative)
+        def grant_path(value):
+            try:
+                candidate = Path(value).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                return None
+            return candidate if candidate == root or root in candidate.parents else None
+
+        allowed = set()
+        for value in permission.get('read_files') or ():
+            candidate = grant_path(value)
+            if candidate == path:
+                allowed.add(candidate)
+        for value in permission.get('read_roots') or ():
+            candidate = grant_path(value)
+            if candidate is not None and (candidate == path or candidate in path.parents):
+                allowed.add(candidate)
+        if not path.is_file() or not allowed or path.stat().st_size > 1024 * 1024:
+            raise FileNotFoundError(relative)
+        content = path.read_bytes().decode('utf-8', errors='replace')
+        return {'name': path.name, 'path': path.relative_to(root).as_posix(),
+                'mime_type': mimetypes.guess_type(path.name)[0] or 'text/plain', 'content': content}
+
     class Preview(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -211,6 +337,21 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                     return self.send_artifact_file(path, name=path.name, download=parsed.query == 'download=1')
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     return self.send_error(404)
+            parsed = urlsplit(self.path)
+            if match := re.fullmatch(r'/environment/([1-9][0-9]*)', parsed.path):
+                try:
+                    path = parse_qs(parsed.query).get('path', [''])[0]
+                    self.reply(json.dumps(environment_scope(int(match.group(1)), path), ensure_ascii=False).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    self.send_error(404)
+                return
+            if match := re.fullmatch(r'/environment-file/([1-9][0-9]*)', parsed.path):
+                try:
+                    path = parse_qs(parsed.query).get('path', [''])[0]
+                    self.reply(json.dumps(environment_file(int(match.group(1)), path), ensure_ascii=False).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError, FileNotFoundError):
+                    self.send_error(404)
+                return
             if self.path == '/':
                 self.reply((directory / 'index.html').read_bytes().replace(
                     b'<html ', f'<html data-live="true" data-mode="{mode}" data-desktop="{str(desktop).lower()}" '.encode(), 1), 'text/html')
