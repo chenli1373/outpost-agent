@@ -91,6 +91,8 @@ let model = '';
 let returnTo = null;
 let livePendingCount = 0;
 let proactiveUnread = false;
+let proactiveSessions = [];
+let activeProactiveSessionId = null;
 let wechatState = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
@@ -110,7 +112,7 @@ const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '主会话 · 工作进展' : '主会话', theme: document.documentElement.dataset.theme, area
+    title: 'Outpost', subtitle: area === 'work' ? '工作 Session' : (opened === '主动消息' ? '主动聊天' : '总会话'), theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
@@ -119,7 +121,9 @@ function updateDesktopChrome() {
   const state = $('#desktopState');
   const next = $('#desktopNext');
   if (!space || !state) return;
-  space.textContent = area === 'work' ? '主会话 · 工作进展' : '主会话';
+  space.textContent = area === 'work' ? '工作 Session' : (opened === '主动消息' ? '主动聊天' : '总会话');
+  const binding = $('#desktopBinding');
+  if (binding) binding.textContent = opened === '主动消息' ? '独立上下文' : '';
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -304,65 +308,95 @@ function setArea(next) {
   show(target, false);
   updateDesktopChrome();
 }
+function navSection(parent, title, hint='') {
+  const section = element(parent, 'section', '', 'nav-section');
+  const label = element(section, 'div', '', 'section-label');
+  element(label, 'span', title);
+  if (hint) element(label, 'span', hint, 'area-detail');
+  return section;
+}
+function sessionRow(parent, session, label, action, active=false, detail='') {
+  const item = button(parent, '', action, 'project-row');
+  item.classList.toggle('active', active);
+  item.setAttribute('aria-current', String(active));
+  item.setAttribute('aria-label', detail ? `${label}，${detail}` : label);
+  element(item, 'strong', label);
+  if (detail) element(item, 'span', detail, 'area-detail');
+  item.title = detail ? `${label} · ${detail}` : label;
+  return item;
+}
 function navigate() {
   const nav = $('nav');
   nav.replaceChildren();
   $('#sessions').replaceChildren();
-  // The only two top-level conversation types are the user's main
-  // conversation and agent-initiated messages. Work remains a view inside
-  // the main conversation, not a third conversation space.
-  const groups = [
-    ['main_conversation', '主会话', navigationLabel('main_conversation'), 'main'],
-    ['proactive_messages', '主动消息', navigationLabel('proactive_messages'), 'proactive'],
-  ];
-  for (const [kind, title, detail, value] of groups) {
-    const active = value === 'main' ? opened !== '主动消息' : opened === '主动消息';
-    const item = button(nav, '', () => value === 'proactive' ? show('主动消息') : setArea('daily'), 'area-item');
-    item.classList.toggle('active', active);
-    item.setAttribute('aria-current', String(active));
-    item.setAttribute('aria-label', `${title}，${detail}`);
-    element(item, 'strong', title);
-    element(item, 'span', detail, 'area-detail');
-    if (value === 'proactive' && proactiveUnread) element(item, 'span', '新', 'badge');
+
+  const directory = navSection(nav, '当前目录');
+  const total = button(directory, '', () => { setArea('daily'); if (opened === '主动消息') show(''); }, 'area-item');
+  const totalActive = area === 'daily' && opened !== '主动消息';
+  total.classList.toggle('active', totalActive);
+  total.setAttribute('aria-current', String(totalActive));
+  element(total, 'strong', '总会话');
+  element(total, 'span', '工作指令与进度', 'area-detail');
+
+  const work = navSection(nav, '工作对话', '当前目录');
+  const workSessions = live ? workThreads : sessions.filter(session => session.work);
+  for (const session of workSessions.slice(0, 5)) {
+    const label = session.messages?.find(message => message.role === 'user')?.content || session.title || '新工作对话';
+    sessionRow(work, session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session');
   }
-  const workView = button(nav, workProgressLabel, () => setArea('work'), 'side-item nested-nav-item');
-  workView.classList.toggle('active', area === 'work');
-  workView.setAttribute('aria-current', String(area === 'work'));
-  workView.setAttribute('aria-label', '主会话中的工作进展');
-  element(workView, 'span', navigationLabel('work_tasks'), 'area-detail');
-  const wechat = button(nav, '微信连接', () => show('微信连接'), 'side-item');
+  const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
+  createWork.disabled = busy || attachmentBusy > 0;
+  element(work, 'div', '创建工作对话只确定上下文，不会自动启动后台任务。', 'session-space-note');
+
+  const chat = navSection(nav, '主动聊天', '独立上下文');
+  const proactive = button(chat, '', () => show('主动消息'), 'area-item');
+  const proactiveActive = opened === '主动消息';
+  proactive.classList.toggle('active', proactiveActive);
+  proactive.setAttribute('aria-current', String(proactiveActive));
+  element(proactive, 'strong', '主动聊天');
+  element(proactive, 'span', proactiveUnread ? '有新消息' : '不读取工作上下文', 'area-detail');
+  if (proactiveUnread) element(proactive, 'span', '新', 'badge');
+  const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
+  createChat.disabled = busy;
+  element(chat, 'div', '聊天 Session 与工作 Session 分开保存。', 'session-space-note');
+
+  const lowFrequency = navSection(nav, '其他');
+  const wechat = button(lowFrequency, '微信连接', () => show('微信连接'), 'side-item');
   if (opened === '微信连接') wechat.classList.add('active');
-  wechat.setAttribute('aria-label', '微信连接与管理');
   element(wechat, 'span', wechatState?.bound ? '已连接' : '未连接', 'area-detail');
-  element(nav, 'div', area === 'work' ? '工作进展' : '主会话工具', 'section-label');
   for (const name of pagesForArea()) {
-    if (name === '长期记忆' || name === '提醒设置') element(nav,'div','管理','section-label');
-    const item = button(nav, pageTitle(name), () => show(name), 'side-item');
+    if (name === '主动消息') continue;
+    if (name === '长期记忆' || name === '提醒设置') element(lowFrequency, 'div', '管理', 'section-label');
+    const item = button(lowFrequency, pageTitle(name), () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
     if (name === '待我处理' && ((!live && !decision) || (live && (livePendingCount || navigationSummary.work_tasks.pending_approval)))) element(item, 'span', live ? String(livePendingCount || navigationSummary.work_tasks.pending_approval) : '1', 'badge');
-    if (name === '主动消息' && live && proactiveUnread) element(item, 'span', '新', 'badge');
   }
-  const work = live && area === 'work';
-  const visible = work ? workThreads : sessions.filter(session => nextSessionArea(session) === area);
-  $('#sessionTitle').textContent = work ? '工作记录' : '主会话记录';
-  const more = visible.length > 5 ? element($('#sessions'),'details') : null;
-  if (more) element(more,'summary','查看全部会话');
-  for (const [index, session] of visible.entries()) {
-    const label = work ? session.messages.find(m=>m.role==='user')?.content || '新工作对话' : session.title;
-    const item = button(index >= 5 ? more : $('#sessions'), label, () => switchSession(session), 'project-row');
-    item.title = label;
-    item.setAttribute('aria-current', String(session === current));
-  }
-  if (more) $('#sessions').append(more);
-  if (area === 'daily' && live) button($('#sessions'), '＋ 新建主会话', () => switchSession({id:0, title:'主会话'})).disabled = busy;
 
-  if (work) button($('#sessions'),'＋ 开始一项新工作',()=>switchSession(null)).disabled = busy || attachmentBusy>0;
-  if (!live && area === 'work') button($('#sessions'), '＋ 开始一项新工作', () => {
-    sessions.push({title:`新会话 ${sessions.length+1}`,messages:[],work:true});
-    switchSession(sessions.at(-1));
-  });
+  const workVisible = live ? workThreads : sessions.filter(session => session.work);
+  $('#sessionTitle').textContent = area === 'work' ? '工作 Session' : '总会话';
+  for (const session of workVisible.slice(0, 5)) {
+    const label = session.messages?.find(message => message.role === 'user')?.content || session.title || '新工作对话';
+    sessionRow($('#sessions'), session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session');
+  }
   updateDesktopChrome();
 }
+function createWorkSession() {
+  if (busy || attachmentBusy) return;
+  if (live) { setArea('work'); switchSession(null); return; }
+  const session = {id:`work-${workThreads.length + sessions.length + 1}`, title:'新工作对话', work:true, messages:[]};
+  sessions.unshift(session);
+  setArea('work');
+  switchSession(session);
+}
+function createProactiveChat() {
+  if (busy) return;
+  // The current desktop bridge exposes the isolated proactive entry. Keep the
+  // creation affordance in the chat space; the backend remains the source of
+  // truth for the active proactive session and its history.
+  show('主动消息');
+  $('#notice').textContent = '已打开独立聊天空间。新消息不会读取工作上下文。';
+}
+
 function nextSessionArea(session) {
   if (session.work === true) return 'work';
   if (session.work === false) return 'daily';
@@ -623,7 +657,9 @@ function render() {
     $('#delegate').title = '保存为工作摘要，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
-  $('#context').textContent = live ? (area === 'work' ? '主会话 · 工作进展 · '+navigationLabel('work_tasks') : '主会话 · 可以继续聊天') : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : '个人空间';
+  $('#panelButton').textContent = opened ? (opened === '主动消息' ? '聊天信息' : '工作环境') : '工作环境';
+  $('#details').setAttribute('aria-label', opened === '主动消息' ? '聊天信息' : '工作环境');
+  $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (opened === '主动消息' ? '主动聊天 · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
@@ -692,7 +728,7 @@ function show(name,focus=true) {
   opened = name;
   panel.hidden = !name;
   $('.workspace').classList.toggle('expanded',!!name);
-  $('#panelButton').textContent = name ? '收起详情' : '查看详情';
+  $('#panelButton').textContent = name ? (name === '主动消息' ? '收起聊天信息' : '收起工作环境') : '工作环境';
   $('#panelButton').setAttribute('aria-expanded',String(!!name));
   navigate();
   panel.replaceChildren();
