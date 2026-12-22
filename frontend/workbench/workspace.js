@@ -457,9 +457,12 @@ function navigate() {
     ['产物', '', ''],
     ['设置', '连接与提醒', '']
   ];
+  const toolIcons = { '定时任务': '◷', '收件箱': '↓', '产物': '▣', '设置': '⚙' };
   for (const [name, detail] of tools) {
     const item = button(lowFrequency, name, () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
+    item.dataset.toolIcon = toolIcons[name] || '•';
+    item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
     if (detail) element(item, 'span', detail, 'area-detail');
     if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }

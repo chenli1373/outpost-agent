@@ -708,8 +708,11 @@
     [data-desktop=true] .session-list::-webkit-scrollbar { width: 7px; }
     [data-desktop=true] .session-list::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
     [data-desktop=true] .session-space-note { margin: 3px 10px 4px; font-size: 11px; color: var(--subtle); }
-    [data-desktop=true] .nav-section.nav-tools .side-item { min-height: 36px; }
-    [data-desktop=true] .nav-section.nav-tools .section-label { padding-bottom: 4px; }
+    [data-desktop=true] .nav-section.nav-tools .side-item { min-height:40px; display:grid; grid-template-columns:20px minmax(0,1fr); align-items:center; column-gap:10px; padding-block:7px; }
+    [data-desktop=true] .nav-section.nav-tools .side-item::before { content:attr(data-tool-icon); width:20px; height:20px; display:grid; place-items:center; color:var(--muted); font-size:15px; line-height:1; grid-row:1 / span 2; }
+    [data-desktop=true] .nav-section.nav-tools .side-item.active::before { color:var(--blue); }
+    [data-desktop=true] .nav-section.nav-tools .side-item .area-detail { display:block; font-size:10px; line-height:1.25; grid-column:2; }
+    [data-desktop=true] .nav-section.nav-tools .section-label { padding-bottom:4px; }
     [data-desktop=true] .inspector { padding: 22px 20px; overflow-y: auto; }
     [data-desktop=true] .inspector > header { min-height: 32px; margin-bottom: 12px; }
     [data-desktop=true] .inspector > header h2 { font-size: 16px; letter-spacing: -.01em; }
@@ -950,7 +953,7 @@
 [data-desktop=true] .topbar .brand strong { font-size:14px; }
 [data-desktop=true] .topbar .brand span { font-size:11px; }
 [data-desktop=true] .inspector { display:flex; flex-direction:column; padding:16px 14px; }
-[data-desktop=true] .inspector > header { flex:0 0 auto; align-items:flex-start; }
+[data-desktop=true] .inspector > header { flex:0 0 auto; align-items:flex-start; padding-bottom:12px; border-bottom:1px solid var(--line); }
 [data-desktop=true] .inspector > .environment-document-split { flex:1 1 auto; min-height:0; margin-top:10px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
 [data-desktop=true] .inspector > .environment-document-split .environment-pane { overflow:auto; }
 [data-desktop=true] .inspector-heading { align-items:flex-start; }
