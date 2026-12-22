@@ -668,6 +668,59 @@
       background: var(--selected);
     }
 
+
+    /* Information architecture pass: the desktop sidebar is a calm, grouped
+       navigation surface. History scrolls inside its own region instead of
+       pushing product actions below the fold. */
+    [data-desktop=true] .workspace { grid-template-columns: 252px minmax(0, 1fr); }
+    [data-desktop=true] .workspace.expanded { grid-template-columns: 252px minmax(0, 1fr) 348px; }
+    [data-desktop=true] .sidebar { padding: 18px 12px 16px; overflow: hidden; }
+    [data-desktop=true] .sidebar nav { min-height: 0; display: flex; flex-direction: column; gap: 0; }
+    [data-desktop=true] .nav-section { min-height: 0; margin-top: 14px; gap: 2px; }
+    [data-desktop=true] .nav-section:first-child { margin-top: 0; }
+    [data-desktop=true] .nav-section + .nav-section { border-top: 1px solid var(--line); padding-top: 14px; }
+    [data-desktop=true] .nav-section .section-label { min-height: 26px; padding: 2px 10px 5px; color: var(--subtle); font-size: 11px; font-weight: 650; letter-spacing: .01em; }
+    [data-desktop=true] .nav-section .area-item,
+    [data-desktop=true] .nav-section .side-item { min-height: 38px; padding: 8px 10px; border-radius: var(--radius-sm); }
+    [data-desktop=true] .nav-section .area-item strong,
+    [data-desktop=true] .nav-section .side-item { font-size: 13px; }
+    [data-desktop=true] .nav-section .area-detail { font-size: 11px; line-height: 1.35; color: var(--subtle); }
+    [data-desktop=true] .nav-section .project-row { min-height: 42px; padding: 7px 10px; border-radius: var(--radius-sm); }
+    [data-desktop=true] .nav-section .project-row strong { font-size: 13px; font-weight: 520; }
+    [data-desktop=true] .nav-section .project-row .area-detail { margin-top: 1px; }
+    [data-desktop=true] .nav-section .nav-create { min-height: 38px; padding: 8px 10px; font-size: 13px; }
+    [data-desktop=true] .session-list { min-height: 0; max-height: 214px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding-right: 2px; }
+    [data-desktop=true] .session-list::-webkit-scrollbar { width: 7px; }
+    [data-desktop=true] .session-list::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
+    [data-desktop=true] .session-space-note { margin: 3px 10px 4px; font-size: 11px; color: var(--subtle); }
+    [data-desktop=true] .nav-section.nav-tools .side-item { min-height: 36px; }
+    [data-desktop=true] .nav-section.nav-tools .section-label { padding-bottom: 4px; }
+    [data-desktop=true] .inspector { padding: 22px 20px; overflow-y: auto; }
+    [data-desktop=true] .inspector > header { min-height: 32px; margin-bottom: 12px; }
+    [data-desktop=true] .inspector > header h2 { font-size: 16px; letter-spacing: -.01em; }
+    [data-desktop=true] .inspector > header .quiet-button { min-height: 32px; padding-inline: 8px; font-size: 12px; }
+    [data-desktop=true] .environment-card { gap: 10px; padding: 16px 0; }
+    [data-desktop=true] .environment-card:first-of-type { padding-top: 6px; }
+    [data-desktop=true] .environment-card > strong { font-size: 13px; font-weight: 650; }
+    [data-desktop=true] .environment-meta { gap: 8px; font-size: 12px; }
+    [data-desktop=true] .environment-meta span:first-child { color: var(--subtle); }
+    [data-desktop=true] .file-tree { gap: 5px; }
+    [data-desktop=true] .file-tree button { min-height: 34px; padding: 6px 8px; font-size: 12px; }
+    [data-desktop=true] .environment-overview { margin: 0 8px 2px; font-size: 11px; }
+    [data-desktop=true] .environment-scope { display: block; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--surface-solid) 42%, transparent); }
+    [data-desktop=true] .environment-scope summary { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 7px 9px; cursor: pointer; list-style: none; }
+    [data-desktop=true] .environment-scope summary::-webkit-details-marker { display: none; }
+    [data-desktop=true] .environment-scope summary::before { content: '›'; color: var(--subtle); font-size: 16px; line-height: 1; transform: rotate(0deg); transition: transform .18s ease; }
+    [data-desktop=true] .environment-scope[open] summary::before { transform: rotate(90deg); }
+    [data-desktop=true] .environment-scope summary strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+    [data-desktop=true] .environment-scope summary .file-status { margin-left: auto; flex: 0 0 auto; }
+    [data-desktop=true] .environment-scope > .quiet-button { width: calc(100% - 10px); margin: 0 5px; }
+    [data-desktop=true] .file-preview-content { max-height: 300px; }
+    @media (max-width: 1200px) and (min-width: 1021px) {
+      [data-desktop=true] .workspace.expanded { grid-template-columns: 236px minmax(0, 1fr) 316px; }
+      [data-desktop=true] .sidebar { padding-inline: 10px; }
+    }
+
     /* The host may change the window shell, but not the workbench geometry. */
     [data-desktop=true] .workspace { grid-template-columns: 224px minmax(0, 1fr); }
     [data-desktop=true] .sidebar { background: var(--surface); }
@@ -821,7 +874,7 @@
   <div class="workspace">
     <aside class="sidebar" aria-label="导航">
       <div class="desktop-brand" aria-label="Outpost 个人工作台"><span class="desktop-brand-mark">O</span><span class="desktop-brand-copy"><strong>Outpost</strong><small>个人工作台</small></span></div>
-      <nav></nav><div id="sessionTitle" class="section-label">主会话记录</div><div id="sessions"></div>
+      <nav></nav>
     </aside>
     <main id="mainContent" class="main">
       <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">总会话</span><span id="desktopBinding" class="desktop-meta-binding"></span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="quiet-button" aria-controls="details" aria-expanded="false">查看详情</button></header>
