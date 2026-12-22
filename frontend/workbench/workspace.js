@@ -1461,6 +1461,24 @@ function activityFingerprintOf(data) {
     watches: (data.watches || []).map(item => [item.task_id, item.reason, item.last_check?.type, item.last_check?.created_at])
   });
 }
+async function pollProactiveSession() {
+  if (!live || busy || area !== 'proactive' || !proactiveCurrent) return;
+  const session = proactiveCurrent;
+  try {
+    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) return;
+    const data = await response.json();
+    const incoming = data.messages || [];
+    const previous = session.messages.at(-1)?.id;
+    const latest = incoming.at(-1)?.id;
+    if (String(previous ?? '') === String(latest ?? '') && incoming.length === session.messages.length) return;
+    const following = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+    session.messages = incoming;
+    render();
+    if (following) feed.scrollTop = feed.scrollHeight;
+    $('#notice').textContent = '主动聊天有新的消息。';
+  } catch { /* 主动聊天刷新失败不打断当前输入，下一轮继续读取 */ }
+}
 async function pollConversation() {
   // 微信与桌面端共享同一 session。后台只读取当前会话，不自动切换
   // 到微信停留的旧 session，避免把别的会话消息混进当前上下文。
@@ -1808,6 +1826,7 @@ if (live) {
   sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
   setInterval(pollConversation, 1500);
+  setInterval(pollProactiveSession, 1500);
 }
 
 function artifactFeedback(card, task, file) {
