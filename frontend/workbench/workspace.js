@@ -796,14 +796,41 @@ function renderWorkspaceEnvironment(parent) {
   const directoryState = busy ? '本轮使用中' : '可按需查看';
   for (const [label, value] of [['目录', directoryName], ['状态', directoryState]]) { const row = element(workspaceMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
   const tree = element(workspaceCard, 'div', '', 'file-tree');
-  const files = live ? [] : [['AGENTS.md', '项目规则', '已加载'], ['artifacts', '产物', '2 项'], ['knowledge', '资料', '只读'], ['uploads', '收件箱', '空']];
-  if (!files.length) {
-    element(tree, 'p', '文件列表将在 Runtime 返回真实授权范围后显示。', 'environment-empty');
-  } else {
+  if (live) loadEnvironmentData(tree);
+  else {
+    const files = [['AGENTS.md', '项目规则', '已加载'], ['artifacts', '产物', '2 项'], ['knowledge', '资料', '只读'], ['uploads', '收件箱', '空']];
     for (const [name, kind, status] of files) {
       const item = button(tree, '', () => { $('#notice').textContent = `${name} · ${kind}，当前仅支持在工作环境中查看`; }, 'quiet-button');
       element(item, 'span', '▸', 'file-icon'); element(item, 'span', name); element(item, 'span', status, 'file-status');
     }
+  }
+}
+async function loadEnvironmentData(tree) {
+  tree.replaceChildren();
+  element(tree, 'p', '正在核对当前 Runtime 的工作状态…', 'environment-empty');
+  try {
+    const data = await readActivity('');
+    if (!tree.isConnected) return;
+    tree.replaceChildren();
+    const tasks = (data.tasks || []).slice(0, 5);
+    if (!tasks.length) {
+      element(tree, 'p', '当前没有已确认的后台任务或产物。', 'environment-empty');
+      element(tree, 'small', '目录和规则只在 Runtime 返回真实授权范围后显示。', 'environment-empty');
+      return;
+    }
+    for (const task of tasks) {
+      const status = task.needs_attention ? '待处理' : ({running:'运行中',completed:'已完成',failed:'失败',paused:'已暂停',cancelled:'已取消'}[task.status] || '状态待核对');
+      const item = button(tree, '', () => openTask(task), 'quiet-button environment-task');
+      element(item, 'span', '▸', 'file-icon');
+      const copy = element(item, 'span');
+      element(copy, 'strong', task.title || `任务 ${task.id}`);
+      element(copy, 'small', `${status}${task.has_artifacts ? ' · 有产物' : ' · 暂无产物'}`, 'file-status');
+    }
+  } catch {
+    if (!tree.isConnected) return;
+    tree.replaceChildren();
+    element(tree, 'p', '工作状态暂时无法核对。', 'environment-empty');
+    button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }
 }
 function show(name,focus=true) {
