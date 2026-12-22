@@ -25,6 +25,7 @@ const system = matchMedia('(prefers-color-scheme: dark)');
 let attachments = [];
 let drawerReturnFocus = null;
 let attachmentBusy = 0;
+const workspaceCache = {trees:new Map(), files:new Map(), pendingTrees:new Map(), pendingFiles:new Map()};
 function theme() {
   const value = $('#theme').value;
   document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
@@ -1072,6 +1073,38 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
   drawTree();
 }
 
+async function workspaceTree(path='') {
+  const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+  if (workspaceCache.trees.has(normalized)) return workspaceCache.trees.get(normalized);
+  if (workspaceCache.pendingTrees.has(normalized)) return workspaceCache.pendingTrees.get(normalized);
+  const request = fetch(`/workspace-tree?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'})
+    .then(response => { if (!response.ok) throw Error(); return response.json(); })
+    .then(data => { workspaceCache.trees.set(normalized, data); return data; })
+    .finally(() => workspaceCache.pendingTrees.delete(normalized));
+  workspaceCache.pendingTrees.set(normalized, request);
+  return request;
+}
+async function workspaceFile(path) {
+  const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+/, '');
+  if (workspaceCache.files.has(normalized)) return workspaceCache.files.get(normalized);
+  if (workspaceCache.pendingFiles.has(normalized)) return workspaceCache.pendingFiles.get(normalized);
+  const request = fetch(`/workspace-file?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'})
+    .then(response => { if (!response.ok) throw Error(); return response.json(); })
+    .then(data => { workspaceCache.files.set(normalized, data); return data; })
+    .finally(() => workspaceCache.pendingFiles.delete(normalized));
+  workspaceCache.pendingFiles.set(normalized, request);
+  return request;
+}
+function preloadWorkspace() {
+  if (!live) return;
+  workspaceTree('').then(root => {
+    const directories = (root.items || []).filter(item => item.kind === 'directory');
+    // 启动阶段只预取目录列表和规则文件，文件正文仍按点击读取，避免启动被大文件拖慢。
+    Promise.all(directories.map(item => workspaceTree(item.path).catch(() => null)));
+    workspaceFile('AGENTS.md').catch(() => null);
+  }).catch(() => {});
+}
+
 async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch, directoryToggle, setRootToggle) {
   const seedItems = [
     {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
@@ -1084,9 +1117,7 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
   let rootLoading = false;
   const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded);
   const fetchDirectory = async node => {
-    const response = await fetch(`/workspace-tree?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
-    if (!response.ok) throw Error();
-    const data = await response.json();
+    const data = await workspaceTree(node.path);
     const directory = data.directory || model.rawPath || '当前工作目录';
     model.rawPath = directory;
     model.name = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
@@ -1137,26 +1168,42 @@ async function previewWorkspaceFile(path, name, preview) {
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
   try {
-    const response = await fetch(`/workspace-file?path=${encodeURIComponent(path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
-    if (!response.ok) throw Error();
-    const data = await response.json();
+    const data = await workspaceFile(path);
+    preview.replaceChildren();
     const head = element(preview, 'div', '', 'file-preview-heading');
     const title = element(head, 'div', '', 'file-preview-title');
     element(title, 'strong', data.name || name);
     element(title, 'span', '只读', 'environment-badge');
     element(preview, 'div', data.path || path, 'file-breadcrumb');
-    element(preview, 'small', `${data.mime_type || '文本文件'} · 来源：当前工作范围`, 'file-status');
+    element(preview, 'small', `${data.mime_type || '文件'} · 来源：当前工作区`, 'file-status');
     const actions = element(preview, 'div', '', 'file-preview-actions');
     const copy = button(actions, '复制路径', async () => {
       try { await navigator.clipboard.writeText(data.path || path); $('#notice').textContent = '路径已复制。'; } catch { $('#notice').textContent = '当前环境不允许复制路径。'; }
     }, 'quiet-button');
     copy.title = '复制文件路径';
+    if (data.preview_type === 'pdf' && data.content_base64) {
+      const frame = element(preview, 'iframe', '', 'file-preview-pdf');
+      frame.src = `data:${data.mime_type || 'application/pdf'};base64,${data.content_base64}`;
+      frame.title = data.name || name;
+      return;
+    }
+    if (data.preview_type === 'image' && data.content_base64) {
+      const image = element(preview, 'img', '', 'file-preview-image');
+      image.src = `data:${data.mime_type || 'image/*'};base64,${data.content_base64}`;
+      image.alt = data.name || name;
+      return;
+    }
+    if (data.preview_type === 'binary') {
+      element(preview, 'p', '该文件类型暂不支持直接预览。', 'environment-empty');
+      element(preview, 'small', '文件已经读取到，但当前工作台只提供安全的只读预览。', 'environment-empty');
+      return;
+    }
     const content = element(preview, 'pre', '', 'file-preview-content');
     content.textContent = data.content || '';
   } catch {
     preview.replaceChildren();
     element(preview, 'p', `无法预览 ${name}。`, 'environment-empty');
-    element(preview, 'small', '文件可能不是支持的文本格式，或授权已失效。', 'environment-empty');
+    element(preview, 'small', '文件可能暂时不可读取，或当前工作区授权已失效。', 'environment-empty');
   }
 }
 
@@ -2267,6 +2314,7 @@ function delegate() {
 if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
+  preloadWorkspace();
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
