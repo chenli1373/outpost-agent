@@ -449,11 +449,9 @@ function navigate() {
   const tools = [
     ['微信连接', '', 'wechat'],
     ['定时任务', '查看计划中的工作', ''],
-    ['收件箱', '查看待处理材料', ''],
-    ['产物', '', ''],
     ['设置', '连接与提醒', '']
   ];
-  const toolIcons = { '微信连接': '◉', '定时任务': '◷', '收件箱': '↓', '产物': '▣', '设置': '⚙' };
+  const toolIcons = { '微信连接': '◉', '定时任务': '◷', '设置': '⚙' };
   for (const [name, detail, kind] of tools) {
     const item = button(lowFrequency, name, () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
@@ -1013,7 +1011,7 @@ function appendEnvironmentItems(root, items, directory) {
   for (const item of Array.isArray(items) ? items : []) add(item);
 }
 function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory, rootExpanded) {
-  const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'Skills', 'uploads'];
+  const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'inbox'];
   const query = String(tree.dataset.query || '').trim();
   const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
   const selected = tree.dataset.selected || '';
@@ -1057,7 +1055,7 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
         } else {
           tree.dataset.selected = child.path;
           drawTree();
-          previewEnvironmentFile(child.item?.task_id || root.item?.task_id, child.rawPath, child.name, preview);
+          previewWorkspaceFile(child.rawPath, child.name, preview);
         }
       }, `file-tree-entry${selected === child.path ? ' selected' : ''}`);
       row.style.paddingInlineStart = `${8 + depth * 14}px`;
@@ -1077,59 +1075,27 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
 async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch, directoryToggle, setRootToggle) {
   const seedItems = [
     {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
-    ...['artifacts', 'knowledge', 'Skills', 'uploads'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
+    ...['artifacts', 'knowledge', 'inbox'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
   ];
-  let directory = '当前工作目录';
-  let primary = null;
-  let discoveryPromise = null;
-  const model = environmentTreeModel(seedItems, {}, directory);
-  model.item = {};
+  const model = environmentTreeModel(seedItems, {}, '当前工作目录');
   tree.replaceChildren();
   tree.dataset.selected = '';
   let rootExpanded = false;
   let rootLoading = false;
-
   const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded);
-  const discoverEnvironment = async () => {
-    if (primary) return primary;
-    if (discoveryPromise) return discoveryPromise;
-    discoveryPromise = (async () => {
-      const activity = await readActivity('');
-      if (!tree.isConnected) return null;
-      const tasks = (activity.tasks || []).slice(0, 5);
-      const environments = (await Promise.all(tasks.map(async task => {
-        try {
-          const response = await fetch(`/environment/${task.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
-          if (!response.ok) return null;
-          return {task, data:await response.json()};
-        } catch { return null; }
-      }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
-      if (!environments.length) return null;
-      const candidate = environments.find(item => item.data?.directory) || environments[0];
-      primary = candidate.task;
-      directory = candidate.data.directory || '当前工作目录';
-      model.name = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
-      model.rawPath = directory;
-      model.item = {task_id:primary.id};
-      directoryTitle.textContent = model.name;
-      directoryTitle.title = directory;
-      return primary;
-    })().finally(() => { discoveryPromise = null; });
-    return discoveryPromise;
-  };
   const fetchDirectory = async node => {
-    const task = await discoverEnvironment();
-    if (!task) throw Error('没有可用的工作环境');
-    const response = await fetch(`/environment/${task.id}?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch(`/workspace-tree?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
+    const directory = data.directory || model.rawPath || '当前工作目录';
+    model.rawPath = directory;
+    model.name = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
+    directoryTitle.textContent = model.name;
+    directoryTitle.title = directory;
     // Runtime 响应是唯一真实来源；预显示入口只在响应到达前存在。
     if (node === model) model.children.clear();
     else node.children.clear();
     appendEnvironmentItems(model, data.items || [], directory);
-    if (node === model && data.rules?.present) {
-      appendEnvironmentItems(model, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'规则文件'}], directory);
-    }
     node.loaded = true;
   };
   const toggleRoot = async () => {
@@ -1165,15 +1131,13 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
     render();
   });
   render();
-  // 标题和入口先可用，环境名称和 task_id 在后台发现后补齐。
-  discoverEnvironment().then(() => { if (tree.isConnected) render(); }).catch(() => {});
 }
 
-async function previewEnvironmentFile(taskId, path, name, preview) {
+async function previewWorkspaceFile(path, name, preview) {
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
   try {
-    const response = await fetch(`/environment-file/${taskId}?path=${encodeURIComponent(path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch(`/workspace-file?path=${encodeURIComponent(path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
     const head = element(preview, 'div', '', 'file-preview-heading');
