@@ -1067,7 +1067,7 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
       if (isDirectory && (expanded.has(child.path) || query)) draw(parent, child, depth + 1);
     }
   };
-  const drawTree = () => { tree.replaceChildren(); draw(tree, root, 0); if (!tree.children.length) element(tree, 'p', query ? '没有匹配的文件。' : '当前授权范围没有可展示的文件。', 'environment-empty'); };
+  const drawTree = () => { tree.replaceChildren(); draw(tree, root, 0); };
   drawTree();
 }
 
@@ -1086,12 +1086,7 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
       } catch { return null; }
     }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
     tree.replaceChildren();
-    if (!environments.length) {
-      const message = tasks.length ? '当前任务没有返回已确认的文件范围。' : '当前没有已确认的工作目录。';
-      element(tree, 'p', message, 'environment-empty');
-      element(tree, 'small', '目录和文件只在 Runtime 明确返回后显示。', 'environment-empty');
-      return;
-    }
+    if (!environments.length) return;
 
     const primary = environments.find(item => item.data?.directory) || environments[0];
     const environment = primary.data;
@@ -1114,12 +1109,10 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
       render();
     });
     render();
-    if (environments.length > 1) element(tree, 'small', `其余 ${environments.length - 1} 个工作范围未混入当前目录。`, 'environment-empty');
   } catch {
     if (!tree.isConnected) return;
     tree.replaceChildren();
-    element(tree, 'p', '工作范围暂时无法核对。', 'environment-empty');
-    button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
+    return;
   }
 }
 
