@@ -131,98 +131,193 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     issue=task.get('document_error') or task.get('recovery_block_message') or
                           ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
 
-    def workspace_scope(relative=''):
-        """List the explicit workspace roots shown by the desktop tree."""
+    def _workspace_parts(relative):
+        requested = str(relative or '').strip().replace('\\', '/').strip('/')
+        parts = [part for part in requested.split('/') if part]
+        if any(part in ('.', '..') or not part for part in parts):
+            raise ValueError('invalid workspace path')
+        return parts
+
+    def _workspace_path(relative, *, require_file=False):
+        parts = _workspace_parts(relative)
+        project = configured_roots.get('project')
+        if not parts or project is None:
+            raise FileNotFoundError(relative)
+        if parts == ['AGENTS.md']:
+            path = project / 'AGENTS.md'
+        else:
+            roots = {'artifacts': configured_roots.get('artifacts'),
+                     'knowledge': configured_roots.get('knowledge'),
+                     'inbox': configured_roots.get('inbox')}
+            root = roots.get(parts[0]) or project
+            path = root.joinpath(*parts[1:]) if parts[0] in roots else project.joinpath(*parts)
+        path = path.resolve(strict=False)
+        allowed_roots = [value for value in configured_roots.values() if value]
+        if project and project not in allowed_roots:
+            allowed_roots.append(project)
+        if not any(path == root or root in path.parents for root in allowed_roots):
+            raise ValueError('workspace path escaped root')
+        if any(part.startswith('.') for part in parts):
+            raise ValueError('hidden workspace path')
+        if require_file and (not path.is_file() or path.is_symlink()):
+            raise FileNotFoundError(relative)
+        return path, parts
+
+    def _workspace_root_for(parts):
         project = configured_roots.get('project')
         roots = {'artifacts': configured_roots.get('artifacts'),
                  'knowledge': configured_roots.get('knowledge'),
                  'inbox': configured_roots.get('inbox')}
-        requested = str(relative or '').strip().replace('\\', '/').strip('/')
-        parts = [part for part in requested.split('/') if part]
-        if any(part in ('.', '..') for part in parts):
-            raise ValueError('invalid workspace path')
+        if parts and parts[0] in roots and roots[parts[0]] is not None:
+            return roots[parts[0]], parts[1:]
+        return project, parts
 
+    def _workspace_virtual(path):
+        path = path.resolve(strict=False)
+        roots = {'artifacts': configured_roots.get('artifacts'),
+                 'knowledge': configured_roots.get('knowledge'),
+                 'inbox': configured_roots.get('inbox')}
+        for name, root in roots.items():
+            if root and (path == root or root in path.parents):
+                suffix = path.relative_to(root).as_posix()
+                return f'{name}/{suffix}' if suffix != '.' else name
+        project = configured_roots.get('project')
+        if project and (path == project or project in path.parents):
+            suffix = path.relative_to(project).as_posix()
+            return '' if suffix == '.' else suffix
+        raise ValueError('workspace path escaped root')
+
+    def workspace_scope(relative=''):
+        """List the local workspace without turning a missing directory into a read error."""
+        project = configured_roots.get('project')
+        parts = _workspace_parts(relative)
+        if not project:
+            return {'directory': '', 'items': [], 'rules': {}}
+        target, child_parts = _workspace_root_for(parts)
+        if target is None:
+            return {'directory': str(project), 'items': [], 'rules': {}}
+        target = target.joinpath(*child_parts).resolve(strict=False)
+        if target != project and not any(target == root or root in target.parents
+                                        for root in configured_roots.values() if root):
+            raise ValueError('workspace path escaped root')
+        if not target.is_dir():
+            return {'directory': str(project), 'items': [], 'rules': {}}
+
+        roots = {'artifacts': configured_roots.get('artifacts'),
+                 'knowledge': configured_roots.get('knowledge'),
+                 'inbox': configured_roots.get('inbox')}
         def visible(path):
             return not path.name.startswith('.') and not path.is_symlink()
-
         def list_directory(base, prefix):
             try:
                 children = sorted(base.iterdir(), key=lambda path: (not path.is_dir(), path.name.casefold()))
             except (OSError, ValueError):
                 return []
-            items = []
+            result = []
             for child in children:
                 if not visible(child):
                     continue
-                if child.is_dir():
-                    kind = 'directory'
-                elif child.is_file():
-                    kind = 'file'
-                else:
+                kind = 'directory' if child.is_dir() else 'file' if child.is_file() else None
+                if not kind:
                     continue
                 virtual = f'{prefix}/{child.name}' if prefix else child.name
-                items.append({'name': child.name, 'path': virtual, 'kind': kind,
-                              'status': '已授权' if kind == 'directory' else '只读'})
-            return items
+                result.append({'name': child.name, 'path': virtual, 'kind': kind,
+                               'status': '可编辑' if kind == 'file' else '可写'})
+            return result
 
+        items = list_directory(target, '/'.join(parts))
         if not parts:
-            items = []
-            agents = project / 'AGENTS.md' if project else None
-            if agents and agents.is_file() and visible(agents):
-                items.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '只读'})
+            # Keep the configured workspace roots as stable top-level entries and
+            # avoid showing the same physical directory twice from the project list.
+            configured = {root.resolve(strict=False): name for name, root in roots.items() if root}
+            items = [item for item in items
+                     if (project / item['name']).resolve(strict=False) not in configured]
             for name, root in roots.items():
                 if root is not None:
-                    items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '已授权'})
-            return {'directory': str(project) if project else '', 'items': items, 'rules': {}}
-
-        if parts == ['AGENTS.md']:
-            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
-        root = roots.get(parts[0])
-        if root is None:
-            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
-        target = (root.joinpath(*parts[1:])).resolve(strict=False)
-        if target != root and root not in target.parents:
-            raise ValueError('workspace path escaped root')
-        if not target.is_dir():
-            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
-        return {'directory': str(project) if project else '',
-                'items': list_directory(target, '/'.join(parts)), 'rules': {}}
+                    items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '可写'})
+            agents = project / 'AGENTS.md'
+            if agents.is_file() and visible(agents):
+                items = [{'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'},
+                         *[item for item in items if item['name'] != 'AGENTS.md']]
+        return {'directory': str(project), 'items': items, 'rules': {}}
 
     def workspace_file(relative):
-        project = configured_roots.get('project')
-        requested = str(relative or '').strip().replace('\\', '/').strip('/')
-        parts = [part for part in requested.split('/') if part]
-        if not parts or any(part in ('.', '..') for part in parts):
-            raise FileNotFoundError(relative)
-        if parts == ['AGENTS.md']:
-            path = project / 'AGENTS.md' if project else None
-        else:
-            roots = {'artifacts': configured_roots.get('artifacts'),
-                     'knowledge': configured_roots.get('knowledge'),
-                     'inbox': configured_roots.get('inbox')}
-            root = roots.get(parts[0])
-            if root is None:
-                raise FileNotFoundError(relative)
-            path = (root.joinpath(*parts[1:])).resolve(strict=True)
-            if path != root and root not in path.parents:
-                raise FileNotFoundError(relative)
-        if path is None or path.is_symlink() or not path.is_file() or path.name.startswith('.') or path.stat().st_size > 16 * 1024 * 1024:
+        path, parts = _workspace_path(relative, require_file=True)
+        if path.stat().st_size > 16 * 1024 * 1024:
             raise FileNotFoundError(relative)
         raw = path.read_bytes()
         mime_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        virtual = '/'.join(parts)
         if mime_type == 'application/pdf' or path.suffix.casefold() == '.pdf':
-            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': 'application/pdf',
-                    'preview_type': 'pdf', 'content_base64': base64.b64encode(raw).decode('ascii')}
+            return {'name': path.name, 'path': virtual, 'mime_type': 'application/pdf',
+                    'preview_type': 'pdf', 'content_base64': base64.b64encode(raw).decode('ascii'),
+                    'editable': False}
         if mime_type.startswith('image/'):
-            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
-                    'preview_type': 'image', 'content_base64': base64.b64encode(raw).decode('ascii')}
+            return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
+                    'preview_type': 'image', 'content_base64': base64.b64encode(raw).decode('ascii'),
+                    'editable': False}
         try:
             content = raw.decode('utf-8')
         except UnicodeDecodeError:
-            return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
-                    'preview_type': 'binary', 'size': len(raw)}
-        return {'name': path.name, 'path': '/'.join(parts), 'mime_type': mime_type,
-                'preview_type': 'text', 'content': content}
+            return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
+                    'preview_type': 'binary', 'size': len(raw), 'editable': False}
+        return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
+                'preview_type': 'text', 'content': content, 'editable': True}
+
+    def workspace_action(payload):
+        if not isinstance(payload, dict):
+            raise ValueError('invalid workspace action')
+        action = str(payload.get('action') or '')
+        raw_path = str(payload.get('path') or '')
+        if action == 'save':
+            path, parts = _workspace_path(raw_path, require_file=True)
+            content = payload.get('content')
+            if not isinstance(content, str) or len(content.encode('utf-8')) > 16 * 1024 * 1024:
+                raise ValueError('invalid file content')
+            try:
+                path.write_text(content, encoding='utf-8', newline='')
+            except OSError as error:
+                raise ValueError('文件保存失败') from error
+            return {'ok': True, 'action': action, 'path': '/'.join(parts), 'name': path.name}
+
+        parts = _workspace_parts(raw_path)
+        if action in {'create-folder', 'create-file'}:
+            name = str(payload.get('name') or '').strip()
+            if not name or '/' in name or '\\' in name or name in {'.', '..'} or name.startswith('.'):
+                raise ValueError('invalid name')
+            parent = _workspace_path(raw_path)[0] if raw_path else configured_roots.get('project')
+            if parent is None or not parent.is_dir():
+                raise FileNotFoundError(raw_path)
+            target = (parent / name).resolve(strict=False)
+            if target.parent != parent.resolve(strict=False) or target.exists():
+                raise ValueError('目标已存在或路径无效')
+            if action == 'create-folder':
+                target.mkdir()
+            else:
+                target.write_text('', encoding='utf-8')
+            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
+
+        path, parts = _workspace_path(raw_path)
+        if action == 'rename':
+            name = str(payload.get('name') or '').strip()
+            if not path.exists() or not name or '/' in name or '\\' in name or name.startswith('.'):
+                raise ValueError('invalid rename')
+            target = (path.parent / name).resolve(strict=False)
+            if target.parent != path.parent or target.exists():
+                raise ValueError('目标已存在或路径无效')
+            path.rename(target)
+            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
+        if action == 'delete':
+            if not path.exists() or path == configured_roots.get('project'):
+                raise ValueError('invalid delete')
+            if path.is_dir():
+                if any(path.iterdir()):
+                    raise ValueError('文件夹不为空')
+                path.rmdir()
+            else:
+                path.unlink()
+            return {'ok': True, 'action': action, 'path': '/'.join(parts)}
+        raise ValueError('unknown workspace action')
 
     def environment_scope(task_id, relative=''):
         """Return only files covered by the task's persisted read grant.
@@ -501,7 +596,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
-                       '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs',
+                       '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
@@ -511,6 +606,17 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if self.path == '/workspace-action':
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 16 * 1024 * 1024:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    result = workspace_action(payload)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                    return self.reply(json.dumps({'ok': False, 'error': str(error) or '工作区操作失败'}, ensure_ascii=False).encode(), status=400)
+
             if self.path.startswith('/runtime/work-progress/'):
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
