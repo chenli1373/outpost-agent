@@ -933,7 +933,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     registered_mcp_tools = frozenset(
         f'mcp:{spec.name}:{tool}'
         for spec in (mcp_registry.list() if mcp_registry is not None else ())
-        if spec.replay_mounts or spec.endpoint
         for tool, _ in spec.tool_risks
     )
     allowed_trace_entries = frozenset({'desktop', 'cli', 'wechat', 'wechat_text', 'scheduler', 'connector'})
@@ -2325,6 +2324,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.exception_handler(KeyError)
     async def missing(_request: Request, error: KeyError):
         return JSONResponse({'detail': 'Record not found'}, status_code=404)
+
+    @app.exception_handler(PermissionError)
+    async def forbidden(_request: Request, error: PermissionError):
+        return JSONResponse({'detail': str(error)}, status_code=403)
 
     @app.exception_handler(StateConflict)
     @app.exception_handler(ContextLimit)
