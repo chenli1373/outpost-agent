@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
+from ...config import DeploymentConfig
 
 PORT = 8765
 
@@ -62,7 +63,11 @@ def main(root, argv=()):
     if args.continue_latest:
         chat_options.append('--continue')
     state = root / '.personal-ai'
-    inbox = root / 'inbox'
+    deployment = DeploymentConfig.from_env()
+    inbox = deployment.path(deployment.inbox_dir, root)
+    output_root = (deployment.path(deployment.output_dir, root)
+                   if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs')
+    knowledge = launch_directory / 'knowledge'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox.mkdir(exist_ok=True)
     service = None
@@ -97,7 +102,9 @@ def main(root, argv=()):
         wait_for_runtime(service, state, port)
         if args.desktop:
             from .desktop_bridge import desktop_server
-            server, url = desktop_server(root / 'frontend' / 'workbench', state, port, mode='product', desktop=True)
+            server, url = desktop_server(root / 'frontend' / 'workbench', state, port, mode='product', desktop=True,
+                                         workspace_roots={'project': launch_directory, 'artifacts': output_root,
+                                                         'knowledge': knowledge, 'inbox': inbox})
             desktop_url_file = state / 'desktop-url'
             desktop_url_file.write_text('org.outpost.desktop', encoding='utf-8')
             try:

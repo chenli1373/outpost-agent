@@ -17,10 +17,12 @@ from threading import Lock
 from ...domain.session import protected_project_path
 
 
-def desktop_server(directory, state, port, *, mode='product', desktop=True):
+def desktop_server(directory, state, port, *, mode='product', desktop=True, workspace_roots=None):
     key = token_urlsafe(32)
     runtime = f'http://127.0.0.1:{port}'
     lock = Lock()
+    configured_roots = {name: Path(value).expanduser().resolve(strict=False)
+                        for name, value in (workspace_roots or {}).items() if value}
 
     def call(path, method='GET', body=None):
         request = Request(runtime + path, method=method,
@@ -128,6 +130,87 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                                  'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))},
                     issue=task.get('document_error') or task.get('recovery_block_message') or
                           ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
+
+    def workspace_scope(relative=''):
+        """List the explicit workspace roots shown by the desktop tree."""
+        project = configured_roots.get('project')
+        roots = {'artifacts': configured_roots.get('artifacts'),
+                 'knowledge': configured_roots.get('knowledge'),
+                 'inbox': configured_roots.get('inbox')}
+        requested = str(relative or '').strip().replace('\\', '/').strip('/')
+        parts = [part for part in requested.split('/') if part]
+        if any(part in ('.', '..') for part in parts):
+            raise ValueError('invalid workspace path')
+
+        def visible(path):
+            return not path.name.startswith('.') and not path.is_symlink()
+
+        def list_directory(base, prefix):
+            try:
+                children = sorted(base.iterdir(), key=lambda path: (not path.is_dir(), path.name.casefold()))
+            except (OSError, ValueError):
+                return []
+            items = []
+            for child in children:
+                if not visible(child):
+                    continue
+                if child.is_dir():
+                    kind = 'directory'
+                elif child.is_file():
+                    kind = 'file'
+                else:
+                    continue
+                virtual = f'{prefix}/{child.name}' if prefix else child.name
+                items.append({'name': child.name, 'path': virtual, 'kind': kind,
+                              'status': '已授权' if kind == 'directory' else '只读'})
+            return items
+
+        if not parts:
+            items = []
+            agents = project / 'AGENTS.md' if project else None
+            if agents and agents.is_file() and visible(agents):
+                items.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '只读'})
+            for name, root in roots.items():
+                if root is not None:
+                    items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '已授权'})
+            return {'directory': str(project) if project else '', 'items': items, 'rules': {}}
+
+        if parts == ['AGENTS.md']:
+            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
+        root = roots.get(parts[0])
+        if root is None:
+            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
+        target = (root.joinpath(*parts[1:])).resolve(strict=False)
+        if target != root and root not in target.parents:
+            raise ValueError('workspace path escaped root')
+        if not target.is_dir():
+            return {'directory': str(project) if project else '', 'items': [], 'rules': {}}
+        return {'directory': str(project) if project else '',
+                'items': list_directory(target, '/'.join(parts)), 'rules': {}}
+
+    def workspace_file(relative):
+        project = configured_roots.get('project')
+        requested = str(relative or '').strip().replace('\\', '/').strip('/')
+        parts = [part for part in requested.split('/') if part]
+        if not parts or any(part in ('.', '..') for part in parts):
+            raise FileNotFoundError(relative)
+        if parts == ['AGENTS.md']:
+            path = project / 'AGENTS.md' if project else None
+        else:
+            roots = {'artifacts': configured_roots.get('artifacts'),
+                     'knowledge': configured_roots.get('knowledge'),
+                     'inbox': configured_roots.get('inbox')}
+            root = roots.get(parts[0])
+            if root is None:
+                raise FileNotFoundError(relative)
+            path = (root.joinpath(*parts[1:])).resolve(strict=True)
+            if path != root and root not in path.parents:
+                raise FileNotFoundError(relative)
+        if path is None or path.is_symlink() or not path.is_file() or path.name.startswith('.') or path.stat().st_size > 1024 * 1024:
+            raise FileNotFoundError(relative)
+        content = path.read_bytes().decode('utf-8', errors='replace')
+        return {'name': path.name, 'path': '/'.join(parts),
+                'mime_type': mimetypes.guess_type(path.name)[0] or 'text/plain', 'content': content}
 
     def environment_scope(task_id, relative=''):
         """Return only files covered by the task's persisted read grant.
@@ -296,6 +379,19 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True):
                 return self.send_error(403)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            workspace = urlsplit(self.path)
+            if workspace.path == '/workspace-tree':
+                try:
+                    path = parse_qs(workspace.query).get('path', [''])[0]
+                    return self.reply(json.dumps(workspace_scope(path), ensure_ascii=False).encode())
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=404)
+            if workspace.path == '/workspace-file':
+                try:
+                    path = parse_qs(workspace.query).get('path', [''])[0]
+                    return self.reply(json.dumps(workspace_file(path), ensure_ascii=False).encode())
+                except (OSError, KeyError, TypeError, ValueError, FileNotFoundError):
+                    return self.send_error(404)
             environment_match = re.fullmatch(r'/environment/([1-9][0-9]*)', self.path)
             if environment_match:
                 try:
