@@ -448,17 +448,25 @@ function navigate() {
 
   const lowFrequency = navSection(nav, '其他功能');
   const tools = [
+    ['微信连接', '', 'wechat'],
     ['定时任务', '查看计划中的工作', ''],
     ['收件箱', '查看待处理材料', ''],
     ['产物', '', ''],
     ['设置', '连接与提醒', '']
   ];
-  const toolIcons = { '定时任务': '◷', '收件箱': '↓', '产物': '▣', '设置': '⚙' };
-  for (const [name, detail] of tools) {
+  const toolIcons = { '微信连接': '◉', '定时任务': '◷', '收件箱': '↓', '产物': '▣', '设置': '⚙' };
+  for (const [name, detail, kind] of tools) {
     const item = button(lowFrequency, name, () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
     item.dataset.toolIcon = toolIcons[name] || '•';
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
+    if (kind === 'wechat') {
+      item.classList.add('wechat-nav-item');
+      item.dataset.connected = String(!!wechatState?.bound);
+      const status = element(item, 'span', '', 'wechat-nav-connection');
+      element(status, 'span', '', 'wechat-status-dot');
+      element(status, 'span', wechatState?.bound ? '已连接' : '未连接');
+    }
     if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
 
@@ -1245,7 +1253,6 @@ function openSearch() {
   search.focus();
 }
 $('#searchButton').onclick = openSearch;
-$('#wechatButton').onclick = () => show('微信连接');
 jumpLatest.onclick = () => {
   feed.scrollTo({top: feed.scrollHeight, behavior: 'smooth'});
   jumpLatest.hidden = true;
@@ -2367,8 +2374,6 @@ async function loadWechatSessionSnapshot() {
 async function loadWechatState() {
   try { wechatState = await wechatRequest('/integrations/wechat'); }
   catch { wechatState = null; }
-  const button = $('#wechatButton');
-  if (button) { button.classList.toggle('connected', !!wechatState?.bound); button.classList.toggle('unbound', wechatState && !wechatState.bound); button.textContent = wechatState?.bound ? '微信已连接' : '微信'; }
   await loadWechatSessionSnapshot();
   if (live) navigate();
   return wechatState;

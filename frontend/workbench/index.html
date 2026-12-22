@@ -740,6 +740,12 @@
     [data-desktop=true] .nav-section.nav-tools .side-item::before { content:attr(data-tool-icon); width:20px; height:20px; display:grid; place-items:center; color:var(--muted); font-size:15px; line-height:1; grid-row:1 / span 2; }
     [data-desktop=true] .nav-section.nav-tools .side-item.active::before { color:var(--blue); }
     [data-desktop=true] .nav-section.nav-tools .side-item .area-detail { display:block; font-size:10px; line-height:1.25; grid-column:2; }
+[data-desktop=true] .nav-section.nav-tools .wechat-nav-item { display:flex; align-items:center; gap:10px; }
+[data-desktop=true] .nav-section.nav-tools .wechat-nav-item::before { flex:0 0 20px; grid-row:auto; }
+[data-desktop=true] .wechat-nav-connection { display:inline-flex; align-items:center; gap:5px; margin-left:auto; color:var(--muted); font-size:11px; white-space:nowrap; }
+[data-desktop=true] .wechat-status-dot { width:7px; height:7px; border-radius:50%; flex:0 0 7px; background:#9298a2; }
+[data-desktop=true] .wechat-nav-item[data-connected=true] .wechat-status-dot { background:var(--green); }
+[data-desktop=true] .wechat-nav-item[data-connected=true] .wechat-nav-connection { color:var(--green); }
     [data-desktop=true] .nav-section.nav-tools .section-label { padding-bottom:4px; }
     [data-desktop=true] .inspector { padding: 22px 20px; overflow-y: auto; }
     [data-desktop=true] .inspector > header { min-height: 32px; margin-bottom: 12px; }
@@ -1028,7 +1034,7 @@
     <div class="topbar-actions">
       <span id="connectionStatus" class="connection-status" role="status" hidden>正在连接…</span>
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
-      <button class="quiet-button" id="wechatButton" type="button" aria-label="微信连接">微信</button><button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
+      <button class="quiet-button" id="searchButton">查找 <kbd class="wide">Ctrl K</kbd></button>
       <select class="theme-button icon-button" aria-label="外观" id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
     </div>
   </header>
