@@ -16,8 +16,8 @@ const panel = $('#details');
 const workspace = $('.workspace');
 const sidebarResizer = $('#sidebarResizer');
 const inspectorResizer = $('#inspectorResizer');
-const layoutPreferenceKey = 'outpost.workbench.layout.v2';
-let layoutPreferences = {sidebar:252, inspector:348, documents:40};
+const layoutPreferenceKey = 'outpost.workbench.layout.v4';
+let layoutPreferences = {sidebar:252, inspector:500, documents:40};
 try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
 const dialog = $('dialog');
 const search = $('dialog input');
@@ -808,14 +808,17 @@ function render() {
   saveDesktop();
   if (live) {
     editor.placeholder = area === 'proactive' ? '随便聊聊，不会读取工作内容' : (current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情');
-    $('#delegate').hidden = current === hub || area === 'proactive';
-    $('#delegate').style.display = current === hub || area === 'proactive' ? 'none' : '';
+    const canSaveWorkSummary = area === 'work' && current !== hub;
+    $('#delegate').hidden = !canSaveWorkSummary;
+    $('#delegate').style.display = canSaveWorkSummary ? '' : 'none';
     $('#delegate').textContent = '保存工作摘要';
     $('#delegate').title = '保存为工作摘要，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
-  $('#panelButton').textContent = '工作环境';
-  $('#details').setAttribute('aria-label', '工作环境');
+  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
+  $('#panelButton').textContent = opened ? `收起${environmentLabel}` : `打开${environmentLabel}`;
+  $('#panelButton').setAttribute('aria-expanded', String(!!opened));
+  $('#details').setAttribute('aria-label', environmentLabel);
   $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
@@ -890,23 +893,20 @@ function renderWorkspaceEnvironment(parent) {
   const [runtimeState, runtimeTone] = runtimeDisplayState();
   const intro = element(parent, 'p', '', 'environment-intro');
   intro.textContent = activeChat
-    ? '这是独立的主动聊天空间，不读取工作内容。'
-    : '这里显示当前会话实际获得的工作范围，不会自行扫描或猜测目录。';
+    ? '只保留主动聊天历史，不读取工作目录、任务或工作规则。'
+    : '只显示当前会话已确认的工作范围，不自行扫描目录。';
 
   const sessionCard = element(parent, 'section', '', 'environment-card environment-session-card');
   const sessionHeading = element(sessionCard, 'div', '', 'environment-card-heading');
-  element(sessionHeading, 'strong', activeChat ? '主动聊天' : '当前会话');
+  element(sessionHeading, 'strong', activeChat ? '聊天环境' : '当前会话');
   element(sessionHeading, 'span', activeChat ? '独立上下文' : area === 'work' ? '工作 Session' : '总会话', 'environment-badge');
   const meta = element(sessionCard, 'div', '', 'environment-meta');
   const sessionLabel = activeChat ? (proactiveCurrent?.title || '聊天 Session') : (current?.title || (area === 'work' ? '工作 Session' : '总会话'));
   const rows = activeChat
-    ? [['会话', sessionLabel], ['上下文', '仅保留主动聊天历史'], ['工作内容', '不读取']]
+    ? [['上下文', '仅主动聊天历史'], ['工作内容', '已隔离'], ['持久任务', '不会在此创建']]
     : [['会话', sessionLabel], ['任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['状态', busy ? '正在处理' : '可以继续交流']];
   for (const [label, value] of rows) { const row = element(meta, 'div'); element(row, 'span', label); element(row, 'span', value); }
-  if (activeChat) {
-    element(sessionCard, 'p', '主动聊天不会读取工作目录、工作 Session、任务上下文或工作产物。', 'environment-empty');
-    return;
-  }
+  if (activeChat) return;
 
   const sandboxCard = element(parent, 'section', '', 'environment-card environment-sandbox-card');
   const sandboxHeading = element(sandboxCard, 'div', '', 'environment-card-heading');
@@ -915,19 +915,20 @@ function renderWorkspaceEnvironment(parent) {
   stateBadge.id = 'environmentRuntimeState';
   element(sandboxCard, 'p', '当前会话的运行环境与授权范围', 'environment-subtitle');
   const sandboxMeta = element(sandboxCard, 'div', '', 'environment-meta');
-  const rows2 = [['Runtime', runtimeState], ['权限', busy ? '本轮正在使用' : '按请求核对'], ['目录', '等待工作范围返回']];
+  const rows2 = [['Runtime', runtimeState], ['权限', busy ? '本轮正在使用' : '按请求核对'], ['目录', '正在核对…']];
   for (const [label, value] of rows2) { const row = element(sandboxMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
 
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
   const directoryHeading = element(directoryPane, 'div', '', 'file-pane-heading');
   element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
-  element(directoryHeading, 'small', '只显示已授权范围', 'file-status');
+  const directoryTools = element(directoryHeading, 'div', '', 'file-pane-tools');
+  const refreshFiles = button(directoryTools, '↻', () => show('工作环境', false), 'icon-button');
+  refreshFiles.setAttribute('aria-label', '重新读取工作目录');
+  refreshFiles.title = '重新读取工作目录';
   const directoryMeta = element(directoryPane, 'div', '', 'environment-meta file-pane-meta');
-  const directoryName = live ? '等待核对' : '开发预览目录';
-  const directoryState = live ? '尚未返回' : '离线演示';
-  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', directoryName);
-  const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', directoryState);
+  const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', live ? '正在核对…' : '开发预览目录');
+  const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', live ? '正在核对…' : '离线演示');
   const tree = element(directoryPane, 'div', '', 'file-tree');
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
   documentResizer.setAttribute('role', 'separator');
@@ -941,7 +942,7 @@ function renderWorkspaceEnvironment(parent) {
   const preview = element(previewPane, 'div', '', 'file-preview');
   element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
+  if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow, sandboxMeta);
   else {
     element(tree, 'small', '离线演示 · 未连接 Runtime', 'environment-empty');
     for (const [name, kind] of [['AGENTS.md', '规则文件 · 演示'], ['outputs/', '产物目录 · 演示'], ['inbox/', '收件箱 · 演示']]) {
@@ -950,9 +951,9 @@ function renderWorkspaceEnvironment(parent) {
     }
   }
 }
-async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
+async function loadEnvironmentData(tree, preview, directoryRow, stateRow, sandboxMeta) {
   tree.replaceChildren();
-  element(tree, 'p', '正在核对当前 Runtime 的工作状态…', 'environment-empty');
+  element(tree, 'p', '正在核对当前 Runtime 的工作范围…', 'environment-empty');
   try {
     const data = await readActivity('');
     if (!tree.isConnected) return;
@@ -966,34 +967,43 @@ async function loadEnvironmentData(tree, preview, directoryRow, stateRow) {
     }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
     tree.replaceChildren();
     if (!environments.length) {
-      element(tree, 'p', tasks.length ? '当前任务没有返回可展示的授权文件范围。' : '当前没有已确认的后台任务或产物。', 'environment-empty');
-      element(tree, 'small', '只显示 Runtime 已确认的读取范围，不会自行扫描目录。', 'environment-empty');
+      const message = tasks.length ? '当前任务没有返回已确认的文件范围。' : '当前没有已确认的工作目录。';
+      element(tree, 'p', message, 'environment-empty');
+      element(tree, 'small', '目录和文件只在 Runtime 明确返回后显示。', 'environment-empty');
+      directoryRow.lastElementChild.textContent = '未确认';
+      stateRow.lastElementChild.textContent = '等待工作范围';
+      sandboxMeta.lastElementChild.lastElementChild.textContent = '未确认';
       return;
     }
-    const overview = element(tree, 'p', `已确认 ${environments.length} 个工作范围 · 默认展开最近一项`, 'environment-empty');
-    overview.classList.add('environment-overview');
-    environments.forEach(({task, data:environment}, index) => {
-      const group = element(tree, 'details', '', 'environment-scope');
-      group.open = index === 0;
-      const summary = element(group, 'summary');
-      element(summary, 'strong', task.title || `任务 ${task.id}`);
-      element(summary, 'span', environment.items?.length ? `${environment.items.length} 项` : '仅规则', 'file-status');
-      if (environment.directory) {
-        directoryRow.lastElementChild.textContent = environment.directory;
-        stateRow.lastElementChild.textContent = '已返回授权范围';
-      }
-      const rules = environment.rules || {};
-      const rule = button(group, '', () => { $('#notice').textContent = rules.loaded ? 'AGENTS.md 已加载到该任务上下文。' : rules.present ? 'AGENTS.md 存在，但尚未确认已加载。' : '当前项目没有 AGENTS.md。'; }, 'quiet-button');
-      element(rule, 'span', '▸', 'file-icon'); element(rule, 'span', 'AGENTS.md'); element(rule, 'span', rules.loaded ? '项目规则 · 已加载' : rules.present ? '项目规则 · 未加载' : '项目规则 · 不存在', 'file-status');
-      for (const item of environment.items || []) {
-        const entry = button(group, '', () => item.kind === 'file' ? previewEnvironmentFile(task.id, item.path, item.name, preview) : ($('#notice').textContent = `${item.path} · 目录，仅显示已授权范围`), 'quiet-button');
-        element(entry, 'span', item.kind === 'directory' ? '▾' : '▸', 'file-icon'); element(entry, 'span', item.path); element(entry, 'span', item.kind === 'file' ? '只读预览' : '目录', 'file-status');
-      }
-    });
+
+    // The right panel is a workspace, not an activity feed. Use the newest
+    // confirmed scope as the current file tree and keep other scopes implicit.
+    const primary = environments.find(item => item.data?.directory) || environments[0];
+    const environment = primary.data;
+    directoryRow.lastElementChild.textContent = environment.directory || '未确认';
+    stateRow.lastElementChild.textContent = environment.directory ? '已确认授权范围' : '未确认';
+    sandboxMeta.lastElementChild.lastElementChild.textContent = environment.directory ? '已确认' : '未确认';
+
+    const root = element(tree, 'div', '', 'file-tree-root');
+    element(root, 'strong', environment.directory || '当前工作目录');
+    element(root, 'small', '当前 Session 可读 · 只读预览');
+    const rules = environment.rules || {};
+    if (rules.present || rules.loaded) {
+      const rule = button(tree, '', () => { $('#notice').textContent = rules.loaded ? 'AGENTS.md 已加载到当前工作范围。' : 'AGENTS.md 存在，但尚未确认已加载。'; }, 'quiet-button');
+      element(rule, 'span', '▸', 'file-icon'); element(rule, 'span', 'AGENTS.md'); element(rule, 'span', rules.loaded ? '项目规则 · 已加载' : '项目规则 · 未加载', 'file-status');
+    }
+    for (const item of environment.items || []) {
+      const entry = button(tree, '', () => item.kind === 'file' ? previewEnvironmentFile(primary.task.id, item.path, item.name, preview) : ($('#notice').textContent = `${item.path} · 目录，仅显示已授权范围`), 'quiet-button');
+      element(entry, 'span', item.kind === 'directory' ? '▾' : '▸', 'file-icon'); element(entry, 'span', item.path || item.name); element(entry, 'span', item.kind === 'file' ? '只读预览' : '目录', 'file-status');
+    }
+    if (environments.length > 1) element(tree, 'small', `另有 ${environments.length - 1} 个已确认工作范围，未混入当前目录。`, 'environment-empty');
   } catch {
     if (!tree.isConnected) return;
     tree.replaceChildren();
-    element(tree, 'p', '工作状态暂时无法核对。', 'environment-empty');
+    directoryRow.lastElementChild.textContent = '无法确认';
+    stateRow.lastElementChild.textContent = '核对失败';
+    sandboxMeta.lastElementChild.lastElementChild.textContent = '无法确认';
+    element(tree, 'p', '工作范围暂时无法核对。', 'environment-empty');
     button(tree, '重新读取', () => show('工作环境'), 'quiet-button');
   }
 }
@@ -1040,7 +1050,7 @@ function applyLayoutPreferences() {
 }
 function resetLayout(kind) {
   if (kind === 'sidebar') layoutPreferences.sidebar = 252;
-  else if (kind === 'inspector') layoutPreferences.inspector = 348;
+  else if (kind === 'inspector') layoutPreferences.inspector = 500;
   else layoutPreferences.documents = 40;
   applyLayoutPreferences();
   saveLayoutPreferences();
@@ -1107,7 +1117,7 @@ function show(name,focus=true) {
   $('.workspace').classList.toggle('expanded',!!name);
   applyLayoutPreferences();
   const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
-  $('#panelButton').textContent = name ? `收起${name === '工作环境' ? environmentLabel : '详情'}` : environmentLabel;
+  $('#panelButton').textContent = name ? `收起${name === '工作环境' ? environmentLabel : '详情'}` : `打开${environmentLabel}`;
   $('#panelButton').setAttribute('aria-expanded',String(!!name));
   navigate();
   panel.replaceChildren();
@@ -1121,9 +1131,14 @@ function show(name,focus=true) {
     const activeChat = area === 'proactive';
     const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
     icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
-  }
-  element(heading,'h2',name === '工作环境' ? (area === 'proactive' ? '聊天环境' : '沙箱') : pageTitle(name));
-  const close = button(header,'关闭',()=>show(''));
+    element(heading,'h2',activeChat ? '聊天环境' : '沙箱');
+    const headerMeta = element(heading, 'div', '', 'environment-header-meta');
+    const sessionLabel = activeChat ? (proactiveCurrent?.title || '聊天 Session') : (current?.title || (area === 'work' ? '工作 Session' : '总会话'));
+    const [runtimeState] = runtimeDisplayState();
+    element(headerMeta, 'span', activeChat ? `${sessionLabel} · 独立上下文` : `${sessionLabel} · 当前目录`);
+    element(headerMeta, 'span', activeChat ? '工作内容已隔离' : `● ${runtimeState}`);
+  } else element(heading,'h2',pageTitle(name));
+  const close = button(header, name === '工作环境' ? `收起${area === 'proactive' ? '聊天环境' : '工作环境'}` : '关闭',()=>show(''));
   if (name === '工作环境') {
     renderWorkspaceEnvironment(panel);
   } else if (name === '对话详情') {
@@ -1307,6 +1322,7 @@ function restoreDesktop(saved) {
     if (saved.area==='work') setArea('work');
     else { area = 'daily'; navigate(); render(); }
     if (opened) show(opened, false);
+    else if (!panel.hidden) show('', false);
   }
   desktopReady = true;
   editor.addEventListener('input',()=>saveDesktop());

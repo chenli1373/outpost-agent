@@ -442,7 +442,7 @@
     /* Desktop mode keeps the complete WebKit workbench. GTK owns only the
        window shell; business navigation and state stay in one place. */
     [data-desktop=true] { background:var(--bg); }
-    [data-desktop=true] .app {grid-template-rows:minmax(0,1fr); background:var(--bg)}
+    [data-desktop=true] .app {grid-template-rows:58px minmax(0,1fr); background:var(--bg)}
     [data-desktop=true] .workspace {display:grid; grid-template-columns:248px minmax(0,1fr); min-height:0;}
     [data-desktop=true] .sidebar {display:flex; padding:16px 12px; background:var(--surface-solid);}
     [data-desktop=true] .main {min-width:0; min-height:0; background:var(--paper);}
@@ -496,9 +496,15 @@
     #empty p { max-width:42ch; margin:0 auto; line-height:1.7; }
     .hub-shortcuts { margin-top:20px; }
     .hub-shortcuts button { border-radius:10px; }
-    [data-desktop=true] .topbar {display:none}
-    [data-desktop=true] .topbar:has(#connectionRetry:not([hidden])) {display:flex;position:absolute;top:0;right:0;z-index:9}
-    [data-desktop=true] .topbar :is(.brand,#menu,#searchButton,#theme) {display:none}
+    [data-desktop=true] .topbar {display:flex; min-height:58px; padding-inline:18px; background:var(--surface-solid); backdrop-filter:none;}
+    [data-desktop=true] .topbar .brand {display:flex; min-width:180px;}
+    [data-desktop=true] .topbar #menu,
+    [data-desktop=true] .topbar #searchButton,
+    [data-desktop=true] .topbar #theme {display:inline-flex;}
+    [data-desktop=true] .topbar #menu {order:-1;}
+    [data-desktop=true] .topbar-actions {gap:4px;}
+    [data-desktop=true] .topbar .connection-status {display:inline-flex;}
+    [data-desktop=true] .topbar .connection-status[hidden] {display:none;}
     [data-desktop=true] .main-header {min-height:68px}
     [data-desktop=true] .sidebar {padding-top:20px}
     [data-desktop=true] .main {min-width:0}
@@ -673,14 +679,14 @@
        navigation surface. History scrolls inside its own region instead of
        pushing product actions below the fold. */
     [data-desktop=true] .workspace { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 0 0; }
-    [data-desktop=true] .workspace.expanded { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 6px var(--inspector-width, 348px); }
+    [data-desktop=true] .workspace.expanded { grid-template-columns: var(--sidebar-width, 252px) 6px minmax(0, 1fr) 6px var(--inspector-width, 500px); }
     [data-desktop=true] .pane-resizer { display: block; position: relative; z-index: 2; cursor: col-resize; touch-action: none; }
     [data-desktop=true] .pane-resizer::after { content: ''; position: absolute; inset: 0 2px; background: transparent; transition: background .16s ease; }
     [data-desktop=true] .pane-resizer:hover::after,
     [data-desktop=true] .pane-resizer:focus-visible::after,
     [data-desktop=true] .pane-resizer.is-dragging::after { background: var(--blue); opacity: .45; }
     [data-desktop=true] .workspace:not(.expanded) #inspectorResizer { visibility: hidden; pointer-events: none; }
-    [data-desktop=true] .sidebar { padding: 18px 12px 16px; overflow: hidden; }
+    [data-desktop=true] .sidebar { padding: 18px 12px 16px; overflow: hidden; background:var(--surface-solid); }
     [data-desktop=true] .sidebar nav { min-height: 0; display: flex; flex-direction: column; gap: 0; }
     [data-desktop=true] .sidebar nav { overflow-y: auto; overflow-x: hidden; padding-right: 2px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
     [data-desktop=true] .sidebar nav::-webkit-scrollbar { width: 7px; }
@@ -937,6 +943,50 @@
   [data-desktop=true] .environment-document-split > .inner-pane-resizer { display: none; }
 }
 </style>
+<style>
+/* Final desktop information hierarchy: global bar, environment summary, and a real file workspace. */
+[data-desktop=true] .topbar { border-bottom-color: var(--line); }
+[data-desktop=true] .topbar .brand-mark { width:26px; height:26px; }
+[data-desktop=true] .topbar .brand strong { font-size:14px; }
+[data-desktop=true] .topbar .brand span { font-size:11px; }
+[data-desktop=true] .inspector { display:flex; flex-direction:column; padding:16px 14px; }
+[data-desktop=true] .inspector > header { flex:0 0 auto; align-items:flex-start; }
+[data-desktop=true] .inspector > .environment-document-split { flex:1 1 auto; min-height:0; margin-top:10px; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+[data-desktop=true] .inspector > .environment-document-split .environment-pane { overflow:auto; }
+[data-desktop=true] .inspector-heading { align-items:flex-start; }
+[data-desktop=true] .inspector-heading h2 { margin-top:1px; }
+[data-desktop=true] .inspector-heading h2 { flex:0 0 auto; white-space:nowrap; }
+[data-desktop=true] .environment-header-meta { display:grid; flex:1 1 auto; gap:2px; margin-left:1px; min-width:0; }
+[data-desktop=true] .environment-header-meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:11px; line-height:1.35; }
+[data-desktop=true] .environment-header-meta span:last-child { color:var(--green); }
+[data-desktop=true] .environment-card { border-top:1px solid var(--line); border-radius:0; }
+[data-desktop=true] .environment-session-card { padding-top:14px; }
+[data-desktop=true] .environment-sandbox-card { padding-bottom:14px; }
+[data-desktop=true] .environment-document-split { min-height:300px; }
+[data-desktop=true] .environment-document-split .environment-pane { overflow:hidden; }
+[data-desktop=true] .environment-document-split .file-pane-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+[data-desktop=true] .environment-document-split .file-pane-title { flex:0 0 auto; white-space:nowrap; }
+[data-desktop=true] .environment-document-split .file-pane-heading .file-status { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[data-desktop=true] .file-pane-tools { display:flex; flex:0 0 auto; gap:3px; }
+[data-desktop=true] .file-pane-tools .icon-button { min-width:26px; min-height:26px; padding:0; border:1px solid var(--line); border-radius:7px; font-size:14px; }
+[data-desktop=true] .file-tree { min-width:0; max-height:360px; overflow:auto; }
+[data-desktop=true] .file-tree button { min-width:0; }
+[data-desktop=true] .file-tree button > span:nth-child(2) { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[data-desktop=true] .file-tree button .file-status { max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[data-desktop=true] .file-tree-root { display:grid; gap:5px; margin:0 0 6px; color:var(--subtle); font-size:11px; }
+[data-desktop=true] .file-tree-root strong { color:var(--text); font-size:12px; font-weight:600; }
+[data-desktop=true] .file-tree-root small { color:var(--muted); }
+[data-desktop=true] .file-preview { min-width:0; }
+[data-desktop=true] .environment-scope { border:0; padding:0; }
+[data-desktop=true] .environment-scope summary { padding-inline:0; }
+[data-desktop=true] .environment-scope summary strong { font-size:11px; font-weight:500; }
+[data-desktop=true] .environment-scope summary .file-status { display:none; }
+@media (max-width: 1100px) and (min-width: 821px) {
+  [data-desktop=true] .topbar .brand { min-width:145px; }
+  [data-desktop=true] .topbar { padding-inline:10px; }
+}
+</style>
+
 </head>
 <body data-layout="c">
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
