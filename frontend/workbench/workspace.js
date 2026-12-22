@@ -348,15 +348,56 @@ function navSection(parent, title, hint='') {
 function sessionList(parent, className='') {
   return element(parent, 'div', '', `session-list ${className}`.trim());
 }
-function sessionRow(parent, session, label, action, active=false, detail='') {
+function sessionDate(session) {
+  const values = [session.updated_at, session.created_at, ...((session.messages || []).map(message => message.created_at).filter(Boolean))];
+  const value = values.find(Boolean);
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date : null;
+}
+function sessionGroup(date) {
+  if (!date) return '更早';
+  const now = new Date();
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterday = new Date(start); yesterday.setDate(start.getDate() - 1);
+  if (date >= start) return '今天';
+  if (date >= yesterday) return '昨天';
+  return '更早';
+}
+function sessionTime(session) {
+  const date = sessionDate(session);
+  if (!date) return '暂无记录';
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
+  return date.toLocaleDateString('zh-CN', {month:'numeric', day:'numeric'});
+}
+function sessionRow(parent, session, label, action, active=false, detail='', status='') {
   const item = button(parent, '', action, 'project-row');
   item.classList.toggle('active', active);
   item.setAttribute('aria-current', String(active));
-  item.setAttribute('aria-label', detail ? `${label}，${detail}` : label);
-  element(item, 'strong', label);
-  if (detail) element(item, 'span', detail, 'area-detail');
-  item.title = detail ? `${label} · ${detail}` : label;
+  const accessible = [label, detail, status, sessionTime(session)].filter(Boolean).join('，');
+  item.setAttribute('aria-label', accessible);
+  const title = element(item, 'div', '', 'project-row-title');
+  element(title, 'strong', label);
+  element(title, 'time', sessionTime(session));
+  if (detail || status) {
+    const meta = element(item, 'div', '', 'project-row-meta');
+    element(meta, 'span', detail || '');
+    if (status) element(meta, 'span', status, 'session-status');
+  }
+  item.title = accessible;
   return item;
+}
+function renderSessionGroups(parent, list, rowFactory) {
+  const groups = new Map([['今天', []], ['昨天', []], ['更早', []]]);
+  list.forEach(session => groups.get(sessionGroup(sessionDate(session))).push(session));
+  for (const [name, entries] of groups) {
+    if (!entries.length) continue;
+    const group = element(parent, 'section', '', 'session-group');
+    element(group, 'h3', name, 'session-group-label');
+    const body = sessionList(group);
+    entries.forEach(session => rowFactory(body, session));
+  }
+  if (!list.length) element(parent, 'p', '还没有对话', 'session-empty');
 }
 function navigate() {
   const nav = $('nav');
@@ -371,12 +412,12 @@ function navigate() {
   element(total, 'span', '工作指令与进度', 'area-detail');
 
   const work = navSection(nav, '工作对话', '当前目录');
-  const workList = sessionList(work, 'work-session-list');
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
-  for (const session of workSessions) {
-    const label = session.messages?.find(message => message.role === 'user')?.content || session.title || '新工作对话';
-    sessionRow(workList, session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session');
-  }
+  renderSessionGroups(work, workSessions, (parent, session) => {
+    const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
+    const status = session === current && busy ? '处理中' : (session === current ? '当前' : '');
+    sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session', status);
+  });
   const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
   createWork.disabled = busy || attachmentBusy > 0;
   element(work, 'div', '创建工作对话只确定上下文，不会自动启动后台任务。', 'session-space-note');
@@ -389,10 +430,10 @@ function navigate() {
   element(proactive, 'strong', '主动聊天');
   element(proactive, 'span', proactiveUnread ? '有新消息' : '不读取工作上下文', 'area-detail');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
-  const chatList = sessionList(chat, 'chat-session-list');
-  for (const session of proactiveSessions) {
-    sessionRow(chatList, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), area === 'proactive' && session.id === proactiveCurrent?.id, '聊天 Session · 独立上下文');
-  }
+  renderSessionGroups(chat, proactiveSessions, (parent, session) => {
+    const status = area === 'proactive' && session.id === proactiveCurrent?.id ? '当前' : '';
+    sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), area === 'proactive' && session.id === proactiveCurrent?.id, '独立聊天 Session', status);
+  });
   const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
   createChat.disabled = busy;
   element(chat, 'div', '聊天 Session 与工作 Session 分开保存。', 'session-space-note');
@@ -826,39 +867,53 @@ function handoffPage() {
   }
   for (const item of visible) renderHandoffCard(panel, item);
 }
+function runtimeDisplayState() {
+  if (connectionState === 'offline') return ['无法连接', 'error'];
+  if (connectionState === 'connecting') return ['连接中', 'waiting'];
+  if (busy) return ['处理中', 'active'];
+  return ['已连接', 'ready'];
+}
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
+  const [runtimeState, runtimeTone] = runtimeDisplayState();
   const intro = element(parent, 'p', '', 'environment-intro');
   intro.textContent = activeChat
-    ? '独立聊天 · 不读取工作上下文'
-    : (live ? `${area === 'work' ? '工作 Session' : '总会话'} · 当前目录 · 状态由 Runtime 核对` : '本地工作区 · 开发预览');
-  const sessionCard = element(parent, 'section', '', 'environment-card');
-  element(sessionCard, 'strong', activeChat ? '聊天环境' : '当前会话');
+    ? '这是独立的主动聊天空间，不读取工作内容。'
+    : '这里显示当前会话实际获得的工作范围，不会自行扫描或猜测目录。';
+
+  const sessionCard = element(parent, 'section', '', 'environment-card environment-session-card');
+  const sessionHeading = element(sessionCard, 'div', '', 'environment-card-heading');
+  element(sessionHeading, 'strong', activeChat ? '主动聊天' : '当前会话');
+  element(sessionHeading, 'span', activeChat ? '独立上下文' : area === 'work' ? '工作 Session' : '总会话', 'environment-badge');
   const meta = element(sessionCard, 'div', '', 'environment-meta');
-  const sessionLabel = activeChat ? '聊天 Session · 独立上下文' : `${area === 'work' ? '工作 Session' : '总会话'} · ${current?.title || '当前会话'}`;
-  const rows = activeChat ? [['上下文', '仅主动聊天历史'], ['工作内容', '已隔离'], ['持久任务', '不会在此创建']] : [['归属', sessionLabel], ['工作任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['执行状态', busy ? '正在处理' : '可以继续交流']];
+  const sessionLabel = activeChat ? (proactiveCurrent?.title || '聊天 Session') : (current?.title || (area === 'work' ? '工作 Session' : '总会话'));
+  const rows = activeChat
+    ? [['会话', sessionLabel], ['上下文', '仅保留主动聊天历史'], ['工作内容', '不读取']]
+    : [['会话', sessionLabel], ['任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['状态', busy ? '正在处理' : '可以继续交流']];
   for (const [label, value] of rows) { const row = element(meta, 'div'); element(row, 'span', label); element(row, 'span', value); }
   if (activeChat) {
-    element(sessionCard, 'p', '主动聊天不读取工作目录、工作 Session、任务上下文或工作产物。', 'environment-empty');
+    element(sessionCard, 'p', '主动聊天不会读取工作目录、工作 Session、任务上下文或工作产物。', 'environment-empty');
     return;
   }
 
-  const sandboxCard = element(parent, 'section', '', 'environment-card');
-  element(sandboxCard, 'strong', '沙箱');
+  const sandboxCard = element(parent, 'section', '', 'environment-card environment-sandbox-card');
+  const sandboxHeading = element(sandboxCard, 'div', '', 'environment-card-heading');
+  element(sandboxHeading, 'strong', '沙箱');
+  const stateBadge = element(sandboxHeading, 'span', runtimeState, `environment-badge ${runtimeTone}`);
+  stateBadge.id = 'environmentRuntimeState';
+  element(sandboxCard, 'p', '当前会话的运行环境与授权范围', 'environment-subtitle');
   const sandboxMeta = element(sandboxCard, 'div', '', 'environment-meta');
-  for (const [label, value] of [['状态', '等待 Runtime 核对'], ['权限', '由本轮授权决定'], ['本轮使用', busy ? '使用中' : '尚未使用']]) {
-    const row = element(sandboxMeta, 'div'); element(row, 'span', label); element(row, 'span', value);
-  }
+  const rows2 = [['Runtime', runtimeState], ['权限', busy ? '本轮正在使用' : '按请求核对'], ['目录', '等待工作范围返回']];
+  for (const [label, value] of rows2) { const row = element(sandboxMeta, 'div'); element(row, 'span', label); element(row, 'span', value); }
 
-  // The directory and preview are one horizontal work area. They are not two
-  // unrelated cards: the selected file on the left owns the preview on the
-  // right, and the divider between them is independently resizable.
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
-  element(directoryPane, 'strong', '工作目录', 'file-pane-title');
+  const directoryHeading = element(directoryPane, 'div', '', 'file-pane-heading');
+  element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
+  element(directoryHeading, 'small', '只显示已授权范围', 'file-status');
   const directoryMeta = element(directoryPane, 'div', '', 'environment-meta file-pane-meta');
-  const directoryName = live ? '等待 Runtime 核对' : '演示目录 · 未连接 Runtime';
-  const directoryState = live ? '等待核对' : '仅用于界面预览';
+  const directoryName = live ? '等待核对' : '开发预览目录';
+  const directoryState = live ? '尚未返回' : '离线演示';
   const directoryRow = element(directoryMeta, 'div'); element(directoryRow, 'span', '目录'); element(directoryRow, 'span', directoryName);
   const stateRow = element(directoryMeta, 'div'); element(stateRow, 'span', '状态'); element(stateRow, 'span', directoryState);
   const tree = element(directoryPane, 'div', '', 'file-tree');
@@ -868,15 +923,17 @@ function renderWorkspaceEnvironment(parent) {
   documentResizer.setAttribute('aria-label', '调整工作目录和文档预览宽度');
   documentResizer.tabIndex = 0;
   const previewPane = element(documentSplit, 'section', '', 'environment-pane');
-  element(previewPane, 'strong', '文档预览', 'file-pane-title');
+  const previewHeading = element(previewPane, 'div', '', 'file-pane-heading');
+  element(previewHeading, 'strong', '文档预览', 'file-pane-title');
+  element(previewHeading, 'small', '只读', 'file-status');
   const preview = element(previewPane, 'div', '', 'file-preview');
-  element(preview, 'p', '选择左侧文件后，在这里查看只读预览。', 'environment-empty');
+  element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
   bindResizer(documentResizer, 'documents');
   if (live) loadEnvironmentData(tree, preview, directoryRow, stateRow);
   else {
-    element(tree, 'small', '演示数据 · 未连接 Runtime', 'environment-empty');
+    element(tree, 'small', '离线演示 · 未连接 Runtime', 'environment-empty');
     for (const [name, kind] of [['AGENTS.md', '规则文件 · 演示'], ['outputs/', '产物目录 · 演示'], ['inbox/', '收件箱 · 演示']]) {
-      const item = button(tree, '', () => { $('#notice').textContent = `${name} · ${kind}，启动开发 Runtime 后将替换为真实授权范围`; }, 'quiet-button');
+      const item = button(tree, '', () => { $('#notice').textContent = `${name} · ${kind}；连接 Runtime 后将替换为真实授权范围`; }, 'quiet-button');
       element(item, 'span', name.endsWith('/') ? '▾' : '▸', 'file-icon'); element(item, 'span', name); element(item, 'span', kind, 'file-status');
     }
   }
@@ -935,9 +992,17 @@ async function previewEnvironmentFile(taskId, path, name, preview) {
     const response = await fetch(`/environment-file/${taskId}?path=${encodeURIComponent(path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
-    preview.replaceChildren();
-    element(preview, 'strong', data.name || name);
-    element(preview, 'small', `${data.path || path} · 只读预览`, 'file-status');
+    const head = element(preview, 'div', '', 'file-preview-heading');
+    const title = element(head, 'div', '', 'file-preview-title');
+    element(title, 'strong', data.name || name);
+    element(title, 'span', '只读', 'environment-badge');
+    element(preview, 'div', data.path || path, 'file-breadcrumb');
+    element(preview, 'small', `${data.mime_type || '文本文件'} · 来源：当前工作范围`, 'file-status');
+    const actions = element(preview, 'div', '', 'file-preview-actions');
+    const copy = button(actions, '复制路径', async () => {
+      try { await navigator.clipboard.writeText(data.path || path); $('#notice').textContent = '路径已复制。'; } catch { $('#notice').textContent = '当前环境不允许复制路径。'; }
+    }, 'quiet-button');
+    copy.title = '复制文件路径';
     const content = element(preview, 'pre', '', 'file-preview-content');
     content.textContent = data.content || '';
   } catch {
