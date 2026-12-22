@@ -720,6 +720,21 @@
     [data-desktop=true] .session-history .project-row-meta { margin-top:1px; gap:4px; font-size:9px; line-height:1.2; }
     [data-desktop=true] .session-history .session-status { font-size:9px; }
     [data-desktop=true] .session-history .project-row-meta > span:first-child { color:var(--subtle); }
+/* Sidebar readability pass: keep the compact QUBE-like density without
+   pushing navigation below the fold. Desktop text stays above Apple's
+   readability floor and uses a stronger semantic contrast than metadata. */
+[data-desktop=true] .nav-section .section-label { font-size:12px; color:var(--muted); }
+[data-desktop=true] .nav-section .area-item strong { font-size:14px; font-weight:600; }
+[data-desktop=true] .nav-section .area-detail { font-size:11px; color:var(--muted); }
+[data-desktop=true] .nav-section .project-row { min-height:36px; padding:5px 8px; }
+[data-desktop=true] .session-history .project-row-title strong { font-size:12px; font-weight:560; }
+[data-desktop=true] .session-history .project-row-title time { font-size:10px; color:var(--muted); }
+[data-desktop=true] .session-history .project-row-meta { font-size:10px; line-height:1.25; color:var(--muted); }
+[data-desktop=true] .session-history .session-status { font-size:10px; }
+[data-desktop=true] .nav-section .nav-create { font-size:13.5px; }
+[data-desktop=true] .session-space-note { font-size:10.5px; color:var(--muted); }
+[data-desktop=true] .nav-section.nav-tools .side-item { font-size:13.5px; }
+[data-desktop=true] .nav-section.nav-tools .side-item .area-detail { font-size:10.5px; color:var(--muted); }
     [data-desktop=true] .session-space-note { margin: 3px 10px 4px; font-size: 11px; color: var(--subtle); }
     [data-desktop=true] .nav-section.nav-tools .side-item { min-height:40px; display:grid; grid-template-columns:20px minmax(0,1fr); align-items:center; column-gap:10px; padding-block:7px; }
     [data-desktop=true] .nav-section.nav-tools .side-item::before { content:attr(data-tool-icon); width:20px; height:20px; display:grid; place-items:center; color:var(--muted); font-size:15px; line-height:1; grid-row:1 / span 2; }
