@@ -124,7 +124,7 @@ function updateDesktopChrome() {
   if (!space || !state) return;
   space.textContent = area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话');
   const binding = $('#desktopBinding');
-  if (binding) binding.textContent = area === 'proactive' || opened === '主动消息' ? '独立上下文' : '';
+  if (binding) binding.textContent = area === 'proactive' ? '独立上下文' : '';
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -343,8 +343,8 @@ function navigate() {
   $('#sessions').replaceChildren();
 
   const directory = navSection(nav, '当前目录');
-  const total = button(directory, '', () => { setArea('daily'); if (opened === '主动消息') show(''); }, 'area-item');
-  const totalActive = area === 'daily' && opened !== '主动消息';
+  const total = button(directory, '', () => { setArea('daily'); }, 'area-item');
+  const totalActive = area === 'daily';
   total.classList.toggle('active', totalActive);
   total.setAttribute('aria-current', String(totalActive));
   element(total, 'strong', '总会话');
@@ -362,7 +362,7 @@ function navigate() {
 
   const chat = navSection(nav, '主动聊天', '独立上下文');
   const proactive = button(chat, '', () => setArea('proactive'), 'area-item');
-  const proactiveActive = area === 'proactive' || opened === '主动消息';
+  const proactiveActive = area === 'proactive';
   proactive.classList.toggle('active', proactiveActive);
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
@@ -712,8 +712,8 @@ function render() {
     $('#delegate').title = '保存为工作摘要，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
-  $('#panelButton').textContent = opened ? (opened === '主动消息' ? '聊天信息' : '工作环境') : '工作环境';
-  $('#details').setAttribute('aria-label', opened === '主动消息' ? '聊天信息' : '工作环境');
+  $('#panelButton').textContent = '工作环境';
+  $('#details').setAttribute('aria-label', '工作环境');
   $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
@@ -778,7 +778,7 @@ function handoffPage() {
   for (const item of visible) renderHandoffCard(panel, item);
 }
 function renderWorkspaceEnvironment(parent) {
-  const activeChat = area === 'proactive' || opened === '主动消息';
+  const activeChat = area === 'proactive';
   const sessionCard = element(parent, 'section', '', 'environment-card');
   element(sessionCard, 'strong', activeChat ? '聊天环境' : '当前会话');
   const meta = element(sessionCard, 'div', '', 'environment-meta');
@@ -839,7 +839,7 @@ function show(name,focus=true) {
   opened = name;
   panel.hidden = !name;
   $('.workspace').classList.toggle('expanded',!!name);
-  $('#panelButton').textContent = name ? (name === '主动消息' ? '收起聊天信息' : '收起工作环境') : '工作环境';
+  $('#panelButton').textContent = name ? '收起工作环境' : '工作环境';
   $('#panelButton').setAttribute('aria-expanded',String(!!name));
   navigate();
   panel.replaceChildren();
@@ -1025,7 +1025,7 @@ function restoreDesktop(saved) {
     hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
     dailySession = sessions.find(session => session.id === saved.mainId) || dailySession;
     current = saved.area === 'work' ? hub : dailySession;
-    opened = saved.opened || '';
+    opened = saved.opened === '主动消息' ? '' : (saved.opened || '');
     for (const [id,text] of saved.daily || []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
     editor.value = current.draft || drafts.get(current.id)?.text || '';
     $('#theme').value = saved.theme || 'system'; theme();
