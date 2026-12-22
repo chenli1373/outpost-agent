@@ -1075,89 +1075,98 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
 }
 
 async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch, directoryToggle, setRootToggle) {
+  const seedItems = [
+    {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
+    ...['artifacts', 'knowledge', 'Skills', 'uploads'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
+  ];
+  let directory = '当前工作目录';
+  let primary = null;
+  let discoveryPromise = null;
+  const model = environmentTreeModel(seedItems, {}, directory);
+  model.item = {};
   tree.replaceChildren();
-  try {
-    const data = await readActivity('');
-    if (!tree.isConnected) return;
-    const tasks = (data.tasks || []).slice(0, 5);
-    const environments = (await Promise.all(tasks.map(async task => {
-      try {
-        const response = await fetch(`/environment/${task.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
-        if (!response.ok) return null;
-        return {task, data:await response.json()};
-      } catch { return null; }
-    }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
-    tree.replaceChildren();
-    if (!environments.length) return;
+  tree.dataset.selected = '';
+  let rootExpanded = false;
+  let rootLoading = false;
 
-    const primary = environments.find(item => item.data?.directory) || environments[0];
-    const environment = primary.data;
-    const directory = environment.directory || '当前工作目录';
-    const directoryName = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
-    directoryTitle.textContent = directoryName;
-    directoryTitle.title = directory;
-    // 先把工作区的固定入口画出来；具体内容仍以 Runtime 返回结果为准。
-    // 这样用户能立即看到可展开的工作区结构，网络返回后再替换为真实授权内容。
-    const model = environmentTreeModel([
-      {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
-      ...['artifacts', 'knowledge', 'Skills', 'uploads'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
-    ], {}, directory);
-    model.item = {task_id:primary.task.id};
-    tree.dataset.selected = '';
-    let rootExpanded = false;
-    let rootLoading = false;
-    const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded);
-    const fetchDirectory = async node => {
-      const response = await fetch(`/environment/${primary.task.id}?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
-      if (!response.ok) throw Error();
-      const data = await response.json();
-      // 根目录和子目录都以本次 Runtime 响应为准，避免保留未授权的前端预置项。
-      if (node === model) model.children.clear();
-      else node.children.clear();
-      appendEnvironmentItems(model, data.items || [], directory);
-      if (node === model && data.rules?.present) {
-        appendEnvironmentItems(model, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'规则文件'}], directory);
-      }
-      node.loaded = true;
-    };
-    const toggleRoot = async () => {
-      if (rootExpanded) {
-        rootExpanded = false;
-        directoryToggle.textContent = '▸';
-        directoryToggle.setAttribute('aria-label', '展开工作目录');
-        directoryToggle.title = '展开工作目录';
-        render();
-        return;
-      }
-      rootExpanded = true;
-      directoryToggle.textContent = '▾';
-      directoryToggle.setAttribute('aria-label', '收起工作目录');
-      directoryToggle.title = '收起工作目录';
+  const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded);
+  const discoverEnvironment = async () => {
+    if (primary) return primary;
+    if (discoveryPromise) return discoveryPromise;
+    discoveryPromise = (async () => {
+      const activity = await readActivity('');
+      if (!tree.isConnected) return null;
+      const tasks = (activity.tasks || []).slice(0, 5);
+      const environments = (await Promise.all(tasks.map(async task => {
+        try {
+          const response = await fetch(`/environment/${task.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+          if (!response.ok) return null;
+          return {task, data:await response.json()};
+        } catch { return null; }
+      }))).filter(item => item?.data?.directory || item?.data?.items?.length || item?.data?.rules);
+      if (!environments.length) return null;
+      const candidate = environments.find(item => item.data?.directory) || environments[0];
+      primary = candidate.task;
+      directory = candidate.data.directory || '当前工作目录';
+      model.name = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
+      model.rawPath = directory;
+      model.item = {task_id:primary.id};
+      directoryTitle.textContent = model.name;
+      directoryTitle.title = directory;
+      return primary;
+    })().finally(() => { discoveryPromise = null; });
+    return discoveryPromise;
+  };
+  const fetchDirectory = async node => {
+    const task = await discoverEnvironment();
+    if (!task) throw Error('没有可用的工作环境');
+    const response = await fetch(`/environment/${task.id}?path=${encodeURIComponent(node.path)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    // Runtime 响应是唯一真实来源；预显示入口只在响应到达前存在。
+    if (node === model) model.children.clear();
+    else node.children.clear();
+    appendEnvironmentItems(model, data.items || [], directory);
+    if (node === model && data.rules?.present) {
+      appendEnvironmentItems(model, [{name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'规则文件'}], directory);
+    }
+    node.loaded = true;
+  };
+  const toggleRoot = async () => {
+    if (rootExpanded) {
+      rootExpanded = false;
+      directoryToggle.textContent = '▸';
+      directoryToggle.setAttribute('aria-label', '展开工作目录');
+      directoryToggle.title = '展开工作目录';
       render();
-      if (!model.loaded && !rootLoading) {
-        rootLoading = true;
-        directoryToggle.textContent = '…';
-        directoryToggle.title = '正在读取工作目录';
-        render();
-        try { await fetchDirectory(model); } catch { /* 保持当前内容，下一次展开时可重试 */ }
-        rootLoading = false;
-        directoryToggle.textContent = rootExpanded ? '▾' : '▸';
-        directoryToggle.setAttribute('aria-label', rootExpanded ? '收起工作目录' : '展开工作目录');
-        directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
-        render();
-      }
-    };
-    setRootToggle(toggleRoot);
-    directorySearch.addEventListener('input', () => {
-      tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase();
-      render();
-    });
+      return;
+    }
+    rootExpanded = true;
+    directoryToggle.textContent = '▾';
+    directoryToggle.setAttribute('aria-label', '收起工作目录');
+    directoryToggle.title = '收起工作目录';
     render();
-  } catch {
-    if (!tree.isConnected) return;
-    tree.replaceChildren();
-    return;
-  }
+    if (!model.loaded && !rootLoading) {
+      rootLoading = true;
+      directoryToggle.textContent = '…';
+      directoryToggle.title = '正在读取工作目录';
+      render();
+      try { await fetchDirectory(model); } catch { /* 保持入口可见，下一次展开时重试 */ }
+      rootLoading = false;
+      directoryToggle.textContent = rootExpanded ? '▾' : '▸';
+      directoryToggle.setAttribute('aria-label', rootExpanded ? '收起工作目录' : '展开工作目录');
+      directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
+      render();
+    }
+  };
+  setRootToggle(toggleRoot);
+  directorySearch.addEventListener('input', () => {
+    tree.dataset.query = directorySearch.value.trim().toLocaleLowerCase();
+    render();
+  });
+  render();
+  // 标题和入口先可用，环境名称和 task_id 在后台发现后补齐。
+  discoverEnvironment().then(() => { if (tree.isConnected) render(); }).catch(() => {});
 }
 
 async function previewEnvironmentFile(taskId, path, name, preview) {
