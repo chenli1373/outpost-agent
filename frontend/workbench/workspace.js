@@ -920,18 +920,45 @@ function renderWorkspaceEnvironment(parent) {
   element(directoryHeading, 'span', '', 'file-pane-folder-icon');
   const directoryTitle = element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
   const directoryTools = element(directoryHeading, 'div', '', 'file-pane-tools');
-  const newFolder = button(directoryTools, '+', () => {
-    $('#notice').textContent = '新建文件夹需要当前会话明确授权，工作台不会直接扩大或写入工作目录。';
+  const selectedParent = () => tree.dataset.selectedKind === 'directory'
+    ? (tree.dataset.selected || '') : (tree.dataset.selectedParent || '');
+  const refreshWorkspace = () => {
+    workspaceCache.trees.clear();
+    workspaceCache.files.clear();
+    workspaceCache.pendingTrees.clear();
+    workspaceCache.pendingFiles.clear();
+    show('工作环境', false);
+  };
+  const performWorkspaceAction = async (payload, successMessage) => {
+    try {
+      const result = await workspaceAction(payload);
+      $('#notice').textContent = successMessage || '已完成。';
+      refreshWorkspace();
+      return result;
+    } catch (error) {
+      $('#notice').textContent = error.message || '操作失败，请重试。';
+      throw error;
+    }
+  };
+  const newFile = button(directoryTools, '＋', async () => {
+    const name = window.prompt('新建文件名称（可带后缀，例如 a.md、a.txt、a.pdf）');
+    if (name?.trim()) await performWorkspaceAction({action:'create-file', path:selectedParent(), name:name.trim()}, '文件已创建。');
   }, 'icon-button');
-  newFolder.setAttribute('aria-label', '新建文件夹');
-  newFolder.title = '新建文件夹（需会话授权）';
+  newFile.setAttribute('aria-label', '创建文件');
+  newFile.title = '创建文件';
+  const newFolder = button(directoryTools, '▱+', async () => {
+    const name = window.prompt('新建文件夹名称');
+    if (name?.trim()) await performWorkspaceAction({action:'create-folder', path:selectedParent(), name:name.trim()}, '文件夹已创建。');
+  }, 'icon-button');
+  newFolder.setAttribute('aria-label', '创建文件夹');
+  newFolder.title = '创建文件夹';
   const searchFiles = button(directoryTools, '⌕', () => {
     directorySearch.classList.toggle('is-visible');
     if (directorySearch.classList.contains('is-visible')) directorySearch.focus();
   }, 'icon-button');
   searchFiles.setAttribute('aria-label', '搜索工作目录');
   searchFiles.title = '搜索工作目录';
-  const refreshFiles = button(directoryTools, '↻', () => show('工作环境', false), 'icon-button');
+  const refreshFiles = button(directoryTools, '↻', refreshWorkspace, 'icon-button');
   refreshFiles.setAttribute('aria-label', '刷新工作目录');
   refreshFiles.title = '刷新工作目录';
   const directorySearch = element(directoryPane, 'input', '', 'file-tree-search');
@@ -947,11 +974,75 @@ function renderWorkspaceEnvironment(parent) {
   const previewPane = element(documentSplit, 'section', '', 'environment-pane');
   const previewHeading = element(previewPane, 'div', '', 'file-pane-heading');
   element(previewHeading, 'strong', '文档预览', 'file-pane-title');
-  element(previewHeading, 'small', '只读', 'file-status');
-  const preview = element(previewPane, 'div', '', 'file-preview');
-  element(preview, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
+  const previewTabs = element(previewPane, 'div', '', 'file-preview-tabs');
+  previewTabs.setAttribute('role', 'tablist');
+  previewTabs.setAttribute('aria-label', '已打开的文件');
+  const previewHost = element(previewPane, 'div', '', 'file-preview-host');
+  const previewTabsState = new Map();
+  let activePreviewPath = '';
+
+  const mountPreview = path => {
+    const current = previewTabsState.get(path);
+    previewHost.replaceChildren();
+    if (!current) {
+      element(previewHost, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
+      return;
+    }
+    previewHost.append(current.view);
+    requestAnimationFrame(() => { current.view.scrollTop = current.scrollTop || 0; });
+  };
+  const renderPreviewTabs = () => {
+    previewTabs.replaceChildren();
+    for (const [path, tab] of previewTabsState) {
+      const item = element(previewTabs, 'div', '', `file-preview-tab${path === activePreviewPath ? ' active' : ''}`);
+      const select = button(item, tab.name, () => {
+        if (activePreviewPath && activePreviewPath !== path) {
+          const previous = previewTabsState.get(activePreviewPath);
+          if (previous) previous.scrollTop = previous.view.scrollTop;
+        }
+        activePreviewPath = path;
+        renderPreviewTabs();
+        mountPreview(path);
+      }, 'file-preview-tab-select');
+      select.setAttribute('role', 'tab');
+      select.setAttribute('aria-selected', String(path === activePreviewPath));
+      select.title = tab.name;
+      const close = button(item, '×', event => {
+        event.stopPropagation();
+        const paths = [...previewTabsState.keys()];
+        const index = paths.indexOf(path);
+        previewTabsState.delete(path);
+        if (activePreviewPath === path) {
+          activePreviewPath = paths[index + 1] || paths[index - 1] || '';
+        }
+        renderPreviewTabs();
+        mountPreview(activePreviewPath);
+      }, 'file-preview-tab-close');
+      close.setAttribute('aria-label', `关闭 ${tab.name}`);
+      close.title = `关闭 ${tab.name}`;
+    }
+  };
+  const openPreview = (path, name) => {
+    const key = String(path || name || '');
+    if (!key) return;
+    if (activePreviewPath && activePreviewPath !== key) {
+      const previous = previewTabsState.get(activePreviewPath);
+      if (previous) previous.scrollTop = previous.view.scrollTop;
+    }
+    let tab = previewTabsState.get(key);
+    if (!tab) {
+      tab = {path:key, name:name || key.split(/[\\/]/).pop() || key, view:document.createElement('div'), scrollTop:0};
+      tab.view.className = 'file-preview file-preview-tab-view';
+      previewTabsState.set(key, tab);
+      previewWorkspaceFile(key, tab.name, tab.view);
+    }
+    activePreviewPath = key;
+    renderPreviewTabs();
+    mountPreview(key);
+  };
+  mountPreview('');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, preview, directoryTitle, directorySearch, directoryToggle, action => { toggleRootDirectory = action; });
+  if (live) loadEnvironmentData(tree, previewHost, directorySearch, directoryToggle, action => { toggleRootDirectory = action; }, openPreview);
   else {
     directoryTitle.textContent = '当前工作目录';
     tree.replaceChildren();
@@ -1011,7 +1102,7 @@ function appendEnvironmentItems(root, items, directory) {
   };
   for (const item of Array.isArray(items) ? items : []) add(item);
 }
-function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory, rootExpanded) {
+function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory, rootExpanded, openPreview) {
   const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'inbox'];
   const query = String(tree.dataset.query || '').trim();
   const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
@@ -1034,6 +1125,9 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
       if (!hasVisible(child)) continue;
       const isDirectory = child.kind === 'directory';
       const row = button(parent, '', async () => {
+        tree.dataset.selected = child.path;
+        tree.dataset.selectedKind = child.kind;
+        tree.dataset.selectedParent = isDirectory ? child.path : child.path.split('/').slice(0, -1).join('/');
         if (isDirectory) {
           if (!child.loaded && !child.loading) {
             child.loading = true;
@@ -1056,7 +1150,7 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
         } else {
           tree.dataset.selected = child.path;
           drawTree();
-          previewWorkspaceFile(child.rawPath, child.name, preview);
+          (openPreview || ((filePath, fileName) => previewWorkspaceFile(filePath, fileName, preview)))(child.rawPath, child.name);
         }
       }, `file-tree-entry${selected === child.path ? ' selected' : ''}`);
       row.style.paddingInlineStart = `${8 + depth * 14}px`;
@@ -1077,13 +1171,26 @@ async function workspaceTree(path='') {
   const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
   if (workspaceCache.trees.has(normalized)) return workspaceCache.trees.get(normalized);
   if (workspaceCache.pendingTrees.has(normalized)) return workspaceCache.pendingTrees.get(normalized);
-  const request = fetch(`/workspace-tree?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'})
-    .then(response => { if (!response.ok) throw Error(); return response.json(); })
-    .then(data => { workspaceCache.trees.set(normalized, data); return data; })
-    .finally(() => workspaceCache.pendingTrees.delete(normalized));
+  const request = (async () => {
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(`/workspace-tree?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'});
+        if (!response.ok) throw Error(`工作目录读取失败（${response.status}）`);
+        const data = await response.json();
+        workspaceCache.trees.set(normalized, data);
+        return data;
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 120));
+      }
+    }
+    throw lastError || Error('工作目录读取失败');
+  })().finally(() => workspaceCache.pendingTrees.delete(normalized));
   workspaceCache.pendingTrees.set(normalized, request);
   return request;
 }
+
 async function workspaceFile(path) {
   const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+/, '');
   if (workspaceCache.files.has(normalized)) return workspaceCache.files.get(normalized);
@@ -1095,17 +1202,29 @@ async function workspaceFile(path) {
   workspaceCache.pendingFiles.set(normalized, request);
   return request;
 }
+async function workspaceAction(payload) {
+  const response = await fetch('/workspace-action', {
+    method:'POST',
+    headers:{'X-Preview':key, 'Origin':location.origin, 'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok || data.ok === false) throw Error(data.error || '工作区操作失败。');
+  return data;
+}
 function preloadWorkspace() {
   if (!live) return;
   workspaceTree('').then(root => {
-    const directories = (root.items || []).filter(item => item.kind === 'directory');
-    // 启动阶段只预取目录列表和规则文件，文件正文仍按点击读取，避免启动被大文件拖慢。
+    const directories = (root.items || []).filter(item => item.kind === 'directory'
+      && ['artifacts', 'knowledge', 'inbox'].includes(item.path));
+    // 启动阶段只预取默认工作区目录和规则文件，避免扫描整个项目拖慢启动。
     Promise.all(directories.map(item => workspaceTree(item.path).catch(() => null)));
     workspaceFile('AGENTS.md').catch(() => null);
   }).catch(() => {});
 }
 
-async function loadEnvironmentData(tree, preview, directoryTitle, directorySearch, directoryToggle, setRootToggle) {
+async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, setRootToggle, openPreview) {
   const seedItems = [
     {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
     ...['artifacts', 'knowledge', 'inbox'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
@@ -1113,9 +1232,10 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
   const model = environmentTreeModel(seedItems, {}, '当前工作目录');
   tree.replaceChildren();
   tree.dataset.selected = '';
-  let rootExpanded = false;
+  // 工作目录默认展开；首次进入工作台就读取根目录，避免用户先点击再等待。
+  let rootExpanded = true;
   let rootLoading = false;
-  const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded);
+  const render = () => renderEnvironmentTree(tree, model, preview, directorySearch, fetchDirectory, () => rootExpanded, openPreview);
   const fetchDirectory = async node => {
     const data = await workspaceTree(node.path);
     const directory = data.directory || model.rawPath || '当前工作目录';
@@ -1162,25 +1282,134 @@ async function loadEnvironmentData(tree, preview, directoryTitle, directorySearc
     render();
   });
   render();
+  // 根节点默认展开，并在工作台初始化时预取真实内容。
+  if (!model.loaded && !rootLoading) {
+    rootLoading = true;
+    directoryToggle.textContent = '…';
+    directoryToggle.setAttribute('aria-label', '正在读取工作目录');
+    directoryToggle.title = '正在读取工作目录';
+    render();
+    fetchDirectory(model).catch(() => {
+      // 保留展开状态，用户可以通过刷新重试；不显示演示数据。
+    }).finally(() => {
+      rootLoading = false;
+      directoryToggle.textContent = rootExpanded ? '▾' : '▸';
+      directoryToggle.setAttribute('aria-label', rootExpanded ? '收起工作目录' : '展开工作目录');
+      directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
+      render();
+    });
+  }
 }
 
+function appendMarkdownInline(parent, value) {
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  let cursor = 0;
+  for (const match of value.matchAll(pattern)) {
+    if (match.index > cursor) parent.append(document.createTextNode(value.slice(cursor, match.index)));
+    const token = match[0];
+    if (token.startsWith('**')) element(parent, 'strong', token.slice(2, -2));
+    else if (token.startsWith('`')) element(parent, 'code', token.slice(1, -1), 'markdown-inline-code');
+    else element(parent, 'em', token.slice(1, -1));
+    cursor = match.index + token.length;
+  }
+  if (cursor < value.length) parent.append(document.createTextNode(value.slice(cursor)));
+}
+function renderMarkdown(parent, source) {
+  const lines = String(source || '').replaceAll('\r', '').split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (/^\s*```/.test(line)) {
+      const code = [];
+      index++;
+      while (index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index++]);
+      if (index < lines.length) index++;
+      const pre = element(parent, 'pre', '', 'markdown-code');
+      element(pre, 'code', code.join('\n'));
+      continue;
+    }
+    const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const node = element(parent, `h${heading[1].length}`, '', 'markdown-heading');
+      appendMarkdownInline(node, heading[2]);
+      index++;
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      const quote = element(parent, 'blockquote', '', 'markdown-quote');
+      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+        const row = element(quote, 'p');
+        appendMarkdownInline(row, lines[index].replace(/^\s*>\s?/, ''));
+        index++;
+      }
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const list = element(parent, 'ul', '', 'markdown-list');
+      while (index < lines.length && /^\s*[-*+]\s+/.test(lines[index])) {
+        const item = element(list, 'li');
+        appendMarkdownInline(item, lines[index].replace(/^\s*[-*+]\s+/, ''));
+        index++;
+      }
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const list = element(parent, 'ol', '', 'markdown-list');
+      while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index])) {
+        const item = element(list, 'li');
+        appendMarkdownInline(item, lines[index].replace(/^\s*\d+[.)]\s+/, ''));
+        index++;
+      }
+      continue;
+    }
+    if (!line.trim()) { index++; continue; }
+    const paragraph = element(parent, 'p', '', 'markdown-paragraph');
+    appendMarkdownInline(paragraph, line);
+    index++;
+  }
+}
+function renderTextDocument(preview, data, name, path) {
+  let content = data.content || '';
+  const markdown = /\.md$/i.test(data.name || name);
+  const document = element(preview, 'div', '', `file-rendered-document${markdown ? ' markdown-document' : ' plain-document'}`);
+  const draw = () => {
+    document.replaceChildren();
+    if (markdown) renderMarkdown(document, content);
+    else element(document, 'pre', content, 'file-plain-content');
+  };
+  draw();
+  const toolbar = element(preview, 'div', '', 'file-editor-toolbar');
+  const edit = button(toolbar, '编辑', () => {
+    preview.replaceChildren();
+    const editor = element(preview, 'textarea', '', 'file-editor');
+    editor.value = content;
+    editor.setAttribute('aria-label', `编辑 ${data.name || name}`);
+    const editToolbar = element(preview, 'div', '', 'file-editor-toolbar');
+    const cancel = button(editToolbar, '取消', () => { previewWorkspaceFile(path, name, preview); }, 'quiet-button');
+    const save = button(editToolbar, '保存', async () => {
+      save.disabled = true;
+      try {
+        await workspaceAction({action:'save', path:data.path || path, content:editor.value});
+        content = editor.value;
+        data.content = content;
+        $('#notice').textContent = '文件已保存。';
+        preview.replaceChildren();
+        renderTextDocument(preview, data, name, path);
+      } catch (error) {
+        $('#notice').textContent = error.message || '文件保存失败。';
+        save.disabled = false;
+      }
+    }, 'quiet-button');
+    editor.focus();
+  }, 'quiet-button');
+  edit.title = '编辑文件';
+}
 async function previewWorkspaceFile(path, name, preview) {
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
   try {
     const data = await workspaceFile(path);
     preview.replaceChildren();
-    const head = element(preview, 'div', '', 'file-preview-heading');
-    const title = element(head, 'div', '', 'file-preview-title');
-    element(title, 'strong', data.name || name);
-    element(title, 'span', '只读', 'environment-badge');
-    element(preview, 'div', data.path || path, 'file-breadcrumb');
-    element(preview, 'small', `${data.mime_type || '文件'} · 来源：当前工作区`, 'file-status');
-    const actions = element(preview, 'div', '', 'file-preview-actions');
-    const copy = button(actions, '复制路径', async () => {
-      try { await navigator.clipboard.writeText(data.path || path); $('#notice').textContent = '路径已复制。'; } catch { $('#notice').textContent = '当前环境不允许复制路径。'; }
-    }, 'quiet-button');
-    copy.title = '复制文件路径';
     if (data.preview_type === 'pdf' && data.content_base64) {
       const frame = element(preview, 'iframe', '', 'file-preview-pdf');
       frame.src = `data:${data.mime_type || 'application/pdf'};base64,${data.content_base64}`;
@@ -1194,16 +1423,14 @@ async function previewWorkspaceFile(path, name, preview) {
       return;
     }
     if (data.preview_type === 'binary') {
-      element(preview, 'p', '该文件类型暂不支持直接预览。', 'environment-empty');
-      element(preview, 'small', '文件已经读取到，但当前工作台只提供安全的只读预览。', 'environment-empty');
+      element(preview, 'p', '该文件类型暂不支持直接编辑。', 'environment-empty');
       return;
     }
-    const content = element(preview, 'pre', '', 'file-preview-content');
-    content.textContent = data.content || '';
+    renderTextDocument(preview, data, name, path);
   } catch {
     preview.replaceChildren();
-    element(preview, 'p', `无法预览 ${name}。`, 'environment-empty');
-    element(preview, 'small', '文件可能暂时不可读取，或当前工作区授权已失效。', 'environment-empty');
+    element(preview, 'p', `无法打开 ${name}。`, 'environment-empty');
+    element(preview, 'small', '文件可能已被移动、删除，或当前工作区授权已失效。', 'environment-empty');
   }
 }
 
