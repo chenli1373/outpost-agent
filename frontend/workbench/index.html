@@ -532,6 +532,16 @@
     .file-tree .file-icon { flex: 0 0 auto; }
     .file-tree .file-status { margin-left: auto; color: var(--subtle); font-size: 11px; }
     .environment-empty { color: var(--muted); line-height: 1.65; }
+    .environment-scope { display: grid; gap: 3px; padding: 8px 0 10px; border-top: 1px solid var(--line); }
+    .environment-scope:first-child { border-top: 0; padding-top: 0; }
+    .environment-scope > strong { padding: 0 9px 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
+    .environment-task { display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 9px; border-radius: 8px; background: transparent; text-align: left; }
+    .environment-task:hover { background: var(--surface-soft); }
+    .environment-task > span:nth-child(2) { display: grid; gap: 3px; min-width: 0; }
+    .environment-task strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-preview { display: grid; gap: 7px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+    .file-preview > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-preview-content { max-height: 260px; overflow: auto; margin: 0; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); color: var(--text); font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
     [data-desktop=true] .desktop-meta {display:flex}
     [data-desktop=true] .desktop-meta #desktopState {color:var(--blue)}
     [data-desktop=true] .desktop-meta #desktopState[data-tone=waiting] {color:var(--amber)}
