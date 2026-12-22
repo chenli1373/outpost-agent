@@ -36,7 +36,7 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
 _MCP_TYPES = {'string': str, 'integer': (int, float), 'number': (int, float), 'boolean': bool,
               'object': dict, 'array': list, 'null': type(None)}
 _MCP_KEYWORDS = {'type', 'required', 'properties', 'items', 'additionalProperties',
-                 'title', 'description', 'default', 'examples', '$comment'}
+                 'title', 'description', 'default', 'examples', '$comment', '$schema'}
 
 
 def validate_mcp_arguments(arguments, schema):

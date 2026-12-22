@@ -26,7 +26,15 @@ def isolated_client(registry, server, workspace, *, expected=None, event_sink=No
         return McpRemoteClient(spec, expected_snapshot=expected, event_sink=event_sink), 'remote:' + spec.endpoint
     command = Path(spec.command)
     mounts = spec.replay_mounts
-    if (not mounts or not command.is_absolute() or spec.env or spec.cwd is not None
+    if not mounts:
+        # A deliberately registered external stdio server is a runtime capability,
+        # not a replay fixture. Keep the launch contract narrow: absolute command,
+        # no injected environment or cwd, and no credentials in the command line.
+        if not command.is_absolute() or spec.env or spec.cwd is not None:
+            raise McpError('MCP stdio Server 必须使用绝对启动程序，且不得注入环境或工作目录')
+        identity = sha256(json.dumps([spec.command, spec.args], ensure_ascii=False).encode()).hexdigest()
+        return McpClient(spec, expected_snapshot=expected, event_sink=event_sink), identity
+    if (not command.is_absolute() or spec.env or spec.cwd is not None
             or any(not path.is_absolute() or path.resolve() == Path('/') for path in mounts)
             or not any(command.resolve().is_relative_to(path.resolve()) for path in mounts)):
         raise McpError('MCP 回放需显式挂载本地程序及依赖，并使用无凭据的启动配置')

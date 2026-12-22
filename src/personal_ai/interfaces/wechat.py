@@ -753,6 +753,21 @@ class WeChatConnector:
                       WHERE generation=? AND active=1""", (row['selection'], row['task_id'], generation))
         return f"已切换到 {row['title'].rstrip('。')}。"
 
+    def local_session_snapshot(self):
+        with self.store.session() as db:
+            current = db.execute('SELECT generation,selection,main_session_id FROM wechat_private_binding WHERE active=1').fetchone()
+            if current is None:
+                raise StateConflict('请先连接微信')
+            sessions = self._sessions(db, current['generation'])
+            selected = next((row for row in sessions if row['selection'] == current['selection']), None)
+            return {
+                'sessions': sessions,
+                'current_selection': current['selection'],
+                'current_session_id': selected['session_id'] if selected else None,
+                'current_title': selected['title'] if selected else '微信会话',
+                'main_session_id': current['main_session_id'],
+            }
+
     def local_session_control(self, *, to_main=False):
         with self.store.session() as db:
             if to_main:
