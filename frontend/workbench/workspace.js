@@ -95,6 +95,9 @@ let wechatState = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = 'daily';
+let proactiveSessions = [];
+let proactiveCurrent = null;
+let proactiveLoading = false;
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
@@ -102,15 +105,15 @@ let retryRequest = null;
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
-const dailyPages = live ? ['对话详情','交接记录','主动消息','提醒设置'] : ['对话详情'];
+const dailyPages = live ? ['对话详情','交接记录','提醒设置'] : ['对话详情'];
 const workPages = live ? ['工作总览','待我处理','产物','长期记忆','活动'] : ['目标与工作','活动','待我处理','产物'];
 const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
-const pagesForArea = () => area === 'daily' ? dailyPages : workPages;
+const pagesForArea = () => area === 'work' ? workPages : dailyPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '工作 Session' : (opened === '主动消息' ? '主动聊天' : '总会话'), theme: document.documentElement.dataset.theme, area
+    title: 'Outpost', subtitle: area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话'), theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
@@ -119,9 +122,9 @@ function updateDesktopChrome() {
   const state = $('#desktopState');
   const next = $('#desktopNext');
   if (!space || !state) return;
-  space.textContent = area === 'work' ? '工作 Session' : (opened === '主动消息' ? '主动聊天' : '总会话');
+  space.textContent = area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话');
   const binding = $('#desktopBinding');
-  if (binding) binding.textContent = opened === '主动消息' ? '独立上下文' : '';
+  if (binding) binding.textContent = area === 'proactive' || opened === '主动消息' ? '独立上下文' : '';
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
@@ -284,11 +287,22 @@ function setArea(next) {
   jumpLatest.hidden = true;
   if (live) {
     if (busy || attachmentBusy) return;
+    if (next === 'proactive') {
+      if (proactiveCurrent) { current.draft = editor.value; current.scroll = feed.scrollTop; }
+      area = 'proactive';
+      if (proactiveCurrent) { current = proactiveCurrent; editor.value = current.draft || ''; }
+      drawer(false); show(''); navigate(); render();
+      if (proactiveCurrent) feed.scrollTop = current.scroll || feed.scrollHeight;
+      else loadProactiveSessions(null, true);
+      editor.focus();
+      return;
+    }
     if (next !== area) {
       current.scroll = feed.scrollTop;
       current.draft = editor.value;
       current.attachments = attachments;
       if (area === 'daily') dailySession = current;
+      if (area === 'proactive') proactiveCurrent = current;
       current = next === 'work' ? hub : dailySession;
       area = next;
       editor.value = current.draft || '';
@@ -347,13 +361,16 @@ function navigate() {
   element(work, 'div', '创建工作对话只确定上下文，不会自动启动后台任务。', 'session-space-note');
 
   const chat = navSection(nav, '主动聊天', '独立上下文');
-  const proactive = button(chat, '', () => show('主动消息'), 'area-item');
-  const proactiveActive = opened === '主动消息';
+  const proactive = button(chat, '', () => setArea('proactive'), 'area-item');
+  const proactiveActive = area === 'proactive' || opened === '主动消息';
   proactive.classList.toggle('active', proactiveActive);
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
   element(proactive, 'span', proactiveUnread ? '有新消息' : '不读取工作上下文', 'area-detail');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
+  for (const session of proactiveSessions.slice(0, 5)) {
+    sessionRow(chat, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), area === 'proactive' && session.id === proactiveCurrent?.id, '聊天 Session · 独立上下文');
+  }
   const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
   createChat.disabled = busy;
   element(chat, 'div', '聊天 Session 与工作 Session 分开保存。', 'session-space-note');
@@ -363,7 +380,6 @@ function navigate() {
   if (opened === '微信连接') wechat.classList.add('active');
   element(wechat, 'span', wechatState?.bound ? '已连接' : '未连接', 'area-detail');
   for (const name of pagesForArea()) {
-    if (name === '主动消息') continue;
     if (name === '长期记忆' || name === '提醒设置') element(lowFrequency, 'div', '管理', 'section-label');
     const item = button(lowFrequency, pageTitle(name), () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
@@ -371,7 +387,7 @@ function navigate() {
   }
 
   const workVisible = live ? workThreads : sessions.filter(session => session.work);
-  $('#sessionTitle').textContent = area === 'work' ? '工作 Session' : '总会话';
+  $('#sessionTitle').textContent = area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话');
   for (const session of workVisible.slice(0, 5)) {
     const label = session.messages?.find(message => message.role === 'user')?.content || session.title || '新工作对话';
     sessionRow($('#sessions'), session, label, () => { setArea('work'); switchSession(session); }, area === 'work' && session === current, '工作 Session');
@@ -386,13 +402,54 @@ function createWorkSession() {
   setArea('work');
   switchSession(session);
 }
-function createProactiveChat() {
-  if (busy) return;
-  // The current desktop bridge exposes the isolated proactive entry. Keep the
-  // creation affordance in the chat space; the backend remains the source of
-  // truth for the active proactive session and its history.
-  show('主动消息');
-  $('#notice').textContent = '已打开独立聊天空间。新消息不会读取工作上下文。';
+async function loadProactiveSessions(selectId=null, activate=false) {
+  if (!live || proactiveLoading) return;
+  proactiveLoading = true;
+  try {
+    const response = await fetch('/proactive-sessions', {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    proactiveSessions = (data.sessions || []).map(item => ({...item, work:false, proactive:true, messages:[]}));
+    const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
+    if (selected && (area === 'proactive' || activate)) await switchProactiveSession(selected, activate);
+    else { navigate(); render(); }
+  } catch {
+    $('#notice').textContent = '主动聊天列表暂时无法读取，稍后可以重试。';
+  } finally { proactiveLoading = false; }
+}
+async function switchProactiveSession(sessionId, focus=true) {
+  if (!live || busy || attachmentBusy || !sessionId) return;
+  const session = proactiveSessions.find(item => String(item.id) === String(sessionId));
+  if (!session) return;
+  try {
+    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    session.messages = data.messages || [];
+    session.title = data.session?.title || session.title || '聊天 Session';
+    proactiveCurrent = session;
+    if (area !== 'proactive') {
+      if (current) { current.draft = editor.value; current.scroll = feed.scrollTop; }
+      area = 'proactive';
+      opened = '';
+    }
+    current = proactiveCurrent;
+    editor.value = current.draft || '';
+    attachments = [];
+    renderAttachments(); navigate(); render();
+    feed.scrollTop = current.scroll || feed.scrollHeight;
+    if (focus) editor.focus();
+  } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
+}
+async function createProactiveChat() {
+  if (!live || busy) return;
+  try {
+    const response = await fetch('/proactive-create', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:'{}'});
+    if (!response.ok) throw Error();
+    const session = await response.json();
+    await loadProactiveSessions(session.id, true);
+    $('#notice').textContent = '已新建独立聊天。这里不会读取工作上下文。';
+  } catch { $('#notice').textContent = '新建聊天失败，请稍后重试。'; }
 }
 
 function nextSessionArea(session) {
@@ -648,23 +705,23 @@ async function createHandoff(message) {
 function render() {
   saveDesktop();
   if (live) {
-    editor.placeholder = current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情';
-    $('#delegate').hidden = current === hub;
-    $('#delegate').style.display = current === hub ? 'none' : '';
+    editor.placeholder = area === 'proactive' ? '随便聊聊，不会读取工作内容' : (current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情');
+    $('#delegate').hidden = current === hub || area === 'proactive';
+    $('#delegate').style.display = current === hub || area === 'proactive' ? 'none' : '';
     $('#delegate').textContent = '保存工作摘要';
     $('#delegate').title = '保存为工作摘要，暂不执行';
   }
   $('h1').title = $('h1').textContent = current.title;
   $('#panelButton').textContent = opened ? (opened === '主动消息' ? '聊天信息' : '工作环境') : '工作环境';
   $('#details').setAttribute('aria-label', opened === '主动消息' ? '聊天信息' : '工作环境');
-  $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (opened === '主动消息' ? '主动聊天 · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
+  $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
-    element(empty,'span',current === hub ? '工作进展' : '主会话','empty-kicker');
-    element(empty,'h2',current === hub ? '接下来处理什么？' : '有什么想聊的？');
-    element(empty,'p',current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再保存为工作摘要。' : '输入一句话开始，也可以从左侧切换会话。');
+    element(empty,'span',area === 'proactive' ? '主动聊天' : (current === hub ? '工作进展' : '主会话'),'empty-kicker');
+    element(empty,'h2',area === 'proactive' ? '想聊点什么？' : (current === hub ? '接下来处理什么？' : '有什么想聊的？'));
+    element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再保存为工作摘要。' : '输入一句话开始，也可以从左侧切换会话。'));
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkProgressDialogue('现在有哪些工作？'),'secondary');
@@ -721,7 +778,7 @@ function handoffPage() {
   for (const item of visible) renderHandoffCard(panel, item);
 }
 function renderWorkspaceEnvironment(parent) {
-  const activeChat = opened === '主动消息';
+  const activeChat = area === 'proactive' || opened === '主动消息';
   const sessionCard = element(parent, 'section', '', 'environment-card');
   element(sessionCard, 'strong', activeChat ? '聊天环境' : '当前会话');
   const meta = element(sessionCard, 'div', '', 'environment-meta');
@@ -774,7 +831,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else if (name==='主动消息') proactivePage(); else activity(name);
+    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='提醒设置') settingsPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -1207,12 +1264,33 @@ async function submitMaterialTask(text, sentImages) {
     renderAttachments(); render();
   }
 }
+async function sendProactive(text) {
+  if (!live || !proactiveCurrent || busy) return;
+  busy = true; editor.readOnly = true; $('#sendButton').disabled = true;
+  const prompt = text || '继续聊聊';
+  const session = proactiveCurrent;
+  session.messages.push({role:'user', content:prompt, pending:true});
+  editor.value = ''; render(); feed.scrollTop = feed.scrollHeight;
+  try {
+    const response = await fetch(`/proactive-session/${session.id}/send`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    session.messages = data.messages || session.messages.filter(item => !item.pending);
+    session.unread = false;
+    $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+  } catch {
+    session.messages = session.messages.filter(item => !item.pending);
+    editor.value = prompt;
+    $('#notice').textContent = '消息暂时未确认送达，草稿已保留。';
+  } finally { busy = false; editor.readOnly = false; $('#sendButton').disabled = false; render(); editor.focus(); }
+}
 function send() {
   const text = editor.value.trim();
   if (acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;
   }
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
+  if (live && area === 'proactive') { if (attachments.length) { $('#notice').textContent = '主动聊天不发送工作材料。'; return; } sendProactive(text); return; }
   if (live && area === 'work') {
     const workImages = attachments.splice(0).map(item => ({...item}));
     if (workImages.length) submitMaterialTask(text || '请处理这些材料。', workImages);
@@ -1386,7 +1464,7 @@ function activityFingerprintOf(data) {
 async function pollConversation() {
   // 微信与桌面端共享同一 session。后台只读取当前会话，不自动切换
   // 到微信停留的旧 session，避免把别的会话消息混进当前上下文。
-  if (!live || busy || !stamp || !current || current.work) return;
+  if (!live || busy || !stamp || !current || current.work || area !== 'daily') return;
   const previousStamp = stamp;
   try {
     const response = await fetch('/chat', {
@@ -1727,7 +1805,7 @@ if (live) {
   $('#delegate').hidden = false;
   $('#delegate').onclick = delegate;
   loadWechatState();
-  sync().finally(async()=>{ window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
+  sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
   setInterval(pollConversation, 1500);
 }
@@ -2007,7 +2085,7 @@ async function settingsPage() {
     element(schedule,'small',state.paused ? '暂停期间不会自动检查或发送提醒' : state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
     element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
     if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
-    element(box,'p',state.unread?'有未读主动消息，请打开「主动消息」查看。':'目前没有未读主动消息。');
+    element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
   } catch {
     box.replaceChildren();
     stateCard(box,'暂时无法读取提醒设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('提醒设置'),'error');
@@ -2016,75 +2094,4 @@ async function settingsPage() {
 async function settingsAction(operation) {
   try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('提醒设置'); }
   catch {$('#notice').textContent='提醒设置状态待核实，请重新打开设置。'}
-}
-
-async function proactivePage() {
-  const box=element(panel,'section'); element(box,'p','正在读取主动消息…');
-  try {
-    const r=await fetch('/proactive',{headers:{'X-Preview':key}}); if(!r.ok) throw Error();
-    const data=await r.json(); box.replaceChildren();
-    const state=data.session || {}; const messages=data.messages || [];
-    const summary=element(box,'section','','detail-card proactive-summary');
-    element(summary,'span','','status-dot'+(state.unread?' unread':''));
-    const summaryCopy=element(summary,'span');
-    element(summaryCopy,'strong',state.unread?'有一条新的主动消息':'主动消息记录');
-    element(summaryCopy,'small',state.unread?'先阅读内容，再决定是否回复。':'这里保留 Agent 主动联系你的记录。');
-    button(summary, '新建聊天', () => createProactiveChat(), 'secondary');
-    if (!messages.length) element(box,'p','暂无主动消息。');
-    for (const message of messages) {
-      const role=message.role==='assistant'?'assistant':'user';
-      const card=element(box,'article', '', `detail-card proactive-message ${role}`);
-      const meta=element(card,'div','','message-meta');
-      element(meta,'strong',role==='assistant'?'Outpost · 主动消息':'你');
-      if (message.created_at) element(meta,'small',shortTime(message.created_at));
-      element(card,'p',message.content);
-    }
-    const last=messages.at(-1);
-    if (state.unread && last && state.id) button(box,'标记为已读',async()=>{
-      const x=await fetch('/proactive-read',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,through:last.id})});
-      if(x.ok){livePendingCount=0;proactiveUnread=false;navigate();show('主动消息')} else $('#notice').textContent='已读状态待核实，请重新打开主动消息。';
-    },'primary');
-    if (state.id) {
-      const composer=element(box,'div','','proactive-reply');
-      const input=element(composer,'textarea'); input.rows=2; input.placeholder='回复这条主动消息…'; input.setAttribute('aria-label','回复主动消息');
-      input.value = proactiveDrafts.get(state.id) || '';
-      input.oninput = () => proactiveDrafts.set(state.id,input.value);
-      const status = element(composer,'small','');
-      status.setAttribute('role','status');
-      const send = button(composer,'发送回复',async()=>{
-        const prompt = input.value.trim();
-        if (!prompt) { input.focus(); return; }
-        if (sendingProactive.has(state.id)) return;
-        sendingProactive.add(state.id);
-        send.disabled = input.readOnly = true;
-        send.textContent = '发送中…';
-        try {
-          const response = await fetch('/proactive-send',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({session_id:state.id,prompt})});
-          if (!response.ok) throw Error();
-          const data = await response.json();
-          if (proactiveDrafts.get(state.id)?.trim() === prompt) proactiveDrafts.delete(state.id);
-          if (!input.isConnected) return;
-          input.value = '';
-          if (data.conversation_space === 'main') {
-            if (busy || attachmentBusy) {
-              status.textContent = '已在主会话中回复，当前操作结束后可查看。';
-              return;
-            }
-            setArea('daily');
-            await sync();
-            if (stamp) $('#notice').textContent = '新话题已在主会话中回复';
-          } else show('主动消息');
-        } catch {
-          status.textContent = '暂时无法确认是否送达。草稿已保留，请先查看记录。';
-        } finally {
-          sendingProactive.delete(state.id);
-          send.disabled = input.readOnly = false;
-          send.textContent = '发送回复';
-        }
-      },'primary');
-    }
-  } catch {
-    box.replaceChildren();
-    stateCard(box,'暂时无法读取主动消息','本地服务或连接可能暂时不可用，稍后可以重新读取。','重新读取',()=>show('主动消息'),'error');
-  }
 }
