@@ -2,8 +2,12 @@
   "name": "personal-ai-pi-adapter",
   "private": true,
   "type": "module",
-  "engines": { "node": "24.x" },
-  "scripts": { "test": "node --test tests/pi/*.test.mjs", "ui:smoke:linux": "node scripts/ui-smoke-firefox.mjs" },
-  "dependencies": { "@earendil-works/pi-coding-agent": "0.99.2", "silk-wasm": "3.7.1" },
-  "devDependencies": { "node": "24.x" }
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "0.99.2",
+    "silk-wasm": "3.7.1",
+    "node": "24.x"
+  }
 }
