@@ -391,11 +391,6 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
   const title = element(item, 'div', '', 'project-row-title');
   element(title, 'strong', label);
   element(title, 'time', sessionTime(session));
-  if (detail || status) {
-    const meta = element(item, 'div', '', 'project-row-meta');
-    element(meta, 'span', detail || '');
-    if (status) element(meta, 'span', status, 'session-status');
-  }
   item.title = accessible;
   return item;
 }
@@ -427,7 +422,6 @@ function navigate() {
   total.classList.toggle('active', totalActive);
   total.setAttribute('aria-current', String(totalActive));
   element(total, 'strong', '总会话');
-  element(total, 'span', '工作指令与进度', 'area-detail');
 
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
   renderSessionGroups(work, workSessions, (parent, session) => {
@@ -437,7 +431,6 @@ function navigate() {
   });
   const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
   createWork.disabled = busy || attachmentBusy > 0;
-  element(work, 'div', '创建工作对话只确定上下文，不会自动启动后台任务。', 'session-space-note');
 
   const chat = navSection(nav, '主动聊天', '独立上下文');
   const proactive = button(chat, '', () => setArea('proactive'), 'area-item');
@@ -445,7 +438,6 @@ function navigate() {
   proactive.classList.toggle('active', proactiveActive);
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
-  element(proactive, 'span', proactiveUnread ? '有新消息' : '不读取工作上下文', 'area-detail');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
   renderSessionGroups(chat, proactiveSessions, (parent, session) => {
     const active = area === 'proactive' && session.id === proactiveCurrent?.id;
@@ -453,7 +445,6 @@ function navigate() {
   });
   const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
   createChat.disabled = busy;
-  element(chat, 'div', '聊天 Session 与工作 Session 分开保存。', 'session-space-note');
 
   const lowFrequency = navSection(nav, '其他功能');
   const tools = [
@@ -468,7 +459,6 @@ function navigate() {
     if (opened === name) item.classList.add('active');
     item.dataset.toolIcon = toolIcons[name] || '•';
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
-    if (detail) element(item, 'span', detail, 'area-detail');
     if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
 
