@@ -479,7 +479,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
       event.preventDefault(); action();
     }
   };
-  const more = element(item, 'button', '···', 'session-more');
+  const more = element(item, 'button', '•••', 'session-more');
   more.type = 'button';
   more.setAttribute('aria-label', `打开${label}的会话操作`);
   more.setAttribute('aria-expanded', 'false');
