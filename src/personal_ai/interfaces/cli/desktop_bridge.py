@@ -156,16 +156,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             path = project / 'AGENTS.md'
         else:
             roots = {'artifacts': configured_roots.get('artifacts'),
-                     'knowledge': configured_roots.get('knowledge'),
+                     'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
                      'inbox': configured_roots.get('inbox')}
-            root = roots.get(parts[0]) or project
-            path = root.joinpath(*parts[1:]) if parts[0] in roots else project.joinpath(*parts)
+            root = roots.get(parts[0])
+            if root is None:
+                raise ValueError('workspace path is not an exposed root')
+            path = root.joinpath(*parts[1:])
         path = path.resolve(strict=False)
-        allowed_roots = [value for value in configured_roots.values() if value]
-        if project and project not in allowed_roots:
-            allowed_roots.append(project)
-        if not any(path == root or root in path.parents for root in allowed_roots):
-            raise ValueError('workspace path escaped root')
+        allowed_roots = [value for name, value in configured_roots.items()
+                        if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and value]
+        agents_path = project / 'AGENTS.md' if project else None
+        if path != agents_path and not any(path == root or root in path.parents for root in allowed_roots):
+            raise ValueError('workspace path escaped exposed root')
         if any(part.startswith('.') for part in parts):
             raise ValueError('hidden workspace path')
         if require_file and (not path.is_file() or path.is_symlink()):
@@ -175,7 +177,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     def _workspace_root_for(parts):
         project = configured_roots.get('project')
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge'),
+                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
                  'inbox': configured_roots.get('inbox')}
         if parts and parts[0] in roots and roots[parts[0]] is not None:
             return roots[parts[0]], parts[1:]
@@ -184,7 +186,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     def _workspace_virtual(path):
         path = path.resolve(strict=False)
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge'),
+                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
                  'inbox': configured_roots.get('inbox')}
         for name, root in roots.items():
             if root and (path == root or root in path.parents):
@@ -202,18 +204,23 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         parts = _workspace_parts(relative)
         if not project:
             return {'directory': '', 'items': [], 'rules': {}}
+        # The project directory is an execution boundary, not a file-browser root.
+        # Only the four explicitly exposed virtual entries may be listed.
+        if parts and parts[0] not in {'artifacts', 'knowledge', 'inbox'}:
+            raise ValueError('workspace path is not an exposed root')
         target, child_parts = _workspace_root_for(parts)
         if target is None:
             return {'directory': str(project), 'items': [], 'rules': {}}
         target = target.joinpath(*child_parts).resolve(strict=False)
-        if target != project and not any(target == root or root in target.parents
-                                        for root in configured_roots.values() if root):
-            raise ValueError('workspace path escaped root')
+        allowed_roots = [root for name, root in configured_roots.items()
+                         if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and root]
+        if parts and not any(target == root or root in target.parents for root in allowed_roots):
+            raise ValueError('workspace path escaped exposed root')
         if not target.is_dir():
             return {'directory': str(project), 'items': [], 'rules': {}}
 
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge'),
+                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
                  'inbox': configured_roots.get('inbox')}
         def visible(path):
             return not path.name.startswith('.') and not path.is_symlink()
@@ -234,21 +241,39 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                                'status': '可编辑' if kind == 'file' else '可写'})
             return result
 
-        items = list_directory(target, '/'.join(parts))
         if not parts:
-            # Keep the configured workspace roots as stable top-level entries and
-            # avoid showing the same physical directory twice from the project list.
-            configured = {root.resolve(strict=False): name for name, root in roots.items() if root}
-            items = [item for item in items
-                     if (project / item['name']).resolve(strict=False) not in configured]
+            # Never enumerate the physical project directory. It may contain source,
+            # credentials, build files, and development materials. The root is a
+            # virtual allowlist containing only AGENTS.md and configured data roots.
+            items = []
+            agents = project / 'AGENTS.md'
+            if agents.is_file() and visible(agents):
+                items.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'})
             for name, root in roots.items():
                 if root is not None:
                     items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '可写'})
-            agents = project / 'AGENTS.md'
-            if agents.is_file() and visible(agents):
-                items = [{'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'},
-                         *[item for item in items if item['name'] != 'AGENTS.md']]
+        else:
+            items = list_directory(target, '/'.join(parts))
         return {'directory': str(project), 'items': items, 'rules': {}}
+
+    def workspace_contract():
+        # This is the single source of truth for the desktop file tree.  Do not
+        # expose the physical project path or let the frontend infer extra roots.
+        roots = {
+            'artifacts': configured_roots.get('artifacts'),
+            'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
+            'inbox': configured_roots.get('inbox'),
+        }
+        entries = []
+        project = configured_roots.get('project')
+        agents = project / 'AGENTS.md' if project else None
+        if agents and agents.is_file() and not agents.is_symlink():
+            entries.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file',
+                            'available': True, 'editable': True})
+        for name, root in roots.items():
+            entries.append({'name': name, 'path': name, 'kind': 'directory',
+                            'available': bool(root), 'editable': bool(root)})
+        return {'contract': 'workspace.v1', 'display_name': '工作目录', 'roots': entries}
 
     def workspace_file(relative):
         path, parts = _workspace_path(relative, require_file=True)
@@ -294,7 +319,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             name = str(payload.get('name') or '').strip()
             if not name or '/' in name or '\\' in name or name in {'.', '..'} or name.startswith('.'):
                 raise ValueError('invalid name')
-            parent = _workspace_path(raw_path)[0] if raw_path else configured_roots.get('project')
+            if not raw_path:
+                raise ValueError('不能直接在工作目录根部创建文件，请先选择产物、记忆库或收件箱')
+            parent = _workspace_path(raw_path)[0]
             if parent is None or not parent.is_dir():
                 raise FileNotFoundError(raw_path)
             target = (parent / name).resolve(strict=False)
@@ -307,9 +334,14 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
 
         path, parts = _workspace_path(raw_path)
+        exposed_roots = {root.resolve(strict=False) for root in configured_roots.values()
+                         if root and root != configured_roots.get('project')}
+        agents_path = (configured_roots.get('project') / 'AGENTS.md'
+                       if configured_roots.get('project') else None)
         if action == 'rename':
             name = str(payload.get('name') or '').strip()
-            if not path.exists() or not name or '/' in name or '\\' in name or name.startswith('.'):
+            if (not path.exists() or path in exposed_roots or path == agents_path
+                    or not name or '/' in name or '\\' in name or name.startswith('.')):
                 raise ValueError('invalid rename')
             target = (path.parent / name).resolve(strict=False)
             if target.parent != path.parent or target.exists():
@@ -317,7 +349,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             path.rename(target)
             return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
         if action == 'delete':
-            if not path.exists() or path == configured_roots.get('project'):
+            if not path.exists() or path in exposed_roots or path == agents_path:
                 raise ValueError('invalid delete')
             if path.is_dir():
                 if any(path.iterdir()):
@@ -496,6 +528,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             workspace = urlsplit(self.path)
+            if workspace.path == '/workspace-contract':
+                return self.reply(json.dumps(workspace_contract(), ensure_ascii=False).encode())
             if workspace.path == '/workspace-tree':
                 try:
                     path = parse_qs(workspace.query).get('path', [''])[0]
