@@ -99,7 +99,7 @@ WATCH_ACTIONS = {
     'interval': '修改跟进频率', 'alerts': '调整跟进提醒', 'correct': '更正跟进判断',
 }
 SCHEDULE_ACTIONS = {
-    'list': '查看定时任务', 'recovery': '查看漏跑计划', 'create': '预览新定时计划或提醒，时间和内容取自本轮原文',
+    'list': '查看定时任务', 'recovery': '查看漏跑计划', 'create': '预览新定时计划或提醒，只填 target；系统直接读取本轮原文，不填 quote 或 reference',
     'budget': '查询自动任务额度', 'limit': '设置自动任务额度，reference 填次数', 'history': '按计划编号查记录',
     'pause': '暂停指定计划', 'resume': '恢复指定计划', 'cancel': '取消指定计划', 'run': '立即运行指定计划',
     'time': '修改指定计划时间，quote 填新时间', 'text': '修改指定计划内容，quote 填新内容',
@@ -112,6 +112,9 @@ def validate_control(target, reference, quote):
     if target not in CLIENT_CONTROLS:
         raise ValueError('未开放的本机操作')
     group, _, action = target.partition('.')
+    if target == 'schedule.create' and reference is None:
+        # A verbatim quote may be supplied by the model, but never replaces the user request.
+        return
     if group == 'draft':
         from .work_versions import valid_version
         if reference or (quote is not None if action == 'others' else not valid_version(quote)):

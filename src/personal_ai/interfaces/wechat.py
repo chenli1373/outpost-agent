@@ -95,7 +95,8 @@ def _session_title(goal, limit):
 class WeChatConnector:
     def __init__(self, runtime_service, transport: WeChatTransport, *, select_model=lambda: None,
                  validate_model=lambda _: None, proactive_reply=None, proactive_latest=None, prepare_image=None,
-                 documents=None, main_reply=None, main_failure=None, document_runner=None):
+                 documents=None, main_reply=None, main_failure=None, document_runner=None, calendar=None):
+        self.calendar = calendar
         self.service = runtime_service
         self.runtime = runtime_service.runtime
         self.store = self.runtime.store
@@ -1632,6 +1633,8 @@ class WeChatConnector:
                         else:
                             db.execute('UPDATE wechat_private_outbox SET status=?,provider_id=? WHERE input_id=?',
                                        (status, provider_id, row['id']))
+            if self.calendar:
+                count += await self._send_calendar_notice()
             while report := self._claim_report():
                 artifact_id = report['artifact_id']
                 client_id = sha256(f"{report['generation']}:report:{artifact_id}".encode()).hexdigest()[:32]
@@ -1664,6 +1667,62 @@ class WeChatConnector:
                         db.execute('UPDATE wechat_report_deliveries SET status=? WHERE artifact_id=?',
                                    (status, artifact_id))
             return count
+
+    async def _send_calendar_notice(self):
+        # Called under the same delivery lock as unbind. Never read a mutable report for re-delivery.
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT r.*, b.chat_id, b.generation, p.state,
+                    json_extract(p.spec,'$.wechat_generation') AS grant,
+                    (SELECT id FROM runtime_artifacts WHERE task_id=r.task_id AND kind='scheduled_report'
+                       AND content_ref=json_extract(r.files,'$.markdown') LIMIT 1) AS artifact,
+                    (SELECT context_token FROM wechat_private_inputs WHERE generation=b.generation
+                       AND context_token<>'' ORDER BY id DESC LIMIT 1) AS context
+                FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
+                LEFT JOIN wechat_private_binding b ON b.active=1
+                WHERE r.wechat_status='pending' ORDER BY r.finished LIMIT 1""").fetchone()
+            if not row:
+                return 0
+            spec = json.loads(row['spec'])
+            if (not row['generation'] or row['generation'] != spec['wechat_generation'] or row['grant'] != row['generation']
+                    or row['state'] != 'active' or spec['expires'] <= time()):
+                status = 'revoked'
+            elif not row['context'] or (row['task_id'] and not row['artifact']):
+                status = 'failed'
+            else:
+                status = 'sending'
+            keys = row['plan_id'], row['due']
+            db.execute('UPDATE calendar_runs SET wechat_status=?,send_attempt=send_attempt+1 WHERE plan_id=? AND due=?',
+                       (status,*keys))
+        if status != 'sending':
+            return 0
+        client_id = sha256(f"{row['generation']}:calendar:{keys}".encode()).hexdigest()[:32]
+        label = {'partial':'部分完成','reminded':'提醒'}.get(row['status'],'已完成')
+        body = spec['text'] if row['status']=='reminded' else row['excerpt']
+        text = f"{label} · {spec['title']}"
+        if body and body.strip() != spec['title'].strip():
+            text += '\n' + body.strip()
+        delivery = provider = None
+        status = 'failed'
+        try:
+            if row['artifact']:
+                delivery = self._unified_delivery_start(row['task_id'], row['artifact'], target=row['chat_id'],
+                                                       idempotency_key=f"{client_id}:{row['send_attempt']}")
+            status = 'unknown'
+            provider = await self.transport.send_text(row['chat_id'], text, context_token=row['context'], idempotency_key=client_id)
+            status = 'sent'
+        except SendRejected:
+            status = 'failed'
+        except Exception:
+            # After submission a missing receipt must not cause another send.
+            status = 'unknown' if status == 'unknown' else 'failed'
+        finally:
+            with self.store.session() as db:
+                db.execute('UPDATE calendar_runs SET wechat_status=? WHERE plan_id=? AND due=?', (status,*keys))
+            if delivery:
+                self._unified_delivery_finish(delivery['id'], status, provider_id=provider,
+                                              error_category=None if status=='sent' else 'delivery_'+status)
+        return int(status=='sent')
 
     def _unified_delivery_start(self, task_id, artifact_id, *, target, idempotency_key):
         return self.runtime.record_delivery(task_id, artifact_id, channel='wechat', target=target,

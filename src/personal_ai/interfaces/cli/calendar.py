@@ -6,15 +6,11 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
-from ...skills.scheduled.profiles import weekly_request, report_title
+from ...application.schedule_dialogue import (HELP, _NUMBER, _number, _DAILY, _due, _ORDER, _normalize,
+    _normalize_order, _RELATIVE, _fixed_rule, schedule_order, schedule_request, repeated_order)
 from ...application.calendar_tasks import SHANGHAI
 
 
-HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
-        '「每周一上午九点帮我用 $brief 整理计划」。说“有没有漏掉的任务”查进度，'
-        '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
-_ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
-                    r'(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?\s*[，,]?\s*(提醒我|帮我)(\S.*)$')
 _STATES = {'active': '有效', 'paused': '已暂停', 'cancelled': '已取消', 'pending': '排队', 'running': '执行中',
            'reminded': '已记录提醒', 'missed': '已错过', 'partial': '部分完成', 'failed': '失败', 'completed': '完成'}
 
@@ -33,142 +29,8 @@ _REASONS = {'source_unavailable': '数据源已变更或不可用，请重新确
             'time_limit_or_plan_revoked': '达到执行时限或计划已暂停、撤回'}
 
 
-_NUMBER = r'(?:[0-9]{1,4}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
-_DAILY = re.compile(r'^(?:请)?每天(?:第一次|首次)?(?:开机|启动|打开)(?:\s*Outpost)?\s*(?:后|时)[，, ]*(提醒我|帮我)\s*(\S.*)$', re.I)
-_RELATIVE = re.compile(rf'^(?:请)?({_NUMBER})\s*(秒|分钟|小时)后[，, ]*(提醒我|帮我)\s*(\S.*)$')
-_CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天])\s*'
-                    rf'(早上|上午|下午|晚上)?\s*({_NUMBER})(?:点(半|\d{{1,2}}分?)?|[:：](\d{{2}}))'
-                    r'[，, ]*(提醒我|帮我)\s*(\S.*)$')
-
-
-def _number(text):
-    if text.isdecimal():
-        return int(text)
-    digits = '零一二三四五六七八九'
-    text = text.replace('两', '二')
-    if '十' in text:
-        tens, units = text.split('十')
-        return digits.index(tens or '一') * 10 + digits.index(units or '零')
-    return digits.index(text)
-
-
-def _normalize(text):
-    if match := _CLOCK.fullmatch(text):
-        day, period, hour, minute, digital, action, content = match.groups()
-        hour = _number(hour)
-        if period and not 1 <= hour <= 12:
-            raise ValueError('时段与小时不符')
-        if period:
-            hour = hour % 12 + (12 if period in ('下午', '晚上') else 0)
-        minute = 30 if minute == '半' else int((minute or digital or '0').rstrip('分'))
-        return f'{day} {hour:02}:{minute:02} {action}{content}'
-    return text
-
-
-def _weekly_order(text):
-    # Complete common weekly requests only when the user has supplied no other time.
-    match = re.fullmatch(r'(?:请|麻烦)?(?:你)?(?:帮我|给我)?每(?:周|星期)([一二三四五六日天]?)'
-                         r'(早上|上午)?[，, ]*(?:都)?(?:帮我|给我|为我|发我)?\s*(.+)', text)
-    if not match:
-        return text
-    day, period, body = match.groups()
-    if body.startswith(('末', '内', '日后')):
-        return text
-    if not weekly_request(body) and not re.search(r'周报|简报|动态|进展|整理|汇总', body):
-        return text
-    if re.search(r'提醒|取消|暂停|不想|不用|不要|别再|如何|怎么|\?|？|定时任务|下午|晚上|凌晨|中午|周末|工作日|星期|礼拜|小时|分钟|每周', body):
-        return text
-    deadline = re.fullmatch(rf'(.+?)[，, ]+(?:在)?((?:上午|早上)?{_NUMBER}(?:点半?|[:：]\d{{2}}))(?:之)?前(?:给我|做好|完成|交给我|发我)?(?:就行|即可)?', body)
-    if deadline:
-        body, clock = deadline.groups()
-    elif re.search(r'点|[:：]|之前|以后|早上|上午|明天|今天|周[一二三四五六日天]', body):
-        return text
-    else:
-        clock = (period or '上午') + '九点'
-    return '每周' + (day or '一') + clock + '帮我' + ('截止前交付 ' if deadline else '') + body
-
-
-def _spoken_time(text):
-    """保留原任务和提醒的区别，只有时间与动作都明确时才打开确认卡。"""
-    match = re.fullmatch(
-        rf'(?:麻烦你?|请你?)?\s*(过|再过|等)?\s*(半|{_NUMBER})\s*(秒钟?|分钟|个?小时)'
-        r'(以后|之后|后|再)?[，, ]*(?:再)?(提醒我|提醒一下我|帮我|替我|给我)\s*(\S.*)', text)
-    if not match:
-        return text
-    prefix, amount, unit, suffix, action, body = match.groups()
-    if not (prefix or suffix) or body.startswith(('不要', '不用', '别')):
-        return text
-    if action == '给我' and not re.match('写|整理|列|生成|总结|做|准备|算', body):
-        return text
-    unit = unit.replace('秒钟', '秒').replace('个小时', '小时')
-    if amount == '半':
-        if unit != '小时':
-            return text
-        amount, unit = '30', '分钟'
-    return amount + unit + '后' + ('提醒我' if action.startswith('提醒') else '帮我') + body
-
-
-def _normalize_order(text):
-    match = re.fullmatch(
-        rf'((?:请)?(?:今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天])\s*(?:早上|上午|下午|晚上)?\s*'
-        rf'{_NUMBER}(?:点(?:半|\d{{1,2}}分?)?|[:：]\d{{2}}))\s*(之前|前)?[，, ]*'
-        r'(?:给我|为我|帮我)?\s*((?:生成|整理|制作|汇总|收集|写|出一份|一份|联网|看看|找出|列出|查一下|' + report_title + r').*)', text)
-    if not match:
-        return text
-    return match[1] + '帮我' + ('截止前交付 ' if match[2] else '') + match[3]
-
-
 def _report_options(text):
     return report_options(text, _NUMBER, _number)
-
-
-def schedule_order(text):
-    """仅为已选定的创建操作规范化时间，不把消息改派为其他操作。"""
-    text = _normalize_order(_weekly_order(_spoken_time(text.strip().rstrip('。'))))
-    if any(pattern.fullmatch(text) for pattern in (_CLOCK, _RELATIVE, _DAILY, _ORDER)):
-        return text
-    return None
-
-
-def schedule_request(control, prompt):
-    action = control['target'].partition('.')[2]
-    if action == 'create':
-        request = schedule_order(prompt)
-        if request is None:
-            raise ValueError(HELP)
-        return request
-    if action == 'list':
-        return ''
-    if action in ('recovery', 'budget'):
-        return action
-    command = 'budget' if action == 'limit' else action
-    return f"{command} {control['reference']}" + (' ' + control['quote'] if control.get('quote') else '')
-
-
-def _due(match, now):
-    day, hour, minute, second, _, _ = match.groups()
-    due = now.replace(hour=int(hour), minute=int(minute), second=int(second or 0), microsecond=0)
-    if day in ('今天', '明天', '后天'):
-        return due + timedelta(days=('今天', '明天', '后天').index(day)), None
-    if day.startswith('下周'):
-        target = '一二三四五六日'.index(day[-1].replace('天', '日'))
-        days = (target - now.weekday()) % 7 or 7
-        return due + timedelta(days=days), None
-    if day == '每天':
-        return due + timedelta(days=due <= now), 86400
-    if day.startswith('每周'):
-        target = '一二三四五六日'.index(day[-1].replace('天', '日'))
-        due += timedelta(days=(target - now.weekday()) % 7)
-        return due + timedelta(days=7 if due <= now else 0), 604800
-    return datetime.fromisoformat(day).replace(hour=due.hour, minute=due.minute, second=due.second, tzinfo=SHANGHAI), None
-
-
-def _fixed_rule(due, repeat):
-    rule = {'schedule_mode': 'daily' if repeat == 86400 else 'weekly',
-            'schedule_time': due.strftime('%H:%M'), 'timezone': SHANGHAI.key}
-    if repeat == 604800:
-        rule['schedule_weekday'] = due.weekday()
-    return rule
 
 
 def _budget(call_api, display):
@@ -297,19 +159,24 @@ def show_calendar(call_api, request, *, display, confirm):
         spec = plan['spec']
         if action == 'time':
             now = datetime.now(SHANGHAI)
+            repeated = repeated_order(value + ' 提醒我占位', now)
             match_time = _ORDER.fullmatch(_normalize(value + ' 提醒我占位'))
-            if match_time is None:
+            if repeated:
+                values, _, _, _ = repeated
+                description = value + '（北京时间）'
+            elif match_time is None:
                 display('请提供触发时间，例如「每周一 08:30」或「明天 08:30」。')
                 return
-            due, repeat = _due(match_time, now)
-            if repeat and not due.second:
-                values = _fixed_rule(due, repeat)
-                description = value + '（北京时间）'
-            elif repeat or spec.get('schedule_mode') in ('daily', 'weekly'):
-                display('请提供每天或每周的触发时间，例如「每周一 08:30」。')
-                return
             else:
-                description, values = _time(due.timestamp()), {'start_at': due.isoformat()}
+                due, repeat = _due(match_time, now)
+                if repeat and not due.second:
+                    values = _fixed_rule(due, repeat)
+                    description = value + '（北京时间）'
+                elif repeat:
+                    display('请提供每天或每周的触发时间，例如「每周一 08:30」。')
+                    return
+                else:
+                    description, values = _time(due.timestamp()), {'start_at': due.isoformat(), 'schedule_mode':'once'}
         else:
             description, values = value, {'text': value}
             if spec['kind'] == 'task' and value.strip() != spec['text']:
@@ -371,7 +238,11 @@ def show_calendar(call_api, request, *, display, confirm):
         return
     now = datetime.now(SHANGHAI)
     request = _normalize_order(request)
-    if match := _DAILY.fullmatch(request):
+    repeated = repeated_order(request, now)
+    if repeated:
+        recurrence, due, kind, text = repeated
+        repeat = None
+    elif match := _DAILY.fullmatch(request):
         due, repeat = now.replace(hour=0, minute=0, second=0, microsecond=0), 86400
         kind = 'reminder' if match[1] == '提醒我' else 'task'
         text = match[2].strip()
@@ -477,7 +348,7 @@ def show_calendar(call_api, request, *, display, confirm):
         if not alias:
             display('请先设置可用模型。')
             return
-    expires = due + timedelta(days=30 if repeat else 1)
+    expires = due + timedelta(days=90 if repeated else 30 if repeat else 1)
     network = bool(options and SOURCES[options['report_source']].network)
     window = 86400 if options or daily else 3600
     model_calls = 8 if network else 2
@@ -487,7 +358,7 @@ def show_calendar(call_api, request, *, display, confirm):
         display('确认后执行今天这期。以后每天北京时间零点起，Outpost 首次在线时执行一次，整天离线则跳过。')
     else:
         display(f'首次 {_local_time(due.timestamp())} · 北京时间 · '
-                + {None: '一次', 86400: '每天', 604800: '每周'}[repeat])
+                + (request.split('提醒我' if kind == 'reminder' else '帮我')[0] if repeated else {None: '一次', 86400: '每天', 604800: '每周'}[repeat]))
     display(f'授权至 {_local_time(expires.timestamp())} · 结果保存在本机')
     if not daily:
         display(f'关机时不会执行。重新打开 Outpost 时，在原定时间后 {window // 3600} 小时内可补做一次，到期就跳过。')
@@ -515,7 +386,9 @@ def show_calendar(call_api, request, *, display, confirm):
     if not confirm():
         display('已取消，没有创建定时任务。')
         return
-    if not daily and not deadline and not due.second and repeat in (86400, 604800):
+    if repeated:
+        rule = recurrence
+    elif not daily and not deadline and not due.second and repeat in (86400, 604800):
         rule = _fixed_rule(due, repeat)
     else:
         rule = {'start_at': due.isoformat(), 'schedule_mode': 'interval' if repeat else 'once', 'repeat_seconds': repeat}

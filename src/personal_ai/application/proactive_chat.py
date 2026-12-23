@@ -13,7 +13,7 @@ import logging
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError
-from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ
+from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE
@@ -114,7 +114,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    + action_rule + '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
         controls = ()
         if hints and hints.get('client_controls') and delegation_routes is not None:
-            controls = ((*INBOX_CONTROLS, *WECHAT_READ) if hints.get('channel') == 'wechat' else tuple(CLIENT_CONTROLS))
+            schedules = tuple('schedule.' + name for name in SCHEDULE_ACTIONS if name not in {'budget','limit','recovery'})
+            if hints.get('channel') == 'wechat':
+                controls = (*INBOX_CONTROLS, *WECHAT_READ, *schedules)
+            elif hints.get('channel') == 'desktop':
+                controls = schedules
+            else:
+                controls = tuple(CLIENT_CONTROLS)
+            control += '明确要求定时执行或到时提醒时使用 client_control 的 schedule.create，管理已有计划使用相应 schedule 操作，不交办为普通后台工作。'
             if count := hints.get('shown_materials'):
                 control += f'本机刚展示了 {count} 份收件箱材料。若本轮指代这些材料，使用 inbox 工具，source=shown。文件正文未共享。'
         if 'memory.recall' in controls:

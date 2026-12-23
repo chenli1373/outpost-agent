@@ -128,6 +128,13 @@ class CalendarTasks:
             columns = {row['name'] for row in db.execute('PRAGMA table_info(calendar_plans)')}
             if 'hidden_at' not in columns:
                 db.execute('ALTER TABLE calendar_plans ADD COLUMN hidden_at REAL')
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(calendar_runs)')}
+            for name, definition in [('wechat_status', "TEXT NOT NULL DEFAULT 'off'"), ('excerpt', 'TEXT'),
+                                     ('send_attempt', 'INTEGER NOT NULL DEFAULT 0')]:
+                if name not in columns:
+                    db.execute(f'ALTER TABLE calendar_runs ADD COLUMN {name} {definition}')
+            db.execute("UPDATE calendar_runs SET wechat_status='unknown' WHERE wechat_status='sending'")
+            db.execute('CREATE INDEX IF NOT EXISTS calendar_timeline ON calendar_runs(due,plan_id)')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
             db.execute("UPDATE calendar_runs SET notice='unknown' WHERE notice='queued'")
 
@@ -167,7 +174,7 @@ class CalendarTasks:
         with self.store.session() as db:
             # One snapshot for the whole list, without loading reports or counting model calls.
             rows = db.execute("""SELECT p.*, r.due AS last_due, r.started, r.status, r.reason, r.delivery,
-                    r.notice, r.queued_at, json_extract(r.spec,'$.daily_available') AS daily,
+                    r.notice, r.wechat_status, r.files IS NOT NULL AS has_files, r.queued_at, json_extract(r.spec,'$.daily_available') AS daily,
                     (SELECT MAX(m.due) FROM calendar_runs m WHERE m.plan_id=p.id AND m.status='missed') AS missed
                 FROM calendar_plans p LEFT JOIN calendar_runs r ON r.plan_id=p.id AND r.due=(
                     SELECT MAX(h.due) FROM calendar_runs h WHERE h.plan_id=p.id)
@@ -178,7 +185,7 @@ class CalendarTasks:
                 plan = self._plan(row)
                 if row['last_due'] is not None:
                     plan['latest'] = {k: row[k] for k in ('started', 'status', 'reason', 'delivery', 'notice',
-                                                          'queued_at', 'daily')} | {'due': row['last_due']}
+                                                          'queued_at', 'daily', 'wechat_status', 'has_files')} | {'due': row['last_due']}
                     plan['last_missed'] = row['missed']
                 plans.append(plan)
             return plans
@@ -195,18 +202,58 @@ class CalendarTasks:
                 db.execute('UPDATE calendar_plans SET hidden_at=? WHERE id=?', (time.time(), plan_id))
             return {'id': plan_id, 'hidden': True}
 
+    def occurrences(self, plan_id=None, before=None, cursor_id=None, status=None, days=0, limit=30):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.started,r.finished,r.reason,r.delivery,r.notice,
+                       r.task_id, r.files, r.wechat_status, r.excerpt, json_extract(r.spec,'$.title') AS title,
+                       CASE WHEN r.status='reminded' THEN json_extract(r.spec,'$.text') END AS reminder,
+                       (SELECT MAX(id) FROM runtime_sessions WHERE task_id=r.task_id AND role='executor') AS session_id
+                FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
+                WHERE p.hidden_at IS NULL AND (? IS NULL OR r.plan_id=?)
+                AND (? IS NULL OR r.status=?) AND r.due>=?
+                AND (? IS NULL OR (r.due,r.plan_id)<(?,?))
+                ORDER BY r.due DESC,r.plan_id DESC LIMIT ?""",
+                (plan_id, plan_id, status, status, time.time()-days*86400 if days else 0, before, before, cursor_id, limit+1)).fetchall()
+        runs = []
+        for row in rows[:limit]:
+            run = dict(row)
+            files = json.loads(run.pop('files') or '{}')
+            run['documents'] = {}
+            for kind, path in files.items():
+                try:
+                    root = self.output_root.resolve()
+                    target = Path(path).resolve(strict=True)
+                    if target.is_relative_to(root) and target.is_file():
+                        run['documents'][kind] = str(target.relative_to(root))
+                except (OSError, RuntimeError):
+                    continue
+            runs.append(run)
+        return {'runs': runs, 'more': len(rows) > limit}
+
     def history(self, plan_id):
         with self.store.session() as db:
             rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.task_id,r.started,r.finished,r.reason,
-                                      r.delivery,r.files,r.queued_at,r.notice,
+                                      r.delivery,r.files,r.queued_at,r.notice,r.wechat_status,
                                       (SELECT COUNT(*) FROM runtime_model_calls c WHERE c.task_id=r.task_id) + r.extra_calls AS model_calls,
                                       COALESCE((SELECT t.tool_calls FROM runtime_tasks t WHERE t.id=r.task_id),0) AS tool_calls
                                FROM calendar_runs r WHERE plan_id=? ORDER BY due DESC""", (plan_id,)).fetchall()
             return [dict(row) | {'files': json.loads(row['files']) if row['files'] else None} for row in rows]
 
+    def retry_notification(self, plan_id, due, generation):
+        with self.store.session() as db:
+            if not generation or not db.execute("""UPDATE calendar_runs SET wechat_status='pending'
+                    WHERE plan_id=? AND due=? AND wechat_status='failed'
+                    AND json_extract(spec,'$.wechat_generation')=? AND json_extract(spec,'$.expires')>unixepoch()
+                    AND EXISTS(SELECT 1 FROM calendar_plans p WHERE p.id=plan_id AND p.state='active'
+                               AND json_extract(p.spec,'$.wechat_generation')=?)""", (plan_id,due,generation,generation)).rowcount:
+                raise StateConflict('只能重发已明确失败且授权仍有效的通知')
+            record_schedule(db, plan_id, 'retry', ['wechat_status'])
+        return {'status':'pending'}
+
     def control(self, plan_id, action):
         target = {'pause': 'paused', 'resume': 'active', 'cancel': 'cancelled'}[action]
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (plan_id,)).fetchone()
             if row is None:
                 raise StateConflict('找不到可管理的定时任务')
@@ -223,6 +270,7 @@ class CalendarTasks:
                 raise StateConflict('计划授权已过期，请重新确认并创建新计划')
             row = db.execute('UPDATE calendar_plans SET state=? WHERE id=? RETURNING *',
                              (target, plan_id)).fetchone()
+            record_schedule(db, plan_id, action, ['state'])
             if target == 'cancelled':
                 # 取消未来轮次，保留已经完成或正在执行的历史/运行记录。
                 db.execute('DELETE FROM calendar_state WHERE plan_id=?', (plan_id,))
@@ -260,14 +308,27 @@ class CalendarTasks:
         mode = rule['schedule_mode']
         zone = _valid_timezone(rule['timezone'])
         spec = {'schedule_mode': mode, 'timezone': zone}
-        if mode in {'daily', 'weekly'}:
-            if not rule.get('schedule_time'):
+        if rule.get('schedule_weekdays') is not None and rule.get('schedule_weekday') is not None:
+            raise StateConflict('请只指定一组重复星期')
+        if mode in {'daily', 'weekly', 'weekdays', 'monthly'}:
+            if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', rule.get('schedule_time') or ''):
                 raise StateConflict('请填写执行时间')
             spec['schedule_time'] = rule['schedule_time']
             if mode == 'weekly':
-                if rule.get('schedule_weekday') is None:
+                days = rule.get('schedule_weekdays')
+                if days is None and rule.get('schedule_weekday') is not None:
+                    days = [rule['schedule_weekday']]
+                if not days or any(type(day) is not int or not 0 <= day <= 6 for day in days):
                     raise StateConflict('请选择执行星期')
-                spec['schedule_weekday'] = rule['schedule_weekday']
+                days = sorted(set(days))
+                if len(days) == 1:
+                    spec['schedule_weekday'] = days[0]
+                else:
+                    spec['schedule_weekdays'] = days
+            if mode == 'monthly':
+                if not rule.get('schedule_day'):
+                    raise StateConflict('请选择每月执行日期')
+                spec['schedule_day'] = rule['schedule_day']
             return spec, cls._calendar_next(spec, now)
         start = rule.get('start_at')
         if start is None:
@@ -309,6 +370,7 @@ class CalendarTasks:
             due = now
             db.execute('INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key) VALUES(?,?,?,?,?)',
                        (plan_id, due, row['spec'], now, request_key))
+            record_schedule(db, plan_id, 'run', ['request_key'])
             return dict(db.execute('SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=? AND due=?',
                                    (plan_id, due)).fetchone())
 
@@ -316,7 +378,7 @@ class CalendarTasks:
     def _calendar_next(spec, after):
         """Return the next wall-clock occurrence for a calendar rule."""
         mode = spec.get('schedule_mode', 'interval')
-        if mode not in {'daily', 'weekly'}:
+        if mode not in {'daily', 'weekly', 'weekdays', 'monthly'}:
             repeat = int(spec.get('repeat_seconds') or 0)
             anchor = spec.get('start_at', after)
             if anchor > after:
@@ -327,14 +389,25 @@ class CalendarTasks:
         zone = ZoneInfo(spec.get('timezone') or DEFAULT_TIMEZONE)
         current = datetime.fromtimestamp(after, zone)
         candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
-        if candidate.timestamp() <= after:
+        days = spec.get('schedule_weekdays') or [spec.get('schedule_weekday')]
+        # Use the first fold only; skip missing dates and DST gaps, never roll forward.
+        for _ in range(370):
+            if ((mode != 'weekly' or candidate.weekday() in days)
+                    and (mode != 'weekdays' or candidate.weekday() < 5)
+                    and (mode != 'monthly' or candidate.day == spec['schedule_day'])
+                    and candidate.timestamp() > after
+                    and datetime.fromtimestamp(candidate.timestamp(), zone) == candidate):
+                return candidate.timestamp()
             candidate += timedelta(days=1)
-        if mode == 'weekly':
-            weekday = int(spec.get('schedule_weekday', 0))
-            candidate += timedelta(days=(weekday - candidate.weekday()) % 7)
-            if candidate.timestamp() <= after:
-                candidate += timedelta(days=7)
-        return candidate.timestamp()
+        raise StateConflict('无法计算下一次执行时间')
+
+    @classmethod
+    def upcoming(cls, spec, due):
+        result = []
+        while due is not None and len(result) < 3 and due < spec.get('expires', math.inf):
+            result.append(due)
+            due = cls._calendar_next(spec, due)
+        return result
 
     def _enqueue(self, now):
         with self.store.session() as db:
@@ -349,7 +422,7 @@ class CalendarTasks:
                     continue
                 # Coalesce a long offline gap. Calendar rules advance by wall-clock
                 # occurrences; interval rules retain their fixed-second cadence.
-                if spec.get('schedule_mode') in {'daily', 'weekly'}:
+                if spec.get('schedule_mode') in {'daily', 'weekly', 'weekdays', 'monthly'}:
                     newest = due
                     cursor = due
                     while True:
@@ -374,11 +447,13 @@ class CalendarTasks:
 
     @staticmethod
     def _finish(db, row, status, reason=None, *, delivery='not_delivered', files=None, started=None,
-                finished=None):
+                finished=None, excerpt=None):
+        spec = json.loads(row['spec'])
+        notify = spec.get('wechat_generation') and status in ('completed','partial','reminded')
         return db.execute('''UPDATE calendar_runs SET status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
-            finished=? WHERE plan_id=? AND due=? AND status=?''',
+            finished=?,excerpt=?,wechat_status=? WHERE plan_id=? AND due=? AND status=?''',
             (status, reason, delivery, json.dumps(files) if files else None, started, finished,
-             row['plan_id'], row['due'], row['status'])).rowcount
+             ' '.join((excerpt or '').split())[:240], 'pending' if notify else 'off', row['plan_id'], row['due'], row['status'])).rowcount
 
     def _notify(self, row, notify, title):
         def record(status):
@@ -512,7 +587,7 @@ class CalendarTasks:
                 files = self._save_report(target, body, spec['title'])
                 if 'state' in result:
                     db.execute('INSERT OR REPLACE INTO calendar_state VALUES(?,?)', (plan_id, json.dumps(result['state'])))
-                self._finish(db, row, 'completed', started=now, finished=time.time(), delivery='local', files=files)
+                self._finish(db, row, 'completed', started=now, finished=time.time(), delivery='local', files=files, excerpt=body)
         except (TimeoutError, StateConflict, SandboxError, ValueError, TypeError, IndexError, OSError, KeyError, RecursionError, sqlite3.Error):
             with self.store.session() as db:
                 self._finish(db, row, 'failed', 'script_failed', started=now, finished=time.time())
@@ -560,20 +635,17 @@ class CalendarTasks:
                     pass
                 status = 'completed' if ok else 'failed'
                 files = results = None
-                if source or (spec.get('skill') and ok):
+                if source or ok:
                     session = runtime.runtime.latest_session(row['task_id'])
                     reply = runtime.runtime.last_reply(session['id']) if ok else ''
                     try:
                         pages = self._read_sources(session['id'])
-                        if spec.get('skill') and not source:
+                        if not source:
                             target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
                             reply, partial = _checked_content(spec, reply)
                             files = self._save_report(target, reply, spec['title'])
-                        elif source:
-                            files, partial, results = self._task_report(row, spec, reply, pages)
                         else:
-                            files = None
-                            partial = False
+                            files, partial, results = self._task_report(row, spec, reply, pages)
                     except (ValueError, TypeError, KeyError, RecursionError):
                         status, reason = 'failed', 'source_failed'
                     except OSError:
@@ -583,7 +655,8 @@ class CalendarTasks:
                 with self.store.session() as db:
                     saved = self._finish(db, row, status, reason,
                                          delivery='local' if files else 'not_delivered',
-                                         files=files, finished=now)
+                                         files=files, finished=now,
+                                         excerpt=(results['report'][1] if results else reply) if files else None)
                 if saved and files:
                     artifact = None
                     try:
@@ -672,7 +745,7 @@ class CalendarTasks:
                     else:
                         with self.store.session() as db:
                             saved = self._finish(db, row, 'partial', delivery='local', files=files,
-                                                 started=now, finished=now, )
+                                                 started=now, finished=now, excerpt=results['report'][1])
                         if saved:
                             try:
                                 self._record_unified_delivery(row, files, status='partial')

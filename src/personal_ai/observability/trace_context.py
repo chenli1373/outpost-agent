@@ -175,11 +175,13 @@ def start(db, request_id, entry, session_id=None, *, status='running', parent_tr
 
 def record_schedule(db, plan_id, action, fields):
     """Persist the receipt in the plan transaction, excluding user content."""
+    label = {'create':'创建', 'update':'修改', 'pause':'暂停', 'resume':'恢复', 'cancel':'取消',
+             'run':'提交运行', 'retry':'重新投递'}[action]
     trace_id = current_trace_id() or start(db, f'schedule-{uuid4().hex}', 'scheduler', status='completed')
     db.execute("""INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,finished_at)
                   VALUES (?,?,?,'completed',?,CURRENT_TIMESTAMP)""",
                (trace_id, f'schedule_{action}', json.dumps({'plan_id': plan_id, 'fields': sorted(fields)}),
-                f"定时任务 #{plan_id} · {'创建' if action == 'create' else '修改'}"))
+                f"定时任务 #{plan_id} · {label}"))
 
 
 def _resolve(db, entry):

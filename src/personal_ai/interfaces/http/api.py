@@ -42,6 +42,7 @@ from ...skills.artifact_rules import artifact_rules
 from ...skills.scheduled.declarations import declaration
 from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
+from ...application.schedule_dialogue import conversation_order
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -770,8 +771,10 @@ class CalendarSelection(BaseModel):
 
 class CalendarRule(BaseModel):
     model_config = {'extra': 'forbid'}
-    schedule_mode: Literal['interval', 'daily', 'weekly', 'once']
+    schedule_mode: Literal['interval', 'daily', 'weekly', 'weekdays', 'monthly', 'once']
     schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
+    schedule_weekdays: list[Annotated[int, Field(strict=True, ge=0, le=6)]] | None = Field(default=None, min_length=1, max_length=7)
+    schedule_day: int | None = Field(default=None, strict=True, ge=1, le=31)
     schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
     timezone: str = Field(default='Asia/Shanghai', min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
     repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
@@ -779,6 +782,7 @@ class CalendarRule(BaseModel):
 
 
 class CalendarRequest(CalendarRule):
+    wechat_generation: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     model_config = {'extra': 'forbid'}
     daily_available: bool = Field(default=False, strict=True)
     skill: CalendarSkill | None = None
@@ -804,6 +808,7 @@ class CalendarRequest(CalendarRule):
 
 
 class CalendarChange(BaseModel):
+    wechat_generation: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     model_config = {'extra': 'forbid'}
     confirmed: Literal[True]
     revision: str | None = None
@@ -821,6 +826,8 @@ class CalendarChange(BaseModel):
     network: bool | None = None
     schedule_mode: str | None = None
     schedule_time: str | None = None
+    schedule_weekdays: list[Annotated[int, Field(strict=True, ge=0, le=6)]] | None = Field(default=None, min_length=1, max_length=7)
+    schedule_day: int | None = Field(default=None, strict=True, ge=1, le=31)
     schedule_weekday: int | None = None
     timezone: str | None = None
     repeat_seconds: int | None = None
@@ -2157,7 +2164,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return clawbot.prepare_image(generation, name)
 
                 clawbot.connector = WeChatConnector(
-                    runtime_service, clawbot,
+                    runtime_service, clawbot, calendar=calendar_tasks,
                     select_model=lambda: model_choice(model_catalog.default) if model_catalog else native_selection(),
                     validate_model=require_task_model,
                     proactive_reply=reply_wechat_proactive,
@@ -3296,9 +3303,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                          custom_skill=entry.custom_skill, revision=entry.revision)
                     for entry in require_calendar().catalog.values()]
 
+        def calendar_binding():
+            if clawbot and clawbot.status == 'connected':
+                return (clawbot.connector.binding() or {}).get('generation')
+
+        @app.post('/runtime/schedules/{plan_id}/retry')
+        def retry_calendar(plan_id: int, due: Annotated[float, Body()], confirmed: Annotated[Literal[True], Body()]):
+            return require_calendar().retry_notification(plan_id, due, calendar_binding())
+
         @app.get('/runtime/schedules/options')
         def calendar_options():
-            return {'sources': calendar_sources(), 'models': [m['alias'] for m in model_options()['models']]}
+            return {'wechat_generation': calendar_binding(), 'sources': calendar_sources(), 'models': [m['alias'] for m in model_options()['models']]}
 
         @app.post('/runtime/schedules/suggestions')
         async def schedule_suggestions(request: CalendarSelection):
@@ -3336,6 +3351,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return binding | {'schedule': profile}
             return binding
 
+        @app.get('/runtime/schedules/history')
+        def calendar_occurrences(plan_id: int | None = None, before: float | None = None, cursor_id: int | None = None,
+                                 status: str | None = None, days: Annotated[int, Query(ge=0, le=3650)] = 0):
+            if (before is None) != (cursor_id is None):
+                raise HTTPException(422, '执行记录翻页位置不完整')
+            return require_calendar().occurrences(plan_id, before, cursor_id, status, days)
+
         @app.get('/runtime/schedules/{plan_id}')
         def calendar_history(plan_id: int):
             return require_calendar().history(plan_id)
@@ -3343,7 +3365,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.post('/runtime/schedules/preview')
         def preview_calendar(request: CalendarRule):
             spec, due = CalendarTasks.prepare_rule(request.model_dump(), datetime.now(timezone.utc).timestamp())
-            return {'due': due, 'rule': spec}
+            return {'due': due, 'rule': spec, 'upcoming': CalendarTasks.upcoming(spec, due)}
 
         @app.patch('/runtime/schedules/{plan_id}')
         async def change_calendar(plan_id: int, request: CalendarChange):
@@ -3360,10 +3382,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             values.setdefault('start_at', original['due'])
             values['processor'] = old.get('sampling')
             if 'schedule_mode' in changes and (changes['schedule_mode'] != values['schedule_mode'] or old.get('daily_available')):
-                for field in ('start_at', 'schedule_weekday', 'schedule_time', 'repeat_seconds'):
+                for field in ('start_at', 'schedule_weekday', 'schedule_weekdays', 'schedule_day', 'schedule_time', 'repeat_seconds'):
                     values.pop(field, None)
-            elif 'start_at' in changes and values['schedule_mode'] in {'daily', 'weekly'}:
+            elif 'start_at' in changes and values['schedule_mode'] in {'daily', 'weekly', 'weekdays', 'monthly'}:
                 raise StateConflict('固定时间计划请修改执行时刻，而不是起始日期')
+            if 'schedule_weekday' in changes or 'schedule_weekdays' in changes:
+                values.pop('schedule_weekdays', None)
+                values.pop('schedule_weekday', None)
             if 'report_source' in changes and changes['report_source'] != old.get('report_source'):
                 values.update(processor=None, wait_seconds=0)
             if 'schedule_mode' in changes:
@@ -3400,8 +3425,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/schedules')
         async def create_calendar(request: CalendarRequest):
+            return await save_calendar(request)
+
+        async def save_calendar(request, remote_owner=None):
             local = require_calendar()
             excluded = {'creation_key', 'confirmed'}
+            excluded.update(k for k in ('wechat_generation', 'schedule_weekdays', 'schedule_day') if getattr(request,k) is None)
             if not request.daily_available:
                 excluded.add('daily_available')
             if request.processor is None:
@@ -3418,6 +3447,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if existing is not None:
                 return existing
             spec, due_at = await prepare_calendar(local, request)
+            if remote_owner:
+                if request.wechat_generation != calendar_binding():
+                    raise StateConflict('微信绑定已变化')
+                spec['remote_owner'] = remote_owner
             plan = local.create(spec, due_at, request.creation_key, digest=digest)
             wake.set()
             return plan
@@ -3425,6 +3458,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def prepare_calendar(local, request, original=None, changes=None):
             now = datetime.now(timezone.utc).timestamp()
             old = original['spec'] if original else {}
+            if request.wechat_generation and request.wechat_generation != calendar_binding() and (
+                    request.wechat_generation != old.get('wechat_generation') or request.text != old.get('text')):
+                raise StateConflict('微信未连接或绑定已更换，请重新确认通知设置')
             expiry = request.expires.timestamp()
             if not request.title.strip() or not request.text.strip():
                 raise HTTPException(422, '请填写任务名称和内容')
@@ -3510,6 +3546,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if (entry and old.get('report_source') == entry.key and old.get('source_revision') and
                     old['source_revision'] != entry.revision):
                 raise StateConflict('资料来源版本已改变，请重新确认来源')
+            if old.get('remote_owner') and old.get('wechat_generation') == request.wechat_generation:
+                spec['remote_owner'] = old['remote_owner']
             return spec, due_at
 
         @app.get('/runtime/project-watch-targets')
@@ -5801,6 +5839,92 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'question_id': result['message_id'], 'text': reply}
         return reply
 
+    def visible_schedules(generation, owner):
+        return [p for p in require_calendar().list() if not generation or
+                (p['spec'].get('wechat_generation') == generation and p['spec'].get('remote_owner') == owner)]
+
+    async def calendar_offer(control, prompt, generation, owner):
+        action = control['target'].split('.')[1]
+        plans = visible_schedules(generation, owner)
+        now = datetime.now(SHANGHAI)
+        if action == 'list':
+            lines = []
+            for p in plans:
+                when = {'cancelled':'已取消', 'paused':'已暂停'}.get(p['state'])
+                if not when:
+                    when = datetime.fromtimestamp(p['due'], SHANGHAI).strftime('%m-%d %H:%M') if p['due'] and p['due'] < p['spec']['expires'] else '已结束'
+                lines.append(f"#{p['id']} {p['spec']['title']} · {when}")
+            return ('定时任务 · 北京时间\n' + '\n'.join(lines[:12]) if lines else '当前没有可查看的定时任务。'), None
+        if action == 'create':
+            rule, due, kind, text = conversation_order(prompt, now)
+            choice = None
+            if kind == 'task':
+                choice = (await schedule_suggestions(CalendarSelection(text=text)))['choice']
+            source = choice and choice['source']
+            entry = require_calendar().catalog.get(source)
+            network = bool(entry and entry.network)
+            if entry and entry.collector and not choice.get('processor'):
+                raise StateConflict('请在电脑端核对资料采集权限。')
+            request = CalendarRequest(**rule, title=text[:120], text=text, kind=kind,
+                expires=due+timedelta(days=1 if rule['schedule_mode']=='once' else 90), window=3600,
+                model_calls=4, tool_calls=8 if network else 0, network=network, skill=choice and choice['skill'],
+                processor=choice and choice.get('processor'), report_source=source, source_auto=True,
+                wait_seconds=1200 if entry and entry.collector else 0, wechat_generation=generation,
+                creation_key=uuid4().hex, confirmed=True)
+            rhythm = {'once':'仅一次','daily':'每天','weekly':'每周','weekdays':'周一至周五','monthly':'每月'}[rule['schedule_mode']]
+            if rhythm == '每周':
+                rhythm += '、'.join('一二三四五六日'[i] for i in rule.get('schedule_weekdays') or [rule['schedule_weekday']])
+            if rhythm == '每月':
+                rhythm += str(rule['schedule_day']) + '日（无此日跳过）'
+            note = '提醒' if kind == 'reminder' else '执行任务，每次最多调用模型 4 次'
+            if network:
+                note += '，允许公开联网 8 次'
+            if entry and entry.collector:
+                note += '，允许采集并在沙箱处理资料'
+            note += '，微信接收提醒或结果摘要' if generation else '，结果保存在本机'
+            preview = f'{rhythm} · 首次 {due:%Y-%m-%d %H:%M:%S} 北京时间\n{text}\n{note}，授权至 {request.expires:%Y-%m-%d}。'
+            return preview, {'action':action, 'data':request.model_dump(mode='json')}
+        plan = next((p for p in plans if p['id']==control.get('reference')),None)
+        if not plan:
+            raise StateConflict('没有可管理的对应计划，请先查看定时任务。')
+        number = plan['id']
+        if action == 'history':
+            rows = require_calendar().occurrences(plan_id=number,limit=5)['runs']
+            labels = {'completed':'完成','failed':'失败','partial':'部分完成','missed':'错过','reminded':'已提醒',
+                      'pending':'等待','running':'执行中','cancelled':'已取消'}
+            return '\n'.join(f"{datetime.fromtimestamp(r['due'], SHANGHAI):%m-%d %H:%M} · {labels.get(r['status'],'待核对')}" for r in rows) or '暂无执行记录。', None
+        label = {'time':'调整时间','text':'修改内容','pause':'暂停','resume':'恢复','run':'立即运行','cancel':'取消'}[action]
+        preview = f"{label} #{number} · {plan['spec']['title']}"
+        proposal = {'action':action, 'id':number, 'revision':plan['revision'], 'state':plan['state']}
+        if action == 'time':
+            rule, due, _, _ = conversation_order(control['quote']+' 提醒我占位',now)
+            proposal['data'] = rule
+            preview += f"\n{control['quote']} · 下次 {due:%Y-%m-%d %H:%M} 北京时间"
+        if action == 'text':
+            if plan['spec'].get('skill') or plan['spec'].get('report_source') or plan['spec'].get('network'):
+                raise StateConflict('修改这项任务需要重新核对能力和资料权限，请在电脑定时任务中编辑。')
+            proposal['data'] = {'text':control['quote']}
+            preview += '\n' + control['quote']
+        return preview, proposal
+
+    async def apply_calendar_offer(proposal, generation, owner):
+        action = proposal['action']
+        if action == 'create':
+            result = await save_calendar(CalendarRequest(**proposal['data']), owner if generation else None)
+            return f"已创建定时任务 #{result['id']}。"
+        number = proposal['id']
+        plan = next((p for p in visible_schedules(generation, owner) if p['id']==number),None)
+        if not plan or plan['revision'] != proposal['revision'] or plan['state'] != proposal['state']:
+            raise StateConflict('计划已变化，请重新核对。')
+        if action in {'time','text'}:
+            await change_calendar(number, CalendarChange(confirmed=True,revision=plan['revision'],**proposal['data']))
+        elif action == 'run':
+            await run_calendar(number, CalendarRunNow(confirmed=True,request_key=uuid4().hex))
+        else:
+            await calendar_control(number, action, True)
+        label = {'time':'已更新时间','text':'已更新内容','run':'已提交运行','cancel':'已取消','resume':'已恢复','pause':'已暂停'}[action]
+        return f'计划 #{number} {label}。'
+
     async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, conversation_hints=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
@@ -5824,6 +5948,30 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 validate_share()
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
+            calendar_chat = managed_runtime and request.client_controls and not is_proactive and not request.images and not request.draft_base and (
+                wechat_generation is not None or request.entry == 'desktop')
+            if calendar_chat:
+                owner = session_id or proactive.active_session_id()
+                channel = f'wechat:{wechat_generation}' if wechat_generation else 'desktop'
+                context = f'schedule:{channel}:{owner}'
+                ledger = ConversationLedger(store)
+                if match := re.fullmatch(r'确认计划\s*#([1-9][0-9]{0,17})[。！]?',request.prompt.strip()):
+                    last = proactive.messages(session_id=owner,limit=1)
+                    try:
+                        pending = ledger.consume_pending(context,expected_revision=match[1]) if last and str(last[0]['id'])==match[1] else None
+                        if not pending:
+                            raise StateConflict('计划确认已过期或已处理。')
+                        proposal = json.loads(pending['candidates'])['items']
+                        text = await apply_calendar_offer(proposal, wechat_generation, owner)
+                    except HTTPException as error:
+                        text = str(error.detail)
+                    except StateConflict as error:
+                        text = str(error)
+                    except ValueError:
+                        text = '计划参数有误，请重新核对。'
+                    receipt = proactive.record_control_history(request.prompt,text,session_id=owner)
+                    return {'message_id':receipt['reply_message_id'],'messages':proactive.messages(session_id=owner),
+                            'conversation_space':'main','session_kind':'main_conversation'}
             if (wechat_generation is not None and not is_proactive and managed_runtime and not request.images
                     and (confirm := re.fullmatch(r'确认([^#\s]+)\s*#([1-9][0-9]{0,17})', request.prompt.strip()))
                     and (action := next((key for key, (label, _) in WORK_PROGRESS_ACTIONS.items() if label == confirm[1]), None))):
@@ -5943,6 +6091,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'output_limit': (502, '达到模型输出上限'),
                 }.get(error.reason, (502, f'模型调用失败（{error.reason}）'))
                 raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error
+            if calendar_chat and hints.get('client_control',{}).get('target','').startswith('schedule.'):
+                control = hints.pop('client_control')
+                try:
+                    text, proposal = await calendar_offer(control,request.prompt,wechat_generation,owner)
+                    if wechat_generation:
+                        validate_share()
+                    if proposal:
+                        ledger.record_pending(context_id=context,owner=channel,conversation_id=owner,kind='approval',
+                            candidates=proposal,prompt_digest=sha256(request.prompt.encode()).hexdigest(),expected_revision=str(message_id))
+                        text += f'\n如无误，请回复「确认计划 #{message_id}」。'
+                except (ValueError, HTTPException, StateConflict) as error:
+                    text = str(error) if isinstance(error,StateConflict) else '无法确认时间或执行权限，请补充具体时间和要求。'
+                with store.session() as db:
+                    if not db.execute("UPDATE main_conversation_messages SET content=? WHERE id=? AND session_id=? AND source='reply'",
+                                      (text,message_id,owner)).rowcount:
+                        raise StateConflict('会话已变化，请重新核对计划。')
             if (plan := hints.get('work_preview')) and plan['candidates']:
                 channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
                 owner = session_id or proactive.active_session_id()
