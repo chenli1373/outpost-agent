@@ -76,7 +76,7 @@ def main(root, argv=()):
         # state and source root recorded by the previous launcher are eligible
         # for cleanup; unrelated GTK windows are untouched.
         cleanup_previous_window(state, source_root)
-        identity = f"org.outpost.desktop.{os.getpid()}.{token_hex(4)}"
+        identity = f"org.outpost.desktop.p{os.getpid()}.x{token_hex(4)}"
     service = None
     lifetime_read, lifetime_write = os.pipe()
     def interrupt(_signum, _frame):
