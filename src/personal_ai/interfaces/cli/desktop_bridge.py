@@ -16,6 +16,7 @@ import mimetypes
 from urllib.error import HTTPError
 from threading import Lock
 
+from ...domain.preference import preference_slot
 from ...domain.session import protected_project_path
 
 
@@ -57,11 +58,12 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             pass
         return operation_id
     configured_roots = {name: Path(value).expanduser().resolve(strict=False)
-                        for name, value in (workspace_roots or {}).items() if value}
+                        for name, value in (workspace_roots or {}).items()
+                        if value and name in {'project', 'artifacts', 'inbox'}}
+    file_roots = {name: configured_roots.get(name) for name in ('artifacts', 'inbox')}
     # Initialize only explicitly exposed data roots, matching the workspace
     # contract. Never create or recursively scan the project source directory.
-    for root_name in ('artifacts', 'knowledge', 'memory', 'inbox'):
-        root = configured_roots.get(root_name)
+    for root in file_roots.values():
         if root is not None:
             try:
                 root.mkdir(parents=True, exist_ok=True)
@@ -201,16 +203,12 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         if parts == ['AGENTS.md']:
             path = project / 'AGENTS.md'
         else:
-            roots = {'artifacts': configured_roots.get('artifacts'),
-                     'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-                     'inbox': configured_roots.get('inbox')}
-            root = roots.get(parts[0])
+            root = file_roots.get(parts[0])
             if root is None:
                 raise ValueError('workspace path is not an exposed root')
             path = root.joinpath(*parts[1:])
         path = path.resolve(strict=False)
-        allowed_roots = [value for name, value in configured_roots.items()
-                        if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and value]
+        allowed_roots = [root for root in file_roots.values() if root]
         agents_path = project / 'AGENTS.md' if project else None
         if path != agents_path and not any(path == root or root in path.parents for root in allowed_roots):
             raise ValueError('workspace path escaped exposed root')
@@ -222,19 +220,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
 
     def _workspace_root_for(parts):
         project = configured_roots.get('project')
-        roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-                 'inbox': configured_roots.get('inbox')}
-        if parts and parts[0] in roots and roots[parts[0]] is not None:
-            return roots[parts[0]], parts[1:]
+        if parts and file_roots.get(parts[0]) is not None:
+            return file_roots[parts[0]], parts[1:]
         return project, parts
 
     def _workspace_virtual(path):
         path = path.resolve(strict=False)
-        roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-                 'inbox': configured_roots.get('inbox')}
-        for name, root in roots.items():
+        for name, root in file_roots.items():
             if root and (path == root or root in path.parents):
                 suffix = path.relative_to(root).as_posix()
                 return f'{name}/{suffix}' if suffix != '.' else name
@@ -252,22 +244,20 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return {'directory': '', 'items': [], 'rules': {}}
         # The project directory is an execution boundary, not a file-browser root.
         # Only the four explicitly exposed virtual entries may be listed.
-        if parts and parts[0] not in {'artifacts', 'knowledge', 'inbox'}:
+        if parts == ['knowledge']:
+            return {'items': workspace_memories(project)}
+        if parts and parts[0] not in file_roots:
             raise ValueError('workspace path is not an exposed root')
         target, child_parts = _workspace_root_for(parts)
         if target is None:
             return {'directory': str(project), 'items': [], 'rules': {}}
         target = target.joinpath(*child_parts).resolve(strict=False)
-        allowed_roots = [root for name, root in configured_roots.items()
-                         if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and root]
+        allowed_roots = [root for root in file_roots.values() if root]
         if parts and not any(target == root or root in target.parents for root in allowed_roots):
             raise ValueError('workspace path escaped exposed root')
         if not target.is_dir():
             return {'directory': str(project), 'items': [], 'rules': {}}
 
-        roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-                 'inbox': configured_roots.get('inbox')}
         def visible(path):
             return not path.name.startswith('.') and not path.is_symlink()
         def list_directory(base, prefix):
@@ -291,35 +281,57 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             # Never enumerate the physical project directory. It may contain source,
             # credentials, build files, and development materials. The root is a
             # virtual allowlist containing only AGENTS.md and configured data roots.
-            items = []
-            agents = project / 'AGENTS.md'
-            if agents.is_file() and visible(agents):
-                items.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'})
-            for name, root in roots.items():
-                if root is not None:
-                    items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '可写'})
+            items = workspace_contract()['roots']
         else:
             items = list_directory(target, '/'.join(parts))
         return {'directory': str(project), 'items': items, 'rules': {}}
 
     def workspace_contract():
-        # This is the single source of truth for the desktop file tree.  Do not
-        # expose the physical project path or let the frontend infer extra roots.
-        roots = {
-            'artifacts': configured_roots.get('artifacts'),
-            'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-            'inbox': configured_roots.get('inbox'),
-        }
         entries = []
         project = configured_roots.get('project')
         agents = project / 'AGENTS.md' if project else None
         if agents and agents.is_file() and not agents.is_symlink():
             entries.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file',
-                            'available': True, 'editable': True})
-        for name, root in roots.items():
-            entries.append({'name': name, 'path': name, 'kind': 'directory',
-                            'available': bool(root and root.is_dir()), 'editable': bool(root and root.is_dir())})
+                            'available': True, 'editable': True, 'status': '可编辑'})
+        for name, label in [('artifacts', '产物'), ('knowledge', '记忆库'), ('inbox', '收件箱')]:
+            root = file_roots.get(name)
+            virtual = name == 'knowledge'
+            available = bool(project) if virtual else bool(root and root.is_dir())
+            entries.append({'name': label, 'path': name, 'kind': 'directory',
+                            'available': available, 'editable': available and not virtual,
+                            'status': '已授权' if available else '不可用'})
         return {'contract': 'workspace.v1', 'display_name': '工作目录', 'roots': entries}
+
+    def workspace_memories(project):
+        # The runtime resolves scopes. Never enumerate the physical knowledge folder.
+        groups = [('user', '关于我'), ('feedback', '偏好与习惯'), ('project', '项目记忆'), ('reference', '参考信息')]
+        records = {kind: [] for kind, _ in groups}
+        now = datetime.now(timezone.utc).timestamp()
+        for query, label in [('scope=global', '全局'), ('current_scope=true', '当前工作区'),
+                             ('project_key=' + quote(str(project), safe=''), '当前项目')]:
+            result = call('/memories?status=confirmed&' + query)
+            for item in result['items']:
+                if item['scope'] != result['scope'] or item['status'] != 'confirmed':
+                    continue
+                expiry = item.get('expires_at')
+                if expiry is not None and expiry <= now:
+                    continue
+                kind = item['category']
+                if item['kind'] == 'preference' or (kind == 'user' and preference_slot(item['value'])):
+                    kind = 'feedback'
+                if kind not in records:
+                    continue
+                records[kind].append({**memory_entry(item), 'scope_label': label})
+        return [{'name': label, 'path': 'knowledge/' + kind, 'kind': 'memory',
+                 'records': sorted(records[kind], key=lambda row: row['id'], reverse=True)}
+                for kind, label in groups if records[kind]]
+
+    def memory_entry(item):
+        return {'id': item['id'], 'project': item.get('project'), 'tasks': item.get('tasks', []),
+                'key': item['key'], 'text': item['value'], 'kind': item['kind'],
+                'scope': item['scope'], 'status': item['status'],
+                'created_at': item.get('created_at') or memory_expiry(item.get('recorded_at')),
+                'updated_at': item.get('updated_at'), 'expires_at': memory_expiry(item.get('expires_at'))}
 
     def workspace_file(relative):
         path, parts = _workspace_path(relative, require_file=True)
@@ -1051,12 +1063,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call('/memories?status=confirmed')
                     learning = call('/learning/preferences')
                     result = {'suggestions': learning.get('items', []), 'improvements': learning.get('improvements', []),
-                              'items': [{'id': item['id'], 'project': item.get('project'), 'tasks': item.get('tasks', []), 'key': item.get('key'), 'text': item['value'], 'kind': item['kind'],
-                                         'scope': item['scope'], 'status': item['status'],
-                                         'created_at': item.get('created_at') or memory_expiry(item.get('recorded_at')),
-                                         'updated_at': item.get('updated_at'),
-                                         'expires_at': memory_expiry(item.get('expires_at'))}
-                                        for item in result.get('items', [])]}
+                              'items': [memory_entry(item) for item in result.get('items', [])]}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
                 return self.reply(json.dumps(result).encode())

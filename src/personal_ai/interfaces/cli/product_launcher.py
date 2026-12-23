@@ -66,7 +66,6 @@ def main(root, argv=()):
     inbox = deployment.path(deployment.inbox_dir, data_root)
     output_root = (deployment.path(deployment.output_dir, data_root)
                    if deployment.output_dir else Path.home() / 'personal-ai-data' / '产物')
-    knowledge = launch_directory / 'knowledge'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -111,7 +110,7 @@ def main(root, argv=()):
             from .desktop_bridge import desktop_server
             server, url = desktop_server(root / 'frontend' / 'workbench', state, port, mode='product', desktop=True,
                                          workspace_roots={'project': launch_directory, 'artifacts': output_root,
-                                                         'knowledge': knowledge, 'inbox': inbox})
+                                                         'inbox': inbox})
             desktop_url_file = state / 'desktop-url'
             desktop_url_file.write_text(identity, encoding='utf-8')
             try:
