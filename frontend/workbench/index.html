@@ -1332,16 +1332,25 @@
     [data-desktop=true] .schedule-setting-check { display:grid; grid-template-columns:18px minmax(0,1fr); align-items:center; gap:7px; margin:4px 0 12px; color:var(--text); font-size:12px; }
     [data-desktop=true] .schedule-setting-check input { width:15px; height:15px; margin:0; accent-color:var(--blue); }
     [data-desktop=true] .schedule-setting-check small { grid-column:2; color:var(--muted); font-size:10px; line-height:1.45; }
-    [data-desktop=true] .schedule-create-page .schedule-settings-form { max-width:680px; }
     @media (max-width: 520px) {
       [data-desktop=true] .schedule-page-header { align-items:stretch; flex-direction:column; }
       [data-desktop=true] .schedule-history-item { grid-template-columns:1fr auto; }
       [data-desktop=true] .schedule-history-item small { grid-column:1/-1; grid-row:2; }
     }
     .schedule-dismiss:hover, .schedule-dismiss:focus-visible { color:var(--red, #c9342b); }
-    .schedule-settings-header { display:flex; align-items:center; gap:10px; }
-    .schedule-settings-header h3 { margin:0 auto 0 0; }
-    .schedule-settings-intro { margin:12px 0 18px; color:var(--muted); font-size:13px; }
+    .schedule-editor .schedule-settings-form { font-size:13px; padding-bottom:16px; }
+    .schedule-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 260px),1fr)); gap:14px 18px; }
+    .schedule-editor .schedule-setting-field { min-width:0; font-size:13px; align-content:start; }
+    .schedule-editor .schedule-setting-field :is(select,input) { height:40px; padding-block:5px; }
+    .schedule-editor :is(select,input,textarea) { min-width:0; color-scheme:inherit; }
+    .schedule-editor :is(.schedule-star,.schedule-error,.schedule-field-error) { color:var(--red,#cf4944); }
+    .schedule-editor .schedule-edits { color:var(--muted); font-size:12px; }
+    .schedule-editor :is(.schedule-edits,.schedule-error):empty { display:none; }
+    .schedule-advanced { border-block:1px solid var(--line); padding:12px 0; }
+    .schedule-advanced summary { cursor:pointer; font-weight:600; }
+    .schedule-advanced[open] summary { margin-bottom:14px; }
+    .schedule-editor output { line-height:1.55; font-variant-numeric:tabular-nums; }
+    .schedule-editor button:disabled { opacity:.52; cursor:default; }
     .schedule-settings-form { display:grid; gap:14px; }
     .schedule-setting-field { display:grid; gap:6px; color:var(--text); font-size:12px; font-weight:650; }
     .schedule-setting-field input, .schedule-setting-field textarea, .schedule-setting-field select { width:100%; box-sizing:border-box; min-height:36px; padding:8px 10px; border:1px solid var(--line); border-radius:9px; background:var(--surface-solid); color:var(--text); font:inherit; font-weight:400; }
@@ -1350,10 +1359,7 @@
     .schedule-duration-row input, .schedule-duration-row select { width:100%; box-sizing:border-box; min-height:36px; padding:8px 10px; border:1px solid var(--line); border-radius:9px; background:var(--surface-solid); color:var(--text); font:inherit; font-weight:400; }
     .schedule-setting-field small { color:var(--subtle); font-size:11px; font-weight:400; }
     .schedule-setting-field input:disabled, .schedule-setting-field textarea:disabled { opacity:.62; }
-    .schedule-setting-fixed { display:grid; gap:7px; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-soft); color:var(--muted); font-size:12px; }
-    .schedule-setting-fixed strong { color:var(--text); }
     .schedule-change-summary { display:grid; gap:4px; padding:11px 12px; border:1px solid color-mix(in srgb, var(--blue) 25%, var(--line)); border-radius:10px; background:color-mix(in srgb, var(--blue) 5%, var(--surface-soft)); color:var(--muted); font-size:12px; }
-    .schedule-change-summary strong { color:var(--text); }
     .schedule-settings-actions { display:flex; justify-content:flex-end; gap:8px; padding-top:6px; }
     .schedule-status-dot { width:7px; height:7px; flex:none; border-radius:50%; background:var(--subtle); }
     .schedule-row-status.active { color:var(--green, #248a3d); }

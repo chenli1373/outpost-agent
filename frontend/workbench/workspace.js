@@ -2868,6 +2868,7 @@ function schedulePlanStatus(plan) {
   return ['已启用', 'active'];
 }
 function scheduleFrequency(plan) {
+  if (plan.spec?.daily_available) return '每天首次在线';
   const mode = plan.spec?.schedule_mode || 'interval';
   if (mode === 'daily') return `每天 ${plan.spec?.schedule_time || '未设置'}`;
   if (mode === 'weekly') {
@@ -2879,11 +2880,12 @@ function scheduleFrequency(plan) {
   if (seconds % 604800 === 0) return `每 ${seconds / 604800} 周执行`;
   if (seconds % 86400 === 0) return `每隔 ${seconds / 86400} 天执行`;
   if (seconds % 3600 === 0) return `每隔 ${seconds / 3600} 小时执行`;
-  return '按当前安排执行';
+  return seconds % 60 ? `每隔 ${seconds} 秒执行` : `每隔 ${seconds / 60} 分钟执行`;
 }
 function schedulePlanNext(plan) {
-  const next = timestampValue(plan?.due);
-  return Number.isFinite(next) ? `下次执行：${shortTime(next)}` : '执行时间待核实';
+  if (!plan.due || plan.due >= plan.spec?.expires || plan.state === 'cancelled') return '暂无下次执行';
+  const zone = plan.spec?.timezone || 'Asia/Shanghai';
+  return `下次执行：${scheduleDate(plan.due, zone).replace('T',' ')} · ${zone}`;
 }
 const dismissedScheduleStorageKey = 'outpost.workbench.dismissed-schedules.v1';
 function dismissedScheduleIds() {
@@ -2927,346 +2929,267 @@ function schedulePlanRow(parent, plan, action) {
   };
   return row;
 }
-function localDateTimeValue(seconds) {
-  const timestamp = timestampValue(seconds);
-  const date = new Date(timestamp);
-  if (!Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return '';
-  const pad = value => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+function scheduleDate(seconds, timeZone) {
+  if (!seconds) return '';
+  const parts = new Intl.DateTimeFormat('sv-SE', {timeZone, year:'numeric', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'}).formatToParts(seconds * 1000);
+  const p = Object.fromEntries(parts.map(({type,value}) => [type,value]));
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}${p.second === '00' ? '' : ':' + p.second}`;
 }
-function scheduleSettingField(form, label, name, value, options={}) {
-  const {type='text', help='', disabled=false} = options;
-  const field = element(form, 'label', '', 'schedule-setting-field');
-  element(field, 'span', label);
-  const input = element(field, type === 'textarea' ? 'textarea' : 'input');
-  input.name = name;
-  input.value = value == null ? '' : value;
-  if (type !== 'textarea') input.type = type;
-  input.disabled = disabled;
-  if (help) element(field, 'small', help);
-  return input;
+
+async function writeSchedule(path, payload, method='POST') {
+  const response = await fetch('/schedules' + path, {method, headers:{'X-Preview':key,'Content-Type':'application/json'},
+    body:JSON.stringify(payload), cache:'no-store'});
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || '无法保存，请检查设置。');
+  return result;
 }
-function scheduleSettingSelect(form, label, name, value, options, settings={}) {
-  const {help='', disabled=false} = settings;
-  const field = element(form, 'label', '', 'schedule-setting-field');
-  element(field, 'span', label);
-  const select = element(field, 'select');
-  select.name = name;
-  select.disabled = disabled;
-  for (const [optionValue, optionLabel] of options) {
-    const option = element(select, 'option', optionLabel);
-    option.value = optionValue;
-    option.selected = String(value ?? '') === String(optionValue);
-  }
-  if (help) element(field, 'small', help);
-  return select;
-}
-function scheduleSettingFixed(parent, label, value) {
-  const row = element(parent, 'div');
-  element(row, 'strong', label);
-  element(row, 'span', value || '未绑定');
-}
-function scheduleRepeatParts(seconds) {
-  const value = Number(seconds || 0);
-  if (!value) return {mode:'', amount:'', unit:'days'};
-  if ([3600, 86400, 604800].includes(value)) return {mode:String(value), amount:'', unit:'days'};
-  for (const [unit, size] of [['days', 86400], ['hours', 3600], ['minutes', 60]]) {
-    if (value % size === 0) return {mode:'custom', amount:value / size, unit};
-  }
-  return {mode:'custom', amount:value, unit:'seconds'};
-}
-function scheduleRepeatSeconds(controls) {
-  if (!controls.select.value) return null;
-  if (controls.select.value !== 'custom') return Number(controls.select.value);
-  const amount = Number(controls.amount.value);
-  const unit = Number(controls.unit.value);
-  return Number.isInteger(amount) && amount > 0 ? amount * unit : NaN;
-}
-function scheduleDurationParts(seconds, fallback='minutes') {
-  const value = Number(seconds || 0);
-  for (const [unit, size] of [['days', 86400], ['hours', 3600], ['minutes', 60], ['seconds', 1]]) {
-    if (value && value % size === 0) return {amount:value / size, unit};
-  }
-  return {amount:value || 1, unit:fallback};
-}
-function scheduleDurationControls(form, label, value, settings={}) {
-  const {help='', disabled=false, fallback='minutes'} = settings;
-  const field = element(form, 'label', '', 'schedule-setting-field');
-  element(field, 'span', label);
-  const row = element(field, 'span', '', 'schedule-duration-row');
-  const parts = scheduleDurationParts(value, fallback);
-  const amount = element(row, 'input');
-  amount.type = 'number'; amount.min = '1'; amount.step = '1'; amount.value = parts.amount; amount.disabled = disabled;
-  const unit = element(row, 'select'); unit.disabled = disabled;
-  for (const [key, text] of [['seconds','秒'],['minutes','分钟'],['hours','小时'],['days','天']]) {
-    const option = element(unit, 'option', text); option.value = key; option.selected = key === parts.unit;
-  }
-  if (help) element(field, 'small', help);
-  const sizes = {seconds:1, minutes:60, hours:3600, days:86400};
-  return {field, amount, unit, original:Number(value || 0), get disabled(){return amount.disabled;}, get seconds(){return Number(amount.value) * sizes[unit.value]}};
-}
-function scheduleRepeatControls(form, label, value, settings={}) {
-  const parts = scheduleRepeatParts(value);
-  const select = scheduleSettingSelect(form, label, parts.mode === 'custom' ? 'custom' : (value || ''), [
-    ['', '一次性任务'], ['3600', '每隔 1 小时'], ['86400', '每隔 1 天'], ['604800', '每隔 7 天'], ['custom', '自定义间隔']
-  ], settings);
-  const custom = element(form, 'div', '', 'schedule-repeat-custom');
-  custom.hidden = select.value !== 'custom';
-  const amount = scheduleSettingField(custom, '间隔数值', 'repeat_amount', parts.amount || 1, {type:'number', disabled:settings.disabled});
-  const unit = scheduleSettingSelect(custom, '间隔单位', 'repeat_unit', parts.unit, [['seconds','秒'],['minutes','分钟'],['hours','小时'],['days','天']], {disabled:settings.disabled});
-  const toggle = () => { custom.hidden = select.value !== 'custom'; };
-  select.addEventListener('change', toggle);
-  return {select, custom, amount, unit, original:Number(value || 0) || null};
-}
-function scheduleTimezone() {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'; }
-  catch { return 'Asia/Shanghai'; }
-}
-function scheduleTimezoneLabel(value) {
-  const zone = value || scheduleTimezone();
-  try {
-    const label = new Intl.DateTimeFormat(undefined, {timeZone:zone, timeZoneName:'short'}).formatToParts(new Date()).find(item => item.type === 'timeZoneName')?.value;
-    return label ? `${zone}（${label}）` : zone;
-  } catch { return zone; }
-}
-function scheduleRuleLabel(spec) {
-  const mode = spec?.schedule_mode || 'interval';
-  if (mode === 'daily') return `每天 ${spec.schedule_time || '未设置'}`;
-  if (mode === 'weekly') {
-    const days = ['周一','周二','周三','周四','周五','周六','周日'];
-    return `每${days[Number(spec.schedule_weekday) ?? 0] || '周一'} ${spec.schedule_time || '未设置'}`;
-  }
-  return scheduleFrequency({spec});
-}
-async function scheduleSettings(plan) {
+
+async function scheduleSettings(plan=null) {
+  const spec = plan?.spec || {};
+  const local = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  const zone = spec.timezone || (plan ? 'Asia/Shanghai' : local);
+  const mode = spec.daily_available ? 'online' : spec.schedule_mode || (plan ? (spec.repeat_seconds ? 'interval' : 'once') : 'daily');
   scheduleOverlay.replaceChildren();
-  const page = element(scheduleOverlay, 'div', '', 'schedule-page schedule-settings-page');
-  const header = element(page, 'header', '', 'schedule-settings-header');
-  button(header, '‹ 返回列表', () => openSchedulePage());
-  button(header, '关闭', () => show(''));
-  element(header, 'h3', '定时任务设置');
-  const title = plan.spec?.title || plan.spec?.text || '定时任务';
-  const mode = plan.spec?.schedule_mode || 'interval';
-  const repeating = Number(plan.spec?.repeat_seconds || 0) > 0;
-  element(page, 'p', mode === 'interval' ? '调整执行间隔、下一次执行时间和本次运行额度。' : '调整固定执行时间和本次运行额度。保存后会立即重新计算下一次执行。', 'schedule-settings-intro');
+  scheduleOverlay.scrollTop = 0;
+  const page = element(scheduleOverlay, 'div', '', 'schedule-page schedule-editor');
+  const header = element(page, 'header', '', 'schedule-page-header');
+  const heading = plan ? '定时任务设置' : '新建定时任务';
+  element(header, 'h3', heading);
+  button(header, '返回列表', () => openSchedulePage());
   const form = element(page, 'form', '', 'schedule-settings-form');
-  const skillLocked = Boolean(plan.spec?.skill);
-  const name = scheduleSettingField(form, '任务名称', 'title', title, {disabled:skillLocked, help:skillLocked ? '已绑定能力，任务名称固定。' : '用于在任务列表中识别这项任务。'});
-  const text = scheduleSettingField(form, '任务内容', 'text', plan.spec?.text || title, {type:'textarea', disabled:skillLocked, help:skillLocked ? '任务内容由已绑定能力固定。' : ''});
-  const scheduleMode = scheduleSettingSelect(form, '执行方式', 'schedule_mode', mode, [['interval','按间隔执行'],['daily','每天固定时间'],['weekly','每周固定时间']], {help:'固定时间任务会由后端按执行时区计算下一次执行。'});
-  const scheduleTime = scheduleSettingField(form, '执行时间', 'schedule_time', plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5), {type:'time'});
-  const scheduleWeekday = scheduleSettingSelect(form, '执行星期', 'schedule_weekday', plan.spec?.schedule_weekday ?? 0, [['0','周一'],['1','周二'],['2','周三'],['3','周四'],['4','周五'],['5','周六'],['6','周日']]);
-  const due = scheduleSettingField(form, mode === 'interval' ? (repeating ? '下一次执行' : '执行时间') : '下一次执行', 'due', localDateTimeValue(plan.due), {type:'datetime-local', disabled:mode !== 'interval' || Boolean(plan.spec?.daily_available), help:mode === 'interval' ? '间隔任务可以直接调整下一次执行时间。' : '固定时间任务的下一次执行由后端根据规则计算。'});
-  const repeat = scheduleRepeatControls(form, '执行周期', plan.spec?.repeat_seconds || '', {disabled:Boolean(plan.spec?.daily_available) || mode !== 'interval', help:'这里表示执行间隔；固定时间任务使用上面的执行时间和星期。'});
-  const timezone = scheduleSettingField(form, '执行时区', 'timezone', plan.spec?.timezone || scheduleTimezone(), {help:'例如 Asia/Shanghai。修改后会按新的时区重新计算下一次执行。'});
-  const syncScheduleFields = () => {
-    const calendar = scheduleMode.value !== 'interval';
-    scheduleTime.closest('label').hidden = !calendar;
-    scheduleWeekday.closest('label').hidden = scheduleMode.value !== 'weekly';
-    repeat.select.closest('label').hidden = calendar;
-    repeat.custom.hidden = calendar || repeat.select.value !== 'custom';
-    due.disabled = calendar || Boolean(plan.spec?.daily_available);
-  };
-  scheduleMode.addEventListener('change', syncScheduleFields);
-  syncScheduleFields();
-  const window = scheduleDurationControls(form, '补跑窗口', plan.spec?.window ?? 604800, {fallback:'days', help:'错过执行时间后，仍允许补跑的时间范围。'});
-  const timeLimit = scheduleDurationControls(form, '单次最长执行时间', plan.spec?.time_limit ?? 300, {fallback:'minutes', help:'本次运行最多持续多久。'});
-  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', plan.spec?.model_calls ?? 4, {type:'number', help:'本次运行最多调用模型的次数。'});
-  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', plan.spec?.tool_calls ?? 0, {type:'number', help:'本次运行最多使用工具的次数。'});
-  const info = element(form, 'section', '', 'schedule-setting-fixed');
-  element(info, 'strong', '任务信息');
-  scheduleSettingFixed(info, '状态', schedulePlanStatus(plan)[0]);
-  scheduleSettingFixed(info, '任务类型', plan.spec?.kind === 'task' ? '工作任务' : '提醒');
-  scheduleSettingFixed(info, '执行规则', scheduleRuleLabel(plan.spec));
-  scheduleSettingFixed(info, '执行时区', scheduleTimezoneLabel(plan.spec?.timezone));
-  scheduleSettingFixed(info, '任务有效期至', plan.spec?.expires ? shortTime(Number(plan.spec.expires) * 1000) : '未设置');
-  scheduleSettingFixed(info, '网络访问', plan.spec?.network ? '已允许' : '未允许');
-  if (plan.spec?.report_source) scheduleSettingFixed(info, '资料来源', plan.spec.report_source);
-  if (plan.spec?.skill?.alias) scheduleSettingFixed(info, '已绑定能力', plan.spec.skill.alias);
-  if (plan.spec?.skill?.version) scheduleSettingFixed(info, '能力版本', plan.spec.skill.version);
-  scheduleSettingFixed(info, '模型', plan.spec?.model?.alias || plan.spec?.model?.name || '默认模型');
-  const summary = element(form, 'div', '', 'schedule-change-summary');
-  const refreshChangeSummary = () => {
-    const changes = [];
-    if (!name.disabled && name.value.trim() !== title) changes.push(`任务名称：${name.value.trim() || '未填写'}`);
-    if (scheduleMode.value !== mode) changes.push(`执行方式：${scheduleMode.options[scheduleMode.selectedIndex]?.text || scheduleMode.value}`);
-    if (scheduleMode.value !== 'interval') {
-      if (scheduleTime.value !== (plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5))) changes.push(`执行时间：${scheduleTime.value}`);
-      if (scheduleMode.value === 'weekly' && String(scheduleWeekday.value) !== String(plan.spec?.schedule_weekday ?? 0)) changes.push(`执行星期：${scheduleWeekday.options[scheduleWeekday.selectedIndex]?.text || scheduleWeekday.value}`);
-    } else {
-      const dueValue = due.value ? new Date(due.value).getTime() / 1000 : NaN;
-      if (!due.disabled && Number.isFinite(dueValue) && Math.abs(dueValue - Number(plan.due || 0)) >= 30) changes.push(`下一次执行：${due.value.replace('T', ' ')}`);
-      const nextRepeat = scheduleRepeatSeconds(repeat);
-      if (!repeat.select.disabled && nextRepeat !== repeat.original) changes.push(`执行周期：${nextRepeat ? (repeat.select.value === 'custom' ? `每隔 ${repeat.amount.value} ${repeat.unit.options[repeat.unit.selectedIndex]?.text || ''}` : repeat.select.options[repeat.select.selectedIndex]?.text) : '一次性任务'}`);
+  form.inert = true;
+  form.setAttribute('aria-label', heading);
+  form.noValidate = true;
+  const labels = {};
+  function field(parent, name, label, value, {type='text', choices, required=true, min, max}={}) {
+    const row = element(parent, 'div', '', 'schedule-setting-field');
+    labels[name] = label;
+    const caption = element(row, 'label', label);
+    caption.htmlFor = 'schedule-' + name;
+    if (required) element(caption, 'span', ' *', 'schedule-star');
+    const input = element(row, choices ? 'select' : type === 'textarea' ? 'textarea' : 'input');
+    input.id = caption.htmlFor;
+    input.name = name;
+    input.required = required;
+    if (choices) for (const [key,text] of choices) input.add(new Option(text,key));
+    if (input.tagName === 'INPUT') input.type = type;
+    if (type === 'datetime-local') input.step = '1';
+    if (min != null) input.min = min;
+    if (max != null) input.max = max;
+    input.value = value ?? '';
+    return input;
+  }
+  function duration(parent, name, label, seconds, units) {
+    const size = units.find(([n]) => seconds % n === 0)?.[0] || 1;
+    const amount = field(parent, name, label, seconds / size, {type:'number',min:1});
+    const row = element(amount.parentNode,'div','','schedule-duration-row');
+    row.append(amount);
+    const unit = element(row,'select');
+    unit.setAttribute('aria-label', label + '单位');
+    for (const [n,text] of units) unit.add(new Option(text,n));
+    unit.value = size;
+    return () => Number(amount.value) * Number(unit.value);
+  }
+  const pair = parent => element(parent,'div','','schedule-pair');
+  const basic = pair(form);
+  const title = field(basic,'title','任务名称',spec.title);
+  title.maxLength = 120;
+  const kind = field(basic,'kind','任务类型',spec.kind || 'task',{choices:[['task','工作任务'],['reminder','提醒']]});
+  const text = field(form,'text','任务内容',spec.text,{type:'textarea'});
+  text.maxLength = 4000;
+  text.placeholder = '到时间后，想让 Outpost 做什么？';
+  const abilities = pair(form);
+  const skill = field(abilities,'skill','使用能力',spec.skill?.alias || '',{required:false,choices:[['','不绑定能力']]});
+  const source = field(abilities,'report_source','资料来源','',{required:false,choices:[['','不指定来源']]});
+  const rules = pair(form);
+  const methods = [['fixed','固定时间执行'],['interval','按间隔执行'],['once','指定日期执行']];
+  if (spec.daily_available) methods.push(['online','首次在线执行']);
+  const method = field(rules,'schedule_mode','执行方式',['daily','weekly'].includes(mode) ? 'fixed' : mode,{choices:methods});
+  const period = field(rules,'period','执行周期',mode === 'weekly' ? 'weekly' : 'daily',{choices:[['daily','每天'],['weekly','每周']]});
+  const single = field(rules,'single','执行周期','once',{choices:[['once','仅一次']]});
+  const units = [[86400,'天'],[3600,'小时'],[60,'分钟'],[1,'秒']];
+  const intervalUnits = [[604800,'周'],...units.slice(0,3)];
+  if (spec.repeat_seconds % 60) intervalUnits.push([1,'秒']);
+  const interval = duration(rules,'repeat_seconds','执行周期',spec.repeat_seconds || 86400,intervalUnits);
+  const weekday = field(rules,'schedule_weekday','执行星期',spec.schedule_weekday,{choices:[['','请选择星期'],...['一','二','三','四','五','六','日'].map((d,i)=>[i,'周'+d])]});
+  const clock = field(rules,'schedule_time','执行时间（24 小时制）',spec.schedule_time || '09:00');
+  clock.placeholder = '例如 09:30';
+  clock.pattern = '([01][0-9]|2[0-3]):[0-5][0-9]';
+  clock.maxLength = 5;
+  clock.addEventListener('change', () => {
+    const parts = clock.value.trim().match(/^(\d{1,2})[:：]?(\d{2})$/);
+    if (parts) clock.value = parts[1].padStart(2,'0') + ':' + parts[2];
+  });
+  const start = field(rules,'start_at','起始时间',scheduleDate(spec.start_at || plan?.due,zone),{type:'datetime-local'});
+  const date = field(rules,'date','执行日期和时间',mode === 'once' ? start.value : '',{type:'datetime-local'});
+  const timezone = field(rules,'timezone','执行时区',zone);
+  timezone.setAttribute('list','schedule-zones');
+  const zones = element(form,'datalist'); zones.id = 'schedule-zones';
+  for (const z of Intl.supportedValuesOf?.('timeZone') || [local,'Asia/Shanghai','UTC']) element(zones,'option').value = z;
+  const preview = element(form,'output','','schedule-change-summary');
+  const advanced = element(form,'details','','schedule-advanced');
+  element(advanced,'summary','高级设置');
+  const limits = pair(advanced);
+  const expires = field(limits,'expires','授权有效期至（电脑本地时间）',scheduleDate(spec.expires || Math.ceil(Date.now()/60000)*60 + 90*86400,local),{type:'datetime-local'});
+  const windowSeconds = duration(limits,'window','补跑窗口',spec.window || 3600,units);
+  const timeLimit = duration(limits,'time_limit','单次最长执行时间',spec.time_limit || 300,units);
+  const model = field(limits,'model_alias','执行模型','',{choices:[['','默认模型']],required:false});
+  const calls = field(limits,'model_calls','模型调用额度',spec.model_calls ?? 4,{type:'number',min:1,max:20});
+  const tools = field(limits,'tool_calls','工具调用额度',spec.tool_calls ?? 0,{type:'number',min:0,max:40});
+  const network = field(limits,'network','网络访问',String(Boolean(spec.network)),{choices:[['false','不允许'],['true','允许公开联网']]});
+  const script = field(limits,'script','能力运行方式',String(Boolean(spec.skill?.script)),{choices:[['false','模型指令'],['true','断网脚本']]});
+  const days = field(limits,'period_days','资料周期',spec.period_days || 7,{choices:[[1,'一天'],[7,'七天']]});
+  const limit = field(limits,'limit','资料数量',spec.limit || 5,{type:'number',min:1,max:20});
+  const wait = field(limits,'wait_seconds','资料等待时间（秒）',spec.wait_seconds || 0,{type:'number',min:0,max:3600});
+  const changes = element(form,'div','','schedule-edits');
+  const error = element(form,'div','','schedule-error'); error.setAttribute('role','alert');
+  const actions = element(form,'div','','schedule-settings-actions');
+  button(actions,'取消',()=>openSchedulePage()).type = 'button';
+  const save = element(actions,'button',plan ? '保存设置' : '创建任务','primary');
+  save.type = 'submit'; save.disabled = true;
+  let options;
+  try { options = await readSchedules('/options'); }
+  catch (e) { form.inert = false; error.textContent = e.message; button(actions,'重试',()=>scheduleSettings(plan)).type='button'; return; }
+  form.inert = false;
+  if (!page.isConnected) return;
+  function populate(input, items, selected) {
+    if (selected && !items.some(([value]) => value === selected)) items.push([selected,selected]);
+    for (const [value,label] of items) input.add(new Option(label,value));
+    input.value = selected || '';
+  }
+  populate(skill,options.skills.map(s=>[s.alias,s.alias]),spec.skill?.alias);
+  populate(source,options.sources.map(s=>[s.key,s.label]),spec.report_source);
+  populate(model,options.models.map(m=>[m,m]),spec.model?.alias);
+  function visible(input, show) {
+    const row = input.closest('.schedule-setting-field');
+    row.hidden = !show;
+    for (const control of row.querySelectorAll('input,select')) control.disabled = !show;
+  }
+  function configuration() {
+    const fixed = method.value === 'fixed', once = method.value === 'once', online = method.value === 'online';
+    const weekly = fixed && period.value === 'weekly';
+    visible(period,fixed || online); visible(single,once); visible(form.elements.repeat_seconds,method.value === 'interval');
+    visible(weekday,weekly); visible(clock,fixed); visible(start,method.value === 'interval'); visible(date,once);
+    visible(timezone,!online); visible(form.elements.window,!online);
+    if (online) { period.value = 'daily'; period.disabled = true; }
+    const task = kind.value === 'task';
+    const scripted = task && !!skill.value && script.value === 'true';
+    abilities.hidden = !task;
+    visible(script,task && !!skill.value); visible(source,task && !scripted);
+    for (const input of [model,calls,tools,network]) visible(input,task && !scripted);
+    const entry = task && !scripted && options.sources.find(s=>s.key === source.value);
+    for (const input of [days,limit,wait]) visible(input,!!entry);
+    const rule = online ? {} : {schedule_mode:fixed ? period.value : method.value, timezone:timezone.value.trim()};
+    if (fixed) rule.schedule_time = clock.value;
+    if (weekly) rule.schedule_weekday = weekday.value === '' ? null : Number(weekday.value);
+    if (once || method.value === 'interval') rule.start_at = once ? date.value : start.value;
+    if (method.value === 'interval') rule.repeat_seconds = interval();
+    const fields = {title:title.value.trim(), text:text.value.trim(), kind:kind.value,
+      window:online ? 86400 : windowSeconds(), time_limit:timeLimit(), expires:expires.value,
+      model_calls:Number(calls.value), tool_calls:task && !scripted ? Number(tools.value) : 0,
+      network:task && !scripted && network.value === 'true', model_alias:task && !scripted ? model.value : '',
+      skill:task ? skill.value : '', script:scripted, report_source:entry?.key || null};
+    if (entry) Object.assign(fields,{period_days:Number(days.value),limit:Number(limit.value),wait_seconds:Number(wait.value)});
+    return {rule,fields,entry};
+  }
+  const initial = configuration();
+  const initialValues = {...initial.rule,...initial.fields};
+  const touched = new Set();
+  let timer, sequence=0, pending=false, lastRule, next, saving=false;
+  let creationKey = crypto.randomUUID();
+  function validate() {
+    const {rule,fields,entry} = configuration();
+    const values = {...rule,...fields};
+    const changed = Object.keys(values).filter(k => initialValues[k] !== values[k]);
+    changes.textContent = plan && changed.length ? '将修改：' + [...new Set(changed.map(k=>labels[k]))].join('、') : '';
+    const invalid = [...form.elements].find(input=>input.willValidate && (!input.validity.valid || (input.required && !input.value.trim())));
+    for (const hint of form.querySelectorAll('.schedule-field-error')) hint.remove();
+    for (const input of form.querySelectorAll('[aria-invalid]')) {
+      input.removeAttribute('aria-invalid'); input.removeAttribute('aria-describedby');
     }
-    if (!timezone.disabled && timezone.value.trim() !== (plan.spec?.timezone || scheduleTimezone())) changes.push(`执行时区：${timezone.value.trim()}`);
-    if (!window.disabled && window.seconds !== Number(plan.spec?.window ?? 604800)) changes.push(`补跑窗口：${window.amount.value} ${window.unit.options[window.unit.selectedIndex]?.text || ''}`);
-    summary.replaceChildren();
-    if (changes.length) {
-      element(summary, 'strong', '将要保存的变化');
-      changes.forEach(item => element(summary, 'span', item));
-      summary.hidden = false;
-    } else summary.hidden = true;
-  };
-  form.addEventListener('input', refreshChangeSummary);
-  form.addEventListener('change', refreshChangeSummary);
-  summary.hidden = true;
-  if (skillLocked) element(page, 'p', '任务名称和内容由已绑定能力固定；执行时间、周期、时区和运行额度仍可调整。', 'empty-note');
-  const actions = element(form, 'div', '', 'schedule-settings-actions');
-  button(actions, '取消', () => openSchedulePage(), 'quiet-button');
-  const save = button(actions, '保存设置', async () => {
-    save.disabled = true;
-    try {
-      const payload = {confirmed:true};
-      if (!name.disabled && name.value.trim() !== title) payload.title = name.value.trim();
-      if (!text.disabled && text.value.trim() !== (plan.spec?.text || title)) payload.text = text.value.trim();
-      if (scheduleMode.value !== mode) payload.schedule_mode = scheduleMode.value;
-      if (scheduleMode.value !== 'interval') {
-        if (scheduleTime.value !== (plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5))) payload.schedule_time = scheduleTime.value;
-        const nextWeekday = scheduleMode.value === 'weekly' ? Number(scheduleWeekday.value) : null;
-        if (nextWeekday !== (plan.spec?.schedule_weekday ?? null)) payload.schedule_weekday = nextWeekday;
-        if (payload.schedule_mode === 'daily' && plan.spec?.schedule_weekday != null) payload.schedule_weekday = null;
-      } else {
-        const dueValue = due.value ? new Date(due.value).getTime() / 1000 : NaN;
-        if (!due.disabled && Number.isFinite(dueValue) && Math.abs(dueValue - Number(plan.due || 0)) >= 30) payload.due = new Date(due.value).toISOString();
-        const nextRepeat = scheduleRepeatSeconds(repeat);
-        const repeatChanged = !repeat.select.disabled && nextRepeat !== repeat.original;
-        if (repeatChanged && Number.isFinite(nextRepeat)) payload.repeat_seconds = nextRepeat;
-        else if (repeatChanged && nextRepeat === null) {
-          payload.repeat_seconds = null;
-          if (!payload.due && due.value) payload.due = new Date(due.value).toISOString();
-        }
+    if (invalid && touched.has(invalid)) {
+      invalid.setAttribute('aria-invalid','true');
+      const hint = element(invalid.closest('.schedule-setting-field'),'span','请检查' + (labels[invalid.name] || '必填项'),'schedule-field-error');
+      hint.id = invalid.id + '-error';
+      invalid.setAttribute('aria-describedby',hint.id);
+      if (advanced.contains(invalid)) advanced.open = true;
+    }
+    let message = '';
+    if (fields.window < 60 || fields.window > 604800) message = '补跑窗口应为 1 分钟至 7 天';
+    if (fields.time_limit < 30 || fields.time_limit > 3600) message = '执行时长应为 30 秒至 1 小时';
+    if (fields.network && !fields.tool_calls) message = '联网任务至少需要 1 次工具调用额度';
+    if (entry && entry.network !== fields.network) message = '请在高级设置中核对资料来源所需的联网权限';
+    if (entry?.collector && !fields.skill) message = '该来源需要选择采集能力，或清除资料来源';
+    if (entry && fields.wait_seconds >= fields.window) message = '资料等待时间须短于补跑窗口';
+    if (rule.repeat_seconds != null && (rule.repeat_seconds < 60 || rule.repeat_seconds > 31*86400)) message = '间隔应为 1 分钟至 31 天';
+    const signature = JSON.stringify(rule);
+    if (signature !== lastRule) {
+      lastRule = signature; next = null; clearTimeout(timer);
+      const version = ++sequence;
+      pending = false;
+      if (method.value === 'online') next = plan.due;
+      else if ([...rules.querySelectorAll('input,select')].every(i=>i.disabled || (i.validity.valid && i.value.trim()))) {
+        pending = true;
+        timer = setTimeout(async () => {
+          try {
+            const result = await writeSchedule('/preview',rule);
+            if (version !== sequence || !page.isConnected) return;
+            next = result.due; pending = false; validate();
+          } catch (e) {
+            if (version !== sequence || !page.isConnected) return;
+            pending = false; preview.textContent = e.message; lastRule = null;
+          }
+        },180);
       }
-      if (!timezone.disabled && timezone.value.trim() !== (plan.spec?.timezone || scheduleTimezone())) payload.timezone = timezone.value.trim();
-      if (!window.disabled && Number.isInteger(window.seconds) && window.seconds !== Number(plan.spec?.window ?? 604800)) payload.window = window.seconds;
-      if (!timeLimit.disabled && Number.isInteger(timeLimit.seconds) && timeLimit.seconds !== Number(plan.spec?.time_limit ?? 300)) payload.time_limit = timeLimit.seconds;
-      if (!modelCalls.disabled && modelCalls.value !== '' && Number(modelCalls.value) !== Number(plan.spec?.model_calls ?? 4)) payload.model_calls = Number(modelCalls.value);
-      if (!toolCalls.disabled && toolCalls.value !== '' && Number(toolCalls.value) !== Number(plan.spec?.tool_calls ?? 0)) payload.tool_calls = Number(toolCalls.value);
-      if (Object.keys(payload).length === 1) throw Error('没有需要保存的变化');
-      const response = await fetch(`/schedules/${plan.id}`, {method:'PATCH', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify(payload), cache:'no-store'});
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw Error(data.error || '定时任务保存失败');
-      $('#notice').textContent = '定时任务设置已保存。';
-      show('定时任务');
-    } catch (error) {
-      $('#notice').textContent = error.message || '定时任务保存失败，请稍后重试。';
-      save.disabled = false;
     }
-  }, 'primary');
-  form.addEventListener('submit', event => { event.preventDefault(); save.click(); });
-}
-function scheduleLocalDateTime(timestamp) {
-  const date = new Date(timestamp);
-  const pad = value => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-function scheduleCreatePage() {
-  if (!scheduleOverlay) return;
-  scheduleOverlay.replaceChildren();
-  const page = element(scheduleOverlay, 'div', '', 'schedule-page schedule-create-page');
-  const header = element(page, 'div', '', 'schedule-page-header');
-  const copy = element(header, 'div');
-  element(copy, 'h3', '新建定时任务');
-  element(copy, 'p', '填写任务内容和执行时间，创建后会由本机调度器按计划执行。');
-  const headerActions = element(header, 'div', '', 'schedule-tools');
-  button(headerActions, '取消', () => openSchedulePage(), 'quiet-button');
-  const form = element(page, 'form', '', 'schedule-settings-form');
-  form.setAttribute('aria-label', '新建定时任务');
-  const now = Date.now();
-  const defaultDue = now + 60 * 60 * 1000;
-  const defaultExpires = defaultDue + 30 * 24 * 60 * 60 * 1000;
-  const name = scheduleSettingField(form, '任务名称', 'title', '', {help:'用于在任务列表中识别这项任务。'});
-  name.placeholder = '例如：AI 技术周报';
-  const text = scheduleSettingField(form, '任务内容', 'text', '', {type:'textarea', help:'这是定时任务真正交给 Outpost 执行的内容。'});
-  text.placeholder = '例如：每天早上整理今天的重要安排';
-  const kind = scheduleSettingSelect(form, '任务类型', 'kind', 'task', [['task','工作任务'],['reminder','提醒']], {help:'工作任务可以调用模型；提醒只负责按时提醒。'});
-  const scheduleMode = scheduleSettingSelect(form, '执行方式', 'schedule_mode', 'interval', [['interval','按间隔执行'],['daily','每天固定时间'],['weekly','每周固定时间']], {help:'固定时间适合每天或每周在同一时间运行。'});
-  const scheduleTime = scheduleSettingField(form, '执行时间', 'schedule_time', scheduleLocalDateTime(defaultDue).slice(-5), {type:'time'});
-  const scheduleWeekday = scheduleSettingSelect(form, '执行星期', 'schedule_weekday', '0', [['0','周一'],['1','周二'],['2','周三'],['3','周四'],['4','周五'],['5','周六'],['6','周日']]);
-  const due = scheduleSettingField(form, '首次执行时间', 'due', scheduleLocalDateTime(defaultDue), {type:'datetime-local', help:'按当前电脑的本地时间填写，必须晚于现在。'});
-  const repeat = scheduleRepeatControls(form, '执行周期', '', {help:'选择执行间隔；例如“每隔 7 天”，不是固定星期几。'});
-  const expires = scheduleSettingField(form, '授权有效期至', 'expires', scheduleLocalDateTime(defaultExpires), {type:'datetime-local', help:'授权截止后，任务不会继续执行。'});
-  let expiryEdited = false;
-  expires.addEventListener('input', () => { expiryEdited = true; });
-  const updateDefaultExpiry = () => {
-    if (expiryEdited) return;
-    const days = scheduleMode.value === 'weekly' ? 90 : scheduleMode.value === 'daily' ? 30 : 30;
-    expires.value = scheduleLocalDateTime(Date.now() + days * 86400 * 1000);
+    if (next && Date.parse(fields.expires) <= next*1000) message = '请在高级设置中延长授权有效期，覆盖下一次执行。';
+    preview.textContent = next ? `${scheduleFrequency({spec:method.value === 'online' ? spec : rule})} · 下一次执行：${scheduleDate(next,rule.timezone || zone).replace('T',' ')} · ${rule.timezone || zone}` : pending ? '正在计算下一次执行…' : '请补全执行规则';
+    error.textContent = message;
+    save.disabled = saving || !!invalid || !next || !!message || (plan && !changed.length);
+    return {rule,fields,entry};
+  }
+  form.oninput = form.onchange = event => {
+    touched.add(event.target);
+    creationKey = crypto.randomUUID();
+    validate();
   };
-  scheduleMode.addEventListener('change', updateDefaultExpiry);
-  const window = scheduleDurationControls(form, '补跑窗口', 604800, {fallback:'days', help:'错过执行时间后，仍允许补跑的时间范围。'});
-  const timeLimit = scheduleDurationControls(form, '单次最长执行时间', 300, {fallback:'minutes'});
-  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', 4, {type:'number'});
-  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', 0, {type:'number', help:'需要联网或读取工具时再提高此额度。'});
-  const networkField = element(form, 'label', '', 'schedule-setting-check');
-  const network = element(networkField, 'input');
-  network.type = 'checkbox';
-  element(networkField, 'span', '允许联网');
-  element(networkField, 'small', '开启后，任务可能访问外部网络；请只为确实需要的任务开启。');
-  const modelField = modelCalls.closest('label');
-  const toolField = toolCalls.closest('label');
-  const syncKindFields = () => {
-    const reminder = kind.value === 'reminder';
-    modelField.hidden = reminder;
-    toolField.hidden = reminder;
-    networkField.hidden = reminder;
-    modelCalls.disabled = reminder;
-    toolCalls.disabled = reminder;
-    network.disabled = reminder;
-    if (reminder) { toolCalls.value = '0'; network.checked = false; }
-  };
-  kind.addEventListener('change', syncKindFields);
-  const syncScheduleMode = () => {
-    const calendar = scheduleMode.value !== 'interval';
-    scheduleTime.closest('label').hidden = !calendar;
-    scheduleWeekday.closest('label').hidden = scheduleMode.value !== 'weekly';
-    repeat.select.closest('label').hidden = calendar;
-    repeat.custom.hidden = calendar || repeat.select.value !== 'custom';
-    if (calendar && due.value) scheduleTime.value = due.value.slice(-5);
-  };
-  scheduleMode.addEventListener('change', syncScheduleMode);
-  due.addEventListener('change', () => { if (scheduleMode.value !== 'interval') scheduleTime.value = due.value.slice(-5); });
-  syncKindFields();
-  syncScheduleMode();
-  const error = element(form, 'p', '', 'schedule-history-error');
-  error.hidden = true;
-  error.setAttribute('role', 'alert');
-  const actions = element(form, 'div', '', 'schedule-settings-actions');
-  button(actions, '取消', () => openSchedulePage(), 'quiet-button');
-  const submit = button(actions, '创建任务', async () => {
-    error.hidden = true;
-    const taskTitle = name.value.trim();
-    const content = text.value.trim();
-    const dueDate = due.value ? new Date(due.value) : null;
-    const expiresDate = expires.value ? new Date(expires.value) : null;
-    const intervalSeconds = scheduleRepeatSeconds(repeat);
-    const repeatSeconds = scheduleMode.value === 'daily' ? 86400 : scheduleMode.value === 'weekly' ? 604800 : intervalSeconds;
-    const windowSeconds = window.seconds;
-    const timeLimitSeconds = timeLimit.seconds;
-    const modelCallLimit = Number(modelCalls.value);
-    const toolCallLimit = Number(toolCalls.value);
-    const problems = Number.isNaN(repeatSeconds) ? '自定义执行间隔必须是正整数。' : scheduleMode.value !== 'interval' && !scheduleTime.value ? '请设置固定执行时间。' : !taskTitle ? '请填写任务名称。' : !content ? '请填写任务内容。' : !dueDate || Number.isNaN(dueDate.getTime()) || dueDate.getTime() <= Date.now() ? '首次执行时间必须晚于现在。' : !expiresDate || Number.isNaN(expiresDate.getTime()) || expiresDate.getTime() <= dueDate.getTime() ? '授权有效期必须晚于首次执行时间。' : !Number.isInteger(windowSeconds) || windowSeconds < 60 ? '补跑窗口至少为 60 秒。' : !Number.isInteger(timeLimitSeconds) || timeLimitSeconds < 30 ? '单次最长执行时间至少为 30 秒。' : !Number.isInteger(modelCallLimit) || modelCallLimit < 1 ? '模型调用额度至少为 1 次。' : !Number.isInteger(toolCallLimit) || toolCallLimit < 0 ? '工具调用额度不能小于 0。' : kind.value === 'reminder' && (network.checked || toolCallLimit > 0) ? '提醒任务不能开启联网或工具调用。' : '';
-    if (problems) { error.textContent = problems; error.hidden = false; return; }
-    submit.disabled = true;
-    submit.textContent = '创建中…';
+  form.addEventListener('focusout', event => {
+    if (event.target.required) { touched.add(event.target); validate(); }
+  });
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const {rule,fields,entry} = validate();
+    if (save.disabled) return;
+    saving = save.disabled = true;
+    const submittedKey = creationKey;
     try {
-      const payload = {kind:kind.value, title:taskTitle, text:content, schedule_mode:scheduleMode.value, schedule_time:scheduleMode.value === 'interval' ? null : scheduleTime.value, schedule_weekday:scheduleMode.value === 'weekly' ? Number(scheduleWeekday.value) : null, due:dueDate.toISOString(), expires:expiresDate.toISOString(), repeat_seconds:repeatSeconds, window:windowSeconds, time_limit:timeLimitSeconds, model_calls:modelCallLimit, tool_calls:kind.value === 'reminder' ? 0 : toolCallLimit, network:kind.value === 'reminder' ? false : network.checked, creation_key:crypto.randomUUID(), confirmed:true};
-      const response = await fetch('/schedules', {method:'POST', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify(payload), cache:'no-store'});
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw Error(data.error || '定时任务创建失败');
-      $('#notice').textContent = `定时任务已创建：${data.spec?.title || taskTitle}`;
-      openSchedulePage();
-    } catch (createError) {
-      error.textContent = createError.message || '定时任务创建失败，请重试。';
-      error.hidden = false;
-      submit.disabled = false;
-      submit.textContent = '创建任务';
-    }
-  }, 'primary');
-  form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
-  kind.dispatchEvent(new Event('change'));
-  text.focus();
+      const {skill:alias,script:useScript,model_alias,...payload} = fields;
+      payload.expires = fields.expires === initial.fields.expires && spec.expires ? new Date(spec.expires*1000).toISOString() : new Date(fields.expires).toISOString();
+      if (!plan || model_alias !== initial.fields.model_alias) payload.model_alias = model_alias || null;
+      const sameSkill = alias === spec.skill?.alias && useScript === spec.skill?.script;
+      payload.skill = !alias ? null : sameSkill ? spec.skill : await readSchedules(`/skill?alias=${encodeURIComponent(alias)}&script=${useScript}`);
+      payload.processor = entry?.collector ? (sameSkill && spec.sampling || await readSchedules(`/skill?alias=${encodeURIComponent(alias)}&script=true`)) : null;
+      const confirm = [];
+      if (payload.skill && !sameSkill) confirm.push(`绑定能力 ${alias} · ${payload.skill.version}${useScript ? '（断网脚本）':''}`);
+      if (spec.skill && !sameSkill) confirm.push('解除原能力并清除该计划的脚本状态');
+      if (payload.processor && !spec.sampling) confirm.push('启用断网采集脚本');
+      if (payload.network && !spec.network) confirm.push('允许公开联网');
+      if (plan && Date.parse(payload.expires) > spec.expires*1000) confirm.push('延长授权至 ' + fields.expires.replace('T',' '));
+      if (plan && fields.kind !== spec.kind) confirm.push('改为' + kind.selectedOptions[0].text);
+      if (plan) for (const k of ['window','time_limit','model_calls','tool_calls']) if (fields[k] > spec[k]) confirm.push(`${labels[k]}：${spec[k]} → ${fields[k]}`);
+      if (submittedKey !== creationKey || !page.isConnected || (confirm.length && !window.confirm(confirm.join('\n') + '\n确认保存吗？'))) return;
+      if (JSON.stringify(rule) !== JSON.stringify(initial.rule) || !plan || !plan.due) Object.assign(payload,rule);
+      if (plan) payload.revision = plan.revision; else payload.creation_key = submittedKey;
+      form.inert = true;
+      await writeSchedule(plan ? '/' + plan.id : '',{...payload,confirmed:true},plan ? 'PATCH' : 'POST');
+      if (page.isConnected) openSchedulePage();
+    } catch (e) { error.textContent = e.message || '未能保存，请重试。'; }
+    finally { form.inert = false; saving = false; save.disabled = false; }
+  };
+  validate();
 }
+
 function closeSchedulePage() {
   if (!scheduleOverlay) return;
   scheduleOverlay.hidden = true;
@@ -3302,7 +3225,7 @@ async function openSchedulePage(focus=true) {
   }
 }
 function scheduleCreatePrompt() {
-  scheduleCreatePage();
+  scheduleSettings();
 }
 function scheduleTitle(plan) { return plan.spec?.title || plan.spec?.text || '未命名定时任务'; }
 function scheduleRunTime(run) {
