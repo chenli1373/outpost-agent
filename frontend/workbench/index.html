@@ -420,6 +420,18 @@
     .recovery-card p { margin:4px 0 9px; color:var(--muted); font-size:12px; line-height:1.5; }
     .recovery-card .button-row { flex-wrap:wrap; }
     .recovery-card button { min-height:30px; padding:5px 9px; font-size:12px; }
+
+    .run-trace { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; }
+    .run-trace summary { cursor:pointer; color:var(--subtle); }
+    .run-trace-list { display:grid; gap:7px; margin-top:8px; }
+    .run-trace-row { display:grid; grid-template-columns:8px minmax(0,1fr); gap:8px; align-items:start; }
+    .run-trace-dot { width:7px; height:7px; margin-top:6px; border-radius:50%; background:var(--blue); }
+    .run-trace-row.completed .run-trace-dot, .run-trace-row.succeeded .run-trace-dot { background:var(--green); }
+    .run-trace-row.failed .run-trace-dot, .run-trace-row.error .run-trace-dot { background:var(--red); }
+    .run-trace-row.waiting .run-trace-dot, .run-trace-row.pending .run-trace-dot { background:var(--amber); }
+    .run-trace-copy strong, .run-trace-copy span, .run-trace-copy small { display:block; }
+    .run-trace-copy strong { color:var(--text); font-weight:600; }
+    .run-trace-copy small { color:var(--red); margin-top:2px; }
 </style>
 <style>
 .handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}

@@ -647,6 +647,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call('/navigation-summary')).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
+            elif (trace_match := re.fullmatch(r'/trace/([A-Za-z0-9_-]+)', self.path)):
+                try:
+                    self.reply(json.dumps(call(f'/traces/{trace_match.group(1)}'), ensure_ascii=False).encode())
+                except HTTPError as error:
+                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    self.reply(json.dumps({'error':'本轮过程暂时无法读取'}, ensure_ascii=False).encode(), status=502)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
@@ -1105,6 +1112,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
                                model=result.get('model_alias') or (result.get('session_model') or {}).get('model'),
+                               trace_id=result.get('trace_id'),
                                conversation_space=result.get('conversation_space', 'main'),
                                session_kind=result.get('session_kind', 'main_conversation'))
             except HTTPError as error:

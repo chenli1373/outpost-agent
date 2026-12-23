@@ -825,6 +825,24 @@ function copyText(parent, text, label) {
   },'quiet-button copy');
   copy.setAttribute('aria-live','polite');
 }
+function traceLabel(kind) {
+  return ({model:'模型处理', tool:'工具调用', approval:'等待确认', delivery:'交付', system:'系统处理'}[kind] || kind || '运行步骤');
+}
+function renderTrace(parent, trace) {
+  if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) return;
+  const details = element(parent, 'details', '', 'run-trace');
+  element(details, 'summary', `本轮过程 · ${trace.operations.length} 步`);
+  const list = element(details, 'div', '', 'run-trace-list');
+  for (const operation of trace.operations) {
+    const row = element(list, 'div', '', `run-trace-row ${operation.status || ''}`);
+    const dot = element(row, 'span', '', 'run-trace-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    const copy = element(row, 'div', '', 'run-trace-copy');
+    element(copy, 'strong', traceLabel(operation.kind));
+    if (operation.summary) element(copy, 'span', operation.summary);
+    if (operation.error_category) element(copy, 'small', operation.error_category);
+  }
+}
 function readReply(node,text) {
   const lines = text.replaceAll('\r\n','\n').split('\n');
   const cells = line=>line.trim().slice(1,-1).split('|').map(value=>value.trim());
@@ -1060,6 +1078,7 @@ function render() {
       }
     } else {
       readReply(element(content,'div','','message-text'),message.content);
+      renderTrace(content, message.trace);
       if (message.plan) hubChoices(content, message.plan);
       copyText(content,message.content,'复制回复');
     }
@@ -2215,6 +2234,16 @@ async function sync(text, target, sentImages=[], requestId=null) {
       sessions.unshift(current);
     }
     current.messages = data.messages;
+    if (data.trace_id) {
+      try {
+        const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store'});
+        if (traceResponse.ok) {
+          const trace = await traceResponse.json();
+          const latest = [...current.messages].reverse().find(message => message.role === 'assistant');
+          if (latest) latest.trace = trace;
+        }
+      } catch {}
+    }
     stamp = `${current.id}:${data.messages.at(-1)?.id || 0}`;
     drawer(false);
     model = data.model || model;
