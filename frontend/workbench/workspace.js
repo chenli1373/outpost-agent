@@ -398,16 +398,102 @@ function sessionStatus(session, active=false) {
   if (active) return '当前';
   return '';
 }
+function closeSessionMenus(except=null) {
+  document.querySelectorAll('.session-actions-menu[open]').forEach(menu => {
+    if (menu !== except) menu.removeAttribute('open');
+  });
+}
+function sessionAction(session, kind, isProactive=false) {
+  const collection = isProactive ? proactiveSessions : workThreads;
+  if (kind === 'rename') {
+    const next = window.prompt('重命名会话', session.title || '未命名会话');
+    if (next === null) return;
+    const name = next.trim();
+    if (!name) { $('#notice').textContent = '会话名称不能为空。'; return; }
+    session.title = name.slice(0, 80);
+    $('#notice').textContent = '会话已重命名。';
+  } else if (kind === 'archive') {
+    session.archived = true;
+    const index = collection.indexOf(session);
+    if (index >= 0) collection.splice(index, 1);
+    if (session === current || session === proactiveCurrent) {
+      if (isProactive) {
+        proactiveCurrent = null;
+        area = 'daily';
+        current = dailySession;
+      } else {
+        hub = workThreads[0] || newThread();
+        current = hub;
+      }
+      editor.value = current.draft || '';
+      renderAttachments();
+      render();
+    }
+    $('#notice').textContent = '会话已归档。';
+  } else if (kind === 'delete') {
+    if (!window.confirm(`删除“${session.title || '未命名会话'}”后将无法恢复，确定继续吗？`)) return;
+    const index = collection.indexOf(session);
+    if (index >= 0) collection.splice(index, 1);
+    if (session === current || session === proactiveCurrent) {
+      if (isProactive) {
+        proactiveCurrent = null;
+        area = 'daily';
+        current = dailySession;
+      } else {
+        hub = workThreads[0] || newThread();
+        current = hub;
+      }
+      editor.value = current.draft || '';
+      attachments = current.attachments || [];
+      renderAttachments();
+      render();
+    }
+    $('#notice').textContent = '会话已删除。';
+  }
+  closeSessionMenus();
+  navigate();
+  saveDesktop(true);
+}
 function sessionRow(parent, session, label, action, active=false, detail='', status='') {
-  const item = button(parent, '', action, 'project-row');
+  const item = element(parent, 'div', '', 'project-row');
   item.classList.toggle('active', active);
   item.setAttribute('aria-current', String(active));
+  item.tabIndex = 0;
+  item.setAttribute('role', 'button');
   const accessible = [label, detail, status, sessionTime(session)].filter(Boolean).join('，');
   item.setAttribute('aria-label', accessible);
   const title = element(item, 'div', '', 'project-row-title');
   element(title, 'strong', label);
   element(title, 'time', sessionTime(session));
   item.title = accessible;
+  item.onclick = event => {
+    if (event.target.closest('.session-more, .session-actions-menu')) return;
+    closeSessionMenus();
+    action();
+  };
+  item.onkeydown = event => {
+    if ((event.key === 'Enter' || event.key === ' ') && !event.target.closest('.session-more, .session-actions-menu')) {
+      event.preventDefault(); action();
+    }
+  };
+  const more = element(item, 'button', '···', 'session-more');
+  more.type = 'button';
+  more.setAttribute('aria-label', `打开${label}的会话操作`);
+  more.title = '会话操作';
+  const menu = element(item, 'div', '', 'session-actions-menu');
+  menu.setAttribute('role', 'menu');
+  more.onclick = event => {
+    event.stopPropagation();
+    const open = menu.hasAttribute('open');
+    closeSessionMenus();
+    if (!open) { menu.setAttribute('open', ''); menu.querySelector('button')?.focus(); }
+  };
+  for (const [kind, text] of [['rename','重命名'], ['archive','归档'], ['delete','删除']]) {
+    const option = element(menu, 'button', text, `session-action ${kind}`);
+    option.type = 'button';
+    option.setAttribute('role', 'menuitem');
+    option.onclick = event => { event.stopPropagation(); sessionAction(session, kind, Boolean(session.proactive)); };
+  }
   return item;
 }
 function renderSessionGroups(parent, list, rowFactory) {
@@ -1864,6 +1950,9 @@ jumpLatest.onclick = () => {
 };
 $('#close').onclick = ()=>{dialog.close();returnTo?.focus()};
 search.oninput = filter;
+document.addEventListener('click', event => {
+  if (!event.target.closest('.project-row')) closeSessionMenus();
+});
 document.onkeydown = event=>{
   if (event.isComposing || event.keyCode===229) return;
   const key = event.key;
