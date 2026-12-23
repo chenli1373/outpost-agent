@@ -140,9 +140,10 @@ def main():
         if not isinstance(data, dict):
             return
         title = str(data.get('title') or 'Outpost')[:80]
-        subtitle = str(data.get('subtitle') or '')[:80]
         bar.set_title(title)
-        bar.set_subtitle(subtitle or None)
+        # The native frame identifies the application only. Workspace context
+        # belongs to the web toolbar below, so it is not duplicated here.
+        bar.set_subtitle(None)
         theme = data.get('theme')
         if theme in {'light', 'dark'}:
             # This is an application-local preference; it does not change the

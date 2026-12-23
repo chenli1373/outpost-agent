@@ -59,9 +59,10 @@
     .brand strong { font-size: 15px; letter-spacing: -.01em; }
     .brand span { color: var(--muted); font-size: 12px; }
     .workspace-context { display:flex; align-items:center; min-width:0; color:var(--text); }
-    .workspace-context-copy { display:grid; gap:1px; min-width:0; }
+    .workspace-context-copy { display:flex; align-items:baseline; gap:7px; min-width:0; }
     .workspace-context-copy strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:650; }
-    .workspace-context-copy small { color:var(--subtle); font-size:10px; line-height:1.2; }
+    .workspace-context-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--subtle); font-size:12px; line-height:1.2; }
+    .workspace-context-copy small::before { content:'·'; margin-right:7px; color:var(--subtle); }
     .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
     #wechatButton { color: var(--muted); }
     #wechatButton.connected { color: var(--green); }
@@ -455,7 +456,7 @@
     /* Desktop mode keeps the complete WebKit workbench. GTK owns only the
        window shell; business navigation and state stay in one place. */
     [data-desktop=true] { background:var(--bg); }
-    [data-desktop=true] .app {grid-template-rows:58px minmax(0,1fr); background:var(--bg)}
+    [data-desktop=true] .app {grid-template-rows:48px minmax(0,1fr); background:var(--bg)}
     [data-desktop=true] .workspace {display:grid; grid-template-columns:248px minmax(0,1fr); min-height:0;}
     [data-desktop=true] .sidebar {display:flex; padding:16px 12px; background:var(--surface-solid);}
     [data-desktop=true] .main {min-width:0; min-height:0; background:var(--paper);}
@@ -510,7 +511,7 @@
     .hub-shortcuts { margin-top:20px; }
     .hub-shortcuts button { border-radius:10px; }
     [data-desktop=true] .topbar {display:flex; min-height:48px; padding-inline:18px; background:var(--surface); border-bottom:1px solid var(--line); backdrop-filter:none;}
-    [data-desktop=true] .topbar .workspace-context { min-width:220px; }
+    [data-desktop=true] .topbar .workspace-context { min-width:0; }
     [data-desktop=true] .topbar #menu,
     [data-desktop=true] .topbar #searchButton,
     [data-desktop=true] .topbar #theme {display:inline-flex;}

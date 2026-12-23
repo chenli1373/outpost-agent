@@ -128,7 +128,7 @@ const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
   if (!desktop || !window.webkit?.messageHandlers?.windowState) return;
   window.webkit.messageHandlers.windowState.postMessage(JSON.stringify({
-    title: 'Outpost', subtitle: area === 'work' ? '工作 Session' : (area === 'proactive' ? '主动聊天' : '总会话'), theme: document.documentElement.dataset.theme, area
+    title: 'Outpost', theme: document.documentElement.dataset.theme, area
   }));
 }
 function updateDesktopChrome() {
