@@ -1403,6 +1403,24 @@
     .schedule-row-status.failed { color:#c9342b; }
     .schedule-row-status.failed .schedule-status-dot { background:#c9342b; }
     .schedule-row-status.completed { color:var(--muted); }
+.console-settings { display:grid; gap:0; border-block:1px solid var(--line); }
+.console-settings details + details { border-top:1px solid var(--line); }
+.console-settings summary { cursor:pointer; padding:12px 4px; font-size:14px; font-weight:550; }
+.console-content { padding:0 4px 12px; font-size:13px; }
+.console-line { display:flex; align-items:baseline; justify-content:space-between; gap:12px; padding:7px 0; overflow-wrap:anywhere; }
+.console-line small { color:var(--muted); font-size:12px; text-align:right; }
+#modelPicker { padding:5px 8px; color:var(--muted); border-radius:7px; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:min(48%,300px); }
+#modelPicker:hover:not(:disabled), #modelPicker[aria-expanded=true] { background:var(--surface-soft); color:var(--text); }
+#modelPicker:disabled { opacity:.8; }
+#modelPicker:not(:disabled)::after { content:''; display:inline-block; width:5px; height:5px; margin:0 3px 3px 8px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
+#modelMenu { position:fixed; z-index:1100; inset:auto; margin:0; width:min(308px,calc(100vw - 16px)); background:var(--surface-solid,var(--surface)); color:var(--text); border:1px solid var(--line); border-radius:14px; box-shadow:0 10px 36px #0003; padding:7px; overflow:auto; }
+#modelMenu strong, #modelMenu>small { display:block; padding:7px 10px; font-size:12px; color:var(--muted); }
+#modelMenu>small { border-top:1px solid var(--line); margin-top:5px; overflow-wrap:anywhere; }
+#modelMenu .model-choice { display:flex; align-items:center; gap:6px; padding:8px 10px; width:100%; background:transparent; color:var(--text); font-size:14px; border-radius:8px; text-align:left; overflow-wrap:anywhere; }
+#modelMenu .model-choice span:first-child { flex:0 0 16px; color:var(--blue); }
+#modelMenu .model-choice:hover:not(:disabled), #modelMenu .model-choice:focus-visible, #modelMenu .model-choice[aria-pressed=true] { background:var(--blue-soft); }
+.model-levels { display:flex; gap:3px; }
+.model-levels button { justify-content:center; }
 </style>
 </head>
 <body data-layout="c">
@@ -1436,7 +1454,7 @@
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
         <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
-        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
+        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><button type="button" class="quiet-button" id="modelPicker" aria-expanded="false" aria-controls="modelMenu" hidden>选择模型</button><div id="modelMenu" hidden role="group" aria-label="选择模型与思考强度"></div><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
     <div id="inspectorResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作环境宽度" tabindex="0"></div>

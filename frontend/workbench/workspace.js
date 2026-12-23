@@ -102,7 +102,7 @@ function touchSession(session) {
 }
 function newThread() {
   const now = new Date().toISOString();
-  const thread = {id:`work-${workThreads.length+1}`, title:workProgressLabel, work:true, created_at:now, updated_at:now, messages:[]};
+  const thread = {id:`work-${crypto.randomUUID()}`, title:workProgressLabel, work:true, created_at:now, updated_at:now, messages:[]};
   workThreads.unshift(thread);
   return thread;
 }
@@ -413,6 +413,7 @@ function navigationLabel(kind) {
   return parts.join(' · ') || '暂无待处理事项';
 }
 function setArea(next) {
+  if (modelSaving) return;
   jumpLatest.hidden = true;
   if (live) {
     if (busy || attachmentBusy) return;
@@ -527,56 +528,105 @@ function closeSessionMenus(except=null) {
     }
   });
 }
-function sessionAction(session, kind, isProactive=false) {
-  const collection = isProactive ? proactiveSessions : workThreads;
-  if (kind === 'rename') {
-    const next = window.prompt('重命名会话', session.title || '未命名会话');
-    if (next === null) return;
-    const name = next.trim();
-    if (!name) { $('#notice').textContent = '会话名称不能为空。'; return; }
-    session.title = name.slice(0, 80);
-    $('#notice').textContent = '会话已重命名。';
-  } else if (kind === 'archive') {
-    session.archived = true;
-    const index = collection.indexOf(session);
-    if (index >= 0) collection.splice(index, 1);
-    if (session === current || session === proactiveCurrent) {
-      if (isProactive) {
-        proactiveCurrent = null;
-        area = 'daily';
-        current = dailySession;
-      } else {
-        hub = workThreads[0] || newThread();
-        current = hub;
-      }
-      editor.value = current.draft || '';
-      renderAttachments();
-      render();
+async function desktopRequest(path, payload) {
+  const response = await fetch(path, {method:payload ? 'POST' : 'GET', cache:'no-store',
+    headers:{'X-Preview':key, 'X-Session':stamp, 'Content-Type':'application/json'},
+    body:payload ? JSON.stringify(payload) : undefined});
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || '暂时无法核对操作结果');
+  return data;
+}
+async function ensureThread(thread) {
+  if (thread.threadId) return thread.threadId;
+  if (!thread.creating) thread.creating = desktopRequest('/conversations/work', {
+    title:thread.title === workProgressLabel ? null : thread.title?.slice(0,80)
+  }).then(result => {
+    thread.threadId = result.id;
+    saveDesktop(true);
+    return result.id;
+  }).finally(() => { delete thread.creating; });
+  return thread.creating;
+}
+const archivedSessions = new Map();
+async function reconcileThreads() {
+  try {
+    const {sessions:rows} = await desktopRequest('/conversations/work');
+    for (const key of archivedSessions.keys()) if (key.startsWith('work:')) archivedSessions.delete(key);
+    const active = new Set(rows.filter(row=>!row.archived).map(row=>row.id));
+    for (const item of [...workThreads]) {
+      if (item.threadId && !active.has(item.threadId)) workThreads.splice(workThreads.indexOf(item),1);
     }
-    $('#notice').textContent = '会话已归档。';
-  } else if (kind === 'delete') {
-    if (!window.confirm(`删除“${session.title || '未命名会话'}”后将无法恢复，确定继续吗？`)) return;
-    const index = collection.indexOf(session);
-    if (index >= 0) collection.splice(index, 1);
-    if (session === current || session === proactiveCurrent) {
-      if (isProactive) {
-        proactiveCurrent = null;
-        area = 'daily';
-        current = dailySession;
-      } else {
-        hub = workThreads[0] || newThread();
-        current = hub;
+    for (const row of rows) {
+      let item = workThreads.find(t=>t.threadId===row.id);
+      if (row.archived) { archivedSessions.set(`work:${row.id}`, {...row,threadId:row.id}); continue; }
+      if (!item) {
+        item = {id:`thread-${row.id}`,threadId:row.id,work:true,messages:[],needsHistory:true};
+        workThreads.push(item);
       }
-      editor.value = current.draft || '';
-      attachments = current.attachments || [];
-      renderAttachments();
-      render();
+      item.title = row.title;
+      item.updated_at = row.updated_at;
     }
-    $('#notice').textContent = '会话已删除。';
-  }
+    if (active.size && area!=='work' && !hub.threadId && !hub.creating && !hub.messages.length && !hub.draft && !hub.attachments?.length && workThreads.includes(hub)) {
+      workThreads.splice(workThreads.indexOf(hub),1);
+    }
+    if (!workThreads.includes(hub)) {
+      hub = workThreads[0] || newThread();
+      if (area==='work') current=hub;
+    }
+    if (hub.needsHistory) await loadThreadHistory(hub);
+    navigate(); render();
+  } catch { $('#notice').textContent='无法核对工作会话，已保留本机记录。'; }
+}
+async function sessionAction(session, kind, isProactive=false) {
+  if (!live || modelSaving || busy || session.saving) return;
   closeSessionMenus();
-  navigate();
-  saveDesktop(true);
+  let title;
+  if (kind==='rename') {
+    title=window.prompt('重命名会话',session.title || '')?.trim();
+    if (!title) return;
+    title=title.slice(0,80);
+  }
+  if (kind==='delete' && !confirm(`删除“${session.title}”后无法恢复，确定继续吗？`)) return;
+  session.saving=true;
+  try {
+    const id = isProactive ? session.id : await ensureThread(session);
+    const space = isProactive ? 'proactive' : 'work';
+    await desktopRequest(`/conversations/${space}/${id}/manage`,{action:kind,title});
+    if (kind==='rename') session.title=title;
+    else if (kind==='restore') {
+      archivedSessions.delete(`${space}:${id}`);
+      if (isProactive) await loadProactiveSessions();
+      else await reconcileThreads();
+      show('已归档');
+    } else {
+      if (kind==='archive') archivedSessions.set(`${space}:${id}`,session);
+      const collection=isProactive ? proactiveSessions : workThreads;
+      const index=collection.indexOf(session);
+      if (index>=0) collection.splice(index,1);
+      if (session===hub) hub=workThreads[0] || newThread();
+      if (session===proactiveCurrent) proactiveCurrent=null;
+      if (current===session) {
+        if (isProactive) area='daily';
+        current=isProactive ? dailySession : hub;
+        editor.value=current.draft || '';
+        attachments=current.attachments || [];
+        renderAttachments(); render();
+        if (current.needsHistory) await switchSession(current);
+      }
+    }
+    navigate(); saveDesktop(true);
+    $('#notice').textContent=({rename:'已重命名',archive:'已归档，可在设置中恢复',restore:'已恢复',delete:'已删除'})[kind];
+  } catch(error) { $('#notice').textContent=error.message || '未完成会话操作，请刷新核对。'; }
+  finally { session.saving=false; }
+}
+function archivePage() {
+  if (!archivedSessions.size) element(panel,'p','暂无已归档的会话。');
+  for (const session of archivedSessions.values()) {
+    const card=element(panel,'section','','detail-card');
+    element(card,'strong',session.title);
+    element(card,'small',session.proactive?'主动聊天 · 恢复后可查看历史':'工作对话');
+    button(card,'恢复',()=>sessionAction(session,'restore',session.proactive),'secondary');
+  }
 }
 function sessionRow(parent, session, label, action, active=false, detail='', status='') {
   const item = element(parent, 'div', '', 'project-row');
@@ -600,6 +650,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
       event.preventDefault(); action();
     }
   };
+  if (!live) return;
   const more = element(item, 'button', '', 'session-more');
   more.innerHTML = moreIcon;
   more.type = 'button';
@@ -692,16 +743,18 @@ function navigate() {
 
   const lowFrequency = navSection(nav, '其他功能');
   const tools = [
+    ['工作总览', '当前工作与待处理事项', 'work'],
     ['微信连接', '', 'wechat'],
     ['定时任务', '查看计划中的工作', ''],
     ['设置', '连接与提醒', '']
   ];
-  const toolIcons = { '微信连接': '◉', '定时任务': '◷', '设置': '⚙' };
+  const toolIcons = { '工作总览':'≡', '微信连接': '◉', '定时任务': '◷', '设置': '⚙' };
   for (const [name, detail, kind] of tools) {
-    const item = button(lowFrequency, name, () => show(name), 'side-item');
+    const item = button(lowFrequency, pageTitle(name), () => show(name), 'side-item');
     if (opened === name) item.classList.add('active');
     item.dataset.toolIcon = toolIcons[name] || '•';
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
+    if (kind === 'work' && livePendingCount) element(item,'span',`${livePendingCount} 待处理`,'badge');
     if (kind === 'wechat') {
       item.classList.add('wechat-nav-item');
       const connection = wechatState?.bound ? 'connected' : wechatStateError ? 'unknown' : 'disconnected';
@@ -727,7 +780,7 @@ function rememberVisibleSession() {
   if (area === 'work') hub = current;
 }
 function createWorkSession() {
-  if (busy || attachmentBusy) return;
+  if (modelSaving || busy || attachmentBusy) return;
   if (live) {
     // Creating a work conversation is a local workspace action. Do not route
     // through switchSession(null): that path intentionally keeps an already
@@ -761,7 +814,9 @@ async function loadProactiveSessions(selectId=null, activate=false) {
     const response = await fetch('/proactive-sessions', {headers:{'X-Preview':key}, cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
-    proactiveSessions = (data.sessions || []).map(item => ({...item, work:false, proactive:true, messages:[]}));
+    for (const key of archivedSessions.keys()) if (key.startsWith('proactive:')) archivedSessions.delete(key);
+    for (const item of data.sessions || []) if (item.archived) archivedSessions.set(`proactive:${item.id}`,{...item,proactive:true});
+    proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item => ({...item, work:false, proactive:true, messages:[]}));
     const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
     if (selected && (area === 'proactive' || activate)) await switchProactiveSession(selected, activate);
     else { navigate(); render(); }
@@ -770,7 +825,7 @@ async function loadProactiveSessions(selectId=null, activate=false) {
   } finally { proactiveLoading = false; }
 }
 async function switchProactiveSession(sessionId, focus=true) {
-  if (!live || busy || attachmentBusy || !sessionId) return;
+  if (!live || modelSaving || busy || attachmentBusy || !sessionId) return;
   const session = proactiveSessions.find(item => String(item.id) === String(sessionId));
   if (!session) return;
   try {
@@ -794,7 +849,7 @@ async function switchProactiveSession(sessionId, focus=true) {
   } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
 }
 async function createProactiveChat() {
-  if (!live || busy) return;
+  if (!live || modelSaving || busy) return;
   try {
     const response = await fetch('/proactive-create', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:'{}'});
     if (!response.ok) throw Error();
@@ -810,10 +865,22 @@ function nextSessionArea(session) {
   return area === 'work' && session !== sessions[0] ? 'work' : 'daily';
 }
 
-function switchSession(session) {
+async function loadThreadHistory(session) {
+  const {messages}=await desktopRequest(`/conversations/work/${session.threadId}`);
+  if (!session.messages.length) session.messages=messages;
+  session.needsHistory=false;
+}
+async function switchSession(session) {
+  if (modelSaving) return;
   if (live && area === 'work' && (!session || session.work)) {
-    if (busy || attachmentBusy || session===hub) return;
+    if (busy || attachmentBusy || (session===hub && !session.needsHistory)) return;
     if (!session && !hub.messages.length && !editor.value && !attachments.length) {editor.focus(); return;}
+    if (session?.needsHistory) {
+      try {
+        await loadThreadHistory(session);
+      } catch { $('#notice').textContent='无法读取工作对话，请重试。'; return; }
+      if (area!=='work' || busy) return;
+    }
     Object.assign(hub,{draft:editor.value,scroll:feed.scrollTop,attachments});
     for (const message of hub.messages) if (message.plan) message.plan.closed=true;
     hub = current = session || newThread();
@@ -879,7 +946,7 @@ function copyText(parent, text, label) {
   copy.setAttribute('aria-live','polite');
 }
 function traceLabel(kind) {
-  return ({model:'模型处理', tool:'工具调用', agent_tool:'工具调用', conversation_run:'Agent Loop', model_call:'模型请求', runtime_preparation:'运行环境', approval:'等待确认', delivery:'交付', system:'系统处理'}[kind] || kind || '运行步骤');
+  return ({run:'任务执行',artifact:'生成产物',runtime_event:'运行事件',sandbox:'沙箱',dispatch:'分派任务',model:'模型处理', tool:'工具调用', agent_tool:'工具调用', conversation_run:'Agent Loop', model_call:'模型请求', runtime_preparation:'运行环境', approval:'等待确认', delivery:'交付', system:'系统处理'}[kind] || kind || '运行步骤');
 }
 function renderTrace(parent, trace) {
   if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) return;
@@ -1083,7 +1150,134 @@ function setPanelToggle(opened, label='工作环境') {
 function panelMotionDuration() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
 }
+const picker = $('#modelPicker');
+const modelMenu = $('#modelMenu');
+const levelLabels = {off:'关闭',low:'低',high:'高',max:'最高'};
+let modelTarget, modelSaving=false, modelRequest=0;
+function modelPath(session,space) {
+  if (space==='work' && !session.threadId) return '/conversation-models';
+  return `/conversation-models/${space==='daily'?'main':space}/${space==='work'?session.threadId:session.id}`;
+}
+function showModelLabel(data) {
+  const selected=data.models.find(m=>m.alias===data.current);
+  const level=data.level || selected?.level;
+  model=data.name || '默认模型';
+  picker.textContent=`${model}${levelLabels[level] ? ' · '+levelLabels[level] : ''}`;
+  picker.title=`当前模型：${model}`;
+  picker.setAttribute('aria-label',`切换模型，当前为 ${model}`);
+  picker.disabled=busy || modelSaving || (!data.models.some(m=>m.available && m.alias!==data.current) && !selected?.levels.length);
+}
+async function refreshPicker(open=false) {
+  if (!live) return;
+  const session=current,space=area;
+  const readonly=space==='proactive' && (!session.proactive || session.status==='superseded');
+  if (session!==modelTarget && !modelMenu.hidden) closeModelMenu();
+  picker.hidden=readonly || !stamp;
+  if (readonly || !stamp) { modelTarget=null; return; }
+  if (!open && session===modelTarget) {
+    if (session.catalog) showModelLabel(session.catalog);
+    return;
+  }
+  modelTarget=session;
+  const seq=++modelRequest;
+  picker.disabled=true;
+  if (!open) picker.textContent='读取模型…';
+  try {
+    const data=await desktopRequest(modelPath(session,space));
+    if (session!==current || seq!==modelRequest || area!==space) return;
+    session.catalog=data;
+    showModelLabel(data);
+    if (open && !picker.disabled) openModelMenu(data,session,space);
+  } catch {
+    if (seq!==modelRequest) return;
+    picker.textContent='重新读取模型'; picker.disabled=false; modelTarget=null;
+  }
+}
+async function changeModel(item,level,session,space) {
+  if (busy || modelSaving || current!==session || area!==space) return;
+  if (attachments.some(a=>a.kind==='image') && !item.images) {
+    $('#notice').textContent='此模型不支持图片，请先移除图片或选择其他模型。'; return;
+  }
+  modelSaving=true; picker.disabled=true; closeModelMenu();
+  try {
+    if (space==='work') await ensureThread(session);
+    const data=await desktopRequest(modelPath(session,space),{alias:item.alias,level});
+    if (current!==session || area!==space) return;
+    if (space==='daily' && !session.id) {
+      session.id=data.session_id;
+      stamp=`${session.id}:0`;
+    }
+    session.catalog=data;
+    $('#notice').textContent=`当前会话已切换至 ${data.name}。`;
+  } catch(error) { $('#notice').textContent=error.message || '切换未确认，请重试。'; }
+  finally {
+    modelSaving=false;
+    modelTarget=null; refreshPicker();
+    if (session===current) editor.focus();
+  }
+}
+function openModelMenu(data,session,space) {
+  modelMenu.replaceChildren();
+  element(modelMenu,'strong','当前会话模型');
+  const list=element(modelMenu,'div','','model-options');
+  list.setAttribute('role','radiogroup'); list.setAttribute('aria-label','选择模型');
+  const info=element(modelMenu,'small');
+  const describe=item=>{
+    info.textContent=item.reason || [`${item.context.toLocaleString()} 上下文`,item.images?'支持图片':'仅文本'].join(' · ');
+  };
+  const selected=data.models.find(item=>item.alias===data.current);
+  for (const item of data.models) {
+    const active=item.alias===data.current;
+    const option=button(list,'',()=>active ? closeModelMenu() : changeModel(item,null,session,space),'model-choice');
+    option.disabled=!item.available;
+    option.setAttribute('role','radio'); option.setAttribute('aria-checked',String(active));
+    element(option,'span',active?'✓':'');
+    element(option,'span',item.model);
+    if (item.reason) element(option,'small',item.reason);
+    option.onmouseenter=option.onfocus=()=>describe(item);
+  }
+  if (selected) describe(selected);
+  if (selected?.levels.length && selected.available) {
+    element(modelMenu,'strong','思考强度');
+    const levels=element(modelMenu,'div','','model-levels');
+    for (const value of selected.levels) {
+      const option=button(levels,levelLabels[value],()=>changeModel(selected,value,session,space),'model-choice');
+      option.setAttribute('aria-pressed',String(value===(data.level || selected.level)));
+    }
+  }
+  const rect=picker.getBoundingClientRect();
+  const top=Math.max(104,picker.closest('.composer').getBoundingClientRect().top);
+  modelMenu.style.left=`${Math.max(8,Math.min(innerWidth-316,rect.left))}px`;
+  modelMenu.style.bottom=`${innerHeight-top+6}px`;
+  modelMenu.style.maxHeight=`${top-16}px`;
+  modelMenu.hidden=false;
+  picker.setAttribute('aria-expanded','true');
+  (list.querySelector('[aria-checked=true]:enabled') || list.querySelector(':enabled'))?.focus();
+}
+document.body.append(modelMenu);
+function closeModelMenu() {
+  modelMenu.hidden=true;
+  picker.setAttribute('aria-expanded','false');
+}
+picker.onclick=()=>{
+  if (!modelMenu.hidden) closeModelMenu();
+  else if (!busy && !modelSaving) refreshPicker(true);
+};
+function dismissModelMenu(event) {
+  if (!modelMenu.hidden && !modelMenu.contains(event.target) && !picker.contains(event.target)) closeModelMenu();
+}
+document.addEventListener('pointerdown',dismissModelMenu);
+document.addEventListener('focusin',dismissModelMenu);
+window.addEventListener('resize',closeModelMenu);
+modelMenu.onkeydown=event=>{
+  if (event.key==='Escape') { event.stopPropagation(); closeModelMenu(); picker.focus(); }
+  if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+  event.preventDefault();
+  const items=[...modelMenu.querySelectorAll('button:enabled')];
+  items[(items.indexOf(document.activeElement)+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus();
+};
 function render() {
+  refreshPicker();
   if (opened === '工作环境' && panel.dataset.environmentArea !== (area === 'proactive' ? 'chat' : 'work')) show('工作环境', false);
   saveDesktop();
   if (live) {
@@ -1181,12 +1375,64 @@ function handoffPage() {
   }
   for (const item of visible) renderHandoffCard(panel, item);
 }
-function runtimeDisplayState() {
-  if (connectionState === 'offline') return ['未连接', 'error'];
-  if (connectionState === 'connecting') return ['连接中', 'waiting'];
-  if (connectionState === 'released') return ['已释放', 'released'];
-  if (busy) return ['工作中', 'active'];
-  return ['空闲', 'ready'];
+const sandboxStates = {
+  standby:['已释放','released'], warming:['准备中','waiting'], warm:['空闲','ready'],
+  releasing:['释放中','waiting'], unavailable:['不可用','error'], disabled:['未启用','released']
+};
+async function updateSandbox(status) {
+  let data;
+  try { data = await desktopRequest('/console/sandbox'); } catch {}
+  if (!status.isConnected) return;
+  const [label,tone]=sandboxStates[data?.status] || ['待核对','waiting'];
+  status.lastChild.textContent=label;
+  status.className=`environment-header-status ${tone}`;
+}
+async function taskRecords(host,task) {
+  host.replaceChildren();
+  try {
+    const {operations}=await desktopRequest(`/console/trace/${task.id}`);
+    if (!operations.length) element(host,'p','暂无关联执行记录。');
+    for (const op of operations) {
+      const status=({started:'开始',running:'进行中',completed:'完成',succeeded:'完成',failed:'失败',denied:'已拒绝',
+        ready:'已就绪',sent:'完成',recorded:'已记录',cancelled:'已取消',blocked:'受阻',unknown:'结果未知',retrying:'重试中'})[op.status] || '已记录';
+      const line=element(host,'div','','console-line');
+      element(line,'span',`${traceLabel(op.kind)} · ${status}`);
+      element(line,'small',shortTime(op.finished_at || op.created_at));
+      if (op.error_category) element(host,'small',scheduleReasonText(op.error_category));
+    }
+  } catch { button(host,'暂时无法读取，重试',()=>taskRecords(host,task)); }
+}
+function taskControls(host,task,data,refresh) {
+  host.replaceChildren();
+  const labels={pause:'暂停',resume:'继续',cancel:'停止任务',retry:'重新执行',recover:'恢复任务',review:'待我处理',save:'重新保存产物'};
+  for (const kind of data.actions || []) {
+    if (!labels[kind]) continue;
+    const control=button(host,labels[kind],async()=>{
+      if (kind==='review') return show('待我处理');
+      control.disabled=true;
+      try {
+        if (kind==='save') {
+          if (!confirm('只重试本机文件保存，不重新运行任务或发送微信。继续吗？')) return;
+          const result=await desktopRequest(`/console/save/${task.id}`,{});
+          $('#notice').textContent=result.saved?'已重新保存。':'仍有文件未保存，请核对目录。';
+          await refresh();
+        } else await lifecycle(task,kind);
+      } catch { $('#notice').textContent='结果待核对，请刷新任务。'; }
+      finally { control.disabled=false; }
+    },kind==='cancel'?'quiet-button':'secondary');
+  }
+}
+function deliveryHistory(body,items) {
+  if (!items?.length) return;
+  const history=element(body,'details');
+  element(history,'summary',`保存与发送记录（${items.length}）`);
+  for (const row of items) {
+    const channel=({local:'本机',wechat:'微信'})[row.channel] || '其他渠道';
+    const labels=row.channel==='local' ? {sent:'已保存',failed:'保存失败',unknown:'保存结果未知',pending:'待保存',sending:'保存中'} : deliveryLabels;
+    const state=({succeeded:'成功',completed:'完成',saved:'已保存',...labels})[row.status] || '待核对';
+    element(history,'p',`${shortTime(row.finished_at || row.started_at)} · ${channel} · ${state}`);
+  }
+  if (items.some(item=>item.status==='unknown')) element(history,'small','请先核对接收端，不会自动重复发送。');
 }
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
@@ -2054,10 +2300,11 @@ function show(name,focus=true) {
     const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
     icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
     element(heading,'h2',activeChat ? '聊天环境' : '沙箱');
-    const [runtimeState, runtimeTone] = runtimeDisplayState();
+    const [runtimeState, runtimeTone] = activeChat ? ['独立上下文','ready'] : ['核对中','waiting'];
     const status = element(heading, 'span', '', `environment-header-status ${runtimeTone}`);
     element(status, 'span', '', 'environment-status-dot');
     element(status, 'span', runtimeState);
+    if (!activeChat) updateSandbox(status);
   } else element(heading,'h2',pageTitle(name));
   // Qube-style chrome: collapse is always the first control in the workspace header.
   const close = button(header, '', ()=>show(''), 'panel-toggle-button panel-close-button');
@@ -2088,7 +2335,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
+    if (name==='已归档') archivePage(); else if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -2249,7 +2496,7 @@ function saveDesktop(immediate=false) {
   const daily = new Map([...drafts].map(([id,item])=>[id,item.text]));
   const owner = area==='daily' ? current : dailySession;
   daily.set(owner.id, owner===current ? editor.value : owner.draft || '');
-  const threads = workThreads.map(t=>({id:t.id, title:t.title,
+  const threads = workThreads.map(t=>({id:t.id, threadId:t.threadId, needsHistory:t.needsHistory, title:t.title,
     draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
   window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
@@ -2274,6 +2521,7 @@ function restoreDesktop(saved) {
     else if (!panel.hidden) show('', false);
   }
   desktopReady = true;
+  reconcileThreads();
   editor.addEventListener('input',()=>saveDesktop());
   feed.addEventListener('scroll',()=>{
     const atLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
@@ -2379,6 +2627,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
       sessions.unshift(current);
     }
     current.messages = data.messages;
+    dailySession = current;
     if (data.trace_id) {
       try {
         const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store'});
@@ -2497,7 +2746,7 @@ async function runHub(plan, row, action=plan.intent) {
   busy = editor.readOnly = true;
   renderAttachments(); render();
   try {
-    const result = row ? await hubRequest('/runtime/work-progress/confirm', {prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt});
+    const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:hub.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:hub.threadId});
     hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
   } catch (error) {
     hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
@@ -2531,9 +2780,10 @@ async function submitWorkProgressDialogue(text, queued=false) {
   $('#notice').textContent = '正在处理…';
   let advance = false;
   try {
-    const plan = await hubRequest('/runtime/work-progress/dialogue',{prompt:text,previous});
+    const plan = await hubRequest('/runtime/work-progress/dialogue',{prompt:text,previous,thread_id:await ensureThread(hub),request_id:crypto.randomUUID()});
     for (const m of hub.messages) if (m.plan) m.plan.closed = true;
     const inline = plan.intent==='reply' && plan.message.length<=8000 ? {original:plan.original,draft:plan.message} : undefined;
+    if (hub.title===workProgressLabel) hub.title=text.slice(0,60);
     hub.messages.push({role:'assistant',content:plan.message,plan,inline});
     advance = !plan.requires_confirmation;
     $('#notice').textContent = '';
@@ -2565,7 +2815,7 @@ async function submitMaterialTask(text, sentImages) {
   $('#notice').textContent = '正在提交材料任务…';
   try {
     const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
-      body:JSON.stringify({prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})),
+      body:JSON.stringify({prompt:text, thread_id:await ensureThread(hub), images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})),
         references:sentImages.filter(item => item.kind === 'file').map(item => item.path)})});
     if (!response.ok) {
       let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
@@ -2610,6 +2860,7 @@ async function sendProactive(text) {
   } finally { busy = false; editor.readOnly = false; $('#sendButton').disabled = false; render(); editor.focus(); }
 }
 function send() {
+  if (modelSaving) return;
   const text = editor.value.trim();
   if (acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;
@@ -2847,6 +3098,8 @@ async function pollActivity() {
     const data = await readActivity('');
     const completed = (data.tasks || []).filter(item=>item.status==='completed' && lastActivityTasks.some(old=>old.id===item.id && old.status!=='completed'));
     lastActivityTasks = data.tasks || [];
+    const sandbox=panel.querySelector('.environment-header-status');
+    if (sandbox && area!=='proactive') updateSandbox(sandbox);
     await refreshNavigationSummary();
     let unreadChanged = false;
     try {
@@ -3598,13 +3851,13 @@ async function detail(task) {
   button(header,'关闭',()=>show(''));
   element(panel,'h3',task.title);
   const controls = element(panel,'div','','button-row');
-  if (task.status==='running') button(controls,'暂停',()=>lifecycle(task,'pause'),'secondary');
-  if (task.status==='paused') button(controls,'继续',()=>lifecycle(task,'resume'),'primary');
-  if (['running','paused','scheduled','pending'].includes(task.status)) button(controls,'停止任务',()=>lifecycle(task,'cancel'),'quiet-button');
-  if (['failed','interrupted'].includes(task.status)) button(controls,'重新执行',()=>lifecycle(task,'retry'),'primary');
   const status = element(panel,'p','正在核对进度…');
   status.setAttribute('role','status');
   const body = element(panel,'section');
+  const trace=element(panel,'details');
+  element(trace,'summary','执行记录');
+  const records=element(trace,'div');
+  trace.ontoggle=()=>{ if (trace.open) taskRecords(records,task); };
   async function update() {
     if (!body.isConnected) return;
     try {
@@ -3612,6 +3865,12 @@ async function detail(task) {
       if (!body.isConnected) return;
       status.textContent = (states[data.status] || '状态待核实')+(data.tokens ? ` · ${data.tokens} Token` : '');
       body.replaceChildren();
+      taskControls(controls,task,data,update);
+      if (data.resume?.total) {
+        consoleLine(body,'已完成',`${data.resume.done || 0} / ${data.resume.total} 步`);
+        if (data.resume.next) element(body,'p',`接下来：${data.resume.next}`);
+      }
+      deliveryHistory(body,data.deliveries);
       const guidance = {
         running: 'Outpost 正在处理这项工作，页面会保留当前进度。',
         pending: '任务已经记录，等待开始执行。',
@@ -3657,7 +3916,7 @@ async function detail(task) {
       steps.open = data.status==='running';
       element(steps,'summary',`执行步骤（${data.steps.length}）`);
       for (const step of data.steps) element(steps,'p',`${step.title || '执行任务'} · ${states[step.status] || '待核实'}`);
-      if (['running','scheduled','pending'].includes(data.status)) {
+      if (!data.actions?.includes('recover') && ['running','scheduled','pending'].includes(data.status)) {
         setTimeout(update,1800);
         return;
       }
@@ -3752,7 +4011,7 @@ async function detail(task) {
   update();
 }
 function delegate() {
-  if (busy || attachmentBusy || area !== 'daily') return;
+  if (busy || modelSaving || attachmentBusy || area !== 'daily') return;
   if (hub.draft || hub.attachments?.length) {
     $('#notice').textContent = '主会话还有工作摘要，请先核对它。'; return;
   }
@@ -3767,7 +4026,7 @@ if (live) {
   $('#delegate').onclick = delegate;
   preloadWorkspace();
   loadWechatState();
-  sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
+  sync().finally(async()=>{ await loadProactiveSessions(); if (!window.webkit?.messageHandlers?.loadSession) await reconcileThreads(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
   setInterval(loadWechatSessionSnapshot, 12000);
   setInterval(pollConversation, 1500);
@@ -3988,7 +4247,7 @@ async function decisionAction(item, extra) {
 }
 
 async function lifecycle(task,kind) {
-  const text=kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
+  const text=kind==='recover'?'确认从已保存的进度恢复任务吗？':kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
   if (!confirm(text)) return;
   try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('工作总览'); }
   catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
@@ -4145,7 +4404,101 @@ function inboxPage() {
   element(card, 'p', live ? '正在读取当前授权范围…' : '开发预览中暂无待处理材料。');
   if (!live) element(card, 'small', '真实运行时只显示后端确认可读的文件，不会伪造目录内容。');
 }
+const consoleSections = {system:'系统状态',recovery:'中断与恢复',budget:'模型与额度',connections:'外部连接',skills:'能力与版本',quality:'质量与反馈'};
+function consoleLine(host,label,value) {
+  const line=element(host,'div','','console-line');
+  element(line,'span',label);
+  element(line,'small',value ?? '待核对');
+  return line;
+}
+async function consoleSection(host,section) {
+  host.replaceChildren();
+  const content=element(host,'div','读取中…','console-content');
+  const refresh=()=>consoleSection(host,section);
+  try {
+    const data=await desktopRequest('/console/'+section);
+    content.replaceChildren();
+    const line=(label,value)=>consoleLine(content,label,value);
+    if (section==='system') {
+      line('后台服务',data.workers);
+      line('沙箱',sandboxStates[data.sandbox]?.[0]);
+      line('数据库',data.database==='readable'?'可读取':'待核对');
+      line('自动备份',data.automatic==null?null:data.automatic?'已开启':'已关闭');
+      if (data.backup) line('上次备份',shortTime(data.backup));
+      if (data.failure) line('上次备份失败',shortTime(data.failure));
+      line('配置模型数',data.models);
+    } else if (section==='recovery') {
+      if (!data.items.length) element(content,'p',data.summary);
+      for (const item of data.items) {
+        line(item.title,item.kind);
+        element(content,'p',item.message);
+        if (item.kind==='后台任务' && item.id) button(content,'核对任务',()=>detail(item));
+        else if (item.kind==='定时任务') button(content,'查看执行历史',()=>openSchedulePage());
+      }
+    } else if (section==='budget') {
+      line('今日自动调用',`${data.used} 次 / ${data.limit==null?'未设置额度':data.limit+' 次'}`);
+      button(content,'调整每日上限',async()=>{
+        const raw=prompt('每日自动调用上限（正整数，不重置已使用次数）',data.limit ?? '');
+        if (raw===null) return;
+        const value=Number(raw);
+        if (!Number.isSafeInteger(value) || value<=0) return alert('请输入正整数。');
+        try { await desktopRequest('/console/budget',{daily_model_limit:value}); refresh(); }
+        catch { element(content,'p','未能确认额度，请刷新核对。'); }
+      });
+      const catalog=await desktopRequest('/conversation-models');
+      line('默认模型',catalog.default);
+      for (const item of catalog.models) line(item.model,item.available?'已配置':item.reason);
+    } else if (section==='connections') {
+      if (!data.tools.length && !data.servers.length) element(content,'p','还没有配置外部连接。');
+      for (const tool of data.tools) line(tool.name,`${tool.tools.length} 项工具`);
+      for (const server of data.servers) {
+        const active=server.status==='active';
+        line(server.name,active?'事件已授权':'已撤销');
+        const events=data.events.filter(event=>event.server===server.name);
+        if (events.length) line('最近事件',shortTime(events[0].created_at));
+        line('近期待核对',events.filter(e=>['candidate','awaiting_approval'].includes(e.status)).length+' 项');
+        if (active) button(content,'撤销事件授权',async()=>{
+          if (!confirm(`撤销 ${server.name} 的事件授权并撤回未执行事件？不会卸载工具。`)) return;
+          try { await desktopRequest('/console/revoke',{name:server.name}); refresh(); }
+          catch { element(content,'p','未能确认撤销，请刷新核对。'); }
+        });
+      }
+    } else if (section==='skills') {
+      if (!data.length) element(content,'p','当前目录没有发现可用能力。');
+      for (const row of data) {
+        const version=String(row.version ?? '').replace(/^installed-([a-f0-9]{10}).+$/, '$1');
+        const entry=line(row.name,[row.bound?'项目绑定':row.scope==='installed'?'已安装':'已发现', version && `版本 ${version}`].filter(Boolean).join(' · '));
+        if (version) entry.title=String(row.version);
+      }
+    } else if (section==='quality') {
+      for (const [type,label] of [['reply','回复'],['file','文件']]) {
+        const stats=data.quality[type];
+        if (stats) line(`近七天${label}审查`,`${stats.total} 次 · ${stats.revise} 次需修改`);
+      }
+      line('最近问题记录',`${data.cases.length} 条 · ${data.cases.filter(s=>s==='in_fix').length} 条修复中`);
+      line('最近观察记录',`${data.feedback.length} 条`);
+      button(content,'提交本机反馈',async()=>{
+        const text=prompt('哪里不符合预期？仅记录在本机，不会自动修改程序。请勿填写敏感信息。')?.trim();
+        if (!text) return;
+        try { await desktopRequest('/console/feedback',{text,request_id:crypto.randomUUID()}); refresh(); }
+        catch { element(content,'p','反馈未确认，请检查是否含有敏感信息或超过 1000 字。'); }
+      });
+    }
+    button(content,'刷新',refresh);
+  } catch { content.replaceChildren(); button(content,'暂时无法读取，点此重试',refresh); }
+}
+function consoleSettings(parent) {
+  const list=element(parent,'section','','console-settings');
+  for (const [key,label] of Object.entries(consoleSections)) {
+    const section=element(list,'details');
+    element(section,'summary',label);
+    const host=element(section,'div');
+    section.ontoggle=()=>{ if (section.open) consoleSection(host,key); };
+  }
+}
 async function settingsPage() {
+  consoleSettings(panel);
+  button(panel,'已归档会话',()=>show('已归档'),'secondary');
   const box=element(panel,'section'); element(box,'p','正在读取设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动消息只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
