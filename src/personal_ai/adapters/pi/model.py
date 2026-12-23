@@ -375,7 +375,7 @@ class PiModelAdapter:
                 await self.close()
                 self._event('model_provider_retry', {'reason': error.reason, 'model_call_id': self._model_call_id})
                 if self.progress is not None:
-                    self.progress({'type': 'retry', 'reason': error.reason})
+                    self.progress({'type': 'retry', 'reason': error.reason, 'model_call_id': self._model_call_id})
                 await asyncio.sleep(1)
                 retried = True
                 result = await dispatch(messages, on_dispatch)

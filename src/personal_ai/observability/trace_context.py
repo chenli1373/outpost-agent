@@ -520,6 +520,63 @@ class TraceStore:
                  status, _safe_summary(summary), _safe_summary(error_category),
                  str(event_key) if event_key is not None else None)).fetchone()[0]
 
+    def record_progress_event(self, trace_id, event, *, task_id=None, session_id=None, attempt_id=None):
+        """Normalize a Pi progress event into the shared Agent Loop Trace.
+
+        Every AgentExecutionService caller uses this entry point. Business
+        repositories keep their own presentation indexes, but Trace remains
+        the single control-plane record of execution progress.
+        """
+        if not trace_id or not isinstance(event, dict):
+            return None
+        event_type = str(event.get('type') or '')
+        status = event.get('status')
+        tool = event.get('name') or event.get('tool') or event.get('toolName') or '工具'
+        if event_type in {'tool', 'tool_execution_start', 'called', '检查中'}:
+            operation_status = ('failed' if status in {'failed', '未完成', '拒绝'} or event.get('isError')
+                                else ('completed' if status in {'completed', '完成'} else 'running'))
+            kind = 'agent_tool'
+            call_id = event.get('call_id') or event.get('toolCallId') or event.get('id')
+            event_key = f'tool:{call_id}' if call_id else None
+            summary = f'{tool} · {status or event_type}'
+            error_category = event.get('reason') if operation_status == 'failed' else None
+        elif event_type in {'tool_execution_end', 'completed', '完成'}:
+            operation_status = 'failed' if event.get('isError') or status in {'failed', '未完成'} else 'completed'
+            kind = 'agent_tool'
+            call_id = event.get('call_id') or event.get('toolCallId') or event.get('id')
+            event_key = f'tool:{call_id}' if call_id else None
+            summary = f'{tool} · {status or event_type}'
+            error_category = event.get('reason') if operation_status == 'failed' else None
+        elif event_type == 'retry':
+            operation_status = 'retrying'
+            kind = 'model_call'
+            model_call_id = event.get('model_call_id') or event.get('modelCallId')
+            event_key = f'model-retry:{model_call_id}' if model_call_id else f'model-retry:{_now()}'
+            summary = f'模型重试 · {event.get("reason") or "临时失败"}'
+            error_category = event.get('reason')
+        elif event_type == 'preparation':
+            operation_status = 'failed' if status == '准备失败' else ('completed' if status == '已就绪' else 'running')
+            kind = 'runtime_preparation'
+            event_key = f'preparation:{event.get("name") or "runtime"}'
+            summary = f'{event.get("name") or "运行环境"} · {status or event_type}'
+            error_category = event.get('reason') if operation_status == 'failed' else None
+        else:
+            return None
+        parent_operation_id = None
+        with self.store.session() as db:
+            parent = db.execute("""SELECT operation_id FROM trace_operations
+                WHERE trace_id=? AND kind IN ('conversation_run','run')
+                  AND status IN ('running','started','retrying')
+                ORDER BY CASE kind WHEN 'conversation_run' THEN 0 ELSE 1 END, rowid DESC LIMIT 1""",
+                (trace_id,)).fetchone()
+            if parent:
+                parent_operation_id = parent['operation_id']
+        return self.operation(trace_id, kind=kind, status=operation_status,
+                              parent_operation_id=parent_operation_id, task_id=task_id,
+                              session_id=session_id, attempt_id=attempt_id,
+                              summary=summary, error_category=error_category,
+                              event_key=event_key)
+
     def finish_operation(self, operation_id, *, status, summary=None, error_category=None):
         with self.store.session() as db:
             db.execute("UPDATE trace_operations SET status=?,summary=coalesce(?,summary),error_category=coalesce(?,error_category),finished_at=? WHERE operation_id=?",

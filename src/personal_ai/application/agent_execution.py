@@ -14,6 +14,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
+import logging
+
+logger = logging.getLogger(__name__)
 
 from ..adapters.pi.model import PiModelAdapter
 from ..adapters.pi.runner import PiRunner, WorkerError, WorkRoute
@@ -28,6 +31,7 @@ from ..policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
 from ..runtime.context import ContextBudget, ContextLimit
 from ..runtime.engine import AgentLoop
 from ..runtime.hooks import RuntimeHooks
+from ..observability.trace_context import current_trace_id, TraceStore
 
 
 @dataclass(frozen=True)
@@ -218,12 +222,27 @@ class AgentExecutionService:
                 authorize=authorize_in_transaction,
             )
 
+        trace_id = current_trace_id()
+        trace_store = TraceStore(self.store) if trace_id else None
+
+        def observe(event):
+            if trace_store is not None:
+                try:
+                    trace_store.record_progress_event(trace_id, event)
+                except Exception:
+                    # Observability must not turn a successful Agent Loop into
+                    # a failed user request. The execution audit remains the
+                    # source of truth if Trace storage is temporarily unavailable.
+                    logger.exception('failed to record agent loop trace event')
+            if on_event is not None:
+                on_event(event)
+
         try:
             if isinstance(runner, IsolatedReplay):
                 if request.kind != 'evaluation' or foreground or request.images or request.work_routing:
                     raise ValueError('冻结回放只允许独立评估')
                 try:
-                    result = await runner.run(request.prompt, on_dispatch=dispatch, on_event=on_event)
+                    result = await runner.run(request.prompt, on_dispatch=dispatch, on_event=observe)
                 finally:
                     for row in runner.tool_trace:
                         events.append({key: row.get(key) for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')}
@@ -231,7 +250,7 @@ class AgentExecutionService:
             elif isinstance(runner, PiRunner):
                 with TemporaryDirectory(prefix='outpost-turn-') as directory:
                     runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
-                    result = await self._turn(request, runner, dispatch, foreground, gateway, on_event, runtime, events)
+                    result = await self._turn(request, runner, dispatch, foreground, gateway, observe, runtime, events)
             else:
                 raise TypeError('AgentExecutionService requires a native PiRunner or isolated replay')
             if call_id is None:
