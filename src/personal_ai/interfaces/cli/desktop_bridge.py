@@ -654,6 +654,15 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
                     self.reply(json.dumps({'error':'本轮过程暂时无法读取'}, ensure_ascii=False).encode(), status=502)
+            elif (trace_request_match := re.fullmatch(r'/trace-request/([A-Za-z0-9._:%-]+)', self.path)):
+                try:
+                    request_id = trace_request_match.group(1)
+                    result = call('/traces?request_id=' + quote(request_id, safe=''))
+                    self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    self.reply(json.dumps({'error':'本轮过程暂时无法读取'}, ensure_ascii=False).encode(), status=502)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:

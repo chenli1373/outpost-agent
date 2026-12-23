@@ -424,6 +424,15 @@
     .stop-button:hover { background:var(--red-soft); }
     .message-edit-button { margin-top:8px; padding:5px 8px; border-radius:7px; color:var(--blue); background:transparent; font-size:12px; }
     .message-edit-button:hover { background:var(--blue-soft); }
+    #runStatus { margin:0 0 8px; color:var(--muted); font-size:12px; }
+    .live-run { display:flex; align-items:center; gap:8px; padding:7px 10px; border:1px solid var(--line); border-radius:9px; background:var(--surface-soft); }
+    .live-run-dot { width:7px; height:7px; border-radius:50%; background:var(--blue); flex:0 0 auto; }
+    .live-run.failed .live-run-dot { background:var(--red); }
+    .live-run-copy { min-width:0; }
+    .live-run-copy strong, .live-run-copy span { display:block; }
+    .live-run-copy strong { color:var(--text); font-weight:600; }
+    .live-run-copy span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
 
     .run-trace { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; }
     .run-trace summary { cursor:pointer; color:var(--subtle); }
@@ -1381,6 +1390,7 @@
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>
         <div id="recovery" aria-live="polite"></div>
+        <div id="runStatus" aria-live="polite" hidden></div>
         <p id="notice" role="status"></p>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>

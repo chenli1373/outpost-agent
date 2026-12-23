@@ -119,6 +119,7 @@ let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
 let retryRequest = null;
 let activeRequestId = null;
+let liveTraceTimer = null;
 let sessionQuery = '';
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
@@ -267,6 +268,43 @@ function requireRefresh(stale, message) {
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
   renderRecovery();
+}
+function stopLiveTracePolling() {
+  if (liveTraceTimer) clearInterval(liveTraceTimer);
+  liveTraceTimer = null;
+}
+function renderLiveTrace(trace, done=false) {
+  const host = $('#runStatus');
+  if (!host) return;
+  host.replaceChildren();
+  if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) {
+    host.hidden = !busy;
+    if (busy) {
+      const row = element(host, 'div', '', 'live-run');
+      element(row, 'span', '', 'live-run-dot');
+      element(row, 'div', '正在建立本轮运行记录…', 'live-run-copy');
+    }
+    return;
+  }
+  host.hidden = false;
+  const operations = trace.operations;
+  const latest = operations.at(-1);
+  const failed = operations.some(item => ['failed','error'].includes(item.status));
+  const row = element(host, 'div', '', `live-run${failed ? ' failed' : ''}`);
+  element(row, 'span', '', 'live-run-dot');
+  const copy = element(row, 'div', '', 'live-run-copy');
+  const label = failed ? '本轮处理失败' : done ? '本轮处理完成' : '正在处理';
+  element(copy, 'strong', `${label} · ${operations.length} 步`);
+  element(copy, 'span', latest?.summary || trace.status || '等待下一步记录');
+}
+async function pollLiveTrace(requestId) {
+  try {
+    const response = await fetch(`/trace-request/${encodeURIComponent(requestId)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store'});
+    if (!response.ok) return;
+    const rows = await response.json();
+    const trace = Array.isArray(rows) ? rows[0] : null;
+    if (trace) renderLiveTrace(trace);
+  } catch {}
 }
 function clearRecovery(message='') {
   retryRequest = null;
@@ -2246,6 +2284,14 @@ async function sync(text, target, sentImages=[], requestId=null) {
   if (busy) return;
   busy = true;
   activeRequestId = text ? requestId : null;
+  stopLiveTracePolling();
+  if (activeRequestId) {
+    renderLiveTrace(null);
+    pollLiveTrace(activeRequestId);
+    liveTraceTimer = setInterval(() => pollLiveTrace(activeRequestId), 700);
+  } else {
+    renderLiveTrace(null);
+  }
   $('#stopButton').hidden = !(area === 'daily' && text);
   if (!stamp) setConnectionState('connecting');
   let stale = false;
@@ -2296,6 +2342,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
           const trace = await traceResponse.json();
           const latest = [...current.messages].reverse().find(message => message.role === 'assistant');
           if (latest) latest.trace = trace;
+          renderLiveTrace(trace, true);
         }
       } catch {}
     }
@@ -2321,8 +2368,10 @@ async function sync(text, target, sentImages=[], requestId=null) {
     requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
   } finally {
     busy = false;
+    stopLiveTracePolling();
     activeRequestId = null;
     $('#stopButton').hidden = true;
+    if (!current.messages.some(message => message.trace)) renderLiveTrace(null, true);
     editor.readOnly = false;
     $('#delegate').disabled = $('#sendButton').disabled = !stamp;
     const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
