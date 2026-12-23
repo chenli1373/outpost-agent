@@ -1222,6 +1222,32 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+    /* Scheduled tasks: quiet, scannable list rather than dashboard cards. */
+    .schedule-summary { color:var(--muted); font-size:12px; margin:2px 0 14px; }
+    .schedule-toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 0 12px; }
+    .schedule-create { min-height:32px; padding:6px 11px; border-radius:8px; }
+    .schedule-tools { display:flex; align-items:center; gap:2px; }
+    .schedule-tools .quiet-button { padding:5px 7px; color:var(--muted); font-size:12px; }
+    .schedule-group-title { margin:18px 0 0; padding:0 2px 7px; color:var(--muted); font-size:12px; font-weight:650; }
+    .schedule-row { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:12px; width:100%; min-width:0; padding:12px 2px; border:0; border-top:1px solid var(--line); border-radius:0; background:transparent; color:var(--text); text-align:left; }
+    .schedule-row:hover, .schedule-row:focus-visible { background:var(--surface-soft); }
+    .schedule-row-main { display:grid; min-width:0; gap:4px; }
+    .schedule-row-main strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:650; }
+    .schedule-frequency, .schedule-meta { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:11px; }
+    .schedule-meta { color:var(--subtle); }
+    .schedule-row-status { display:inline-flex; align-items:center; align-self:start; gap:5px; padding-top:1px; color:var(--muted); font-size:11px; white-space:nowrap; }
+    .schedule-status-dot { width:7px; height:7px; flex:none; border-radius:50%; background:var(--subtle); }
+    .schedule-row-status.active { color:var(--green, #248a3d); }
+    .schedule-row-status.active .schedule-status-dot { background:var(--green, #248a3d); }
+    .schedule-row-status.running { color:var(--blue); }
+    .schedule-row-status.running .schedule-status-dot { background:var(--blue); }
+    .schedule-row-status.waiting { color:#b66a00; }
+    .schedule-row-status.waiting .schedule-status-dot { background:#b66a00; }
+    .schedule-row-status.failed { color:#c9342b; }
+    .schedule-row-status.failed .schedule-status-dot { background:#c9342b; }
+    .schedule-row-status.completed { color:var(--muted); }
+    @media (prefers-reduced-motion: reduce) { .schedule-row { transition:none; } }
 </style>
 </head>
 <body data-layout="c">
