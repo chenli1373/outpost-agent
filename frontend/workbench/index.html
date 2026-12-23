@@ -1193,6 +1193,31 @@
 [data-desktop=true] .file-tree { min-width:0; max-height:360px; overflow:auto; }
 [data-desktop=true] .file-tree button { min-width:0; }
 [data-desktop=true] .file-tree button > span:nth-child(2) { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[data-desktop=true] .environment-document-split > .environment-pane:first-child { container-type:inline-size; }
+@container (max-width:220px) {
+  [data-desktop=true] .environment-document-split .file-pane-folder-icon { display:none; }
+  [data-desktop=true] .environment-document-split .file-pane-heading { gap:2px; }
+  [data-desktop=true] .file-pane-tools .workspace-action { width:24px; min-width:24px; }
+}
+@container (max-width:174px) {
+  [data-desktop=true] .environment-document-split .file-pane-heading { flex-wrap:wrap; }
+  [data-desktop=true] .file-pane-tools { flex-basis:100%; justify-content:space-evenly; }
+}
+.memory-shelf { padding:0 12px; min-width:0; font-size:14px; line-height:1.55; overflow-wrap:anywhere; }
+.memory-shelf input, .memory-shelf textarea { display:block; width:100%; min-width:0; margin:0 0 8px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; color:var(--text); background:var(--surface-soft); font:inherit; }
+.memory-shelf textarea { min-height:96px; resize:vertical; }
+.memory-shelf small, .memory-detail { color:var(--subtle); font-size:12px; }
+.memory-line { position:relative; padding:13px 0; }
+.memory-line + .memory-line { border-top:1px solid var(--line); }
+.memory-text { padding-right:32px; white-space:pre-wrap; }
+.memory-more { position:absolute; top:9px; right:0; width:30px; height:30px; padding:0; background:transparent; color:var(--muted); border-radius:8px; }
+.memory-line .memory-more { display:grid; place-items:center; padding:0; }
+.memory-more svg { width:18px; height:18px; fill:currentColor; }
+.memory-options { position:fixed; inset:auto; margin:0; padding:4px; border:1px solid var(--line); border-radius:10px; background:var(--surface); box-shadow:0 6px 24px #0002; }
+.memory-options button { display:block; width:100%; min-width:110px; text-align:left; color:var(--text); }
+.memory-options button:last-child { color:var(--danger, #c43936); }
+.memory-more:hover, .memory-options button:hover { background:var(--blue-soft); }
+.memory-detail:not(:empty) { margin-top:10px; }
 [data-desktop=true] .file-tree button .file-status { max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 [data-desktop=true] .file-tree-root { display:grid; gap:5px; margin:0 0 6px; color:var(--subtle); font-size:11px; }
 [data-desktop=true] .file-tree-root strong { color:var(--text); font-size:12px; font-weight:600; }

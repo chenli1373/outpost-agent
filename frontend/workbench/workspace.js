@@ -39,6 +39,7 @@ $('#theme').onchange = theme;
 // choose Light or System, and a saved desktop preference is restored below.
 if (desktop) $('#theme').value = 'dark';
 theme();
+const moreIcon = '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3.5" cy="9" r="1.55"></circle><circle cx="9" cy="9" r="1.55"></circle><circle cx="14.5" cy="9" r="1.55"></circle></svg>';
 function element(parent, tag, text='', className='') {
   const node = document.createElement(tag);
   node.className = className;
@@ -600,7 +601,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
     }
   };
   const more = element(item, 'button', '', 'session-more');
-  more.innerHTML = '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3.5" cy="9" r="1.55"></circle><circle cx="9" cy="9" r="1.55"></circle><circle cx="14.5" cy="9" r="1.55"></circle></svg>';
+  more.innerHTML = moreIcon;
   more.type = 'button';
   more.setAttribute('aria-label', `打开${label}的会话操作`);
   more.setAttribute('aria-expanded', 'false');
@@ -1083,6 +1084,7 @@ function panelMotionDuration() {
   return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
 }
 function render() {
+  if (opened === '工作环境' && panel.dataset.environmentArea !== (area === 'proactive' ? 'chat' : 'work')) show('工作环境', false);
   saveDesktop();
   if (live) {
     editor.placeholder = area === 'proactive' ? '随便聊聊，不会读取工作内容' : (current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情');
@@ -1188,6 +1190,7 @@ function runtimeDisplayState() {
 }
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
+  parent.dataset.environmentArea = activeChat ? 'chat' : 'work';
   const session = activeChat ? (proactiveCurrent || current) : current;
   const sessionType = activeChat ? '主动聊天' : area === 'work' ? '工作 Session' : '总会话';
   const sessionLabel = session?.title || (activeChat ? '聊天 Session' : area === 'work' ? '工作 Session' : '主会话');
@@ -1217,6 +1220,7 @@ function renderWorkspaceEnvironment(parent) {
   if (activeChat) {
     const note = element(sessionCard, 'p', '仅保留主动聊天历史，不读取工作目录和工作任务。', 'environment-session-note');
     note.setAttribute('role', 'note');
+    return;
   }
 
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
@@ -1232,6 +1236,7 @@ function renderWorkspaceEnvironment(parent) {
   const selectedParent = () => tree.dataset.selectedKind === 'directory'
     ? (tree.dataset.selected || '') : (tree.dataset.selectedParent || '');
   const refreshWorkspace = () => {
+    workspaceContractState = null;
     workspaceCache.trees.clear();
     workspaceCache.files.clear();
     workspaceCache.pendingTrees.clear();
@@ -1336,7 +1341,23 @@ function renderWorkspaceEnvironment(parent) {
       close.title = `关闭 ${tab.name}`;
     }
   };
-  const openPreview = (path, name) => {
+  const refreshMemories = async () => {
+    try {
+      const groups = await tree.reloadMemories();
+      for (const tab of previewTabsState.values()) {
+        if (!tab.records) continue;
+        tab.records = groups.find(group => group.path === tab.path)?.records || [];
+        renderMemoryTab(tab, refreshMemories);
+      }
+    } catch {
+      for (const tab of previewTabsState.values()) {
+        if (!tab.records) continue;
+        tab.view.replaceChildren();
+        stateCard(tab.view, '记忆已更新，暂时无法刷新', '', '重试', refreshMemories, 'error');
+      }
+    }
+  };
+  const openPreview = (path, name, item) => {
     const key = String(path || name || '');
     if (!key) return;
     if (activePreviewPath && activePreviewPath !== key) {
@@ -1348,7 +1369,10 @@ function renderWorkspaceEnvironment(parent) {
       tab = {path:key, name:name || key.split(/[\\/]/).pop() || key, view:document.createElement('div'), scrollTop:0};
       tab.view.className = 'file-preview file-preview-tab-view';
       previewTabsState.set(key, tab);
-      previewWorkspaceFile(key, tab.name, tab.view);
+      if (item?.kind === 'memory') {
+        tab.records = item.records;
+        renderMemoryTab(tab, refreshMemories);
+      } else previewWorkspaceFile(key, tab.name, tab.view);
     }
     activePreviewPath = key;
     renderPreviewTabs();
@@ -1382,6 +1406,7 @@ function environmentStatus(item) {
   return item?.kind === 'directory' ? '已授权' : '只读';
 }
 function environmentEntryMeta(node) {
+  if (node.kind === 'memory') return `${node.item.records.length} 条`;
   if (node.kind === 'directory') return `文件夹 · ${environmentStatus(node.item)}`;
   const item = node.item || node;
   return `${environmentType(item)} · ${environmentStatus(item)}`;
@@ -1410,6 +1435,7 @@ function appendEnvironmentItems(root, items, directory) {
         node.kind = item.kind || node.kind;
         node.rawPath = rawPath;
         node.item = item;
+        node.name = item.name || part;
         if (node.kind === 'file') node.loaded = true;
       }
       parent = node;
@@ -1418,30 +1444,29 @@ function appendEnvironmentItems(root, items, directory) {
   for (const item of Array.isArray(items) ? items : []) add(item);
 }
 function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory, rootExpanded, openPreview) {
-  const priority = ['AGENTS.md', '产物', '记忆库', '收件箱'];
   const query = String(tree.dataset.query || '').trim();
   const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
-  const selected = tree.dataset.selected || '';
+
   const hasVisible = node => {
     if (!query) return true;
-    if (node.path.toLocaleLowerCase().includes(query)) return true;
+    if (node.name.toLocaleLowerCase().includes(query) || node.path.toLocaleLowerCase().includes(query)) return true;
     return [...node.children.values()].some(hasVisible);
   };
-  const sortNodes = nodes => [...nodes].sort((a, b) => {
-    const ai = a.path.split('/').length === 1 ? priority.indexOf(a.name) : -1;
-    const bi = b.path.split('/').length === 1 ? priority.indexOf(b.name) : -1;
-    if (ai !== bi) return (ai < 0 ? priority.length : ai) - (bi < 0 ? priority.length : bi);
+  const sortNodes = node => !node.path || node.path === 'knowledge' ? node.children.values() : [...node.children.values()].sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
     return a.name.localeCompare(b.name, 'zh-CN', {numeric:true, sensitivity:'base'});
   });
   const persistExpanded = () => { tree.dataset.expanded = JSON.stringify([...expanded]); };
   const draw = (parent, node, depth) => {
-    for (const child of sortNodes(node.children.values())) {
+    for (const child of sortNodes(node)) {
       if (!hasVisible(child)) continue;
       const isDirectory = child.kind === 'directory';
       const row = button(parent, '', async () => {
         tree.dataset.selected = child.path;
         tree.dataset.selectedKind = child.kind;
+        for (const control of tree.parentElement.querySelectorAll('.workspace-action-file, .workspace-action-folder')) {
+          control.disabled = child.path.split('/')[0] === 'knowledge';
+        }
         tree.dataset.selectedParent = isDirectory ? child.path : child.path.split('/').slice(0, -1).join('/');
         if (isDirectory) {
           if (!child.loaded && !child.loading) {
@@ -1449,6 +1474,7 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
             drawTree();
             try {
               await loadDirectory(child);
+              child.loadError = false;
               child.loaded = true;
               expanded.add(child.path);
             } catch {
@@ -1465,16 +1491,19 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
         } else {
           tree.dataset.selected = child.path;
           drawTree();
-          (openPreview || ((filePath, fileName) => previewWorkspaceFile(filePath, fileName, preview)))(child.rawPath, child.name);
+          (openPreview || ((filePath, fileName) => previewWorkspaceFile(filePath, fileName, preview)))(child.rawPath, child.name, child.item);
         }
-      }, `file-tree-entry${selected === child.path ? ' selected' : ''}`);
+      }, `file-tree-entry${tree.dataset.selected === child.path ? ' selected' : ''}`);
       row.style.paddingInlineStart = `${8 + depth * 14}px`;
       row.setAttribute('aria-label', `${child.name}，${environmentEntryMeta(child)}`);
       if (isDirectory) row.setAttribute('aria-expanded', String(expanded.has(child.path)));
       element(row, 'span', isDirectory ? (child.loading ? '…' : (expanded.has(child.path) ? '▾' : '▸')) : '', 'file-tree-caret');
-      element(row, 'span', '', `file-tree-kind ${isDirectory ? 'folder' : 'file'}`);
+      if (child.kind !== 'memory') element(row, 'span', '', `file-tree-kind ${isDirectory ? 'folder' : 'file'}`);
       element(row, 'span', child.name, 'file-tree-name');
-      element(row, 'span', child.loading ? '读取中' : child.loadError ? '读取失败' : environmentEntryMeta(child), 'file-status');
+      row.title = `${child.name} · ${environmentEntryMeta(child)}`;
+      if (child.loading || child.loadError || child.kind === 'memory') {
+        element(row, 'span', child.loading ? '读取中' : child.loadError ? '读取失败' : environmentEntryMeta(child), 'file-status');
+      }
       if (isDirectory && (expanded.has(child.path) || query)) draw(parent, child, depth + 1);
     }
   };
@@ -1505,7 +1534,7 @@ async function workspaceTree(path='') {
         const response = await fetch(`/workspace-tree?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'});
         if (!response.ok) throw Error(`工作目录读取失败（${response.status}）`);
         const data = await response.json();
-        workspaceCache.trees.set(normalized, data);
+        if (normalized !== 'knowledge') workspaceCache.trees.set(normalized, data);
         return data;
       } catch (error) {
         lastError = error;
@@ -1549,7 +1578,7 @@ function preloadWorkspace() {
   // 启动阶段只预取协议声明的真实入口，不在前端猜测目录名称。
   workspaceContract().then(contract => {
     const roots = contract.roots || [];
-    Promise.all(roots.filter(item => item.kind === 'directory')
+    Promise.all(roots.filter(item => item.kind === 'directory' && item.path !== 'knowledge')
       .map(item => workspaceTree(item.path).catch(() => null)));
     if (roots.some(item => item.path === 'AGENTS.md')) workspaceFile('AGENTS.md').catch(() => null);
   }).catch(() => {});
@@ -1560,8 +1589,8 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
   try { contract = await workspaceContract(); } catch (error) {
     tree.dataset.workspaceError = error.message || '工作区协议不可用。';
   }
-  const seedItems = (contract?.roots || []).map(item => ({...item, status:item.available ? '已授权' : '不可用'}));
-  const model = environmentTreeModel(seedItems, {}, contract?.display_name || '当前工作目录');
+  const model = environmentTreeModel(contract?.roots || [], {}, contract?.display_name || '当前工作目录');
+  model.loaded = Boolean(contract);
   tree.replaceChildren();
   tree.dataset.selected = '';
   // 工作目录默认展开；首次进入工作台就读取根目录，避免用户先点击再等待。
@@ -1572,14 +1601,16 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
     const data = await workspaceTree(node.path);
     const directory = data.directory || model.rawPath || '当前工作目录';
     model.rawPath = directory;
-    // The pane is a product concept, not a leaked local folder name.
-    directoryTitle.textContent = '工作目录';
-    directoryTitle.title = directory;
-    // Runtime 响应是唯一真实来源；预显示入口只在响应到达前存在。
-    if (node === model) model.children.clear();
-    else node.children.clear();
+    directoryTitle.title = '工作目录';
+    node.children.clear();
     appendEnvironmentItems(model, data.items || [], directory);
     node.loaded = true;
+    return data.items;
+  };
+  tree.reloadMemories = async () => {
+    const groups = await fetchDirectory(model.children.get('knowledge'));
+    render();
+    return groups;
   };
   const toggleRoot = async () => {
     if (rootExpanded) {
@@ -3830,6 +3861,75 @@ function memoryScope(scope) {
 function memoryExpiry(value) {
   return value ? shortTime(value) : '长期有效';
 }
+function renderMemoryTab(tab, refresh) {
+  const view = tab.view;
+  view.replaceChildren();
+  const box = element(view, 'section', '', 'memory-shelf');
+  const search = element(box, 'input');
+  search.type = 'search';
+  search.placeholder = `搜索${tab.name}`;
+  search.setAttribute('aria-label', search.placeholder);
+  search.value = tab.query || '';
+  const summary = element(box, 'small');
+  summary.setAttribute('role', 'status');
+  const list = element(box, 'div');
+  const draw = () => {
+    list.replaceChildren();
+    tab.query = search.value;
+    const query = tab.query.trim().toLocaleLowerCase();
+    const matches = tab.records.filter(item => item.text.toLocaleLowerCase().includes(query));
+    summary.textContent = query ? `找到 ${matches.length} 条` : `已记住 ${matches.length} 条`;
+    for (const item of matches) {
+      const row = element(list, 'article', '', 'memory-line');
+      element(row, 'div', item.text, 'memory-text');
+      const expiry = item.expires_at ? ` · 有效至 ${memoryExpiry(item.expires_at)}` : '';
+      element(row, 'small', [item.scope_label, shortTime(item.updated_at || item.created_at)].filter(Boolean).join(' · ') + expiry);
+      const actions = element(row, 'div', '', 'memory-options');
+      actions.popover = 'auto';
+      const more = button(row, '', () => {
+        actions.togglePopover();
+        if (!actions.matches(':popover-open')) return;
+        const rect = more.getBoundingClientRect();
+        actions.style.left = `${Math.max(4, rect.right - actions.offsetWidth)}px`;
+        actions.style.top = `${rect.bottom + actions.offsetHeight > innerHeight ? rect.top - actions.offsetHeight : rect.bottom}px`;
+        actions.querySelector('button').focus();
+      }, 'memory-more');
+      more.innerHTML = moreIcon;
+      more.setAttribute('aria-label', '记忆操作');
+      more.setAttribute('aria-expanded', 'false');
+      actions.ontoggle = () => more.setAttribute('aria-expanded', String(actions.matches(':popover-open')));
+      const detail = element(row, 'div', '', 'memory-detail');
+      const option = (name, run) => button(actions, name, () => {
+        actions.hidePopover();
+        detail.replaceChildren();
+        run();
+      });
+      option('查看详情', () => {
+        element(detail, 'div', `${memoryKinds[item.kind]} · ${item.scope_label} · ${memoryExpiry(item.expires_at)}`);
+        if (item.created_at) element(detail, 'div', `记录时间：${new Date(item.created_at).toLocaleString('zh-CN')}`);
+        if (item.tasks?.length) element(detail, 'div', `来源任务：${item.tasks.join('、')}`);
+        button(detail, '收起', () => detail.replaceChildren());
+      });
+      const submit = (operation, text) => memoryAction(item.id, operation, row, {...item, text}, refresh);
+      option('修改', () => {
+        const input = element(detail, 'textarea');
+        input.value = item.text;
+        input.maxLength = 2000;
+        input.setAttribute('aria-label', '修改记忆内容');
+        button(detail, '保存', () => input.value.trim() && submit('correct', input.value.trim()), 'primary');
+        button(detail, '取消', () => detail.replaceChildren());
+        input.focus();
+      });
+      option('暂停使用', () => {
+        if (confirm('暂停后，这条记忆将不再使用，也会从记忆库中移除。继续吗？')) submit('disable');
+      });
+      option('删除', () => submit('delete'));
+    }
+  };
+  search.oninput = draw;
+  draw();
+}
+
 async function memoryPage() {
   const box=element(panel,'section'); element(box,'p','正在读取已确认的记忆…');
   try {
@@ -3865,11 +3965,19 @@ async function memoryPage() {
     stateCard(box,'暂时无法读取长期记忆','本地服务或连接可能暂时不可用，原有记忆不会因此被删除。','重新读取',()=>show('长期记忆'),'error');
   }
 }
-async function memoryAction(id,operation,card,extra={}) {
+async function memoryAction(id,operation,card,extra={},refresh=()=>show('长期记忆')) {
   if (operation==='delete' && !confirm('删除后将停止使用这条记忆，但历史会话仍会保留。继续吗？')) return;
   if (card.getAttribute('aria-busy')==='true') return;
   card.setAttribute('aria-busy','true');
-  try { const r=await fetch('/memory/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({id,operation,...extra})}); if(!r.ok) throw Error(); card.replaceWith(element(document.createDocumentFragment(),'span','已更新')); show('长期记忆'); }
+  try {
+    const response = await fetch('/memory/action', {
+      method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},
+      body:JSON.stringify({id, operation, ...extra})
+    });
+    if (!response.ok) throw Error();
+    card.replaceWith(element(document.createDocumentFragment(),'span','已更新'));
+    await refresh();
+  }
   catch {card.removeAttribute('aria-busy');element(card,'p','这条记录可能已变化，请重新打开长期记忆核对。').setAttribute('role','alert')}
 }
 
