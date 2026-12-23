@@ -2598,8 +2598,11 @@ async function pollActivity() {
 }
 async function readSchedules(path='') {
   const response = await fetch('/schedules' + path, {headers:{'X-Preview':key}, cache:'no-store'});
-  if (!response.ok) throw Error();
-  return response.json();
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw Error(data.error || '定时任务读取失败');
+  if (path === '') return Array.isArray(data) ? data : (Array.isArray(data.schedules) ? data.schedules : []);
+  return data;
 }
 function schedulePlanStatus(plan) {
   if (plan.state === 'paused') return ['已暂停', 'paused'];
@@ -2625,8 +2628,19 @@ function schedulePlanNext(plan) {
   const next = latestDue && repeat ? latestDue + repeat : firstDue;
   return next ? `下次执行：${shortTime(next * 1000)}` : '执行时间待核实';
 }
+const dismissedScheduleStorageKey = 'outpost.workbench.dismissed-schedules.v1';
+function dismissedScheduleIds() {
+  try { return new Set(JSON.parse(localStorage.getItem(dismissedScheduleStorageKey) || '[]').map(String)); }
+  catch { return new Set(); }
+}
+function dismissSchedule(plan) {
+  const ids = dismissedScheduleIds();
+  ids.add(String(plan.id));
+  localStorage.setItem(dismissedScheduleStorageKey, JSON.stringify([...ids]));
+  show('定时任务');
+}
 function schedulePlanRow(parent, plan, action) {
-  const row = button(parent, '', action, 'schedule-row');
+  const row = interactive(parent, action, 'schedule-row');
   const main = element(row, 'span', '', 'schedule-row-main');
   element(main, 'strong', plan.spec?.title || plan.spec?.text || '未命名定时任务');
   element(main, 'span', scheduleFrequency(plan), 'schedule-frequency');
@@ -2638,10 +2652,116 @@ function schedulePlanRow(parent, plan, action) {
   status.classList.add(tone);
   element(status, 'span', '', 'schedule-status-dot');
   element(status, 'span', label);
+  const controls = element(row, 'span', '', 'schedule-row-controls');
+  const control = element(controls, 'button', plan.state === 'cancelled' ? '×' : '⚙', 'schedule-icon-button ' + (plan.state === 'cancelled' ? 'schedule-dismiss' : 'schedule-settings'));
+  control.type = 'button';
+  control.title = plan.state === 'cancelled' ? '从列表隐藏' : '设置定时任务';
+  control.setAttribute('aria-label', plan.state === 'cancelled' ? '从列表隐藏已取消任务' : '设置定时任务');
+  control.onclick = event => {
+    event.stopPropagation();
+    if (plan.state === 'cancelled') dismissSchedule(plan); else scheduleSettings(plan);
+  };
   return row;
 }
+function localDateTimeValue(seconds) {
+  const date = new Date(Number(seconds || 0) * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = value => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function scheduleSettingField(form, label, name, value, options={}) {
+  const {type='text', help='', disabled=false} = options;
+  const field = element(form, 'label', '', 'schedule-setting-field');
+  element(field, 'span', label);
+  const input = element(field, type === 'textarea' ? 'textarea' : 'input');
+  input.name = name;
+  input.value = value == null ? '' : value;
+  if (type !== 'textarea') input.type = type;
+  input.disabled = disabled;
+  if (help) element(field, 'small', help);
+  return input;
+}
+function scheduleSettingSelect(form, label, name, value, options, settings={}) {
+  const {help='', disabled=false} = settings;
+  const field = element(form, 'label', '', 'schedule-setting-field');
+  element(field, 'span', label);
+  const select = element(field, 'select');
+  select.name = name;
+  select.disabled = disabled;
+  for (const [optionValue, optionLabel] of options) {
+    const option = element(select, 'option', optionLabel);
+    option.value = optionValue;
+    option.selected = String(value ?? '') === String(optionValue);
+  }
+  if (help) element(field, 'small', help);
+  return select;
+}
+function scheduleSettingFixed(parent, label, value) {
+  const row = element(parent, 'div');
+  element(row, 'strong', label);
+  element(row, 'span', value || '未绑定');
+}
+async function scheduleSettings(plan) {
+  const back = opened;
+  panel.replaceChildren();
+  const header = element(panel, 'header', '', 'schedule-settings-header');
+  button(header, '‹ 返回列表', () => show(back));
+  button(header, '关闭', () => show(''));
+  element(header, 'h3', '定时任务设置');
+  const title = plan.spec?.title || plan.spec?.text || '定时任务';
+  element(panel, 'p', '在这里调整下一次执行和运行额度。保存后会立即写入本机调度器。', 'schedule-settings-intro');
+  const form = element(panel, 'form', '', 'schedule-settings-form');
+  const locked = plan.spec?.kind === 'weekly';
+  const text = scheduleSettingField(form, '任务内容', 'text', plan.spec?.text || title, {type:'textarea', disabled:Boolean(plan.spec?.skill) || locked, help:plan.spec?.skill ? '已绑定 Skill，任务内容固定。' : ''});
+  const due = scheduleSettingField(form, '触发时间', 'due', localDateTimeValue(plan.due), {type:'datetime-local', disabled:Boolean(plan.spec?.daily_available) || locked, help:plan.spec?.daily_available ? '每日首次在线计划的时间由系统管理。' : '按你所在电脑的本地时间填写。'});
+  const repeat = scheduleSettingSelect(form, '执行周期', 'repeat_seconds', plan.spec?.repeat_seconds || '', [['','一次性任务'],['3600','每小时'],['86400','每天'],['604800','每周']], {disabled:locked, help:'已固定的计划不可改周期。'});
+  const window = scheduleSettingField(form, '补跑窗口（秒）', 'window', plan.spec?.window ?? 604800, {type:'number', disabled:locked, help:'错过执行时间后，仍允许补跑的时间范围。'});
+  const timeLimit = scheduleSettingField(form, '单次最长执行（秒）', 'time_limit', plan.spec?.time_limit ?? 300, {type:'number', disabled:locked});
+  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', plan.spec?.model_calls ?? 4, {type:'number', disabled:locked});
+  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', plan.spec?.tool_calls ?? 0, {type:'number', disabled:locked, help:'允许为 0；联网任务必须保留工具额度。'});
+  const info = element(form, 'section', '', 'schedule-setting-fixed');
+  element(info, 'strong', '固定信息');
+  scheduleSettingFixed(info, '状态', schedulePlanStatus(plan)[0]);
+  scheduleSettingFixed(info, '任务类型', plan.spec?.kind === 'task' ? '工作任务' : '提醒');
+  scheduleSettingFixed(info, '授权截止', plan.spec?.expires ? shortTime(Number(plan.spec.expires) * 1000) : '未设置');
+  scheduleSettingFixed(info, '网络访问', plan.spec?.network ? '已允许' : '未允许');
+  scheduleSettingFixed(info, '资料来源', plan.spec?.report_source || '无');
+  scheduleSettingFixed(info, 'Skill', plan.spec?.skill?.alias || '无');
+  if (plan.spec?.skill?.version) scheduleSettingFixed(info, 'Skill 版本', plan.spec.skill.version);
+  if (plan.spec?.skill?.digest) scheduleSettingFixed(info, 'Skill 摘要', plan.spec.skill.digest.slice(0, 16) + '…');
+  scheduleSettingFixed(info, '模型', plan.spec?.model?.alias || plan.spec?.model?.name || '默认模型');
+  if (locked) element(panel, 'p', '这个计划由已确认的 Skill 固定，不能直接修改；如需改变参数，请新建计划。', 'empty-note');
+  const actions = element(form, 'div', '', 'schedule-settings-actions');
+  button(actions, '取消', () => show(back), 'quiet-button');
+  const save = button(actions, locked ? '已锁定' : '保存设置', async () => {
+    if (locked) return;
+    save.disabled = true;
+    try {
+      const payload = {confirmed:true};
+      if (!text.disabled && text.value.trim() !== (plan.spec?.text || title)) payload.text = text.value.trim();
+      if (!due.disabled && due.value) payload.due = new Date(due.value).toISOString();
+      if (!repeat.disabled && repeat.value) payload.repeat_seconds = Number(repeat.value);
+      else if (!repeat.disabled && repeat.value === '' && plan.spec?.repeat_seconds) payload.repeat_seconds = null;
+      if (!window.disabled && window.value !== '') payload.window = Number(window.value);
+      if (!timeLimit.disabled && timeLimit.value !== '') payload.time_limit = Number(timeLimit.value);
+      if (!modelCalls.disabled && modelCalls.value !== '') payload.model_calls = Number(modelCalls.value);
+      if (!toolCalls.disabled && toolCalls.value !== '') payload.tool_calls = Number(toolCalls.value);
+      if (Object.keys(payload).length === 1) throw Error('没有需要保存的变化');
+      const response = await fetch(`/schedules/${plan.id}`, {method:'PATCH', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify(payload), cache:'no-store'});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw Error(data.error || '定时任务保存失败');
+      $('#notice').textContent = '定时任务设置已保存。';
+      show('定时任务');
+    } catch (error) {
+      $('#notice').textContent = error.message || '定时任务保存失败，请稍后重试。';
+      save.disabled = false;
+    }
+  }, locked ? 'quiet-button' : 'primary');
+  form.addEventListener('submit', event => { event.preventDefault(); save.click(); });
+}
 function renderSchedulePage(list, plans) {
-  const schedules = Array.isArray(plans) ? plans : [];
+  const dismissed = dismissedScheduleIds();
+  const schedules = (Array.isArray(plans) ? plans : []).filter(plan => !(plan.state === 'cancelled' && dismissed.has(String(plan.id))));
   const enabled = schedules.filter(plan => plan.state === 'active').length;
   const summary = element(list, 'div', '', 'schedule-summary');
   element(summary, 'span', schedules.length ? `${schedules.length} 个任务 · ${enabled} 个已启用` : '还没有定时任务');

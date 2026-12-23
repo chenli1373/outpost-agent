@@ -23,6 +23,15 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     lock = Lock()
     configured_roots = {name: Path(value).expanduser().resolve(strict=False)
                         for name, value in (workspace_roots or {}).items() if value}
+    # Initialize only explicitly exposed data roots, matching the workspace
+    # contract. Never create or recursively scan the project source directory.
+    for root_name in ('artifacts', 'knowledge', 'memory', 'inbox'):
+        root = configured_roots.get(root_name)
+        if root is not None:
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
     def call(path, method='GET', body=None):
         request = Request(runtime + path, method=method,
@@ -272,7 +281,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             'available': True, 'editable': True})
         for name, root in roots.items():
             entries.append({'name': name, 'path': name, 'kind': 'directory',
-                            'available': bool(root), 'editable': bool(root)})
+                            'available': bool(root and root.is_dir()), 'editable': bool(root and root.is_dir())})
         return {'contract': 'workspace.v1', 'display_name': '工作目录', 'roots': entries}
 
     def workspace_file(relative):
@@ -627,7 +636,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             elif self.path == '/schedules' or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
                 try:
                     result = schedules(self.path)
-                    self.reply(json.dumps(result, ensure_ascii=False).encode())
+                    payload = {'schedules': result} if self.path == '/schedules' and isinstance(result, list) else result
+                    self.reply(json.dumps(payload, ensure_ascii=False).encode())
                 except HTTPError as error:
                     self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
