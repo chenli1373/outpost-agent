@@ -761,6 +761,9 @@ class CalendarRequest(BaseModel):
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
     kind: Literal['reminder', 'task']
     title: str | None = Field(default=None, max_length=120)
+    schedule_mode: Literal['interval', 'daily', 'weekly'] = 'interval'
+    schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
+    schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
     text: str = Field(default='', max_length=4000)
     due: datetime | None = None
     expires: datetime
@@ -779,6 +782,9 @@ class CalendarChange(BaseModel):
     model_config = {'extra': 'forbid'}
     due: datetime | None = None
     title: str | None = Field(default=None, max_length=120)
+    schedule_mode: Literal['interval', 'daily', 'weekly'] | None = None
+    schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
+    schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
     text: str | None = Field(default=None, max_length=4000)
     repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
     window: int | None = Field(default=None, strict=True, ge=60, le=7 * 86400)
@@ -3342,6 +3348,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(422, '资料等待时间须短于补跑窗口')
             if not request.text.strip() or due_at is None:
                 raise HTTPException(422, '请提供任务内容和明确时间')
+            if request.schedule_mode == 'interval' and not repeat:
+                raise HTTPException(422, '间隔执行必须设置重复周期')
+            if request.schedule_mode in {'daily', 'weekly'} and not request.schedule_time:
+                raise HTTPException(422, '日历执行必须设置执行时间')
+            if request.schedule_mode == 'weekly' and request.schedule_weekday is None:
+                raise HTTPException(422, '每周执行必须选择星期几')
+            if request.schedule_mode == 'daily' and request.schedule_weekday is not None:
+                raise HTTPException(422, '每天执行不需要设置星期几')
             profile = None
             binding = request.skill.model_dump(exclude_none=True) if request.skill else None
             script = binding and binding['script']

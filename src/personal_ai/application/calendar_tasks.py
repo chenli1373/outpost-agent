@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from hashlib import sha256
 from html import escape
 from pathlib import Path
@@ -211,7 +211,7 @@ class CalendarTasks:
             spec = plan['spec']
             if spec['kind'] == 'weekly':
                 raise StateConflict('技术周报采用已确认的固定内容和时间')
-            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'}
+            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'schedule_mode', 'schedule_time', 'schedule_weekday', 'window', 'time_limit', 'model_calls', 'tool_calls'}
             if unknown:
                 raise StateConflict('包含不可修改的定时任务参数')
             due = changes.get('due')
@@ -241,6 +241,20 @@ class CalendarTasks:
                 if spec.get('skill') and title != spec.get('title'):
                     raise StateConflict('已绑定能力的任务名称不能修改，请新建计划。')
                 spec.update(title=title)
+            mode = changes.get('schedule_mode', spec.get('schedule_mode', 'interval'))
+            clock = changes.get('schedule_time', spec.get('schedule_time'))
+            weekday = changes.get('schedule_weekday', spec.get('schedule_weekday'))
+            if mode == 'interval' and ('schedule_mode' in changes or 'schedule_time' in changes or 'schedule_weekday' in changes) and not repeat:
+                raise StateConflict('间隔执行必须设置重复周期')
+            if mode in {'daily', 'weekly'} and not clock:
+                raise StateConflict('日历执行必须设置执行时间')
+            if mode == 'weekly' and weekday is None:
+                raise StateConflict('每周执行必须选择星期几')
+            if mode == 'daily' and weekday is not None:
+                raise StateConflict('每天执行不需要设置星期几')
+            for field in ('schedule_mode', 'schedule_time', 'schedule_weekday'):
+                if field in changes:
+                    spec[field] = changes[field]
             text = changes.get('text')
             if text is not None:
                 text = text.strip()
@@ -290,6 +304,27 @@ class CalendarTasks:
             return dict(db.execute('SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=? AND due=?',
                                    (plan_id, due)).fetchone())
 
+    @staticmethod
+    def _calendar_next(spec, after):
+        """Return the next wall-clock occurrence for a calendar rule."""
+        mode = spec.get('schedule_mode', 'interval')
+        if mode not in {'daily', 'weekly'}:
+            repeat = int(spec.get('repeat_seconds') or 0)
+            return after + repeat if repeat else None
+        clock = spec.get('schedule_time') or '09:00'
+        hour, minute = (int(part) for part in clock.split(':', 1))
+        zone = ZoneInfo(spec.get('timezone') or 'Asia/Shanghai')
+        current = datetime.fromtimestamp(after, zone)
+        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate.timestamp() <= after:
+            candidate += timedelta(days=1)
+        if mode == 'weekly':
+            weekday = int(spec.get('schedule_weekday', 0))
+            candidate += timedelta(days=(weekday - candidate.weekday()) % 7)
+            if candidate.timestamp() <= after:
+                candidate += timedelta(days=7)
+        return candidate.timestamp()
+
     def _enqueue(self, now):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -297,23 +332,32 @@ class CalendarTasks:
             for raw in plans:
                 plan = self._plan(raw)
                 due, spec = plan['due'], plan['spec']
-                repeat = spec['repeat_seconds']
+                repeat = spec.get('repeat_seconds')
                 if due >= spec['expires']:
                     db.execute("UPDATE calendar_plans SET due=NULL, state='paused' WHERE id=?", (plan['id'],))
                     continue
-                # Coalesce a long offline gap. An expired interval gets one explicit missed record.
-                newest = due + int((now - due) // repeat) * repeat if repeat else due
-                # Do not move a repeating plan past its last authorized occurrence on a late restart.
-                if repeat and newest >= spec['expires'] and due < spec['expires']:
-                    newest = due + ((math.nextafter(spec['expires'], -math.inf) - due) // repeat) * repeat
+                # Coalesce a long offline gap. Calendar rules advance by wall-clock
+                # occurrences; interval rules retain their fixed-second cadence.
+                if spec.get('schedule_mode') in {'daily', 'weekly'}:
+                    newest = due
+                    cursor = due
+                    while True:
+                        candidate = self._calendar_next(spec, cursor)
+                        if candidate is None or candidate > now or candidate >= spec['expires']:
+                            break
+                        newest, cursor = candidate, candidate
+                else:
+                    newest = due + int((now - due) // repeat) * repeat if repeat else due
+                    if repeat and newest >= spec['expires'] and due < spec['expires']:
+                        newest = due + ((math.nextafter(spec['expires'], -math.inf) - due) // repeat) * repeat
                 if newest > due:
                     db.execute("INSERT OR IGNORE INTO calendar_runs(plan_id,due,status,reason,spec,delivery) VALUES(?,?,'missed',?,?,'not_delivered')",
                                (plan['id'], due, 'offline_occurrences_coalesced', raw['spec']))
                 db.execute('INSERT OR IGNORE INTO calendar_runs(plan_id,due,spec) VALUES(?,?,?)',
                            (plan['id'], newest, raw['spec']))
-                next_due = newest + repeat if repeat else None
-                if now >= spec['expires']:
-                    next_due = None
+                next_due = (self._calendar_next(spec, newest)
+                            if spec.get('schedule_mode') in {'daily', 'weekly'}
+                            else (newest + repeat if repeat else None))
                 db.execute('UPDATE calendar_plans SET due=? WHERE id=?', (next_due, plan['id']))
             return [dict(row) for row in db.execute('''SELECT r.*, p.state FROM calendar_runs r
                 JOIN calendar_plans p ON p.id=r.plan_id
