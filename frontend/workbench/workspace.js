@@ -3032,6 +3032,25 @@ async function scheduleSettings(plan) {
   if (plan.spec?.skill?.alias) scheduleSettingFixed(info, '已绑定能力', plan.spec.skill.alias);
   if (plan.spec?.skill?.version) scheduleSettingFixed(info, '能力版本', plan.spec.skill.version);
   scheduleSettingFixed(info, '模型', plan.spec?.model?.alias || plan.spec?.model?.name || '默认模型');
+  const summary = element(form, 'div', '', 'schedule-change-summary');
+  const refreshChangeSummary = () => {
+    const changes = [];
+    if (!name.disabled && name.value.trim() !== title) changes.push(`任务名称：${name.value.trim() || '未填写'}`);
+    const dueValue = due.value ? new Date(due.value).getTime() / 1000 : NaN;
+    if (!due.disabled && Number.isFinite(dueValue) && Math.abs(dueValue - Number(plan.due || 0)) >= 30) changes.push(`下一次执行：${due.value.replace('T', ' ')}`);
+    const nextRepeat = scheduleRepeatSeconds(repeat);
+    if (!repeat.select.disabled && nextRepeat !== repeat.original) changes.push(`执行周期：${nextRepeat ? (repeat.select.value === 'custom' ? `每隔 ${repeat.amount.value} ${repeat.unit.options[repeat.unit.selectedIndex]?.text || ''}` : repeat.select.options[repeat.select.selectedIndex]?.text) : '一次性任务'}`);
+    if (!window.disabled && window.seconds !== Number(plan.spec?.window ?? 604800)) changes.push(`补跑窗口：${window.amount.value} ${window.unit.options[window.unit.selectedIndex]?.text || ''}`);
+    summary.replaceChildren();
+    if (changes.length) {
+      element(summary, 'strong', '将要保存的变化');
+      changes.forEach(item => element(summary, 'span', item));
+      summary.hidden = false;
+    } else summary.hidden = true;
+  };
+  form.addEventListener('input', refreshChangeSummary);
+  form.addEventListener('change', refreshChangeSummary);
+  summary.hidden = true;
   if (locked) element(page, 'p', '这是由已确认能力固定的任务，部分内容和执行规则不能直接修改；如需改变参数，请新建计划。', 'empty-note');
   const actions = element(form, 'div', '', 'schedule-settings-actions');
   button(actions, '取消', () => openSchedulePage(), 'quiet-button');
@@ -3099,6 +3118,14 @@ function scheduleCreatePage() {
   const due = scheduleSettingField(form, '首次执行时间', 'due', scheduleLocalDateTime(defaultDue), {type:'datetime-local', help:'按当前电脑的本地时间填写，必须晚于现在。'});
   const repeat = scheduleRepeatControls(form, '执行周期', '', {help:'选择执行间隔；例如“每隔 7 天”，不是固定星期几。'});
   const expires = scheduleSettingField(form, '授权有效期至', 'expires', scheduleLocalDateTime(defaultExpires), {type:'datetime-local', help:'授权截止后，任务不会继续执行。'});
+  let expiryEdited = false;
+  expires.addEventListener('input', () => { expiryEdited = true; });
+  const updateDefaultExpiry = () => {
+    if (expiryEdited) return;
+    const days = scheduleMode.value === 'weekly' ? 90 : scheduleMode.value === 'daily' ? 30 : 30;
+    expires.value = scheduleLocalDateTime(Date.now() + days * 86400 * 1000);
+  };
+  scheduleMode.addEventListener('change', updateDefaultExpiry);
   const window = scheduleDurationControls(form, '补跑窗口', 604800, {fallback:'days', help:'错过执行时间后，仍允许补跑的时间范围。'});
   const timeLimit = scheduleDurationControls(form, '单次最长执行时间', 300, {fallback:'minutes'});
   const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', 4, {type:'number'});
@@ -3248,6 +3275,19 @@ function renderScheduleCard(parent, plan) {
     if (plan.state === 'cancelled') dismissSchedule(plan); else scheduleSettings(plan);
   };
 }
+function scheduleReasonText(reason) {
+  const labels = {
+    offline_occurrences_coalesced:'设备离线期间错过了部分执行时间',
+    model_budget:'模型调用额度已用完',
+    tool_budget_exhausted:'工具调用额度已用完',
+    provider_timeout:'模型服务响应超时',
+    provider_connection:'模型服务连接失败',
+    permission_denied:'操作未获得授权',
+    expired:'任务授权已过期',
+    plan_cancelled:'任务已取消',
+  };
+  return labels[reason] || reason || '执行未完成';
+}
 async function renderScheduleHistory(parent, schedules, retry) {
   const toolbar = element(parent, 'div', '', 'schedule-toolbar');
   const refresh = button(toolbar, '刷新记录', retry, 'quiet-button');
@@ -3272,7 +3312,7 @@ async function renderScheduleHistory(parent, schedules, retry) {
       state.classList.add(tone);
       element(state, 'span', '', 'schedule-status-dot');
       element(state, 'span', states[run.status] || run.status || '状态待核实');
-      if (run.reason || run.error) element(row, 'small', run.reason || run.error);
+      if (run.reason || run.error) element(row, 'small', scheduleReasonText(run.reason || run.error));
     }
   } catch (error) {
     status.remove();
