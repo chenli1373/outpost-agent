@@ -1072,6 +1072,10 @@
   [data-desktop=true] .session-group .session-list { max-height: 140px; }
   [data-desktop=true] .environment-document-split { grid-template-columns: minmax(180px, var(--document-pane-width, 40%)) 6px minmax(180px, 1fr); }
 }
+@media (max-width: 1020px) {
+  [data-desktop="true"] .schedule-overlay { left:0; border-left:0; box-shadow:none; }
+  [data-desktop="true"] .schedule-overlay > .schedule-page { padding:20px 18px 34px; }
+}
 @media (max-width: 820px) {
   [data-desktop=true] .environment-document-split { grid-template-columns: minmax(0, 1fr); gap: 0; }
   [data-desktop=true] .environment-document-split > .environment-pane { padding: 13px 0 16px; }
@@ -1194,6 +1198,13 @@
     --inspector-resizer-track: 6px;
     --inspector-track: var(--inspector-width, 500px);
   }
+  [data-desktop="true"] .schedule-overlay {
+    position:absolute; z-index:30; inset-block:0; right:0; left:calc(var(--sidebar-track, var(--sidebar-width, 252px)) + var(--sidebar-resizer-track, 6px));
+    overflow:auto; background:var(--paper); border-left:1px solid var(--line);
+    box-shadow:-12px 0 32px rgba(0,0,0,.08);
+  }
+  [data-desktop="true"] .schedule-overlay > .schedule-page { max-width:860px; min-height:100%; margin:0 auto; padding:26px 30px 42px; box-sizing:border-box; }
+  [data-desktop="true"] .schedule-overlay[hidden] { display:none; }
   [data-desktop="true"] body.hide-nav .workspace {
     --sidebar-track: 0px;
     --sidebar-resizer-track: 0px;
@@ -1337,6 +1348,7 @@
     </main>
     <div id="inspectorResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作环境宽度" tabindex="0"></div>
     <aside class="inspector" id="details" aria-label="工作环境" hidden></aside>
+    <section id="scheduleOverlay" class="schedule-overlay" aria-label="定时任务" aria-hidden="true" hidden></section>
   </div>
 </div>
 <dialog aria-label="快速查找"><button class="quiet-button" id="close" style="float:right">关闭</button><h2>快速查找</h2>

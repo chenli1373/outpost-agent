@@ -13,6 +13,7 @@ const thread = $('.conversation');
 const mainConversationLabel = '主会话';
 const workProgressLabel = '工作进展';
 const panel = $('#details');
+const scheduleOverlay = $('#scheduleOverlay');
 const workspace = $('.workspace');
 const sidebarResizer = $('#sidebarResizer');
 const inspectorResizer = $('#inspectorResizer');
@@ -1801,6 +1802,8 @@ function bindPaneResizers() {
 }
 
 function show(name,focus=true) {
+  if (name === '定时任务') { openSchedulePage(focus); return; }
+  if (scheduleOverlay && !scheduleOverlay.hidden) closeSchedulePage();
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   const wasOpen = Boolean(opened);
@@ -2717,15 +2720,15 @@ function scheduleSettingFixed(parent, label, value) {
   element(row, 'span', value || '未绑定');
 }
 async function scheduleSettings(plan) {
-  const back = opened;
-  panel.replaceChildren();
-  const header = element(panel, 'header', '', 'schedule-settings-header');
-  button(header, '‹ 返回列表', () => show(back));
+  const back = '定时任务';
+  scheduleOverlay.replaceChildren();
+  const header = element(scheduleOverlay, 'header', '', 'schedule-settings-header');
+  button(header, '‹ 返回列表', () => openSchedulePage());
   button(header, '关闭', () => show(''));
   element(header, 'h3', '定时任务设置');
   const title = plan.spec?.title || plan.spec?.text || '定时任务';
-  element(panel, 'p', '在这里调整下一次执行和运行额度。保存后会立即写入本机调度器。', 'schedule-settings-intro');
-  const form = element(panel, 'form', '', 'schedule-settings-form');
+  element(scheduleOverlay, 'p', '在这里调整下一次执行和运行额度。保存后会立即写入本机调度器。', 'schedule-settings-intro');
+  const form = element(scheduleOverlay, 'form', '', 'schedule-settings-form');
   const locked = plan.spec?.kind === 'weekly';
   const text = scheduleSettingField(form, '任务内容', 'text', plan.spec?.text || title, {type:'textarea', disabled:Boolean(plan.spec?.skill) || locked, help:plan.spec?.skill ? '已绑定 Skill，任务内容固定。' : ''});
   const due = scheduleSettingField(form, '触发时间', 'due', localDateTimeValue(plan.due), {type:'datetime-local', disabled:Boolean(plan.spec?.daily_available) || locked, help:plan.spec?.daily_available ? '每日首次在线计划的时间由系统管理。' : '按你所在电脑的本地时间填写。'});
@@ -2745,9 +2748,9 @@ async function scheduleSettings(plan) {
   if (plan.spec?.skill?.version) scheduleSettingFixed(info, 'Skill 版本', plan.spec.skill.version);
   if (plan.spec?.skill?.digest) scheduleSettingFixed(info, 'Skill 摘要', plan.spec.skill.digest.slice(0, 16) + '…');
   scheduleSettingFixed(info, '模型', plan.spec?.model?.alias || plan.spec?.model?.name || '默认模型');
-  if (locked) element(panel, 'p', '这个计划由已确认的 Skill 固定，不能直接修改；如需改变参数，请新建计划。', 'empty-note');
+  if (locked) element(scheduleOverlay, 'p', '这个计划由已确认的 Skill 固定，不能直接修改；如需改变参数，请新建计划。', 'empty-note');
   const actions = element(form, 'div', '', 'schedule-settings-actions');
-  button(actions, '取消', () => show(back), 'quiet-button');
+  button(actions, '取消', () => openSchedulePage(), 'quiet-button');
   const save = button(actions, locked ? '已锁定' : '保存设置', async () => {
     if (locked) return;
     save.disabled = true;
@@ -2773,6 +2776,40 @@ async function scheduleSettings(plan) {
     }
   }, locked ? 'quiet-button' : 'primary');
   form.addEventListener('submit', event => { event.preventDefault(); save.click(); });
+}
+function closeSchedulePage() {
+  if (!scheduleOverlay) return;
+  scheduleOverlay.hidden = true;
+  scheduleOverlay.setAttribute('aria-hidden', 'true');
+  scheduleOverlay.replaceChildren();
+}
+async function openSchedulePage(focus=true) {
+  if (!scheduleOverlay) return;
+  if (opened) show('');
+  scheduleOverlay.hidden = false;
+  scheduleOverlay.setAttribute('aria-hidden', 'false');
+  scheduleOverlay.replaceChildren();
+  const loading = element(scheduleOverlay, 'p', '正在读取定时任务…', 'schedule-summary');
+  loading.setAttribute('role', 'status');
+  try {
+    const plans = await readSchedules();
+    if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
+    scheduleOverlay.replaceChildren();
+    renderSchedulePage(scheduleOverlay, plans);
+    if (focus) scheduleOverlay.querySelector('button')?.focus({preventScroll:true});
+  } catch (error) {
+    if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
+    scheduleOverlay.replaceChildren();
+    const page = element(scheduleOverlay, 'div', '', 'schedule-page');
+    const header = element(page, 'div', '', 'schedule-page-header');
+    const copy = element(header, 'div');
+    element(copy, 'h3', '定时任务');
+    element(copy, 'p', '暂时无法读取定时任务。');
+    button(header, '关闭', closeSchedulePage, 'quiet-button');
+    const errorBox = element(page, 'div', '', 'schedule-history-error');
+    element(errorBox, 'div', error.message || '定时任务读取失败。');
+    button(errorBox, '重试', () => openSchedulePage(focus), 'quiet-button');
+  }
 }
 function scheduleCreatePrompt() {
   editor.placeholder = '例如：每周一早上九点生成 AI 技术周报';
@@ -2860,7 +2897,9 @@ function renderSchedulePage(list, plans) {
   const copy = element(header, 'div');
   element(copy, 'h3', '定时任务');
   element(copy, 'p', schedules.length ? `${schedules.length} 个任务 · ${enabled} 个已启用` : '让 Outpost 在指定时间自动完成重复性的工作。');
-  button(header, '＋ 新建', scheduleCreatePrompt, 'primary schedule-create');
+  const actions = element(header, 'div', '', 'schedule-tools');
+  button(actions, '返回对话', closeSchedulePage, 'quiet-button');
+  button(actions, '＋ 新建', scheduleCreatePrompt, 'primary schedule-create');
   const tabs = element(page, 'div', '', 'schedule-tabs');
   const tasksTab = button(tabs, '定时任务', () => renderSchedulePage(list, plans), 'schedule-tab');
   tasksTab.setAttribute('aria-selected', 'true');
@@ -2915,21 +2954,21 @@ async function scheduleAction(plan, action) {
   }
 }
 async function scheduleDetail(plan) {
-  const back = opened;
-  panel.replaceChildren();
-  const header = element(panel, 'header');
-  button(header, '‹ 返回列表', () => show(back));
+  const back = '定时任务';
+  scheduleOverlay.replaceChildren();
+  const header = element(scheduleOverlay, 'header');
+  button(header, '‹ 返回列表', () => openSchedulePage());
   button(header, '关闭', () => show(''));
   const title = plan.spec?.title || plan.spec?.text || '定时任务';
-  element(panel, 'h3', title);
-  const actionBar = element(panel, 'div', '', 'schedule-detail-actions');
+  element(scheduleOverlay, 'h3', title);
+  const actionBar = element(scheduleOverlay, 'div', '', 'schedule-detail-actions');
   if (plan.state === 'active') button(actionBar, '暂停', () => scheduleAction(plan, 'pause'), 'quiet-button');
   if (plan.state === 'paused') button(actionBar, '恢复', () => scheduleAction(plan, 'resume'), 'quiet-button');
   if (plan.state === 'active' || plan.state === 'paused') button(actionBar, '取消', () => scheduleAction(plan, 'cancel'), 'danger-button');
   if (plan.state === 'active') button(actionBar, '立即运行', () => scheduleAction(plan, 'run'), 'quiet-button');
-  const status = element(panel, 'p', '正在读取执行记录…');
+  const status = element(scheduleOverlay, 'p', '正在读取执行记录…');
   status.setAttribute('role', 'status');
-  const body = element(panel, 'section');
+  const body = element(scheduleOverlay, 'section');
   try {
     const history = await readSchedules(`/${plan.id}`);
     if (!body.isConnected) return;
@@ -2956,10 +2995,7 @@ async function activity(name) {
   element(list,'p', name === '定时任务' ? '正在读取定时任务…' : '正在核对记录…');
   try {
     if (name === '定时任务') {
-      const plans = await readSchedules();
-      if (!list.isConnected) return;
-      list.replaceChildren();
-      renderSchedulePage(list, plans);
+      openSchedulePage();
       return;
     }
     const {tasks,pending,watches=[]} = await readActivity('');
