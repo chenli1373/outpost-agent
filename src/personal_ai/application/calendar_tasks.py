@@ -211,7 +211,7 @@ class CalendarTasks:
             spec = plan['spec']
             if spec['kind'] == 'weekly':
                 raise StateConflict('技术周报采用已确认的固定内容和时间')
-            unknown = set(changes) - {'due', 'text', 'repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'}
+            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'}
             if unknown:
                 raise StateConflict('包含不可修改的定时任务参数')
             due = changes.get('due')
@@ -231,6 +231,16 @@ class CalendarTasks:
                 # old next occurrence could leave a daily task waiting for a
                 # former weekly date, which is not what the user selected.
                 due = now + repeat
+            title = changes.get('title')
+            if title is not None:
+                title = title.strip()
+                if not title:
+                    raise StateConflict('任务名称不能为空')
+                if len(title) > 120:
+                    raise StateConflict('任务名称不能超过 120 个字符')
+                if spec.get('skill') and title != spec.get('title'):
+                    raise StateConflict('已绑定能力的任务名称不能修改，请新建计划。')
+                spec.update(title=title)
             text = changes.get('text')
             if text is not None:
                 text = text.strip()

@@ -760,6 +760,7 @@ class CalendarRequest(BaseModel):
     limit: int = Field(default=5, strict=True, ge=1, le=20)
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
     kind: Literal['reminder', 'task']
+    title: str | None = Field(default=None, max_length=120)
     text: str = Field(default='', max_length=4000)
     due: datetime | None = None
     expires: datetime
@@ -777,6 +778,7 @@ class CalendarRequest(BaseModel):
 class CalendarChange(BaseModel):
     model_config = {'extra': 'forbid'}
     due: datetime | None = None
+    title: str | None = Field(default=None, max_length=120)
     text: str | None = Field(default=None, max_length=4000)
     repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
     window: int | None = Field(default=None, strict=True, ge=60, le=7 * 86400)
@@ -3373,7 +3375,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
             spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
-            spec.update(skill=binding, title=request.text.strip()[:80],
+            title = (request.title or request.text).strip()
+            if not title:
+                raise HTTPException(422, '请提供任务名称')
+            spec.update(skill=binding, title=title[:120],
                         model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
             if not request.processor:
                 spec.pop('processor', None)
