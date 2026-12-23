@@ -99,14 +99,15 @@ def main():
         /* Use the user's GTK theme for the window shell. Outpost only owns
            the feedback of its own toolbar buttons. */
         .outpost-titlebar, .outpost-titlebar.titlebar {
-            background-color: @theme_bg_color;
-            color: @theme_fg_color;
-            border-bottom: 1px solid @borders;
+            min-height: 44px;
+            background-color: #2b2d31;
+            color: #f5f5f7;
+            border-bottom: 1px solid rgba(255,255,255,0.08);
             box-shadow: none;
         }
         .outpost-titlebar:backdrop {
-            background-color: @theme_bg_color;
-            color: @theme_fg_color;
+            background-color: #303236;
+            color: #d7d9de;
         }
         .outpost-titlebar button, .outpost-titlebar button.flat {
             min-width: 32px;
@@ -130,18 +131,6 @@ def main():
     Gtk.StyleContext.add_provider_for_screen(window.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     bar.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     menu = Gio.Menu()
-    for icon, label, selector in [('sidebar-show-symbolic', '会话导航', '#menu'),
-                                  ('system-search-symbolic', '查找对话与工作', '#searchButton')]:
-        button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
-        button.set_tooltip_text(label)
-        button.get_accessible().set_name(label)
-        button.connect('clicked', lambda _, target=selector: evaluate(f"document.querySelector('{target}').click()"))
-        bar.pack_start(button)
-    menu_button = Gtk.MenuButton()
-    menu_button.set_image(Gtk.Image.new_from_icon_name('open-menu-symbolic', Gtk.IconSize.BUTTON))
-    menu_button.set_tooltip_text('应用菜单')
-    menu_button.set_menu_model(menu)
-    bar.pack_end(menu_button)
 
     def window_state(_, message):
         try:

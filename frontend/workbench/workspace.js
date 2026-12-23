@@ -132,17 +132,21 @@ function syncDesktopWindowState() {
   }));
 }
 function updateDesktopChrome() {
-  if (!desktop) return;
-  const space = $('#desktopSpace');
-  const state = $('#desktopState');
-  const next = $('#desktopNext');
-  if (!space || !state) return;
   const sessionName = session => {
     const title = session?.messages?.find(message => message.role === 'user')?.content || session?.title;
     return title ? String(title).replace(/\s+/g, ' ').trim().slice(0, 28) : '';
   };
   const currentName = area === 'work' ? (sessionName(current) || '新工作对话')
     : area === 'proactive' ? (sessionName(proactiveCurrent) || '主动聊天') : '总会话';
+  const context = $('#workspaceContext');
+  const detail = $('#workspaceContextDetail');
+  if (context) context.textContent = area === 'work' ? '工作进展' : area === 'proactive' ? '主动聊天' : '主会话';
+  if (detail) detail.textContent = area === 'work' ? currentName : area === 'proactive' ? '独立上下文' : '总会话';
+  if (!desktop) return;
+  const space = $('#desktopSpace');
+  const state = $('#desktopState');
+  const next = $('#desktopNext');
+  if (!space || !state) return;
   space.textContent = area === 'work' ? `工作 · ${currentName}` : currentName;
   const binding = $('#desktopBinding');
   if (binding) {
@@ -169,7 +173,8 @@ function updateDesktopChrome() {
   state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
   if (next) next.textContent = area === 'work' ? '直接描述下一步' : '直接输入问题';
 }
-$('#mode').textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '主会话' : '开发会话') : '离线演示';
+const mode = $('#mode');
+if (mode) mode.textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '主会话' : '开发会话') : '离线演示';
 function attachmentLabel(index) { return `[Image #${index + 1}]`; }
 function renderAttachments() {
   attachmentTray.replaceChildren();

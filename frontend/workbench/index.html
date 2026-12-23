@@ -58,6 +58,10 @@
     .brand-mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 9px; color: white; background: linear-gradient(145deg,#1685e5,#6ca9ff); font-weight: 700; box-shadow: inset 0 1px 1px rgba(255,255,255,.35); }
     .brand strong { font-size: 15px; letter-spacing: -.01em; }
     .brand span { color: var(--muted); font-size: 12px; }
+    .workspace-context { display:flex; align-items:center; min-width:0; color:var(--text); }
+    .workspace-context-copy { display:grid; gap:1px; min-width:0; }
+    .workspace-context-copy strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:650; }
+    .workspace-context-copy small { color:var(--subtle); font-size:10px; line-height:1.2; }
     .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
     #wechatButton { color: var(--muted); }
     #wechatButton.connected { color: var(--green); }
@@ -505,8 +509,8 @@
     #empty p { max-width:42ch; margin:0 auto; line-height:1.7; }
     .hub-shortcuts { margin-top:20px; }
     .hub-shortcuts button { border-radius:10px; }
-    [data-desktop=true] .topbar {display:flex; min-height:58px; padding-inline:18px; background:var(--surface-solid); backdrop-filter:none;}
-    [data-desktop=true] .topbar .brand {display:flex; min-width:180px;}
+    [data-desktop=true] .topbar {display:flex; min-height:48px; padding-inline:18px; background:var(--surface); border-bottom:1px solid var(--line); backdrop-filter:none;}
+    [data-desktop=true] .topbar .workspace-context { min-width:220px; }
     [data-desktop=true] .topbar #menu,
     [data-desktop=true] .topbar #searchButton,
     [data-desktop=true] .topbar #theme {display:inline-flex;}
@@ -1211,7 +1215,7 @@
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
 <div class="app">
   <header class="topbar">
-    <div class="brand"><div class="brand-mark">O</div><strong>Outpost</strong><span id="mode"></span></div>
+    <div class="workspace-context" aria-live="polite"><div class="workspace-context-copy"><strong id="workspaceContext">主会话</strong><small id="workspaceContextDetail">总会话</small></div></div>
     <div class="topbar-actions">
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
       <button class="search-trigger" id="searchButton" type="button" aria-label="打开快速查找">
