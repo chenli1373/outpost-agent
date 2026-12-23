@@ -403,6 +403,8 @@ function closeSessionMenus(except=null) {
     if (menu !== except) {
       menu.removeAttribute('open');
       menu.parentElement?.querySelector('.session-more')?.setAttribute('aria-expanded', 'false');
+      menu.style.left = '';
+      menu.style.top = '';
     }
   });
 }
@@ -484,14 +486,26 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
   more.setAttribute('aria-label', `打开${label}的会话操作`);
   more.setAttribute('aria-expanded', 'false');
   more.title = '会话操作';
-  const menu = element(item, 'div', '', 'session-actions-menu');
+  const menu = element(document.body, 'div', '', 'session-actions-menu');
+  menu.id = `session-actions-${Math.random().toString(36).slice(2, 9)}`;
   menu.setAttribute('role', 'menu');
+  more.setAttribute('aria-controls', menu.id);
   more.onclick = event => {
     event.stopPropagation();
     const open = menu.hasAttribute('open');
     closeSessionMenus();
     more.setAttribute('aria-expanded', String(!open));
-    if (!open) { menu.setAttribute('open', ''); menu.querySelector('button')?.focus(); }
+    if (!open) {
+      menu.setAttribute('open', '');
+      const rect = more.getBoundingClientRect();
+      const width = Math.max(menu.offsetWidth, 148);
+      const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+      let top = rect.bottom + 5;
+      if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, rect.top - menu.offsetHeight - 5);
+      menu.style.left = `${left}px`;
+      menu.style.top = `${top}px`;
+      menu.querySelector('button')?.focus();
+    }
   };
   for (const [kind, text] of [['rename','重命名'], ['archive','归档'], ['delete','删除']]) {
     const option = element(menu, 'button', text, `session-action ${kind}`);
@@ -520,6 +534,8 @@ function renderSessionGroups(parent, list, rowFactory) {
   }
 }
 function navigate() {
+  closeSessionMenus();
+  document.querySelectorAll('.session-actions-menu').forEach(menu => menu.remove());
   const nav = $('nav');
   nav.replaceChildren();
 
@@ -1956,7 +1972,7 @@ jumpLatest.onclick = () => {
 $('#close').onclick = ()=>{dialog.close();returnTo?.focus()};
 search.oninput = filter;
 document.addEventListener('click', event => {
-  if (!event.target.closest('.project-row')) closeSessionMenus();
+  if (!event.target.closest('.project-row') && !event.target.closest('.session-actions-menu')) closeSessionMenus();
 });
 document.onkeydown = event=>{
   if (event.isComposing || event.keyCode===229) return;
