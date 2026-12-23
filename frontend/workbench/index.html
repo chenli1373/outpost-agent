@@ -1339,6 +1339,9 @@
     }
     .schedule-dismiss:hover, .schedule-dismiss:focus-visible { color:var(--red, #c9342b); }
     .schedule-editor .schedule-settings-form { font-size:13px; padding-bottom:16px; }
+    .schedule-clock { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:center; gap:9px; font-variant-numeric:tabular-nums; }
+    .schedule-clock select { text-align:center; }
+    .schedule-editor output strong { color:var(--text); font-size:13px; }
     .schedule-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 260px),1fr)); gap:14px 18px; }
     .schedule-editor .schedule-setting-field { min-width:0; font-size:13px; align-content:start; }
     .schedule-editor .schedule-setting-field :is(select,input) { height:40px; padding-block:5px; }

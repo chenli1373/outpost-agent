@@ -2949,7 +2949,16 @@ async function scheduleSettings(plan=null) {
   const spec = plan?.spec || {};
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
   const zone = spec.timezone || (plan ? 'Asia/Shanghai' : local);
-  const mode = spec.daily_available ? 'online' : spec.schedule_mode || (plan ? (spec.repeat_seconds ? 'interval' : 'once') : 'daily');
+  const originalMode = spec.daily_available ? 'online' : spec.schedule_mode || (plan ? (spec.repeat_seconds ? 'interval' : 'once') : 'daily');
+  // Show a calendar equivalent without silently rewriting a saved duration.
+  const weeklyEquivalent = originalMode === 'interval' && spec.repeat_seconds === 604800 && !!plan?.due;
+  const mode = weeklyEquivalent ? 'weekly' : originalMode;
+  const anchor = scheduleDate(spec.start_at || plan?.due,zone);
+  function today(tz) {
+    try { return scheduleDate(Date.now()/1000,tz).slice(0,10); }
+    catch { return ''; }
+  }
+  const dueLocal = scheduleDate(plan?.due,zone);
   scheduleOverlay.replaceChildren();
   scheduleOverlay.scrollTop = 0;
   const page = element(scheduleOverlay, 'div', '', 'schedule-page schedule-editor');
@@ -2999,9 +3008,6 @@ async function scheduleSettings(plan=null) {
   const text = field(form,'text','任务内容',spec.text,{type:'textarea'});
   text.maxLength = 4000;
   text.placeholder = '到时间后，想让 Outpost 做什么？';
-  const abilities = pair(form);
-  const skill = field(abilities,'skill','使用能力',spec.skill?.alias || '',{required:false,choices:[['','不绑定能力']]});
-  const source = field(abilities,'report_source','资料来源','',{required:false,choices:[['','不指定来源']]});
   const rules = pair(form);
   const methods = [['fixed','固定时间执行'],['interval','按间隔执行'],['once','指定日期执行']];
   if (spec.daily_available) methods.push(['online','首次在线执行']);
@@ -3012,25 +3018,38 @@ async function scheduleSettings(plan=null) {
   const intervalUnits = [[604800,'周'],...units.slice(0,3)];
   if (spec.repeat_seconds % 60) intervalUnits.push([1,'秒']);
   const interval = duration(rules,'repeat_seconds','执行周期',spec.repeat_seconds || 86400,intervalUnits);
-  const weekday = field(rules,'schedule_weekday','执行星期',spec.schedule_weekday,{choices:[['','请选择星期'],...['一','二','三','四','五','六','日'].map((d,i)=>[i,'周'+d])]});
-  const clock = field(rules,'schedule_time','执行时间（24 小时制）',spec.schedule_time || '09:00');
-  clock.placeholder = '例如 09:30';
-  clock.pattern = '([01][0-9]|2[0-3]):[0-5][0-9]';
-  clock.maxLength = 5;
-  clock.addEventListener('change', () => {
-    const parts = clock.value.trim().match(/^(\d{1,2})[:：]?(\d{2})$/);
-    if (parts) clock.value = parts[1].padStart(2,'0') + ':' + parts[2];
-  });
-  const start = field(rules,'start_at','起始时间',scheduleDate(spec.start_at || plan?.due,zone),{type:'datetime-local'});
-  const date = field(rules,'date','执行日期和时间',mode === 'once' ? start.value : '',{type:'datetime-local'});
-  const timezone = field(rules,'timezone','执行时区',zone);
-  timezone.setAttribute('list','schedule-zones');
-  const zones = element(form,'datalist'); zones.id = 'schedule-zones';
-  for (const z of Intl.supportedValuesOf?.('timeZone') || [local,'Asia/Shanghai','UTC']) element(zones,'option').value = z;
+  const weekDay = weeklyEquivalent ? (new Date(dueLocal.slice(0,10)).getUTCDay()+6)%7 : spec.schedule_weekday;
+  const weekday = field(rules,'schedule_weekday','触发星期',weekDay,{choices:[['','请选择星期'],...['一','二','三','四','五','六','日'].map((d,i)=>[i,'星期'+d])]});
+  const date = field(rules,'date','触发日期',mode === 'once' ? anchor.slice(0,10) : '',{type:'date'});
+  const clock = element(rules,'div','','schedule-setting-field');
+  const caption = element(clock,'span','触发时间');
+  element(caption,'span',' *','schedule-star');
+  const timeRow = element(clock,'div','','schedule-clock');
+  const initialTime = spec.schedule_time || (weeklyEquivalent ? dueLocal : anchor).slice(11,16) || '09:00';
+  function timePart(name, label, count, value) {
+    const select = element(timeRow,'select');
+    select.name = name; select.required = true;
+    select.setAttribute('aria-label','触发时间 · ' + label);
+    for (let i=0; i<count; i++) {
+      const digits = String(i).padStart(2,'0');
+      select.add(new Option(digits,digits));
+    }
+    select.value = value;
+    return select;
+  }
+  const hour = timePart('hour','小时',24,initialTime.slice(0,2));
+  element(timeRow,'span',':');
+  const minute = timePart('minute','分钟',60,initialTime.slice(3));
+  labels.schedule_time = labels.start_at = '触发时间';
   const preview = element(form,'output','','schedule-change-summary');
   const advanced = element(form,'details','','schedule-advanced');
   element(advanced,'summary','高级设置');
   const limits = pair(advanced);
+  const timezone = field(limits,'timezone','执行时区',zone);
+  timezone.setAttribute('list','schedule-zones');
+  const zones = element(form,'datalist'); zones.id = 'schedule-zones';
+  for (const z of Intl.supportedValuesOf?.('timeZone') || [local,'Asia/Shanghai','UTC']) element(zones,'option').value = z;
+  const source = field(limits,'report_source','资料来源','',{required:false,choices:[['','自动选择']]});
   const expires = field(limits,'expires','授权有效期至（电脑本地时间）',scheduleDate(spec.expires || Math.ceil(Date.now()/60000)*60 + 90*86400,local),{type:'datetime-local'});
   const windowSeconds = duration(limits,'window','补跑窗口',spec.window || 3600,units);
   const timeLimit = duration(limits,'time_limit','单次最长执行时间',spec.time_limit || 300,units);
@@ -3038,7 +3057,6 @@ async function scheduleSettings(plan=null) {
   const calls = field(limits,'model_calls','模型调用额度',spec.model_calls ?? 4,{type:'number',min:1,max:20});
   const tools = field(limits,'tool_calls','工具调用额度',spec.tool_calls ?? 0,{type:'number',min:0,max:40});
   const network = field(limits,'network','网络访问',String(Boolean(spec.network)),{choices:[['false','不允许'],['true','允许公开联网']]});
-  const script = field(limits,'script','能力运行方式',String(Boolean(spec.skill?.script)),{choices:[['false','模型指令'],['true','断网脚本']]});
   const days = field(limits,'period_days','资料周期',spec.period_days || 7,{choices:[[1,'一天'],[7,'七天']]});
   const limit = field(limits,'limit','资料数量',spec.limit || 5,{type:'number',min:1,max:20});
   const wait = field(limits,'wait_seconds','资料等待时间（秒）',spec.wait_seconds || 0,{type:'number',min:0,max:3600});
@@ -3058,8 +3076,7 @@ async function scheduleSettings(plan=null) {
     for (const [value,label] of items) input.add(new Option(label,value));
     input.value = selected || '';
   }
-  populate(skill,options.skills.map(s=>[s.alias,s.alias]),spec.skill?.alias);
-  populate(source,options.sources.map(s=>[s.key,s.label]),spec.report_source);
+  populate(source,options.sources.map(s=>[s.key,s.label]),spec.source_auto ? '' : spec.report_source);
   populate(model,options.models.map(m=>[m,m]),spec.model?.alias);
   function visible(input, show) {
     const row = input.closest('.schedule-setting-field');
@@ -3070,26 +3087,30 @@ async function scheduleSettings(plan=null) {
     const fixed = method.value === 'fixed', once = method.value === 'once', online = method.value === 'online';
     const weekly = fixed && period.value === 'weekly';
     visible(period,fixed || online); visible(single,once); visible(form.elements.repeat_seconds,method.value === 'interval');
-    visible(weekday,weekly); visible(clock,fixed); visible(start,method.value === 'interval'); visible(date,once);
+    visible(weekday,weekly); visible(hour,!online); visible(date,once);
     visible(timezone,!online); visible(form.elements.window,!online);
     if (online) { period.value = 'daily'; period.disabled = true; }
     const task = kind.value === 'task';
-    const scripted = task && !!skill.value && script.value === 'true';
-    abilities.hidden = !task;
-    visible(script,task && !!skill.value); visible(source,task && !scripted);
+    const scripted = task && spec.skill?.script && text.value.trim() === spec.text;
+    visible(source,task && !scripted);
     for (const input of [model,calls,tools,network]) visible(input,task && !scripted);
-    const entry = task && !scripted && options.sources.find(s=>s.key === source.value);
+    const entry = task && !scripted && options.sources.find(s=>s.key === (source.value || (spec.source_auto && spec.report_source)));
     for (const input of [days,limit,wait]) visible(input,!!entry);
     const rule = online ? {} : {schedule_mode:fixed ? period.value : method.value, timezone:timezone.value.trim()};
-    if (fixed) rule.schedule_time = clock.value;
+    const time = `${hour.value}:${minute.value}`;
+    if (fixed) rule.schedule_time = time;
     if (weekly) rule.schedule_weekday = weekday.value === '' ? null : Number(weekday.value);
-    if (once || method.value === 'interval') rule.start_at = once ? date.value : start.value;
-    if (method.value === 'interval') rule.repeat_seconds = interval();
+    if (once) rule.start_at = `${date.value}T${time}`;
+    if (method.value === 'interval') {
+      rule.repeat_seconds = interval();
+      const base = originalMode === 'interval' && anchor ? anchor.slice(0,10) : today(timezone.value.trim() || zone);
+      rule.start_at = `${base}T${time}`;
+    }
     const fields = {title:title.value.trim(), text:text.value.trim(), kind:kind.value,
       window:online ? 86400 : windowSeconds(), time_limit:timeLimit(), expires:expires.value,
       model_calls:Number(calls.value), tool_calls:task && !scripted ? Number(tools.value) : 0,
       network:task && !scripted && network.value === 'true', model_alias:task && !scripted ? model.value : '',
-      skill:task ? skill.value : '', script:scripted, report_source:entry?.key || null};
+      report_source:task && !scripted ? source.value || null : null};
     if (entry) Object.assign(fields,{period_days:Number(days.value),limit:Number(limit.value),wait_seconds:Number(wait.value)});
     return {rule,fields,entry};
   }
@@ -3119,8 +3140,7 @@ async function scheduleSettings(plan=null) {
     if (fields.window < 60 || fields.window > 604800) message = '补跑窗口应为 1 分钟至 7 天';
     if (fields.time_limit < 30 || fields.time_limit > 3600) message = '执行时长应为 30 秒至 1 小时';
     if (fields.network && !fields.tool_calls) message = '联网任务至少需要 1 次工具调用额度';
-    if (entry && entry.network !== fields.network) message = '请在高级设置中核对资料来源所需的联网权限';
-    if (entry?.collector && !fields.skill) message = '该来源需要选择采集能力，或清除资料来源';
+    if (entry && fields.report_source && entry.network !== fields.network) message = '请在高级设置中核对资料来源所需的联网权限';
     if (entry && fields.wait_seconds >= fields.window) message = '资料等待时间须短于补跑窗口';
     if (rule.repeat_seconds != null && (rule.repeat_seconds < 60 || rule.repeat_seconds > 31*86400)) message = '间隔应为 1 分钟至 31 天';
     const signature = JSON.stringify(rule);
@@ -3128,7 +3148,7 @@ async function scheduleSettings(plan=null) {
       lastRule = signature; next = null; clearTimeout(timer);
       const version = ++sequence;
       pending = false;
-      if (method.value === 'online') next = plan.due;
+      if (method.value === 'online' || (plan?.due && signature === JSON.stringify(initial.rule) && plan.due*1000 > Date.now())) next = plan.due;
       else if ([...rules.querySelectorAll('input,select')].every(i=>i.disabled || (i.validity.valid && i.value.trim()))) {
         pending = true;
         timer = setTimeout(async () => {
@@ -3144,7 +3164,14 @@ async function scheduleSettings(plan=null) {
       }
     }
     if (next && Date.parse(fields.expires) <= next*1000) message = '请在高级设置中延长授权有效期，覆盖下一次执行。';
-    preview.textContent = next ? `${scheduleFrequency({spec:method.value === 'online' ? spec : rule})} · 下一次执行：${scheduleDate(next,rule.timezone || zone).replace('T',' ')} · ${rule.timezone || zone}` : pending ? '正在计算下一次执行…' : '请补全执行规则';
+    if (next) {
+      const tz = rule.timezone || zone;
+      const when = scheduleDate(next,tz).slice(0,16).replace('T',' ');
+      const rhythm = scheduleFrequency({spec:method.value === 'online' ? spec : rule});
+      preview.replaceChildren();
+      element(preview,'strong',`${rhythm} · ${tz === 'Asia/Shanghai' ? '北京时间' : tz}`);
+      element(preview,'span',`下一次执行：${when}`);
+    } else preview.textContent = pending ? '正在计算下一次执行…' : '请补全执行规则';
     error.textContent = message;
     save.disabled = saving || !!invalid || !next || !!message || (plan && !changed.length);
     return {rule,fields,entry};
@@ -3159,22 +3186,41 @@ async function scheduleSettings(plan=null) {
   });
   form.onsubmit = async event => {
     event.preventDefault();
-    const {rule,fields,entry} = validate();
+    const {rule,fields} = validate();
     if (save.disabled) return;
     saving = save.disabled = true;
     const submittedKey = creationKey;
     try {
-      const {skill:alias,script:useScript,model_alias,...payload} = fields;
+      const {model_alias,...payload} = fields;
       payload.expires = fields.expires === initial.fields.expires && spec.expires ? new Date(spec.expires*1000).toISOString() : new Date(fields.expires).toISOString();
       if (!plan || model_alias !== initial.fields.model_alias) payload.model_alias = model_alias || null;
-      const sameSkill = alias === spec.skill?.alias && useScript === spec.skill?.script;
-      payload.skill = !alias ? null : sameSkill ? spec.skill : await readSchedules(`/skill?alias=${encodeURIComponent(alias)}&script=${useScript}`);
-      payload.processor = entry?.collector ? (sameSkill && spec.sampling || await readSchedules(`/skill?alias=${encodeURIComponent(alias)}&script=true`)) : null;
       const confirm = [];
-      if (payload.skill && !sameSkill) confirm.push(`绑定能力 ${alias} · ${payload.skill.version}${useScript ? '（断网脚本）':''}`);
-      if (spec.skill && !sameSkill) confirm.push('解除原能力并清除该计划的脚本状态');
-      if (payload.processor && !spec.sampling) confirm.push('启用断网采集脚本');
-      if (payload.network && !spec.network) confirm.push('允许公开联网');
+      const reselect = !plan || fields.kind !== spec.kind || fields.text !== spec.text || fields.report_source !== initial.fields.report_source;
+      if (!reselect) {
+        delete payload.report_source;
+      } else if (fields.kind === 'reminder') {
+        Object.assign(payload,{skill:null,processor:null,report_source:null,source_auto:false});
+      } else {
+        save.textContent = '正在确认执行方式…';
+        const {choice} = await writeSchedule('/suggestions',{text:fields.text,source:fields.report_source});
+        if (!page.isConnected || submittedKey !== creationKey) return;
+        payload.skill = choice?.skill || null;
+        payload.processor = choice?.processor || null;
+        payload.source_auto = !fields.report_source;
+        payload.report_source = fields.report_source || choice?.source || null;
+        const selected = options.sources.find(s=>s.key === payload.report_source);
+        if (selected?.collector && !payload.processor) throw Error('未找到可处理该来源的方式，请检查任务内容或改用自动选择。');
+        if (selected?.network && !payload.network) {
+          if (touched.has(network)) throw Error('此任务需要公开资料，与当前禁止联网的设置冲突。');
+          payload.network = true;
+          payload.tool_calls = Math.max(1,payload.tool_calls || 8);
+        }
+        if (choice && spec.skill?.version !== payload.skill.version) confirm.push(`按「${choice.title}」执行`);
+        if (payload.processor && !spec.sampling) confirm.push('允许采集所选资料并在断网沙箱中处理');
+      }
+      if (reselect && spec.skill && spec.skill.version !== payload.skill?.version) confirm.push('替换原执行方式并清除本任务的脚本状态');
+      if (weeklyEquivalent && JSON.stringify(rule) !== JSON.stringify(initial.rule) && rule.schedule_mode === 'weekly') confirm.push('将原来的每隔 7 天改为按固定星期和时间执行');
+      if (payload.network && !spec.network) confirm.push(`允许公开联网，每次最多调用 ${payload.tool_calls} 次工具`);
       if (plan && Date.parse(payload.expires) > spec.expires*1000) confirm.push('延长授权至 ' + fields.expires.replace('T',' '));
       if (plan && fields.kind !== spec.kind) confirm.push('改为' + kind.selectedOptions[0].text);
       if (plan) for (const k of ['window','time_limit','model_calls','tool_calls']) if (fields[k] > spec[k]) confirm.push(`${labels[k]}：${spec[k]} → ${fields[k]}`);
@@ -3185,7 +3231,7 @@ async function scheduleSettings(plan=null) {
       await writeSchedule(plan ? '/' + plan.id : '',{...payload,confirmed:true},plan ? 'PATCH' : 'POST');
       if (page.isConnected) openSchedulePage();
     } catch (e) { error.textContent = e.message || '未能保存，请重试。'; }
-    finally { form.inert = false; saving = false; save.disabled = false; }
+    finally { form.inert = false; saving = false; save.textContent = plan ? '保存设置' : '创建任务'; save.disabled = false; }
   };
   validate();
 }
