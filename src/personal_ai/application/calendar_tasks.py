@@ -176,13 +176,24 @@ class CalendarTasks:
     def control(self, plan_id, action):
         target = {'pause': 'paused', 'resume': 'active', 'cancel': 'cancelled'}[action]
         with self.store.session() as db:
-            row = db.execute('UPDATE calendar_plans SET state=? WHERE id=? AND state!=\'cancelled\' RETURNING *',
-                             (target, plan_id)).fetchone()
+            row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (plan_id,)).fetchone()
             if row is None:
                 raise StateConflict('找不到可管理的定时任务')
+            # 控制操作需要幂等：重复取消、重复暂停或重复恢复都返回当前状态，
+            # 避免网络重试让用户看到“找不到任务”或重复写入副作用。
+            if row['state'] == target:
+                if target == 'cancelled':
+                    db.execute("UPDATE calendar_runs SET status='cancelled', reason='plan_cancelled', delivery='not_delivered' "
+                               "WHERE plan_id=? AND status='pending'", (plan_id,))
+                return self._plan(row)
+            if row['state'] == 'cancelled':
+                raise StateConflict('这个定时任务已经取消，不能恢复；请重新创建计划')
             if target == 'active' and json.loads(row['spec'])['expires'] <= datetime.now(timezone.utc).timestamp():
                 raise StateConflict('计划授权已过期，请重新确认并创建新计划')
+            row = db.execute('UPDATE calendar_plans SET state=? WHERE id=? RETURNING *',
+                             (target, plan_id)).fetchone()
             if target == 'cancelled':
+                # 取消未来轮次，保留已经完成或正在执行的历史/运行记录。
                 db.execute('DELETE FROM calendar_state WHERE plan_id=?', (plan_id,))
                 db.execute("UPDATE calendar_runs SET status='cancelled', reason='plan_cancelled', delivery='not_delivered' "
                            "WHERE plan_id=? AND status='pending'", (plan_id,))

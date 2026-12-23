@@ -5750,6 +5750,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except StateConflict as error:
                 raise HTTPException(409, f'消息已保存。主会话回复失败：{error}') from error
             except WorkerError as error:
+                logger.warning('main conversation model call failed: reason=%s entry=%s session_id=%s proactive=%s',
+                               error.reason, request.entry, session_id, is_proactive, exc_info=True)
                 status, detail = {
                     'provider_authentication': (502, '模型供应商鉴权失败（HTTP 401），请检查当前模型凭据'),
                     'timeout': (504, '超过本地模型调用时限'),
@@ -5761,7 +5763,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'provider_http_503': (503, '模型供应商暂不可用（HTTP 503）'),
                     'model_budget': (503, '模型请求额度上限已达到'),
                     'output_limit': (502, '达到模型输出上限'),
-                }.get(error.reason, (502, '模型调用失败'))
+                }.get(error.reason, (502, f'模型调用失败（{error.reason}）'))
                 raise HTTPException(status, f'消息已保存。主会话回复失败，{detail}。') from error
             if (plan := hints.get('work_preview')) and plan['candidates']:
                 channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
