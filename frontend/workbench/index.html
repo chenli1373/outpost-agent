@@ -88,15 +88,16 @@
     .project { margin-top: 20px; }
     .project-row { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 10px; color: var(--muted); }
     .project-row:hover { background: var(--surface-soft); color: var(--text); }
-    .project-row { position: relative; cursor: pointer; }
-    .session-more { position:absolute; right:5px; top:50%; transform:translateY(-50%); width:26px; height:26px; padding:0; border-radius:7px; background:transparent; color:var(--muted); opacity:0; font-size:15px; line-height:1; letter-spacing:1px; }
-    .project-row:hover .session-more, .project-row:focus-within .session-more, .session-more:focus-visible { opacity:1; }
-    .session-more:hover { background:var(--surface-solid); color:var(--text); }
-    .session-actions-menu { display:none; position:absolute; z-index:30; top:calc(100% - 3px); right:6px; min-width:112px; padding:5px; border:1px solid var(--line); border-radius:9px; background:var(--surface-solid); box-shadow:var(--shadow); }
-    .session-actions-menu[open] { display:grid; gap:2px; }
-    .session-action { width:100%; min-height:30px; padding:0 9px; border-radius:6px; background:transparent; color:var(--text); text-align:left; font-size:12px; }
-    .session-action:hover { background:var(--surface-soft); }
-    .session-action.delete:hover { background:var(--red-soft); color:var(--red); }
+    .project-row { position: relative; cursor: pointer; padding-right: 38px; }
+    .session-more { position:absolute; right:5px; top:5px; width:30px; height:30px; padding:0; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--muted); opacity:0; font-size:16px; font-weight:700; line-height:1; letter-spacing:1px; }
+    .project-row:hover .session-more, .project-row:focus-within .session-more, .session-more:focus-visible { opacity:1; background:var(--surface-solid); border-color:var(--line); color:var(--text); }
+    .session-more:hover { background:var(--selected); border-color:color-mix(in srgb, var(--blue) 45%, var(--line)); color:var(--text); }
+    .session-actions-menu { display:none; width:100%; min-width:0; margin-top:6px; padding:6px 0 0; border:0; border-top:1px solid var(--line); background:transparent; }
+    .session-actions-menu[open] { display:flex; gap:4px; }
+    .session-action { flex:1 1 0; min-width:0; min-height:30px; padding:0 7px; border-radius:7px; background:var(--surface-solid); border:1px solid var(--line); color:var(--text); text-align:center; font-size:12px; white-space:nowrap; }
+    .session-action:hover, .session-action:focus-visible { background:var(--selected); border-color:color-mix(in srgb, var(--blue) 45%, var(--line)); }
+    .session-action.delete { color:var(--red); }
+    .session-action.delete:hover, .session-action.delete:focus-visible { background:var(--red-soft); border-color:color-mix(in srgb, var(--red) 55%, var(--line)); }
     .project-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
     .prototype-switcher { display: flex; gap: 6px; padding: 10px; margin: 12px 0 5px; background: var(--surface-soft); border-radius: 12px; }
     .prototype-switcher button { flex: 1; padding: 6px 4px; background: transparent; color: var(--muted); border-radius: 8px; font-size: 12px; }
@@ -795,8 +796,9 @@
     [data-desktop=true] .session-history .session-group { min-height: 0; }
     [data-desktop=true] .session-history .session-group + .session-group { margin-top: 6px; }
     [data-desktop=true] .session-history .session-group-label { position: sticky; top: 0; z-index: 1; margin: 0; padding: 2px 8px 3px; background: var(--surface-solid); font-size:10px; line-height:1.2; }
-    [data-desktop=true] .session-history .project-row { min-height:34px; padding:5px 36px 5px 8px; border-radius:7px; }
-    [data-desktop=true] .session-history .session-more { right:4px; }
+    [data-desktop=true] .session-history .project-row { min-height:34px; padding:5px 38px 5px 8px; border-radius:7px; }
+    [data-desktop=true] .session-history .session-more { right:4px; top:4px; }
+    [data-desktop=true] .session-history .session-actions-menu { margin-top:5px; }
     [data-desktop=true] .session-history .project-row-title { gap:5px; line-height:1.25; }
     [data-desktop=true] .session-history .project-row-title strong { font-size:11px; font-weight:520; }
     [data-desktop=true] .session-history .project-row-title time { font-size:9px; }

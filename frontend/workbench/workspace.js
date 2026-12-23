@@ -400,7 +400,10 @@ function sessionStatus(session, active=false) {
 }
 function closeSessionMenus(except=null) {
   document.querySelectorAll('.session-actions-menu[open]').forEach(menu => {
-    if (menu !== except) menu.removeAttribute('open');
+    if (menu !== except) {
+      menu.removeAttribute('open');
+      menu.parentElement?.querySelector('.session-more')?.setAttribute('aria-expanded', 'false');
+    }
   });
 }
 function sessionAction(session, kind, isProactive=false) {
@@ -479,6 +482,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
   const more = element(item, 'button', '···', 'session-more');
   more.type = 'button';
   more.setAttribute('aria-label', `打开${label}的会话操作`);
+  more.setAttribute('aria-expanded', 'false');
   more.title = '会话操作';
   const menu = element(item, 'div', '', 'session-actions-menu');
   menu.setAttribute('role', 'menu');
@@ -486,6 +490,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
     event.stopPropagation();
     const open = menu.hasAttribute('open');
     closeSessionMenus();
+    more.setAttribute('aria-expanded', String(!open));
     if (!open) { menu.setAttribute('open', ''); menu.querySelector('button')?.focus(); }
   };
   for (const [kind, text] of [['rename','重命名'], ['archive','归档'], ['delete','删除']]) {
@@ -1956,6 +1961,11 @@ document.addEventListener('click', event => {
 document.onkeydown = event=>{
   if (event.isComposing || event.keyCode===229) return;
   const key = event.key;
+  if (key === 'Escape' && document.querySelector('.session-actions-menu[open]')) {
+    closeSessionMenus();
+    event.preventDefault();
+    return;
+  }
   if (dialog.open) {
     if (key==='Escape') {event.preventDefault();$('#close').click()}
     else if (key==='Tab') {
