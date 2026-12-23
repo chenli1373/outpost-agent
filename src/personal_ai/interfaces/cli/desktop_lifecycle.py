@@ -31,48 +31,72 @@ def _stop(pid, description, timeout=5):
     print(f'{description}未能正常退出，已强制清理。', file=os.sys.stderr)
 
 
+def _matching_processes(root, state):
+    root = str(Path(root).resolve())
+    state = str(Path(state).resolve())
+    launchers, windows = [], []
+    for entry in Path('/proc').glob('[0-9]*'):
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        command = _cmdline(pid)
+        if 'linux_window.py' in command and state in command:
+            windows.append(pid)
+        if (('dev_launcher.py' in command or 'product_launcher.py' in command)
+                and root in command and '--desktop' in command):
+            launchers.append(pid)
+    return launchers, windows
+
+
 def cleanup_previous_window(state, root):
-    """Stop only the previous window recorded for this exact checkout/state."""
-    record_path = Path(state) / 'desktop-window.json'
+    """Stop only the previous desktop instance for this exact checkout/state.
+
+    The process scan is a fallback for instances created before the lifecycle
+    record existed; it still requires the exact state path and launcher/source
+    path, so unrelated Outpost or GTK processes are not touched.
+    """
+    state = Path(state).resolve()
+    root = Path(root).resolve()
+    record_path = state / 'desktop-window.json'
     try:
         record = json.loads(record_path.read_text(encoding='utf-8'))
     except (FileNotFoundError, OSError, ValueError, TypeError):
-        return False
+        record = {}
     try:
-        recorded_root = Path(record.get('root', '')).resolve()
-        recorded_state = Path(record.get('state', '')).resolve()
+        if (Path(record.get('root', '')).resolve() != root
+                or Path(record.get('state', '')).resolve() != state):
+            record = {}
     except (OSError, TypeError, ValueError):
-        record_path.unlink(missing_ok=True)
-        return False
-    state = Path(state).resolve()
-    root = Path(root).resolve()
-    if recorded_root != root or recorded_state != state:
-        return False
+        record = {}
+
+    launchers, windows = _matching_processes(root, state)
+    for value in (record.get('launcher_pid'),):
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid not in launchers:
+            launchers.append(pid)
+    for value in (record.get('window_pid'),):
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid not in windows:
+            windows.append(pid)
 
     cleaned = False
-    launcher_pid = record.get('launcher_pid')
-    try:
-        launcher_pid = int(launcher_pid)
-    except (TypeError, ValueError):
-        launcher_pid = None
-    if launcher_pid and launcher_pid != os.getpid():
-        command = _cmdline(launcher_pid)
-        if (('dev_launcher.py' in command or 'product_launcher.py' in command)
-                and str(root) in command):
-            _stop(launcher_pid, '旧 Outpost 启动器')
+    for pid in launchers:
+        if pid != os.getpid():
+            _stop(pid, '旧 Outpost 启动器')
             cleaned = True
-
-    window_pid = record.get('window_pid')
-    try:
-        window_pid = int(window_pid)
-    except (TypeError, ValueError):
-        window_pid = None
-    if window_pid and window_pid != os.getpid():
-        command = _cmdline(window_pid)
-        if 'linux_window.py' in command and str(state) in command:
-            _stop(window_pid, '旧 Outpost 桌面窗口')
+    for pid in windows:
+        if pid != os.getpid():
+            _stop(pid, '旧 Outpost 桌面窗口')
             cleaned = True
-
     record_path.unlink(missing_ok=True)
     return cleaned
 
