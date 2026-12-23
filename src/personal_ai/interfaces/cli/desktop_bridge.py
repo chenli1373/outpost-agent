@@ -56,6 +56,15 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return '已保存到本机'
         return row['channel_text'] + ' · ' + row['status_text']
 
+    def schedules(path='/schedules'):
+        parsed = urlsplit(path)
+        if parsed.path == '/schedules':
+            return call('/runtime/schedules')
+        match = re.fullmatch(r'/schedules/([1-9][0-9]*)', parsed.path)
+        if match:
+            return call(f'/runtime/schedules/{match.group(1)}')
+        raise ValueError('invalid schedule path')
+
     def activity(path):
         tasks = call('/runtime/tasks')
         if path == '/activity':
@@ -581,6 +590,14 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
+            elif self.path == '/schedules' or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
+                try:
+                    result = schedules(self.path)
+                    self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    self.reply(json.dumps({'error': '定时任务暂时无法读取'}, ensure_ascii=False).encode(), status=502)
             elif self.path == '/navigation-summary':
                 try:
                     self.reply(json.dumps(call('/navigation-summary')).encode())
@@ -602,10 +619,28 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
-            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match)
+            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|run)', urlsplit(self.path).path)
+            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if schedule_action:
+                plan_id, action = schedule_action.groups()
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(size)) if size else {}
+                    if not isinstance(payload, dict):
+                        return self.send_error(400)
+                    if action == 'run':
+                        upstream = f'/runtime/schedules/{plan_id}/run'
+                    else:
+                        upstream = f'/runtime/schedules/{plan_id}/{action}'
+                    result = call(upstream, 'POST', payload)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '定时任务操作暂时无法确认'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/workspace-action':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
