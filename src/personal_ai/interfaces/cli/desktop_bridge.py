@@ -102,7 +102,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
 
     def schedules(path='/schedules'):
         parsed = urlsplit(path)
-        if parsed.path == '/schedules/options':
+        if parsed.path in {'/schedules/options', '/schedules/history'}:
             return call('/runtime' + path)
         if parsed.path == '/schedules':
             return call('/runtime/schedules')
@@ -690,7 +690,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
-            elif urlsplit(self.path).path in {'/schedules', '/schedules/options'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
+            elif urlsplit(self.path).path in {'/schedules', '/schedules/options', '/schedules/history'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
                 try:
                     result = schedules(self.path)
                     payload = {'schedules': result} if self.path == '/schedules' and isinstance(result, list) else result
@@ -759,7 +759,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             schedule_create = self.path in {'/schedules', '/schedules/preview', '/schedules/suggestions'}
-            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run)', urlsplit(self.path).path)
+            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run|retry)', urlsplit(self.path).path)
             if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
@@ -1204,7 +1204,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             return self.send_error(400)
                         call('/main-conversation/session', 'PUT', change)
                         data = None
-                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []), 'entry': 'desktop',
+                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []), 'entry': 'desktop', 'client_controls': True,
                             **({'request_id': data['request_id']} if data.get('request_id') else {})}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
                 request_id = self.headers.get('X-Request-ID')
