@@ -2596,74 +2596,126 @@ async function pollActivity() {
     if (!busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
   }
 }
-function scheduleStatus(task) {
-  const status = task.status || '';
-  if (status === 'scheduled') return ['已启用', 'active'];
-  if (status === 'running') return ['执行中', 'running'];
-  if (status === 'paused') return ['已暂停', 'paused'];
-  if (status === 'failed' || status === 'interrupted') return ['最近失败', 'failed'];
-  if (status === 'awaiting_user' || task.needs_attention) return ['等待确认', 'waiting'];
-  if (status === 'completed' || status === 'succeeded') return ['已完成', 'completed'];
-  return [states[status] || '状态待核实', 'unknown'];
+async function readSchedules(path='') {
+  const response = await fetch('/schedules' + path, {headers:{'X-Preview':key}, cache:'no-store'});
+  if (!response.ok) throw Error();
+  return response.json();
 }
-function scheduleValue(task, keys, fallback) {
-  for (const key of keys) {
-    if (task?.[key]) return String(task[key]);
-  }
-  return fallback;
+function schedulePlanStatus(plan) {
+  if (plan.state === 'paused') return ['已暂停', 'paused'];
+  if (plan.state === 'cancelled') return ['已取消', 'unknown'];
+  const latest = plan.latest?.status;
+  if (latest === 'running') return ['执行中', 'running'];
+  if (latest === 'failed' || latest === 'missed') return [latest === 'missed' ? '错过执行' : '最近失败', 'failed'];
+  if (latest === 'pending') return ['等待执行', 'waiting'];
+  return ['已启用', 'active'];
 }
-function scheduleTaskRow(parent, task, action) {
+function scheduleFrequency(plan) {
+  const seconds = Number(plan.spec?.repeat_seconds || 0);
+  if (!seconds) return '一次性任务';
+  if (seconds % 604800 === 0) return `每 ${seconds / 604800} 周执行`;
+  if (seconds % 86400 === 0) return `每天执行`;
+  if (seconds % 3600 === 0) return `每 ${seconds / 3600} 小时执行`;
+  return '按当前安排执行';
+}
+function schedulePlanNext(plan) {
+  const latestDue = Number(plan.latest?.due || 0);
+  const firstDue = Number(plan.due || 0);
+  const repeat = Number(plan.spec?.repeat_seconds || 0);
+  const next = latestDue && repeat ? latestDue + repeat : firstDue;
+  return next ? `下次执行：${shortTime(next * 1000)}` : '执行时间待核实';
+}
+function schedulePlanRow(parent, plan, action) {
   const row = button(parent, '', action, 'schedule-row');
   const main = element(row, 'span', '', 'schedule-row-main');
-  element(main, 'strong', task.title || '未命名定时任务');
-  element(main, 'span', scheduleValue(task, ['schedule_label', 'schedule_text', 'frequency', 'repeat'], '按当前安排执行'), 'schedule-frequency');
+  element(main, 'strong', plan.spec?.title || plan.spec?.text || '未命名定时任务');
+  element(main, 'span', scheduleFrequency(plan), 'schedule-frequency');
   const meta = element(main, 'span', '', 'schedule-meta');
-  const next = scheduleValue(task, ['next_run_at', 'next_due_at', 'scheduled_due', 'due_at'], '执行时间待核实');
-  element(meta, 'span', `下次执行：${shortTime(next) === next ? next : shortTime(next)}`);
+  element(meta, 'span', schedulePlanNext(plan));
+  if (plan.latest?.status) element(meta, 'span', ` · 上次${states[plan.latest.status] || plan.latest.status}`);
   const status = element(row, 'span', '', 'schedule-row-status');
-  const [label, tone] = scheduleStatus(task);
+  const [label, tone] = schedulePlanStatus(plan);
   status.classList.add(tone);
   element(status, 'span', '', 'schedule-status-dot');
   element(status, 'span', label);
   return row;
 }
-function renderSchedulePage(list, tasks) {
-  const scheduled = tasks.filter(task => task.status === 'scheduled' || task.schedule_label || task.schedule_text || task.next_run_at || task.next_due_at);
+function renderSchedulePage(list, plans) {
+  const schedules = Array.isArray(plans) ? plans : [];
+  const enabled = schedules.filter(plan => plan.state === 'active').length;
   const summary = element(list, 'div', '', 'schedule-summary');
-  const enabled = scheduled.filter(task => ['scheduled', 'running'].includes(task.status)).length;
-  element(summary, 'span', scheduled.length ? `${scheduled.length} 个任务 · ${enabled} 个已启用` : '还没有定时任务');
+  element(summary, 'span', schedules.length ? `${schedules.length} 个任务 · ${enabled} 个已启用` : '还没有定时任务');
   const toolbar = element(list, 'div', '', 'schedule-toolbar');
   button(toolbar, '＋ 新建定时任务', () => {
-    editor.placeholder = '例如：每天早上九点整理昨天的工作记录';
+    editor.placeholder = '例如：每周一早上九点生成 AI 技术周报';
     $('#notice').textContent = '请在输入框描述要定时完成的事情，Outpost 会先核对时间和范围。';
     editor.focus();
   }, 'primary schedule-create');
   const tools = element(toolbar, 'span', '', 'schedule-tools');
   const refresh = button(tools, '刷新', () => show('定时任务'), 'quiet-button');
   refresh.setAttribute('aria-label', '刷新定时任务');
-  if (!scheduled.length) {
+  if (!schedules.length) {
     stateCard(list, '还没有定时任务', '可以让 Outpost 在指定时间自动完成重复性的工作。', '新建定时任务', () => {
-      editor.placeholder = '例如：每天早上九点整理昨天的工作记录';
+      editor.placeholder = '例如：每周一早上九点生成 AI 技术周报';
       $('#notice').textContent = '请在输入框描述要定时完成的事情，Outpost 会先核对时间和范围。';
       editor.focus();
     });
     return;
   }
-  const active = scheduled.filter(task => ['scheduled', 'running', 'awaiting_user', 'pending'].includes(task.status));
-  const paused = scheduled.filter(task => ['paused', 'failed', 'interrupted', 'completed', 'succeeded'].includes(task.status));
+  const active = schedules.filter(plan => ['active'].includes(plan.state));
+  const other = schedules.filter(plan => ['paused', 'cancelled'].includes(plan.state));
   if (active.length) {
     element(list, 'h3', '当前安排', 'schedule-group-title');
-    for (const task of active) scheduleTaskRow(list, task, () => detail(task));
+    for (const plan of active) schedulePlanRow(list, plan, () => scheduleDetail(plan));
   }
-  if (paused.length) {
+  if (other.length) {
     element(list, 'h3', '其他任务', 'schedule-group-title');
-    for (const task of paused) scheduleTaskRow(list, task, () => detail(task));
+    for (const plan of other) schedulePlanRow(list, plan, () => scheduleDetail(plan));
+  }
+}
+async function scheduleDetail(plan) {
+  const back = opened;
+  panel.replaceChildren();
+  const header = element(panel, 'header');
+  button(header, '‹ 返回列表', () => show(back));
+  button(header, '关闭', () => show(''));
+  const title = plan.spec?.title || plan.spec?.text || '定时任务';
+  element(panel, 'h3', title);
+  const status = element(panel, 'p', '正在读取执行记录…');
+  status.setAttribute('role', 'status');
+  const body = element(panel, 'section');
+  try {
+    const history = await readSchedules(`/${plan.id}`);
+    if (!body.isConnected) return;
+    status.textContent = schedulePlanStatus(plan)[0];
+    body.replaceChildren();
+    const summary = element(body, 'section', '', 'schedule-detail-summary');
+    element(summary, 'strong', scheduleFrequency(plan));
+    element(summary, 'p', schedulePlanNext(plan));
+    if (plan.spec?.text && plan.spec.text !== title) element(summary, 'p', plan.spec.text);
+    if (!history?.length) element(body, 'p', '暂时没有执行记录。');
+    for (const run of history || []) {
+      const row = element(body, 'section', '', 'schedule-history-row');
+      element(row, 'strong', shortTime((run.due || 0) * 1000));
+      element(row, 'span', states[run.status] || run.status || '状态待核实');
+      if (run.reason) element(row, 'small', run.reason);
+    }
+  } catch {
+    status.textContent = '暂时无法读取执行记录';
+    element(body, 'p', '定时计划仍然保留，可以稍后重新读取。');
   }
 }
 async function activity(name) {
   const list = element(panel,'section');
-  element(list,'p','正在核对记录…');
+  element(list,'p', name === '定时任务' ? '正在读取定时任务…' : '正在核对记录…');
   try {
+    if (name === '定时任务') {
+      const plans = await readSchedules();
+      if (!list.isConnected) return;
+      list.replaceChildren();
+      renderSchedulePage(list, plans);
+      return;
+    }
     const {tasks,pending,watches=[]} = await readActivity('');
     lastActivityTasks = tasks || [];
     if (!list.isConnected) return;
@@ -2706,10 +2758,6 @@ async function activity(name) {
         if (task) button(card,'查看任务',()=>detail(task));
       }
       if (pending.length) element(list,'p','提交时会再次核对工作状态和授权范围。');
-      return;
-    }
-    if (name==='定时任务') {
-      renderSchedulePage(list, tasks);
       return;
     }
     const rows = tasks.filter(task=>name!=='产物'||task.has_artifacts);
