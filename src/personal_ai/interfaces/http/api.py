@@ -4,6 +4,7 @@ import asyncio
 from copy import copy
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import fcntl
 from hashlib import sha256
 from itertools import count
@@ -749,6 +750,19 @@ class CalendarSkill(BaseModel):
     image: str | None = None
 
 
+class WorkspaceOperationRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+    operation_id: str = Field(min_length=8, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    request_id: str | None = Field(default=None, max_length=128)
+    action: Literal['save', 'create-file', 'create-folder', 'rename', 'delete', 'read']
+    path: str = Field(min_length=1, max_length=2048)
+    outcome: Literal['succeeded', 'rejected', 'failed'] = 'succeeded'
+    old_revision: str | None = Field(default=None, max_length=200)
+    new_revision: str | None = Field(default=None, max_length=200)
+    error_code: str | None = Field(default=None, max_length=80)
+    created_at: str | None = Field(default=None, max_length=80)
+
+
 class CalendarRequest(BaseModel):
     model_config = {'extra': 'forbid'}
     daily_available: bool = Field(default=False, strict=True)
@@ -764,6 +778,7 @@ class CalendarRequest(BaseModel):
     schedule_mode: Literal['interval', 'daily', 'weekly'] = 'interval'
     schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
     schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
+    timezone: str = Field(default='Asia/Shanghai', min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
     text: str = Field(default='', max_length=4000)
     due: datetime | None = None
     expires: datetime
@@ -785,6 +800,7 @@ class CalendarChange(BaseModel):
     schedule_mode: Literal['interval', 'daily', 'weekly'] | None = None
     schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
     schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
     text: str | None = Field(default=None, max_length=4000)
     repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
     window: int | None = Field(default=None, strict=True, ge=60, le=7 * 86400)
@@ -3284,6 +3300,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if due is not None and due.utcoffset() is None:
                 raise HTTPException(422, '新时间必须带时区')
             changes = request.model_dump(exclude={'confirmed', 'due'}, exclude_unset=True)
+            if request.timezone is not None:
+                try:
+                    ZoneInfo(request.timezone)
+                except (ZoneInfoNotFoundError, ValueError):
+                    raise HTTPException(422, '不支持的执行时区')
+            effective_mode = request.schedule_mode
+            if effective_mode in {'daily', 'weekly'} and due is not None:
+                raise HTTPException(422, '固定日历任务请修改执行时间和执行规则，不要直接修改下一次执行时间')
             if due is not None:
                 changes['due'] = due.timestamp()
             if not changes:
@@ -3332,6 +3356,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if existing is not None:
                 return existing
             now = datetime.now(timezone.utc).timestamp()
+            try:
+                ZoneInfo(request.timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                raise HTTPException(422, '不支持的执行时区')
             due, expiry = request.due, request.expires
             if expiry.utcoffset() is None or due is not None and due.utcoffset() is None:
                 raise HTTPException(422, '计划时间和授权截止时间均须带时区')
@@ -4020,6 +4048,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.get('/traces/{trace_id}')
         async def trace_detail(trace_id: str):
             return TraceStore(store).find(trace_id)
+
+        @app.post('/workspace-operations', status_code=201)
+        async def record_workspace_operation(request: WorkspaceOperationRequest):
+            # Direct desktop edits are not model turns, but they still enter the
+            # same trace store as auditable workspace operations.
+            request_id = request.request_id or f'workspace-{request.operation_id}'
+            trace_store = TraceStore(store)
+            trace_id = trace_store.get_or_start(request_id=request_id, entry='desktop_workspace')
+            status = 'completed' if request.outcome == 'succeeded' else 'failed'
+            operation_id = trace_store.operation(
+                trace_id, kind='workspace_operation', status=status,
+                receipt=json.dumps(request.model_dump(), ensure_ascii=False, sort_keys=True),
+                summary=f'工作区{request.action}：{request.path}',
+                error_category=request.error_code if status == 'failed' else None,
+                event_key=request.operation_id)
+            return {'trace_id': trace_id, 'operation_id': operation_id, 'request_id': request_id}
 
         @app.get('/bad-cases/observations')
         async def bad_case_observations(status: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):

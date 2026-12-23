@@ -14,10 +14,20 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .conversation_hardening import ExecutionAdmission
-SHANGHAI = ZoneInfo('Asia/Shanghai')
+DEFAULT_TIMEZONE = 'Asia/Shanghai'
+SHANGHAI = ZoneInfo(DEFAULT_TIMEZONE)
+
+def _valid_timezone(value):
+    value = str(value or DEFAULT_TIMEZONE).strip()
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise StateConflict(f'不支持的时区：{value}')
+    return value
+
 from .scheduled_reports import model_request, render_result, report_sources
 from ..skills.scheduled.catalog import SOURCES
 from ..skills.artifact_rules import checker
@@ -228,15 +238,17 @@ class CalendarTasks:
             spec = plan['spec']
             if spec['kind'] == 'weekly':
                 raise StateConflict('技术周报采用已确认的固定内容和时间')
-            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'schedule_mode', 'schedule_time', 'schedule_weekday', 'window', 'time_limit', 'model_calls', 'tool_calls'}
+            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone', 'window', 'time_limit', 'model_calls', 'tool_calls'}
             if unknown:
                 raise StateConflict('包含不可修改的定时任务参数')
             due = changes.get('due')
+            if 'timezone' in changes:
+                changes['timezone'] = _valid_timezone(changes['timezone'])
             if due is not None and spec.get('daily_available'):
                 raise StateConflict('每日首次在线计划没有固定时刻，请新建定时计划。')
             if due is not None and not now < due < spec['expires']:
                 raise StateConflict('新时间必须晚于现在并在原授权期内')
-            repeat = changes.get('repeat_seconds')
+            repeat = changes['repeat_seconds'] if 'repeat_seconds' in changes else spec.get('repeat_seconds')
             if repeat is not None and spec.get('daily_available'):
                 raise StateConflict('每日首次在线计划不能修改重复周期，请新建定时计划。')
             old_repeat = spec.get('repeat_seconds')
@@ -259,6 +271,8 @@ class CalendarTasks:
                     raise StateConflict('已绑定能力的任务名称不能修改，请新建计划。')
                 spec.update(title=title)
             mode = changes.get('schedule_mode', spec.get('schedule_mode', 'interval'))
+            if mode not in {'interval', 'daily', 'weekly'}:
+                raise StateConflict('不支持的执行方式')
             clock = changes.get('schedule_time', spec.get('schedule_time'))
             weekday = changes.get('schedule_weekday', spec.get('schedule_weekday'))
             if mode == 'interval' and ('schedule_mode' in changes or 'schedule_time' in changes or 'schedule_weekday' in changes) and not repeat:
@@ -269,7 +283,7 @@ class CalendarTasks:
                 raise StateConflict('每周执行必须选择星期几')
             if mode == 'daily' and weekday is not None:
                 raise StateConflict('每天执行不需要设置星期几')
-            for field in ('schedule_mode', 'schedule_time', 'schedule_weekday'):
+            for field in ('schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone'):
                 if field in changes:
                     spec[field] = changes[field]
             text = changes.get('text')
@@ -291,6 +305,14 @@ class CalendarTasks:
                 raise StateConflict('联网任务必须保留至少 1 次工具调用额度')
             if spec.get('repeat_seconds') and spec['window'] > 7 * 86400:
                 raise StateConflict('补跑窗口不能超过 7 天')
+            previous_mode = plan['spec'].get('schedule_mode', 'interval')
+            calendar_changed = any(field in changes for field in ('schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone'))
+            if calendar_changed and mode in {'daily', 'weekly'} and due is None:
+                due = self._calendar_next(spec, now)
+                if due is None or due >= spec['expires']:
+                    raise StateConflict('新的执行规则在授权有效期内没有下一次执行时间')
+            elif calendar_changed and mode == 'interval' and previous_mode != 'interval' and due is None and repeat:
+                due = now + repeat
             row = db.execute('UPDATE calendar_plans SET due=?, spec=? WHERE id=? RETURNING *',
                              (due if due is not None else plan['due'], json.dumps(spec, ensure_ascii=False, sort_keys=True),
                               plan_id)).fetchone()
@@ -330,7 +352,7 @@ class CalendarTasks:
             return after + repeat if repeat else None
         clock = spec.get('schedule_time') or '09:00'
         hour, minute = (int(part) for part in clock.split(':', 1))
-        zone = ZoneInfo(spec.get('timezone') or 'Asia/Shanghai')
+        zone = ZoneInfo(spec.get('timezone') or DEFAULT_TIMEZONE)
         current = datetime.fromtimestamp(after, zone)
         candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if candidate.timestamp() <= after:

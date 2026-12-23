@@ -8,6 +8,8 @@ import tempfile
 from datetime import datetime, timezone
 import re
 from secrets import token_urlsafe, compare_digest
+from hashlib import sha256
+from uuid import uuid4
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.parse import parse_qs, quote, urlsplit
 import mimetypes
@@ -21,6 +23,39 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     key = token_urlsafe(32)
     runtime = f'http://127.0.0.1:{port}'
     lock = Lock()
+
+    class WorkspaceConflict(Exception):
+        pass
+
+    def error_payload(code, message, *, retryable=False, state='known', request_id=None):
+        return {'error': message, 'error_code': code, 'retryable': bool(retryable),
+                'state': state, **({'request_id': request_id} if request_id else {})}
+
+    def workspace_revision(path):
+        raw = path.read_bytes()
+        return 'sha256:' + sha256(raw).hexdigest()
+
+    def record_workspace_operation(action, path, *, outcome='succeeded', old_revision=None, new_revision=None, error_code=None, request_id=None):
+        operation_id = uuid4().hex
+        record = {'operation_id': operation_id, 'request_id': request_id, 'action': action,
+                  'path': path, 'outcome': outcome, 'old_revision': old_revision,
+                  'new_revision': new_revision, 'error_code': error_code,
+                  'created_at': datetime.now(timezone.utc).isoformat()}
+        try:
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (state / 'workspace-operations.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        except OSError:
+            pass
+        # Keep a local fallback audit record, but also attach direct desktop
+        # edits to the Runtime TraceStore when the Runtime is available.
+        try:
+            trace = call('/workspace-operations', 'POST', record)
+            record['trace_id'] = trace.get('trace_id')
+            record['trace_operation_id'] = trace.get('operation_id')
+        except Exception:
+            pass
+        return operation_id
     configured_roots = {name: Path(value).expanduser().resolve(strict=False)
                         for name, value in (workspace_roots or {}).items() if value}
     # Initialize only explicitly exposed data roots, matching the workspace
@@ -294,18 +329,25 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         if mime_type == 'application/pdf' or path.suffix.casefold() == '.pdf':
             return {'name': path.name, 'path': virtual, 'mime_type': 'application/pdf',
                     'preview_type': 'pdf', 'content_base64': base64.b64encode(raw).decode('ascii'),
-                    'editable': False}
+                    'editable': False, 'revision': 'sha256:' + sha256(raw).hexdigest(),
+                    'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(), 'size': len(raw)}
         if mime_type.startswith('image/'):
             return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
                     'preview_type': 'image', 'content_base64': base64.b64encode(raw).decode('ascii'),
-                    'editable': False}
+                    'editable': False, 'revision': 'sha256:' + sha256(raw).hexdigest(),
+                    'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()}
         try:
             content = raw.decode('utf-8')
         except UnicodeDecodeError:
             return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
-                    'preview_type': 'binary', 'size': len(raw), 'editable': False}
+                    'preview_type': 'binary', 'size': len(raw), 'editable': False,
+                    'revision': 'sha256:' + sha256(raw).hexdigest(),
+                    'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()}
         return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
-                'preview_type': 'text', 'content': content, 'editable': True}
+                'preview_type': 'text', 'content': content, 'editable': True,
+                'revision': 'sha256:' + sha256(raw).hexdigest(),
+                'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+                'size': len(raw)}
 
     def workspace_action(payload):
         if not isinstance(payload, dict):
@@ -317,11 +359,21 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             content = payload.get('content')
             if not isinstance(content, str) or len(content.encode('utf-8')) > 16 * 1024 * 1024:
                 raise ValueError('invalid file content')
+            expected_revision = payload.get('revision')
+            old_revision = workspace_revision(path)
+            if expected_revision and expected_revision != old_revision:
+                record_workspace_operation(action, '/'.join(parts), outcome='rejected', old_revision=old_revision,
+                                           error_code='revision_conflict', request_id=payload.get('_request_id'))
+                raise WorkspaceConflict('文件已被其他窗口修改，请重新读取后再保存')
             try:
                 path.write_text(content, encoding='utf-8', newline='')
             except OSError as error:
                 raise ValueError('文件保存失败') from error
-            return {'ok': True, 'action': action, 'path': '/'.join(parts), 'name': path.name}
+            new_revision = workspace_revision(path)
+            operation_id = record_workspace_operation(action, '/'.join(parts), old_revision=old_revision,
+                                                      new_revision=new_revision, request_id=payload.get('_request_id'))
+            return {'ok': True, 'action': action, 'path': '/'.join(parts), 'name': path.name,
+                    'revision': new_revision, 'operation_id': operation_id}
 
         parts = _workspace_parts(raw_path)
         if action in {'create-folder', 'create-file'}:
@@ -340,7 +392,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 target.mkdir()
             else:
                 target.write_text('', encoding='utf-8')
-            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
+            operation_id = record_workspace_operation(action, _workspace_virtual(target), request_id=payload.get('_request_id'))
+            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name, 'operation_id': operation_id}
 
         path, parts = _workspace_path(raw_path)
         exposed_roots = {root.resolve(strict=False) for root in configured_roots.values()
@@ -356,7 +409,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if target.parent != path.parent or target.exists():
                 raise ValueError('目标已存在或路径无效')
             path.rename(target)
-            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
+            operation_id = record_workspace_operation(action, _workspace_virtual(target), request_id=payload.get('_request_id'))
+            return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name, 'operation_id': operation_id}
         if action == 'delete':
             if not path.exists() or path in exposed_roots or path == agents_path:
                 raise ValueError('invalid delete')
@@ -366,7 +420,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 path.rmdir()
             else:
                 path.unlink()
-            return {'ok': True, 'action': action, 'path': '/'.join(parts)}
+            operation_id = record_workspace_operation(action, '/'.join(parts), request_id=payload.get('_request_id'))
+            return {'ok': True, 'action': action, 'path': '/'.join(parts), 'operation_id': operation_id}
         raise ValueError('unknown workspace action')
 
     def environment_scope(task_id, relative=''):
@@ -639,9 +694,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     payload = {'schedules': result} if self.path == '/schedules' and isinstance(result, list) else result
                     self.reply(json.dumps(payload, ensure_ascii=False).encode())
                 except HTTPError as error:
-                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
-                    self.reply(json.dumps({'error': '定时任务暂时无法读取'}, ensure_ascii=False).encode(), status=502)
+                    self.reply(json.dumps(error_payload('upstream_unavailable', '定时任务暂时无法读取', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             elif self.path == '/navigation-summary':
                 try:
                     self.reply(json.dumps(call('/navigation-summary')).encode())
@@ -651,18 +706,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 try:
                     self.reply(json.dumps(call(f'/traces/{trace_match.group(1)}'), ensure_ascii=False).encode())
                 except HTTPError as error:
-                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
-                    self.reply(json.dumps({'error':'本轮过程暂时无法读取'}, ensure_ascii=False).encode(), status=502)
+                    self.reply(json.dumps(error_payload('upstream_unavailable', '本轮过程暂时无法读取', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             elif (trace_request_match := re.fullmatch(r'/trace-request/([A-Za-z0-9._:%-]+)', self.path)):
                 try:
                     request_id = trace_request_match.group(1)
                     result = call('/traces?request_id=' + quote(request_id, safe=''))
                     self.reply(json.dumps(result, ensure_ascii=False).encode())
                 except HTTPError as error:
-                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
-                    self.reply(json.dumps({'error':'本轮过程暂时无法读取'}, ensure_ascii=False).encode(), status=502)
+                    self.reply(json.dumps(error_payload('upstream_unavailable', '本轮过程暂时无法读取', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
@@ -686,7 +741,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 result = call(f'/runtime/schedules/{match.group(1)}', 'PATCH', payload)
                 return self.reply(json.dumps(result, ensure_ascii=False).encode())
             except HTTPError as error:
-                return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
             except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                 return self.reply(json.dumps({'error':'定时任务更新失败'}, ensure_ascii=False).encode(), status=502)
 
@@ -718,7 +773,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call('/runtime/schedules', 'POST', payload)
                     return self.reply(json.dumps(result, ensure_ascii=False).encode())
                 except HTTPError as error:
-                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error': '定时任务创建失败'}, ensure_ascii=False).encode(), status=502)
             if schedule_action:
@@ -735,9 +790,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call(upstream, 'POST', payload)
                     return self.reply(json.dumps(result, ensure_ascii=False).encode())
                 except HTTPError as error:
-                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-                    return self.reply(json.dumps({'error': '定时任务操作暂时无法确认'}, ensure_ascii=False).encode(), status=502)
+                    return self.reply(json.dumps(error_payload('upstream_unavailable', '定时任务操作暂时无法确认', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             if self.path == '/conversation-fork':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -745,7 +800,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call('/main-conversation/fork', 'POST', payload if isinstance(payload, dict) else {})
                     return self.reply(json.dumps(result, ensure_ascii=False).encode(), status=201)
                 except HTTPError as error:
-                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error': '会话分支创建失败'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/chat/stop':
@@ -755,7 +810,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call('/main-conversation/interrupt', 'POST', payload if isinstance(payload, dict) else {})
                     return self.reply(json.dumps(result, ensure_ascii=False).encode(), status=202)
                 except HTTPError as error:
-                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error': '中断请求暂时无法确认'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/workspace-action':
@@ -764,10 +819,17 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     if not 0 < size <= 16 * 1024 * 1024:
                         return self.send_error(413)
                     payload = json.loads(self.rfile.read(size))
+                    if isinstance(payload, dict): payload['_request_id'] = self.headers.get('X-Request-ID')
                     result = workspace_action(payload)
                     return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except WorkspaceConflict as error:
+                    return self.reply(json.dumps({'ok': False, **error_payload('revision_conflict', str(error), retryable=False)}, ensure_ascii=False).encode(), status=409)
+                except FileNotFoundError as error:
+                    return self.reply(json.dumps({'ok': False, **error_payload('not_found', str(error) or '工作区文件不存在')}, ensure_ascii=False).encode(), status=404)
+                except PermissionError as error:
+                    return self.reply(json.dumps({'ok': False, **error_payload('permission_denied', str(error) or '没有权限操作工作区')}, ensure_ascii=False).encode(), status=403)
                 except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-                    return self.reply(json.dumps({'ok': False, 'error': str(error) or '工作区操作失败'}, ensure_ascii=False).encode(), status=400)
+                    return self.reply(json.dumps({'ok': False, **error_payload('invalid_request', str(error) or '工作区操作失败')}, ensure_ascii=False).encode(), status=400)
 
             if self.path.startswith('/runtime/work-progress/'):
                 try:
@@ -915,6 +977,21 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 self.reply(json.dumps({'path': str(path), 'mime_type': mime}).encode())
             except (ValueError, KeyError, binascii.Error, json.JSONDecodeError):
                 self.send_error(400, '图片格式或内容无效')
+
+        def upstream_payload(self, error, default='本机服务暂时无法确认'):
+            status = getattr(error, 'code', 502)
+            message = self.upstream_error(error) if isinstance(error, HTTPError) else default
+            if status == 404:
+                code, state, retryable = 'not_found', 'known', False
+            elif status == 409:
+                code, state, retryable = 'state_conflict', 'known', False
+            elif status == 422:
+                code, state, retryable = 'invalid_request', 'known', False
+            elif status >= 500:
+                code, state, retryable = 'upstream_unavailable', 'unknown', True
+            else:
+                code, state, retryable = 'upstream_error', 'known', False
+            return error_payload(code, message, retryable=retryable, state=state)
 
         @staticmethod
         def upstream_error(error):
@@ -1148,7 +1225,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 status = error.code if 400 <= error.code <= 599 else 502
                 return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=status)
             except (OSError, KeyError, TypeError, ValueError):
-                return self.reply(json.dumps({'error': '暂时无法读取本机服务结果'}, ensure_ascii=False).encode(), status=502)
+                return self.reply(json.dumps(error_payload('upstream_unavailable', '暂时无法读取本机服务结果', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             finally:
                 lock.release()
             self.reply(json.dumps(payload).encode())
