@@ -1068,10 +1068,22 @@ function render() {
     const content = element(article,'div','','message-body');
     if (user) {
       element(content,'div',message.content,'message-text');
-      if (live && area === 'daily' && message.id) {
-        const handoff = button(content,'保存工作摘要',()=>createHandoff(message),'handoff-button');
-        handoff.dataset.handoffMessage = String(message.id);
-        handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
+      if (live && area === 'daily') {
+        const edit = button(content,'编辑为新消息',()=>{
+          if (busy) return;
+          editor.value = message.content || '';
+          attachments = [];
+          renderAttachments();
+          $('#notice').textContent = '已带回输入框。确认内容后点击发送，原消息不会被覆盖。';
+          editor.focus();
+          editor.selectionStart = editor.selectionEnd = editor.value.length;
+        },'message-edit-button');
+        edit.title = '将这条消息带回输入框，作为新消息发送';
+        if (message.id) {
+          const handoff = button(content,'保存工作摘要',()=>createHandoff(message),'handoff-button');
+          handoff.dataset.handoffMessage = String(message.id);
+          handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
+        }
       }
       if (message.image_count || message.reference_count) {
         const images = element(content,'div','','message-images');
