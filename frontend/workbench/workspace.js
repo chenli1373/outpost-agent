@@ -1032,18 +1032,36 @@ function runtimeDisplayState() {
 }
 function renderWorkspaceEnvironment(parent) {
   const activeChat = area === 'proactive';
+  const session = activeChat ? (proactiveCurrent || current) : current;
+  const sessionType = activeChat ? '主动聊天' : area === 'work' ? '工作 Session' : '总会话';
+  const sessionLabel = session?.title || (activeChat ? '聊天 Session' : area === 'work' ? '工作 Session' : '主会话');
+  const messageCount = Array.isArray(session?.messages) ? session.messages.length : 0;
+  const updatedAt = session?.updated_at || session?.messages?.at?.(-1)?.created_at;
+  const updatedLabel = updatedAt ? shortTime(updatedAt) : messageCount ? '最近更新' : '尚未开始';
 
   const sessionCard = element(parent, 'section', '', 'environment-card environment-session-card');
   const sessionHeading = element(sessionCard, 'div', '', 'environment-card-heading');
-  element(sessionHeading, 'strong', activeChat ? '聊天环境' : '当前会话');
-  element(sessionHeading, 'span', activeChat ? '独立上下文' : area === 'work' ? '工作 Session' : '总会话', 'environment-badge');
-  const meta = element(sessionCard, 'div', '', 'environment-meta');
-  const sessionLabel = activeChat ? (proactiveCurrent?.title || '聊天 Session') : (current?.title || (area === 'work' ? '工作 Session' : '总会话'));
-  const rows = activeChat
-    ? [['上下文', '仅主动聊天历史'], ['工作内容', '已隔离'], ['持久任务', '不会在此创建']]
-    : [['会话', sessionLabel], ['任务', navigationSummary.work_tasks?.running ? `${navigationSummary.work_tasks.running} 个运行中` : '暂无运行中任务'], ['状态', busy ? '正在处理' : '可以继续交流']];
-  for (const [label, value] of rows) { const row = element(meta, 'div'); element(row, 'span', label); element(row, 'span', value); }
-  if (activeChat) return;
+  element(sessionHeading, 'strong', '当前会话');
+  element(sessionHeading, 'span', sessionType, 'environment-badge');
+  button(sessionHeading, '查看详情', () => show('对话详情'), 'quiet-button session-detail-action');
+
+  const identity = element(sessionCard, 'div', '', 'environment-session-identity');
+  element(identity, 'strong', sessionLabel);
+  element(identity, 'span', `${messageCount} 条消息 · ${updatedLabel}`);
+
+  const status = element(sessionCard, 'div', '', 'environment-session-status');
+  const taskLabel = activeChat ? '上下文' : '任务状态';
+  const taskValue = activeChat
+    ? '工作内容已隔离'
+    : navigationSummary.work_tasks?.running
+      ? `${navigationSummary.work_tasks.running} 个运行中`
+      : '暂无运行中的任务';
+  element(status, 'span', taskLabel);
+  element(status, 'strong', taskValue);
+  if (activeChat) {
+    const note = element(sessionCard, 'p', '仅保留主动聊天历史，不读取工作目录和工作任务。', 'environment-session-note');
+    note.setAttribute('role', 'note');
+  }
 
   const documentSplit = element(parent, 'section', '', 'environment-document-split');
   const directoryPane = element(documentSplit, 'section', '', 'environment-pane');
