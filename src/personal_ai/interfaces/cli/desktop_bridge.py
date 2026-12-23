@@ -56,15 +56,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return '已保存到本机'
         return row['channel_text'] + ' · ' + row['status_text']
 
-    def schedules(path='/schedules'):
-        parsed = urlsplit(path)
-        if parsed.path == '/schedules':
-            return call('/runtime/schedules')
-        match = re.fullmatch(r'/schedules/([1-9][0-9]*)', parsed.path)
-        if match:
-            return call(f'/runtime/schedules/{match.group(1)}')
-        raise ValueError('invalid schedule path')
-
     def activity(path):
         tasks = call('/runtime/tasks')
         if path == '/activity':
@@ -156,18 +147,16 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             path = project / 'AGENTS.md'
         else:
             roots = {'artifacts': configured_roots.get('artifacts'),
-                     'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
+                     'knowledge': configured_roots.get('knowledge'),
                      'inbox': configured_roots.get('inbox')}
-            root = roots.get(parts[0])
-            if root is None:
-                raise ValueError('workspace path is not an exposed root')
-            path = root.joinpath(*parts[1:])
+            root = roots.get(parts[0]) or project
+            path = root.joinpath(*parts[1:]) if parts[0] in roots else project.joinpath(*parts)
         path = path.resolve(strict=False)
-        allowed_roots = [value for name, value in configured_roots.items()
-                        if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and value]
-        agents_path = project / 'AGENTS.md' if project else None
-        if path != agents_path and not any(path == root or root in path.parents for root in allowed_roots):
-            raise ValueError('workspace path escaped exposed root')
+        allowed_roots = [value for value in configured_roots.values() if value]
+        if project and project not in allowed_roots:
+            allowed_roots.append(project)
+        if not any(path == root or root in path.parents for root in allowed_roots):
+            raise ValueError('workspace path escaped root')
         if any(part.startswith('.') for part in parts):
             raise ValueError('hidden workspace path')
         if require_file and (not path.is_file() or path.is_symlink()):
@@ -177,7 +166,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     def _workspace_root_for(parts):
         project = configured_roots.get('project')
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
+                 'knowledge': configured_roots.get('knowledge'),
                  'inbox': configured_roots.get('inbox')}
         if parts and parts[0] in roots and roots[parts[0]] is not None:
             return roots[parts[0]], parts[1:]
@@ -186,7 +175,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
     def _workspace_virtual(path):
         path = path.resolve(strict=False)
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
+                 'knowledge': configured_roots.get('knowledge'),
                  'inbox': configured_roots.get('inbox')}
         for name, root in roots.items():
             if root and (path == root or root in path.parents):
@@ -204,23 +193,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         parts = _workspace_parts(relative)
         if not project:
             return {'directory': '', 'items': [], 'rules': {}}
-        # The project directory is an execution boundary, not a file-browser root.
-        # Only the four explicitly exposed virtual entries may be listed.
-        if parts and parts[0] not in {'artifacts', 'knowledge', 'inbox'}:
-            raise ValueError('workspace path is not an exposed root')
         target, child_parts = _workspace_root_for(parts)
         if target is None:
             return {'directory': str(project), 'items': [], 'rules': {}}
         target = target.joinpath(*child_parts).resolve(strict=False)
-        allowed_roots = [root for name, root in configured_roots.items()
-                         if name in {'artifacts', 'knowledge', 'memory', 'inbox'} and root]
-        if parts and not any(target == root or root in target.parents for root in allowed_roots):
-            raise ValueError('workspace path escaped exposed root')
+        if target != project and not any(target == root or root in target.parents
+                                        for root in configured_roots.values() if root):
+            raise ValueError('workspace path escaped root')
         if not target.is_dir():
             return {'directory': str(project), 'items': [], 'rules': {}}
 
         roots = {'artifacts': configured_roots.get('artifacts'),
-                 'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
+                 'knowledge': configured_roots.get('knowledge'),
                  'inbox': configured_roots.get('inbox')}
         def visible(path):
             return not path.name.startswith('.') and not path.is_symlink()
@@ -241,39 +225,21 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                                'status': '可编辑' if kind == 'file' else '可写'})
             return result
 
+        items = list_directory(target, '/'.join(parts))
         if not parts:
-            # Never enumerate the physical project directory. It may contain source,
-            # credentials, build files, and development materials. The root is a
-            # virtual allowlist containing only AGENTS.md and configured data roots.
-            items = []
-            agents = project / 'AGENTS.md'
-            if agents.is_file() and visible(agents):
-                items.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'})
+            # Keep the configured workspace roots as stable top-level entries and
+            # avoid showing the same physical directory twice from the project list.
+            configured = {root.resolve(strict=False): name for name, root in roots.items() if root}
+            items = [item for item in items
+                     if (project / item['name']).resolve(strict=False) not in configured]
             for name, root in roots.items():
                 if root is not None:
                     items.append({'name': name, 'path': name, 'kind': 'directory', 'status': '可写'})
-        else:
-            items = list_directory(target, '/'.join(parts))
+            agents = project / 'AGENTS.md'
+            if agents.is_file() and visible(agents):
+                items = [{'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file', 'status': '可编辑'},
+                         *[item for item in items if item['name'] != 'AGENTS.md']]
         return {'directory': str(project), 'items': items, 'rules': {}}
-
-    def workspace_contract():
-        # This is the single source of truth for the desktop file tree.  Do not
-        # expose the physical project path or let the frontend infer extra roots.
-        roots = {
-            'artifacts': configured_roots.get('artifacts'),
-            'knowledge': configured_roots.get('knowledge') or configured_roots.get('memory'),
-            'inbox': configured_roots.get('inbox'),
-        }
-        entries = []
-        project = configured_roots.get('project')
-        agents = project / 'AGENTS.md' if project else None
-        if agents and agents.is_file() and not agents.is_symlink():
-            entries.append({'name': 'AGENTS.md', 'path': 'AGENTS.md', 'kind': 'file',
-                            'available': True, 'editable': True})
-        for name, root in roots.items():
-            entries.append({'name': name, 'path': name, 'kind': 'directory',
-                            'available': bool(root), 'editable': bool(root)})
-        return {'contract': 'workspace.v1', 'display_name': '工作目录', 'roots': entries}
 
     def workspace_file(relative):
         path, parts = _workspace_path(relative, require_file=True)
@@ -319,9 +285,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             name = str(payload.get('name') or '').strip()
             if not name or '/' in name or '\\' in name or name in {'.', '..'} or name.startswith('.'):
                 raise ValueError('invalid name')
-            if not raw_path:
-                raise ValueError('不能直接在工作目录根部创建文件，请先选择产物、记忆库或收件箱')
-            parent = _workspace_path(raw_path)[0]
+            parent = _workspace_path(raw_path)[0] if raw_path else configured_roots.get('project')
             if parent is None or not parent.is_dir():
                 raise FileNotFoundError(raw_path)
             target = (parent / name).resolve(strict=False)
@@ -334,14 +298,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
 
         path, parts = _workspace_path(raw_path)
-        exposed_roots = {root.resolve(strict=False) for root in configured_roots.values()
-                         if root and root != configured_roots.get('project')}
-        agents_path = (configured_roots.get('project') / 'AGENTS.md'
-                       if configured_roots.get('project') else None)
         if action == 'rename':
             name = str(payload.get('name') or '').strip()
-            if (not path.exists() or path in exposed_roots or path == agents_path
-                    or not name or '/' in name or '\\' in name or name.startswith('.')):
+            if not path.exists() or not name or '/' in name or '\\' in name or name.startswith('.'):
                 raise ValueError('invalid rename')
             target = (path.parent / name).resolve(strict=False)
             if target.parent != path.parent or target.exists():
@@ -349,7 +308,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             path.rename(target)
             return {'ok': True, 'action': action, 'path': _workspace_virtual(target), 'name': name}
         if action == 'delete':
-            if not path.exists() or path in exposed_roots or path == agents_path:
+            if not path.exists() or path == configured_roots.get('project'):
                 raise ValueError('invalid delete')
             if path.is_dir():
                 if any(path.iterdir()):
@@ -528,8 +487,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             workspace = urlsplit(self.path)
-            if workspace.path == '/workspace-contract':
-                return self.reply(json.dumps(workspace_contract(), ensure_ascii=False).encode())
             if workspace.path == '/workspace-tree':
                 try:
                     path = parse_qs(workspace.query).get('path', [''])[0]
@@ -624,23 +581,45 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
-            elif self.path == '/schedules' or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
-                try:
-                    result = schedules(self.path)
-                    self.reply(json.dumps(result, ensure_ascii=False).encode())
-                except HTTPError as error:
-                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
-                except (OSError, KeyError, TypeError, ValueError):
-                    self.reply(json.dumps({'error': '定时任务暂时无法读取'}, ensure_ascii=False).encode(), status=502)
             elif self.path == '/navigation-summary':
                 try:
                     self.reply(json.dumps(call('/navigation-summary')).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
+            elif self.path == '/schedules' or re.fullmatch(r'/schedules/[1-9][0-9]*', self.path):
+                try:
+                    upstream = '/runtime' + self.path
+                    self.reply(json.dumps(call(upstream)).encode())
+                except HTTPError as error:
+                    self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    self.reply(json.dumps({'error':'定时任务暂时无法读取'}, ensure_ascii=False).encode(), status=502)
             elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
                 self.send_error(404)
+
+        def do_PATCH(self):
+            if (not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode())
+                    or self.headers.get('Host') != host
+                    or self.headers.get('Origin') != 'http://' + host):
+                return self.send_error(403)
+            match = re.fullmatch(r'/schedules/([1-9][0-9]*)', self.path)
+            if not match:
+                return self.send_error(404)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 65536:
+                    return self.send_error(413)
+                payload = json.loads(self.rfile.read(size))
+                if not isinstance(payload, dict):
+                    return self.send_error(400)
+                result = call(f'/runtime/schedules/{match.group(1)}', 'PATCH', payload)
+                return self.reply(json.dumps(result, ensure_ascii=False).encode())
+            except HTTPError as error:
+                return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                return self.reply(json.dumps({'error':'定时任务更新失败'}, ensure_ascii=False).encode(), status=502)
 
         def do_POST(self):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
@@ -652,29 +631,25 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
+            schedule_match = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|run)', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
-            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|run)', urlsplit(self.path).path)
-            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_action)
+            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_match)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
-            if schedule_action:
-                plan_id, action = schedule_action.groups()
+            if schedule_match:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 <= size <= 65536:
+                        return self.send_error(413)
                     payload = json.loads(self.rfile.read(size)) if size else {}
-                    if not isinstance(payload, dict):
-                        return self.send_error(400)
-                    if action == 'run':
-                        upstream = f'/runtime/schedules/{plan_id}/run'
-                    else:
-                        upstream = f'/runtime/schedules/{plan_id}/{action}'
-                    result = call(upstream, 'POST', payload)
+                    result = call(f'/runtime/schedules/{schedule_match.group(1)}/{schedule_match.group(2)}', 'POST', payload)
                     return self.reply(json.dumps(result, ensure_ascii=False).encode())
                 except HTTPError as error:
                     return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-                    return self.reply(json.dumps({'error': '定时任务操作暂时无法确认'}, ensure_ascii=False).encode(), status=502)
+                    return self.reply(json.dumps({'error':'定时任务操作失败'}, ensure_ascii=False).encode(), status=502)
+
             if self.path == '/workspace-action':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
