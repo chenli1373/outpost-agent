@@ -5854,13 +5854,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         state, cached = ledger.begin(envelope)
         if state == 'completed':
             return cached
-        trace = TraceStore(store).start(envelope.request_id, entry, session_id=proactive_session_id or session_id)
+        trace_store = TraceStore(store)
+        trace = trace_store.start(envelope.request_id, entry, session_id=proactive_session_id or session_id)
+        conversation_operation = trace_store.operation(
+            trace, kind='conversation_run', status='running',
+            session_id=proactive_session_id or session_id,
+            summary='普通会话 Agent Loop 已开始')
         try:
             with trace_scope(trace):
                 result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, conversation_hints=conversation_hints)
         except asyncio.CancelledError:
+            trace_store.finish_operation(conversation_operation, status='cancelled', summary='普通会话被用户中断', error_category='user_interrupt')
             ledger.finish(envelope.request_id, status='cancelled', decision={
                 'protocol_version': 'conversation-1.5',
                 'target': target.dump(),
@@ -5870,6 +5876,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             })
             raise
         except BaseException as error:
+            trace_store.finish_operation(conversation_operation, status='failed', summary='普通会话未完成', error_category=type(error).__name__)
             ledger.finish(envelope.request_id, status='failed', decision={
                 'protocol_version': 'conversation-1.5',
                 'target': target.dump(),
@@ -5878,6 +5885,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'error': str(error)[:300],
             })
             raise
+        trace_store.finish_operation(conversation_operation, status='completed', summary='普通会话 Agent Loop 已完成')
         result = dict(result, trace_id=trace, request_id=envelope.request_id,
                       decision_id=envelope.request_id,
                       idempotency_key=envelope.request_id,

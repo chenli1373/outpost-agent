@@ -866,7 +866,7 @@ function copyText(parent, text, label) {
   copy.setAttribute('aria-live','polite');
 }
 function traceLabel(kind) {
-  return ({model:'模型处理', tool:'工具调用', approval:'等待确认', delivery:'交付', system:'系统处理'}[kind] || kind || '运行步骤');
+  return ({model:'模型处理', tool:'工具调用', agent_tool:'工具调用', conversation_run:'Agent Loop', approval:'等待确认', delivery:'交付', system:'系统处理'}[kind] || kind || '运行步骤');
 }
 function renderTrace(parent, trace) {
   if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) return;
