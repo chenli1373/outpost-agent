@@ -233,7 +233,9 @@ class CalendarTasks:
             for field in ('repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'):
                 if field in changes:
                     value = changes[field]
-                    if value is not None:
+                    if value is None:
+                        spec.pop(field, None)
+                    else:
                         spec[field] = value
             if spec.get('network') and spec.get('tool_calls', 0) < 1:
                 raise StateConflict('联网任务必须保留至少 1 次工具调用额度')
