@@ -702,7 +702,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             schedule_create = self.path == '/schedules'
-            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|run)', urlsplit(self.path).path)
+            schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run)', urlsplit(self.path).path)
             if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):

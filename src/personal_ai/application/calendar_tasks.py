@@ -99,7 +99,8 @@ class CalendarTasks:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS calendar_plans (
                     id INTEGER PRIMARY KEY, spec TEXT NOT NULL, due REAL,
-                    state TEXT NOT NULL DEFAULT 'active', creation_key TEXT UNIQUE NOT NULL, creation_digest TEXT
+                    state TEXT NOT NULL DEFAULT 'active', creation_key TEXT UNIQUE NOT NULL, creation_digest TEXT,
+                    hidden_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS calendar_state (
                     plan_id INTEGER PRIMARY KEY REFERENCES calendar_plans(id), data TEXT NOT NULL
@@ -113,6 +114,9 @@ class CalendarTasks:
                 );
             ''')
 
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(calendar_plans)')}
+            if 'hidden_at' not in columns:
+                db.execute('ALTER TABLE calendar_plans ADD COLUMN hidden_at REAL')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
             db.execute("UPDATE calendar_runs SET notice='unknown' WHERE notice='queued'")
 
@@ -153,6 +157,7 @@ class CalendarTasks:
                     (SELECT MAX(m.due) FROM calendar_runs m WHERE m.plan_id=p.id AND m.status='missed') AS missed
                 FROM calendar_plans p LEFT JOIN calendar_runs r ON r.plan_id=p.id AND r.due=(
                     SELECT MAX(h.due) FROM calendar_runs h WHERE h.plan_id=p.id)
+                WHERE p.hidden_at IS NULL
                 ORDER BY p.id DESC""")
             plans = []
             for row in rows:
@@ -163,6 +168,18 @@ class CalendarTasks:
                     plan['last_missed'] = row['missed']
                 plans.append(plan)
             return plans
+
+    def hide(self, plan_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state,hidden_at FROM calendar_plans WHERE id=?', (plan_id,)).fetchone()
+            if row is None:
+                raise StateConflict('定时任务不存在')
+            if row['state'] != 'cancelled':
+                raise StateConflict('只有已取消的定时任务可以归档')
+            if row['hidden_at'] is None:
+                db.execute('UPDATE calendar_plans SET hidden_at=? WHERE id=?', (time.time(), plan_id))
+            return {'id': plan_id, 'hidden': True}
 
     def history(self, plan_id):
         with self.store.session() as db:

@@ -2872,11 +2872,18 @@ function dismissedScheduleIds() {
   try { return new Set(JSON.parse(localStorage.getItem(dismissedScheduleStorageKey) || '[]').map(String)); }
   catch { return new Set(); }
 }
-function dismissSchedule(plan) {
-  const ids = dismissedScheduleIds();
-  ids.add(String(plan.id));
-  localStorage.setItem(dismissedScheduleStorageKey, JSON.stringify([...ids]));
-  show('定时任务');
+async function dismissSchedule(plan) {
+  try {
+    const response = await fetch(`/schedules/${plan.id}/hide`, {method:'POST', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify({confirmed:true}), cache:'no-store'});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(data.error || '归档失败');
+    const ids = dismissedScheduleIds();
+    ids.add(String(plan.id));
+    localStorage.setItem(dismissedScheduleStorageKey, JSON.stringify([...ids]));
+    show('定时任务');
+  } catch (error) {
+    $('#notice').textContent = error.message || '归档失败，请稍后重试。';
+  }
 }
 function schedulePlanRow(parent, plan, action) {
   const row = interactive(parent, action, 'schedule-row');

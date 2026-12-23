@@ -3299,11 +3299,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return result
 
         @app.post('/runtime/schedules/{plan_id}/{action}')
-        async def calendar_control(plan_id: int, action: Literal['pause', 'resume', 'cancel'],
+        async def calendar_control(plan_id: int, action: Literal['pause', 'resume', 'cancel', 'hide'],
                                    confirmed: bool = Body(default=False, embed=True)):
             if action == 'cancel' and confirmed is not True:
                 raise HTTPException(422, '取消前请明确确认')
-            result = require_calendar().control(plan_id, action)
+            if action == 'hide':
+                if confirmed is not True:
+                    raise HTTPException(422, '归档前请明确确认')
+                result = require_calendar().hide(plan_id)
+            else:
+                result = require_calendar().control(plan_id, action)
             wake.set()
             return result
 
