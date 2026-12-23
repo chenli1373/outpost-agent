@@ -967,6 +967,12 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generated_count=generated_count-1 WHERE id=1 AND daily_date=?",
                        (day,))
 
+    def reply_generation_id(self, message_id):
+        with self.store.session() as db:
+            row = db.execute("SELECT id FROM main_conversation_generations WHERE message_id=? AND source='reply'",
+                             (message_id,)).fetchone()
+            return row['id'] if row else None
+
     def reply_usage(self, message_id):
         with self.store.session() as db:
             generation = db.execute("SELECT id FROM main_conversation_generations WHERE message_id=? AND source='reply'",

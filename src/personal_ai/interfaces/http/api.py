@@ -5885,6 +5885,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'error': str(error)[:300],
             })
             raise
+        generation_id = proactive.reply_generation_id(result.get('message_id'))
+        if generation_id is not None:
+            for event in reversed(proactive.tool_events(generation_id, limit=100)):
+                tool = event.get('tool') or 'tool'
+                phase = event.get('phase') or 'called'
+                status = event.get('status') or 'recorded'
+                trace_store.operation(trace, kind='agent_tool', status=status,
+                                      session_id=proactive_session_id or session_id,
+                                      summary=f'{tool} · {phase}',
+                                      error_category=event.get('detail', {}).get('error'))
         trace_store.finish_operation(conversation_operation, status='completed', summary='普通会话 Agent Loop 已完成')
         result = dict(result, trace_id=trace, request_id=envelope.request_id,
                       decision_id=envelope.request_id,
