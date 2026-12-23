@@ -3056,7 +3056,7 @@ async function scheduleSettings(plan) {
   const scheduleMode = scheduleSettingSelect(form, '执行方式', 'schedule_mode', mode, [['interval','按间隔执行'],['daily','每天固定时间'],['weekly','每周固定时间']], {help:'固定时间任务会由后端按执行时区计算下一次执行。'});
   const scheduleTime = scheduleSettingField(form, '执行时间', 'schedule_time', plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5), {type:'time'});
   const scheduleWeekday = scheduleSettingSelect(form, '执行星期', 'schedule_weekday', plan.spec?.schedule_weekday ?? 0, [['0','周一'],['1','周二'],['2','周三'],['3','周四'],['4','周五'],['5','周六'],['6','周日']]);
-  const due = scheduleSettingField(form, mode === 'interval' ? (repeating ? '下一次执行' : '执行时间') : '下一次执行', localDateTimeValue(plan.due), {type:'datetime-local', disabled:mode !== 'interval' || Boolean(plan.spec?.daily_available), help:mode === 'interval' ? '间隔任务可以直接调整下一次执行时间。' : '固定时间任务的下一次执行由后端根据规则计算。'});
+  const due = scheduleSettingField(form, mode === 'interval' ? (repeating ? '下一次执行' : '执行时间') : '下一次执行', 'due', localDateTimeValue(plan.due), {type:'datetime-local', disabled:mode !== 'interval' || Boolean(plan.spec?.daily_available), help:mode === 'interval' ? '间隔任务可以直接调整下一次执行时间。' : '固定时间任务的下一次执行由后端根据规则计算。'});
   const repeat = scheduleRepeatControls(form, '执行周期', plan.spec?.repeat_seconds || '', {disabled:Boolean(plan.spec?.daily_available) || mode !== 'interval', help:'这里表示执行间隔；固定时间任务使用上面的执行时间和星期。'});
   const timezone = scheduleSettingField(form, '执行时区', 'timezone', plan.spec?.timezone || scheduleTimezone(), {help:'例如 Asia/Shanghai。修改后会按新的时区重新计算下一次执行。'});
   const syncScheduleFields = () => {
