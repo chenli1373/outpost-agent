@@ -236,8 +236,6 @@ class CalendarTasks:
                 raise StateConflict('请至少调整一个定时任务参数')
             plan = self._plan(row)
             spec = plan['spec']
-            if spec['kind'] == 'weekly':
-                raise StateConflict('技术周报采用已确认的固定内容和时间')
             unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone', 'window', 'time_limit', 'model_calls', 'tool_calls'}
             if unknown:
                 raise StateConflict('包含不可修改的定时任务参数')

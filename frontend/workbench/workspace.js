@@ -61,11 +61,23 @@ function stateCard(parent, title, detail, actionLabel='', action, kind='empty') 
   }
   return card;
 }
+function timestampValue(value) {
+  if (value == null || value === '') return NaN;
+  if (typeof value === 'object') {
+    for (const key of ['timestamp', 'unix', 'epoch', 'due', 'value', 'date']) {
+      if (value[key] != null && value[key] !== value) return timestampValue(value[key]);
+    }
+    return NaN;
+  }
+  const number = Number(value);
+  if (Number.isFinite(number)) return number < 100000000000 ? number * 1000 : number;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
 function shortTime(value) {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
+  const timestamp = timestampValue(value);
+  if (!Number.isFinite(timestamp)) return value == null || value === '' ? '' : '时间待核实';
+  return new Date(timestamp).toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'});
 }
 function interactive(parent, action, className='') {
   const node = element(parent, 'div', '', className);
@@ -2870,8 +2882,8 @@ function scheduleFrequency(plan) {
   return '按当前安排执行';
 }
 function schedulePlanNext(plan) {
-  const next = Number(plan.due || 0);
-  return next ? `下次执行：${shortTime(next * 1000)}` : '执行时间待核实';
+  const next = timestampValue(plan?.due);
+  return Number.isFinite(next) ? `下次执行：${shortTime(next)}` : '执行时间待核实';
 }
 const dismissedScheduleStorageKey = 'outpost.workbench.dismissed-schedules.v1';
 function dismissedScheduleIds() {
@@ -2916,8 +2928,9 @@ function schedulePlanRow(parent, plan, action) {
   return row;
 }
 function localDateTimeValue(seconds) {
-  const date = new Date(Number(seconds || 0) * 1000);
-  if (Number.isNaN(date.getTime())) return '';
+  const timestamp = timestampValue(seconds);
+  const date = new Date(timestamp);
+  if (!Number.isFinite(timestamp) || Number.isNaN(date.getTime())) return '';
   const pad = value => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
@@ -3037,29 +3050,29 @@ async function scheduleSettings(plan) {
   const repeating = Number(plan.spec?.repeat_seconds || 0) > 0;
   element(page, 'p', mode === 'interval' ? '调整执行间隔、下一次执行时间和本次运行额度。' : '调整固定执行时间和本次运行额度。保存后会立即重新计算下一次执行。', 'schedule-settings-intro');
   const form = element(page, 'form', '', 'schedule-settings-form');
-  const locked = plan.spec?.kind === 'weekly';
-  const name = scheduleSettingField(form, '任务名称', 'title', title, {disabled:Boolean(plan.spec?.skill) || locked, help:plan.spec?.skill ? '已绑定能力，任务名称固定。' : '用于在任务列表中识别这项任务。'});
-  const text = scheduleSettingField(form, '任务内容', 'text', plan.spec?.text || title, {type:'textarea', disabled:Boolean(plan.spec?.skill) || locked, help:plan.spec?.skill ? '已绑定能力，任务内容固定。' : ''});
-  const scheduleMode = scheduleSettingSelect(form, '执行方式', 'schedule_mode', mode, [['interval','按间隔执行'],['daily','每天固定时间'],['weekly','每周固定时间']], {disabled:locked, help:'固定时间任务会由后端按执行时区计算下一次执行。'});
-  const scheduleTime = scheduleSettingField(form, '执行时间', 'schedule_time', plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5), {type:'time', disabled:locked});
-  const scheduleWeekday = scheduleSettingSelect(form, '执行星期', 'schedule_weekday', plan.spec?.schedule_weekday ?? 0, [['0','周一'],['1','周二'],['2','周三'],['3','周四'],['4','周五'],['5','周六'],['6','周日']], {disabled:locked});
-  const due = scheduleSettingField(form, mode === 'interval' ? (repeating ? '下一次执行' : '执行时间') : '下一次执行', localDateTimeValue(plan.due), {type:'datetime-local', disabled:mode !== 'interval' || Boolean(plan.spec?.daily_available) || locked, help:mode === 'interval' ? '间隔任务可以直接调整下一次执行时间。' : '固定时间任务的下一次执行由后端根据规则计算。'});
-  const repeat = scheduleRepeatControls(form, '执行周期', plan.spec?.repeat_seconds || '', {disabled:locked || mode !== 'interval', help:'这里表示执行间隔；固定时间任务使用上面的执行时间和星期。'});
-  const timezone = scheduleSettingField(form, '执行时区', 'timezone', plan.spec?.timezone || scheduleTimezone(), {disabled:locked, help:'例如 Asia/Shanghai。修改后会按新的时区重新计算下一次执行。'});
+  const skillLocked = Boolean(plan.spec?.skill);
+  const name = scheduleSettingField(form, '任务名称', 'title', title, {disabled:skillLocked, help:skillLocked ? '已绑定能力，任务名称固定。' : '用于在任务列表中识别这项任务。'});
+  const text = scheduleSettingField(form, '任务内容', 'text', plan.spec?.text || title, {type:'textarea', disabled:skillLocked, help:skillLocked ? '任务内容由已绑定能力固定。' : ''});
+  const scheduleMode = scheduleSettingSelect(form, '执行方式', 'schedule_mode', mode, [['interval','按间隔执行'],['daily','每天固定时间'],['weekly','每周固定时间']], {help:'固定时间任务会由后端按执行时区计算下一次执行。'});
+  const scheduleTime = scheduleSettingField(form, '执行时间', 'schedule_time', plan.spec?.schedule_time || localDateTimeValue(plan.due).slice(-5), {type:'time'});
+  const scheduleWeekday = scheduleSettingSelect(form, '执行星期', 'schedule_weekday', plan.spec?.schedule_weekday ?? 0, [['0','周一'],['1','周二'],['2','周三'],['3','周四'],['4','周五'],['5','周六'],['6','周日']]);
+  const due = scheduleSettingField(form, mode === 'interval' ? (repeating ? '下一次执行' : '执行时间') : '下一次执行', localDateTimeValue(plan.due), {type:'datetime-local', disabled:mode !== 'interval' || Boolean(plan.spec?.daily_available), help:mode === 'interval' ? '间隔任务可以直接调整下一次执行时间。' : '固定时间任务的下一次执行由后端根据规则计算。'});
+  const repeat = scheduleRepeatControls(form, '执行周期', plan.spec?.repeat_seconds || '', {disabled:Boolean(plan.spec?.daily_available) || mode !== 'interval', help:'这里表示执行间隔；固定时间任务使用上面的执行时间和星期。'});
+  const timezone = scheduleSettingField(form, '执行时区', 'timezone', plan.spec?.timezone || scheduleTimezone(), {help:'例如 Asia/Shanghai。修改后会按新的时区重新计算下一次执行。'});
   const syncScheduleFields = () => {
     const calendar = scheduleMode.value !== 'interval';
     scheduleTime.closest('label').hidden = !calendar;
     scheduleWeekday.closest('label').hidden = scheduleMode.value !== 'weekly';
     repeat.select.closest('label').hidden = calendar;
     repeat.custom.hidden = calendar || repeat.select.value !== 'custom';
-    due.disabled = calendar || Boolean(plan.spec?.daily_available) || locked;
+    due.disabled = calendar || Boolean(plan.spec?.daily_available);
   };
   scheduleMode.addEventListener('change', syncScheduleFields);
   syncScheduleFields();
-  const window = scheduleDurationControls(form, '补跑窗口', plan.spec?.window ?? 604800, {disabled:locked, fallback:'days', help:'错过执行时间后，仍允许补跑的时间范围。'});
-  const timeLimit = scheduleDurationControls(form, '单次最长执行时间', plan.spec?.time_limit ?? 300, {disabled:locked, fallback:'minutes', help:'本次运行最多持续多久。'});
-  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', plan.spec?.model_calls ?? 4, {type:'number', disabled:locked, help:'本次运行最多调用模型的次数。'});
-  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', plan.spec?.tool_calls ?? 0, {type:'number', disabled:locked, help:'本次运行最多使用工具的次数。'});
+  const window = scheduleDurationControls(form, '补跑窗口', plan.spec?.window ?? 604800, {fallback:'days', help:'错过执行时间后，仍允许补跑的时间范围。'});
+  const timeLimit = scheduleDurationControls(form, '单次最长执行时间', plan.spec?.time_limit ?? 300, {fallback:'minutes', help:'本次运行最多持续多久。'});
+  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', plan.spec?.model_calls ?? 4, {type:'number', help:'本次运行最多调用模型的次数。'});
+  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', plan.spec?.tool_calls ?? 0, {type:'number', help:'本次运行最多使用工具的次数。'});
   const info = element(form, 'section', '', 'schedule-setting-fixed');
   element(info, 'strong', '任务信息');
   scheduleSettingFixed(info, '状态', schedulePlanStatus(plan)[0]);
@@ -3098,11 +3111,10 @@ async function scheduleSettings(plan) {
   form.addEventListener('input', refreshChangeSummary);
   form.addEventListener('change', refreshChangeSummary);
   summary.hidden = true;
-  if (locked) element(page, 'p', '这是由已确认能力固定的任务，部分内容和执行规则不能直接修改；如需改变参数，请新建计划。', 'empty-note');
+  if (skillLocked) element(page, 'p', '任务名称和内容由已绑定能力固定；执行时间、周期、时区和运行额度仍可调整。', 'empty-note');
   const actions = element(form, 'div', '', 'schedule-settings-actions');
   button(actions, '取消', () => openSchedulePage(), 'quiet-button');
-  const save = button(actions, locked ? '已锁定' : '保存设置', async () => {
-    if (locked) return;
+  const save = button(actions, '保存设置', async () => {
     save.disabled = true;
     try {
       const payload = {confirmed:true};
@@ -3140,7 +3152,7 @@ async function scheduleSettings(plan) {
       $('#notice').textContent = error.message || '定时任务保存失败，请稍后重试。';
       save.disabled = false;
     }
-  }, locked ? 'quiet-button' : 'primary');
+  }, 'primary');
   form.addEventListener('submit', event => { event.preventDefault(); save.click(); });
 }
 function scheduleLocalDateTime(timestamp) {
