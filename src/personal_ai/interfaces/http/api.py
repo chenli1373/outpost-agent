@@ -770,8 +770,14 @@ class CalendarRequest(BaseModel):
 
 
 class CalendarChange(BaseModel):
+    model_config = {'extra': 'forbid'}
     due: datetime | None = None
     text: str | None = Field(default=None, max_length=4000)
+    repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
+    window: int | None = Field(default=None, strict=True, ge=60, le=7 * 86400)
+    time_limit: int | None = Field(default=None, strict=True, ge=30, le=3600)
+    model_calls: int | None = Field(default=None, strict=True, ge=1, le=20)
+    tool_calls: int | None = Field(default=None, strict=True, ge=0, le=40)
     confirmed: Literal[True]
 
 
@@ -3261,10 +3267,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.patch('/runtime/schedules/{plan_id}')
         async def change_calendar(plan_id: int, request: CalendarChange):
             due = request.due
-            if (due is not None and due.utcoffset() is None) or (due is None and request.text is None):
-                raise HTTPException(422, '请提供带时区的新时间或新的任务内容')
-            result = require_calendar().change(plan_id, datetime.now(timezone.utc).timestamp(),
-                                               due=due.timestamp() if due else None, text=request.text)
+            if due is not None and due.utcoffset() is None:
+                raise HTTPException(422, '新时间必须带时区')
+            changes = request.model_dump(exclude={'confirmed', 'due'}, exclude_unset=True)
+            if due is not None:
+                changes['due'] = due.timestamp()
+            if not changes:
+                raise HTTPException(422, '请至少调整一个定时任务参数')
+            result = require_calendar().change(plan_id, datetime.now(timezone.utc).timestamp(), changes=changes)
             wake.set()
             return result
 

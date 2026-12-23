@@ -199,20 +199,30 @@ class CalendarTasks:
                            "WHERE plan_id=? AND status='pending'", (plan_id,))
             return self._plan(row)
 
-    def change(self, plan_id, now, *, due=None, text=None):
+    def change(self, plan_id, now, *, changes):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (plan_id,)).fetchone()
             if row is None or row['state'] == 'cancelled':
                 raise StateConflict('找不到可修改的定时任务')
+            if not isinstance(changes, dict) or not changes:
+                raise StateConflict('请至少调整一个定时任务参数')
             plan = self._plan(row)
             spec = plan['spec']
             if spec['kind'] == 'weekly':
                 raise StateConflict('技术周报采用已确认的固定内容和时间')
+            unknown = set(changes) - {'due', 'text', 'repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'}
+            if unknown:
+                raise StateConflict('包含不可修改的定时任务参数')
+            due = changes.get('due')
             if due is not None and spec.get('daily_available'):
                 raise StateConflict('每日首次在线计划没有固定时刻，请新建定时计划。')
             if due is not None and not now < due < spec['expires']:
                 raise StateConflict('新时间必须晚于现在并在原授权期内')
+            repeat = changes.get('repeat_seconds')
+            if repeat is not None and spec.get('daily_available'):
+                raise StateConflict('每日首次在线计划不能修改重复周期，请新建定时计划。')
+            text = changes.get('text')
             if text is not None:
                 text = text.strip()
                 if not text:
@@ -220,6 +230,15 @@ class CalendarTasks:
                 if spec.get('skill') and text != spec['text']:
                     raise StateConflict('已固定 Skill 与输入范围，请新建计划并重新确认。')
                 spec.update(text=text, title=text[:80])
+            for field in ('repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'):
+                if field in changes:
+                    value = changes[field]
+                    if value is not None:
+                        spec[field] = value
+            if spec.get('network') and spec.get('tool_calls', 0) < 1:
+                raise StateConflict('联网任务必须保留至少 1 次工具调用额度')
+            if spec.get('repeat_seconds') and spec['window'] > 7 * 86400:
+                raise StateConflict('补跑窗口不能超过 7 天')
             row = db.execute('UPDATE calendar_plans SET due=?, spec=? WHERE id=? RETURNING *',
                              (due if due is not None else plan['due'], json.dumps(spec, ensure_ascii=False, sort_keys=True),
                               plan_id)).fetchone()
