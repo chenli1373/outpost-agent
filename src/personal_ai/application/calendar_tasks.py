@@ -222,6 +222,15 @@ class CalendarTasks:
             repeat = changes.get('repeat_seconds')
             if repeat is not None and spec.get('daily_available'):
                 raise StateConflict('每日首次在线计划不能修改重复周期，请新建定时计划。')
+            old_repeat = spec.get('repeat_seconds')
+            repeat_changed = 'repeat_seconds' in changes and repeat != old_repeat
+            if repeat_changed and due is None:
+                if repeat is None:
+                    raise StateConflict('改为一次性任务时，请同时指定执行时间。')
+                # A changed interval starts a new cadence from now. Keeping the
+                # old next occurrence could leave a daily task waiting for a
+                # former weekly date, which is not what the user selected.
+                due = now + repeat
             text = changes.get('text')
             if text is not None:
                 text = text.strip()
