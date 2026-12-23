@@ -330,6 +330,11 @@
     .panel-toggle-icon::before { content:''; position:absolute; top:2px; bottom:2px; left:5px; border-left:1.2px solid currentColor; opacity:.72; }
     .panel-toggle-icon::after { content:''; position:absolute; width:5px; height:5px; top:4px; left:2px; border-right:1.4px solid currentColor; border-bottom:1.4px solid currentColor; transform:rotate(135deg); transition:transform .22s ease, left .22s ease; }
     .panel-toggle-button[aria-expanded=true] .panel-toggle-icon::after { left:8px; transform:rotate(-45deg); }
+    .nav-toggle-button { flex:0 0 34px; color:var(--muted); }
+    .nav-toggle-icon { position:relative; display:block; width:17px; height:15px; border:1.4px solid currentColor; border-radius:3px; }
+    .nav-toggle-icon::before { content:''; position:absolute; top:2px; bottom:2px; left:5px; border-left:1.2px solid currentColor; opacity:.72; }
+    .nav-toggle-icon::after { content:''; position:absolute; width:5px; height:5px; top:4px; left:9px; border-right:1.4px solid currentColor; border-bottom:1.4px solid currentColor; transform:rotate(-45deg); transition:transform .22s ease, left .22s ease; }
+    .nav-toggle-button[aria-expanded=true] .nav-toggle-icon::after { left:2px; transform:rotate(135deg); }
     .panel-close-button { width:30px; height:30px; margin-left:auto; }
     .workspace { position:relative; transition:grid-template-columns .24s cubic-bezier(.22,.61,.36,1); overflow:hidden; }
     body { overflow-x:hidden; }
@@ -506,6 +511,7 @@
     [data-desktop=true] .topbar #searchButton,
     [data-desktop=true] .topbar #theme {display:inline-flex;}
     [data-desktop=true] .topbar #menu {order:-1;}
+    [data-desktop=true] .main-header #menu {display:inline-flex;}
     [data-desktop=true] .topbar-actions {gap:8px;}
     .connection-retry { color:var(--blue); }
     .search-trigger { display:inline-flex; align-items:center; gap:8px; min-height:34px; padding:0 11px; border:1px solid var(--line); border-radius:10px; background:var(--surface-soft); color:var(--muted); transition:background .16s ease,border-color .16s ease,color .16s ease; }
@@ -1202,7 +1208,7 @@
     </aside>
     <div id="sidebarResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整导航栏宽度" tabindex="0"></div>
     <main id="mainContent" class="main">
-      <header class="main-header"><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">总会话</span><span id="desktopBinding" class="desktop-meta-binding"></span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="panel-toggle-button" aria-controls="details" aria-expanded="false" aria-label="打开工作环境" title="打开工作环境"><span class="panel-toggle-icon" aria-hidden="true"></span></button></header>
+      <header class="main-header"><button id="menu" class="panel-toggle-button nav-toggle-button" aria-controls="mainContent" aria-expanded="true" aria-label="收起导航栏" title="收起导航栏"><span class="nav-toggle-icon" aria-hidden="true"></span></button><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopSpace">总会话</span><span id="desktopBinding" class="desktop-meta-binding"></span><span class="desktop-meta-separator">·</span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="panel-toggle-button" aria-controls="details" aria-expanded="false" aria-label="打开工作环境" title="打开工作环境"><span class="panel-toggle-icon" aria-hidden="true"></span></button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ 有新消息</button>
       <div class="composer">

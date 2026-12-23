@@ -26,6 +26,8 @@ let attachments = [];
 let drawerReturnFocus = null;
 let attachmentBusy = 0;
 const workspaceCache = {trees:new Map(), files:new Map(), pendingTrees:new Map(), pendingFiles:new Map()};
+let workspaceContractState = null;
+let panelCloseTimer = null;
 function theme() {
   const value = $('#theme').value;
   document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
@@ -256,6 +258,15 @@ function requireRefresh(stale, message) {
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
 }
+function setNavigationToggle(expanded) {
+  const toggle = $('#menu');
+  if (!toggle) return;
+  const open = Boolean(expanded);
+  const label = open ? '收起导航栏' : '打开导航栏';
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.setAttribute('aria-label', label);
+  toggle.title = label;
+}
 function focusNavigation() {
   const first = $('nav button');
   if (first) first.focus();
@@ -265,7 +276,7 @@ function revealNavigation() {
     const hidden = document.body.classList.contains('hide-nav');
     if (hidden) {
       document.body.classList.remove('hide-nav');
-      $('#menu').setAttribute('aria-expanded', 'true');
+      setNavigationToggle(true);
       saveDesktop();
     }
     focusNavigation();
@@ -277,7 +288,7 @@ function drawer(show) {
   const wasOpen = document.body.classList.contains('drawer');
   if (show && !wasOpen) drawerReturnFocus = document.activeElement;
   document.body.classList.toggle('drawer',show);
-  $('#menu').setAttribute('aria-expanded',String(show || (live && innerWidth>1020 && !document.body.classList.contains('hide-nav'))));
+  setNavigationToggle(show || (innerWidth > 1020 && !document.body.classList.contains('hide-nav')));
   if (show) focusNavigation();
   if (!show && wasOpen && drawerReturnFocus?.isConnected) {
     drawerReturnFocus.focus();
@@ -288,7 +299,7 @@ $('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); s
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
-    $('#menu').setAttribute('aria-expanded', String(!hidden));
+    setNavigationToggle(!hidden);
     saveDesktop();
   } else drawer(!document.body.classList.contains('drawer'));
 };
@@ -810,6 +821,17 @@ async function createHandoff(message) {
     $('#notice').textContent = '交接未保存，请重试。';
   }
 }
+function setPanelToggle(opened, label='工作环境') {
+  const toggle = $('#panelButton');
+  if (!toggle) return;
+  const action = opened ? `收起${label}` : `打开${label}`;
+  toggle.setAttribute('aria-expanded', String(!!opened));
+  toggle.setAttribute('aria-label', action);
+  toggle.title = action;
+}
+function panelMotionDuration() {
+  return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
+}
 function render() {
   saveDesktop();
   if (live) {
@@ -822,8 +844,7 @@ function render() {
   }
   $('h1').title = $('h1').textContent = current.title;
   const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
-  $('#panelButton').textContent = opened ? `收起${environmentLabel}` : `打开${environmentLabel}`;
-  $('#panelButton').setAttribute('aria-expanded', String(!!opened));
+  setPanelToggle(!!opened, environmentLabel);
   $('#details').setAttribute('aria-label', environmentLabel);
   $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
@@ -940,27 +961,32 @@ function renderWorkspaceEnvironment(parent) {
       throw error;
     }
   };
-  const newFile = button(directoryTools, '＋', async () => {
+  const workspaceIconButton = (parent, icon, label, action) => {
+    const node = button(parent, '', action, `icon-button workspace-action workspace-action-${icon}`);
+    node.setAttribute('aria-label', label);
+    node.title = label;
+    const paths = {
+      file: '<path d=\"M5.5 2.75h6l3 3v11.5h-9z\"/><path d=\"M11.5 2.75v3h3\"/><path d=\"M8 11.25h4\"/><path d=\"M10 9.25v4\"/>',
+      folder: '<path d=\"M2.75 5.75h5l1.5 1.75h8v8.75h-14.5z\"/><path d=\"M9.5 12v4\"/><path d=\"M7.5 14h4\"/>',
+      search: '<circle cx=\"8.25\" cy=\"8.25\" r=\"4.75\"/><path d=\"m11.75 11.75 4 4\"/>',
+      refresh: '<path d=\"M16.5 8a6.25 6.25 0 0 0-10.9-3.1L4 6.5\"/><path d=\"M4 3.25v3.25h3.25\"/><path d=\"M3.5 10a6.25 6.25 0 0 0 10.9 3.1L16 11.5\"/><path d=\"M16 14.75V11.5h-3.25\"/>'
+    };
+    node.innerHTML = `<svg viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\">${paths[icon]}</svg>`;
+    return node;
+  };
+  workspaceIconButton(directoryTools, 'file', '创建文件', async () => {
     const name = window.prompt('新建文件名称（可带后缀，例如 a.md、a.txt、a.pdf）');
     if (name?.trim()) await performWorkspaceAction({action:'create-file', path:selectedParent(), name:name.trim()}, '文件已创建。');
-  }, 'icon-button');
-  newFile.setAttribute('aria-label', '创建文件');
-  newFile.title = '创建文件';
-  const newFolder = button(directoryTools, '▱+', async () => {
+  });
+  workspaceIconButton(directoryTools, 'folder', '创建文件夹', async () => {
     const name = window.prompt('新建文件夹名称');
     if (name?.trim()) await performWorkspaceAction({action:'create-folder', path:selectedParent(), name:name.trim()}, '文件夹已创建。');
-  }, 'icon-button');
-  newFolder.setAttribute('aria-label', '创建文件夹');
-  newFolder.title = '创建文件夹';
-  const searchFiles = button(directoryTools, '⌕', () => {
+  });
+  workspaceIconButton(directoryTools, 'search', '搜索工作目录', () => {
     directorySearch.classList.toggle('is-visible');
     if (directorySearch.classList.contains('is-visible')) directorySearch.focus();
-  }, 'icon-button');
-  searchFiles.setAttribute('aria-label', '搜索工作目录');
-  searchFiles.title = '搜索工作目录';
-  const refreshFiles = button(directoryTools, '↻', refreshWorkspace, 'icon-button');
-  refreshFiles.setAttribute('aria-label', '刷新工作目录');
-  refreshFiles.title = '刷新工作目录';
+  });
+  workspaceIconButton(directoryTools, 'refresh', '刷新工作目录', refreshWorkspace);
   const directorySearch = element(directoryPane, 'input', '', 'file-tree-search');
   directorySearch.type = 'search';
   directorySearch.placeholder = '搜索文件和文件夹';
@@ -972,8 +998,8 @@ function renderWorkspaceEnvironment(parent) {
   documentResizer.setAttribute('aria-label', '调整工作目录和文档预览宽度');
   documentResizer.tabIndex = 0;
   const previewPane = element(documentSplit, 'section', '', 'environment-pane');
-  const previewHeading = element(previewPane, 'div', '', 'file-pane-heading');
-  element(previewHeading, 'strong', '文档预览', 'file-pane-title');
+  // The tabs are the preview area's primary navigation; keep the pane free of
+  // a second title so the document starts immediately below the divider.
   const previewTabs = element(previewPane, 'div', '', 'file-preview-tabs');
   previewTabs.setAttribute('role', 'tablist');
   previewTabs.setAttribute('aria-label', '已打开的文件');
@@ -1042,9 +1068,9 @@ function renderWorkspaceEnvironment(parent) {
   };
   mountPreview('');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, previewHost, directorySearch, directoryToggle, action => { toggleRootDirectory = action; }, openPreview);
+  if (live) loadEnvironmentData(tree, previewHost, directorySearch, directoryToggle, directoryTitle, action => { toggleRootDirectory = action; }, openPreview);
   else {
-    directoryTitle.textContent = '当前工作目录';
+    directoryTitle.textContent = '工作目录';
     tree.replaceChildren();
   }
 }
@@ -1103,7 +1129,7 @@ function appendEnvironmentItems(root, items, directory) {
   for (const item of Array.isArray(items) ? items : []) add(item);
 }
 function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirectory, rootExpanded, openPreview) {
-  const priority = ['AGENTS.md', 'artifacts', 'knowledge', 'inbox'];
+  const priority = ['AGENTS.md', '产物', '记忆库', '收件箱'];
   const query = String(tree.dataset.query || '').trim();
   const expanded = new Set(JSON.parse(tree.dataset.expanded || '[]'));
   const selected = tree.dataset.selected || '';
@@ -1167,6 +1193,18 @@ function renderEnvironmentTree(tree, root, preview, directorySearch, loadDirecto
   drawTree();
 }
 
+async function workspaceContract() {
+  if (workspaceContractState) return workspaceContractState;
+  const response = await fetch('/workspace-contract', {headers:{'X-Preview':key}, cache:'no-store'});
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok || data.contract !== 'workspace.v1') {
+    throw Error(data.error?.message || '工作区协议不可用。');
+  }
+  workspaceContractState = data;
+  return data;
+}
+
 async function workspaceTree(path='') {
   const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
   if (workspaceCache.trees.has(normalized)) return workspaceCache.trees.get(normalized);
@@ -1210,26 +1248,31 @@ async function workspaceAction(payload) {
   });
   let data = {};
   try { data = await response.json(); } catch {}
-  if (!response.ok || data.ok === false) throw Error(data.error || '工作区操作失败。');
+  if (!response.ok || data.ok === false) {
+    const error = Error(data.error || '工作区操作失败。');
+    error.code = data.code || (response.status === 409 ? 'revision_conflict' : 'workspace_action_failed');
+    throw error;
+  }
   return data;
 }
 function preloadWorkspace() {
   if (!live) return;
-  workspaceTree('').then(root => {
-    const directories = (root.items || []).filter(item => item.kind === 'directory'
-      && ['artifacts', 'knowledge', 'inbox'].includes(item.path));
-    // 启动阶段只预取默认工作区目录和规则文件，避免扫描整个项目拖慢启动。
-    Promise.all(directories.map(item => workspaceTree(item.path).catch(() => null)));
-    workspaceFile('AGENTS.md').catch(() => null);
+  // 启动阶段只预取协议声明的真实入口，不在前端猜测目录名称。
+  workspaceContract().then(contract => {
+    const roots = contract.roots || [];
+    Promise.all(roots.filter(item => item.kind === 'directory')
+      .map(item => workspaceTree(item.path).catch(() => null)));
+    if (roots.some(item => item.path === 'AGENTS.md')) workspaceFile('AGENTS.md').catch(() => null);
   }).catch(() => {});
 }
 
-async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, setRootToggle, openPreview) {
-  const seedItems = [
-    {name:'AGENTS.md', path:'AGENTS.md', kind:'file', status:'待读取'},
-    ...['artifacts', 'knowledge', 'inbox'].map(name => ({name, path:name, kind:'directory', status:'待读取'})),
-  ];
-  const model = environmentTreeModel(seedItems, {}, '当前工作目录');
+async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, directoryTitle, setRootToggle, openPreview) {
+  let contract = null;
+  try { contract = await workspaceContract(); } catch (error) {
+    tree.dataset.workspaceError = error.message || '工作区协议不可用。';
+  }
+  const seedItems = (contract?.roots || []).map(item => ({...item, status:item.available ? '已授权' : '不可用'}));
+  const model = environmentTreeModel(seedItems, {}, contract?.display_name || '当前工作目录');
   tree.replaceChildren();
   tree.dataset.selected = '';
   // 工作目录默认展开；首次进入工作台就读取根目录，避免用户先点击再等待。
@@ -1240,8 +1283,8 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
     const data = await workspaceTree(node.path);
     const directory = data.directory || model.rawPath || '当前工作目录';
     model.rawPath = directory;
-    model.name = directory.split(/[\\/]/).filter(Boolean).pop() || '当前工作目录';
-    directoryTitle.textContent = model.name;
+    // The pane is a product concept, not a leaked local folder name.
+    directoryTitle.textContent = '工作目录';
     directoryTitle.title = directory;
     // Runtime 响应是唯一真实来源；预显示入口只在响应到达前存在。
     if (node === model) model.children.clear();
@@ -1301,108 +1344,243 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
   }
 }
 
+function safeMarkdownHref(value) {
+  const href = String(value || '').trim();
+  if (!href || /^(?:javascript|vbscript|data):/i.test(href)) return '';
+  return href;
+}
 function appendMarkdownInline(parent, value) {
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
+  const pattern = /(!?\[[^\]]+\]\([^\)]+\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*]+\*|_[^_]+_)/g;
   let cursor = 0;
-  for (const match of value.matchAll(pattern)) {
+  for (const match of String(value || '').matchAll(pattern)) {
     if (match.index > cursor) parent.append(document.createTextNode(value.slice(cursor, match.index)));
     const token = match[0];
-    if (token.startsWith('**')) element(parent, 'strong', token.slice(2, -2));
-    else if (token.startsWith('`')) element(parent, 'code', token.slice(1, -1), 'markdown-inline-code');
-    else element(parent, 'em', token.slice(1, -1));
+    const link = token.match(/^(!?)\[([^\]]+)\]\((\S+?)(?:\s+["']([^"']*)["'])?\)$/);
+    if (link) {
+      const href = safeMarkdownHref(link[3]);
+      if (link[1]) {
+        const image = element(parent, 'img', '', 'markdown-image');
+        image.alt = link[2]; image.src = href || 'about:blank';
+        image.dataset.markdownSrc = href; image.dataset.markdownAlt = link[2];
+        if (link[4]) image.title = link[4];
+      } else {
+        const anchor = element(parent, 'a', link[2], 'markdown-link');
+        anchor.href = href || '#'; anchor.dataset.markdownHref = href;
+        anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
+        if (link[4]) anchor.title = link[4];
+        anchor.addEventListener('click', event => {
+          if (!event.metaKey && !event.ctrlKey) event.preventDefault();
+        });
+      }
+    } else if (token.startsWith('**') || token.startsWith('__')) {
+      element(parent, 'strong', token.slice(2, -2));
+    } else if (token.startsWith('~~')) {
+      element(parent, 'del', token.slice(2, -2));
+    } else if (token.startsWith('`')) {
+      element(parent, 'code', token.slice(1, -1), 'markdown-inline-code');
+    } else {
+      element(parent, 'em', token.slice(1, -1));
+    }
     cursor = match.index + token.length;
   }
-  if (cursor < value.length) parent.append(document.createTextNode(value.slice(cursor)));
+  if (cursor < String(value || '').length) parent.append(document.createTextNode(String(value || '').slice(cursor)));
 }
-function renderMarkdown(parent, source) {
+function appendMarkdownInlineLines(parent, lines) {
+  lines.forEach((line, index) => {
+    if (index) parent.append(document.createElement('br'));
+    appendMarkdownInline(parent, line);
+  });
+}
+function parseMarkdownBlocks(source) {
   const lines = String(source || '').replaceAll('\r', '').split('\n');
+  const blocks = [];
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
-    if (/^\s*```/.test(line)) {
-      const code = [];
-      index++;
+    if (!line.trim()) { index++; continue; }
+    const fence = line.match(/^\s*```\s*([^`]*)$/);
+    if (fence) {
+      const code = []; index++;
       while (index < lines.length && !/^\s*```/.test(lines[index])) code.push(lines[index++]);
       if (index < lines.length) index++;
-      const pre = element(parent, 'pre', '', 'markdown-code');
-      element(pre, 'code', code.join('\n'));
+      blocks.push({type:'code', language:fence[1].trim(), value:code.join('\n')});
       continue;
     }
     const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/);
-    if (heading) {
-      const node = element(parent, `h${heading[1].length}`, '', 'markdown-heading');
-      appendMarkdownInline(node, heading[2]);
-      index++;
-      continue;
-    }
+    if (heading) { blocks.push({type:'heading', level:heading[1].length, lines:[heading[2]]}); index++; continue; }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { blocks.push({type:'hr'}); index++; continue; }
     if (/^\s*>\s?/.test(line)) {
-      const quote = element(parent, 'blockquote', '', 'markdown-quote');
-      while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
-        const row = element(quote, 'p');
-        appendMarkdownInline(row, lines[index].replace(/^\s*>\s?/, ''));
-        index++;
-      }
-      continue;
+      const quote = [];
+      while (index < lines.length && /^\s*>\s?/.test(lines[index])) quote.push(lines[index++].replace(/^\s*>\s?/, ''));
+      blocks.push({type:'quote', lines:quote}); continue;
     }
-    if (/^\s*[-*+]\s+/.test(line)) {
-      const list = element(parent, 'ul', '', 'markdown-list');
-      while (index < lines.length && /^\s*[-*+]\s+/.test(lines[index])) {
-        const item = element(list, 'li');
-        appendMarkdownInline(item, lines[index].replace(/^\s*[-*+]\s+/, ''));
-        index++;
+    const unordered = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (unordered || ordered) {
+      const orderedList = Boolean(ordered); const items = [];
+      while (index < lines.length) {
+        const match = lines[index].match(orderedList ? /^\s*\d+[.)]\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/);
+        if (!match) break; items.push(match[1]); index++;
       }
-      continue;
+      blocks.push({type:orderedList ? 'ol' : 'ul', items}); continue;
     }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
-      const list = element(parent, 'ol', '', 'markdown-list');
-      while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index])) {
-        const item = element(list, 'li');
-        appendMarkdownInline(item, lines[index].replace(/^\s*\d+[.)]\s+/, ''));
-        index++;
-      }
-      continue;
+    const paragraph = [line]; index++;
+    while (index < lines.length && lines[index].trim()
+      && !/^\s*(?:```|#{1,6}\s|>|[-*+]\s+|\d+[.)]\s+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(lines[index])) paragraph.push(lines[index++]);
+    blocks.push({type:'paragraph', lines:paragraph});
+  }
+  return blocks;
+}
+function renderMarkdownEditable(parent, source) {
+  const blocks = parseMarkdownBlocks(source);
+  blocks.forEach(block => {
+    if (block.type === 'code') {
+      const pre = element(parent, 'pre', '', 'markdown-code markdown-editable-block');
+      pre.dataset.mdType = 'code'; pre.dataset.language = block.language;
+      const code = element(pre, 'code', block.value); code.contentEditable = 'true'; code.spellcheck = false;
+      return;
     }
-    if (!line.trim()) { index++; continue; }
-    const paragraph = element(parent, 'p', '', 'markdown-paragraph');
-    appendMarkdownInline(paragraph, line);
-    index++;
+    if (block.type === 'hr') {
+      const rule = element(parent, 'hr', '', 'markdown-editable-block'); rule.dataset.mdType = 'hr'; return;
+    }
+    if (block.type === 'ul' || block.type === 'ol') {
+      const list = element(parent, block.type, '', 'markdown-list markdown-editable-block'); list.dataset.mdType = block.type;
+      block.items.forEach(value => { const item = element(list, 'li', '', 'markdown-list-item'); item.contentEditable = 'true'; item.spellcheck = true; appendMarkdownInline(item, value); });
+      return;
+    }
+    const tag = block.type === 'heading' ? `h${block.level}` : block.type === 'quote' ? 'blockquote' : 'p';
+    const node = element(parent, tag, '', `markdown-${block.type} markdown-editable-block`);
+    node.dataset.mdType = block.type; if (block.level) node.dataset.level = String(block.level);
+    node.contentEditable = 'true'; node.spellcheck = true; appendMarkdownInlineLines(node, block.lines);
+  });
+  if (!blocks.length) {
+    const empty = element(parent, 'p', '', 'markdown-empty markdown-editable-block');
+    empty.dataset.mdType = 'paragraph'; empty.contentEditable = 'true'; empty.spellcheck = true;
   }
 }
-function renderTextDocument(preview, data, name, path) {
-  let content = data.content || '';
-  const markdown = /\.md$/i.test(data.name || name);
-  const document = element(preview, 'div', '', `file-rendered-document${markdown ? ' markdown-document' : ' plain-document'}`);
-  const draw = () => {
-    document.replaceChildren();
-    if (markdown) renderMarkdown(document, content);
-    else element(document, 'pre', content, 'file-plain-content');
+function serializeInline(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const children = [...node.childNodes].map(serializeInline).join('');
+  const tag = node.tagName.toLowerCase();
+  if (tag === 'br') return '\n';
+  if (tag === 'strong' || tag === 'b') return `**${children}**`;
+  if (tag === 'em' || tag === 'i') return `*${children}*`;
+  if (tag === 'del' || tag === 's') return `~~${children}~~`;
+  if (tag === 'code') return `\`${children.replaceAll('`', '\\`')}\``;
+  if (tag === 'a') return `[${children}](${safeMarkdownHref(node.dataset.markdownHref || node.getAttribute('href') || '')})`;
+  if (tag === 'img') return `![${node.dataset.markdownAlt || node.alt || ''}](${safeMarkdownHref(node.dataset.markdownSrc || node.getAttribute('src') || '')})`;
+  if (tag === 'div' || tag === 'p') return children;
+  return children;
+}
+function serializeMarkdownDocument(editor) {
+  const lines = [];
+  for (const node of [...editor.children]) {
+    const type = node.dataset.mdType;
+    if (type === 'code') { lines.push(`\`\`\`${node.dataset.language || ''}`.trimEnd(), node.textContent || '', '\`\`\`'); continue; }
+    if (type === 'hr') { lines.push('---'); continue; }
+    if (type === 'ul' || type === 'ol') {
+      [...node.children].forEach((item, index) => {
+        const value = serializeInline(item).replace(/\n+/g, ' ').trimEnd();
+        lines.push(type === 'ol' ? `${index + 1}. ${value}` : `- ${value}`);
+      });
+      continue;
+    }
+    const value = serializeInline(node).replace(/\n/g, '\n').trimEnd();
+    if (type === 'heading') lines.push(`${'#'.repeat(Number(node.dataset.level) || 1)} ${value}`);
+    else if (type === 'quote') lines.push(...value.split('\n').map(line => `> ${line}`));
+    else lines.push(value);
+  }
+  const result = lines.join('\n\n');
+  return editor.dataset.trailingNewline === 'true' && result ? `${result}\n` : result;
+}
+function placeCaretAtStart(node) {
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(node); range.collapse(true);
+  selection.removeAllRanges(); selection.addRange(range);
+}
+function splitMarkdownBlock(event, editor) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  const block = event.target.closest?.('[contenteditable="true"]');
+  if (!block || block.closest('pre')) return;
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || !block.contains(selection.anchorNode)) return;
+  event.preventDefault();
+  const range = selection.getRangeAt(0);
+  const beforeRange = range.cloneRange();
+  beforeRange.selectNodeContents(block); beforeRange.setEnd(range.startContainer, range.startOffset);
+  const afterRange = range.cloneRange();
+  afterRange.selectNodeContents(block); afterRange.setStart(range.endContainer, range.endOffset);
+  const before = beforeRange.cloneContents();
+  const after = afterRange.cloneContents();
+  block.replaceChildren(before);
+  const next = block.cloneNode(false);
+  next.removeAttribute('id'); next.replaceChildren(after); next.contentEditable = 'true'; next.spellcheck = block.spellcheck;
+  block.parentNode.insertBefore(next, block.nextSibling);
+  placeCaretAtStart(next);
+  editor.dispatchEvent(new Event('input', {bubbles:true}));
+}
+function bindMarkdownEditing(editor) {
+  editor.addEventListener('keydown', event => splitMarkdownBlock(event, editor));
+  editor.addEventListener('dblclick', event => {
+    const link = event.target.closest?.('a.markdown-link');
+    if (!link) return;
+    const next = window.prompt('修改链接地址', link.dataset.markdownHref || link.getAttribute('href') || '');
+    if (next === null) return;
+    const href = safeMarkdownHref(next);
+    link.dataset.markdownHref = href; link.href = href || '#';
+    editor.dispatchEvent(new Event('input', {bubbles:true}));
+  });
+}
+function createDocumentSaveController(preview, data, path, name, editor, initialContent, status) {
+  let content = initialContent;
+  let timer = null;
+  let saving = false;
+  let dirty = false;
+  const setStatus = (text, state='') => { status.textContent = text; status.dataset.state = state; };
+  const saveNow = async () => {
+    if (saving || !dirty) return;
+    saving = true; setStatus('正在保存…', 'saving');
+    try {
+      const next = editor.classList.contains('markdown-document') ? serializeMarkdownDocument(editor) : editor.value;
+      const result = await workspaceAction({action:'save', path:data.path || path, content:next, revision:data.revision});
+      content = next; data.content = next; data.revision = result.revision || data.revision;
+      dirty = false; workspaceCache.files.set(path, data); setStatus('已保存', 'saved'); $('#notice').textContent = '文件已保存。';
+    } catch (error) {
+      setStatus(error.code === 'revision_conflict' ? '文件已被其他窗口修改' : '保存失败', 'error');
+      $('#notice').textContent = error.message || '文件保存失败。';
+    } finally { saving = false; }
   };
-  draw();
-  const toolbar = element(preview, 'div', '', 'file-editor-toolbar');
-  const edit = button(toolbar, '编辑', () => {
-    preview.replaceChildren();
-    const editor = element(preview, 'textarea', '', 'file-editor');
-    editor.value = content;
+  const markDirty = () => {
+    dirty = true; setStatus('有未保存修改', 'dirty');
+    clearTimeout(timer); timer = setTimeout(saveNow, 850);
+  };
+  editor.addEventListener('input', markDirty);
+  editor.addEventListener('keydown', event => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); saveNow(); }
+  });
+  return {saveNow, markDirty, get content() { return content; }};
+}
+function renderTextDocument(preview, data, name, path) {
+  const content = data.content || '';
+  const markdown = data.preview_type === 'text' && /\.(?:md|markdown)$/i.test(data.name || name);
+  const statusBar = element(preview, 'div', '', 'document-status-bar');
+  const status = element(statusBar, 'span', '已保存', 'file-editor-status');
+  statusBar.setAttribute('aria-live', 'polite');
+  let editor;
+  if (markdown) {
+    editor = element(preview, 'div', '', 'file-rendered-document markdown-document document-editor');
+    editor.setAttribute('role', 'textbox'); editor.setAttribute('aria-multiline', 'true');
     editor.setAttribute('aria-label', `编辑 ${data.name || name}`);
-    const editToolbar = element(preview, 'div', '', 'file-editor-toolbar');
-    const cancel = button(editToolbar, '取消', () => { previewWorkspaceFile(path, name, preview); }, 'quiet-button');
-    const save = button(editToolbar, '保存', async () => {
-      save.disabled = true;
-      try {
-        await workspaceAction({action:'save', path:data.path || path, content:editor.value});
-        content = editor.value;
-        data.content = content;
-        $('#notice').textContent = '文件已保存。';
-        preview.replaceChildren();
-        renderTextDocument(preview, data, name, path);
-      } catch (error) {
-        $('#notice').textContent = error.message || '文件保存失败。';
-        save.disabled = false;
-      }
-    }, 'quiet-button');
-    editor.focus();
-  }, 'quiet-button');
-  edit.title = '编辑文件';
+    editor.dataset.trailingNewline = content.endsWith('\n') ? 'true' : 'false';
+    renderMarkdownEditable(editor, content);
+    bindMarkdownEditing(editor);
+  } else {
+    editor = element(preview, 'textarea', '', 'file-editor direct-text-editor');
+    editor.value = content; editor.setAttribute('aria-label', `编辑 ${data.name || name}`); editor.spellcheck = false;
+  }
+  createDocumentSaveController(preview, data, path, name, editor, content, status);
 }
 async function previewWorkspaceFile(path, name, preview) {
   preview.replaceChildren();
@@ -1512,19 +1690,40 @@ function bindPaneResizers() {
 function show(name,focus=true) {
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
+  const wasOpen = Boolean(opened);
   opened = name;
-  panel.hidden = !name;
-  $('.workspace').classList.toggle('expanded',!!name);
-  applyLayoutPreferences();
   const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
-  $('#panelButton').textContent = name ? `收起${name === '工作环境' ? environmentLabel : '详情'}` : `打开${environmentLabel}`;
-  $('#panelButton').setAttribute('aria-expanded',String(!!name));
-  navigate();
-  panel.replaceChildren();
+  if (panelCloseTimer) { clearTimeout(panelCloseTimer); panelCloseTimer = null; }
   if (!name) {
+    setPanelToggle(false, environmentLabel);
+    panel.setAttribute('aria-hidden', 'true');
+    panel.classList.add('is-closing');
+    $('.workspace').classList.remove('expanded');
+    applyLayoutPreferences();
+    navigate();
+    const finish = () => {
+      if (opened) return;
+      panel.hidden = true;
+      panel.classList.remove('is-closing');
+      panel.replaceChildren();
+    };
+    if (panelMotionDuration()) panelCloseTimer = setTimeout(finish, panelMotionDuration());
+    else finish();
     if (focus) editor.focus();
     return;
   }
+  panel.hidden = false;
+  panel.setAttribute('aria-hidden', 'false');
+  panel.classList.remove('is-closing');
+  if (!wasOpen) {
+    panel.classList.add('is-entering');
+    requestAnimationFrame(() => panel.classList.remove('is-entering'));
+  }
+  setPanelToggle(true, name === '工作环境' ? environmentLabel : '详情');
+  $('.workspace').classList.add('expanded');
+  applyLayoutPreferences();
+  navigate();
+  panel.replaceChildren();
   const header = element(panel,'header');
   if (name === '工作环境') header.className = 'environment-header';
   const heading = element(header, 'div', '', 'inspector-heading');
@@ -1538,7 +1737,12 @@ function show(name,focus=true) {
     element(status, 'span', '', 'environment-status-dot');
     element(status, 'span', runtimeState);
   } else element(heading,'h2',pageTitle(name));
-  const close = button(header, name === '工作环境' ? `收起${area === 'proactive' ? '聊天环境' : '工作环境'}` : '关闭',()=>show(''));
+  const close = button(header, '', ()=>show(''), 'panel-toggle-button panel-close-button');
+  close.setAttribute('aria-label', name === '工作环境' ? '收起工作环境' : '关闭详情');
+  close.title = name === '工作环境' ? '收起工作环境' : '关闭详情';
+  const closeIcon = element(close, 'span', '', 'panel-toggle-icon');
+  closeIcon.setAttribute('aria-hidden', 'true');
+  close.setAttribute('aria-expanded', 'true');
   if (name === '工作环境') {
     renderWorkspaceEnvironment(panel);
   } else if (name === '对话详情') {
@@ -1588,9 +1792,10 @@ function openTask(task) {
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   opened = '工作总览';
   panel.hidden = false;
+  panel.classList.remove('is-closing');
+  panel.setAttribute('aria-hidden', 'false');
   $('.workspace').classList.add('expanded');
-  $('#panelButton').textContent = '收起详情';
-  $('#panelButton').setAttribute('aria-expanded','true');
+  setPanelToggle(true, '详情');
   navigate();
   detail(task);
 }
@@ -1717,7 +1922,7 @@ function restoreDesktop(saved) {
     for (const [id,text] of saved.daily || []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
     editor.value = current.draft || drafts.get(current.id)?.text || '';
     $('#theme').value = saved.theme || 'system'; theme();
-    if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); $('#menu').setAttribute('aria-expanded','false'); }
+    if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); setNavigationToggle(false); }
     if (saved.area==='work') setArea('work');
     else { area = 'daily'; navigate(); render(); }
     if (opened) show(opened, false);
@@ -2035,6 +2240,7 @@ layout('c');
 setConnectionState(connectionState);
 render();
 bindPaneResizers();
+setNavigationToggle(innerWidth > 1020 && !document.body.classList.contains('hide-nav'));
 if (desktop) show('工作环境', false);
 
 const states = {running:'正在处理',completed:'已完成',awaiting_user:'等待确认',pending:'排队中',scheduled:'等待开始',
