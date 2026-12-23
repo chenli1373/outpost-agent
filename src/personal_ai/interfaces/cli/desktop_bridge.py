@@ -685,11 +685,26 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
+            schedule_create = self.path == '/schedules'
             schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|run)', urlsplit(self.path).path)
-            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_action)
+            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if schedule_create:
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        return self.send_error(400)
+                    result = call('/runtime/schedules', 'POST', payload)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '定时任务创建失败'}, ensure_ascii=False).encode(), status=502)
             if schedule_action:
                 plan_id, action = schedule_action.groups()
                 try:

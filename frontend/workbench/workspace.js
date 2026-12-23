@@ -2777,6 +2777,84 @@ async function scheduleSettings(plan) {
   }, locked ? 'quiet-button' : 'primary');
   form.addEventListener('submit', event => { event.preventDefault(); save.click(); });
 }
+function scheduleLocalDateTime(timestamp) {
+  const date = new Date(timestamp);
+  const pad = value => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function scheduleCreatePage() {
+  if (!scheduleOverlay) return;
+  scheduleOverlay.replaceChildren();
+  const page = element(scheduleOverlay, 'div', '', 'schedule-page schedule-create-page');
+  const header = element(page, 'div', '', 'schedule-page-header');
+  const copy = element(header, 'div');
+  element(copy, 'h3', '新建定时任务');
+  element(copy, 'p', '填写任务内容和执行时间，创建后会由本机调度器按计划执行。');
+  const headerActions = element(header, 'div', '', 'schedule-tools');
+  button(headerActions, '取消', () => openSchedulePage(), 'quiet-button');
+  const form = element(page, 'form', '', 'schedule-settings-form');
+  form.setAttribute('aria-label', '新建定时任务');
+  const now = Date.now();
+  const defaultDue = now + 60 * 60 * 1000;
+  const defaultExpires = defaultDue + 7 * 24 * 60 * 60 * 1000;
+  const text = scheduleSettingField(form, '任务内容', 'text', '', {type:'textarea', help:'这是定时任务真正交给 Outpost 执行的内容。'});
+  text.placeholder = '例如：每天早上整理今天的重要安排';
+  const kind = scheduleSettingSelect(form, '任务类型', 'kind', 'task', [['task','工作任务'],['reminder','提醒']], {help:'工作任务可以调用模型；提醒只负责按时提醒。'});
+  const due = scheduleSettingField(form, '首次执行时间', 'due', scheduleLocalDateTime(defaultDue), {type:'datetime-local', help:'按当前电脑的本地时间填写，必须晚于现在。'});
+  const repeat = scheduleSettingSelect(form, '执行周期', 'repeat_seconds', '', [['','一次性任务'],['3600','每小时'],['86400','每天'],['604800','每周']], {help:'一次性任务不会重复执行。'});
+  const expires = scheduleSettingField(form, '授权有效期至', 'expires', scheduleLocalDateTime(defaultExpires), {type:'datetime-local', help:'授权截止后，任务不会继续执行。'});
+  const window = scheduleSettingField(form, '补跑窗口（秒）', 'window', 604800, {type:'number', help:'错过执行时间后，仍允许补跑的时间范围。'});
+  const timeLimit = scheduleSettingField(form, '单次最长执行（秒）', 'time_limit', 300, {type:'number'});
+  const modelCalls = scheduleSettingField(form, '模型调用额度', 'model_calls', 4, {type:'number'});
+  const toolCalls = scheduleSettingField(form, '工具调用额度', 'tool_calls', 0, {type:'number', help:'需要联网或读取工具时再提高此额度。'});
+  const networkField = element(form, 'label', '', 'schedule-setting-check');
+  const network = element(networkField, 'input');
+  network.type = 'checkbox';
+  element(networkField, 'span', '允许联网');
+  element(networkField, 'small', '开启后，任务可能访问外部网络；请只为确实需要的任务开启。');
+  const error = element(form, 'p', '', 'schedule-history-error');
+  error.hidden = true;
+  error.setAttribute('role', 'alert');
+  const actions = element(form, 'div', '', 'schedule-settings-actions');
+  button(actions, '取消', () => openSchedulePage(), 'quiet-button');
+  const submit = button(actions, '创建任务', async () => {
+    error.hidden = true;
+    const content = text.value.trim();
+    const dueDate = due.value ? new Date(due.value) : null;
+    const expiresDate = expires.value ? new Date(expires.value) : null;
+    const repeatSeconds = repeat.value ? Number(repeat.value) : null;
+    const windowSeconds = Number(window.value);
+    const timeLimitSeconds = Number(timeLimit.value);
+    const modelCallLimit = Number(modelCalls.value);
+    const toolCallLimit = Number(toolCalls.value);
+    const problems = !content ? '请填写任务内容。' : !dueDate || Number.isNaN(dueDate.getTime()) || dueDate.getTime() <= Date.now() ? '首次执行时间必须晚于现在。' : !expiresDate || Number.isNaN(expiresDate.getTime()) || expiresDate.getTime() <= dueDate.getTime() ? '授权有效期必须晚于首次执行时间。' : !Number.isInteger(windowSeconds) || windowSeconds < 60 ? '补跑窗口至少为 60 秒。' : !Number.isInteger(timeLimitSeconds) || timeLimitSeconds < 30 ? '单次最长执行时间至少为 30 秒。' : !Number.isInteger(modelCallLimit) || modelCallLimit < 1 ? '模型调用额度至少为 1 次。' : !Number.isInteger(toolCallLimit) || toolCallLimit < 0 ? '工具调用额度不能小于 0。' : kind.value === 'reminder' && (network.checked || toolCallLimit > 0) ? '提醒任务不能开启联网或工具调用。' : '';
+    if (problems) { error.textContent = problems; error.hidden = false; return; }
+    submit.disabled = true;
+    submit.textContent = '创建中…';
+    try {
+      const payload = {kind:kind.value, text:content, due:dueDate.toISOString(), expires:expiresDate.toISOString(), repeat_seconds:repeatSeconds, window:windowSeconds, time_limit:timeLimitSeconds, model_calls:modelCallLimit, tool_calls:kind.value === 'reminder' ? 0 : toolCallLimit, network:kind.value === 'reminder' ? false : network.checked, creation_key:crypto.randomUUID(), confirmed:true};
+      const response = await fetch('/schedules', {method:'POST', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify(payload), cache:'no-store'});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw Error(data.error || '定时任务创建失败');
+      $('#notice').textContent = `定时任务已创建：${data.spec?.title || content.slice(0, 40)}`;
+      openSchedulePage();
+    } catch (createError) {
+      error.textContent = createError.message || '定时任务创建失败，请重试。';
+      error.hidden = false;
+      submit.disabled = false;
+      submit.textContent = '创建任务';
+    }
+  }, 'primary');
+  form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+  kind.addEventListener('change', () => {
+    const reminder = kind.value === 'reminder';
+    network.checked = reminder ? false : network.checked;
+    network.disabled = reminder;
+    toolCalls.disabled = reminder;
+  });
+  kind.dispatchEvent(new Event('change'));
+  text.focus();
+}
 function closeSchedulePage() {
   if (!scheduleOverlay) return;
   scheduleOverlay.hidden = true;
@@ -2812,9 +2890,7 @@ async function openSchedulePage(focus=true) {
   }
 }
 function scheduleCreatePrompt() {
-  editor.placeholder = '例如：每周一早上九点生成 AI 技术周报';
-  $('#notice').textContent = '请在输入框描述要定时完成的事情，Outpost 会先核对时间和范围。';
-  editor.focus();
+  scheduleCreatePage();
 }
 function scheduleTitle(plan) { return plan.spec?.title || plan.spec?.text || '未命名定时任务'; }
 function scheduleRunTime(run) {

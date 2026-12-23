@@ -1283,6 +1283,10 @@
     [data-desktop=true] .schedule-history-item small { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     [data-desktop=true] .schedule-history-item .schedule-history-status { display:inline-flex; align-items:center; gap:5px; color:var(--muted); white-space:nowrap; }
     [data-desktop=true] .schedule-history-error { margin:10px 0; padding:10px 11px; border:1px solid color-mix(in srgb, var(--red) 25%, var(--line)); border-radius:9px; color:var(--red); font-size:11px; line-height:1.5; }
+    [data-desktop=true] .schedule-setting-check { display:grid; grid-template-columns:18px minmax(0,1fr); align-items:center; gap:7px; margin:4px 0 12px; color:var(--text); font-size:12px; }
+    [data-desktop=true] .schedule-setting-check input { width:15px; height:15px; margin:0; accent-color:var(--blue); }
+    [data-desktop=true] .schedule-setting-check small { grid-column:2; color:var(--muted); font-size:10px; line-height:1.45; }
+    [data-desktop=true] .schedule-create-page .schedule-settings-form { max-width:680px; }
     @media (max-width: 520px) {
       [data-desktop=true] .schedule-page-header { align-items:stretch; flex-direction:column; }
       [data-desktop=true] .schedule-history-item { grid-template-columns:1fr auto; }
