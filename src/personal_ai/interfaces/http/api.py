@@ -642,6 +642,11 @@ class MainConversationSessionChange(BaseModel):
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
+class MainConversationFork(BaseModel):
+    message_id: int = Field(gt=0, le=2**63 - 1, strict=True)
+    prompt: str | None = Field(default=None, min_length=1, max_length=4000, pattern=r'\S')
+
+
 class MainConversationPrompt(RuntimePrompt):
     model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -5327,6 +5332,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if desktop_notifications is not None:
                 desktop_notifications.withdraw_proactive()
             return {'model_selection': selection, 'api_changed': changed} if selection else {}
+
+    @app.post('/main-conversation/fork')
+    async def fork_main_conversation(request: MainConversationFork):
+        if main_reply_lock.locked():
+            raise StateConflict('请等当前聊天回复结束后再创建分支')
+        async with main_reply_lock:
+            result = proactive.fork_main_session_before(request.message_id, prompt=request.prompt)
+            return result | {'conversation_space': 'main', 'session_kind': 'main_conversation'}
 
     @app.put('/main-conversation/session')
     async def update_main_conversation_session(request: MainConversationSessionChange):

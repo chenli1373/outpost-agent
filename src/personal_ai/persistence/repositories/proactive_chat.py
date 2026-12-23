@@ -1030,8 +1030,42 @@ class ProactiveChatRecords(WorkContext):
                 enabled=0,paused=0,pause_reason='none',unanswered_count=0,next_due_at=NULL,
                 activity_revision=activity_revision+1,updated_at=? WHERE id=1''', (self.clock().isoformat(),))
 
-    def delete_conversation(self):
-        self.change_session('delete')
+    def fork_main_session_before(self, message_id, *, prompt=None):
+        """Create an immutable conversation branch before a user turn.
+
+        The source session and its evidence remain untouched. The new session
+        receives only the messages before the selected user turn; the caller
+        sends the replacement prompt as a new turn after switching to it.
+        """
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            source_session = self._active_session(db)
+            target = db.execute("""SELECT id,role,content,created_at,image_count
+                FROM main_conversation_messages WHERE id=? AND session_id=?""", (message_id, source_session)).fetchone()
+            if target is None:
+                raise StateConflict('这条消息不在当前总会话中。')
+            user = target
+            if target['role'] == 'assistant':
+                user = db.execute("""SELECT id,role,content,created_at,image_count
+                    FROM main_conversation_messages WHERE session_id=? AND role='user' AND id<?
+                    ORDER BY id DESC LIMIT 1""", (source_session, message_id)).fetchone()
+            if user is None or user['role'] != 'user':
+                raise StateConflict('只能从用户消息开始创建会话分支。')
+            replacement = (prompt if prompt is not None else user['content']).strip()
+            if not replacement:
+                raise StateConflict('新的消息内容不能为空。')
+            selected = db.execute('SELECT model_selection FROM main_conversation_sessions WHERE id=?', (source_session,)).fetchone()
+            child = db.execute('INSERT INTO main_conversation_sessions(model_selection) VALUES (?) RETURNING id',
+                               (selected['model_selection'] if selected else None,)).fetchone()[0]
+            history = db.execute("""SELECT role,source,content,created_at,image_count
+                FROM main_conversation_messages WHERE session_id=? AND id<? ORDER BY id""",
+                                 (source_session, user['id'])).fetchall()
+            for row in history:
+                self._append_message(db, row['role'], row['source'], row['content'], row['created_at'],
+                                     image_count=row['image_count'] or 0, session_id=child)
+            db.execute("""UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
+                updated_at=? WHERE id=1""", (child, self.clock().isoformat()))
+            return {'session_id': child, 'source_session_id': source_session, 'prompt': replacement}
 
     def sessions(self, *, archived=False):
         with self.store.session() as db:

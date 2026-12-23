@@ -685,7 +685,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
-                       '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/chat/stop', '/artifact-action',
+                       '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/chat/stop', '/conversation-fork', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
@@ -729,6 +729,16 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error': '定时任务操作暂时无法确认'}, ensure_ascii=False).encode(), status=502)
+            if self.path == '/conversation-fork':
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(size)) if size else {}
+                    result = call('/main-conversation/fork', 'POST', payload if isinstance(payload, dict) else {})
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode(), status=201)
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '会话分支创建失败'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/chat/stop':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))

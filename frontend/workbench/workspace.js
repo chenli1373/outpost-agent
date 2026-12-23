@@ -1061,7 +1061,7 @@ function render() {
       button(actions,'待我处理',()=>show('待我处理'));
     }
   }
-  for (const message of current.messages) {
+  for (const [messageIndex, message] of current.messages.entries()) {
     const user = message.role === 'user';
     const article = element(thread,'article','',user ? 'message user' : 'message assistant');
     if (!user) element(article,'span','O','avatar');
@@ -1095,6 +1095,13 @@ function render() {
       renderTrace(content, message.trace);
       if (message.plan) hubChoices(content, message.plan);
       copyText(content,message.content,'复制回复');
+      if (live && area === 'daily' && message.id) {
+        const previousUser = [...current.messages.slice(0, messageIndex)].reverse().find(item => item.role === 'user');
+        if (previousUser?.content) {
+          const regenerate = button(content,'重新生成',()=>forkAndSend(message.id, previousUser.content),'message-edit-button');
+          regenerate.title = '保留当前会话，从这条回复前创建新会话并重新发送原问题';
+        }
+      }
     }
     if (!live && current === sessions[0] && message === current.messages[1]) {
       const file = button(content,'',()=>show('产物'),'result-card');
@@ -2202,6 +2209,25 @@ async function refreshNavigationSummary() {
     proactiveUnread = Boolean((navigationSummary.proactive_messages || navigationSummary.main_conversation)?.unread);
     navigate();
   } catch {}
+}
+async function forkAndSend(messageId, prompt) {
+  if (!live || busy || area !== 'daily' || !messageId || !prompt) return;
+  try {
+    const response = await fetch('/conversation-fork', {
+      method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+      body:JSON.stringify({message_id:messageId, prompt})
+    });
+    if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '会话分支创建失败');
+    const data = await response.json();
+    await sync();
+    editor.value = data.prompt || prompt;
+    attachments = [];
+    renderAttachments();
+    $('#notice').textContent = '已从这里创建新会话，确认后重新发送。';
+    editor.focus();
+  } catch (error) {
+    $('#notice').textContent = error.message || '会话分支创建失败，请稍后重试。';
+  }
 }
 async function stopCurrentChat() {
   if (!busy || area !== 'daily' || !activeRequestId) return;
