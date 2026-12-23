@@ -32,13 +32,13 @@ let panelCloseTimer = null;
 function theme() {
   const value = $('#theme').value;
   document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
+  syncDesktopWindowState();
 }
 system.onchange = theme;
-$('#theme').onchange = theme;
+$('#theme').onchange = () => { theme(); saveDesktop(true); };
 // Linux desktop opens in a calm dark workbench by default. The user can still
 // choose Light or System, and a saved desktop preference is restored below.
 if (desktop) $('#theme').value = 'dark';
-theme();
 const moreIcon = '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3.5" cy="9" r="1.55"></circle><circle cx="9" cy="9" r="1.55"></circle><circle cx="14.5" cy="9" r="1.55"></circle></svg>';
 function element(parent, tag, text='', className='') {
   const node = document.createElement(tag);
@@ -124,6 +124,7 @@ let wechatSessionSnapshot = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = 'daily';
+theme();
 let proactiveSessions = [];
 let proactiveCurrent = null;
 let proactiveLoading = false;
@@ -149,25 +150,21 @@ function syncDesktopWindowState() {
   }));
 }
 function updateDesktopChrome() {
-  const sessionName = session => {
-    const title = session?.messages?.find(message => message.role === 'user')?.content || session?.title;
-    return title ? String(title).replace(/\s+/g, ' ').trim().slice(0, 28) : '';
-  };
-  const currentName = area === 'work' ? (sessionName(current) || '新工作对话')
-    : area === 'proactive' ? (sessionName(proactiveCurrent) || '主动聊天') : '总会话';
   const context = $('#workspaceContext');
   const detail = $('#workspaceContextDetail');
-  if (context) context.textContent = area === 'work' ? '工作进展' : area === 'proactive' ? '主动聊天' : '主会话';
-  if (detail) detail.textContent = area === 'work' ? currentName : area === 'proactive' ? '独立上下文' : '总会话';
+  context.textContent = area === 'work' ? '工作对话' : area === 'proactive' ? '主动聊天' : '总会话';
+  detail.textContent = area === 'work' ? navigationLabel('work_tasks') : area === 'proactive' ? '独立上下文' : '';
+  if (!scheduleOverlay.hidden) {
+    context.textContent = '定时任务';
+    detail.textContent = '';
+  }
+  detail.hidden = !detail.textContent;
   if (!desktop) return;
-  const space = $('#desktopSpace');
   const state = $('#desktopState');
   const next = $('#desktopNext');
-  if (!space || !state) return;
-  space.textContent = area === 'work' ? `工作 · ${currentName}` : currentName;
   const binding = $('#desktopBinding');
   if (binding) {
-    if (area === 'proactive') binding.textContent = '独立上下文';
+    if (area === 'proactive') binding.textContent = '';
     else if (wechatState?.bound) binding.textContent = `微信绑定 · ${wechatSessionSnapshot?.current_title || '当前会话待核对'}`;
     else binding.textContent = '';
   }
@@ -187,8 +184,7 @@ function updateDesktopChrome() {
     state.textContent = `${navigationSummary.work_tasks.pending_approval} 个待确认`;
     state.dataset.tone = 'waiting'; if (next) next.textContent = '打开待我处理'; return;
   }
-  state.textContent = area === 'work' ? '可以交办工作' : '可以继续聊天';
-  if (next) next.textContent = area === 'work' ? '直接描述下一步' : '直接输入问题';
+  state.textContent = area === 'proactive' ? '不会读取工作内容' : area === 'work' ? '当前目录' : '可直接聊天或交办工作';
 }
 const mode = $('#mode');
 if (mode) mode.textContent = live ? (document.documentElement.dataset.mode === 'daily' ? '主会话' : '开发会话') : '离线演示';
@@ -713,7 +709,7 @@ function navigate() {
 
   const work = navSection(nav, '工作对话', '当前目录');
   const total = button(work, '', () => { setArea('daily'); }, 'area-item');
-  const totalActive = area === 'daily';
+  const totalActive = scheduleOverlay.hidden && area === 'daily';
   total.classList.toggle('active', totalActive);
   total.setAttribute('aria-current', String(totalActive));
   element(total, 'strong', '总会话');
@@ -721,7 +717,7 @@ function navigate() {
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
   renderSessionGroups(work, workSessions.filter(sessionMatches), (parent, session) => {
     const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
-    const active = area === 'work' && session === current;
+    const active = scheduleOverlay.hidden && area === 'work' && session === current;
     sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作 Session', sessionStatus(session, active));
   });
   const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
@@ -729,13 +725,13 @@ function navigate() {
 
   const chat = navSection(nav, '主动聊天', '独立上下文');
   const proactive = button(chat, '', () => setArea('proactive'), 'area-item');
-  const proactiveActive = area === 'proactive';
+  const proactiveActive = scheduleOverlay.hidden && area === 'proactive' && !proactiveCurrent;
   proactive.classList.toggle('active', proactiveActive);
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
   renderSessionGroups(chat, proactiveSessions.filter(sessionMatches), (parent, session) => {
-    const active = area === 'proactive' && session.id === proactiveCurrent?.id;
+    const active = scheduleOverlay.hidden && area === 'proactive' && session.id === proactiveCurrent?.id;
     sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), active, '独立聊天 Session', sessionStatus(session, active));
   });
   const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
@@ -748,11 +744,16 @@ function navigate() {
     ['定时任务', '查看计划中的工作', ''],
     ['设置', '连接与提醒', '']
   ];
-  const toolIcons = { '工作总览':'≡', '微信连接': '◉', '定时任务': '◷', '设置': '⚙' };
+  const toolIcons = {
+    '工作总览':'M4 3.5h16a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM7 9l1.5 1.5L11 7.7M14 9h3M7 15h10',
+    '微信连接':'M15 9c0-3.3-3-5.5-6.5-5.5S2 6 2 9c0 1.8.9 3.3 2.4 4.3L4 16l3-1.6 1.4.1M22 14.6c0-3-2.7-5.1-6-5.1s-6 2.1-6 5.1 2.7 5 6 5l1.9-.3 2.8 1.4-.5-2.6a4.6 4.6 0 0 0 1.8-3.5ZM14 14h.1m3.6 0h.1',
+    '定时任务':'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2',
+    '设置':'M3 7h4m5 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM17 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z'
+  };
   for (const [name, detail, kind] of tools) {
     const item = button(lowFrequency, pageTitle(name), () => show(name), 'side-item');
-    if (opened === name) item.classList.add('active');
-    item.dataset.toolIcon = toolIcons[name] || '•';
+    if ((scheduleOverlay.hidden ? opened : '定时任务') === name) item.classList.add('active');
+    item.insertAdjacentHTML('afterbegin', `<svg class="nav-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="${toolIcons[name]}"/></svg>`);
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
     if (kind === 'work' && livePendingCount) element(item,'span',`${livePendingCount} 待处理`,'badge');
     if (kind === 'wechat') {
@@ -1292,7 +1293,8 @@ function render() {
   const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
   setPanelToggle(!!opened, environmentLabel);
   $('#details').setAttribute('aria-label', environmentLabel);
-  $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
+  $('#context').hidden = desktop;
+  if (!desktop) $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
   thread.replaceChildren();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
@@ -1315,7 +1317,8 @@ function render() {
     if (user) {
       element(content,'div',message.content,'message-text');
       if (live && area === 'daily') {
-        const edit = button(content,'编辑为新消息',()=>{
+        const actions = element(content,'div','','message-actions');
+        const edit = button(actions,'编辑为新消息',()=>{
           if (busy) return;
           editor.value = message.content || '';
           attachments = [];
@@ -1326,7 +1329,7 @@ function render() {
         },'message-edit-button');
         edit.title = '将这条消息带回输入框，作为新消息发送';
         if (message.id) {
-          const handoff = button(content,'保存工作摘要',()=>createHandoff(message),'handoff-button');
+          const handoff = button(actions,'保存工作摘要',()=>createHandoff(message),'handoff-button');
           handoff.dataset.handoffMessage = String(message.id);
           handoff.title = '仅在你明确点击后创建交接摘要，不会直接执行任务';
         }
@@ -1340,11 +1343,12 @@ function render() {
       readReply(element(content,'div','','message-text'),message.content);
       renderTrace(content, message.trace);
       if (message.plan) hubChoices(content, message.plan);
-      copyText(content,message.content,'复制回复');
+      const actions = element(content,'div','','message-actions');
+      copyText(actions,message.content,'复制回复');
       if (live && area === 'daily' && message.id) {
         const previousUser = [...current.messages.slice(0, messageIndex)].reverse().find(item => item.role === 'user');
         if (previousUser?.content) {
-          const regenerate = button(content,'重新生成',()=>forkAndSend(message.id, previousUser.content),'message-edit-button');
+          const regenerate = button(actions,'重新生成',()=>forkAndSend(message.id, previousUser.content),'message-edit-button');
           regenerate.title = '保留当前会话，从这条回复前创建新会话并重新发送原问题';
         }
       }
@@ -1476,7 +1480,6 @@ function renderWorkspaceEnvironment(parent) {
   const directoryToggle = button(directoryHeading, '▸', () => toggleRootDirectory(), 'file-tree-root-toggle');
   directoryToggle.setAttribute('aria-label', '展开工作目录');
   directoryToggle.title = '展开工作目录';
-  element(directoryHeading, 'span', '', 'file-pane-folder-icon');
   const directoryTitle = element(directoryHeading, 'strong', '工作目录', 'file-pane-title');
   const directoryTools = element(directoryHeading, 'div', '', 'file-pane-tools');
   const selectedParent = () => tree.dataset.selectedKind === 'directory'
@@ -1550,7 +1553,7 @@ function renderWorkspaceEnvironment(parent) {
     const current = previewTabsState.get(path);
     previewHost.replaceChildren();
     if (!current) {
-      element(previewHost, 'p', '选择左侧文件后，在这里查看内容。', 'environment-empty');
+      element(previewHost, 'p', '选择文件以预览', 'environment-empty');
       return;
     }
     previewHost.append(current.view);
@@ -2204,16 +2207,15 @@ function bindResizer(node, kind) {
   node.dataset.bound = 'true';
   const adjust = (clientX, rect) => {
     if (kind === 'sidebar') {
-      const max = Math.min(380, Math.max(260, rect.width * .34));
+      const available = workspace.classList.contains('expanded') ? rect.width - 766 : rect.width;
+      const max = Math.min(380, rect.width * .34, available);
       layoutPreferences.sidebar = clampLayout(clientX - rect.left, 220, max);
     } else if (kind === 'inspector') {
-      const max = Math.min(720, Math.max(440, rect.width * .44));
-      layoutPreferences.inspector = clampLayout(rect.right - clientX, 380, max);
+      const available = rect.right - $('.main').getBoundingClientRect().left - 366;
+      layoutPreferences.inspector = clampLayout(rect.right - clientX, 394, Math.min(720, available));
     } else {
-      const split = node.closest('.environment-document-split');
-      if (!split) return;
-      const width = split.getBoundingClientRect().width;
-      layoutPreferences.documents = clampLayout(((clientX - split.getBoundingClientRect().left) / width) * 100, 28, 62);
+      const width = clampLayout(clientX - rect.left, 156, rect.width - 170);
+      layoutPreferences.documents = clampLayout(width / rect.width * 100, 28, 62);
     }
     applyLayoutPreferences();
   };
@@ -2240,10 +2242,11 @@ function bindResizer(node, kind) {
     const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
     if (!direction) return;
     event.preventDefault();
-    if (kind === 'sidebar') layoutPreferences.sidebar += direction * 16;
-    else if (kind === 'inspector') layoutPreferences.inspector -= direction * 16;
-    else layoutPreferences.documents += direction * 3;
-    applyLayoutPreferences(); saveLayoutPreferences();
+    const split = kind === 'documents' ? node.closest('.environment-document-split') : workspace;
+    const rect = split.getBoundingClientRect();
+    const edge = node.getBoundingClientRect();
+    adjust((kind === 'inspector' ? edge.right : edge.left) + direction * 16, rect);
+    saveLayoutPreferences();
   });
 }
 function bindPaneResizers() {
@@ -2293,10 +2296,11 @@ function show(name,focus=true) {
   navigate();
   panel.replaceChildren();
   const header = element(panel,'header');
-  if (name === '工作环境') header.className = 'environment-header';
+  header.className = name === '工作环境' ? 'environment-header' : 'inspector-title';
   const heading = element(header, 'div', '', 'inspector-heading');
   if (name === '工作环境') {
     const activeChat = area === 'proactive';
+    heading.classList.toggle('chat-heading', activeChat);
     const icon = element(heading, 'span', '', `environment-header-icon${activeChat ? ' chat' : ''}`);
     icon.setAttribute('aria-label', activeChat ? '主动聊天空间' : '沙箱工作区');
     element(heading,'h2',activeChat ? '聊天环境' : '沙箱');
@@ -3542,11 +3546,14 @@ function closeSchedulePage() {
   scheduleOverlay.hidden = true;
   scheduleOverlay.setAttribute('aria-hidden', 'true');
   scheduleOverlay.replaceChildren();
+  navigate();
 }
 async function openSchedulePage(focus=true) {
   if (!scheduleOverlay) return;
   if (opened) show('');
+  drawer(false);
   scheduleOverlay.hidden = false;
+  navigate();
   scheduleOverlay.setAttribute('aria-hidden', 'false');
   scheduleOverlay.replaceChildren();
   const loading = element(scheduleOverlay, 'p', '正在读取定时任务…', 'schedule-summary');
@@ -3556,7 +3563,7 @@ async function openSchedulePage(focus=true) {
     if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
     scheduleOverlay.replaceChildren();
     renderSchedulePage(scheduleOverlay, plans);
-    if (focus) scheduleOverlay.querySelector('button')?.focus({preventScroll:true});
+    if (focus) scheduleOverlay.querySelector('.schedule-page-header')?.focus({preventScroll:true});
   } catch (error) {
     if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
     scheduleOverlay.replaceChildren();
@@ -3697,6 +3704,7 @@ function renderSchedulePage(list, plans) {
   const schedules = plans;
   const page = element(list,'div','','schedule-page');
   const header = element(page,'header','','schedule-page-header');
+  header.tabIndex=-1;
   element(header,'h3','定时任务');
   const actions = element(header,'div','','schedule-tools');
   button(actions,'返回对话',closeSchedulePage);

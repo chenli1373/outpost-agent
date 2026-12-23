@@ -96,18 +96,19 @@ def main():
 
     provider = Gtk.CssProvider()
     provider.load_from_data(b"""
-        /* Use the user's GTK theme for the window shell. Outpost only owns
-           the feedback of its own toolbar buttons. */
+        /* Continue the workbench surface behind the native window controls. */
         .outpost-titlebar, .outpost-titlebar.titlebar {
             min-height: 44px;
-            background-color: #2b2d31;
-            color: #f5f5f7;
-            border-bottom: 1px solid rgba(255,255,255,0.08);
+            background-image: none;
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+            border-bottom: 1px solid alpha(@theme_fg_color, 0.09);
             box-shadow: none;
         }
+        .outpost-titlebar.light { background-color: #f1f4f8; color: #192333; }
+        .outpost-titlebar.dark { background-color: #191c22; color: #eef1f7; }
         .outpost-titlebar:backdrop {
-            background-color: #303236;
-            color: #d7d9de;
+            color: alpha(@theme_fg_color, 0.75);
         }
         .outpost-titlebar button, .outpost-titlebar button.flat {
             min-width: 32px;
@@ -149,7 +150,11 @@ def main():
             # This is an application-local preference; it does not change the
             # user's global GTK theme. It keeps the native titlebar aligned
             # with the WebKit workbench when the user explicitly selects a mode.
-            settings.set_property('gtk-application-prefer-dark-theme', theme == 'dark')
+            style = bar.get_style_context()
+            if not style.has_class(theme):
+                style.remove_class('dark' if theme == 'light' else 'light')
+                style.add_class(theme)
+                settings.set_property('gtk-application-prefer-dark-theme', theme == 'dark')
 
     manager.register_script_message_handler('windowState')
     manager.connect('script-message-received::windowState', window_state)
