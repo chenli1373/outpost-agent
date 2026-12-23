@@ -983,6 +983,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     foreground_chat_clients = {}
     proactive = None
     chat_job = None
+    active_main_chat = None
     dream_job = None
     backup_wake = asyncio.Event()
     replay_monitors: set[asyncio.Task] = set()
@@ -5575,7 +5576,30 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/main-conversation')
     async def reply_main_chat(request: MainConversationPrompt, http_request: Request):
-        return await reply_main_conversation(request, request_id=http_request.headers.get('X-Request-ID') or request.request_id)
+        nonlocal active_main_chat
+        current = asyncio.current_task()
+        request_id = http_request.headers.get('X-Request-ID') or request.request_id
+        if active_main_chat is not None and not active_main_chat['task'].done():
+            raise StateConflict('当前普通聊天仍在处理中')
+        active_main_chat = {'task': current, 'request_id': request_id, 'entry': request.entry}
+        try:
+            return await reply_main_conversation(request, request_id=request_id)
+        finally:
+            if active_main_chat is not None and active_main_chat['task'] is current:
+                active_main_chat = None
+
+    @app.post('/main-conversation/interrupt')
+    async def interrupt_main_chat(request: dict | None = None):
+        active = active_main_chat
+        if active is None or active['task'].done():
+            raise HTTPException(409, '当前没有可中断的普通聊天')
+        request_id = request.get('request_id') if isinstance(request, dict) else None
+        if request_id and request_id != active['request_id']:
+            raise HTTPException(409, '当前运行编号已变化，请重新读取状态')
+        if active['entry'] != 'desktop':
+            raise HTTPException(403, '只能从桌面工作台中断桌面普通聊天')
+        active['task'].cancel()
+        return {'interrupted': True, 'request_id': active['request_id'], 'status': 'cancelling'}
 
     async def reply_wechat_proactive(text, generation, *, answer_to=None, request_id=None):
         return await reply_wechat_chat(text, generation, answer_to=answer_to, request_id=request_id)
@@ -5823,6 +5847,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, conversation_hints=conversation_hints)
+        except asyncio.CancelledError:
+            ledger.finish(envelope.request_id, status='cancelled', decision={
+                'protocol_version': 'conversation-1.5',
+                'target': target.dump(),
+                'status': 'cancelled',
+                'error_category': 'user_interrupt',
+                'error': '普通聊天被用户中断',
+            })
+            raise
         except BaseException as error:
             ledger.finish(envelope.request_id, status='failed', decision={
                 'protocol_version': 'conversation-1.5',

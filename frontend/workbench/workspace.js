@@ -118,6 +118,7 @@ let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
 let retryRequest = null;
+let activeRequestId = null;
 let sessionQuery = '';
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
@@ -262,6 +263,7 @@ function setConnectionState(state) {
 function requireRefresh(stale, message) {
   stamp = '';
   $('#delegate').disabled = $('#sendButton').disabled = true;
+  $('#stopButton').hidden = true;
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
   renderRecovery();
@@ -2189,9 +2191,24 @@ async function refreshNavigationSummary() {
     navigate();
   } catch {}
 }
+async function stopCurrentChat() {
+  if (!busy || area !== 'daily' || !activeRequestId) return;
+  const stop = $('#stopButton');
+  stop.disabled = true;
+  $('#notice').textContent = '正在中断…';
+  try {
+    const response = await fetch('/chat/stop', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({request_id:activeRequestId})});
+    if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '中断状态暂时无法确认');
+  } catch (error) {
+    $('#notice').textContent = error.message || '中断状态暂时无法确认';
+    stop.disabled = false;
+  }
+}
 async function sync(text, target, sentImages=[], requestId=null) {
   if (busy) return;
   busy = true;
+  activeRequestId = text ? requestId : null;
+  $('#stopButton').hidden = !(area === 'daily' && text);
   if (!stamp) setConnectionState('connecting');
   let stale = false;
   $('#delegate').disabled = $('#sendButton').disabled = true;
@@ -2266,6 +2283,8 @@ async function sync(text, target, sentImages=[], requestId=null) {
     requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
   } finally {
     busy = false;
+    activeRequestId = null;
+    $('#stopButton').hidden = true;
     editor.readOnly = false;
     $('#delegate').disabled = $('#sendButton').disabled = !stamp;
     const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
@@ -2492,6 +2511,7 @@ function send() {
   }
 }
 $('#sendButton').onclick = send;
+$('#stopButton').onclick = stopCurrentChat;
 layout('c');
 setConnectionState(connectionState);
 render();

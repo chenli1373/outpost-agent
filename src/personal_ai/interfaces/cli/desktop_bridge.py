@@ -685,7 +685,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
-                       '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
+                       '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/chat/stop', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
@@ -729,6 +729,16 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error': '定时任务操作暂时无法确认'}, ensure_ascii=False).encode(), status=502)
+            if self.path == '/chat/stop':
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(size)) if size else {}
+                    result = call('/main-conversation/interrupt', 'POST', payload if isinstance(payload, dict) else {})
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode(), status=202)
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)}, ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '中断请求暂时无法确认'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/workspace-action':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -1096,7 +1106,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             return self.send_error(400)
                         call('/main-conversation/session', 'PUT', change)
                         data = None
-                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []),
+                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []), 'entry': 'desktop',
                             **({'request_id': data['request_id']} if data.get('request_id') else {})}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
                 request_id = self.headers.get('X-Request-ID')
