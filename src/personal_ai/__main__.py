@@ -50,7 +50,7 @@ def read_evaluation_json(path: Path, label: str):
 def main(argv=None):
     deployment = deployment_settings()
     parser = argparse.ArgumentParser(prog='personal-ai')
-    parser.add_argument('--state', type=Path, default=Path(deployment.state_dir))
+    parser.add_argument('--state', type=Path, default=Path(deployment.state_dir).expanduser())
     parser.add_argument('--port', type=int, default=deployment.port)
     parser.add_argument('--source', choices=('research', 'weekly'), default='research')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -540,7 +540,7 @@ def main(argv=None):
                 chat.error(str(error))
     state = args.state.resolve()
     limited_mode = (state / 'model-budget').is_dir()
-    output_root = (state.parent / 'outputs' if limited_mode else (deployment.path(deployment.output_dir, Path.cwd()) if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs'))
+    output_root = (state.parent / '产物' if limited_mode else (deployment.path(deployment.output_dir, Path.cwd()) if deployment.output_dir else Path.home() / 'personal-ai-data' / '产物'))
     if limited_mode and (destination := getattr(args, 'destination', None)) is not None and args.command.startswith(('export', 'runtime-export')):
         if not destination.resolve().is_relative_to(output_root):
             parser.error(f'受限运行的导出目标须位于 {output_root}')

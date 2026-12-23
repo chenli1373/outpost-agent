@@ -49,9 +49,10 @@ class OutpostSettings:
     attachment_max_bytes: int = 50 * 1024 * 1024
     skill_package_max_bytes: int = 64 * 1024 * 1024
     skill_package_max_entries: int = 2048
-    state_dir: str = '.personal-ai'
-    inbox_dir: str = 'inbox'
-    # 空值保留现有默认：~/personal-ai-data/outputs。只有显式设置才切换路径。
+    # 正式产品运行数据放在用户目录，与源码和开发验收目录隔离。
+    state_dir: str = '~/.outpost/state'
+    inbox_dir: str = '收件箱'
+    # 空值保留现有默认：~/personal-ai-data/产物。只有显式设置才切换路径。
     output_dir: str = ''
     proactive_chat_daily_limit: int = 3
     proactive_chat_awake_start: str = '08:00'

@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
-from ...config import DeploymentConfig
+from ...config import settings
 
 PORT = 8765
 
@@ -62,14 +62,20 @@ def main(root, argv=()):
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
     if args.continue_latest:
         chat_options.append('--continue')
-    state = root / '.personal-ai'
-    deployment = DeploymentConfig.from_env()
-    inbox = deployment.path(deployment.inbox_dir, root)
-    output_root = (deployment.path(deployment.output_dir, root)
-                   if deployment.output_dir else Path.home() / 'personal-ai-data' / 'outputs')
+    deployment = settings()
+    # 正式产品只使用用户数据目录；绝不读取源码目录或开发验收目录中的状态。
+    state = deployment.path(deployment.state_dir, root).resolve()
+    source_root = root.resolve()
+    if state == source_root or state.is_relative_to(source_root):
+        raise SystemExit('正式产品状态目录不能位于源码目录，请设置 OUTPOST_STATE_DIR 到独立的用户数据目录。')
+    data_root = state.parent
+    inbox = deployment.path(deployment.inbox_dir, data_root)
+    output_root = (deployment.path(deployment.output_dir, data_root)
+                   if deployment.output_dir else Path.home() / 'personal-ai-data' / '产物')
     knowledge = launch_directory / 'knowledge'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     service = None
     lifetime_read, lifetime_write = os.pipe()
     def interrupt(_signum, _frame):
