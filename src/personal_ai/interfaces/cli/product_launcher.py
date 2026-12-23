@@ -34,7 +34,7 @@ def wait_for_runtime(service, state, port):
         except HTTPError as error:
             error.close()
             raise SystemExit(f'本地 Runtime 检查失败（HTTP {error.code}）。') from error
-        except (FileNotFoundError, URLError, TimeoutError):
+        except (FileNotFoundError, URLError, TimeoutError, ConnectionError):
             sleep(0.1)
     sys.exit('Outpost 服务未能就绪。请检查上面的服务启动信息。')
 

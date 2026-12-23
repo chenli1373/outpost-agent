@@ -6,17 +6,27 @@ import sqlite3
 from .database import StateConflict
 
 
-_KEY = 'main_conversation_schema_v3'
-_PREVIOUS = ('main_conversation_schema_v1', 'main_conversation_schema_v2')
+_KEY = 'main_conversation_schema_v4'
+_PREVIOUS = ('main_conversation_schema_v1', 'main_conversation_schema_v2', 'main_conversation_schema_v3')
+_V3_SESSION_SUFFIX = ', custom_title TEXT, work_thread INTEGER NOT NULL DEFAULT 0, thinking_level TEXT)'
 
 
-def _digest(db):
+def _digest(db, *, before_session_options=False):
     rows = db.execute("""SELECT type,name,sql FROM sqlite_schema
         WHERE (tbl_name GLOB 'main_*' OR tbl_name='proactive_chat_state')
         AND (type IN ('table','trigger') OR name IN ('main_work_focus', 'main_work_member_lookup',
             'saved_draft_message','main_conversation_message_session','main_conversation_updated'))
         ORDER BY type,name""")
-    return sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest()
+    schema = []
+    for kind, name, sql in rows:
+        # One v3 release appended these three columns without renewing the receipt.
+        # Reconstruct only that exact DDL suffix in memory; never rewrite user data.
+        if before_session_options and kind == 'table' and name == 'main_conversation_sessions':
+            if not sql.endswith(_V3_SESSION_SUFFIX):
+                return None
+            sql = sql.removesuffix(_V3_SESSION_SUFFIX) + ')'
+        schema.append((kind, name, sql))
+    return sha256(json.dumps(schema).encode()).hexdigest()
 
 
 def chat_version(db):
@@ -31,11 +41,13 @@ def chat_version(db):
         receipt = json.loads(rows[0][1])
     except (TypeError, ValueError):
         receipt = None
-    if (not isinstance(receipt, dict) or receipt.get('result') not in ('adopted', 'applied')
-            or receipt.get('checksum') != _digest(db)):
-        raise StateConflict('对话和工作记录的结构与升级记录不符。请保留原件并检查备份。')
-    return int(rows[0][0][-1])
-
+    version = int(rows[0][0][-1])
+    if isinstance(receipt, dict) and receipt.get('result') in ('adopted', 'applied'):
+        checksum = receipt.get('checksum')
+        if checksum and (checksum == _digest(db) or
+                         (version == 3 and checksum == _digest(db, before_session_options=True))):
+            return version
+    raise StateConflict('对话和工作记录的结构与升级记录不符。请保留原件并检查备份。')
 
 
 # This is a deliberate breaking migration: old daily_* objects are renamed once
@@ -104,7 +116,7 @@ def _migrate_legacy_names(db):
 def begin_upgrade(db, script):
     db.execute('BEGIN IMMEDIATE')
     _migrate_legacy_names(db)
-    if (db.execute('SELECT 1 FROM settings WHERE key IN (?,?,?)', (_KEY, *_PREVIOUS)).fetchone()
+    if (db.execute('SELECT 1 FROM settings WHERE key IN (?,?,?,?)', (_KEY, *_PREVIOUS)).fetchone()
             and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_conversation_memory_recall'").fetchone()):
         # Only the derived recall ledger can be rebuilt. Check the original digest
         # before committing the repair and hide old replies with unknown provenance.
@@ -114,11 +126,13 @@ def begin_upgrade(db, script):
         db.execute("""INSERT OR REPLACE INTO settings(key,value)
             SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM main_conversation_messages""")
     version = chat_version(db)
-    if version == 3:
+    if version == 4:
         return None
     if version:
         # The original schema was verified above. Replace its receipt in the same transaction.
-        db.execute('DELETE FROM settings WHERE key IN (?,?)', _PREVIOUS)
+        db.execute('DELETE FROM settings WHERE key=?', (_PREVIOUS[version - 1],))
+        if version == 3:
+            return 'adopted'
     db.execute('DROP TABLE IF EXISTS main_shared_questions')
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='main_conversation_messages'").fetchone()
     # executescript would commit a pending transaction before running the first DDL.
@@ -135,11 +149,13 @@ def begin_upgrade(db, script):
 
 def finish_upgrade(db, result):
     if not result:
+        # Never commit unversioned DDL after validating an existing receipt.
+        chat_version(db)
         return
     for table, names in {
         'main_conversation_messages': 'id role source content created_at session_id image_count',
         'main_conversation_memory_recall': 'message available selected memory_ids estimated_tokens diagnostics',
-        'main_conversation_sessions': 'id archived model_selection',
+        'main_conversation_sessions': 'id archived model_selection custom_title work_thread thinking_level',
         'main_work_sources': 'owner origin through',
         'main_work_items': 'owner number title state note revision origin',
         'main_learning_exclusions': 'owner',
