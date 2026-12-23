@@ -40,6 +40,10 @@ def _bounded_json(value, limit=2000):
 _current = ContextVar('outpost_trace', default=None)
 
 
+def current_trace_id():
+    return _current.get()
+
+
 @contextmanager
 def scope(trace_id):
     token = _current.set(trace_id)
@@ -62,7 +66,7 @@ def initialize(db):
             trace_id TEXT NOT NULL REFERENCES traces, parent_operation_id TEXT REFERENCES trace_operations,
             kind TEXT NOT NULL, receipt INTEGER, task_id INTEGER, session_id INTEGER, attempt_id INTEGER,
             status TEXT NOT NULL, summary TEXT, error_category TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP, finished_at TEXT);
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP, finished_at TEXT, event_key TEXT);
         CREATE INDEX IF NOT EXISTS trace_tree ON trace_operations(trace_id);
         CREATE INDEX IF NOT EXISTS trace_task ON trace_operations(task_id,attempt_id);
         CREATE INDEX IF NOT EXISTS trace_receipt ON trace_operations(kind,receipt);
@@ -78,6 +82,9 @@ def initialize(db):
         db.execute('ALTER TABLE trace_operations ADD COLUMN error_category TEXT')
     if 'finished_at' not in columns:
         db.execute('ALTER TABLE trace_operations ADD COLUMN finished_at TEXT')
+    if 'event_key' not in columns:
+        db.execute('ALTER TABLE trace_operations ADD COLUMN event_key TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS trace_event_key ON trace_operations(trace_id,kind,event_key)')
     db.executescript('''
         DROP TRIGGER IF EXISTS trace_agent_tools;
         CREATE TRIGGER IF NOT EXISTS trace_request_done AFTER UPDATE OF status ON conversation_decisions BEGIN
@@ -480,7 +487,7 @@ class TraceStore:
 
     def operation(self, trace_id, *, kind, status="started", parent_operation_id=None,
                   receipt=None, task_id=None, session_id=None, attempt_id=None,
-                  summary=None, error_category=None):
+                  summary=None, error_category=None, event_key=None):
         with self.store.session() as db:
             if db.execute('SELECT 1 FROM traces WHERE trace_id=?', (trace_id,)).fetchone() is None:
                 raise KeyError(trace_id)
@@ -491,12 +498,27 @@ class TraceStore:
                 ).fetchone()
                 if parent is None or parent['trace_id'] != trace_id:
                     raise ValueError('parent operation must belong to the same trace')
+            if event_key is not None:
+                existing = db.execute(
+                    'SELECT operation_id FROM trace_operations WHERE trace_id=? AND kind=? AND event_key=? ORDER BY rowid DESC LIMIT 1',
+                    (trace_id, kind, str(event_key))).fetchone()
+                if existing is not None:
+                    db.execute("""UPDATE trace_operations
+                        SET status=?,summary=coalesce(?,summary),error_category=coalesce(?,error_category),
+                            task_id=coalesce(?,task_id),session_id=coalesce(?,session_id),attempt_id=coalesce(?,attempt_id),
+                            finished_at=CASE WHEN ? IN ('completed','failed','cancelled','denied','unknown','blocked')
+                                THEN coalesce(finished_at, CURRENT_TIMESTAMP) ELSE finished_at END
+                        WHERE operation_id=?""",
+                        (status, _safe_summary(summary), _safe_summary(error_category), task_id, session_id,
+                         attempt_id, status, existing['operation_id']))
+                    return existing['operation_id']
             return db.execute("""INSERT INTO trace_operations(
                     trace_id,parent_operation_id,kind,receipt,task_id,session_id,attempt_id,
-                    status,summary,error_category)
-                VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING operation_id""",
+                    status,summary,error_category,event_key)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING operation_id""",
                 (trace_id, parent_operation_id, kind, receipt, task_id, session_id, attempt_id,
-                 status, _safe_summary(summary), _safe_summary(error_category))).fetchone()[0]
+                 status, _safe_summary(summary), _safe_summary(error_category),
+                 str(event_key) if event_key is not None else None)).fetchone()[0]
 
     def finish_operation(self, operation_id, *, status, summary=None, error_category=None):
         with self.store.session() as db:

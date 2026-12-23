@@ -12,6 +12,7 @@ from ...config import settings
 
 from ..database import StateConflict
 from .. import chat_schema
+from ...observability.trace_context import current_trace_id, TraceStore
 from . import work_dreams, work_items, work_outputs
 from .work_context import SCHEMA, WorkContext, classify
 
@@ -319,6 +320,46 @@ class ProactiveChatRecords(WorkContext):
                 (generation_id,tool,phase,status,detail,created_at) VALUES (?,?,?,?,?,?)""",
                        (generation_id, str(tool)[:120], str(phase)[:120],
                         str(status)[:40] if status is not None else None, detail, self.clock().isoformat()))
+
+        # The conversation trace is updated at the moment Pi emits the event,
+        # not only after the whole turn has completed.  This keeps the polling
+        # bridge truthful while a tool is still running.
+        trace_id = current_trace_id()
+        if trace_id:
+            event_type = str(event.get('type') or phase)
+            trace_store = TraceStore(self.store)
+            if event_type in {'tool', 'tool_execution_start', '检查中', 'called'}:
+                operation_status = ('failed' if status in {'failed', '未完成', '拒绝'} or event.get('isError')
+                                    else ('completed' if status in {'completed', '完成'} else 'running'))
+                kind = 'agent_tool'
+                call_id = event.get('call_id') or event.get('toolCallId') or event.get('id')
+                event_key = f'tool:{call_id}' if call_id else None
+                summary = f'{tool} · {phase}'
+            elif event_type in {'tool_execution_end', 'completed', '完成'}:
+                operation_status = 'failed' if event.get('isError') or status in {'failed', '未完成'} else 'completed'
+                kind = 'agent_tool'
+                call_id = event.get('call_id') or event.get('toolCallId') or event.get('id')
+                event_key = f'tool:{call_id}' if call_id else None
+                summary = f'{tool} · {phase}'
+            elif event_type == 'retry':
+                # Retry is a model-loop event, not a tool call. Keep every
+                # retry as a separate truthful operation for later diagnosis.
+                operation_status = 'retrying'
+                kind = 'model_call'
+                event_key = f'model-retry:{generation_id}:{self.clock().isoformat()}'
+                summary = f'模型重试 · {event.get("reason") or "临时失败"}'
+            elif event_type == 'preparation':
+                operation_status = 'failed' if status == '准备失败' else ('completed' if status == '已就绪' else 'running')
+                kind = 'runtime_preparation'
+                event_key = f'preparation:{generation_id}:{event.get("name") or "runtime"}'
+                summary = f'{event.get("name") or "运行环境"} · {status or phase}'
+            else:
+                return
+            trace_store.operation(
+                trace_id, kind=kind, status=operation_status,
+                summary=summary,
+                error_category=event.get('reason') if operation_status == 'failed' else None,
+                event_key=event_key)
 
     def tool_events(self, generation_id=None, *, limit=100):
         query = """SELECT generation_id,tool,phase,status,detail,created_at
