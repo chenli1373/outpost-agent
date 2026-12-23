@@ -593,6 +593,18 @@ class TraceStore:
             db.execute("UPDATE trace_operations SET status=?,summary=coalesce(?,summary),error_category=coalesce(?,error_category),finished_at=? WHERE operation_id=?",
                        (status, _safe_summary(summary), error_category, _now(), operation_id))
 
+    def task_timeline(self, task_id):
+        # Keep diagnostic payloads in the full trace, not the workbench timeline.
+        with self.store.session() as db:
+            rows = db.execute("""SELECT kind,status,error_category,
+                       strftime('%Y-%m-%dT%H:%M:%SZ',finished_at) AS finished_at,
+                       strftime('%Y-%m-%dT%H:%M:%SZ',created_at) AS created_at
+                FROM trace_operations WHERE task_id=?
+                AND (kind!='runtime_event' OR status IN ('failed','denied','blocked','unknown')
+                     OR error_category IS NOT NULL)
+                ORDER BY rowid DESC LIMIT 100""", (task_id,)).fetchall()
+            return [dict(row) for row in reversed(rows)]
+
     def by_request(self, request_id):
         return self.lookup(request_id, None)
 

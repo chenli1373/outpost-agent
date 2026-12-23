@@ -445,7 +445,7 @@ class WorkContext:
                 max(m.created_at) AS updated_at,(SELECT substr(content,1,72) FROM main_conversation_messages
                 WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS title
                 FROM main_conversation_sessions s JOIN main_conversation_messages m ON m.session_id=s.id
-                WHERE s.archived=0 AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
+                WHERE s.archived=0 AND s.work_thread=0 AND s.id NOT IN (SELECT session_id FROM proactive_chat_sessions)
                 GROUP BY s.id HAVING max(m.created_at LIKE ? AND instr(lower(m.content),lower(?))>0)
                 ORDER BY last DESC''', (stamp + '%', query))]
             active = next((item for item in options if item['id'] == current), None)

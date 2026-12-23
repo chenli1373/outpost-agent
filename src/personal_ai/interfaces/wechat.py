@@ -328,7 +328,7 @@ class WeChatConnector:
                     session_id = None
                 elif db.execute(
                         '''SELECT 1 FROM main_conversation_sessions WHERE id=? AND archived=0
-                           AND id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)''',
+                           AND work_thread=0 AND id NOT IN (SELECT session_id FROM proactive_chat_sessions)''',
                         (session_id,)).fetchone() is None:
                     raise StateConflict('电脑当前总会话已不可用，请重新绑定微信')
             selection = f'main:{session_id}' if session_id is not None else 'main'

@@ -107,8 +107,12 @@ class ProactiveChatRecords(WorkContext):
                 db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
             if 'changed_at' not in {row['name'] for row in db.execute('PRAGMA table_info(main_work_changes)')}:
                 db.execute('ALTER TABLE main_work_changes ADD COLUMN changed_at TEXT')
-            if 'model_selection' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_sessions)')}:
-                db.execute('ALTER TABLE main_conversation_sessions ADD COLUMN model_selection TEXT')
+            session_columns = {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_sessions)')}
+            for name, definition in [('model_selection', 'TEXT'), ('custom_title', 'TEXT'),
+                                     ('work_thread', 'INTEGER NOT NULL DEFAULT 0'),
+                                     ('thinking_level', 'TEXT')]:
+                if name not in session_columns:
+                    db.execute(f'ALTER TABLE main_conversation_sessions ADD COLUMN {name} {definition}')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}
             for obsolete in ('min_hours', 'max_hours'):
                 if obsolete in columns:
@@ -538,11 +542,11 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             return self._active_session(db)
 
-    def require_main_session(self, session_id, *, db=None):
+    def require_main_session(self, session_id, *, db=None, allow_work=False):
         with (self.store.session() if db is None else nullcontext(db)) as connection:
             if connection.execute('''SELECT 1 FROM main_conversation_sessions WHERE id=? AND archived=0
-                AND id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)''',
-                                  (session_id,)).fetchone() is None:
+                AND (work_thread=0 OR ?) AND id NOT IN (SELECT session_id FROM proactive_chat_sessions)''',
+                                  (session_id, allow_work)).fetchone() is None:
                 raise StateConflict('共享的总会话已归档或删除，请在电脑端重新共享')
 
     @staticmethod
@@ -586,16 +590,59 @@ class ProactiveChatRecords(WorkContext):
                   ON p.session_id=s.proactive_session_id WHERE s.id=1''').fetchone()
             return dict(row) | {'unread': bool(row['unread']), 'current': current is not None}
 
+    def work_threads(self):
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute('''SELECT s.id, s.archived,
+                coalesce(s.custom_title, (SELECT substr(content,1,60) FROM main_conversation_messages
+                   WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1), '工作进展') AS title,
+                (SELECT max(created_at) FROM main_conversation_messages WHERE session_id=s.id) AS updated_at
+                FROM main_conversation_sessions s WHERE work_thread=1 ORDER BY s.id DESC''')]
+
+    def create_work_thread(self, title=None):
+        with self.store.session() as db:
+            return db.execute('INSERT INTO main_conversation_sessions(work_thread,custom_title) VALUES (1,?) RETURNING id',
+                              (title,)).fetchone()[0]
+
+    def require_conversation(self, space, number, *, archived=False, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as conn:
+            row = conn.execute('''SELECT s.archived,s.work_thread,p.status FROM main_conversation_sessions s
+                LEFT JOIN proactive_chat_sessions p ON p.session_id=s.id WHERE s.id=?''', (number,)).fetchone()
+            if not row or (row['archived'] and not archived):
+                raise StateConflict('会话已归档或删除，请刷新列表')
+            actual = 'proactive' if row['status'] else 'work' if row['work_thread'] else 'main'
+            if actual != space or (space == 'main' and number != self._active_session(conn)):
+                raise StateConflict('当前会话已变化，请刷新后再操作')
+
+    def manage_conversation(self, space, number, action, title=None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.require_conversation(space, number, archived=action == 'restore', db=db)
+            if action == 'rename':
+                db.execute('UPDATE main_conversation_sessions SET custom_title=? WHERE id=?', (title, number))
+                return
+            if space == 'main':
+                raise StateConflict('请使用总会话管理入口')
+            if self._wechat_pinned(db, number):
+                raise StateConflict('微信仍绑定此会话，请先切换微信会话')
+            if space == 'proactive' and number == self._proactive_session(db):
+                raise StateConflict('这是当前主动聊天，请先新建聊天，再归档或删除此会话。')
+            if action == 'delete':
+                self._delete_session(db, number)
+            elif action in ('archive', 'restore'):
+                db.execute('UPDATE main_conversation_sessions SET archived=? WHERE id=?', (action == 'archive', number))
+            else:
+                raise ValueError(action)
+
     def proactive_sessions(self):
         with self.store.session() as db:
             current = self._proactive_session(db)
             rows = db.execute('''SELECT p.session_id AS id,p.parent_session_id,p.status,p.handoff_summary,
-                    p.created_at,p.archived_at,
+                    p.created_at,p.archived_at,s.archived,
                     (p.session_id=? ) AS is_current,
                     (SELECT max(created_at) FROM main_conversation_messages WHERE session_id=p.session_id) AS updated_at,
-                    coalesce((SELECT substr(content,1,80) FROM main_conversation_messages
+                    coalesce(s.custom_title,(SELECT substr(content,1,80) FROM main_conversation_messages
                               WHERE session_id=p.session_id AND role='user' ORDER BY id LIMIT 1),'主动聊天') AS title
-                FROM proactive_chat_sessions p ORDER BY p.created_at DESC,p.session_id DESC''', (current,)).fetchall()
+                FROM proactive_chat_sessions p JOIN main_conversation_sessions s ON s.id=p.session_id ORDER BY p.created_at DESC,p.session_id DESC''', (current,)).fetchall()
             return [dict(row) for row in rows]
 
     @staticmethod
@@ -617,12 +664,13 @@ class ProactiveChatRecords(WorkContext):
     def create_proactive_session(self):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            parent = self._proactive_session(db, create=True)
-            summary = self._proactive_handoff_summary(db, parent)
+            parent = self._proactive_session(db)
+            summary = self._proactive_handoff_summary(db, parent) if parent else ''
             now = self.clock().isoformat()
             child = db.execute('INSERT INTO main_conversation_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
-            self._ensure_proactive_meta(db, parent)
-            db.execute("UPDATE proactive_chat_sessions SET status='superseded',archived_at=? WHERE session_id=?", (now, parent))
+            if parent:
+                self._ensure_proactive_meta(db, parent)
+                db.execute("UPDATE proactive_chat_sessions SET status='superseded',archived_at=? WHERE session_id=?", (now, parent))
             self._ensure_proactive_meta(db, child, parent_session_id=parent, summary=summary, created_at=now)
             db.execute('''UPDATE proactive_chat_state SET proactive_session_id=?,proactive_read_through=0,
                 generation_status='idle',activity_revision=activity_revision+1,updated_at=? WHERE id=1''', (child, now))
@@ -711,7 +759,7 @@ class ProactiveChatRecords(WorkContext):
                         session_id=None):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
-            self.require_main_session(session_id, db=db)
+            self.require_main_session(session_id, db=db, allow_work=True)
         else:
             session_id = self._proactive_session(db) if proactive_session else self._active_session(db)
         if session_id is None:
@@ -986,6 +1034,20 @@ class ProactiveChatRecords(WorkContext):
                 (SELECT session_id FROM proactive_chat_state WHERE id=1))''', (session_id,)).fetchone()
             return json.loads(row[0]) if row is not None and row[0] else None
 
+    def session_thinking(self, number):
+        with self.store.session() as db:
+            row = db.execute('SELECT thinking_level FROM main_conversation_sessions WHERE id=?', (number,)).fetchone()
+            return row[0] if row else None
+
+    def bind_conversation_model(self, space, number, selection, level):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.require_conversation(space, number, db=db)
+            self._set_session_model(db, number, selection)
+            db.execute('UPDATE main_conversation_sessions SET thinking_level=? WHERE id=?', (level, number))
+            if space == 'proactive':
+                db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
+
     def set_session_model(self, selection):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -994,15 +1056,18 @@ class ProactiveChatRecords(WorkContext):
 
     @staticmethod
     def _set_session_model(db, session_id, selection):
-        db.execute('UPDATE main_conversation_sessions SET model_selection=? WHERE id=?', (json.dumps(selection), session_id))
+        encoded = json.dumps(selection)
+        db.execute('''UPDATE main_conversation_sessions SET model_selection=?,
+            thinking_level=CASE WHEN model_selection=? THEN thinking_level END WHERE id=?''',
+                   (encoded, encoded, session_id))
 
     def change_session(self, action, session_id=None, *, selection=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if action == 'open':
-                if session_id == self._proactive_session(db) or db.execute(
-                        'UPDATE main_conversation_sessions SET archived=0 WHERE id=?', (session_id,)).rowcount != 1:
+                if db.execute('SELECT 1 FROM proactive_chat_sessions WHERE session_id=?', (session_id,)).fetchone() or db.execute(
+                        'UPDATE main_conversation_sessions SET archived=0 WHERE id=? AND work_thread=0', (session_id,)).rowcount != 1:
                     raise KeyError(session_id)
                 if selection is not None:
                     self._set_session_model(db, session_id, selection)
@@ -1083,7 +1148,7 @@ class ProactiveChatRecords(WorkContext):
                          (SELECT substr(content,1,80) FROM main_conversation_messages
                           WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title
                 FROM main_conversation_sessions s
-                WHERE s.archived=? AND s.id IS NOT (SELECT proactive_session_id FROM proactive_chat_state WHERE id=1)
+                WHERE s.archived=? AND s.work_thread=0 AND s.id NOT IN (SELECT session_id FROM proactive_chat_sessions)
                   AND EXISTS (SELECT 1 FROM main_conversation_messages WHERE session_id=s.id)
                 ORDER BY updated_at DESC,s.id DESC""", (archived,))]
 

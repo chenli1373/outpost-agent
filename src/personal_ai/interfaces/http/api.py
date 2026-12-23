@@ -605,7 +605,21 @@ class InlineDraft(BaseModel):
     draft: str = Field(min_length=1, max_length=8000)
 
 
+class DesktopFeedback(BaseModel, extra='forbid'):
+    text: str = Field(min_length=1, max_length=1000, pattern=r'\S')
+    request_id: str = Field(pattern=r'^[a-f0-9-]{36}$')
+
+
+class WorkThread(BaseModel, extra='forbid'):
+    title: str | None = Field(default=None, max_length=80)
+
+
+class ConversationAction(WorkThread):
+    action: Literal['rename', 'archive', 'restore', 'delete']
+
+
 class WorkProgressDialogue(BaseModel):
+    thread_id: int | None = Field(default=None, gt=0, lt=2**63)
     request_id: str | None = None
     previous: InlineDraft | None = None
     prompt: str = Field(min_length=1, max_length=4000, pattern=r'\S')
@@ -928,6 +942,10 @@ class RuntimeTaskRequest(RuntimePrompt):
 
 class RuntimeModelChoice(BaseModel):
     alias: str = Field(max_length=63, pattern=r'^[a-z0-9][a-z0-9_-]*$')
+
+
+class ChatModelChoice(RuntimeModelChoice, extra='forbid'):
+    level: Literal['off', 'low', 'high', 'max'] | None = None
 
 
 class RuntimeModelRegistration(BaseModel):
@@ -2586,7 +2604,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             """
             if not managed_runtime or runner is None:
                 raise StateConflict('工作台需要已配置的聊天模型')
-            session_id = proactive.active_session_id() if proactive is not None else None
+            session_id = request.thread_id or proactive.active_session_id()
+            if request.thread_id:
+                proactive.require_conversation('work', session_id)
             tasks = work_sessions()
             catalog = [
                 {'id': item['id'], 'title': item['title'], 'status': item['status'],
@@ -2664,7 +2684,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/runtime/work-progress/confirm')
         async def confirm_work_action(request: WorkProgressAction):
-            owner = proactive.active_session_id()
+            owner = request.thread_id or proactive.active_session_id()
+            if request.thread_id:
+                proactive.require_conversation('work', owner)
             last = proactive.messages(session_id=owner, limit=1)
             if not last or request.message_id != last[0]['id']:
                 raise StateConflict('会话已变化，请重新核对操作。')
@@ -4144,6 +4166,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'task_id': handle.task_id, 'session_id': handle.session_id,
                     'source_session_id': handle.source_session_id}
 
+        @app.get('/runtime/tasks/{task_id}/timeline')
+        async def task_timeline(task_id: int):
+            return {'operations': TraceStore(store).task_timeline(task_id)}
+
         @app.get('/traces')
         async def traces(request_id: str | None = None, task_id: int | None = None):
             if (request_id is None) == (task_id is None):
@@ -4169,6 +4195,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 error_category=request.error_code if status == 'failed' else None,
                 event_key=request.operation_id)
             return {'trace_id': trace_id, 'operation_id': operation_id, 'request_id': request_id}
+
+        @app.post('/bad-cases/observations')
+        async def report_observation(request: DesktopFeedback):
+            if contains_credential(request.text):
+                raise StateConflict('反馈可能含有凭据，请移除后重试')
+            return {'id': BadCaseIntake(store).record_observation(source='desktop', summary=request.text,
+                       request_id=request.request_id, dedupe_key='desktop:' + request.request_id)}
 
         @app.get('/bad-cases/observations')
         async def bad_case_observations(status: str | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50):
@@ -5276,8 +5309,73 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
+    def conversation_models(space=None, number=None):
+        if space is not None:
+            if number:
+                proactive.require_conversation(space, number)
+            elif space != 'main' or proactive.handoff_link()['owner']:
+                raise StateConflict('会话已变化，请重新打开')
+        saved = proactive.session_model(number) if number else None
+        level = proactive.session_thinking(number) if number else None
+        default = model_catalog.selection(model_catalog.default) if model_catalog else native_selection()
+        current = saved or default or {}
+        models = []
+        if model_catalog:
+            for alias, profile in model_catalog.models.items():
+                reason = None
+                if profile.endpoint != default['endpoint']:
+                    reason = '不同连接，请新建独立任务'
+                elif not os.getenv(profile.credential_env):
+                    reason = '未配置凭据'
+                definition = profile.pi_model()
+                levels = []
+                if definition.get('reasoning'):
+                    for value in ('off', 'low', 'high', 'max'):
+                        try:
+                            profile.model_validate(profile.model_dump() | {'thinking_level': value})
+                        except ValueError:
+                            continue
+                        levels.append(value)
+                models.append({'alias': alias, 'model': profile.model, 'context': profile.context_window,
+                               'images': 'image' in definition.get('input', []), 'provider': profile.endpoint,
+                               'level': profile.effective_thinking_level, 'levels': levels,
+                               'available': reason is None, 'reason': reason})
+        return {'current': current.get('alias'), 'name': current.get('model'), 'models': models,
+                'default': (default or {}).get('model'), 'level': level, 'session_id': number}
+
+    @app.get('/conversation-models')
+    async def available_chat_models():
+        return conversation_models()
+
+    @app.get('/conversation-models/{space}/{number}')
+    async def current_chat_models(space: Literal['main', 'work', 'proactive'], number: int):
+        return conversation_models(space, number)
+
+    @app.post('/conversation-models/{space}/{number}')
+    async def choose_chat_model(space: Literal['main', 'work', 'proactive'], number: int, request: ChatModelChoice):
+        if main_reply_lock.locked():
+            raise StateConflict('请等待当前回复完成')
+        async with main_reply_lock:
+            options = conversation_models(space, number)
+            item = next((m for m in options['models'] if m['alias'] == request.alias and m['available']), None)
+            if not item or request.level is not None and request.level not in item['levels']:
+                raise StateConflict('当前模型或思考强度不可用')
+            if space == 'proactive':
+                proactive.require_proactive_session(number, writable=True)
+            selection = daily_model_choice(request.alias)
+            if not number:
+                number = proactive.active_session_id()
+            proactive.bind_conversation_model(space, number, selection, request.level)
+            if space == 'proactive':
+                cancel_proactive_chat()
+            elif space == 'main':
+                cancel_dream()
+            return conversation_models(space, number)
+
     def daily_model_choice(alias=None, *, proactive_session=False, session_id=None):
-        if not proactive_session and alias is None and (saved := proactive.session_model(session_id)) is not None:
+        if proactive_session:
+            session_id = proactive.proactive_session()['id']
+        if alias is None and (session_id or not proactive_session) and (saved := proactive.session_model(session_id)) is not None:
             selection, _ = session_model_alternatives(saved, daily=True)
             if selection != saved:
                 raise StateConflict('会话绑定的模型配置已变化，请用 /resume 重新打开会话')
@@ -5327,6 +5425,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if model_catalog is not None:
             selection = daily_model_choice(model_alias, proactive_session=proactive_session, session_id=session_id)
             selected, _ = frozen_runner(selection)
+            owner = proactive.proactive_session()['id'] if proactive_session else session_id or proactive.handoff_link()['owner']
+            level = proactive.session_thinking(owner) if owner else None
+            if level is not None and proactive.session_model(owner) == selection:
+                alias = selection['alias']
+                profile = model_catalog.models[alias]
+                override = profile.model_validate(profile.model_dump() | {'thinking_level': level})
+                catalog = model_catalog.model_copy(update={'models': {**model_catalog.models, alias: override}})
+                selected = catalog.runner(state, alias, workspace=runner.session_cwd)
             identity = selected_model_id(selection)
         memory_identity = main_conversation_memory_identity(selection)
         if selected is None:
@@ -5720,6 +5826,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(404, '主动聊天会话不存在') from error
         except StateConflict as error:
             raise HTTPException(409, str(error)) from error
+
+    @app.get('/conversations/work')
+    async def desktop_work_threads():
+        return {'sessions': proactive.work_threads()}
+
+    @app.post('/conversations/work')
+    async def new_work_thread(request: WorkThread):
+        return {'id': proactive.create_work_thread(request.title)}
+
+    @app.get('/conversations/work/{number}')
+    async def read_work_thread(number: int):
+        proactive.require_conversation('work', number)
+        return {'messages': [{'role': m['role'], 'content': m['content'], 'id': m['id']}
+                             for m in proactive.messages(session_id=number, display=True)
+                             if m['role'] in ('user', 'assistant')]}
+
+    @app.post('/conversations/{space}/{number}/manage')
+    async def manage_conversation(space: Literal['work', 'proactive'], number: int, request: ConversationAction):
+        if main_reply_lock.locked():
+            raise StateConflict('请等待当前回复完成')
+        async with main_reply_lock:
+            if request.action == 'rename' and not (request.title or '').strip():
+                raise StateConflict('请输入会话名称')
+            proactive.manage_conversation(space, number, request.action, (request.title or '').strip())
+            return {'ok': True}
 
     @app.get('/proactive-chat/sessions')
     async def proactive_session_list():

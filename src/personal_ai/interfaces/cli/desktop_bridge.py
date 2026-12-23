@@ -113,6 +113,71 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return call(f'/runtime/schedules/{match.group(1)}')
         raise ValueError('invalid schedule path')
 
+    def console_data(section, body):
+        if section == 'sandbox':
+            return call('/runtime/sandbox')
+        if section == 'recovery':
+            return call('/runtime/background/recovery')
+        if section == 'system':
+            result = {}
+            for name, path in [('workers', '/runtime/background'), ('sandbox', '/runtime/sandbox'),
+                               ('diagnostics', '/runtime/doctor?storage=true')]:
+                try:
+                    data = call(path)
+                except (OSError, ValueError):
+                    continue
+                if name == 'diagnostics':
+                    checks = data['confirmed']
+                    db = checks.get('database', {})
+                    result.update(database=db.get('status'), automatic=db.get('storage', {}).get('automatic'),
+                                  backup=(db.get('last_backup') or {}).get('created_at'),
+                                  failure=(db.get('last_backup_failure') or {}).get('created_at'),
+                                  models=checks.get('model_catalog_size'))
+                else:
+                    result[name] = data.get('summary' if name == 'workers' else 'status')
+            return result
+        if section.startswith('trace/'):
+            number = int(section.split('/')[1])
+            return call(f'/runtime/tasks/{number}/timeline')
+        if section.startswith('save/'):
+            number = int(section.split('/')[1])
+            task = call(f'/runtime/tasks/{number}')
+            failures = task.get('delivery_failures') or []
+            if not failures or task['status'] != 'completed' or any(item.get('conflict') for item in failures):
+                raise ValueError('请刷新状态')
+            result = call(f'/runtime/tasks/{number}/delivery/retry', 'POST', {})
+            return {'saved': not result.get('delivery_failures')}
+        if section == 'budget':
+            return call('/model-budget', 'PUT', body) if body is not None else call('/model-budget')
+        if section == 'connections':
+            servers = call('/mcp/servers')['servers']
+            tools = call('/runtime/mcp')
+            events = call('/mcp/events')['events']
+            return {'servers': [{key: row.get(key) for key in ('name', 'version', 'updated_at', 'status')}
+                                for row in servers], 'tools': tools,
+                    'events': [{key: row.get(key) for key in ('server', 'status', 'created_at')} for row in events]}
+        if section == 'revoke':
+            name = body['name']
+            if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]*', name):
+                raise ValueError('invalid name')
+            call('/mcp/servers/' + name + '/revoke', 'POST', {})
+            return {'ok': True}
+        if section == 'skills':
+            project = configured_roots.get('project')
+            query = '?project_key=' + quote(str(project), safe='') if project else ''
+            bindings = call('/installed-skill-bindings' + query)['items'] if project else []
+            versions = {row['version'] for row in bindings}
+            return [{'name': row.get('alias') or row.get('name'), 'version': row.get('version'),
+                     'scope': row.get('scope'), 'bound': row.get('version') in versions}
+                    for row in call('/runtime/skills' + query) if row.get('alias') or row.get('name')]
+        if section == 'quality':
+            return {'quality': call('/rsi/quality?recent=true'),
+                    'cases': [row['status'] for row in call('/bad-cases')['cases']],
+                    'feedback': [row['status'] for row in call('/bad-cases/observations')['observations']]}
+        if section == 'feedback':
+            return call('/bad-cases/observations', 'POST', body)
+        raise ValueError(section)
+
     def activity(path):
         tasks = call('/runtime/tasks')
         if path == '/activity':
@@ -174,7 +239,24 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         if version:
             return None
         model = task.get('model_selection') or {}
-        return dict(status=task['status'], files=files, tokens=task.get('usage', {}).get('reported_tokens'),
+        plan = task.get('resume_plan') or {}
+        actions = {'running': ['pause', 'cancel'], 'paused': ['resume', 'cancel'],
+                   'pending': ['cancel'], 'scheduled': ['cancel'], 'failed': ['retry'],
+                   'interrupted': ['retry']}.get(task['status'], [])
+        if task.get('recovery_required'):
+            actions = [] if task.get('recovery_block_message') else ['recover']
+        if any(task.get(key) for key in ('pending_web_approval', 'pending_local_approval',
+                                         'pending_write_approval', 'pending_confirmation', 'recovery_block_message')):
+            actions = ['review']
+        attempts = [{key: row.get(key) for key in ('channel', 'status', 'started_at', 'finished_at')}
+                    for row in task.get('delivery_attempts', [])]
+        failures = task.get('delivery_failures') or []
+        if failures and not any(row.get('conflict') for row in failures) and task['status'] == 'completed':
+            actions.append('save')
+        return dict(status=task['status'], files=files, actions=actions, deliveries=attempts,
+                    resume={'total': plan.get('total_count'), 'done': plan.get('completed_count'),
+                            'next': (plan.get('next_step') or {}).get('title')},
+                    tokens=task.get('usage', {}).get('reported_tokens'),
                     steps=[{'title': row.get('title'), 'status': row.get('status')} for row in task['steps']],
                     pending_write_approval=task.get('pending_write_approval'),
                     activity=task.get('activity', []),
@@ -185,7 +267,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                              'references': task.get('references', []) if isinstance(task.get('references'), list) else []},
                     permissions={'state': (task.get('permission') or {}).get('state'),
                                  'capabilities': sorted((task.get('permission') or {}).get('capabilities', []))},
-                    issue=task.get('document_error') or task.get('recovery_block_message') or
+                    issue=('部分文件未能保存，请核对已有文件。' if failures else None) or task.get('document_error') or task.get('recovery_block_message') or
                           ('结果暂时无法确认，请核对交付记录。' if task.get('delivery_issue') else None))
 
     def _workspace_parts(relative):
@@ -600,11 +682,33 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             self.end_headers()
             self.wfile.write(content)
 
+        def console_request(self, *, write=False):
+            try:
+                body = None
+                if write:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    body = json.loads(self.rfile.read(size))
+                    if not isinstance(body, dict):
+                        return self.send_error(400)
+                if self.path.startswith('/console/'):
+                    result = console_data(self.path[9:], body)
+                else:
+                    result = call(self.path, 'POST' if write else 'GET', body)
+                return self.reply(json.dumps(result).encode())
+            except HTTPError as error:
+                return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
+            except (OSError, KeyError, ValueError, TypeError):
+                return self.reply(b'{}', status=502)
+
         def do_GET(self):
             if self.headers.get('Host') != host:
                 return self.send_error(403)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if re.fullmatch(r'/conversation-models(?:/(?:main|work|proactive)/[0-9]{1,18})?|/conversations/work(?:/[1-9][0-9]{0,17})?|/console/(?:sandbox|system|recovery|trace/[1-9][0-9]*|budget|skills|connections|quality)', self.path):
+                return self.console_request()
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-contract':
                 return self.reply(json.dumps(workspace_contract(), ensure_ascii=False).encode())
@@ -772,10 +876,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             schedule_create = self.path in {'/schedules', '/schedules/preview', '/schedules/suggestions'}
             schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run|retry)', urlsplit(self.path).path)
-            if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
+            console_action = re.fullmatch(r'/conversation-models/(?:main|work|proactive)/[0-9]{1,18}|/conversations/(?:work|(?:work|proactive)/[1-9][0-9]{0,17}/manage)|/console/(?:budget|revoke|feedback|save/[1-9][0-9]*)', self.path)
+            if ((self.path not in allowed and not console_action and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
+            if console_action:
+                return self.console_request(write=True)
             if schedule_create:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -884,7 +991,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(b'{}', status=409)
                 return self.reply(json.dumps(result).encode(), status=200 if handoff_match else 201)
-            if self.path in ('/memory/action', '/decision', '/settings/action', '/proactive-read',
+            if proactive_send_match or self.path in ('/proactive-create', '/memory/action', '/decision', '/settings/action', '/proactive-read',
                              '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)
                 return
@@ -903,7 +1010,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     payload = json.loads(raw)
                     if not isinstance(payload, dict) or not str(payload.get('prompt', '')).strip():
                         return self.send_error(400)
-                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', []), 'references': payload.get('references', [])})
+                    self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', []),
+                               'thread_id': payload.get('thread_id'), 'references': payload.get('references', [])})
                 else:
                     prompt = raw.decode().strip()
                     if not prompt:
@@ -1091,6 +1199,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.reply(json.dumps(result).encode())
             if self.path == '/proactive-create':
                 try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 1024 or json.loads(self.rfile.read(size)) != {}:
+                        return self.send_error(400)
                     return self.reply(json.dumps(call('/proactive-chat/sessions', 'POST', {})).encode(), status=201)
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=409)
@@ -1196,6 +1307,11 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         task_payload = dict(prompt=prompt, mode='background', from_work_progress=True,
                                             tool_call_limit=0, notify_completion=False)
                         if isinstance(data, dict):
+                            thread = data.get('thread_id')
+                            if type(thread) is int and thread > 0:
+                                selected = call(f'/conversation-models/work/{thread}')
+                                if selected['models']:
+                                    task_payload['model_alias'] = selected['current']
                             task_payload['images'] = data.get('images', [])
                             task_payload['references'] = data.get('references', [])
                             if task_payload['images'] or task_payload['references']:
