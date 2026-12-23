@@ -89,7 +89,8 @@
     .project-row { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 10px; color: var(--muted); }
     .project-row:hover { background: var(--surface-soft); color: var(--text); }
     .project-row { position: relative; cursor: pointer; padding-right: 38px; }
-    .session-more { position:absolute; right:5px; top:5px; width:30px; height:30px; padding:0; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--muted); opacity:0; font-size:12px; font-weight:800; line-height:1; letter-spacing:2px; }
+    .session-more { position:absolute; right:5px; top:5px; width:30px; height:30px; padding:0; border:1px solid transparent; border-radius:8px; background:transparent; color:var(--muted); opacity:0; display:grid; place-items:center; }
+    .session-more svg { width:16px; height:16px; fill:currentColor; }
     .project-row:hover .session-more, .project-row:focus-within .session-more, .session-more:focus-visible { opacity:1; background:var(--surface-solid); border-color:var(--line); color:var(--text); }
     .session-more:hover { background:var(--selected); border-color:color-mix(in srgb, var(--blue) 45%, var(--line)); color:var(--text); }
     .session-actions-menu { display:none; position:fixed; z-index:100; min-width:148px; padding:5px; border:1px solid var(--line); border-radius:10px; background:var(--surface-solid); box-shadow:var(--shadow); }

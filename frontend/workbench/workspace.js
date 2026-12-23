@@ -481,7 +481,8 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
       event.preventDefault(); action();
     }
   };
-  const more = element(item, 'button', '•••', 'session-more');
+  const more = element(item, 'button', '', 'session-more');
+  more.innerHTML = '<svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="3.5" cy="9" r="1.55"></circle><circle cx="9" cy="9" r="1.55"></circle><circle cx="14.5" cy="9" r="1.55"></circle></svg>';
   more.type = 'button';
   more.setAttribute('aria-label', `打开${label}的会话操作`);
   more.setAttribute('aria-expanded', 'false');
