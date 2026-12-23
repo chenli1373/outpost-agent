@@ -9,11 +9,13 @@ import socket
 import subprocess
 import sys
 from time import monotonic, sleep
+from secrets import token_hex
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
 from ...config import settings
+from .desktop_lifecycle import cleanup_previous_window, remove_window_record, write_window_record
 
 PORT = 8765
 
@@ -50,14 +52,6 @@ def main(root, argv=()):
     parser.add_argument('--continue', dest='continue_latest', action='store_true', help='续接当前项目最近的会话')
     parser.add_argument('--desktop', action='store_true', help='启动 Outpost 桌面应用')
     args = parser.parse_args(argv)
-    if args.desktop:
-        try:
-            wake = subprocess.run(['gapplication', 'launch', 'org.outpost.desktop'], capture_output=True, timeout=4)
-        except (OSError, subprocess.TimeoutExpired):
-            sys.exit('无法连接 Linux 桌面会话，请检查图形环境和 gapplication。')
-        if wake.returncode == 0:
-            print('已唤醒 Outpost。')
-            return
     launch_directory = Path.cwd()
     chat_options = ['--workspace-chat', '--workspace-launch-directory', str(launch_directory)]
     if args.continue_latest:
@@ -76,6 +70,13 @@ def main(root, argv=()):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    identity = None
+    if args.desktop:
+        # Never reuse a hidden/old desktop instance. Only the exact product
+        # state and source root recorded by the previous launcher are eligible
+        # for cleanup; unrelated GTK windows are untouched.
+        cleanup_previous_window(state, source_root)
+        identity = f"org.outpost.desktop.{os.getpid()}.{token_hex(4)}"
     service = None
     lifetime_read, lifetime_write = os.pipe()
     def interrupt(_signum, _frame):
@@ -112,17 +113,21 @@ def main(root, argv=()):
                                          workspace_roots={'project': launch_directory, 'artifacts': output_root,
                                                          'knowledge': knowledge, 'inbox': inbox})
             desktop_url_file = state / 'desktop-url'
-            desktop_url_file.write_text('org.outpost.desktop', encoding='utf-8')
+            desktop_url_file.write_text(identity, encoding='utf-8')
             try:
                 host = Path(__file__).resolve().with_name('linux_window.py')
                 icon = root / 'frontend' / 'workbench' / 'outpost.svg'
-                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), 'org.outpost.desktop', str(state), str(icon)],
+                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state), str(icon)],
                                       stdin=subprocess.PIPE, start_new_session=True) as window:
-                    window.stdin.write((url + '\n').encode())
-                    window.stdin.flush()
-                    print('关闭窗口后继续后台工作。再次启动可唤醒，Ctrl+Q 完全退出。', flush=True)
-                    if window.wait():
-                        sys.exit('桌面窗口启动失败，请检查 GTK 3 和 WebKitGTK 4.0。')
+                    write_window_record(state, source_root, identity, os.getpid(), window.pid)
+                    try:
+                        window.stdin.write((url + '\n').encode())
+                        window.stdin.flush()
+                        print('关闭窗口后继续后台工作。再次启动会清理旧窗口并加载当前代码，Ctrl+Q 完全退出。', flush=True)
+                        if window.wait():
+                            sys.exit('桌面窗口启动失败，请检查 GTK 3 和 WebKitGTK 4.0。')
+                    finally:
+                        remove_window_record(state, os.getpid(), window.pid)
             finally:
                 server.shutdown()
                 server.server_close()
