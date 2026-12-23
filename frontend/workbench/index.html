@@ -1139,6 +1139,24 @@
 /* Stable desktop panel tracks: every state keeps the same five grid items in one row.
    Hidden panels collapse their tracks instead of changing the grid column count. */
 @media (min-width: 1021px) {
+  [data-desktop="true"] .main-header {
+    display: grid;
+    grid-template-columns: minmax(16px, 1fr) min(760px, calc(100% - 32px)) minmax(16px, 1fr);
+    align-items: center;
+    column-gap: 0;
+  }
+  [data-desktop="true"] .main-header .main-heading {
+    grid-column: 2;
+    min-width: 0;
+  }
+  [data-desktop="true"] .main-header #menu {
+    grid-column: 1;
+    justify-self: end;
+  }
+  [data-desktop="true"] .main-header #panelButton {
+    grid-column: 3;
+    justify-self: start;
+  }
   [data-desktop="true"] .workspace {
     --sidebar-track: var(--sidebar-width, 252px);
     --sidebar-resizer-track: 6px;
@@ -1191,7 +1209,6 @@
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
 <div class="app">
   <header class="topbar">
-    <button class="quiet-button" id="menu" aria-label="工作空间导航" aria-expanded="false">☰</button>
     <div class="brand"><div class="brand-mark">O</div><strong>Outpost</strong><span id="mode"></span></div>
     <div class="topbar-actions">
       <button class="quiet-button connection-retry" id="connectionRetry" hidden>重新连接</button>
