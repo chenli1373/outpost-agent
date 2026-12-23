@@ -102,7 +102,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
 
     def schedules(path='/schedules'):
         parsed = urlsplit(path)
-        if parsed.path in {'/schedules/skill', '/schedules/options'}:
+        if parsed.path == '/schedules/options':
             return call('/runtime' + path)
         if parsed.path == '/schedules':
             return call('/runtime/schedules')
@@ -690,7 +690,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
-            elif urlsplit(self.path).path in {'/schedules', '/schedules/skill', '/schedules/options'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
+            elif urlsplit(self.path).path in {'/schedules', '/schedules/options'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
                 try:
                     result = schedules(self.path)
                     payload = {'schedules': result} if self.path == '/schedules' and isinstance(result, list) else result
@@ -758,7 +758,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
-            schedule_create = self.path in {'/schedules', '/schedules/preview'}
+            schedule_create = self.path in {'/schedules', '/schedules/preview', '/schedules/suggestions'}
             schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run)', urlsplit(self.path).path)
             if ((self.path not in allowed and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host

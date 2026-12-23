@@ -163,6 +163,14 @@ def _due(match, now):
     return datetime.fromisoformat(day).replace(hour=due.hour, minute=due.minute, second=due.second, tzinfo=SHANGHAI), None
 
 
+def _fixed_rule(due, repeat):
+    rule = {'schedule_mode': 'daily' if repeat == 86400 else 'weekly',
+            'schedule_time': due.strftime('%H:%M'), 'timezone': SHANGHAI.key}
+    if repeat == 604800:
+        rule['schedule_weekday'] = due.weekday()
+    return rule
+
+
 def _budget(call_api, display):
     usage = call_api('/model-budget')
     if usage['limit'] is None:
@@ -282,27 +290,43 @@ def show_calendar(call_api, request, *, display, confirm):
         if not value:
             display('请提供新的时间或任务内容。')
             return
+        plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
+        if not plan:
+            display('没有找到这个计划，请核对编号。')
+            return
+        spec = plan['spec']
         if action == 'time':
             now = datetime.now(SHANGHAI)
             match_time = _ORDER.fullmatch(_normalize(value + ' 提醒我占位'))
             if match_time is None:
-                display('请用明确的一次时间，例如「明天 08:30」。周期沿用现有设置。')
+                display('请提供触发时间，例如「每周一 08:30」或「明天 08:30」。')
                 return
             due, repeat = _due(match_time, now)
-            if repeat is not None:
-                display('请给出下一次的日期和时间。周期沿用现有设置。')
+            if repeat and not due.second:
+                values = _fixed_rule(due, repeat)
+                description = value + '（北京时间）'
+            elif repeat or spec.get('schedule_mode') in ('daily', 'weekly'):
+                display('请提供每天或每周的触发时间，例如「每周一 08:30」。')
                 return
-            description, values = _time(due.timestamp()), {'start_at': due.isoformat()}
+            else:
+                description, values = _time(due.timestamp()), {'start_at': due.isoformat()}
         else:
-            plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
-            if plan and plan['spec']['kind'] == 'task':
-                spec = plan['spec']
-                proposed = _report_options(value) or {}
-                if (spec.get('report_source') != proposed.get('report_source') or
-                        ('limit' in proposed and proposed['limit'] != spec['limit'])):
-                    display('新要求涉及不同的数据源或排名范围，请创建新计划并核对授权。原计划未修改。')
-                    return
             description, values = value, {'text': value}
+            if spec['kind'] == 'task' and value.strip() != spec['text']:
+                proposed = _report_options(value) or {}
+                source = spec.get('report_source')
+                if (proposed.get('report_source', source) != source or
+                        ('limit' in proposed and proposed['limit'] != spec['limit'])):
+                    display('新要求涉及不同的数据源或排名范围，请在定时任务设置中核对授权。原计划未修改。')
+                    return
+                choice = call_api(path + '/suggestions', method='POST', body={'text': value, 'source': source})['choice']
+                if (choice and choice['source'] != source) or (not choice and source and SOURCES[source].collector):
+                    display('执行方式需要变更资料授权，请在定时任务设置中确认。原计划未修改。')
+                    return
+                values.update(skill=choice and choice['skill'], processor=choice and choice.get('processor'))
+                if values['skill'] != spec.get('skill'):
+                    display('切换为' + (choice['title'] if choice else '通用执行') + '，清除原脚本状态。')
+        values['revision'] = plan['revision']
         display(f'修改未来计划 #{number} · {description} · 数据源、范围及授权保持不变')
         if confirm():
             call_api(f'{path}/{number}', method='PATCH', body=values | {'confirmed': True})
@@ -406,30 +430,23 @@ def show_calendar(call_api, request, *, display, confirm):
         if declared['sections']:
             display('报告栏目 · ' + '、'.join(v['title'] for v in declared['sections'].values()))
     if kind == 'task' and not extra.get('skill'):
-        choices = call_api(path + '/suggestions?' + urlencode({'text': request_text})).get('choices', [])
-        if not provided and choices and all(c['source'] == 'provided' for c in choices):
-            display('请把要整理的内容一起告诉我。例如“十分钟后帮我按以下材料整理' + choices[0]['title'] + '：这里放原文”。')
+        match = call_api(path + '/suggestions', method='POST',
+                         body={'text': request_text, 'source': (options or {}).get('report_source')})['choice']
+        if match and match['source'] == 'provided' and not provided:
+            display('请把要整理的内容一起告诉我。')
             return
-        choices = [c for c in choices if (c['source'] == 'provided') == bool(provided)
-                   and not (offline and c['source'] and (SOURCES[c['source']].network or SOURCES[c['source']].collector))
-                   and (not options or c['source'] == options['report_source'])]
-        if len(choices) > 1:
-            display('有几种做法，请选一种。全部跳过会取消本次创建。')
-            for choice in choices:
-                display(f"使用「{choice['title']}」({choice['skill']['alias']})？")
-                if confirm():
-                    choices = [choice]
-                    break
-            else:
-                display('已取消，没有创建定时任务。')
-                return
-        if choices:
-            match = choices[0]
+        if match and offline and match['source'] and (SOURCES[match['source']].network or SOURCES[match['source']].collector):
+            display('所需资料与离线要求冲突，未创建计划。')
+            return
+        if match:
+            if match.get('processor'):
+                extra['processor'] = match['processor']
             extra['skill'] = match['skill']
             display(f"按「{match['title']}」整理，确认前可以取消。")
             if match.get('sections'):
                 display('报告栏目 · ' + '、'.join(match['sections']))
             if match['source'] and not options:
+                extra['source_auto'] = True
                 options = {'report_source': match['source']}
     if extra.get('skill') and options and not SOURCES[options['report_source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
@@ -438,7 +455,7 @@ def show_calendar(call_api, request, *, display, confirm):
         if not extra.get('skill'):
             display('本机没有匹配的采集技能。请先安装，再用刚才的话创建计划。没有启动采集。')
             return
-        extra['processor'] = call_api(path + '/skill?' + urlencode({'alias': extra['skill']['alias'], 'script': True}))
+        extra['processor'] = extra.get('processor') or call_api(path + '/skill?' + urlencode({'alias': extra['skill']['alias'], 'script': True}))
         if extra['processor']['version'] != extra['skill']['version']:
             display('技能刚刚更新，请重新确认计划。')
             return
@@ -498,9 +515,12 @@ def show_calendar(call_api, request, *, display, confirm):
     if not confirm():
         display('已取消，没有创建定时任务。')
         return
+    if not daily and not deadline and not due.second and repeat in (86400, 604800):
+        rule = _fixed_rule(due, repeat)
+    else:
+        rule = {'start_at': due.isoformat(), 'schedule_mode': 'interval' if repeat else 'once', 'repeat_seconds': repeat}
     plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'title': text[:120],
-                    'start_at': due.isoformat(), 'schedule_mode': 'interval' if repeat else 'once',
-                    'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
+                    **rule, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
                     'network': network, **extra, **(options or {}),
                     'creation_key': uuid4().hex, 'confirmed': True})

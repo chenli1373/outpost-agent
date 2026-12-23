@@ -762,6 +762,12 @@ class WorkspaceOperationRequest(BaseModel):
     created_at: str | None = Field(default=None, max_length=80)
 
 
+class CalendarSelection(BaseModel):
+    model_config = {'extra': 'forbid'}
+    text: str = Field(min_length=1, max_length=4000)
+    source: str | None = Field(default=None, max_length=64)
+
+
 class CalendarRule(BaseModel):
     model_config = {'extra': 'forbid'}
     schedule_mode: Literal['interval', 'daily', 'weekly', 'once']
@@ -778,6 +784,7 @@ class CalendarRequest(CalendarRule):
     skill: CalendarSkill | None = None
     processor: CalendarSkill | None = None
     after_plan: int | None = Field(default=None, strict=True, ge=1, le=999999999999)
+    source_auto: bool = Field(default=False, strict=True)
     report_source: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,63}$')
     period_days: Literal[1, 7] = 7
     limit: int = Field(default=5, strict=True, ge=1, le=20)
@@ -805,6 +812,7 @@ class CalendarChange(BaseModel):
     kind: Literal['reminder', 'task'] | None = None
     skill: CalendarSkill | None = None
     processor: CalendarSkill | None = None
+    source_auto: bool | None = Field(default=None, strict=True)
     report_source: str | None = None
     period_days: int | None = None
     limit: int | None = None
@@ -3290,13 +3298,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.get('/runtime/schedules/options')
         def calendar_options():
-            versions = require_calendar().skills.library.callable_versions()
-            return {'skills': [{'alias': v['alias'], 'version': v['version']} for v in versions],
-                    'sources': calendar_sources(), 'models': [m['alias'] for m in model_options()['models']]}
+            return {'sources': calendar_sources(), 'models': [m['alias'] for m in model_options()['models']]}
 
-        @app.get('/runtime/schedules/suggestions')
-        def schedule_suggestions(text: Annotated[str, Query(min_length=1, max_length=4000)]):
-            return {'choices': require_calendar().skills.suggestions(text)}
+        @app.post('/runtime/schedules/suggestions')
+        async def schedule_suggestions(request: CalendarSelection):
+            local = require_calendar()
+            if request.source and request.source not in local.catalog:
+                raise StateConflict('资料来源不可用，请重新选择。')
+            traces = TraceStore(store)
+            trace = traces.start(uuid4().hex, 'scheduler')
+            with store.session() as db:
+                root = db.execute("SELECT operation_id FROM trace_operations WHERE trace_id=? AND kind='request'",
+                                  (trace,)).fetchone()[0]
+            status = 'failed'
+            try:
+                with trace_scope(trace):
+                    choice = await local.skills.recommend(store, runner, model_id, request.text,
+                                                          local.catalog, request.source)
+                traces.operation(trace, kind='schedule_selection', status='completed', parent_operation_id=root,
+                                 summary='已匹配定时能力' if choice else '使用通用执行')
+                status = 'completed'
+                return {'choice': choice}
+            except WorkerError as error:
+                raise StateConflict('暂时无法确认执行方式，请稍后重试。') from error
+            finally:
+                traces.finish_operation(root, status=status)
 
         @app.get('/runtime/schedules/skill')
         def preview_scheduled_skill(alias: str, script: bool = False, describe: bool = False):
