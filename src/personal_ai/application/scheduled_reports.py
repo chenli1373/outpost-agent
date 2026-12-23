@@ -38,7 +38,7 @@ def model_request(skills, spec, source, entry, inputs):
     prompt = spec['text']
     if entry:
         execution = entry.execution(spec)
-        prompt = source.prompt(spec, inputs)
+        prompt = source.prompt(spec, inputs) + '\n定时任务要求：\n' + spec['text']
         if execution.protocol:
             prompt += '\n' + packaged_document(execution.protocol).strip()
             if sections := spec.get('delivery_profile', {}).get('sections'):

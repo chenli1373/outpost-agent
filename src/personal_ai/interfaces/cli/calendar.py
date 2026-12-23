@@ -292,7 +292,7 @@ def show_calendar(call_api, request, *, display, confirm):
             if repeat is not None:
                 display('请给出下一次的日期和时间。周期沿用现有设置。')
                 return
-            description, values = _time(due.timestamp()), {'due': due.isoformat()}
+            description, values = _time(due.timestamp()), {'start_at': due.isoformat()}
         else:
             plan = next((p for p in call_api(path) if p['id'] == int(number)), None)
             if plan and plan['spec']['kind'] == 'task':
@@ -498,7 +498,8 @@ def show_calendar(call_api, request, *, display, confirm):
     if not confirm():
         display('已取消，没有创建定时任务。')
         return
-    plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'due': due.isoformat(),
+    plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'title': text[:120],
+                    'start_at': due.isoformat(), 'schedule_mode': 'interval' if repeat else 'once',
                     'repeat_seconds': repeat, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
                     'network': network, **extra, **(options or {}),

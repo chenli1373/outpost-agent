@@ -39,6 +39,7 @@ from ..runtime.web_evidence import web_sources
 from ..skills.scheduled.articles import verify_articles
 from ..domain.calls import ToolResult
 from ..persistence.database import StateConflict
+from ..observability.trace_context import record_schedule
 from ..policy.permissions import PermissionBroker
 
 
@@ -132,7 +133,8 @@ class CalendarTasks:
 
     @staticmethod
     def _plan(row):
-        return {'id': row['id'], 'due': row['due'], 'state': row['state'], 'spec': json.loads(row['spec'])}
+        return {'id': row['id'], 'due': row['due'], 'state': row['state'], 'spec': json.loads(row['spec']),
+                'revision': sha256(row['spec'].encode()).hexdigest()}
 
     def existing_request(self, creation_key, digest):
         with self.store.session() as db:
@@ -152,11 +154,13 @@ class CalendarTasks:
             if parent := spec.get('after_plan'):
                 if not db.execute("SELECT 1 FROM calendar_plans WHERE id=? AND state='active'", (parent,)).fetchone():
                     raise StateConflict('前置计划不存在或未启用')
-            db.execute('INSERT OR IGNORE INTO calendar_plans(spec,due,creation_key,creation_digest) VALUES(?,?,?,?)',
+            inserted = db.execute('INSERT OR IGNORE INTO calendar_plans(spec,due,creation_key,creation_digest) VALUES(?,?,?,?)',
                        (payload, due, creation_key, digest))
             row = db.execute('SELECT * FROM calendar_plans WHERE creation_key=?', (creation_key,)).fetchone()
             if row['creation_digest'] != digest:
                 raise StateConflict('创建请求已用于不同的计划')
+            if inserted.rowcount:
+                record_schedule(db, row['id'], 'create', spec)
             return self._plan(row)
 
     def list(self):
@@ -226,95 +230,62 @@ class CalendarTasks:
                            "WHERE plan_id=? AND status='pending'", (plan_id,))
             return self._plan(row)
 
-    def change(self, plan_id, now, *, changes):
+    def editable(self, plan_id):
         with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (plan_id,)).fetchone()
             if row is None or row['state'] == 'cancelled':
                 raise StateConflict('找不到可修改的定时任务')
-            if not isinstance(changes, dict) or not changes:
-                raise StateConflict('请至少调整一个定时任务参数')
-            plan = self._plan(row)
-            spec = plan['spec']
-            unknown = set(changes) - {'due', 'title', 'text', 'repeat_seconds', 'schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone', 'window', 'time_limit', 'model_calls', 'tool_calls'}
-            if unknown:
-                raise StateConflict('包含不可修改的定时任务参数')
-            due = changes.get('due')
-            if 'timezone' in changes:
-                changes['timezone'] = _valid_timezone(changes['timezone'])
-            if due is not None and spec.get('daily_available'):
-                raise StateConflict('每日首次在线计划没有固定时刻，请新建定时计划。')
-            if due is not None and not now < due < spec['expires']:
-                raise StateConflict('新时间必须晚于现在并在原授权期内')
-            repeat = changes['repeat_seconds'] if 'repeat_seconds' in changes else spec.get('repeat_seconds')
-            if repeat is not None and spec.get('daily_available'):
-                raise StateConflict('每日首次在线计划不能修改重复周期，请新建定时计划。')
-            old_repeat = spec.get('repeat_seconds')
-            repeat_changed = 'repeat_seconds' in changes and repeat != old_repeat
-            if repeat_changed and due is None:
-                if repeat is None:
-                    raise StateConflict('改为一次性任务时，请同时指定执行时间。')
-                # A changed interval starts a new cadence from now. Keeping the
-                # old next occurrence could leave a daily task waiting for a
-                # former weekly date, which is not what the user selected.
-                due = now + repeat
-            title = changes.get('title')
-            if title is not None:
-                title = title.strip()
-                if not title:
-                    raise StateConflict('任务名称不能为空')
-                if len(title) > 120:
-                    raise StateConflict('任务名称不能超过 120 个字符')
-                if spec.get('skill') and title != spec.get('title'):
-                    raise StateConflict('已绑定能力的任务名称不能修改，请新建计划。')
-                spec.update(title=title)
-            mode = changes.get('schedule_mode', spec.get('schedule_mode', 'interval'))
-            if mode not in {'interval', 'daily', 'weekly'}:
-                raise StateConflict('不支持的执行方式')
-            clock = changes.get('schedule_time', spec.get('schedule_time'))
-            weekday = changes.get('schedule_weekday', spec.get('schedule_weekday'))
-            if mode == 'interval' and ('schedule_mode' in changes or 'schedule_time' in changes or 'schedule_weekday' in changes) and not repeat:
-                raise StateConflict('间隔执行必须设置重复周期')
-            if mode in {'daily', 'weekly'} and not clock:
-                raise StateConflict('日历执行必须设置执行时间')
-            if mode == 'weekly' and weekday is None:
-                raise StateConflict('每周执行必须选择星期几')
-            if mode == 'daily' and weekday is not None:
-                raise StateConflict('每天执行不需要设置星期几')
-            for field in ('schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone'):
-                if field in changes:
-                    spec[field] = changes[field]
-            text = changes.get('text')
-            if text is not None:
-                text = text.strip()
-                if not text:
-                    raise StateConflict('任务内容不能为空')
-                if spec.get('skill') and text != spec['text']:
-                    raise StateConflict('已固定 Skill 与输入范围，请新建计划并重新确认。')
-                spec.update(text=text, title=text[:80])
-            for field in ('repeat_seconds', 'window', 'time_limit', 'model_calls', 'tool_calls'):
-                if field in changes:
-                    value = changes[field]
-                    if value is None:
-                        spec.pop(field, None)
-                    else:
-                        spec[field] = value
-            if spec.get('network') and spec.get('tool_calls', 0) < 1:
-                raise StateConflict('联网任务必须保留至少 1 次工具调用额度')
-            if spec.get('repeat_seconds') and spec['window'] > 7 * 86400:
-                raise StateConflict('补跑窗口不能超过 7 天')
-            previous_mode = plan['spec'].get('schedule_mode', 'interval')
-            calendar_changed = any(field in changes for field in ('schedule_mode', 'schedule_time', 'schedule_weekday', 'timezone'))
-            if calendar_changed and mode in {'daily', 'weekly'} and due is None:
-                due = self._calendar_next(spec, now)
-                if due is None or due >= spec['expires']:
-                    raise StateConflict('新的执行规则在授权有效期内没有下一次执行时间')
-            elif calendar_changed and mode == 'interval' and previous_mode != 'interval' and due is None and repeat:
-                due = now + repeat
-            row = db.execute('UPDATE calendar_plans SET due=?, spec=? WHERE id=? RETURNING *',
-                             (due if due is not None else plan['due'], json.dumps(spec, ensure_ascii=False, sort_keys=True),
-                              plan_id)).fetchone()
             return self._plan(row)
+
+    def change(self, original, spec, due):
+        # Skill validation can take time. Never overwrite a concurrent edit or tick.
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (original['id'],)).fetchone()
+            if row is None or self._plan(row) != original:
+                raise StateConflict('计划已更新，请重新打开设置。')
+            if original['spec'].get('skill') != spec.get('skill'):
+                if db.execute("SELECT 1 FROM calendar_runs WHERE plan_id=? AND status IN ('pending','running')",
+                              (original['id'],)).fetchone():
+                    raise StateConflict('请等当前轮次结束后再更换能力')
+                db.execute('DELETE FROM calendar_state WHERE plan_id=?', (original['id'],))
+            row = db.execute('UPDATE calendar_plans SET due=?, spec=? WHERE id=? RETURNING *',
+                             (due, json.dumps(spec, ensure_ascii=False, sort_keys=True), original['id'])).fetchone()
+            old = original['spec']
+            record_schedule(db, row['id'], 'update', [k for k in old.keys() | spec.keys() if old.get(k) != spec.get(k)])
+            return self._plan(row)
+
+    @classmethod
+    def prepare_rule(cls, rule, now):
+        mode = rule['schedule_mode']
+        zone = _valid_timezone(rule['timezone'])
+        spec = {'schedule_mode': mode, 'timezone': zone}
+        if mode in {'daily', 'weekly'}:
+            if not rule.get('schedule_time'):
+                raise StateConflict('请填写执行时间')
+            spec['schedule_time'] = rule['schedule_time']
+            if mode == 'weekly':
+                if rule.get('schedule_weekday') is None:
+                    raise StateConflict('请选择执行星期')
+                spec['schedule_weekday'] = rule['schedule_weekday']
+            return spec, cls._calendar_next(spec, now)
+        start = rule.get('start_at')
+        if start is None:
+            raise StateConflict('请填写起始时间或指定日期时间')
+        if start.tzinfo is None:
+            local = start.replace(tzinfo=ZoneInfo(zone))
+            if datetime.fromtimestamp(local.timestamp(), local.tzinfo).replace(tzinfo=None) != start:
+                raise StateConflict('所选时区没有这个本地时间，请重新选择')
+            start = local
+        spec['start_at'] = start.timestamp()
+        if mode == 'interval':
+            if not rule.get('repeat_seconds'):
+                raise StateConflict('请设置执行周期')
+            spec['repeat_seconds'] = rule['repeat_seconds']
+        due = cls._calendar_next(spec, now)
+        if due is None:
+            raise StateConflict('指定日期时间必须晚于现在')
+        return spec, due
 
     def run_now(self, plan_id, now, request_key):
         self._enqueue(now)
@@ -347,12 +318,15 @@ class CalendarTasks:
         mode = spec.get('schedule_mode', 'interval')
         if mode not in {'daily', 'weekly'}:
             repeat = int(spec.get('repeat_seconds') or 0)
-            return after + repeat if repeat else None
+            anchor = spec.get('start_at', after)
+            if anchor > after:
+                return anchor
+            return anchor + (math.floor((after - anchor) / repeat) + 1) * repeat if repeat else None
         clock = spec.get('schedule_time') or '09:00'
         hour, minute = (int(part) for part in clock.split(':', 1))
         zone = ZoneInfo(spec.get('timezone') or DEFAULT_TIMEZONE)
         current = datetime.fromtimestamp(after, zone)
-        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
         if candidate.timestamp() <= after:
             candidate += timedelta(days=1)
         if mode == 'weekly':
@@ -392,9 +366,7 @@ class CalendarTasks:
                                (plan['id'], due, 'offline_occurrences_coalesced', raw['spec']))
                 db.execute('INSERT OR IGNORE INTO calendar_runs(plan_id,due,spec) VALUES(?,?,?)',
                            (plan['id'], newest, raw['spec']))
-                next_due = (self._calendar_next(spec, newest)
-                            if spec.get('schedule_mode') in {'daily', 'weekly'}
-                            else (newest + repeat if repeat else None))
+                next_due = self._calendar_next(spec, newest)
                 db.execute('UPDATE calendar_plans SET due=? WHERE id=?', (next_due, plan['id']))
             return [dict(row) for row in db.execute('''SELECT r.*, p.state FROM calendar_runs r
                 JOIN calendar_plans p ON p.id=r.plan_id

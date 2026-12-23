@@ -173,6 +173,15 @@ def start(db, request_id, entry, session_id=None, *, status='running', parent_tr
     return db.execute('SELECT trace_id FROM traces WHERE request_id=?', (request_id,)).fetchone()[0]
 
 
+def record_schedule(db, plan_id, action, fields):
+    """Persist the receipt in the plan transaction, excluding user content."""
+    trace_id = current_trace_id() or start(db, f'schedule-{uuid4().hex}', 'scheduler', status='completed')
+    db.execute("""INSERT INTO trace_operations(trace_id,kind,receipt,status,summary,finished_at)
+                  VALUES (?,?,?,'completed',?,CURRENT_TIMESTAMP)""",
+               (trace_id, f'schedule_{action}', json.dumps({'plan_id': plan_id, 'fields': sorted(fields)}),
+                f"定时任务 #{plan_id} · {'创建' if action == 'create' else '修改'}"))
+
+
 def _resolve(db, entry):
     trace = _current.get()
     if trace and db.execute('SELECT 1 FROM traces WHERE trace_id=?', (trace,)).fetchone():

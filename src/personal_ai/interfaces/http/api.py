@@ -4,7 +4,6 @@ import asyncio
 from copy import copy
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import fcntl
 from hashlib import sha256
 from itertools import count
@@ -763,7 +762,17 @@ class WorkspaceOperationRequest(BaseModel):
     created_at: str | None = Field(default=None, max_length=80)
 
 
-class CalendarRequest(BaseModel):
+class CalendarRule(BaseModel):
+    model_config = {'extra': 'forbid'}
+    schedule_mode: Literal['interval', 'daily', 'weekly', 'once']
+    schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
+    schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
+    timezone: str = Field(default='Asia/Shanghai', min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
+    repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
+    start_at: datetime | None = None
+
+
+class CalendarRequest(CalendarRule):
     model_config = {'extra': 'forbid'}
     daily_available: bool = Field(default=False, strict=True)
     skill: CalendarSkill | None = None
@@ -774,15 +783,9 @@ class CalendarRequest(BaseModel):
     limit: int = Field(default=5, strict=True, ge=1, le=20)
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
     kind: Literal['reminder', 'task']
-    title: str | None = Field(default=None, max_length=120)
-    schedule_mode: Literal['interval', 'daily', 'weekly'] = 'interval'
-    schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
-    schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
-    timezone: str = Field(default='Asia/Shanghai', min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
-    text: str = Field(default='', max_length=4000)
-    due: datetime | None = None
-    expires: datetime
-    repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
+    title: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=4000)
+    expires: AwareDatetime
     window: int = Field(strict=True, ge=60, le=7 * 86400)
     time_limit: int = Field(default=300, strict=True, ge=30, le=3600)
     model_calls: int = Field(default=4, strict=True, ge=1, le=20)
@@ -795,19 +798,30 @@ class CalendarRequest(BaseModel):
 
 class CalendarChange(BaseModel):
     model_config = {'extra': 'forbid'}
-    due: datetime | None = None
-    title: str | None = Field(default=None, max_length=120)
-    schedule_mode: Literal['interval', 'daily', 'weekly'] | None = None
-    schedule_time: str | None = Field(default=None, pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')
-    schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
-    timezone: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
-    text: str | None = Field(default=None, max_length=4000)
-    repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
-    window: int | None = Field(default=None, strict=True, ge=60, le=7 * 86400)
-    time_limit: int | None = Field(default=None, strict=True, ge=30, le=3600)
-    model_calls: int | None = Field(default=None, strict=True, ge=1, le=20)
-    tool_calls: int | None = Field(default=None, strict=True, ge=0, le=40)
     confirmed: Literal[True]
+    revision: str | None = None
+    title: str | None = None
+    text: str | None = None
+    kind: Literal['reminder', 'task'] | None = None
+    skill: CalendarSkill | None = None
+    processor: CalendarSkill | None = None
+    report_source: str | None = None
+    period_days: int | None = None
+    limit: int | None = None
+    wait_seconds: int | None = None
+    model_alias: str | None = None
+    network: bool | None = None
+    schedule_mode: str | None = None
+    schedule_time: str | None = None
+    schedule_weekday: int | None = None
+    timezone: str | None = None
+    repeat_seconds: int | None = None
+    start_at: datetime | None = None
+    expires: AwareDatetime | None = None
+    window: int | None = None
+    time_limit: int | None = None
+    model_calls: int | None = None
+    tool_calls: int | None = None
 
 
 class CalendarRunNow(BaseModel):
@@ -3274,6 +3288,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                          custom_skill=entry.custom_skill, revision=entry.revision)
                     for entry in require_calendar().catalog.values()]
 
+        @app.get('/runtime/schedules/options')
+        def calendar_options():
+            versions = require_calendar().skills.library.callable_versions()
+            return {'skills': [{'alias': v['alias'], 'version': v['version']} for v in versions],
+                    'sources': calendar_sources(), 'models': [m['alias'] for m in model_options()['models']]}
+
         @app.get('/runtime/schedules/suggestions')
         def schedule_suggestions(text: Annotated[str, Query(min_length=1, max_length=4000)]):
             return {'choices': require_calendar().skills.suggestions(text)}
@@ -3294,25 +3314,41 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def calendar_history(plan_id: int):
             return require_calendar().history(plan_id)
 
+        @app.post('/runtime/schedules/preview')
+        def preview_calendar(request: CalendarRule):
+            spec, due = CalendarTasks.prepare_rule(request.model_dump(), datetime.now(timezone.utc).timestamp())
+            return {'due': due, 'rule': spec}
+
         @app.patch('/runtime/schedules/{plan_id}')
         async def change_calendar(plan_id: int, request: CalendarChange):
-            due = request.due
-            if due is not None and due.utcoffset() is None:
-                raise HTTPException(422, '新时间必须带时区')
-            changes = request.model_dump(exclude={'confirmed', 'due'}, exclude_unset=True)
-            if request.timezone is not None:
-                try:
-                    ZoneInfo(request.timezone)
-                except (ZoneInfoNotFoundError, ValueError):
-                    raise HTTPException(422, '不支持的执行时区')
-            effective_mode = request.schedule_mode
-            if effective_mode in {'daily', 'weekly'} and due is not None:
-                raise HTTPException(422, '固定日历任务请修改执行时间和执行规则，不要直接修改下一次执行时间')
-            if due is not None:
-                changes['due'] = due.timestamp()
+            local = require_calendar()
+            original = local.editable(plan_id)
+            if request.revision and request.revision != original['revision']:
+                raise StateConflict('计划已修改，请重新打开设置。')
+            old = original['spec']
+            changes = request.model_dump(exclude={'confirmed', 'revision'}, exclude_unset=True)
             if not changes:
                 raise HTTPException(422, '请至少调整一个定时任务参数')
-            result = require_calendar().change(plan_id, datetime.now(timezone.utc).timestamp(), changes=changes)
+            values = {k: v for k, v in old.items() if k in CalendarRequest.model_fields}
+            values.setdefault('schedule_mode', 'interval' if old.get('repeat_seconds') else 'once')
+            values.setdefault('start_at', original['due'])
+            values['processor'] = old.get('sampling')
+            if 'schedule_mode' in changes and (changes['schedule_mode'] != values['schedule_mode'] or old.get('daily_available')):
+                for field in ('start_at', 'schedule_weekday', 'schedule_time', 'repeat_seconds'):
+                    values.pop(field, None)
+            elif 'start_at' in changes and values['schedule_mode'] in {'daily', 'weekly'}:
+                raise StateConflict('固定时间计划请修改执行时刻，而不是起始日期')
+            if 'report_source' in changes and changes['report_source'] != old.get('report_source'):
+                values.update(processor=None, wait_seconds=0)
+            if 'schedule_mode' in changes:
+                values['daily_available'] = False
+            values.update(changes)
+            try:
+                merged = CalendarRequest(**values, creation_key=uuid4().hex, confirmed=True)
+            except ValidationError as error:
+                raise HTTPException(422, '请检查任务必填项、执行周期和额度范围') from error
+            spec, due = await prepare_calendar(local, merged, original, changes)
+            result = local.change(original, spec, due)
             wake.set()
             return result
 
@@ -3355,16 +3391,36 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             existing = local.existing_request(request.creation_key, digest)
             if existing is not None:
                 return existing
+            spec, due_at = await prepare_calendar(local, request)
+            plan = local.create(spec, due_at, request.creation_key, digest=digest)
+            wake.set()
+            return plan
+
+        async def prepare_calendar(local, request, original=None, changes=None):
             now = datetime.now(timezone.utc).timestamp()
-            try:
-                ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, ValueError):
-                raise HTTPException(422, '不支持的执行时区')
-            due, expiry = request.due, request.expires
-            if expiry.utcoffset() is None or due is not None and due.utcoffset() is None:
-                raise HTTPException(422, '计划时间和授权截止时间均须带时区')
-            due_at = due.timestamp() if due is not None else None
-            repeat = request.repeat_seconds
+            old = original['spec'] if original else {}
+            expiry = request.expires.timestamp()
+            if not request.title.strip() or not request.text.strip():
+                raise HTTPException(422, '请填写任务名称和内容')
+            if request.daily_available:
+                if original and CalendarRule.model_fields.keys() & changes.keys():
+                    raise StateConflict('每日首次在线计划没有固定执行时刻')
+                midnight = datetime.now(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                due_at = original['due'] if original else (request.start_at.timestamp() if request.start_at and request.start_at.tzinfo else None)
+                if ((not original and due_at != midnight) or request.repeat_seconds != 86400 or
+                        request.window != 86400 or expiry <= now or request.schedule_mode != 'interval'):
+                    raise HTTPException(422, '每天首次在线计划须从北京时间今天零点起算，请重新核对。')
+                rule = dict(schedule_mode='interval', repeat_seconds=86400, timezone='Asia/Shanghai')
+            else:
+                rule, due_at = local.prepare_rule(request.model_dump(), now)
+                if original and original['due'] is not None:
+                    previous = dict(old, start_at=old.get('start_at', original['due']),
+                                    timezone=old.get('timezone', 'Asia/Shanghai'),
+                                    schedule_mode=old.get('schedule_mode', 'interval' if old.get('repeat_seconds') else 'once'))
+                    if all(previous.get(k) == v for k, v in rule.items()):
+                        due_at = original['due']
+                if expiry <= max(now, due_at):
+                    raise HTTPException(422, '授权有效期必须覆盖下一次执行时间')
             entry = local.catalog.get(request.report_source)
             if request.processor and not (entry and entry.collector):
                 raise HTTPException(422, '当前资料来源无需采集脚本。')
@@ -3379,16 +3435,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(422, str(error)) from error
                 if request.wait_seconds >= request.window:
                     raise HTTPException(422, '资料等待时间须短于补跑窗口')
-            if not request.text.strip() or due_at is None:
-                raise HTTPException(422, '请提供任务内容和明确时间')
-            if request.schedule_mode == 'interval' and not repeat:
-                raise HTTPException(422, '间隔执行必须设置重复周期')
-            if request.schedule_mode in {'daily', 'weekly'} and not request.schedule_time:
-                raise HTTPException(422, '日历执行必须设置执行时间')
-            if request.schedule_mode == 'weekly' and request.schedule_weekday is None:
-                raise HTTPException(422, '每周执行必须选择星期几')
-            if request.schedule_mode == 'daily' and request.schedule_weekday is not None:
-                raise HTTPException(422, '每天执行不需要设置星期几')
             profile = None
             binding = request.skill.model_dump(exclude_none=True) if request.skill else None
             script = binding and binding['script']
@@ -3404,29 +3450,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict(str(error)) from error
                     if profile and profile['source']:
                         raise StateConflict('这项技能需要资料，请选择资料来源后再确认。')
-            if request.daily_available:
-                midnight = datetime.now(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-                if due_at != midnight or repeat != 86400 or request.window != 86400 or expiry.timestamp() <= now:
-                    raise HTTPException(422, '每天首次在线计划须从北京时间今天零点起算，请重新核对。')
-            elif due_at <= now or expiry.timestamp() <= due_at:
-                raise HTTPException(422, '首次执行必须晚于当前时间，授权须覆盖首次执行')
             selection = None
             if request.kind == 'reminder' or script:
                 if request.network or request.tool_calls:
                     raise HTTPException(422, '提醒计划无需联网或工具额度')
             else:
-                selection = (model_choice(request.model_alias or model_catalog.default) if model_catalog
-                             else native_selection())
+                if old.get('model') and 'model_alias' not in changes:
+                    selection = old['model']
+                else:
+                    selection = (model_choice(request.model_alias or model_catalog.default) if model_catalog
+                                 else native_selection())
                 if selection is None or request.model_alias and selection.get('alias') != request.model_alias:
                     raise StateConflict('指定模型不可用')
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
-            spec = request.model_dump(exclude={'due', 'confirmed', 'creation_key', 'model_alias'})
-            title = (request.title or request.text).strip()
-            if not title:
-                raise HTTPException(422, '请提供任务名称')
-            spec.update(skill=binding, title=title[:120],
-                        model=selection, expires=expiry.timestamp(), repeat_seconds=repeat)
+            spec = request.model_dump(exclude=set(CalendarRule.model_fields) | {'confirmed', 'creation_key', 'model_alias'})
+            spec.update(rule, skill=binding, title=request.title.strip(), text=request.text.strip(),
+                        model=selection, expires=expiry)
             if not request.processor:
                 spec.pop('processor', None)
             elif not request.processor.script or not binding:
@@ -3441,9 +3481,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 spec['delivery_profile'] = profile
             if entry:
                 await asyncio.to_thread(bind_source, local.skills, entry, spec)
-            plan = local.create(spec, due_at, request.creation_key, digest=digest)
-            wake.set()
-            return plan
+            if (entry and old.get('report_source') == entry.key and old.get('source_revision') and
+                    old['source_revision'] != entry.revision):
+                raise StateConflict('资料来源版本已改变，请重新确认来源')
+            return spec, due_at
 
         @app.get('/runtime/project-watch-targets')
         def watch_targets():
