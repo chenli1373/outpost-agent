@@ -407,6 +407,19 @@
     }
     @media(prefers-reduced-motion:no-preference){button {transition:background-color .15s}}
     @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:root,[data-theme]{--surface:var(--surface-solid)}}
+
+    .session-search-wrap { position:relative; margin:0 8px 8px; }
+    .session-search { width:100%; min-height:32px; padding:6px 30px 6px 10px; border:1px solid var(--line); border-radius:9px; background:var(--surface-solid); color:var(--text); font-size:12px; }
+    .session-search:focus { border-color:color-mix(in srgb, var(--blue) 55%, var(--line)); }
+    .session-search-clear { position:absolute; right:3px; top:3px; width:26px; height:26px; padding:0; border-radius:7px; color:var(--muted); background:transparent; }
+    .session-search-clear:hover { background:var(--surface-soft); color:var(--text); }
+    .recovery-card { margin:0 0 10px; padding:11px 13px; border:1px solid var(--line); border-radius:12px; background:var(--surface-soft); }
+    .recovery-card.failed { border-color:color-mix(in srgb, var(--red) 30%, var(--line)); }
+    .recovery-card.unknown { border-color:color-mix(in srgb, var(--amber) 38%, var(--line)); }
+    .recovery-card strong { display:block; font-size:12px; }
+    .recovery-card p { margin:4px 0 9px; color:var(--muted); font-size:12px; line-height:1.5; }
+    .recovery-card .button-row { flex-wrap:wrap; }
+    .recovery-card button { min-height:30px; padding:5px 9px; font-size:12px; }
 </style>
 <style>
 .handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}
@@ -1351,6 +1364,7 @@
       <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ 有新消息</button>
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>
+        <div id="recovery" aria-live="polite"></div>
         <p id="notice" role="status"></p>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>

@@ -118,6 +118,7 @@ let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
 let retryRequest = null;
+let sessionQuery = '';
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
@@ -263,6 +264,43 @@ function requireRefresh(stale, message) {
   $('#delegate').disabled = $('#sendButton').disabled = true;
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
+  renderRecovery();
+}
+function clearRecovery(message='') {
+  retryRequest = null;
+  const recovery = $('#recovery');
+  if (recovery) recovery.replaceChildren();
+  if (message) $('#notice').textContent = message;
+}
+function renderRecovery() {
+  const recovery = $('#recovery');
+  if (!recovery) return;
+  recovery.replaceChildren();
+  if (!retryRequest) return;
+  const unknown = retryRequest.state === 'unknown';
+  const card = element(recovery, 'section', '', `recovery-card ${unknown ? 'unknown' : 'failed'}`);
+  element(card, 'strong', unknown ? '消息状态待核实' : '消息发送失败');
+  element(card, 'p', unknown ? '本机没有确认这条消息是否送达。请先重新读取；不要直接重复发送。' : '原消息已保留在输入框，没有自动重复发送。');
+  const actions = element(card, 'div', '', 'button-row');
+  if (unknown) {
+    button(actions, '重新读取状态', () => {
+      if (busy) return;
+      retryRequest = null;
+      renderRecovery();
+      sync();
+    }, 'primary');
+  } else {
+    button(actions, '重试原发送', () => {
+      if (busy) return;
+      const text = editor.value.trim();
+      if (!text && !attachments.length) { $('#notice').textContent = '输入框里没有可重试的内容。'; return; }
+      retryRequest = null;
+      renderRecovery();
+      send();
+    }, 'primary');
+  }
+  button(actions, '保留草稿', () => clearRecovery('原消息已保留在输入框。'), 'secondary');
+  button(actions, '关闭', () => clearRecovery(), 'quiet-button');
 }
 function setNavigationToggle(expanded) {
   const toggle = $('#menu');
@@ -357,6 +395,33 @@ function setArea(next) {
   const target = pagesForArea()[0];
   show(target, false);
   updateDesktopChrome();
+}
+function sessionMatches(session) {
+  const query = sessionQuery.trim().toLocaleLowerCase();
+  if (!query) return true;
+  const haystack = [session.title, session.id, ...(session.messages || []).map(message => message.content)]
+    .filter(Boolean).join(' ').toLocaleLowerCase();
+  return haystack.includes(query);
+}
+function sessionSearch(parent) {
+  const wrap = element(parent, 'div', '', 'session-search-wrap');
+  const input = element(wrap, 'input', '', 'session-search');
+  input.type = 'search';
+  input.placeholder = '搜索会话';
+  input.setAttribute('aria-label', '搜索会话标题和内容');
+  input.value = sessionQuery;
+  input.oninput = () => {
+    const cursor = input.selectionStart;
+    sessionQuery = input.value;
+    navigate();
+    const next = $('.session-search');
+    if (next) { next.focus(); next.setSelectionRange(cursor, cursor); }
+  };
+  if (sessionQuery) {
+    const clear = button(wrap, '×', () => { sessionQuery = ''; navigate(); $('.session-search')?.focus(); }, 'session-search-clear');
+    clear.type = 'button'; clear.setAttribute('aria-label', '清除会话搜索');
+  }
+  return wrap;
 }
 function navSection(parent, title, hint='') {
   const section = element(parent, 'section', '', 'nav-section');
@@ -519,7 +584,7 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
 }
 function renderSessionGroups(parent, list, rowFactory) {
   if (!list.length) {
-    element(parent, 'p', '还没有对话', 'session-empty');
+    element(parent, 'p', sessionQuery ? '没有匹配的会话' : '还没有对话', 'session-empty');
     return;
   }
   // Keep the history viewport fixed and scroll the complete history as one
@@ -540,6 +605,7 @@ function navigate() {
   document.querySelectorAll('.session-actions-menu').forEach(menu => menu.remove());
   const nav = $('nav');
   nav.replaceChildren();
+  sessionSearch(nav);
 
   const work = navSection(nav, '工作对话', '当前目录');
   const total = button(work, '', () => { setArea('daily'); }, 'area-item');
@@ -549,7 +615,7 @@ function navigate() {
   element(total, 'strong', '总会话');
 
   const workSessions = live ? workThreads : sessions.filter(session => session.work);
-  renderSessionGroups(work, workSessions, (parent, session) => {
+  renderSessionGroups(work, workSessions.filter(sessionMatches), (parent, session) => {
     const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
     const active = area === 'work' && session === current;
     sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作 Session', sessionStatus(session, active));
@@ -564,7 +630,7 @@ function navigate() {
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
-  renderSessionGroups(chat, proactiveSessions, (parent, session) => {
+  renderSessionGroups(chat, proactiveSessions.filter(sessionMatches), (parent, session) => {
     const active = area === 'proactive' && session.id === proactiveCurrent?.id;
     sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), active, '独立聊天 Session', sessionStatus(session, active));
   });
@@ -2155,6 +2221,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
     setConnectionState('connected');
     retryRequest = null;
+    renderRecovery();
     await refreshHandoffs();
     $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
     await refreshNavigationSummary();
@@ -2163,7 +2230,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     if (text) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
       editor.value = [text,editor.value].filter(Boolean).join('\n');
-      retryRequest = {id:requestId, text};
+      retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
       attachments = [...sentImages.map(item => ({...item})), ...attachments];
       renderAttachments();
     }
@@ -2378,7 +2445,10 @@ function send() {
   }
   if (live && attachments.some(item=>item.kind==='file')) { delegate(); return; }
   const sentImages = attachments.splice(0).map(item => ({...item}));
-  const requestId = retryRequest && retryRequest.text === text ? retryRequest.id : crypto.randomUUID();
+  // Failed requests cannot reuse their idempotency key. A retry is a new
+  // admission with the same visible draft, so the Runtime can execute it
+  // without colliding with the failed ledger row.
+  const requestId = crypto.randomUUID();
   const imageCount = sentImages.filter(item => item.kind === 'image').length;
   const referenceCount = sentImages.filter(item => item.kind === 'file').length;
   current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live});
