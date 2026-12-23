@@ -244,6 +244,44 @@ def make_request(*, request_id: str | None, entry: str, target: ConversationTarg
                                datetime.now(timezone.utc).isoformat())
 
 
+class ForegroundExecutionRegistry:
+    """统一登记可被用户控制的短生命周期会话执行。
+
+    它只管理请求的生命周期控制，不扩大可中断范围。调用方仍必须显式
+    指定入口；因此桌面普通聊天可以中断，微信、主动聊天和后台任务不会
+    因为共用同一个 Agent Loop 而被误取消。
+    """
+
+    def __init__(self):
+        self._active: dict[str, dict[str, Any]] = {}
+
+    def register(self, *, scope: str, request_id: str, task: Any, entry: str):
+        current = self._active.get(scope)
+        if current is not None and not current['task'].done():
+            raise StateConflict('当前普通聊天仍在处理中')
+        self._active[scope] = {
+            'request_id': request_id,
+            'task': task,
+            'entry': entry,
+        }
+
+    def unregister(self, *, scope: str, task: Any):
+        current = self._active.get(scope)
+        if current is not None and current['task'] is task:
+            self._active.pop(scope, None)
+
+    def interrupt(self, *, scope: str, request_id: str | None = None, entry: str = 'desktop'):
+        current = self._active.get(scope)
+        if current is None or current['task'].done():
+            raise StateConflict('当前没有可中断的普通聊天')
+        if request_id and request_id != current['request_id']:
+            raise StateConflict('当前运行编号已变化，请重新读取状态')
+        if current['entry'] != entry:
+            raise StateConflict('只能中断指定入口的普通聊天')
+        current['task'].cancel()
+        return {'request_id': current['request_id'], 'status': 'cancelling'}
+
+
 class ConversationLedger:
     """SQLite-backed idempotency and evidence ledger.
 

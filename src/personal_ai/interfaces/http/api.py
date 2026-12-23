@@ -81,7 +81,7 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
-from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, make_request,
+from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, WorkConfirmation, preview as work_progress_preview
@@ -988,7 +988,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     foreground_chat_clients = {}
     proactive = None
     chat_job = None
-    active_main_chat = None
+    foreground_executions = ForegroundExecutionRegistry()
     dream_job = None
     backup_wake = asyncio.Event()
     replay_monitors: set[asyncio.Task] = set()
@@ -5589,30 +5589,26 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/main-conversation')
     async def reply_main_chat(request: MainConversationPrompt, http_request: Request):
-        nonlocal active_main_chat
         current = asyncio.current_task()
         request_id = http_request.headers.get('X-Request-ID') or request.request_id
-        if active_main_chat is not None and not active_main_chat['task'].done():
-            raise StateConflict('当前普通聊天仍在处理中')
-        active_main_chat = {'task': current, 'request_id': request_id, 'entry': request.entry}
+        foreground_executions.register(scope='main-conversation', request_id=request_id,
+                                       task=current, entry=request.entry)
         try:
             return await reply_main_conversation(request, request_id=request_id)
         finally:
-            if active_main_chat is not None and active_main_chat['task'] is current:
-                active_main_chat = None
+            foreground_executions.unregister(scope='main-conversation', task=current)
 
     @app.post('/main-conversation/interrupt')
     async def interrupt_main_chat(request: dict | None = None):
-        active = active_main_chat
-        if active is None or active['task'].done():
-            raise HTTPException(409, '当前没有可中断的普通聊天')
         request_id = request.get('request_id') if isinstance(request, dict) else None
-        if request_id and request_id != active['request_id']:
-            raise HTTPException(409, '当前运行编号已变化，请重新读取状态')
-        if active['entry'] != 'desktop':
-            raise HTTPException(403, '只能从桌面工作台中断桌面普通聊天')
-        active['task'].cancel()
-        return {'interrupted': True, 'request_id': active['request_id'], 'status': 'cancelling'}
+        try:
+            result = foreground_executions.interrupt(scope='main-conversation',
+                                                     request_id=request_id, entry='desktop')
+        except StateConflict as error:
+            message = str(error)
+            status = 403 if message.startswith('只能') else 409
+            raise HTTPException(status, message) from error
+        return {'interrupted': True, **result}
 
     async def reply_wechat_proactive(text, generation, *, answer_to=None, request_id=None):
         return await reply_wechat_chat(text, generation, answer_to=answer_to, request_id=request_id)
