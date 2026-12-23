@@ -2673,6 +2673,26 @@ function renderSchedulePage(list, plans) {
     for (const plan of other) schedulePlanRow(list, plan, () => scheduleDetail(plan));
   }
 }
+async function scheduleAction(plan, action) {
+  const labels = {pause: '暂停', resume: '恢复', cancel: '取消', run: '立即运行'};
+  const label = labels[action] || '操作';
+  const title = plan.spec?.title || plan.spec?.text || '定时任务';
+  if (action === 'cancel' && !window.confirm(`将取消“${title}”的未来调度，历史执行记录会保留。\n\n确认取消吗？`)) return;
+  if (action !== 'cancel' && action !== 'run' && !window.confirm(`${label}“${title}”？`)) return;
+  try {
+    const response = await fetch(`/schedules/${plan.id}/${action}`, {
+      method: 'POST', headers: {'X-Preview': key, 'Content-Type': 'application/json'},
+      body: action === 'run' ? JSON.stringify({confirmed: true, request_key: crypto.randomUUID()}) : JSON.stringify({confirmed: true}),
+      cache: 'no-store',
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(data.error || `${label}失败`);
+    $('#notice').textContent = action === 'cancel' ? `已取消：${title}。历史记录已保留。` : `${label}成功：${title}`;
+    show('定时任务');
+  } catch (error) {
+    $('#notice').textContent = error.message || `${label}失败，请稍后重试。`;
+  }
+}
 async function scheduleDetail(plan) {
   const back = opened;
   panel.replaceChildren();
@@ -2681,6 +2701,11 @@ async function scheduleDetail(plan) {
   button(header, '关闭', () => show(''));
   const title = plan.spec?.title || plan.spec?.text || '定时任务';
   element(panel, 'h3', title);
+  const actionBar = element(panel, 'div', '', 'schedule-detail-actions');
+  if (plan.state === 'active') button(actionBar, '暂停', () => scheduleAction(plan, 'pause'), 'quiet-button');
+  if (plan.state === 'paused') button(actionBar, '恢复', () => scheduleAction(plan, 'resume'), 'quiet-button');
+  if (plan.state === 'active' || plan.state === 'paused') button(actionBar, '取消', () => scheduleAction(plan, 'cancel'), 'danger-button');
+  if (plan.state === 'active') button(actionBar, '立即运行', () => scheduleAction(plan, 'run'), 'quiet-button');
   const status = element(panel, 'p', '正在读取执行记录…');
   status.setAttribute('role', 'status');
   const body = element(panel, 'section');
