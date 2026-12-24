@@ -151,7 +151,7 @@ const chapters = ['受访者希望缩短查找资料的时间。下一步需要�
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
 const dailyPages = live ? ['对话详情','交接记录','提醒设置'] : ['对话详情'];
 const workPages = live ? ['工作总览','待我处理','产物','长期记忆','活动'] : ['目标与工作','活动','待我处理','产物'];
-const pageTitle = name => live ? ({工作总览:'当前工作',后台任务:'当前工作',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
+const pageTitle = name => live ? ({工作总览:'工作总览',后台任务:'工作总览',产物:'工作成果',活动:'活动记录'}[name] || name) : name;
 const pagesForArea = () => area === 'work' ? workPages : dailyPages;
 const pages = live ? [...dailyPages, ...workPages] : workPages;
 function syncDesktopWindowState() {
@@ -484,14 +484,6 @@ function sessionSearch(parent) {
   }
   return wrap;
 }
-function navSection(parent, title, hint='') {
-  const section = element(parent, 'section', '', 'nav-section');
-  if (title === '其他功能') section.classList.add('nav-tools');
-  const label = element(section, 'div', '', 'section-label');
-  element(label, 'span', title);
-  if (hint) element(label, 'span', hint, 'area-detail');
-  return section;
-}
 function sessionList(parent, className='') {
   return element(parent, 'div', '', `session-list ${className}`.trim());
 }
@@ -693,30 +685,41 @@ function sessionRow(parent, session, label, action, active=false, detail='', sta
   }
   return item;
 }
-function renderSessionGroups(parent, list, rowFactory) {
+function renderSessionGroups(parent, list, rowFactory, emptyText='还没有对话') {
   if (!list.length) {
-    element(parent, 'p', sessionQuery ? '没有匹配的会话' : '还没有对话', 'session-empty');
+    element(parent, 'p', sessionQuery ? '没有匹配的会话' : emptyText, 'session-empty');
     return;
   }
-  // Keep the history viewport fixed and scroll the complete history as one
-  // list. Splitting the scroll container by date made every date group expand
-  // independently and pushed the following navigation out of view.
   const history = element(parent, 'div', '', 'session-history');
   const groups = new Map([['今天', []], ['昨天', []], ['更早', []]]);
   list.forEach(session => groups.get(sessionGroup(sessionDate(session))).push(session));
   for (const [name, entries] of groups) {
     if (!entries.length) continue;
     const group = element(history, 'section', '', 'session-group');
-    element(group, 'h3', name, 'session-group-label');
+    // Date labels only help when there is more than one time group. A lone
+    // item should read like a navigation row, not like a report table.
+    if (groups.size > 1 && [...groups.values()].filter(items => items.length).length > 1) {
+      element(group, 'h3', name, 'session-group-label');
+    }
     entries.forEach(session => rowFactory(group, session));
   }
 }
-function historyDisclosure(parent, label, list, rowFactory) {
-  const disclosure = element(parent, 'details', '', 'nav-history-disclosure');
-  const summary = element(disclosure, 'summary', label);
+function navIcon(parent, path) {
+  const icon = element(parent, 'span', '', 'nav-heading-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = `<svg viewBox="0 0 24 24"><path d="${path}"/></svg>`;
+  return icon;
+}
+function historyDisclosure(parent, label, list, rowFactory, {emptyText='还没有对话', className='', countText='', open=false, iconPath=''}={}) {
+  const disclosure = element(parent, 'details', '', `nav-history-disclosure ${className}`.trim());
+  if (open) disclosure.open = true;
+  const summary = element(disclosure, 'summary', '', 'nav-disclosure-summary');
   summary.setAttribute('aria-label', label);
+  if (iconPath) navIcon(summary, iconPath);
+  element(summary, 'span', label, 'nav-disclosure-label');
+  if (countText) element(summary, 'span', countText, 'nav-disclosure-count');
   const content = element(disclosure, 'div', '', 'nav-history-content');
-  renderSessionGroups(content, list, rowFactory);
+  renderSessionGroups(content, list, rowFactory, emptyText);
   return disclosure;
 }
 function mainSessionRow(parent, session, action, active=false) {
@@ -725,7 +728,7 @@ function mainSessionRow(parent, session, action, active=false) {
   item.setAttribute('aria-current', String(active));
   item.tabIndex = 0;
   item.setAttribute('role', 'button');
-  const label = session.title || '总会话';
+  const label = session.title || '当前会话';
   const accessible = [label, '总会话 Session', sessionTime(session)].filter(Boolean).join('，');
   item.setAttribute('aria-label', accessible);
   const title = element(item, 'div', '', 'project-row-title');
@@ -738,6 +741,17 @@ function mainSessionRow(parent, session, action, active=false) {
   };
   return item;
 }
+function conversationHeading(parent, label, path, action, actionLabel) {
+  const row = element(parent, 'div', '', 'nav-heading-row');
+  const heading = button(row, '', action, 'nav-heading-action');
+  heading.setAttribute('aria-label', `打开${label}`);
+  navIcon(heading, path);
+  element(heading, 'strong', label);
+  const add = button(row, '＋', action, 'nav-add-button');
+  add.setAttribute('aria-label', actionLabel);
+  add.title = actionLabel;
+  return {row, heading, add};
+}
 function navigate() {
   closeSessionMenus();
   document.querySelectorAll('.session-actions-menu').forEach(menu => menu.remove());
@@ -746,58 +760,45 @@ function navigate() {
 
   const conversations = element(nav, 'div', '', 'nav-conversations');
   sessionSearch(conversations);
-  element(conversations, 'div', '对话', 'nav-zone-label');
 
-  const main = navSection(conversations, '总会话');
-  const total = button(main, '', () => setArea('daily'), 'area-item main-area-item');
-  const totalActive = scheduleOverlay.hidden && area === 'daily';
-  total.classList.toggle('active', totalActive);
-  total.setAttribute('aria-current', String(totalActive));
-  element(total, 'strong', '总会话');
-  element(total, 'span', dailySession?.title || '当前会话', 'area-detail');
-  const createMain = button(main, '＋ 新建总会话', () => createMainSession(), 'quiet-button nav-create');
-  createMain.disabled = busy || attachmentBusy > 0;
-  const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
-  historyDisclosure(main, '总会话历史', mainHistory, (parent, session) => {
-    mainSessionRow(parent, session, () => switchMainSession(session.id), false);
-  });
-
-  const work = navSection(conversations, '工作任务');
-  const workSessions = live ? workThreads : sessions.filter(session => session.work);
-  const visibleWork = workSessions.filter(session => session !== hub || session.threadId || session.messages?.length || session.draft || session.task_id).filter(sessionMatches);
-  if (visibleWork.length) {
-    renderSessionGroups(work, visibleWork, (parent, session) => {
-      const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '工作任务';
-      const active = scheduleOverlay.hidden && area === 'work' && session === current;
-      sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作任务 Session', sessionStatus(session, active));
-    });
-  } else {
-    element(work, 'p', sessionQuery ? '没有匹配的工作任务' : '任务会从总会话中自动创建', 'nav-guidance');
+  const main = element(conversations, 'section', '', 'nav-primary-group nav-main-group');
+  conversationHeading(main, '总会话', 'M4 5.5h16M4 12h16M4 18.5h16', () => setArea('daily'), '新建总会话').add.onclick = () => createMainSession();
+  if (dailySession) {
+    mainSessionRow(main, dailySession, () => setArea('daily'), scheduleOverlay.hidden && area === 'daily');
   }
+  const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
+  historyDisclosure(main, '历史会话', mainHistory, (parent, session) => {
+    mainSessionRow(parent, session, () => switchMainSession(session.id), false);
+  }, {emptyText:'还没有其他总会话'});
 
-  const chat = navSection(conversations, '主动聊天');
-  const proactive = button(chat, '', () => setArea('proactive'), 'area-item proactive-area-item');
-  const proactiveActive = scheduleOverlay.hidden && area === 'proactive' && !proactiveCurrent;
-  proactive.classList.toggle('active', proactiveActive);
-  proactive.setAttribute('aria-current', String(proactiveActive));
-  element(proactive, 'strong', '主动聊天');
-  element(proactive, 'span', '独立上下文，不读取工作内容', 'area-detail');
-  if (proactiveUnread) element(proactive, 'span', '新', 'badge');
+  const workSessions = (live ? workThreads : sessions.filter(session => session.work))
+    .filter(session => session !== hub || session.threadId || session.messages?.length || session.draft || session.task_id)
+    .filter(sessionMatches);
+  const workSummary = navigationSummary.work_tasks || {};
+  const workCount = Number(workSummary.running || 0) + Number(workSummary.pending_approval || 0) + Number(workSummary.needs_attention || 0);
+  const workStatus = Number(workSummary.needs_attention || 0) ? `${workSummary.needs_attention} 待处理` : Number(workSummary.running || 0) ? `${workSummary.running} 运行中` : '';
+  historyDisclosure(conversations, '工作任务', workSessions, (parent, session) => {
+    const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '工作任务';
+    const active = scheduleOverlay.hidden && area === 'work' && session === current;
+    sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作任务 Session', sessionStatus(session, active));
+  }, {emptyText:'没有正在进行的工作任务', className:'nav-task-disclosure', countText:workStatus || (workCount ? `${workCount} 项` : ''), iconPath:'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5'});
+
+  const chat = element(conversations, 'section', '', 'nav-primary-group nav-chat-group');
+  const chatHeading = conversationHeading(chat, '主动聊天', 'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM8 12h.01M12 12h.01M16 12h.01', () => setArea('proactive'), '新建聊天');
+  chatHeading.add.onclick = () => createProactiveChat();
+  if (proactiveUnread) element(chatHeading.heading, 'span', '新', 'badge');
   if (proactiveCurrent) {
     const active = scheduleOverlay.hidden && area === 'proactive';
     sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => switchProactiveSession(proactiveCurrent.id), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
   }
-  const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
-  createChat.disabled = busy;
   const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
   historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
-    const active = scheduleOverlay.hidden && area === 'proactive' && session.id === proactiveCurrent?.id;
-    sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), active, '独立聊天 Session', sessionStatus(session, active));
-  });
+    sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), false, '独立聊天 Session', sessionStatus(session, false));
+  }, {emptyText:'还没有其他聊天'});
 
-  const lowFrequency = navSection(nav, '其他功能');
+  const lowFrequency = element(nav, 'section', '', 'nav-tools');
   const tools = [
-    ['工作总览', '当前工作与待处理事项', 'work'],
+    ['工作总览', '查看任务进度与待处理事项', 'work'],
     ['微信连接', '', 'wechat'],
     ['定时任务', '查看计划中的工作', ''],
     ['设置', '连接与提醒', '']
@@ -805,7 +806,7 @@ function navigate() {
   const toolIcons = {
     '工作总览':'M4 3.5h16a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM7 9l1.5 1.5L11 7.7M14 9h3M7 15h10',
     '微信连接':'M15 9c0-3.3-3-5.5-6.5-5.5S2 6 2 9c0 1.8.9 3.3 2.4 4.3L4 16l3-1.6 1.4.1M22 14.6c0-3-2.7-5.1-6-5.1s-6 2.1-6 5.1 2.7 5 6 5l1.9-.3 2.8 1.4-.5-2.6a4.6 4.6 0 0 0 1.8-3.5ZM14 14h.1m3.6 0h.1',
-    '定时任务':'M21 12a9 9 0 1 1-18 0 9 9 0 1 1-18 0ZM12 7v5l3.5 2',
+    '定时任务':'M21 12a9 9 0 1 1-18 0 9 9 0 0 1-18 0ZM12 7v5l3.5 2',
     '设置':'M3 7h4m5 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM17 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z'
   };
   for (const [name, detail, kind] of tools) {
