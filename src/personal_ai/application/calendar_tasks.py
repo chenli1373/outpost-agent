@@ -617,7 +617,7 @@ class CalendarTasks:
             if not authorized():
                 return
             if source:
-                self._stage(row, 'collecting', attempt=(row['attempt'] or 0) + 1)
+                self._stage(row, 'collecting')
                 async with asyncio.timeout(max(0, end - time.time())):
                     result = await self.skills.execute(spec['transform'], inputs['payload'], authorized)
                 spec['inputs'] = source.transform_result(spec, inputs, result)
@@ -632,7 +632,7 @@ class CalendarTasks:
                 return
             with self.store.session() as db:
                 state = db.execute('SELECT data FROM calendar_state WHERE plan_id=?', (plan_id,)).fetchone()
-            self._stage(row, 'generating', attempt=(row['attempt'] or 0) + 1)
+            self._stage(row, 'generating')
             payload = dict(text=spec['text'], due=due, state=json.loads(state[0]) if state else None)
             async with asyncio.timeout(max(0, end - time.time())):
                 result = await self.skills.execute(spec['skill'], payload, authorized)
@@ -809,7 +809,7 @@ class CalendarTasks:
                 if row['plan_id'] in self.jobs:
                     continue
                 try:
-                    self._stage(row, 'collecting', attempt=(row['attempt'] or 0) + 1)
+                    self._stage(row, 'collecting')
                     inputs = spec['inputs'] if 'inputs' in spec else source.prepare(spec, row['due'], now)
                     if inputs is not None:
                         if not isinstance(inputs, dict):
@@ -879,7 +879,7 @@ class CalendarTasks:
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
             try:
-                self._stage(row, 'generating', attempt=(row['attempt'] or 0) + 1)
+                self._stage(row, 'generating')
                 prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
                                                  spec.get('inputs'))
             except (StateConflict, ValueError, OSError, KeyError):
