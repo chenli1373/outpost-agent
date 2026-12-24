@@ -20,6 +20,14 @@ from .conversation_hardening import ExecutionAdmission
 DEFAULT_TIMEZONE = 'Asia/Shanghai'
 SHANGHAI = ZoneInfo(DEFAULT_TIMEZONE)
 
+# Only explicitly recoverable transient failures are retried automatically.
+# Evidence gaps, permission errors and contract errors remain visible as-is.
+MAX_RUN_RETRIES = 2
+RETRY_BACKOFF_SECONDS = (15, 60)
+RUN_STAGES = {'queued', 'collecting', 'collected', 'generating', 'verifying',
+              'rendering', 'delivering', 'completed', 'partial', 'insufficient',
+              'waiting', 'collection_failed', 'reminded', 'failed', 'missed', 'cancelled'}
+
 def _valid_timezone(value):
     value = str(value or DEFAULT_TIMEZONE).strip()
     try:
@@ -129,8 +137,15 @@ class CalendarTasks:
             if 'hidden_at' not in columns:
                 db.execute('ALTER TABLE calendar_plans ADD COLUMN hidden_at REAL')
             columns = {r['name'] for r in db.execute('PRAGMA table_info(calendar_runs)')}
-            for name, definition in [('wechat_status', "TEXT NOT NULL DEFAULT 'off'"), ('excerpt', 'TEXT'),
-                                     ('send_attempt', 'INTEGER NOT NULL DEFAULT 0')]:
+            for name, definition in [
+                    ('wechat_status', "TEXT NOT NULL DEFAULT 'off'"), ('excerpt', 'TEXT'),
+                    ('send_attempt', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('stage', "TEXT NOT NULL DEFAULT 'queued'"),
+                    ('attempt', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('next_retry_at', 'REAL'), ('plan_revision', 'TEXT'),
+                    ('input_digest', 'TEXT'), ('output_digest', 'TEXT'),
+                    ('failure_category', 'TEXT'), ('delivery_error', 'TEXT')]:
                 if name not in columns:
                     db.execute(f'ALTER TABLE calendar_runs ADD COLUMN {name} {definition}')
             db.execute("UPDATE calendar_runs SET wechat_status='unknown' WHERE wechat_status='sending'")
@@ -174,7 +189,8 @@ class CalendarTasks:
         with self.store.session() as db:
             # One snapshot for the whole list, without loading reports or counting model calls.
             rows = db.execute("""SELECT p.*, r.due AS last_due, r.started, r.status, r.reason, r.delivery,
-                    r.notice, r.wechat_status, r.files IS NOT NULL AS has_files, r.queued_at, json_extract(r.spec,'$.daily_available') AS daily,
+                    r.notice, r.wechat_status, r.stage, r.attempt, r.retry_count, r.next_retry_at,
+                    r.failure_category, r.delivery_error, r.files IS NOT NULL AS has_files, r.queued_at, json_extract(r.spec,'$.daily_available') AS daily,
                     (SELECT MAX(m.due) FROM calendar_runs m WHERE m.plan_id=p.id AND m.status='missed') AS missed
                 FROM calendar_plans p LEFT JOIN calendar_runs r ON r.plan_id=p.id AND r.due=(
                     SELECT MAX(h.due) FROM calendar_runs h WHERE h.plan_id=p.id)
@@ -185,7 +201,9 @@ class CalendarTasks:
                 plan = self._plan(row)
                 if row['last_due'] is not None:
                     plan['latest'] = {k: row[k] for k in ('started', 'status', 'reason', 'delivery', 'notice',
-                                                          'queued_at', 'daily', 'wechat_status', 'has_files')} | {'due': row['last_due']}
+                                                          'queued_at', 'daily', 'wechat_status', 'stage', 'attempt',
+                                                          'retry_count', 'next_retry_at', 'failure_category',
+                                                          'delivery_error', 'has_files')} | {'due': row['last_due']}
                     plan['last_missed'] = row['missed']
                 plans.append(plan)
             return plans
@@ -205,7 +223,8 @@ class CalendarTasks:
     def occurrences(self, plan_id=None, before=None, cursor_id=None, status=None, days=0, limit=30):
         with self.store.session() as db:
             rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.started,r.finished,r.reason,r.delivery,r.notice,
-                       r.task_id, r.files, r.wechat_status, r.excerpt, json_extract(r.spec,'$.title') AS title,
+                       r.task_id, r.files, r.wechat_status, r.excerpt, r.stage, r.attempt, r.retry_count,
+                       r.next_retry_at, r.failure_category, r.delivery_error, json_extract(r.spec,'$.title') AS title,
                        CASE WHEN r.status='reminded' THEN json_extract(r.spec,'$.text') END AS reminder,
                        (SELECT MAX(id) FROM runtime_sessions WHERE task_id=r.task_id AND role='executor') AS session_id
                 FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
@@ -233,7 +252,8 @@ class CalendarTasks:
     def history(self, plan_id):
         with self.store.session() as db:
             rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.task_id,r.started,r.finished,r.reason,
-                                      r.delivery,r.files,r.queued_at,r.notice,r.wechat_status,
+                                      r.delivery,r.files,r.queued_at,r.notice,r.wechat_status,r.stage,r.attempt,
+                                      r.retry_count,r.next_retry_at,r.failure_category,r.delivery_error,
                                       (SELECT COUNT(*) FROM runtime_model_calls c WHERE c.task_id=r.task_id) + r.extra_calls AS model_calls,
                                       COALESCE((SELECT t.tool_calls FROM runtime_tasks t WHERE t.id=r.task_id),0) AS tool_calls
                                FROM calendar_runs r WHERE plan_id=? ORDER BY due DESC""", (plan_id,)).fetchall()
@@ -368,8 +388,8 @@ class CalendarTasks:
             if existing is not None:
                 return dict(existing)
             due = now
-            db.execute('INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key) VALUES(?,?,?,?,?)',
-                       (plan_id, due, row['spec'], now, request_key))
+            db.execute("INSERT INTO calendar_runs(plan_id,due,spec,queued_at,request_key,stage,plan_revision) VALUES(?,?,?,?,?,'queued',?)",
+                       (plan_id, due, row['spec'], now, request_key, plan['revision']))
             record_schedule(db, plan_id, 'run', ['request_key'])
             return dict(db.execute('SELECT plan_id,due,status FROM calendar_runs WHERE plan_id=? AND due=?',
                                    (plan_id, due)).fetchone())
@@ -435,10 +455,11 @@ class CalendarTasks:
                     if repeat and newest >= spec['expires'] and due < spec['expires']:
                         newest = due + ((math.nextafter(spec['expires'], -math.inf) - due) // repeat) * repeat
                 if newest > due:
-                    db.execute("INSERT OR IGNORE INTO calendar_runs(plan_id,due,status,reason,spec,delivery) VALUES(?,?,'missed',?,?,'not_delivered')",
-                               (plan['id'], due, 'offline_occurrences_coalesced', raw['spec']))
-                db.execute('INSERT OR IGNORE INTO calendar_runs(plan_id,due,spec) VALUES(?,?,?)',
-                           (plan['id'], newest, raw['spec']))
+                    db.execute("INSERT OR IGNORE INTO calendar_runs(plan_id,due,status,reason,spec,delivery,stage,plan_revision,failure_category) VALUES(?,?,'missed',?,?,'not_delivered','missed',?,?)",
+                               (plan['id'], due, 'offline_occurrences_coalesced', raw['spec'], plan['revision'],
+                                'offline_occurrences_coalesced'))
+                db.execute("INSERT OR IGNORE INTO calendar_runs(plan_id,due,spec,stage,plan_revision) VALUES(?,?,?,'queued',?)",
+                           (plan['id'], newest, raw['spec'], plan['revision']))
                 next_due = self._calendar_next(spec, newest)
                 db.execute('UPDATE calendar_plans SET due=? WHERE id=?', (next_due, plan['id']))
             return [dict(row) for row in db.execute('''SELECT r.*, p.state FROM calendar_runs r
@@ -447,13 +468,61 @@ class CalendarTasks:
 
     @staticmethod
     def _finish(db, row, status, reason=None, *, delivery='not_delivered', files=None, started=None,
-                finished=None, excerpt=None):
+                finished=None, excerpt=None, failure_category=None, output_digest=None):
         spec = json.loads(row['spec'])
         notify = spec.get('wechat_generation') and status in ('completed','partial','reminded')
-        return db.execute('''UPDATE calendar_runs SET status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
-            finished=?,excerpt=?,wechat_status=? WHERE plan_id=? AND due=? AND status=?''',
-            (status, reason, delivery, json.dumps(files) if files else None, started, finished,
-             ' '.join((excerpt or '').split())[:240], 'pending' if notify else 'off', row['plan_id'], row['due'], row['status'])).rowcount
+        stage = status if status in RUN_STAGES else ('failed' if status else row['stage'])
+        failure_category = failure_category or (reason if status in {'failed', 'missed'} else None)
+        return db.execute("""UPDATE calendar_runs SET status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
+            finished=?,excerpt=?,wechat_status=?,stage=?,next_retry_at=NULL,failure_category=?,output_digest=?,delivery_error=NULL
+            WHERE plan_id=? AND due=? AND status=?""",
+            (status, reason, delivery, json.dumps(files, ensure_ascii=False) if files else None, started, finished,
+             ' '.join((excerpt or '').split())[:240], 'pending' if notify else 'off', stage, failure_category,
+             output_digest, row['plan_id'], row['due'], row['status'])).rowcount
+
+    def _stage(self, row, stage, *, reason=None, input_digest=None, output_digest=None,
+               failure_category=None, attempt=None, next_retry_at=None):
+        """Persist a stage transition before doing the side effect."""
+        if stage not in RUN_STAGES:
+            raise ValueError(f'unknown scheduled stage: {stage}')
+        with self.store.session() as db:
+            db.execute("""UPDATE calendar_runs SET stage=?,reason=COALESCE(?,reason),
+                input_digest=COALESCE(?,input_digest),output_digest=COALESCE(?,output_digest),
+                failure_category=COALESCE(?,failure_category),attempt=COALESCE(?,attempt),next_retry_at=?
+                WHERE plan_id=? AND due=? AND status IN ('pending','running')""",
+                       (stage, reason, input_digest, output_digest, failure_category, attempt,
+                        next_retry_at, row['plan_id'], row['due']))
+        if self.runtime is not None and row['task_id']:
+            try:
+                session = self.runtime.latest_session(row['task_id'])
+                if session:
+                    self.runtime.event(row['task_id'], session['id'], 'scheduled_stage',
+                                       {'stage': stage, 'attempt': attempt or row['attempt'] or 0,
+                                        'failure_category': failure_category})
+            except (KeyError, OSError, sqlite3.Error, ValueError):
+                pass
+
+    def _retry_transient(self, row, category, *, now, reason):
+        """Schedule a bounded retry without changing the occurrence identity."""
+        retries = int(row['retry_count'] or 0)
+        if retries >= MAX_RUN_RETRIES:
+            return False
+        delay = RETRY_BACKOFF_SECONDS[min(retries, len(RETRY_BACKOFF_SECONDS) - 1)]
+        with self.store.session() as db:
+            changed = db.execute("""UPDATE calendar_runs SET status='pending',reason=?,stage='queued',
+                retry_count=retry_count+1,attempt=attempt+1,next_retry_at=?,failure_category=?,task_id=NULL,
+                started=NULL,finished=NULL,delivery='pending',files=NULL,delivery_error=NULL
+                WHERE plan_id=? AND due=? AND status IN ('pending','running')""",
+                (reason, now + delay, category, row['plan_id'], row['due'])).rowcount
+        return bool(changed)
+
+    @staticmethod
+    def _digest(value):
+        if isinstance(value, bytes):
+            return sha256(value).hexdigest()
+        if isinstance(value, str):
+            return sha256(value.encode()).hexdigest()
+        return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
     def _notify(self, row, notify, title):
         def record(status):
@@ -560,12 +629,14 @@ class CalendarTasks:
             if not authorized():
                 return
             if source:
+                self._stage(row, 'collecting', attempt=(row['attempt'] or 0) + 1)
                 async with asyncio.timeout(max(0, end - time.time())):
                     result = await self.skills.execute(spec['transform'], inputs['payload'], authorized)
                 spec['inputs'] = source.transform_result(spec, inputs, result)
                 if not isinstance(spec['inputs'], dict) or 'payload' in spec['inputs']:
                     raise ValueError('数据转换未返回最终输入')
                 json.dumps(spec['inputs'], allow_nan=False)
+                self._stage(row, 'collected', input_digest=self._digest(spec['inputs']))
                 if authorized():
                     with self.store.session() as db:
                         db.execute("UPDATE calendar_runs SET spec=? WHERE plan_id=? AND due=? AND status='pending'",
@@ -573,13 +644,17 @@ class CalendarTasks:
                 return
             with self.store.session() as db:
                 state = db.execute('SELECT data FROM calendar_state WHERE plan_id=?', (plan_id,)).fetchone()
+            self._stage(row, 'generating', attempt=(row['attempt'] or 0) + 1)
             payload = dict(text=spec['text'], due=due, state=json.loads(state[0]) if state else None)
             async with asyncio.timeout(max(0, end - time.time())):
                 result = await self.skills.execute(spec['skill'], payload, authorized)
             body = result['markdown']
             if not isinstance(body, str) or not body.strip() or not authorized():
                 raise ValueError('缺少有效结果或授权')
+            self._stage(row, 'verifying', output_digest=self._digest(body))
             target = self.output_root / 'scheduled' / str(plan_id) / f'{due:.6f}'
+            self._stage(row, 'rendering')
+            files = None
             with self.store.session() as db:
                 db.execute('BEGIN IMMEDIATE')
                 if not authorized():
@@ -588,6 +663,7 @@ class CalendarTasks:
                 if 'state' in result:
                     db.execute('INSERT OR REPLACE INTO calendar_state VALUES(?,?)', (plan_id, json.dumps(result['state'])))
                 self._finish(db, row, 'completed', started=now, finished=time.time(), delivery='local', files=files, excerpt=body)
+            self._stage(row, 'delivering', output_digest=self._digest(files))
         except (TimeoutError, StateConflict, SandboxError, ValueError, TypeError, IndexError, OSError, KeyError, RecursionError, sqlite3.Error):
             with self.store.session() as db:
                 self._finish(db, row, 'failed', 'script_failed', started=now, finished=time.time())
@@ -603,6 +679,8 @@ class CalendarTasks:
             self._poll_sources(now)
         for row in self._enqueue(now):
             spec = json.loads(row['spec'])
+            if row['next_retry_at'] and now < row['next_retry_at']:
+                continue
             key = spec.get('report_source')
             source = self.sources.get(key)
             entry = self.catalog.get(key)
@@ -624,6 +702,16 @@ class CalendarTasks:
                         with self.store.session() as db:
                             self._finish(db, row, 'cancelled', 'time_limit_or_plan_revoked', finished=now)
                         continue
+                    # 服务重启或调度器短暂中断后恢复原 Runtime attempt，
+                    # 不把“没有内存中的 asyncio job”误判成模型失败。
+                    if not expired and row['state'] == 'active' and hasattr(runtime, 'resume_persisted'):
+                        try:
+                            resumed = await runtime.resume_persisted(row['task_id'])
+                        except (StateConflict, KeyError, OSError, sqlite3.Error, ValueError):
+                            resumed = False
+                        if resumed:
+                            self._stage(row, 'generating', reason='runtime_resumed')
+                            continue
                     session = runtime.runtime.latest_session(row['task_id'])
                     runtime.runtime.finish(row['task_id'], session['id'], 'interrupted', reason='service_stopped')
                     task = runtime.runtime.task(row['task_id'])
@@ -634,11 +722,14 @@ class CalendarTasks:
                 except (KeyError, OSError, sqlite3.Error, ValueError):
                     pass
                 status = 'completed' if ok else 'failed'
+                if ok:
+                    self._stage(row, 'verifying')
                 files = results = None
                 if source or ok:
                     session = runtime.runtime.latest_session(row['task_id'])
                     reply = runtime.runtime.last_reply(session['id']) if ok else ''
                     try:
+                        self._stage(row, 'rendering')
                         pages = self._read_sources(session['id'])
                         if not source:
                             target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
@@ -655,6 +746,8 @@ class CalendarTasks:
                         if results:
                             report_status = results.get('report', (None,))[0]
                         status = report_status if isinstance(report_status, str) else ('partial' if partial else 'completed')
+                if files:
+                    self._stage(row, 'delivering', output_digest=self._digest(files))
                 with self.store.session() as db:
                     saved = self._finish(db, row, status, reason,
                                          delivery='local' if files else 'not_delivered',
@@ -665,9 +758,11 @@ class CalendarTasks:
                     try:
                         artifact = self._record_unified_delivery(row, files, status=status)
                         self._record_task_step(row, 'completed', detail=artifact)
-                    except (KeyError, OSError, sqlite3.Error, ValueError):
-                        # 业务产物已经落盘，账本补写失败不能回滚或伪造交付成功。
-                        pass
+                    except (KeyError, OSError, sqlite3.Error, ValueError) as error:
+                        # 业务产物已经落盘，但统一账本失败时不能伪造“已交付”。
+                        with self.store.session() as db:
+                            db.execute("UPDATE calendar_runs SET delivery='unknown', reason='delivery_record_failed', delivery_error=?, failure_category='delivery_unknown' WHERE plan_id=? AND due=?",
+                                       (str(error)[:240], row['plan_id'], row['due']))
                     notice = {
                         'completed': '已保存',
                         'partial': '已部分生成',
@@ -726,14 +821,23 @@ class CalendarTasks:
                 if row['plan_id'] in self.jobs:
                     continue
                 try:
+                    self._stage(row, 'collecting', attempt=(row['attempt'] or 0) + 1)
                     inputs = spec['inputs'] if 'inputs' in spec else source.prepare(spec, row['due'], now)
                     if inputs is not None:
                         if not isinstance(inputs, dict):
                             raise ValueError('数据源需要返回 JSON 对象')
                         json.dumps(inputs, allow_nan=False)
-                except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+                except (OSError, sqlite3.OperationalError):
+                    if self._retry_transient(row, 'transient_network', now=now, reason='retry_scheduled'):
+                        continue
                     with self.store.session() as db:
-                        self._finish(db, row, 'failed', 'source_failed', finished=now)
+                        self._finish(db, row, 'failed', 'source_failed', finished=now,
+                                     failure_category='transient_network')
+                    continue
+                except (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error):
+                    with self.store.session() as db:
+                        self._finish(db, row, 'failed', 'source_failed', finished=now,
+                                     failure_category='contract_invalid')
                     continue
                 if inputs and 'payload' in inputs and spec.get('transform') and 'missing' not in inputs:
                     self._start_job(row['plan_id'], self._script(row, spec, now, notify, source, inputs))
@@ -745,6 +849,7 @@ class CalendarTasks:
                                        "WHERE plan_id=? AND due=? AND status='pending'", (row['plan_id'], row['due']))
                     continue
                 spec['inputs'] = inputs
+                self._stage(row, 'collected', input_digest=self._digest(inputs))
                 if 'missing' in inputs:
                     try:
                         files, _, results = self._task_report(row, spec, '', {})
@@ -786,6 +891,7 @@ class CalendarTasks:
                     self._finish(db, row, 'failed', 'model_unavailable')
                 continue
             try:
+                self._stage(row, 'generating', attempt=(row['attempt'] or 0) + 1)
                 prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
                                                  spec.get('inputs'))
             except (StateConflict, ValueError, OSError, KeyError):
@@ -797,7 +903,8 @@ class CalendarTasks:
             permission.authorize({'network.read'} if spec['network'] else set(), expires_at=expiry)
 
             def record(db, task_id, _session_id, _message_id):
-                count = db.execute('''UPDATE calendar_runs SET status='running',task_id=?,started=?,spec=?,reason=NULL
+                count = db.execute('''UPDATE calendar_runs SET status='running',task_id=?,started=?,spec=?,reason=NULL,
+                    stage='generating',attempt=attempt+1,next_retry_at=NULL,failure_category=NULL
                     WHERE plan_id=? AND due=? AND status='pending' AND EXISTS(
                         SELECT 1 FROM calendar_plans WHERE id=? AND state='active')''',
                     (task_id, now, json.dumps(spec), row['plan_id'], row['due'], row['plan_id'])).rowcount
