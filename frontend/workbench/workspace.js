@@ -146,6 +146,7 @@ let retryRequest = null;
 let activeRequestId = null;
 let liveTraceTimer = null;
 let sessionQuery = '';
+const navigationDisclosureState = {mainHistory:false, workTasks:false, proactiveHistory:false};
 let handoffs = [];
 const chapters = ['受访者希望缩短查找资料的时间。下一步需要梳理目录结构。',
   '先展示一句话结论，把来源放到旁边。这样读者可以直接判断是否值得深入阅读。'];
@@ -623,8 +624,8 @@ function archivePage() {
   for (const session of archivedSessions.values()) {
     const card=element(panel,'section','','detail-card');
     element(card,'strong',session.title);
-    element(card,'small',session.proactive?'主动聊天 · 恢复后可查看历史':'工作任务');
-    button(card,'恢复',()=>sessionAction(session,'restore',session.proactive),'secondary');
+    element(card,'small',session.main ? '总会话 · 恢复后可继续使用' : session.proactive ? '主动聊天 · 恢复后可查看历史' : '工作任务');
+    button(card,'恢复',()=>session.main ? mainSessionAction(session,'restore') : sessionAction(session,'restore',session.proactive),'secondary');
   }
 }
 function sessionRow(parent, session, label, action, active=false, detail='', status='') {
@@ -710,9 +711,21 @@ function navIcon(parent, path) {
   icon.innerHTML = `<svg viewBox="0 0 24 24"><path d="${path}"/></svg>`;
   return icon;
 }
-function historyDisclosure(parent, label, list, rowFactory, {emptyText='还没有对话', className='', countText='', open=false, iconPath=''}={}) {
+function rememberNavigationDisclosureState() {
+  for (const disclosure of document.querySelectorAll('nav details[data-nav-key]')) {
+    navigationDisclosureState[disclosure.dataset.navKey] = disclosure.open;
+  }
+}
+function wireDisclosureState(disclosure, key) {
+  disclosure.dataset.navKey = key;
+  disclosure.open = Boolean(navigationDisclosureState[key]);
+  disclosure.addEventListener('toggle', () => { navigationDisclosureState[key] = disclosure.open; });
+  return disclosure;
+}
+function historyDisclosure(parent, label, list, rowFactory, {emptyText='还没有对话', className='', countText='', open=false, iconPath='', stateKey=''}={}) {
   const disclosure = element(parent, 'details', '', `nav-history-disclosure ${className}`.trim());
-  if (open) disclosure.open = true;
+  if (stateKey) wireDisclosureState(disclosure, stateKey);
+  else if (open) disclosure.open = true;
   const summary = element(disclosure, 'summary', '', 'nav-disclosure-summary');
   summary.setAttribute('aria-label', label);
   if (iconPath) navIcon(summary, iconPath);
@@ -721,6 +734,43 @@ function historyDisclosure(parent, label, list, rowFactory, {emptyText='还没�
   const content = element(disclosure, 'div', '', 'nav-history-content');
   renderSessionGroups(content, list, rowFactory, emptyText);
   return disclosure;
+}
+function attachMainSessionMenu(item, session, active) {
+  if (!live) return;
+  const more = element(item, 'button', '', 'session-more');
+  more.innerHTML = moreIcon;
+  more.type = 'button';
+  more.setAttribute('aria-label', `打开${session.title || '总会话'}的会话操作`);
+  more.setAttribute('aria-expanded', 'false');
+  more.title = '会话操作';
+  const menu = element(document.body, 'div', '', 'session-actions-menu');
+  menu.id = `main-session-actions-${Math.random().toString(36).slice(2, 9)}`;
+  menu.setAttribute('role', 'menu');
+  more.setAttribute('aria-controls', menu.id);
+  more.onclick = event => {
+    event.stopPropagation();
+    const open = menu.hasAttribute('open');
+    closeSessionMenus();
+    more.setAttribute('aria-expanded', String(!open));
+    if (!open) {
+      menu.setAttribute('open', '');
+      const rect = more.getBoundingClientRect();
+      const width = Math.max(menu.offsetWidth, 148);
+      const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+      let top = rect.bottom + 5;
+      if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, rect.top - menu.offsetHeight - 5);
+      menu.style.left = `${left}px`;
+      menu.style.top = `${top}px`;
+      menu.querySelector('button')?.focus();
+    }
+  };
+  const actions = active ? [['rename', '重命名']] : [['rename', '重命名'], ['archive', '归档'], ['delete', '删除']];
+  for (const [kind, text] of actions) {
+    const option = element(menu, 'button', text, `session-action ${kind}`);
+    option.type = 'button';
+    option.setAttribute('role', 'menuitem');
+    option.onclick = event => { event.stopPropagation(); mainSessionAction(session, kind); };
+  }
 }
 function mainSessionRow(parent, session, action, active=false) {
   const item = element(parent, 'div', '', 'project-row main-session-row');
@@ -735,12 +785,14 @@ function mainSessionRow(parent, session, action, active=false) {
   element(title, 'strong', label);
   element(title, 'time', sessionTime(session));
   item.title = accessible;
-  item.onclick = event => { if (!event.target.closest('.session-actions-menu')) { closeSessionMenus(); action(); } };
+  item.onclick = event => { if (!event.target.closest('.session-more, .session-actions-menu')) { closeSessionMenus(); action(); } };
   item.onkeydown = event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
+    if ((event.key === 'Enter' || event.key === ' ') && !event.target.closest('.session-more, .session-actions-menu')) { event.preventDefault(); action(); }
   };
+  attachMainSessionMenu(item, session, active);
   return item;
 }
+
 function conversationHeading(parent, label, path, action, actionLabel) {
   const row = element(parent, 'div', '', 'nav-heading-row');
   const heading = button(row, '', action, 'nav-heading-action');
@@ -756,20 +808,21 @@ function navigate() {
   closeSessionMenus();
   document.querySelectorAll('.session-actions-menu').forEach(menu => menu.remove());
   const nav = $('nav');
+  rememberNavigationDisclosureState();
   nav.replaceChildren();
 
   const conversations = element(nav, 'div', '', 'nav-conversations');
   sessionSearch(conversations);
 
   const main = element(conversations, 'section', '', 'nav-primary-group nav-main-group');
-  conversationHeading(main, '总会话', 'M4 5.5h16M4 12h16M4 18.5h16', () => setArea('daily'), '新建总会话').add.onclick = () => createMainSession();
+  conversationHeading(main, '总会话', 'M4 5.5h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H8l-3 2.5V13H4a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2ZM9 3.5h10a2 2 0 0 1 2 2v5', () => setArea('daily'), '新建总会话').add.onclick = () => createMainSession();
   if (dailySession) {
     mainSessionRow(main, dailySession, () => setArea('daily'), scheduleOverlay.hidden && area === 'daily');
   }
   const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
   historyDisclosure(main, '历史会话', mainHistory, (parent, session) => {
     mainSessionRow(parent, session, () => switchMainSession(session.id), false);
-  }, {emptyText:'还没有其他总会话'});
+  }, {emptyText:'还没有其他总会话', stateKey:'mainHistory'});
 
   const workSessions = (live ? workThreads : sessions.filter(session => session.work))
     .filter(session => session !== hub || session.threadId || session.messages?.length || session.draft || session.task_id)
@@ -781,7 +834,7 @@ function navigate() {
     const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '工作任务';
     const active = scheduleOverlay.hidden && area === 'work' && session === current;
     sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作任务 Session', sessionStatus(session, active));
-  }, {emptyText:'没有正在进行的工作任务', className:'nav-task-disclosure', countText:workStatus || (workCount ? `${workCount} 项` : ''), iconPath:'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5'});
+  }, {emptyText:'没有正在进行的工作任务', className:'nav-task-disclosure', countText:workStatus || (workCount ? `${workCount} 项` : ''), iconPath:'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5', stateKey:'workTasks'});
 
   const chat = element(conversations, 'section', '', 'nav-primary-group nav-chat-group');
   const chatHeading = conversationHeading(chat, '主动聊天', 'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM8 12h.01M12 12h.01M16 12h.01', () => setArea('proactive'), '新建聊天');
@@ -794,7 +847,7 @@ function navigate() {
   const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
   historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
     sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), false, '独立聊天 Session', sessionStatus(session, false));
-  }, {emptyText:'还没有其他聊天'});
+  }, {emptyText:'还没有其他聊天', stateKey:'proactiveHistory'});
 
   const lowFrequency = element(nav, 'section', '', 'nav-tools');
   const tools = [
@@ -838,6 +891,38 @@ function rememberVisibleSession() {
   if (area === 'daily') dailySession = current;
   if (area === 'proactive') proactiveCurrent = current;
   if (area === 'work') hub = current;
+}
+async function mainSessionAction(session, kind) {
+  if (!live || modelSaving || busy || session.saving) return;
+  closeSessionMenus();
+  let title;
+  if (kind === 'rename') {
+    title = window.prompt('重命名总会话', session.title || '')?.trim();
+    if (!title) return;
+    title = title.slice(0, 80);
+  }
+  if (kind === 'delete' && !window.confirm(`删除“${session.title || '总会话'}”后无法恢复，确定继续吗？`)) return;
+  session.saving = true;
+  try {
+    await desktopRequest(`/main-conversation/sessions/${session.id}/manage`, {action:kind, ...(title ? {title} : {})});
+    if (kind === 'rename') {
+      session.title = title;
+    } else if (kind === 'restore') {
+      session.archived = false;
+      session.main = true;
+      archivedSessions.delete(`main:${session.id}`);
+      await sync();
+    } else {
+      const index = sessions.indexOf(session);
+      if (index >= 0) sessions.splice(index, 1);
+      if (kind === 'archive') archivedSessions.set(`main:${session.id}`, {...session, main:true, archived:true});
+      await sync();
+    }
+    navigate();
+    $('#notice').textContent = ({rename:'已重命名', archive:'已归档，可在设置中恢复', restore:'已恢复', delete:'已删除'})[kind];
+  } catch (error) {
+    $('#notice').textContent = error.message || '未完成总会话操作，请刷新核对。';
+  } finally { session.saving = false; }
 }
 async function switchMainSession(sessionId) {
   if (!live || modelSaving || busy || attachmentBusy || sessionId == null) return;

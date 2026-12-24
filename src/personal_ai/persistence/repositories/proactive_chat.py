@@ -613,6 +613,31 @@ class ProactiveChatRecords(WorkContext):
             if actual != space or (space == 'main' and number != self._active_session(conn)):
                 raise StateConflict('当前会话已变化，请刷新后再操作')
 
+    def manage_main_session(self, number, action, title=None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('''SELECT archived,work_thread FROM main_conversation_sessions WHERE id=?''', (number,)).fetchone()
+            if row is None or row['work_thread']:
+                raise StateConflict('总会话不存在，请刷新列表')
+            if action == 'rename':
+                if not title or not str(title).strip():
+                    raise StateConflict('会话名称不能为空')
+                db.execute('UPDATE main_conversation_sessions SET custom_title=? WHERE id=?', (str(title).strip(), number))
+                return
+            if action == 'restore':
+                db.execute('UPDATE main_conversation_sessions SET archived=0 WHERE id=?', (number,))
+                return
+            if number == self._active_session(db):
+                raise StateConflict('当前总会话不能归档或删除，请先切换到其他会话')
+            if self._wechat_pinned(db, number):
+                raise StateConflict('微信仍绑定此会话，请先切换微信会话')
+            if action == 'delete':
+                self._delete_session(db, number)
+            elif action == 'archive':
+                db.execute('UPDATE main_conversation_sessions SET archived=1 WHERE id=?', (number,))
+            else:
+                raise ValueError(action)
+
     def manage_conversation(self, space, number, action, title=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1143,7 +1168,8 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             return [dict(row) for row in db.execute("""SELECT s.id,
                 (SELECT max(created_at) FROM main_conversation_messages WHERE session_id=s.id) AS updated_at,
-                coalesce((SELECT substr(content,1,80) FROM main_conversation_messages
+                coalesce(s.custom_title,
+                         (SELECT substr(content,1,80) FROM main_conversation_messages
                           WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1),
                          (SELECT substr(content,1,80) FROM main_conversation_messages
                           WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title

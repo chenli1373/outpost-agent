@@ -657,6 +657,11 @@ class MainConversationSessionChange(BaseModel):
     session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
+class MainConversationSessionManage(BaseModel):
+    action: Literal['rename', 'archive', 'delete', 'restore']
+    title: str | None = Field(default=None, min_length=1, max_length=80)
+
+
 class MainConversationFork(BaseModel):
     message_id: int = Field(gt=0, le=2**63 - 1, strict=True)
     prompt: str | None = Field(default=None, min_length=1, max_length=4000, pattern=r'\S')
@@ -5636,6 +5641,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             cancel_dream()
             cancel_proactive_chat()
             return selection
+
+    @app.post('/main-conversation/sessions/{session_id}/manage')
+    async def manage_main_conversation_session(session_id: int, request: MainConversationSessionManage):
+        if request.action == 'rename' and not request.title:
+            raise HTTPException(422, '会话名称不能为空')
+        proactive.manage_main_session(session_id, request.action, request.title)
+        return {'updated': True, 'action': request.action, 'session_id': session_id}
 
     @app.delete('/main-conversation')
     async def delete_main_conversation():

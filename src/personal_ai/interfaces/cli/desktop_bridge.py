@@ -876,7 +876,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             schedule_create = self.path in {'/schedules', '/schedules/preview', '/schedules/suggestions'}
             schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run|retry)', urlsplit(self.path).path)
-            console_action = re.fullmatch(r'/conversation-models/(?:main|work|proactive)/[0-9]{1,18}|/conversations/(?:work|(?:work|proactive)/[1-9][0-9]{0,17}/manage)|/console/(?:budget|revoke|feedback|save/[1-9][0-9]*)', self.path)
+            console_action = re.fullmatch(r'/conversation-models/(?:main|work|proactive)/[0-9]{1,18}|/conversations/(?:work|(?:work|proactive)/[1-9][0-9]{0,17}/manage)|/main-conversation/sessions/[1-9][0-9]{0,17}/manage|/console/(?:budget|revoke|feedback|save/[1-9][0-9]*)', self.path)
             if ((self.path not in allowed and not console_action and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
