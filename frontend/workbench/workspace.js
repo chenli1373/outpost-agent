@@ -2389,6 +2389,25 @@ async function previewWorkspaceFile(path, name, preview) {
       image.alt = data.name || name;
       return;
     }
+    // HTML must be rendered in an isolated document, never injected into the
+    // workbench DOM.  The empty sandbox blocks scripts, forms, popups and
+    // top-level navigation while keeping the preview useful for static reports.
+    if (data.preview_type === 'text' && /\.html?$/i.test(data.name || name)) {
+      const frame = element(preview, 'iframe', '', 'file-preview-html');
+      frame.title = `预览 ${data.name || name}`;
+      frame.setAttribute('sandbox', '');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; font-src data:;">';
+      const source = String(data.content || '');
+      if (/<head\b[^>]*>/i.test(source)) {
+        frame.srcdoc = source.replace(/<head\b([^>]*)>/i, `<head$1>${csp}`);
+      } else if (/<html\b[^>]*>/i.test(source)) {
+        frame.srcdoc = source.replace(/<html\b([^>]*)>/i, `<html$1><head>${csp}</head>`);
+      } else {
+        frame.srcdoc = `<!doctype html><html><head>${csp}</head><body>${source}</body></html>`;
+      }
+      return;
+    }
     if (data.preview_type === 'binary') {
       element(preview, 'p', '该文件类型暂不支持直接编辑。', 'environment-empty');
       return;
