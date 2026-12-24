@@ -22,8 +22,8 @@ const defaultLayout = {sidebar:252, inspector:500, documents:40, userSized:false
 let layoutPreferences = {...defaultLayout};
 try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
 function responsiveLayoutDefaults(width=innerWidth) {
-  if (width >= 2400) return {sidebar:Math.min(380, Math.max(320, Math.round(width * .10))), inspector:Math.min(820, Math.max(680, Math.round(width * .19)))};
-  if (width >= 1600) return {sidebar:Math.min(320, Math.max(280, Math.round(width * .14))), inspector:500};
+  if (width >= 2400) return {sidebar:Math.min(420, Math.max(340, Math.round(width * .105))), inspector:Math.min(860, Math.max(680, Math.round(width * .18)))};
+  if (width >= 1600) return {sidebar:Math.min(340, Math.max(280, Math.round(width * .14))), inspector:520};
   return {sidebar:252, inspector:500};
 }
 if (!layoutPreferences.userSized) Object.assign(layoutPreferences, responsiveLayoutDefaults());
@@ -2198,8 +2198,23 @@ function syncResponsiveLayout() {
 }
 
 function clampLayout(value, min, max) { return Math.max(min, Math.min(max, value)); }
+function layoutBounds() {
+  const width = workspace?.getBoundingClientRect().width || innerWidth;
+  const expanded = Boolean(workspace?.classList.contains('expanded'));
+  const inspectorOverlay = width < 1400;
+  const divider = 12;
+  const mainMin = width >= 2400 ? 760 : width >= 1600 ? 720 : width >= 1400 ? 680 : 560;
+  const inspectorMin = 360;
+  const sidebarMin = 220;
+  const sidebarMax = Math.max(sidebarMin, Math.min(420, width - divider - mainMin - (expanded && !inspectorOverlay ? divider + inspectorMin : 0)));
+  const inspectorMax = Math.max(inspectorMin, Math.min(860, width - divider - mainMin - Math.max(sidebarMin, layoutPreferences.sidebar)));
+  return {width, mainMin, sidebarMin, sidebarMax, inspectorMin, inspectorMax};
+}
 function applyLayoutPreferences() {
   if (!workspace) return;
+  const bounds = layoutBounds();
+  layoutPreferences.sidebar = clampLayout(Number(layoutPreferences.sidebar) || defaultLayout.sidebar, bounds.sidebarMin, bounds.sidebarMax);
+  layoutPreferences.inspector = clampLayout(Number(layoutPreferences.inspector) || defaultLayout.inspector, bounds.inspectorMin, bounds.inspectorMax);
   workspace.style.setProperty('--sidebar-width', `${layoutPreferences.sidebar}px`);
   workspace.style.setProperty('--inspector-width', `${layoutPreferences.inspector}px`);
   document.querySelectorAll('.environment-document-split').forEach(split => {
@@ -2220,15 +2235,13 @@ function bindResizer(node, kind) {
   if (!node || node.dataset.bound === 'true') return;
   node.dataset.bound = 'true';
   const adjust = (clientX, rect) => {
+    const bounds = layoutBounds();
     if (kind === 'sidebar') {
       layoutPreferences.userSized = true;
-      const available = workspace.classList.contains('expanded') ? rect.width - 766 : rect.width;
-      const max = Math.min(380, rect.width * .34, available);
-      layoutPreferences.sidebar = clampLayout(clientX - rect.left, 220, max);
+      layoutPreferences.sidebar = clampLayout(clientX - rect.left, bounds.sidebarMin, bounds.sidebarMax);
     } else if (kind === 'inspector') {
       layoutPreferences.userSized = true;
-      const available = rect.right - $('.main').getBoundingClientRect().left - 366;
-      layoutPreferences.inspector = clampLayout(rect.right - clientX, 394, Math.min(820, available));
+      layoutPreferences.inspector = clampLayout(rect.right - clientX, bounds.inspectorMin, bounds.inspectorMax);
     } else {
       layoutPreferences.userSized = true;
       const width = clampLayout(clientX - rect.left, 156, rect.width - 170);

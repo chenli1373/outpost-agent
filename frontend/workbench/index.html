@@ -1327,7 +1327,24 @@
         padding-inline: clamp(16px, 1.3vw, 28px);
       }
     }
-    @media (min-width: 1600px) {
+    @media (min-width: 1021px) and (max-width: 1399px) {
+  /* Keep the inspector usable without forcing the conversation below its
+     minimum reading width on a smaller desktop window. */
+  [data-desktop="true"] .workspace.expanded {
+    grid-template-columns: var(--sidebar-track) 6px minmax(0, 1fr) 0 0;
+  }
+  [data-desktop="true"] .workspace.expanded .inspector {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(440px, calc(100% - var(--sidebar-track) - 24px));
+    z-index: 4;
+    box-shadow: -12px 0 28px color-mix(in srgb, #000 12%, transparent);
+  }
+  [data-desktop="true"] .workspace.expanded #inspectorResizer {
+    display: none;
+  }
+}
+@media (min-width: 1600px) {
       [data-desktop="true"] {
         --caption: .8125rem;
         --label: .875rem;
@@ -1383,6 +1400,58 @@
         padding-inline: clamp(36px, 3vw, 108px);
       }
     }
+
+
+/* Responsive workbench model: the shell fills the viewport, while the message
+   column keeps a readable measure.  Do not add screen-specific width patches
+   below this block; adjust the layout tokens instead. */
+@media (min-width: 1021px) {
+  [data-desktop="true"] .workspace {
+    --sidebar-track: var(--sidebar-width, clamp(252px, 10.5vw, 420px));
+    --main-min-track: 680px;
+    grid-template-columns: var(--sidebar-track) 6px minmax(var(--main-min-track), 1fr) 0 0;
+  }
+  [data-desktop="true"] .workspace.expanded {
+    --sidebar-track: var(--sidebar-width, clamp(252px, 10.5vw, 420px));
+    --inspector-track: var(--inspector-width, clamp(420px, 18vw, 860px));
+    --inspector-resizer-track: 6px;
+    grid-template-columns: var(--sidebar-track) 6px minmax(var(--main-min-track), 1fr) 6px var(--inspector-track);
+  }
+  [data-desktop="true"] .main-content {
+    padding-inline: clamp(24px, 3vw, 80px);
+  }
+  [data-desktop="true"] .conversation {
+    width: min(1760px, 100%);
+    max-width: none;
+    margin-inline: auto;
+  }
+  [data-desktop="true"] .message-text {
+    max-width: min(1240px, 100%);
+  }
+  [data-desktop="true"] .message.assistant .message-text {
+    max-width: min(1240px, 100%);
+  }
+  [data-desktop="true"] .message.user .message-text {
+    max-width: min(1120px, 78%);
+  }
+  [data-desktop="true"] .composer {
+    width: min(1500px, calc(100% - 48px));
+    max-width: none;
+  }
+  [data-desktop="true"] .sidebar {
+    padding-inline: clamp(14px, 1vw, 26px);
+  }
+}
+@media (min-width: 1600px) {
+  [data-desktop="true"] .workspace { --main-min-track: 720px; }
+  [data-desktop="true"] .conversation { width: min(1840px, 100%); }
+  [data-desktop="true"] .composer { width: min(1580px, calc(100% - 48px)); }
+}
+@media (min-width: 2400px) {
+  [data-desktop="true"] .workspace { --main-min-track: 760px; }
+  [data-desktop="true"] .conversation { width: min(1960px, 100%); }
+  [data-desktop="true"] .composer { width: min(1680px, calc(100% - 64px)); }
+}
 
 </style>
 </head>
