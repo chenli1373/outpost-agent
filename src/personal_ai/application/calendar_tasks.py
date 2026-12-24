@@ -129,29 +129,17 @@ class CalendarTasks:
                     status TEXT NOT NULL DEFAULT 'pending', task_id INTEGER UNIQUE,
                     started REAL, finished REAL, extra_calls INTEGER NOT NULL DEFAULT 0, reason TEXT, delivery TEXT NOT NULL DEFAULT 'pending', files TEXT,
                     spec TEXT NOT NULL, queued_at REAL, request_key TEXT, notice TEXT NOT NULL DEFAULT 'not_requested',
+                    wechat_status TEXT NOT NULL DEFAULT 'off', excerpt TEXT,
+                    send_attempt INTEGER NOT NULL DEFAULT 0,
+                    stage TEXT NOT NULL DEFAULT 'queued', attempt INTEGER NOT NULL DEFAULT 0,
+                    retry_count INTEGER NOT NULL DEFAULT 0, next_retry_at REAL,
+                    plan_revision TEXT NOT NULL, input_digest TEXT, output_digest TEXT,
+                    failure_category TEXT, delivery_error TEXT,
                     PRIMARY KEY (plan_id, due)
                 );
             ''')
-
-            columns = {row['name'] for row in db.execute('PRAGMA table_info(calendar_plans)')}
-            if 'hidden_at' not in columns:
-                db.execute('ALTER TABLE calendar_plans ADD COLUMN hidden_at REAL')
-            columns = {r['name'] for r in db.execute('PRAGMA table_info(calendar_runs)')}
-            for name, definition in [
-                    ('wechat_status', "TEXT NOT NULL DEFAULT 'off'"), ('excerpt', 'TEXT'),
-                    ('send_attempt', 'INTEGER NOT NULL DEFAULT 0'),
-                    ('stage', "TEXT NOT NULL DEFAULT 'queued'"),
-                    ('attempt', 'INTEGER NOT NULL DEFAULT 0'),
-                    ('retry_count', 'INTEGER NOT NULL DEFAULT 0'),
-                    ('next_retry_at', 'REAL'), ('plan_revision', 'TEXT'),
-                    ('input_digest', 'TEXT'), ('output_digest', 'TEXT'),
-                    ('failure_category', 'TEXT'), ('delivery_error', 'TEXT')]:
-                if name not in columns:
-                    db.execute(f'ALTER TABLE calendar_runs ADD COLUMN {name} {definition}')
-            db.execute("UPDATE calendar_runs SET wechat_status='unknown' WHERE wechat_status='sending'")
             db.execute('CREATE INDEX IF NOT EXISTS calendar_timeline ON calendar_runs(due,plan_id)')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
-            db.execute("UPDATE calendar_runs SET notice='unknown' WHERE notice='queued'")
 
     @staticmethod
     def _plan(row):
@@ -437,10 +425,6 @@ class CalendarTasks:
                 plan = self._plan(raw)
                 due, spec = plan['due'], plan['spec']
                 repeat = spec.get('repeat_seconds')
-                # Backfill the immutable revision for occurrences created before
-                # the stage ledger existed; this is metadata-only and idempotent.
-                db.execute("UPDATE calendar_runs SET plan_revision=COALESCE(plan_revision,?) "
-                           "WHERE plan_id=? AND due=?", (plan['revision'], plan['id'], due))
                 if due >= spec['expires']:
                     db.execute("UPDATE calendar_plans SET due=NULL, state='paused' WHERE id=?", (plan['id'],))
                     continue
