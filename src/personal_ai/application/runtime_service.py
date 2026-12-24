@@ -972,8 +972,10 @@ class RuntimeService:
         with self.runtime.store.session() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
                 return None
-            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.job_mode') AS kind,
-                json_extract(r.spec,'$.job_mode')='report' AS has_source, json_extract(r.spec,'$.objective') AS report_topic,
+            return db.execute("""SELECT p.state, r.status,
+                json_extract(r.spec,'$.job_mode') AS job_mode,
+                json_extract(r.spec,'$.source') AS source,
+                json_extract(r.spec,'$.objective') AS objective,
                 json_extract(r.spec,'$.compact_search') AS compact_search,
                 min(json_extract(r.spec, '$.expires'),
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline
@@ -1011,7 +1013,11 @@ class RuntimeService:
                         >= json_extract(spec, '$.model_calls') FROM calendar_runs WHERE task_id=?''', (task_id, task_id)).fetchone()
                 if run is None or run[0]:
                     raise StateConflict('本期模型请求额度已用完')
-                if self.runtime.store.reserve_automatic_call():
+                # 没有设置共享每日上限时，不应把“无限制”误当成“没有额度”。
+                # 任务自身的 model_calls 仍由上面的检查负责；只有存在共享上限时
+                # 才需要预留全局额度。
+                budget = self.runtime.store.automatic_usage()
+                if budget['limit'] is None or self.runtime.store.reserve_automatic_call():
                     return
                 await asyncio.sleep(1)
 
@@ -1028,7 +1034,10 @@ class RuntimeService:
                     (task_id, datetime.now(timezone.utc).timestamp())).fetchone()
                 if row is None or row['turns'] + row['extra_calls'] >= row['quota']:
                     return False
-                if not store._reserve_automatic_call(db):
+                # 共享每日额度为空表示不设上限。不要因为没有可预留的全局
+                # 额度记录而阻止仍在任务额度内的下一次 Pi 请求。
+                budget = store.daily_budget(db)
+                if budget['limit'] is not None and not store._reserve_automatic_call(db):
                     return False
                 db.execute('UPDATE calendar_runs SET extra_calls=extra_calls+1 WHERE task_id=?', (task_id,))
                 return True
@@ -1151,12 +1160,12 @@ class RuntimeService:
                 if management_registry is None:
                     management_registry = ToolRegistry(())
                 if gateway is not None and 'network.read' in permission.capabilities:
-                    if scheduled['has_source']:
-                        topic = scheduled['report_topic'] or task['goal']
+                    if scheduled['source']:
+                        topic = scheduled['objective'] or task['goal']
                         report_search = ReportSearch(topic, compact=bool(scheduled['compact_search']))
                     gateway = ScheduledNetworkGateway(gateway, self.runtime, task_id, session_id, calendar_network_allowed,
                                                        report_search=report_search,
-                                                       weekly=scheduled['kind'] == 'weekly' or scheduled['has_source'])
+                                                       weekly=scheduled['job_mode'] == 'report' or bool(scheduled['source']))
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
             if scheduled is not None and isinstance(adapter, PiModelAdapter):

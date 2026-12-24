@@ -808,13 +808,13 @@ class CalendarRequest(CalendarRule):
     processor: CalendarSkill | None = None
     after_plan: int | None = Field(default=None, strict=True, ge=1, le=999999999999)
     source_auto: bool = Field(default=False, strict=True)
-    report_source: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,63}$')
+    source: str | None = Field(default=None, pattern=r'^[a-z][a-z0-9_-]{0,63}$')
     period_days: Literal[1, 7] = 7
     limit: int = Field(default=5, strict=True, ge=1, le=20)
     wait_seconds: int = Field(default=0, strict=True, ge=0, le=3600)
-    kind: Literal['reminder', 'task']
+    job_mode: Literal['reminder', 'answer', 'report', 'action']
     title: str = Field(min_length=1, max_length=120)
-    text: str = Field(min_length=1, max_length=4000)
+    objective: str = Field(min_length=1, max_length=4000)
     expires: AwareDatetime
     window: int = Field(strict=True, ge=60, le=7 * 86400)
     time_limit: int = Field(default=300, strict=True, ge=30, le=3600)
@@ -832,12 +832,12 @@ class CalendarChange(BaseModel):
     confirmed: Literal[True]
     revision: str | None = None
     title: str | None = None
-    text: str | None = None
-    kind: Literal['reminder', 'task'] | None = None
+    objective: str | None = None
+    job_mode: Literal['reminder', 'answer', 'report', 'action'] | None = None
     skill: CalendarSkill | None = None
     processor: CalendarSkill | None = None
     source_auto: bool | None = Field(default=None, strict=True)
-    report_source: str | None = None
+    source: str | None = None
     period_days: int | None = None
     limit: int | None = None
     wait_seconds: int | None = None
@@ -3416,7 +3416,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if 'schedule_weekday' in changes or 'schedule_weekdays' in changes:
                 values.pop('schedule_weekdays', None)
                 values.pop('schedule_weekday', None)
-            if 'report_source' in changes and changes['report_source'] != old.get('source'):
+            if 'source' in changes and changes['source'] != old.get('source'):
                 values.update(processor=None, wait_seconds=0)
             if 'schedule_mode' in changes:
                 values['daily_available'] = False
@@ -3466,9 +3466,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 excluded.add('skill')
             if request.after_plan is None:
                 excluded.add('after_plan')
-            if request.report_source is None:
+            if request.source is None:
                 # Preserve idempotency for cards created before report sources were added.
-                excluded.update(('report_source', 'period_days', 'limit', 'wait_seconds'))
+                excluded.update(('source', 'period_days', 'limit', 'wait_seconds'))
             digest = sha256(request.model_dump_json(exclude=excluded).encode()).hexdigest()
             existing = local.existing_request(request.creation_key, digest)
             if existing is not None:
@@ -3486,10 +3486,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             now = datetime.now(timezone.utc).timestamp()
             old = original['spec'] if original else {}
             if request.wechat_generation and request.wechat_generation != calendar_binding() and (
-                    request.wechat_generation != old.get('wechat_generation') or request.text != old.get('text')):
+                    request.wechat_generation != old.get('wechat_generation') or request.objective != old.get('objective')):
                 raise StateConflict('微信未连接或绑定已更换，请重新确认通知设置')
             expiry = request.expires.timestamp()
-            if not request.title.strip() or not request.text.strip():
+            if not request.title.strip() or not request.objective.strip():
                 raise HTTPException(422, '请填写任务名称和内容')
             if request.daily_available:
                 if original and CalendarRule.model_fields.keys() & changes.keys():
@@ -3510,14 +3510,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         due_at = original['due']
                 if expiry <= max(now, due_at):
                     raise HTTPException(422, '授权有效期必须覆盖下一次执行时间')
-            entry = local.catalog.get(request.report_source)
+            entry = local.catalog.get(request.source)
             if request.processor and not (entry and entry.collector):
                 raise HTTPException(422, '当前资料来源无需采集脚本。')
-            if request.report_source:
+            if request.source:
                 if entry is None:
                     raise HTTPException(422, '这个数据源不可用，请重新选择。')
-                if request.kind != 'task':
-                    raise HTTPException(422, '报告数据源只适用于独立定时任务')
+                if request.job_mode == 'reminder':
+                    raise HTTPException(422, '提醒任务不能绑定资料来源')
                 try:
                     entry.check(request.network, request.tool_calls, request.skill)
                 except ValueError as error:
@@ -3528,7 +3528,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             binding = request.skill.model_dump(exclude_none=True) if request.skill else None
             script = binding and binding['script']
             if binding:
-                if (request.kind != 'task' or
+                if (request.job_mode == 'reminder' or
                         (script and (request.network or request.tool_calls or request.model_alias))):
                     raise HTTPException(422, 'Skill 执行方式与任务授权不一致')
                 document = await asyncio.to_thread(local.skills.check, binding)
@@ -3540,7 +3540,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if profile and profile['source']:
                         raise StateConflict('这项技能需要资料，请选择资料来源后再确认。')
             selection = None
-            if request.kind == 'reminder' or script:
+            if request.job_mode == 'reminder' or script:
                 if request.network or request.tool_calls:
                     raise HTTPException(422, '提醒计划无需联网或工具额度')
             else:
@@ -3554,8 +3554,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
             spec = request.model_dump(exclude=set(CalendarRule.model_fields) | {'confirmed', 'creation_key', 'model_alias'})
-            job_mode = ('reminder' if request.kind == 'reminder' else
-                        'report' if request.report_source else
+            job_mode = ('reminder' if request.job_mode == 'reminder' else
+                        'report' if request.source else
                         'action' if script else 'answer')
             success_contract = ({'format': 'reminder'} if job_mode == 'reminder' else
                                 {'format': 'markdown_report', 'requires_sources': True,
@@ -3564,8 +3564,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 {'format': 'artifact', 'non_empty': True}
                                 if job_mode == 'action' else
                                 {'format': 'text', 'non_empty': True})
-            spec.update(rule, skill=binding, title=request.title.strip(), text=request.text.strip(),
-                        objective=request.text.strip(), job_mode=job_mode, source=request.report_source,
+            spec.update(rule, skill=binding, title=request.title.strip(),
+                        objective=request.objective.strip(), job_mode=job_mode, source=request.source,
                         success_contract=success_contract,
                         delivery={'type': 'local_artifact'}, model=selection, expires=expiry)
             if not request.processor:
@@ -3582,7 +3582,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 spec['delivery_profile'] = profile
             if entry:
                 await asyncio.to_thread(bind_source, local.skills, entry, spec)
-            spec.pop('report_source', None)
             if (entry and old.get('source') == entry.key and old.get('source_revision') and
                     old['source_revision'] != entry.revision):
                 raise StateConflict('资料来源版本已改变，请重新确认来源')
@@ -6021,10 +6020,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             network = bool(entry and entry.network)
             if entry and entry.collector and not choice.get('processor'):
                 raise StateConflict('请在电脑端核对资料采集权限。')
-            request = CalendarRequest(**rule, title=text[:120], text=text, kind=kind,
+            request = CalendarRequest(**rule, title=text[:120], objective=text,
+                job_mode='reminder' if kind == 'reminder' else 'answer',
                 expires=due+timedelta(days=1 if rule['schedule_mode']=='once' else 90), window=3600,
                 model_calls=4, tool_calls=8 if network else 0, network=network, skill=choice and choice['skill'],
-                processor=choice and choice.get('processor'), report_source=source, source_auto=True,
+                processor=choice and choice.get('processor'), source=source, source_auto=True,
                 wait_seconds=1200 if entry and entry.collector else 0, wechat_generation=generation,
                 creation_key=uuid4().hex, confirmed=True)
             rhythm = {'once':'仅一次','daily':'每天','weekly':'每周','weekdays':'周一至周五','monthly':'每月'}[rule['schedule_mode']]

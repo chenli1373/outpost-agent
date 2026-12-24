@@ -3516,27 +3516,27 @@ async function scheduleSettings(plan=null) {
     return () => Number(amount.value) * Number(unit.value);
   }
   const pair = parent => element(parent,'div','','schedule-pair');
-  const kind = element(form,'div','','schedule-segments');
-  kind.value = spec.kind || 'task';
-  labels.kind = '任务类型';
+  const modeControl = element(form,'div','','schedule-segments');
+  modeControl.value = spec.job_mode === 'reminder' ? 'reminder' : 'answer';
+  labels.job_mode = '任务类型';
   function toggle(parent,label,selected,action) {
     const item = button(parent,label,action);
     item.type = 'button'; item.setAttribute('aria-pressed',String(selected));
     return item;
   }
-  for (const [value,label] of [['task','执行任务'],['reminder','提醒我']]) {
-    toggle(kind,label,kind.value === value,()=>{
-      kind.value = value;
-      for (const item of kind.children) item.setAttribute('aria-pressed',String(item.textContent === label));
-      kind.dispatchEvent(new Event('change',{bubbles:true}));
+  for (const [value,label] of [['answer','执行任务'],['reminder','提醒我']]) {
+    toggle(modeControl,label,modeControl.value === value,()=>{
+      modeControl.value = value;
+      for (const item of modeControl.children) item.setAttribute('aria-pressed',String(item.textContent === label));
+      modeControl.dispatchEvent(new Event('change',{bubbles:true}));
     });
   }
   const title = field(form,'title','任务名称',spec.title);
   title.maxLength = 120;
-  const text = field(form,'text','任务内容',spec.text,{type:'textarea'});
-  text.maxLength = 4000;
-  text.oninput = () => {
-    if (!plan && !touched.has(title)) title.value = Array.from(text.value.trim().split(/[。！？，\n]/)[0]).slice(0,24).join('');
+  const objectiveInput = field(form,'objective','任务内容',spec.objective,{type:'textarea'});
+  objectiveInput.maxLength = 4000;
+  objectiveInput.oninput = () => {
+    if (!plan && !touched.has(title)) title.value = Array.from(objectiveInput.value.trim().split(/[。！？，\n]/)[0]).slice(0,24).join('');
   };
   const rules = pair(form);
   const methods = [['once','仅一次'],['daily','每天'],['weekdays','周一至周五'],['weekly','每周'],['monthly','每月'],['interval','按间隔']];
@@ -3594,7 +3594,7 @@ async function scheduleSettings(plan=null) {
   timezone.setAttribute('list','schedule-zones');
   const zones = element(form,'datalist'); zones.id = 'schedule-zones';
   for (const z of Intl.supportedValuesOf?.('timeZone') || [local,'Asia/Shanghai','UTC']) element(zones,'option').value = z;
-  const source = field(limits,'report_source','资料来源','',{required:false,choices:[['','自动选择']]});
+  const source = field(limits,'source','资料来源','',{required:false,choices:[['','自动选择']]});
   const expires = field(limits,'expires','授权有效期至（电脑本地时间）',scheduleDate(spec.expires || Math.ceil(Date.now()/60000)*60 + 90*86400,local),{type:'datetime-local'});
   const windowSeconds = duration(limits,'window','补跑窗口',spec.window || 3600,units);
   const timeLimit = duration(limits,'time_limit','单次最长执行时间',spec.time_limit || 300,units);
@@ -3626,7 +3626,7 @@ async function scheduleSettings(plan=null) {
   wechat.disabled = !connected && !wechat.checked;
   element(label,'span',connected ? '微信' : '微信 · 未连接');
   if (spec.wechat_generation && connected && !wechat.checked) element(notifications,'span','绑定已变更，请重新授权');
-  populate(source,options.sources.map(s=>[s.key,s.label]),spec.source_auto ? '' : spec.report_source);
+  populate(source,options.sources.map(s=>[s.key,s.label]),spec.source_auto ? '' : spec.source);
   populate(model,options.models.map(m=>[m,m]),spec.model?.alias);
   function visible(input, show) {
     const row = input.closest('.schedule-setting-field');
@@ -3642,13 +3642,13 @@ async function scheduleSettings(plan=null) {
     if (byInterval && !date.value) date.value = today(timezone.value.trim() || zone);
     date.labels[0].firstChild.textContent = byInterval ? '起算日期' : '触发日期';
     visible(timezone,!online); visible(form.elements.window,!online);
-    const task = kind.value === 'task';
-    text.labels[0].firstChild.textContent = task ? '你希望 Outpost 做什么？' : '提醒内容';
+    const task = modeControl.value !== 'reminder';
+    objectiveInput.labels[0].firstChild.textContent = task ? '你希望 Outpost 做什么？' : '提醒内容';
     visible(form.elements.time_limit,task);
-    const scripted = task && spec.skill?.script && text.value.trim() === spec.text;
+    const scripted = task && spec.skill?.script && objectiveInput.value.trim() === spec.objective;
     visible(source,task && !scripted);
     for (const input of [model,calls,tools,network]) visible(input,task && !scripted);
-    const entry = task && !scripted && options.sources.find(s=>s.key === (source.value || (spec.source_auto && spec.report_source)));
+    const entry = task && !scripted && options.sources.find(s=>s.key === (source.value || (spec.source_auto && spec.source)));
     for (const input of [days,limit,wait]) visible(input,!!entry);
     const rule = online ? {} : {schedule_mode:method.value, timezone:timezone.value.trim()};
     const time = `${hour.value}:${minute.value}`;
@@ -3657,11 +3657,11 @@ async function scheduleSettings(plan=null) {
     if (monthly) rule.schedule_day = Number(monthDay.value);
     if (once || byInterval) rule.start_at = `${date.value}T${time}`;
     if (byInterval) rule.repeat_seconds = interval();
-    const fields = {title:title.value.trim(), text:text.value.trim(), kind:kind.value, wechat_generation:wechat.checked ? connected || spec.wechat_generation : null,
+    const fields = {title:title.value.trim(), objective:objectiveInput.value.trim(), job_mode:modeControl.value, wechat_generation:wechat.checked ? connected || spec.wechat_generation : null,
       window:online ? 86400 : windowSeconds(), time_limit:timeLimit(), expires:expires.value,
       model_calls:Number(calls.value), tool_calls:task && !scripted ? Number(tools.value) : 0,
       network:task && !scripted && network.value === 'true', model_alias:task && !scripted ? model.value : '',
-      report_source:task && !scripted ? source.value || null : null};
+      source:task && !scripted ? source.value || null : null};
     if (entry) Object.assign(fields,{period_days:Number(days.value),limit:Number(limit.value),wait_seconds:Number(wait.value)});
     return {rule,fields,entry};
   }
@@ -3691,7 +3691,7 @@ async function scheduleSettings(plan=null) {
     if (fields.window < 60 || fields.window > 604800) message = '补跑窗口应为 1 分钟至 7 天';
     if (fields.time_limit < 30 || fields.time_limit > 3600) message = '执行时长应为 30 秒至 1 小时';
     if (fields.network && !fields.tool_calls) message = '联网任务至少需要 1 次工具调用额度';
-    if (entry && fields.report_source && entry.network !== fields.network) message = '请在高级设置中核对资料来源所需的联网权限';
+    if (entry && fields.source && entry.network !== fields.network) message = '请在高级设置中核对资料来源所需的联网权限';
     if (entry && fields.wait_seconds >= fields.window) message = '资料等待时间须短于补跑窗口';
     if (rule.repeat_seconds != null && (rule.repeat_seconds < 60 || rule.repeat_seconds > 31*86400)) message = '间隔应为 1 分钟至 31 天';
     if (rule.schedule_weekdays?.length === 0) message = '请至少选择一个星期';
@@ -3755,20 +3755,20 @@ async function scheduleSettings(plan=null) {
       payload.expires = fields.expires === initial.fields.expires && spec.expires ? new Date(spec.expires*1000).toISOString() : new Date(fields.expires).toISOString();
       if (!plan || model_alias !== initial.fields.model_alias) payload.model_alias = model_alias || null;
       const confirm = [];
-      const reselect = !plan || fields.kind !== spec.kind || fields.text !== spec.text || fields.report_source !== initial.fields.report_source;
+      const reselect = !plan || fields.job_mode !== (spec.job_mode === 'reminder' ? 'reminder' : 'answer') || fields.objective !== spec.objective || fields.source !== initial.fields.source;
       if (!reselect) {
-        delete payload.report_source;
-      } else if (fields.kind === 'reminder') {
-        Object.assign(payload,{skill:null,processor:null,report_source:null,source_auto:false});
+        delete payload.source;
+      } else if (fields.job_mode === 'reminder') {
+        Object.assign(payload,{skill:null,processor:null,source:null,source_auto:false});
       } else {
         save.textContent = '正在确认执行方式…';
-        const {choice} = await writeSchedule('/suggestions',{text:fields.text,source:fields.report_source});
+        const {choice} = await writeSchedule('/suggestions',{objective:fields.objective,source:fields.source});
         if (!page.isConnected || submittedKey !== creationKey) return;
         payload.skill = choice?.skill || null;
         payload.processor = choice?.processor || null;
-        payload.source_auto = !fields.report_source;
-        payload.report_source = fields.report_source || choice?.source || null;
-        const selected = options.sources.find(s=>s.key === payload.report_source);
+        payload.source_auto = !fields.source;
+        payload.source = fields.source || choice?.source || null;
+        const selected = options.sources.find(s=>s.key === payload.source);
         if (selected?.collector && !payload.processor) throw Error('未找到可处理该来源的方式，请检查任务内容或改用自动选择。');
         if (selected?.network && !payload.network) {
           if (touched.has(network)) throw Error('此任务需要公开资料，与当前禁止联网的设置冲突。');
@@ -3783,7 +3783,7 @@ async function scheduleSettings(plan=null) {
       if (plan && rule.schedule_mode !== mode && mode === 'interval') confirm.push('将按新的时间规则执行，不再按原间隔计算');
       if (payload.network && !spec.network) confirm.push(`允许公开联网，每次最多调用 ${payload.tool_calls} 次工具`);
       if (plan && Date.parse(payload.expires) > spec.expires*1000) confirm.push('延长授权至 ' + fields.expires.replace('T',' '));
-      if (plan && fields.kind !== spec.kind) confirm.push('改为' + (kind.value === 'task' ? '执行任务' : '提醒我'));
+      if (plan && fields.job_mode !== (spec.job_mode === 'reminder' ? 'reminder' : 'answer')) confirm.push('改为' + (modeControl.value !== 'reminder' ? '执行任务' : '提醒我'));
       if (plan) for (const k of ['window','time_limit','model_calls','tool_calls']) if (fields[k] > spec[k]) confirm.push(`${labels[k]}：${spec[k]} → ${fields[k]}`);
       if (submittedKey !== creationKey || !page.isConnected || (confirm.length && !window.confirm(confirm.join('\n') + '\n确认保存吗？'))) return;
       if (JSON.stringify(rule) !== JSON.stringify(initial.rule) || !plan || !plan.due) Object.assign(payload,rule);

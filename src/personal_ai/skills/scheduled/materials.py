@@ -19,7 +19,7 @@ def preview(text, options, *, custom):
 
 class ProvidedText:
     def prepare(self, spec, due, now):
-        match = _PATTERN.fullmatch(spec['text'])
+        match = _PATTERN.fullmatch(spec['objective'])
         if not match or not match[2].strip():
             return {'missing': '请在任务要求后用冒号附上材料。'}
         return {'request': match[1].strip() or '整理要点', 'material': match[2].strip()}

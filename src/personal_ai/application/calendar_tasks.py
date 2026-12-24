@@ -224,7 +224,7 @@ class CalendarTasks:
             rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.started,r.finished,r.reason,r.delivery,r.notice,
                        r.task_id, r.files, r.wechat_status, r.excerpt, r.stage, r.attempt, r.retry_count,
                        r.next_retry_at, r.failure_category, r.delivery_error, json_extract(r.spec,'$.title') AS title,
-                       CASE WHEN r.status='reminded' THEN json_extract(r.spec,'$.text') END AS reminder,
+                       CASE WHEN r.status='reminded' THEN json_extract(r.spec,'$.objective') END AS reminder,
                        (SELECT MAX(id) FROM runtime_sessions WHERE task_id=r.task_id AND role='executor') AS session_id
                 FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
                 WHERE p.hidden_at IS NULL AND (? IS NULL OR r.plan_id=?)
@@ -644,7 +644,7 @@ class CalendarTasks:
             with self.store.session() as db:
                 state = db.execute('SELECT data FROM calendar_state WHERE plan_id=?', (plan_id,)).fetchone()
             self._stage(row, 'generating')
-            payload = dict(text=spec['text'], due=due, state=json.loads(state[0]) if state else None)
+            payload = dict(text=spec['objective'], due=due, state=json.loads(state[0]) if state else None)
             async with asyncio.timeout(max(0, end - time.time())):
                 result = await self.skills.execute(spec['skill'], payload, authorized)
             body = result['markdown']
@@ -722,7 +722,7 @@ class CalendarTasks:
                     runtime.runtime.finish(row['task_id'], session['id'], 'interrupted', reason='service_stopped')
                     task = runtime.runtime.task(row['task_id'])
                 ok = task['status'] == 'completed'
-                reason = None if ok else task['status']
+                reason = None if ok else (task.get('reason') or task['status'])
                 try:
                     self._record_task_step(row, 'running')
                 except (KeyError, OSError, sqlite3.Error, ValueError):

@@ -179,10 +179,10 @@ def show_calendar(call_api, request, *, display, confirm):
                     description, values = _time(due.timestamp()), {'start_at': due.isoformat(), 'schedule_mode':'once'}
         else:
             description, values = value, {'text': value}
-            if spec.get('job_mode') != 'reminder' and value.strip() != spec['text']:
+            if spec.get('job_mode') != 'reminder' and value.strip() != spec['objective']:
                 proposed = _report_options(value) or {}
                 source = spec.get('source')
-                if (proposed.get('report_source', source) != source or
+                if (proposed.get('source', source) != source or
                         ('limit' in proposed and proposed['limit'] != spec['limit'])):
                     display('新要求涉及不同的数据源或排名范围，请在定时任务设置中核对授权。原计划未修改。')
                     return
@@ -297,7 +297,7 @@ def show_calendar(call_api, request, *, display, confirm):
         if (source == 'provided') != bool(provided):
             display('资料来源与技能要求不符。仅处理文字时，请说“按以下材料整理：”再贴上内容。')
             return
-        options = {'report_source': source} if source else None
+        options = {'source': source} if source else None
         if declared['sections']:
             display('报告栏目 · ' + '、'.join(v['title'] for v in declared['sections'].values()))
     if kind == 'task' and not extra.get('skill'):
@@ -318,7 +318,7 @@ def show_calendar(call_api, request, *, display, confirm):
                 display('报告栏目 · ' + '、'.join(match['sections']))
             if match['source'] and not options:
                 extra['source_auto'] = True
-                options = {'report_source': match['source']}
+                options = {'source': match['source']}
     if extra.get('skill') and options and not SOURCES[options['source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
         return
@@ -392,7 +392,7 @@ def show_calendar(call_api, request, *, display, confirm):
         rule = _fixed_rule(due, repeat)
     else:
         rule = {'start_at': due.isoformat(), 'schedule_mode': 'interval' if repeat else 'once', 'repeat_seconds': repeat}
-    plan = call_api(path, method='POST', body={'kind': kind, 'text': text, 'title': text[:120],
+    plan = call_api(path, method='POST', body={'job_mode': 'reminder' if kind == 'reminder' else 'answer', 'objective': text, 'title': text[:120],
                     **rule, 'expires': expires.isoformat(), 'window': window,
                     'model_alias': alias, 'model_calls': model_calls, 'tool_calls': tool_calls,
                     'network': network, **extra, **(options or {}),

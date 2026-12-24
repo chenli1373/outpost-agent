@@ -31,7 +31,7 @@ class PublicWeb:
 
     def prompt(self, spec, inputs):
         last = datetime.fromisoformat(inputs['end']) - timedelta(days=1)
-        return (f"用户的定时任务：{spec['text']}\n"
+        return (f"用户的定时任务：{spec['objective']}\n"
                 f"统计北京时间 {inputs['first']}（含）到 {inputs['end']}（不含）的公开事件。按用户要求组织中文报告，合并重复事件。\n"
                 f"可用事件日期为 {inputs['first'][:10]} 至 {last:%Y-%m-%d}，含首尾两天。交稿前逐项删除超出此范围的条目。\n"
                 f"最多 {spec['model_calls']} 次模型请求、{spec['tool_calls']} 次工具调用。")

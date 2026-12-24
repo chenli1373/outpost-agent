@@ -1698,7 +1698,7 @@ class WeChatConnector:
             return 0
         client_id = sha256(f"{row['generation']}:calendar:{keys}".encode()).hexdigest()[:32]
         label = {'partial':'部分完成','reminded':'提醒'}.get(row['status'],'已完成')
-        body = spec['text'] if row['status']=='reminded' else row['excerpt']
+        body = spec['objective'] if row['status']=='reminded' else row['excerpt']
         text = f"{label} · {spec['title']}"
         if body and body.strip() != spec['title'].strip():
             text += '\n' + body.strip()
