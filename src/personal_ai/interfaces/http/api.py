@@ -1929,7 +1929,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             wake.clear()
 
     registered_model_limits = {}
-    model_connections = {}
+    registered_model_connections = {}
 
     def connection_id(profile):
         return sha256(json.dumps(profile.endpoint_config).encode()).hexdigest()
@@ -1938,7 +1938,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         configuration = profile.fingerprint
         identity = connection_id(profile)
         db.execute('INSERT OR IGNORE INTO cli_model_connections VALUES(?,?)', (configuration, identity))
-        model_connections[configuration] = identity
+        registered_model_connections[configuration] = identity
 
     def load_registered_models():
         if model_catalog is None:
@@ -1948,7 +1948,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             db.execute("""CREATE TABLE IF NOT EXISTS registered_cli_models (
                 alias TEXT PRIMARY KEY, profile TEXT NOT NULL, limits TEXT NOT NULL)""")
             db.execute('CREATE TABLE IF NOT EXISTS cli_model_connections (configuration TEXT PRIMARY KEY, connection TEXT NOT NULL)')
-            model_connections.update(db.execute('SELECT configuration,connection FROM cli_model_connections'))
+            registered_model_connections.update(db.execute('SELECT configuration,connection FROM cli_model_connections'))
             for row in db.execute('SELECT alias,profile,limits FROM registered_cli_models ORDER BY rowid'):
                 profile = ModelProfile.model_validate_json(row['profile'])
                 if (profile.endpoint, profile.endpoint_config) in connections and row['alias'] not in model_catalog.models:
@@ -2934,7 +2934,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             """Return the same model on its saved connection, and whether that API changed."""
             if saved is None:
                 return None, False
-            old_connection = model_connections.get(saved['configuration'])
+            old_connection = registered_model_connections.get(saved['configuration'])
             default = model_catalog.models[model_catalog.default]
             same_api = []
             for alias, profile in model_catalog.models.items():
@@ -5337,6 +5337,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def tickets():
         return store.list()
 
+    def activate_model_connections():
+        nonlocal runner, model_catalog, model_id
+        catalog = model_connections.catalog()
+        if catalog is None:
+            raise StateConflict('还没有真实检测通过的模型')
+        selected = catalog.default
+        workspace = runner.session_cwd if isinstance(runner, PiRunner) else state / 'runtime-workspace'
+        runner = catalog.runner(state, selected, workspace=workspace)
+        model_catalog = catalog
+        model_id = f'{runner.provider}/{runner.model}'
+        return catalog
+
     def conversation_models(space=None, number=None):
         if space is not None:
             if number:
@@ -5416,6 +5428,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise HTTPException(404, '模型连接不存在') from error
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
+
+    @app.post('/model-connections/{connection_id}/models/{model_name}/activate')
+    async def activate_model_connection(connection_id: str, model_name: str):
+        if main_reply_lock.locked():
+            raise StateConflict('请等待当前回复完成')
+        async with main_reply_lock:
+            try:
+                model_connections.set_default(connection_id, model_name)
+                activate_model_connections()
+            except KeyError as error:
+                raise HTTPException(404, '模型连接或模型不存在') from error
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+            return conversation_models()
 
     @app.get('/conversation-models')
     async def available_chat_models():

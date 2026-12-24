@@ -971,7 +971,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps(error_payload('upstream_unavailable', '定时任务操作暂时无法确认', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
-            model_connection_match = re.fullmatch(r'/model-connections(?:/([a-f0-9]{16})(?:/discover|/models/([^/]+)(?:/probe)?)?)?', self.path)
+            model_connection_match = re.fullmatch(r'/model-connections(?:/([a-f0-9]{16})(?:/discover|/models/([^/]+)(?:/(?:probe|activate))?)?)?', self.path)
             if model_connection_match:
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -982,6 +982,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         upstream = f'/model-connections/{connection_id}/discover'
                     elif self.path.endswith('/probe'):
                         upstream = f'/model-connections/{connection_id}/models/{model_name}/probe'
+                    elif self.path.endswith('/activate'):
+                        upstream = f'/model-connections/{connection_id}/models/{model_name}/activate'
                     elif connection_id and model_name:
                         upstream = f'/model-connections/{connection_id}/models/{model_name}'
                     else:

@@ -5,6 +5,7 @@ Pi 的 models.json 仍由运行时生成，不能反过来作为用户配置数�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -204,6 +205,61 @@ class ModelConnectionStore:
             items.append(ModelCandidate(id=model_id, source='manual').model_dump())
             self._write(data)
         return self.get(connection_id)
+
+    def credential(self, connection_id):
+        return self._key(connection_id)
+
+    def set_default(self, connection_id, model_id):
+        row = self.get(connection_id)
+        candidate = next((item for item in row['models'] if item['id'] == model_id), None)
+        if candidate is None:
+            raise KeyError(model_id)
+        if candidate['status'] != 'available':
+            raise ValueError('只有真实检测通过的模型才能设为默认')
+        data = self._read()
+        data['default_model'] = f'{connection_id}:{model_id}'
+        self._write(data)
+        return self.get(connection_id)
+
+    def catalog(self):
+        """将真实检测通过的连接转换为当前进程可用的 Pi ModelCatalog。"""
+        from ..adapters.pi.profiles import ModelCatalog, ModelProfile
+        data = self._read()
+        profiles = {}
+        available = []
+        for connection in self.list():
+            try:
+                key = self._key(connection['id'])
+            except ValueError:
+                continue
+            env_name = f"OUTPOST_CONNECTION_{connection['id'].upper()}_KEY"
+            os.environ[env_name] = key
+            for candidate in connection['models']:
+                if candidate['status'] != 'available':
+                    continue
+                context = candidate.get('context_window') or 32_000
+                output = candidate.get('max_output_tokens') or min(4096, context - 1)
+                output = min(output, context - 1)
+                # 稳定别名必须由连接和远端模型决定，不能每次启动随机变化。
+                digest = hashlib.sha256(f"{connection['id']}:{candidate['id']}".encode()).hexdigest()[:10]
+                alias = f"conn_{connection['id']}_{digest}"
+                try:
+                    profiles[alias] = ModelProfile(
+                        endpoint=connection['id'], base_url=connection['base_url'], protocol=connection['protocol'],
+                        credential_env=env_name, model=candidate['id'], context_window=context,
+                        max_output_tokens=output,
+                        # 基础文本探测不会证明工具能力；Pi 的默认策略仍需保留工具通道，
+                        # 真正的工具能力由运行时调用结果和 trace 判定，而不是在这里误禁用。
+                        supports_tools=candidate.get('supports_tools') if candidate.get('supports_tools') is not None else True,
+                    )
+                except ValueError:
+                    continue
+                available.append((connection['id'], candidate['id'], alias))
+        if not profiles:
+            return None
+        default_key = data.get('default_model')
+        default = next((alias for connection_id, model_id, alias in available if f'{connection_id}:{model_id}' == default_key), available[0][2])
+        return ModelCatalog(default=default, models=profiles)
 
     def probe(self, connection_id, model_id):
         row = self.get(connection_id); key = self._key(connection_id)

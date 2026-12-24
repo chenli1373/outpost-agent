@@ -4908,6 +4908,15 @@ async function modelConnectionsPage() {
         element(modelRow, 'strong', modelItem.id);
         element(modelRow, 'small', `${modelItem.source === 'manual' ? '手动添加' : '目录发现'} · ${modelItem.status === 'available' ? '已验证可用' : modelItem.status === 'unavailable' ? `不可用${modelItem.status_reason ? ` · ${modelItem.status_reason}` : ''}` : '尚未验证'}`);
         button(modelRow, '检测', async () => { try { await desktopRequest(`/model-connections/${connection.id}/models/${encodeURIComponent(modelItem.id)}/probe`, {}); modelConnectionsPage(); } catch (error) { $('#notice').textContent=error.message || '模型检测失败。'; } }, 'quiet-button');
+        if (modelItem.status === 'available') {
+          button(modelRow, '设为默认', async () => {
+            try {
+              await desktopRequest(`/model-connections/${connection.id}/models/${encodeURIComponent(modelItem.id)}/activate`, {});
+              $('#notice').textContent = `已切换到 ${modelItem.id}；后续新消息使用该模型。`;
+              modelConnectionsPage();
+            } catch (error) { $('#notice').textContent = error.message || '模型切换失败，当前模型未改变。'; }
+          }, 'secondary');
+        }
       }
     }
   } catch (error) { stateCard(panel, '暂时无法读取模型连接', error.message || '请稍后重试。', '重新读取', modelConnectionsPage, 'error'); }
