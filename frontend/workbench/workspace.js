@@ -18,8 +18,15 @@ const workspace = $('.workspace');
 const sidebarResizer = $('#sidebarResizer');
 const inspectorResizer = $('#inspectorResizer');
 const layoutPreferenceKey = 'outpost.workbench.layout.v4';
-let layoutPreferences = {sidebar:252, inspector:500, documents:40};
+const defaultLayout = {sidebar:252, inspector:500, documents:40, userSized:false};
+let layoutPreferences = {...defaultLayout};
 try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
+function responsiveLayoutDefaults(width=innerWidth) {
+  if (width >= 2400) return {sidebar:Math.min(380, Math.max(320, Math.round(width * .10))), inspector:Math.min(820, Math.max(680, Math.round(width * .19)))};
+  if (width >= 1600) return {sidebar:Math.min(320, Math.max(280, Math.round(width * .14))), inspector:500};
+  return {sidebar:252, inspector:500};
+}
+if (!layoutPreferences.userSized) Object.assign(layoutPreferences, responsiveLayoutDefaults());
 const dialog = $('dialog');
 const search = $('dialog input');
 const system = matchMedia('(prefers-color-scheme: dark)');
@@ -2184,6 +2191,12 @@ async function previewWorkspaceFile(path, name, preview) {
 function saveLayoutPreferences() {
   try { localStorage.setItem(layoutPreferenceKey, JSON.stringify(layoutPreferences)); } catch {}
 }
+function syncResponsiveLayout() {
+  if (layoutPreferences.userSized) return;
+  Object.assign(layoutPreferences, responsiveLayoutDefaults());
+  applyLayoutPreferences();
+}
+
 function clampLayout(value, min, max) { return Math.max(min, Math.min(max, value)); }
 function applyLayoutPreferences() {
   if (!workspace) return;
@@ -2196,9 +2209,10 @@ function applyLayoutPreferences() {
   if (inspectorResizer) inspectorResizer.setAttribute('aria-valuenow', String(Math.round(layoutPreferences.inspector)));
 }
 function resetLayout(kind) {
-  if (kind === 'sidebar') layoutPreferences.sidebar = 252;
-  else if (kind === 'inspector') layoutPreferences.inspector = 500;
-  else layoutPreferences.documents = 40;
+  if (kind === 'sidebar' || kind === 'inspector') {
+    layoutPreferences.userSized = false;
+    Object.assign(layoutPreferences, responsiveLayoutDefaults());
+  } else layoutPreferences.documents = 40;
   applyLayoutPreferences();
   saveLayoutPreferences();
 }
@@ -2207,13 +2221,16 @@ function bindResizer(node, kind) {
   node.dataset.bound = 'true';
   const adjust = (clientX, rect) => {
     if (kind === 'sidebar') {
+      layoutPreferences.userSized = true;
       const available = workspace.classList.contains('expanded') ? rect.width - 766 : rect.width;
       const max = Math.min(380, rect.width * .34, available);
       layoutPreferences.sidebar = clampLayout(clientX - rect.left, 220, max);
     } else if (kind === 'inspector') {
+      layoutPreferences.userSized = true;
       const available = rect.right - $('.main').getBoundingClientRect().left - 366;
-      layoutPreferences.inspector = clampLayout(rect.right - clientX, 394, Math.min(720, available));
+      layoutPreferences.inspector = clampLayout(rect.right - clientX, 394, Math.min(820, available));
     } else {
+      layoutPreferences.userSized = true;
       const width = clampLayout(clientX - rect.left, 156, rect.width - 170);
       layoutPreferences.documents = clampLayout(width / rect.width * 100, 28, 62);
     }
@@ -2242,6 +2259,7 @@ function bindResizer(node, kind) {
     const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
     if (!direction) return;
     event.preventDefault();
+    if (kind === 'documents') layoutPreferences.userSized = true;
     const split = kind === 'documents' ? node.closest('.environment-document-split') : workspace;
     const rect = split.getBoundingClientRect();
     const edge = node.getBoundingClientRect();
@@ -2902,6 +2920,11 @@ layout('c');
 setConnectionState(connectionState);
 render();
 bindPaneResizers();
+let responsiveResizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(responsiveResizeTimer);
+  responsiveResizeTimer = setTimeout(syncResponsiveLayout, 120);
+});
 setNavigationToggle(innerWidth > 1020 && !document.body.classList.contains('hide-nav'));
 if (desktop) show('工作环境', false);
 
