@@ -1615,6 +1615,173 @@
   [data-desktop="true"] .message-actions { opacity: 1; }
 }
 
+
+/* Legibility pass for desktop side panels. The center conversation keeps its
+   reading rhythm; navigation and workspace text scale independently. */
+@media (min-width: 1021px) {
+  [data-desktop="true"] {
+    --sidebar-copy-size: clamp(13px, calc(12.5px + .12vw), 16px);
+    --sidebar-meta-size: clamp(12px, calc(11.5px + .08vw), 14px);
+    --panel-title-size: clamp(15px, calc(14px + .10vw), 17px);
+    --tree-copy-size: clamp(13px, calc(12.5px + .10vw), 15px);
+    --panel-meta-size: clamp(12px, calc(11.5px + .06vw), 13px);
+  }
+  [data-desktop="true"] .sidebar {
+    font-size: var(--sidebar-copy-size);
+  }
+  [data-desktop="true"] .desktop-brand-copy strong {
+    font-size: clamp(15px, calc(14px + .08vw), 17px);
+  }
+  [data-desktop="true"] .desktop-brand-copy small {
+    font-size: var(--sidebar-meta-size);
+  }
+  [data-desktop="true"] .nav-section .section-label {
+    padding-block: 4px 7px;
+    font-size: var(--sidebar-copy-size);
+    line-height: 1.3;
+  }
+  [data-desktop="true"] .sidebar .nav-section .area-item,
+  [data-desktop="true"] .sidebar .nav-section .side-item {
+    min-height: 40px;
+    padding: 8px 11px;
+  }
+  [data-desktop="true"] .nav-section .area-item strong,
+  [data-desktop="true"] .nav-section .side-item strong {
+    font-size: var(--sidebar-copy-size);
+    line-height: 1.35;
+  }
+  [data-desktop="true"] .nav-section .area-detail,
+  [data-desktop="true"] .nav-section .side-detail,
+  [data-desktop="true"] .nav-section .project-row time {
+    font-size: var(--sidebar-meta-size);
+    line-height: 1.35;
+  }
+  [data-desktop="true"] .nav-section .nav-create,
+  [data-desktop="true"] .nav-tools .side-item {
+    min-height: 38px;
+    font-size: var(--sidebar-copy-size);
+  }
+  [data-desktop="true"] .session-history {
+    max-height: calc(7.5rem + 28px);
+  }
+  [data-desktop="true"] .session-history .project-row {
+    min-height: 42px;
+    padding-block: 8px;
+  }
+  [data-desktop="true"] .session-history .project-row-title strong {
+    font-size: var(--sidebar-copy-size);
+    line-height: 1.35;
+  }
+  [data-desktop="true"] .session-history .project-row-title small {
+    font-size: var(--sidebar-meta-size);
+  }
+  [data-desktop="true"] .session-more {
+    width: 32px;
+    height: 32px;
+  }
+  [data-desktop="true"] .inspector {
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .inspector-heading h2,
+  [data-desktop="true"] .environment-header .inspector-heading h2 {
+    font-size: var(--panel-title-size);
+    line-height: 1.35;
+  }
+  [data-desktop="true"] .environment-header-status,
+  [data-desktop="true"] .inspector small,
+  [data-desktop="true"] .inspector .detail-label,
+  [data-desktop="true"] .inspector .file-status {
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .environment-document-split .file-pane-heading {
+    min-height: 36px;
+    gap: 5px;
+  }
+  [data-desktop="true"] .environment-document-split .file-pane-title {
+    font-size: var(--panel-title-size);
+    font-weight: 650;
+    line-height: 1.35;
+  }
+  [data-desktop="true"] .file-tree-root {
+    gap: 6px;
+    margin-bottom: 8px;
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .file-tree-root strong {
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .file-tree-root small {
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .environment-document-split .file-tree-entry {
+    min-height: 38px;
+    padding-block: 6px;
+    gap: 8px;
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .file-tree-entry button,
+  [data-desktop="true"] .file-tree button {
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .file-tree-root-toggle {
+    width: 20px;
+    min-height: 30px;
+    font-size: 13px;
+  }
+  [data-desktop="true"] .file-pane-tools {
+    max-width: 168px;
+    gap: 3px;
+  }
+  [data-desktop="true"] .file-pane-tools .workspace-action {
+    width: 30px;
+    height: 32px;
+    min-width: 30px;
+    min-height: 32px;
+  }
+  [data-desktop="true"] .file-pane-tools .workspace-action svg {
+    width: 17px;
+    height: 17px;
+  }
+  [data-desktop="true"] .file-preview-tabs {
+    min-height: 38px;
+  }
+  [data-desktop="true"] .file-preview-tab-select,
+  [data-desktop="true"] .file-preview-tab-close {
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .file-preview-host {
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .file-preview-host .environment-empty {
+    font-size: var(--tree-copy-size);
+  }
+  [data-desktop="true"] .document-status-bar {
+    min-height: 28px;
+    padding-bottom: 9px;
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .markdown-document,
+  [data-desktop="true"] .direct-text-editor {
+    font-size: var(--tree-copy-size);
+    line-height: 1.7;
+  }
+  [data-desktop="true"] .markdown-document h1 { font-size: clamp(21px, calc(20px + .12vw), 26px); }
+  [data-desktop="true"] .markdown-document h2 { font-size: clamp(18px, calc(17px + .10vw), 22px); }
+  [data-desktop="true"] .markdown-document h3 { font-size: clamp(15px, calc(14px + .08vw), 18px); }
+}
+@media (min-width: 2400px) {
+  [data-desktop="true"] .sidebar .nav-section .area-item,
+  [data-desktop="true"] .sidebar .nav-section .side-item {
+    min-height: 43px;
+  }
+  [data-desktop="true"] .session-history .project-row {
+    min-height: 44px;
+  }
+  [data-desktop="true"] .environment-document-split .file-tree-entry {
+    min-height: 40px;
+  }
+}
+
 </style>
 </head>
 <body data-layout="c">
