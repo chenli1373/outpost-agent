@@ -651,7 +651,10 @@ class CalendarTasks:
                     except OSError:
                         status, reason = 'failed', 'report_save_failed'
                     else:
-                        status = 'partial' if partial else 'completed'
+                        report_status = None
+                        if results:
+                            report_status = results.get('report', (None,))[0]
+                        status = report_status if isinstance(report_status, str) else ('partial' if partial else 'completed')
                 with self.store.session() as db:
                     saved = self._finish(db, row, status, reason,
                                          delivery='local' if files else 'not_delivered',
@@ -665,7 +668,16 @@ class CalendarTasks:
                     except (KeyError, OSError, sqlite3.Error, ValueError):
                         # 业务产物已经落盘，账本补写失败不能回滚或伪造交付成功。
                         pass
-                    self._notify(row, notify, spec['title'] + ('已保存' if status == 'completed' else '已部分生成'))
+                    notice = {
+                        'completed': '已保存',
+                        'partial': '已部分生成',
+                        'insufficient': '证据不足，已保存说明',
+                        'waiting': '等待基线，已保存说明',
+                        'collection_failed': '采集失败，已保存说明',
+                        'empty': '无可交付内容，已保存说明',
+                        'failed': '执行失败，已保存说明',
+                    }.get(status, '已记录')
+                    self._notify(row, notify, spec['title'] + notice)
                 continue
             if now >= spec['expires']:
                 with self.store.session() as db:
