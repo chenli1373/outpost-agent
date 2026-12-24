@@ -3,10 +3,9 @@ import re
 
 from .contracts import registry
 from .materials import PROVIDED
-from .repository_counts import REPOSITORIES
 from .web import WEB
 
-SOURCES = registry(PROVIDED, REPOSITORIES, WEB)
+SOURCES = registry(PROVIDED, WEB)
 
 
 def report_options(text, number_pattern, parse_number):

@@ -14,12 +14,9 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn "$PWD/outpost.sh" "$HOME/.local/bin/outpost"
 ```
 
-在 `.env` 中配置模型：
+在 `.env` 中填写 `API_KEY` 即可开始使用。正式版默认使用 DeepSeek 并自动选择模型；需要使用其他供应商时，再按 [`.env.example`](.env.example) 配置高级选项。
 
-- DeepSeek 官方接口：`DEEPSEEK_API_KEY`
-- 中转站：`RELAY_BASE_URL`、`RELAY_API_KEY`、`RELAY_PROTOCOL`，必要时设置 `RELAY_MODEL`
-
-完整配置项见 [`.env.example`](.env.example)。启动：
+启动：
 
 ```bash
 outpost                 # 在当前目录开始或继续工作
@@ -55,10 +52,12 @@ outpost --continue      # 续接当前项目最近的会话
 
 ## Skill 与文件
 
-- 使用 `$skill-name` 调用 Skill，`/skills` 查看可用 Skill。
-- 文件可放入安装目录的 `inbox/`，也可以从已绑定的微信发送。
+- 使用 `$skill-name` 调用已安装的 Skill，`/skills` 查看可用 Skill。
+- 文件可放入自动创建的收件箱，也可以从已绑定的微信发送。
 - 任务输入、工具调用和交付物受权限与沙箱控制；原件不会被自动覆盖。
-- 生成的项目成果默认保存在 `~/personal-ai-data/outputs/`。
+- 生成的项目成果默认保存在 `~/personal-ai-data/产物/`。
+
+正式产品不预置个人 Skill、MCP 服务器、定时任务或验收数据；这些内容由用户在本机按需添加。
 
 ## 安全与数据
 

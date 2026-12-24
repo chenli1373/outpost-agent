@@ -48,6 +48,13 @@ def read_evaluation_json(path: Path, label: str):
 
 
 def main(argv=None):
+    # 正式产品的最小配置：只有 API_KEY 时默认使用 DeepSeek；
+    # 显式配置其他供应商时不覆盖用户选择。
+    if os.environ.get('API_KEY', '').strip() and not any(
+            os.environ.get(name, '').strip()
+            for name in ('DEEPSEEK_API_KEY', 'RELAY_API_KEY', 'RELAY_MESSAGES_API_KEY',
+                         'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'KIMI_API_KEY', 'QWEN_API_KEY')):
+        os.environ['DEEPSEEK_API_KEY'] = os.environ['API_KEY'].strip()
     deployment = deployment_settings()
     parser = argparse.ArgumentParser(prog='personal-ai')
     parser.add_argument('--state', type=Path, default=Path(deployment.state_dir).expanduser())

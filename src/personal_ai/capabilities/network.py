@@ -24,7 +24,7 @@ from ..config import settings
 
 DEEPSEEK_API_BASE = 'https://api.deepseek.com'
 WEB_FETCH_BATCH_LIMIT = 5
-_MISSING_DEEPSEEK_KEY = '请在 Outpost 安装目录的 .env 中配置 DEEPSEEK_API_KEY 后重启，再试一次。'
+_MISSING_DEEPSEEK_KEY = '请在 Outpost 安装目录的 .env 中配置 API_KEY 后重启，再试一次。'
 
 
 def _url_schema():
