@@ -1765,6 +1765,134 @@
 }
 
 </style>
+
+<style>
+/* Environment workspace refinement: keep the inspector compact above and useful below. */
+@media (min-width: 821px) {
+  [data-desktop="true"] .inspector {
+    padding: 12px 18px 16px;
+  }
+  [data-desktop="true"] .inspector > header.environment-header {
+    min-height: 44px;
+    border-bottom: 1px solid var(--line);
+  }
+  [data-desktop="true"] .inspector > .environment-session-card {
+    display: grid;
+    gap: 10px;
+    padding: 14px 0 13px;
+    border-top: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  [data-desktop="true"] .environment-session-card .environment-card-heading {
+    min-height: 26px;
+  }
+  [data-desktop="true"] .environment-session-card .environment-card-heading > strong {
+    font-size: var(--label);
+    font-weight: 650;
+  }
+  [data-desktop="true"] .environment-session-identity {
+    gap: 3px;
+    padding: 0;
+  }
+  [data-desktop="true"] .environment-session-identity strong {
+    font-size: var(--body);
+    line-height: 1.4;
+  }
+  [data-desktop="true"] .environment-session-status {
+    padding-top: 9px;
+  }
+  [data-desktop="true"] .inspector > .environment-document-split {
+    grid-template-columns: clamp(190px, var(--document-pane-width, 34%), 340px) 8px minmax(0, 1fr);
+    gap: 0;
+    padding-top: 14px;
+    border-top: 0;
+  }
+  [data-desktop="true"] .environment-document-split > .environment-pane:first-child {
+    display: flex;
+    flex-direction: column;
+    padding: 0 16px 16px 0;
+  }
+  [data-desktop="true"] .environment-document-split > .environment-pane:last-child {
+    padding: 0 0 16px 16px;
+  }
+  [data-desktop="true"] .environment-document-split .file-pane-heading {
+    flex-wrap: nowrap;
+    min-height: 36px;
+    gap: 8px;
+  }
+  [data-desktop="true"] .environment-document-split .file-pane-title {
+    flex: 1 1 auto;
+    font-size: var(--label);
+  }
+  [data-desktop="true"] .file-pane-tools {
+    flex: 0 0 auto;
+    max-width: none;
+    gap: 2px;
+  }
+  [data-desktop="true"] .environment-document-split .file-tree-search {
+    flex: 0 0 auto;
+    margin: 8px 0 10px;
+  }
+  [data-desktop="true"] .environment-document-split .file-tree {
+    flex: 1 1 auto;
+    max-height: none;
+    min-height: 0;
+    padding-right: 4px;
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-tabs {
+    min-height: 38px;
+    background: color-mix(in srgb, var(--surface-soft) 35%, transparent);
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-tab.active {
+    box-shadow: inset 0 -2px var(--blue);
+    background: transparent;
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-host {
+    align-items: flex-start;
+    overflow: auto;
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-host > .environment-empty {
+    position: relative;
+    margin: clamp(28px, 15vh, 120px) auto auto;
+    padding-top: 34px;
+    color: var(--muted);
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-host > .environment-empty::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 22px;
+    height: 27px;
+    transform: translateX(-50%);
+    border: 1.4px solid var(--subtle);
+    border-radius: 4px;
+    opacity: .75;
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-host > .environment-empty::after {
+    content: '';
+    position: absolute;
+    top: 8px;
+    left: calc(50% - 6px);
+    width: 10px;
+    height: 1px;
+    background: var(--subtle);
+    box-shadow: 0 5px var(--subtle), 0 10px var(--subtle);
+    opacity: .75;
+  }
+  [data-desktop="true"] .environment-document-split .file-preview-tab-view {
+    padding: 18px 2px 26px;
+  }
+}
+@media (max-width: 1100px) and (min-width: 821px) {
+  [data-desktop="true"] .inspector {
+    padding-inline: 14px;
+  }
+  [data-desktop="true"] .inspector > .environment-document-split {
+    grid-template-columns: clamp(176px, var(--document-pane-width, 36%), 280px) 8px minmax(0, 1fr);
+  }
+}
+</style>
 </head>
 <body data-layout="c">
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
