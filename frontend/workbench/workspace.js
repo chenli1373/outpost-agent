@@ -17,14 +17,18 @@ const scheduleOverlay = $('#scheduleOverlay');
 const workspace = $('.workspace');
 const sidebarResizer = $('#sidebarResizer');
 const inspectorResizer = $('#inspectorResizer');
-const layoutPreferenceKey = 'outpost.workbench.layout.v4';
-const defaultLayout = {sidebar:252, inspector:500, documents:40, userSized:false};
+const layoutPreferenceKey = 'outpost.workbench.layout.v5';
+const defaultLayout = {sidebarRatio:0.14, inspectorRatio:0.22, documentsRatio:0.40, userSized:false};
 let layoutPreferences = {...defaultLayout};
-try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
+try {
+  const saved = JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}');
+  layoutPreferences = {...layoutPreferences, ...saved};
+} catch {}
+function clampLayout(value, min, max) { return Math.max(min, Math.min(max, value)); }
 function responsiveLayoutDefaults(width=innerWidth) {
-  if (width >= 2400) return {sidebar:Math.min(420, Math.max(340, Math.round(width * .105))), inspector:Math.min(860, Math.max(680, Math.round(width * .18)))};
-  if (width >= 1600) return {sidebar:Math.min(340, Math.max(280, Math.round(width * .14))), inspector:520};
-  return {sidebar:252, inspector:500};
+  const sidebarRatio = clampLayout(0.16 - width * 0.000014, 0.11, 0.16);
+  const inspectorRatio = clampLayout(0.255 - width * 0.000011, 0.20, 0.25);
+  return {sidebarRatio, inspectorRatio, documentsRatio:0.40};
 }
 if (!layoutPreferences.userSized) Object.assign(layoutPreferences, responsiveLayoutDefaults());
 const dialog = $('dialog');
@@ -2192,42 +2196,43 @@ function saveLayoutPreferences() {
   try { localStorage.setItem(layoutPreferenceKey, JSON.stringify(layoutPreferences)); } catch {}
 }
 function syncResponsiveLayout() {
-  if (layoutPreferences.userSized) return;
-  Object.assign(layoutPreferences, responsiveLayoutDefaults());
+  if (layoutPreferences.userSized) {
+    applyLayoutPreferences();
+    return;
+  }
+  Object.assign(layoutPreferences, responsiveLayoutDefaults(workspace?.getBoundingClientRect().width || innerWidth));
   applyLayoutPreferences();
 }
-
-function clampLayout(value, min, max) { return Math.max(min, Math.min(max, value)); }
-function layoutBounds() {
+function layoutMetrics() {
   const width = workspace?.getBoundingClientRect().width || innerWidth;
   const expanded = Boolean(workspace?.classList.contains('expanded'));
   const inspectorOverlay = width < 1400;
   const divider = 12;
-  const mainMin = width >= 2400 ? 760 : width >= 1600 ? 720 : width >= 1400 ? 680 : 560;
-  const inspectorMin = 360;
-  const sidebarMin = 220;
-  const sidebarMax = Math.max(sidebarMin, Math.min(420, width - divider - mainMin - (expanded && !inspectorOverlay ? divider + inspectorMin : 0)));
-  const inspectorMax = Math.max(inspectorMin, Math.min(860, width - divider - mainMin - Math.max(sidebarMin, layoutPreferences.sidebar)));
-  return {width, mainMin, sidebarMin, sidebarMax, inspectorMin, inspectorMax};
+  const mainMin = clampLayout(width * 0.34, 560, 900);
+  const sidebarMin = clampLayout(width * 0.17, 220, 280);
+  const inspectorMin = clampLayout(width * 0.25, 360, 460);
+  const sidebarMax = Math.max(sidebarMin, width - divider - mainMin - (expanded && !inspectorOverlay ? divider + inspectorMin : 0));
+  const sidebarWidth = clampLayout(width * Number(layoutPreferences.sidebarRatio || defaultLayout.sidebarRatio), sidebarMin, Math.min(width * .22, sidebarMax));
+  const inspectorMax = Math.max(inspectorMin, width - divider - mainMin - sidebarWidth);
+  const inspectorWidth = clampLayout(width * Number(layoutPreferences.inspectorRatio || defaultLayout.inspectorRatio), inspectorMin, Math.min(width * .28, inspectorMax));
+  return {width, expanded, inspectorOverlay, divider, mainMin, sidebarMin, sidebarMax, inspectorMin, inspectorMax, sidebarWidth, inspectorWidth};
 }
 function applyLayoutPreferences() {
   if (!workspace) return;
-  const bounds = layoutBounds();
-  layoutPreferences.sidebar = clampLayout(Number(layoutPreferences.sidebar) || defaultLayout.sidebar, bounds.sidebarMin, bounds.sidebarMax);
-  layoutPreferences.inspector = clampLayout(Number(layoutPreferences.inspector) || defaultLayout.inspector, bounds.inspectorMin, bounds.inspectorMax);
-  workspace.style.setProperty('--sidebar-width', `${layoutPreferences.sidebar}px`);
-  workspace.style.setProperty('--inspector-width', `${layoutPreferences.inspector}px`);
+  const metrics = layoutMetrics();
+  workspace.style.setProperty('--sidebar-width', `${Math.round(metrics.sidebarWidth)}px`);
+  workspace.style.setProperty('--inspector-width', `${Math.round(metrics.inspectorWidth)}px`);
   document.querySelectorAll('.environment-document-split').forEach(split => {
-    split.style.setProperty('--document-pane-width', `${layoutPreferences.documents}%`);
+    split.style.setProperty('--document-pane-width', `${Math.round(Number(layoutPreferences.documentsRatio || defaultLayout.documentsRatio) * 100)}%`);
   });
-  if (sidebarResizer) sidebarResizer.setAttribute('aria-valuenow', String(Math.round(layoutPreferences.sidebar)));
-  if (inspectorResizer) inspectorResizer.setAttribute('aria-valuenow', String(Math.round(layoutPreferences.inspector)));
+  if (sidebarResizer) sidebarResizer.setAttribute('aria-valuenow', String(Math.round(metrics.sidebarWidth)));
+  if (inspectorResizer) inspectorResizer.setAttribute('aria-valuenow', String(Math.round(metrics.inspectorWidth)));
 }
 function resetLayout(kind) {
   if (kind === 'sidebar' || kind === 'inspector') {
     layoutPreferences.userSized = false;
-    Object.assign(layoutPreferences, responsiveLayoutDefaults());
-  } else layoutPreferences.documents = 40;
+    Object.assign(layoutPreferences, responsiveLayoutDefaults(workspace?.getBoundingClientRect().width || innerWidth));
+  } else layoutPreferences.documentsRatio = defaultLayout.documentsRatio;
   applyLayoutPreferences();
   saveLayoutPreferences();
 }
@@ -2235,17 +2240,17 @@ function bindResizer(node, kind) {
   if (!node || node.dataset.bound === 'true') return;
   node.dataset.bound = 'true';
   const adjust = (clientX, rect) => {
-    const bounds = layoutBounds();
+    const metrics = layoutMetrics();
     if (kind === 'sidebar') {
       layoutPreferences.userSized = true;
-      layoutPreferences.sidebar = clampLayout(clientX - rect.left, bounds.sidebarMin, bounds.sidebarMax);
+      layoutPreferences.sidebarRatio = clampLayout((clientX - rect.left) / rect.width, metrics.sidebarMin / rect.width, metrics.sidebarMax / rect.width);
     } else if (kind === 'inspector') {
       layoutPreferences.userSized = true;
-      layoutPreferences.inspector = clampLayout(rect.right - clientX, bounds.inspectorMin, bounds.inspectorMax);
+      layoutPreferences.inspectorRatio = clampLayout((rect.right - clientX) / rect.width, metrics.inspectorMin / rect.width, metrics.inspectorMax / rect.width);
     } else {
       layoutPreferences.userSized = true;
-      const width = clampLayout(clientX - rect.left, 156, rect.width - 170);
-      layoutPreferences.documents = clampLayout(width / rect.width * 100, 28, 62);
+      const ratio = clampLayout((clientX - rect.left) / rect.width, .28, .62);
+      layoutPreferences.documentsRatio = ratio;
     }
     applyLayoutPreferences();
   };
@@ -2268,18 +2273,19 @@ function bindResizer(node, kind) {
   node.addEventListener('pointerdown', start);
   node.addEventListener('dblclick', () => resetLayout(kind));
   node.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); resetLayout(kind); return; }
-    const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-    if (!direction) return;
+    if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    if (kind === 'documents') layoutPreferences.userSized = true;
-    const split = kind === 'documents' ? node.closest('.environment-document-split') : workspace;
-    const rect = split.getBoundingClientRect();
-    const edge = node.getBoundingClientRect();
-    adjust((kind === 'inspector' ? edge.right : edge.left) + direction * 16, rect);
+    const delta = event.shiftKey ? .03 : .01;
+    const direction = event.key === 'ArrowLeft' ? -1 : 1;
+    if (kind === 'sidebar') layoutPreferences.sidebarRatio = clampLayout(Number(layoutPreferences.sidebarRatio) + direction * delta, .10, .22);
+    else if (kind === 'inspector') layoutPreferences.inspectorRatio = clampLayout(Number(layoutPreferences.inspectorRatio) - direction * delta, .18, .30);
+    else layoutPreferences.documentsRatio = clampLayout(Number(layoutPreferences.documentsRatio) + direction * delta, .28, .62);
+    layoutPreferences.userSized = true;
+    applyLayoutPreferences();
     saveLayoutPreferences();
   });
 }
+
 function bindPaneResizers() {
   bindResizer(sidebarResizer, 'sidebar');
   bindResizer(inspectorResizer, 'inspector');
@@ -2351,9 +2357,9 @@ function show(name,focus=true) {
   header.insertBefore(close, heading);
   if (name === '工作环境') {
     const expand = button(header, '', () => {
-      const currentWidth = Number(layoutPreferences.inspector || 500);
-      const wide = currentWidth < Math.min(720, Math.max(560, window.innerWidth * 0.46));
-      layoutPreferences.inspector = wide ? Math.min(720, Math.max(560, window.innerWidth * 0.46)) : 500;
+      const currentRatio = Number(layoutPreferences.inspectorRatio || defaultLayout.inspectorRatio);
+      layoutPreferences.inspectorRatio = currentRatio < .24 ? .24 : responsiveLayoutDefaults(workspace?.getBoundingClientRect().width || innerWidth).inspectorRatio;
+      layoutPreferences.userSized = true;
       applyLayoutPreferences();
       saveLayoutPreferences();
     }, 'panel-toggle-button environment-header-action');
@@ -2934,10 +2940,15 @@ setConnectionState(connectionState);
 render();
 bindPaneResizers();
 let responsiveResizeTimer;
-window.addEventListener('resize', () => {
+const observeWorkbenchResize = () => {
   clearTimeout(responsiveResizeTimer);
-  responsiveResizeTimer = setTimeout(syncResponsiveLayout, 120);
-});
+  responsiveResizeTimer = setTimeout(syncResponsiveLayout, 80);
+};
+window.addEventListener('resize', observeWorkbenchResize);
+if (desktop && 'ResizeObserver' in window && workspace) {
+  const workbenchObserver = new ResizeObserver(observeWorkbenchResize);
+  workbenchObserver.observe(workspace);
+}
 setNavigationToggle(innerWidth > 1020 && !document.body.classList.contains('hide-nav'));
 if (desktop) show('工作环境', false);
 
