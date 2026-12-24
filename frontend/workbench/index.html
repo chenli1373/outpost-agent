@@ -1402,14 +1402,46 @@
     }
 
 
-/* Responsive workbench model: the shell fills the viewport, while the message
-   column keeps a readable measure.  Do not add screen-specific width patches
-   below this block; adjust the layout tokens instead. */
+/* Coherent desktop visual system: one work surface, one content column,
+   and quiet supporting panels. Keep layout tokens here in one place. */
+:root {
+  --workbench-background: #f7f8fa;
+  --workbench-panel: #fbfcfd;
+  --workbench-soft: #f0f2f5;
+  --workbench-selected: #eaf1f8;
+  --workbench-divider: #dfe4ea;
+  --workbench-content-width: 1440px;
+  --workbench-wide-content: 1680px;
+  --workbench-radius-control: 10px;
+  --workbench-radius-panel: 12px;
+  --workbench-shadow-floating: 0 12px 32px rgba(20, 32, 48, .10);
+}
+[data-theme="dark"] {
+  --workbench-background: #1d2025;
+  --workbench-panel: #22262d;
+  --workbench-soft: #2a2f37;
+  --workbench-selected: #2b3b4e;
+  --workbench-divider: #3a424e;
+  --workbench-shadow-floating: 0 14px 36px rgba(0, 0, 0, .28);
+}
+
 @media (min-width: 1021px) {
+  [data-desktop="true"] .app {
+    background: var(--workbench-background);
+  }
+  [data-desktop="true"] .topbar {
+    min-height: 52px;
+    padding-inline: clamp(16px, 1.8vw, 28px);
+    gap: 12px;
+    background: var(--workbench-panel);
+    border-bottom: 1px solid var(--workbench-divider);
+    backdrop-filter: none;
+  }
   [data-desktop="true"] .workspace {
     --sidebar-track: var(--sidebar-width, clamp(252px, 10.5vw, 420px));
     --main-min-track: 680px;
     grid-template-columns: var(--sidebar-track) 6px minmax(var(--main-min-track), 1fr) 0 0;
+    background: var(--workbench-background);
   }
   [data-desktop="true"] .workspace.expanded {
     --sidebar-track: var(--sidebar-width, clamp(252px, 10.5vw, 420px));
@@ -1417,40 +1449,170 @@
     --inspector-resizer-track: 6px;
     grid-template-columns: var(--sidebar-track) 6px minmax(var(--main-min-track), 1fr) 6px var(--inspector-track);
   }
+  [data-desktop="true"] .sidebar {
+    padding: 14px clamp(14px, 1vw, 26px) 16px;
+    background: var(--workbench-panel);
+    border-right: 0;
+  }
+  [data-desktop="true"] .sidebar nav {
+    padding-inline: 0;
+  }
+  [data-desktop="true"] .nav-section + .nav-section {
+    border-top-color: var(--workbench-divider);
+  }
+  [data-desktop="true"] .nav-section .section-label {
+    color: var(--subtle);
+    font-weight: 600;
+  }
+  [data-desktop="true"] .area-item,
+  [data-desktop="true"] .side-item,
+  [data-desktop="true"] .project-row {
+    border-radius: var(--workbench-radius-control);
+  }
+  [data-desktop="true"] .area-item.active,
+  [data-desktop="true"] .side-item.active,
+  [data-desktop="true"] .project-row[aria-current="true"],
+  [data-desktop="true"] .work-filters [aria-pressed="true"] {
+    background: var(--workbench-selected);
+    color: var(--text);
+  }
+  [data-desktop="true"] .area-item:hover,
+  [data-desktop="true"] .side-item:hover,
+  [data-desktop="true"] .project-row:hover {
+    background: color-mix(in srgb, var(--workbench-selected) 62%, transparent);
+  }
+  [data-desktop="true"] .main {
+    background: var(--workbench-background);
+  }
+  [data-desktop="true"] .main-header {
+    min-height: 64px;
+    padding: 12px clamp(22px, 2.8vw, 52px) 10px;
+    background: var(--workbench-background);
+    border-bottom: 1px solid color-mix(in srgb, var(--workbench-divider) 70%, transparent);
+  }
+  [data-desktop="true"] .main-header h1 {
+    font-size: 19px;
+    font-weight: 650;
+  }
   [data-desktop="true"] .main-content {
-    padding-inline: clamp(24px, 3vw, 80px);
+    min-height: 0;
+    padding: 8px clamp(22px, 2.8vw, 80px) 16px;
+    background: var(--workbench-background);
+    scrollbar-gutter: stable;
   }
   [data-desktop="true"] .conversation {
-    width: min(1760px, 100%);
+    width: min(var(--workbench-content-width), 100%);
     max-width: none;
     margin-inline: auto;
   }
-  [data-desktop="true"] .message-text {
-    max-width: min(1240px, 100%);
+  [data-desktop="true"] .message {
+    width: 100%;
+    gap: 0;
+    margin-block: 20px;
   }
-  [data-desktop="true"] .message.assistant .message-text {
-    max-width: min(1240px, 100%);
+  [data-desktop="true"] .message-body {
+    width: 100%;
+  }
+  [data-desktop="true"] .message.assistant .message-text,
+  [data-desktop="true"] .message-text {
+    max-width: min(var(--workbench-wide-content), 100%);
+    font-size: var(--body);
+    line-height: 1.76;
   }
   [data-desktop="true"] .message.user .message-text {
-    max-width: min(1120px, 78%);
+    max-width: min(940px, 76%);
+    margin-left: auto;
+    padding: 9px 13px;
+    background: color-mix(in srgb, var(--workbench-selected) 82%, transparent);
+    border: 1px solid color-mix(in srgb, var(--blue) 10%, var(--workbench-divider));
+    border-radius: 14px 14px 5px 14px;
+  }
+  [data-desktop="true"] .message-meta {
+    margin-bottom: 4px;
+    color: var(--subtle);
+  }
+  [data-desktop="true"] .message-actions {
+    opacity: .7;
+  }
+  [data-desktop="true"] .message:hover .message-actions,
+  [data-desktop="true"] .message:focus-within .message-actions {
+    opacity: 1;
   }
   [data-desktop="true"] .composer {
-    width: min(1500px, calc(100% - 48px));
+    width: min(var(--workbench-content-width), calc(100% - 48px));
     max-width: none;
+    margin: 0 auto 16px;
+    padding: 8px 0 0;
+    background: transparent;
+    border: 0;
+    border-top: 1px solid var(--workbench-divider);
+    border-radius: 0;
+    box-shadow: none;
   }
-  [data-desktop="true"] .sidebar {
-    padding-inline: clamp(14px, 1vw, 26px);
+  [data-desktop="true"] .composer textarea {
+    min-height: 48px;
+    padding: 11px 13px;
+    background: var(--workbench-panel);
+    border: 1px solid var(--workbench-divider);
+    border-radius: var(--workbench-radius-panel);
+  }
+  [data-desktop="true"] .composer:focus-within textarea {
+    border-color: color-mix(in srgb, var(--blue) 52%, var(--workbench-divider));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 10%, transparent);
+  }
+  [data-desktop="true"] .composer-footer {
+    padding: 7px 4px 0;
+  }
+  [data-desktop="true"] .inspector {
+    padding-inline: clamp(16px, 1.3vw, 28px);
+    background: var(--workbench-panel);
+    border-left-color: var(--workbench-divider);
+  }
+  [data-desktop="true"] .inspector .detail-card,
+  [data-desktop="true"] .inspector .state-card,
+  [data-desktop="true"] .inspector .artifact-list-card,
+  [data-desktop="true"] .inspector .memory-card {
+    background: transparent;
+    border-color: var(--workbench-divider);
+    box-shadow: none;
+    border-radius: var(--workbench-radius-panel);
+  }
+  [data-desktop="true"] .pane-resizer::before {
+    background: var(--workbench-divider);
+  }
+  [data-desktop="true"] .pane-resizer:hover::after,
+  [data-desktop="true"] .pane-resizer:focus-visible::after,
+  [data-desktop="true"] .pane-resizer.is-dragging::after {
+    background: var(--blue);
   }
 }
+
 @media (min-width: 1600px) {
   [data-desktop="true"] .workspace { --main-min-track: 720px; }
-  [data-desktop="true"] .conversation { width: min(1840px, 100%); }
-  [data-desktop="true"] .composer { width: min(1580px, calc(100% - 48px)); }
+  [data-desktop="true"] .conversation,
+  [data-desktop="true"] .composer { width: min(1540px, 100%); }
+  [data-desktop="true"] .main-header { min-height: 68px; }
 }
 @media (min-width: 2400px) {
   [data-desktop="true"] .workspace { --main-min-track: 760px; }
-  [data-desktop="true"] .conversation { width: min(1960px, 100%); }
-  [data-desktop="true"] .composer { width: min(1680px, calc(100% - 64px)); }
+  [data-desktop="true"] .conversation,
+  [data-desktop="true"] .composer { width: min(1680px, 100%); }
+}
+@media (min-width: 1021px) and (max-width: 1399px) {
+  [data-desktop="true"] .workspace.expanded {
+    grid-template-columns: var(--sidebar-track) 6px minmax(0, 1fr) 0 0;
+  }
+  [data-desktop="true"] .workspace.expanded .inspector {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(440px, calc(100% - var(--sidebar-track) - 24px));
+    z-index: 4;
+    box-shadow: -12px 0 32px color-mix(in srgb, #000 12%, transparent);
+  }
+  [data-desktop="true"] .workspace.expanded #inspectorResizer { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-desktop="true"] .message-actions { opacity: 1; }
 }
 
 </style>
