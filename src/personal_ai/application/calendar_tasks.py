@@ -437,6 +437,10 @@ class CalendarTasks:
                 plan = self._plan(raw)
                 due, spec = plan['due'], plan['spec']
                 repeat = spec.get('repeat_seconds')
+                # Backfill the immutable revision for occurrences created before
+                # the stage ledger existed; this is metadata-only and idempotent.
+                db.execute("UPDATE calendar_runs SET plan_revision=COALESCE(plan_revision,?) "
+                           "WHERE plan_id=? AND due=?", (plan['revision'], plan['id'], due))
                 if due >= spec['expires']:
                     db.execute("UPDATE calendar_plans SET due=NULL, state='paused' WHERE id=?", (plan['id'],))
                     continue
