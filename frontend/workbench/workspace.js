@@ -1729,6 +1729,11 @@ function renderWorkspaceEnvironment(parent) {
         event.stopPropagation();
         const paths = [...previewTabsState.keys()];
         const index = paths.indexOf(path);
+        const closed = previewTabsState.get(path);
+        if (closed?.view?.dataset.previewObjectUrl) {
+          URL.revokeObjectURL(closed.view.dataset.previewObjectUrl);
+          delete closed.view.dataset.previewObjectUrl;
+        }
         previewTabsState.delete(path);
         if (activePreviewPath === path) {
           activePreviewPath = paths[index + 1] || paths[index - 1] || '';
@@ -2371,6 +2376,16 @@ function renderTextDocument(preview, data, name, path) {
   }
   createDocumentSaveController(preview, data, path, name, editor, content, status);
 }
+function previewBase64ObjectUrl(value, mimeType) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return URL.createObjectURL(new Blob([bytes], {type: mimeType || 'application/octet-stream'}));
+}
+function previewTextObjectUrl(value) {
+  return URL.createObjectURL(new Blob([value], {type: 'text/html;charset=utf-8'}));
+}
+
 async function previewWorkspaceFile(path, name, preview) {
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
@@ -2379,33 +2394,43 @@ async function previewWorkspaceFile(path, name, preview) {
     preview.replaceChildren();
     if (data.preview_type === 'pdf' && data.content_base64) {
       const frame = element(preview, 'iframe', '', 'file-preview-pdf');
-      frame.src = `data:${data.mime_type || 'application/pdf'};base64,${data.content_base64}`;
+      const objectUrl = previewBase64ObjectUrl(data.content_base64, data.mime_type || 'application/pdf');
+      frame.src = objectUrl;
+      preview.dataset.previewObjectUrl = objectUrl;
       frame.title = data.name || name;
+      frame.name = 'outpost-preview-pdf';
       return;
     }
     if (data.preview_type === 'image' && data.content_base64) {
       const image = element(preview, 'img', '', 'file-preview-image');
-      image.src = `data:${data.mime_type || 'image/*'};base64,${data.content_base64}`;
+      const objectUrl = previewBase64ObjectUrl(data.content_base64, data.mime_type || 'image/*');
+      image.src = objectUrl;
+      preview.dataset.previewObjectUrl = objectUrl;
       image.alt = data.name || name;
       return;
     }
     // HTML must be rendered in an isolated document, never injected into the
     // workbench DOM.  The empty sandbox blocks scripts, forms, popups and
     // top-level navigation while keeping the preview useful for static reports.
-    if (data.preview_type === 'text' && /\.html?$/i.test(data.name || name)) {
+    if (data.preview_type === 'html') {
       const frame = element(preview, 'iframe', '', 'file-preview-html');
       frame.title = `预览 ${data.name || name}`;
+      frame.name = 'outpost-preview-html';
       frame.setAttribute('sandbox', '');
       frame.setAttribute('referrerpolicy', 'no-referrer');
       const csp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'; font-src data:;">';
       const source = String(data.content || '');
+      let rendered;
       if (/<head\b[^>]*>/i.test(source)) {
-        frame.srcdoc = source.replace(/<head\b([^>]*)>/i, `<head$1>${csp}`);
+        rendered = source.replace(/<head\b([^>]*)>/i, `<head$1>${csp}`);
       } else if (/<html\b[^>]*>/i.test(source)) {
-        frame.srcdoc = source.replace(/<html\b([^>]*)>/i, `<html$1><head>${csp}</head>`);
+        rendered = source.replace(/<html\b([^>]*)>/i, `<html$1><head>${csp}</head>`);
       } else {
-        frame.srcdoc = `<!doctype html><html><head>${csp}</head><body>${source}</body></html>`;
+        rendered = `<!doctype html><html><head>${csp}</head><body>${source}</body></html>`;
       }
+      const objectUrl = previewTextObjectUrl(rendered);
+      frame.src = objectUrl;
+      preview.dataset.previewObjectUrl = objectUrl;
       return;
     }
     if (data.preview_type === 'binary') {

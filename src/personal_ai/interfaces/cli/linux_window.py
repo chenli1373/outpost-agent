@@ -184,11 +184,19 @@ def main():
         view.run_javascript(script, None, None, None)
 
     def decide(_, decision, kind):
-        if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or (
-                kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and
-                decision.get_navigation_action().get_request().get_uri() != url):
+        if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.ignore()
             return True
+        if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            request = decision.get_navigation_action().get_request()
+            target = request.get_uri()
+            is_local_preview = target.startswith(('blob:', 'data:'))
+            # WebKitGTK 4.0 does not expose an iframe's name reliably in the
+            # policy callback. The desktop page itself is always HTTP; blob/data
+            # navigations therefore identify the local PDF/HTML preview resource.
+            if target != url and not is_local_preview:
+                decision.ignore()
+                return True
         return False
 
     def download_started(_, download):

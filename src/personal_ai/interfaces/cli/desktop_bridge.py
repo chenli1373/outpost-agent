@@ -494,8 +494,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     'preview_type': 'binary', 'size': len(raw), 'editable': False,
                     'revision': 'sha256:' + sha256(raw).hexdigest(),
                     'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()}
+        preview_type = 'html' if path.suffix.casefold() in {'.html', '.htm'} else 'text'
         return {'name': path.name, 'path': virtual, 'mime_type': mime_type,
-                'preview_type': 'text', 'content': content, 'editable': True,
+                'preview_type': preview_type, 'content': content, 'editable': preview_type == 'text',
                 'revision': 'sha256:' + sha256(raw).hexdigest(),
                 'modified_at': datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
                 'size': len(raw)}
@@ -709,7 +710,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob:; child-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(body)
 
