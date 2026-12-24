@@ -667,6 +667,14 @@ class MainConversationFork(BaseModel):
     prompt: str | None = Field(default=None, min_length=1, max_length=4000, pattern=r'\S')
 
 
+class ConversationPrediction(BaseModel):
+    model_config = {'extra': 'forbid'}
+    space: Literal['main', 'work']
+    session_id: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+    draft: str = Field(min_length=1, max_length=2000, pattern=r'\S')
+    draft_revision: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+
+
 class MainConversationPrompt(RuntimePrompt):
     model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -1047,6 +1055,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     wake = asyncio.Event()
     auxiliary = asyncio.Lock()
     main_reply_lock = asyncio.Lock()
+    prediction_lock = asyncio.Lock()
     pending_replies = 0
 
     @asynccontextmanager
@@ -6351,6 +6360,82 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                           'user_correction': None,
                       }, response=result)
         return result
+
+    PREDICTION_PROMPT = (
+        '你只负责预测用户下一句可能输入的内容，不回答用户，也不执行任务。\n'
+        '根据当前会话的最近上下文和用户正在输入的草稿，补全一条自然的后续输入。\n'
+        '只输出补全文本，不要重复草稿已有内容，不要加引号、解释、列表或前缀。\n'
+        '最多 60 个汉字；如果无法可靠预测，只输出空字符串。'
+    )
+
+    async def predict_conversation(request: ConversationPrediction):
+        if request.space not in {'main', 'work'}:
+            raise HTTPException(403, '主动聊天不支持输入预测')
+        if prediction_lock.locked():
+            raise HTTPException(409, '上一条预测仍在处理中')
+        session_id = request.session_id
+        if request.space == 'work':
+            if session_id is None:
+                raise HTTPException(409, '当前工作会话尚未建立，暂不预测')
+            try:
+                proactive.require_conversation('work', session_id)
+            except KeyError as error:
+                raise HTTPException(404, '工作会话不存在') from error
+        elif session_id is not None:
+            try:
+                proactive.require_main_session(session_id)
+            except KeyError as error:
+                raise HTTPException(404, '总会话不存在') from error
+        owner = session_id or proactive.active_session_id()
+        selection = None
+        if model_catalog is not None:
+            selection = daily_model_choice(session_id=owner) if request.space == 'main' else (
+                proactive.session_model(owner) or model_catalog.selection(model_catalog.default))
+            try:
+                selected_runner, _ = frozen_runner(selection)
+            except (OSError, ValueError) as error:
+                raise StateConflict('当前会话模型不可用，请先核对模型配置') from error
+        else:
+            selected_runner = runner
+        if selected_runner is None:
+            raise StateConflict('尚未配置聊天模型')
+        history = proactive.messages(limit=24, session_id=owner, display=True)
+        context = []
+        for item in history:
+            role = '用户' if item.get('role') == 'user' else '助手'
+            content = str(item.get('content') or '').strip()
+            if content:
+                context.append(f'{role}：{content[-1200:]}')
+        prompt = PREDICTION_PROMPT + '\n\n当前会话：\n' + '\n'.join(context[-12:])
+        prompt += f'\n\n用户正在输入：\n{request.draft}'
+        isolated = copy(selected_runner)
+        isolated.session_cwd = None
+        async with prediction_lock:
+            try:
+                result = await asyncio.wait_for(
+                    isolated.run(prompt, extra_env={'PERSONAL_AI_PREDICTION': '1'}),
+                    timeout=min(20, PI_CALL_TIMEOUT),
+                )
+            except asyncio.TimeoutError as error:
+                raise HTTPException(504, '预测暂时超时') from error
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 预测失败不能影响正式发送；前端将静默清除建议。
+                raise HTTPException(503, '预测暂时不可用')
+        prediction = (result.text or '').strip().replace('\r', ' ').replace('\n', ' ')
+        if prediction.startswith(request.draft):
+            prediction = prediction[len(request.draft):].lstrip()
+        if len(prediction) > 120:
+            prediction = prediction[:120].rstrip()
+        if prediction in {'。', '，', '.', ',', '无', '无法预测'} or re.fullmatch(r'[（(]?(?:无法可靠预测|无法预测|没有可靠预测)[）)]?', prediction):
+            prediction = ''
+        return {'prediction': prediction, 'draft_revision': request.draft_revision,
+                'request_id': uuid4().hex, 'model': selected_runner.model}
+
+    @app.post('/conversation-prediction')
+    async def conversation_prediction(request: ConversationPrediction):
+        return await predict_conversation(request)
 
     @app.get('/proactive-chat')
     async def proactive_chat_status():

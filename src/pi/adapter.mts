@@ -27,11 +27,14 @@ if (budgetExtension) baseArgs.push('--extension', budgetExtension);
 if (workRouting) {
   baseArgs.push('--extension', fileURLToPath(new URL('./work-routing.mts', import.meta.url)));
 }
+const predictionMode = process.env.PERSONAL_AI_PREDICTION === '1';
 const client = new RpcClient({
   cliPath,
   provider: process.env.PERSONAL_AI_PROVIDER,
   model: process.env.PERSONAL_AI_MODEL,
-  args: bridgeMode ? [...baseArgs, '--no-skills', ...(bridgeTools ? ['--tools', bridgeTools] : ['--no-tools']), '--extension', toolBridgePath]
+  args: predictionMode
+    ? [...baseArgs, '--no-tools', '--no-skills']
+    : bridgeMode ? [...baseArgs, '--no-skills', ...(bridgeTools ? ['--tools', bridgeTools] : ['--no-tools']), '--extension', toolBridgePath]
     : [...baseArgs, ...(workRouting ? ['--tools', proposalTools.join(',')] : ['--no-tools']), '--no-skills'],
 });
 

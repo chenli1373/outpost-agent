@@ -163,6 +163,9 @@
     .result-card .meta { display: flex; gap: 12px; margin-top: 10px; color: var(--muted); font-size: 12px; }
     .composer { margin: 0 auto; width: min(760px, calc(100% - 60px)); padding: 12px; border: 1px solid var(--line); border-radius: 15px; background: var(--surface); box-shadow: var(--shadow); }
     .composer textarea { width: 100%; min-height: 48px; resize: none; border: 0;  background: transparent; color: var(--text); font: inherit; }
+    .composer-prediction { margin: 0 3px 4px; padding: 0 8px; color: var(--subtle); font: inherit; line-height: 1.45; cursor: pointer; white-space: pre-wrap; }
+    .composer-prediction::before { content: 'Tab 接受'; margin-right: 8px; color: var(--muted); font-size: .78em; }
+    .composer-prediction:hover, .composer-prediction:focus-visible { color: var(--text); outline: none; }
     .composer-footer { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 12px; }
     .composer-footer .spacer { flex: 1; }
     .composer-footer #hint:empty { display:none; }
@@ -2003,7 +2006,7 @@
         <div id="runStatus" aria-live="polite" hidden></div>
         <p id="notice" role="status"></p>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
-        <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
+        <div id="prediction" class="composer-prediction" hidden aria-live="polite" aria-label="输入预测"></div><textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
         <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
         <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><button type="button" class="quiet-button" id="modelPicker" aria-expanded="false" aria-controls="modelMenu" hidden>选择模型</button><div id="modelMenu" hidden role="group" aria-label="选择模型与思考强度"></div><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
       </div>

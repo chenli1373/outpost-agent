@@ -5,6 +5,11 @@ const desktop = live && document.documentElement.dataset.desktop === 'true';
 const key = location.hash.slice(1);
 const initialTask = new URLSearchParams(location.search).get('task');
 const editor = $('textarea');
+const prediction = $('#prediction');
+let predictionTimer = null;
+let predictionController = null;
+let predictionRevision = 0;
+let predictionRequest = 0;
 const attachmentTray = $('#attachmentTray');
 const imagePicker = $('#imagePicker');
 const feed = $('.main-content');
@@ -271,6 +276,67 @@ editor.addEventListener('dragover', event => event.preventDefault());
 editor.addEventListener('drop', handleImageDrop);
 $('#attachImage').onclick = () => imagePicker.click();
 imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
+
+function predictionAllowed() {
+  return live && (area === 'daily' || area === 'work') && !busy && !attachmentBusy && !editor.readOnly;
+}
+function clearPrediction() {
+  if (predictionTimer) clearTimeout(predictionTimer);
+  predictionTimer = null;
+  predictionController?.abort();
+  predictionController = null;
+  predictionRevision++;
+  if (prediction) { prediction.hidden = true; prediction.textContent = ''; prediction.removeAttribute('tabindex'); delete prediction.dataset.suffix; }
+}
+function acceptPrediction() {
+  const suffix = prediction?.dataset.suffix || '';
+  if (!suffix || !predictionAllowed()) return false;
+  const end = editor.selectionStart === editor.value.length && editor.selectionEnd === editor.value.length;
+  if (!end) return false;
+  editor.value += suffix;
+  editor.selectionStart = editor.selectionEnd = editor.value.length;
+  clearPrediction();
+  editor.dispatchEvent(new Event('input', {bubbles:true}));
+  return true;
+}
+function schedulePrediction() {
+  clearPrediction();
+  if (!predictionAllowed()) return;
+  const draft = editor.value.trim();
+  if (!draft) return;
+  const revision = predictionRevision;
+  const request = ++predictionRequest;
+  predictionTimer = setTimeout(async () => {
+    const sessionId = area === 'work' ? current?.threadId : current?.id;
+    if (area === 'work' && !sessionId) return;
+    predictionController = new AbortController();
+    try {
+      const response = await fetch('/conversation-prediction', {
+        method:'POST', cache:'no-store', signal:predictionController.signal,
+        headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+        body:JSON.stringify({space:area === 'work' ? 'work' : 'main', session_id:sessionId && Number(sessionId) > 0 ? Number(sessionId) : null, draft, draft_revision:revision})
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (request !== predictionRequest || revision !== predictionRevision || area === 'proactive' || editor.value.trim() !== draft) return;
+      const suffix = String(data.prediction || '');
+      if (!suffix) return;
+      prediction.dataset.suffix = suffix;
+      prediction.textContent = suffix;
+      prediction.hidden = false;
+      prediction.tabIndex = 0;
+      prediction.title = '点击接受预测';
+    } catch (error) {
+      if (error?.name !== 'AbortError') clearPrediction();
+    } finally { predictionController = null; }
+  }, 820);
+}
+editor.addEventListener('input', schedulePrediction);
+prediction?.addEventListener('click', acceptPrediction);
+prediction?.addEventListener('keydown', event => {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'Tab') { event.preventDefault(); acceptPrediction(); }
+  if (event.key === 'Escape') clearPrediction();
+});
 
 function setConnectionState(state) {
   connectionState = state;
@@ -1422,6 +1488,7 @@ modelMenu.onkeydown=event=>{
   items[(items.indexOf(document.activeElement)+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus();
 };
 function render() {
+  if (area === 'proactive') clearPrediction();
   refreshPicker();
   if (opened === '工作环境' && panel.dataset.environmentArea !== (area === 'proactive' ? 'chat' : 'work')) show('工作环境', false);
   saveDesktop();
@@ -2764,6 +2831,12 @@ document.onkeydown = event=>{
       if (key==='Enter') choose(index);
       else select(index+(key==='ArrowDown'?1:-1));
     }
+  } else if (event.target === editor && (key === 'Tab' || key === 'ArrowRight') && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (key === 'Tab' || (editor.selectionStart === editor.value.length && editor.selectionEnd === editor.value.length)) {
+      if (acceptPrediction()) { event.preventDefault(); return; }
+    }
+  } else if (event.target === editor && key === 'Escape') {
+    clearPrediction();
   } else if (key === 'ArrowLeft' && event.target === editor && !event.altKey && !event.ctrlKey && !event.metaKey && editor.selectionStart === 0 && editor.selectionEnd === 0) {
     event.preventDefault();
     revealNavigation();
@@ -3155,6 +3228,7 @@ async function sendProactive(text) {
 }
 function send() {
   if (modelSaving) return;
+  clearPrediction();
   const text = editor.value.trim();
   if (acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;

@@ -925,7 +925,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/chat/stop', '/conversation-fork', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
-                       '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
+                       '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main',
+                       '/conversation-prediction')
             handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
@@ -970,6 +971,20 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps(error_payload('upstream_unavailable', '定时任务操作暂时无法确认', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
+            if self.path == '/conversation-prediction':
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 65536:
+                        return self.send_error(413)
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        return self.send_error(400)
+                    result = call('/conversation-prediction', 'POST', payload)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '预测暂时无法确认'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/conversation-fork':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
