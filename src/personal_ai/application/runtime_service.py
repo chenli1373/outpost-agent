@@ -972,8 +972,8 @@ class RuntimeService:
         with self.runtime.store.session() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
                 return None
-            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.kind') AS kind,
-                json_extract(r.spec,'$.report_source') IS NOT NULL AS has_source, json_extract(r.spec,'$.text') AS report_topic,
+            return db.execute("""SELECT p.state, r.status, json_extract(r.spec,'$.job_mode') AS kind,
+                json_extract(r.spec,'$.job_mode')='report' AS has_source, json_extract(r.spec,'$.objective') AS report_topic,
                 json_extract(r.spec,'$.compact_search') AS compact_search,
                 min(json_extract(r.spec, '$.expires'),
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline

@@ -3416,7 +3416,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if 'schedule_weekday' in changes or 'schedule_weekdays' in changes:
                 values.pop('schedule_weekdays', None)
                 values.pop('schedule_weekday', None)
-            if 'report_source' in changes and changes['report_source'] != old.get('report_source'):
+            if 'report_source' in changes and changes['report_source'] != old.get('source'):
                 values.update(processor=None, wait_seconds=0)
             if 'schedule_mode' in changes:
                 values['daily_available'] = False
@@ -3554,8 +3554,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.network and (not request.tool_calls or selection.get('supports_tools') is False):
                     raise StateConflict('公开联网执行需要支持工具的模型和明确的工具额度')
             spec = request.model_dump(exclude=set(CalendarRule.model_fields) | {'confirmed', 'creation_key', 'model_alias'})
+            job_mode = ('reminder' if request.kind == 'reminder' else
+                        'report' if request.report_source else
+                        'action' if script else 'answer')
+            success_contract = ({'format': 'reminder'} if job_mode == 'reminder' else
+                                {'format': 'markdown_report', 'requires_sources': True,
+                                 'allow_partial': True, 'minimum_verified_items': 1}
+                                if job_mode == 'report' else
+                                {'format': 'artifact', 'non_empty': True}
+                                if job_mode == 'action' else
+                                {'format': 'text', 'non_empty': True})
             spec.update(rule, skill=binding, title=request.title.strip(), text=request.text.strip(),
-                        model=selection, expires=expiry)
+                        objective=request.text.strip(), job_mode=job_mode, source=request.report_source,
+                        success_contract=success_contract,
+                        delivery={'type': 'local_artifact'}, model=selection, expires=expiry)
             if not request.processor:
                 spec.pop('processor', None)
             elif not request.processor.script or not binding:
@@ -3570,7 +3582,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 spec['delivery_profile'] = profile
             if entry:
                 await asyncio.to_thread(bind_source, local.skills, entry, spec)
-            if (entry and old.get('report_source') == entry.key and old.get('source_revision') and
+            spec.pop('report_source', None)
+            if (entry and old.get('source') == entry.key and old.get('source_revision') and
                     old['source_revision'] != entry.revision):
                 raise StateConflict('资料来源版本已改变，请重新确认来源')
             if old.get('remote_owner') and old.get('wechat_generation') == request.wechat_generation:
@@ -6044,7 +6057,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             proposal['data'] = rule
             preview += f"\n{control['quote']} · 下次 {due:%Y-%m-%d %H:%M} 北京时间"
         if action == 'text':
-            if plan['spec'].get('skill') or plan['spec'].get('report_source') or plan['spec'].get('network'):
+            if plan['spec'].get('skill') or plan['spec'].get('source') or plan['spec'].get('network'):
                 raise StateConflict('修改这项任务需要重新核对能力和资料权限，请在电脑定时任务中编辑。')
             proposal['data'] = {'text':control['quote']}
             preview += '\n' + control['quote']

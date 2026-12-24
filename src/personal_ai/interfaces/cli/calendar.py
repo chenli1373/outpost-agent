@@ -111,7 +111,7 @@ def _show_plans(plans, display, *, recovery):
                 display(f"  Skill · {skill['alias']} · {skill['digest'][:12]} · " + ('断网脚本' if skill['script'] else '模型'))
             if parent := spec.get('after_plan'):
                 display(f'  等待同日计划 #{parent} 完成')
-            if source := spec.get('report_source'):
+            if source := spec.get('source'):
                 display('  本地报告 · ' + (SOURCES[source].label if source in SOURCES else '数据源已不可用'))
     if not recovery:
         display(HELP)
@@ -179,9 +179,9 @@ def show_calendar(call_api, request, *, display, confirm):
                     description, values = _time(due.timestamp()), {'start_at': due.isoformat(), 'schedule_mode':'once'}
         else:
             description, values = value, {'text': value}
-            if spec['kind'] == 'task' and value.strip() != spec['text']:
+            if spec.get('job_mode') != 'reminder' and value.strip() != spec['text']:
                 proposed = _report_options(value) or {}
-                source = spec.get('report_source')
+                source = spec.get('source')
                 if (proposed.get('report_source', source) != source or
                         ('limit' in proposed and proposed['limit'] != spec['limit'])):
                     display('新要求涉及不同的数据源或排名范围，请在定时任务设置中核对授权。原计划未修改。')
@@ -286,7 +286,7 @@ def show_calendar(call_api, request, *, display, confirm):
         display('请把 Skill 放在任务要求前，例如「每天上午九点帮我用 $brief 整理今日计划」。')
         return
     options = _report_options(text) if kind == 'task' and not script else None
-    provided = options and options['report_source'] == 'provided'
+    provided = options and options['source'] == 'provided'
     request_text = re.split('[：:]', text, 1)[0] if provided else text
     offline = re.search(r'不要联网|无需联网|禁止联网|不联网|仅本地|离线|搜索本地|搜索我的', request_text)
     if declared:
@@ -302,7 +302,7 @@ def show_calendar(call_api, request, *, display, confirm):
             display('报告栏目 · ' + '、'.join(v['title'] for v in declared['sections'].values()))
     if kind == 'task' and not extra.get('skill'):
         match = call_api(path + '/suggestions', method='POST',
-                         body={'text': request_text, 'source': (options or {}).get('report_source')})['choice']
+                         body={'text': request_text, 'source': (options or {}).get('source')})['choice']
         if match and match['source'] == 'provided' and not provided:
             display('请把要整理的内容一起告诉我。')
             return
@@ -319,10 +319,10 @@ def show_calendar(call_api, request, *, display, confirm):
             if match['source'] and not options:
                 extra['source_auto'] = True
                 options = {'report_source': match['source']}
-    if extra.get('skill') and options and not SOURCES[options['report_source']].custom_skill:
+    if extra.get('skill') and options and not SOURCES[options['source']].custom_skill:
         display('此数据源已有独立处理流程，请单独创建计划。')
         return
-    if options and SOURCES[options['report_source']].collector:
+    if options and SOURCES[options['source']].collector:
         if not extra.get('skill'):
             display('本机没有匹配的采集技能。请先安装，再用刚才的话创建计划。没有启动采集。')
             return
@@ -349,7 +349,7 @@ def show_calendar(call_api, request, *, display, confirm):
             display('请先设置可用模型。')
             return
     expires = due + timedelta(days=90 if repeated else 30 if repeat else 1)
-    network = bool(options and SOURCES[options['report_source']].network)
+    network = bool(options and SOURCES[options['source']].network)
     window = 86400 if options or daily else 3600
     model_calls = 8 if network else 2
     tool_calls = 8 if network else 0

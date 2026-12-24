@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .conversation_hardening import ExecutionAdmission
+from .scheduled_job import JobManifest, evaluate_answer, prepare_agent_prompt
 DEFAULT_TIMEZONE = 'Asia/Shanghai'
 SHANGHAI = ZoneInfo(DEFAULT_TIMEZONE)
 
@@ -142,6 +143,10 @@ class CalendarTasks:
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
 
     @staticmethod
+    def _job(spec):
+        return JobManifest.from_spec(spec)
+
+    @staticmethod
     def _plan(row):
         return {'id': row['id'], 'due': row['due'], 'state': row['state'], 'spec': json.loads(row['spec']),
                 'revision': sha256(row['spec'].encode()).hexdigest()}
@@ -156,6 +161,12 @@ class CalendarTasks:
         return self._plan(row)
 
     def create(self, spec, due, creation_key, *, digest=None):
+        # A plan always carries one immutable Job Manifest. Scheduler fields and
+        # execution fields are no longer inferred in the polling loop.
+        manifest = self._job(spec)
+        spec = dict(spec)
+        spec.update(job_mode=manifest.mode, objective=manifest.objective,
+                    success_contract=manifest.success, delivery=manifest.delivery)
         payload = json.dumps(spec, ensure_ascii=False, sort_keys=True)
         digest = digest or sha256(f'{due}\n{payload}'.encode()).hexdigest()
         with self.store.session() as db:
@@ -531,7 +542,7 @@ class CalendarTasks:
             return None
         with self.store.session() as db:
             return db.execute("""SELECT json_extract(spec,'$.sampling') FROM calendar_plans p WHERE state='active'
-                AND json_extract(spec,'$.report_source')=? AND json_extract(spec,'$.expires')>?
+                AND json_extract(spec,'$.source')=? AND json_extract(spec,'$.expires')>?
                 AND coalesce(json_extract(spec,'$.source_revision'),1)=?
                 AND coalesce(json_extract(spec,'$.network'),0)=?
                 AND (?=0 OR json_extract(spec,'$.sampling') IS NOT NULL)
@@ -667,9 +678,16 @@ class CalendarTasks:
             self._poll_sources(now)
         for row in self._enqueue(now):
             spec = json.loads(row['spec'])
+            try:
+                manifest = self._job(spec)
+            except ValueError:
+                with self.store.session() as db:
+                    self._finish(db, row, 'failed', 'invalid_job_manifest', finished=now,
+                                 failure_category='contract_invalid')
+                continue
             if row['next_retry_at'] and now < row['next_retry_at']:
                 continue
-            key = spec.get('report_source')
+            key = manifest.source
             source = self.sources.get(key)
             entry = self.catalog.get(key)
             if key and (not entry or source is None or spec.get('source_revision', 1) != entry.revision or
@@ -713,16 +731,22 @@ class CalendarTasks:
                 if ok:
                     self._stage(row, 'verifying')
                 files = results = None
+                result_status = None
                 if source or ok:
                     session = runtime.runtime.latest_session(row['task_id'])
                     reply = runtime.runtime.last_reply(session['id']) if ok else ''
                     try:
                         self._stage(row, 'rendering')
                         pages = self._read_sources(session['id'])
-                        if not source:
+                        if not source or manifest.mode in {'answer', 'action'}:
                             target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
-                            reply, partial = _checked_content(spec, reply)
-                            files = self._save_report(target, reply, spec['title'])
+                            result_status, reply = evaluate_answer(manifest, reply)
+                            if result_status != 'completed':
+                                status, reason = result_status, 'empty_result'
+                                partial = False
+                            else:
+                                files = self._save_report(target, reply, spec['title'])
+                                partial = False
                         else:
                             files, partial, results = self._task_report(row, spec, reply, pages)
                     except (ValueError, TypeError, KeyError, RecursionError):
@@ -730,10 +754,13 @@ class CalendarTasks:
                     except OSError:
                         status, reason = 'failed', 'report_save_failed'
                     else:
-                        report_status = None
-                        if results:
-                            report_status = results.get('report', (None,))[0]
-                        status = report_status if isinstance(report_status, str) else ('partial' if partial else 'completed')
+                        report_status = results.get('report', (None,))[0] if results else None
+                        if isinstance(report_status, str):
+                            status = report_status
+                        elif isinstance(result_status, str):
+                            status = result_status
+                        else:
+                            status = 'partial' if partial else 'completed'
                 if files:
                     self._stage(row, 'delivering', output_digest=self._digest(files))
                 with self.store.session() as db:
@@ -798,7 +825,7 @@ class CalendarTasks:
                 if row['plan_id'] not in self.jobs:
                     self._start_job(row['plan_id'], self._script(row, spec, now, notify))
                 continue
-            if spec['kind'] == 'reminder':
+            if manifest.mode == 'reminder':
                 with self.store.session() as db:
                     saved = self._finish(db, row, 'reminded', 'delayed' if now - row['due'] >= 60 else None,
                                          delivery='local', started=now, finished=now)
@@ -863,7 +890,9 @@ class CalendarTasks:
                             self._notify(row, notify, spec['title'] + '数据状态已记录')
                     continue
             budget = self.store.automatic_usage()
-            if budget['limit'] is None or budget['used'] >= budget['limit']:
+            # None means no daily automatic limit, not zero capacity. A missing
+            # limit must allow execution; only an explicit exhausted limit waits.
+            if budget['limit'] is not None and budget['used'] >= budget['limit']:
                 if row['reason'] != 'waiting_for_budget':
                     with self.store.session() as db:
                         db.execute("UPDATE calendar_runs SET reason='waiting_for_budget' "
@@ -880,8 +909,9 @@ class CalendarTasks:
                 continue
             try:
                 self._stage(row, 'generating')
-                prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
-                                                 spec.get('inputs'))
+                base_prompt = await asyncio.to_thread(model_request, self.skills, spec, source, entry,
+                                                      spec.get('inputs'))
+                prompt = prepare_agent_prompt(manifest, base_prompt)
             except (StateConflict, ValueError, OSError, KeyError):
                 with self.store.session() as db:
                     self._finish(db, row, 'failed', 'skill_unavailable', finished=now)
@@ -987,7 +1017,7 @@ class CalendarTasks:
         return artifact
 
     def _task_report(self, row, spec, reply, pages):
-        entry = self.catalog[spec['report_source']]
+        entry = self.catalog[spec['source']]
         source = self.sources[entry.key]
         execution = entry.execution(spec)
         status, content = render_result(source, execution, spec, reply, pages, self._ai_module)

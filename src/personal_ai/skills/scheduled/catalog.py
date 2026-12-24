@@ -15,9 +15,9 @@ def report_options(text, number_pattern, parse_number):
         if offline and (source.network or source.collector):
             continue
         if (options := source.match(text, number_pattern, parse_number)) is not None:
-            return options | {'report_source': source.key}
+            return options | {'source': source.key}
     return None
 
 
 def preview_options(text, options, *, custom):
-    return SOURCES[options['report_source']].preview(text, options, custom=custom)
+    return SOURCES[options['source']].preview(text, options, custom=custom)
