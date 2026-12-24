@@ -743,15 +743,19 @@ class CalendarTasks:
                         with self.store.session() as db:
                             self._finish(db, row, 'failed', 'report_save_failed', started=now, finished=now)
                     else:
+                        report_status = results['report'][0]
+                        # Preserve the renderer's explicit state. A missing baseline,
+                        # collection failure and insufficient evidence are not the same
+                        # outcome and must remain distinguishable in calendar history.
                         with self.store.session() as db:
-                            saved = self._finish(db, row, 'partial', delivery='local', files=files,
+                            saved = self._finish(db, row, report_status, delivery='local', files=files,
                                                  started=now, finished=now, excerpt=results['report'][1])
                         if saved:
                             try:
-                                self._record_unified_delivery(row, files, status='partial')
+                                self._record_unified_delivery(row, files, status=report_status)
                             except (KeyError, OSError, sqlite3.Error, ValueError):
                                 pass
-                            self._notify(row, notify, spec['title'] + '数据不足')
+                            self._notify(row, notify, spec['title'] + '数据状态已记录')
                     continue
             budget = self.store.automatic_usage()
             if budget['limit'] is None or budget['used'] >= budget['limit']:
@@ -888,7 +892,16 @@ class CalendarTasks:
         title = execution.title or spec['title'].replace('\n', ' ')
         layout = execution.layout
         safe_title = re.sub(r'([\[\]<>`*_])', r'\\\1', title)
-        body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {entry.label}\n\n{content}\n'
+        labels = {
+            'partial': '部分完成',
+            'insufficient': '证据不足',
+            'waiting': '等待基线或后续数据',
+            'collection_failed': '采集失败',
+            'failed': '执行失败',
+            'empty': '无可交付内容',
+        }
+        status_note = f"\n\n状态：{labels[status]}" if status in labels else ''
+        body = f'# {safe_title}\n\n计划时间 {stamp}（北京时间） · {entry.label}{status_note}\n\n{content}\n'
         target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
         files = self._save_report(target, body, title, layout=layout)
         return files, status not in ('completed', 'empty'), {'report': (status, content)}
