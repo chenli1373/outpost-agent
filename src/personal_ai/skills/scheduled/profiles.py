@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from ..package import read_package
-from .contracts import Execution
+from .contracts import Execution, ReportState
 from .weekly_reader import weekly_reader
 from ...runtime.report_search import passages
 from ...runtime.web_evidence import _dates
@@ -29,11 +29,14 @@ def web_execution(spec):
 
 
 def render_sections(spec, inputs, data, pages, verify):
-    if data.get('status') != 'completed' or not isinstance(data.get('items'), list):
-        return 'insufficient', '本期没有取得能核对的资料。'
-    return article_sections(inputs, data['items'], pages, verify, spec['delivery_profile']['sections'],
+    items = data['items'] if isinstance(data.get('items'), list) else []
+    declared = data['status'] if isinstance(data.get('status'), str) else None
+    # A self-reported status may only downgrade the result: every returned item is still verified
+    # on its own so insufficient evidence keeps whatever already passed the check.
+    return article_sections(inputs, items, pages, verify, spec['delivery_profile']['sections'],
                             locate_date=True,
-                            curated=spec['delivery_profile'].get('selection') == 'curated')
+                            curated=spec['delivery_profile'].get('selection') == 'curated',
+                            declared=declared)
 
 
 report_title = r'(?!提醒|暂停|取消)[\w ]{1,36}(?:周报|日报|简报|报告)'
@@ -46,7 +49,7 @@ def weekly_request(body):
     return bool(re.search(r'周报|简报|动态|进展|整理|汇总|总结|报告|观察|看看|增长榜|排名|趋势', body, re.I))
 
 
-def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, curated=False):
+def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, curated=False, declared=None):
     first, end = inputs['first'], inputs['end']
     sections = [f'统计区间（北京时间）{first[:10]} 至 {end[:10]} 零点前，仅覆盖本次查到并核对的资料。']
     accepted = {key: [] for key in rules}
@@ -143,10 +146,15 @@ def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, 
         if status == 'completed':
             seen.add(url)
             evidence = item.get('evidence', [])
-            quotes = ' '.join(evidence) if isinstance(evidence, list) else evidence
+            if isinstance(evidence, list):
+                quotes = ' '.join(part for part in evidence if isinstance(part, str))
+            else:
+                quotes = evidence if isinstance(evidence, str) else ''
             if re.search(r'last revised', quotes, re.I):
                 body += '\n\n> 版本提示 · 请区分论文首发与修订，修订日期本身无法说明改动幅度。'
-            if (re.search(r'(?:成本|开销|耗时|代价).{0,20}(?:线性|指数|平方)(?:增长|增加|上升|下降)', item['markdown'])
+            markdown = item.get('markdown')
+            if (isinstance(markdown, str)
+                    and re.search(r'(?:成本|开销|耗时|代价).{0,20}(?:线性|指数|平方)(?:增长|增加|上升|下降)', markdown)
                     and not re.search(r'linear|exponential|quadratic|线性|指数|平方', quotes, re.I)):
                 body += '\n\n> 推断提示 · 上文对成本变化趋势的描述属于推断，所引资料未给出相应实测依据。'
             accepted[kind].append(body)
@@ -156,8 +164,27 @@ def article_sections(inputs, items, pages, verify, rules, *, locate_date=False, 
         title = rule['title']
         sections.append(f'## {title}')
         sections.extend(accepted[kind] or ['本次资料不足，无法确认符合要求的内容。'])
-    if len(seen) < len(items):
-        sections.append('已略去重复、超出数量上限或未通过原文核对的条目。')
-    complete = bool(seen) and (curated or len(seen) == len(items)) and all(
-        len(accepted[key]) >= rule.get('min', 0) for key, rule in rules.items())
-    return ('completed' if complete else 'insufficient'), '\n\n'.join(sections)
+    verified = len(seen)
+    omitted = sum(1 for item in items if isinstance(item, dict)) - verified
+    if omitted:
+        sections.append(f'已略去 {omitted} 条重复、超出数量上限或未通过原文核对的条目。')
+    shortfall = any(len(accepted[key]) < rule.get('min', 0) for key, rule in rules.items())
+    # 模型自报的状态只用于降级；即使自报未完成，已通过核对的条目仍逐条保留。
+    admitted = declared in ('partial', 'insufficient', 'failed', 'empty')
+    if not verified:
+        status = ReportState.INSUFFICIENT
+        sections.append('本期没有通过原文核对的条目，状态：证据不足，未交付完整报告。')
+    elif (curated or not omitted) and not shortfall and not admitted:
+        status = ReportState.COMPLETED
+    else:
+        status = ReportState.PARTIAL
+        reasons = []
+        if shortfall:
+            reasons.append('部分栏目未达到最低篇数要求')
+        if omitted and not curated:
+            reasons.append('有条目未通过原文核对或被略去')
+        if admitted:
+            reasons.append('模型自报取材不完整')
+        detail = '；'.join(reasons) or '未达到完整交付要求'
+        sections.append(f'本期仅部分完成（{detail}），仅保留通过原文核对的 {verified} 条结果。')
+    return status, '\n\n'.join(sections)

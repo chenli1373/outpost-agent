@@ -5,9 +5,35 @@ from typing import Callable, Protocol
 import re
 
 
+class ReportState:
+    """Explicit states for scheduled reports; only COMPLETED is a full, verified delivery."""
+    COMPLETED = 'completed'
+    PARTIAL = 'partial'
+    INSUFFICIENT = 'insufficient'
+    WAITING = 'waiting'
+    COLLECTION_FAILED = 'collection_failed'
+    FAILED = 'failed'
+    EMPTY = 'empty'
+
+
+REPORT_STATES = frozenset({ReportState.COMPLETED, ReportState.PARTIAL, ReportState.INSUFFICIENT,
+                           ReportState.WAITING, ReportState.COLLECTION_FAILED, ReportState.FAILED,
+                           ReportState.EMPTY})
+
+# Data sources name the kind of gap when preparing; unknown kinds stay insufficient evidence.
+GAPS = {'baseline': ReportState.WAITING, 'collection': ReportState.COLLECTION_FAILED}
+
+
+def gap_state(inputs):
+    """Return the explicit state for missing inputs, or None when inputs are usable."""
+    if not isinstance(inputs, dict) or 'missing' not in inputs:
+        return None
+    return GAPS.get(inputs.get('gap'), ReportState.INSUFFICIENT)
+
+
 class DataSource(Protocol):
     def prepare(self, spec: dict, due: float, now: float) -> dict | None:
-        """None waits, {'missing': reason} delivers a gap, other objects are inputs."""
+        """None waits, {'missing': reason, 'gap': 'baseline'|'collection'} delivers a gap."""
         ...
 
     def prompt(self, spec: dict, inputs: dict) -> str: ...

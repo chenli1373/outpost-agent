@@ -4,6 +4,7 @@ import json
 from ..skills.scheduled.declarations import declaration
 from ..persistence.database import StateConflict
 from ..skills.scheduled.catalog import SOURCES
+from ..skills.scheduled.contracts import REPORT_STATES, ReportState, gap_state
 from ..skills.scheduled.profiles import packaged_document
 
 
@@ -25,9 +26,11 @@ def bind_source(skills, entry, spec):
             spec['delivery_profile'] = profile
     if entry.collector:
         processor = spec.pop('processor', None)
-        if not processor or not spec.get('delivery_profile') or not processor.get('script'):
+        binding = spec.get('skill')
+        if (not isinstance(processor, dict) or not processor.get('script')
+                or not isinstance(binding, dict) or not spec.get('delivery_profile')):
             raise StateConflict('请先安装支持这项采集的个人技能，再确认采集权限。')
-        if any(processor.get(k) != spec['skill'][k] for k in ('alias', 'version', 'digest')):
+        if any(k not in binding or processor.get(k) != binding[k] for k in ('alias', 'version', 'digest')):
             raise StateConflict('处理脚本与所选技能版本不同，请重新确认。')
         skills.check(processor)
         spec.update(sampling=processor, transform=processor)
@@ -51,12 +54,14 @@ def model_request(skills, spec, source, entry, inputs):
 
 def render_result(source, execution, spec, reply, pages, verify):
     inputs = spec['inputs']
-    if 'missing' in inputs:
-        return 'insufficient', inputs['missing']
+    if state := gap_state(inputs):
+        missing = inputs.get('missing')
+        # Waiting for a baseline, collection failure and plain shortfalls stay distinguishable.
+        return state, missing if isinstance(missing, str) and missing.strip() else '本期数据未就绪，无法生成报告。'
     if execution.markdown:
         if not reply.strip():
-            return 'failed', '未收到有效的报告内容。'
-        return 'completed', reply.strip()
+            return ReportState.FAILED, '未收到有效的报告内容。'
+        return ReportState.COMPLETED, reply.strip()
     try:
         data = json.loads(reply.strip().removeprefix('```json').removesuffix('```').strip())
     except (ValueError, RecursionError):
@@ -66,6 +71,11 @@ def render_result(source, execution, spec, reply, pages, verify):
     if result is None:
         result = source.render(*args)
     status, content = result
-    if status not in ('completed', 'empty', 'insufficient', 'failed') or not isinstance(content, str) or not content.strip():
+    if not isinstance(status, str) or status not in REPORT_STATES or not isinstance(content, str):
         raise ValueError('无效的报告结果')
-    return result
+    if not content.strip():
+        # An empty report never counts as a normal completion; keep the explicit empty state.
+        if status == ReportState.EMPTY:
+            return status, '本期没有可交付的内容。'
+        return ReportState.FAILED, '未收到有效的报告内容。'
+    return status, content
