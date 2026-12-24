@@ -1717,6 +1717,13 @@
 [data-desktop="true"] .nav-history-content .project-row-title time { font-size: var(--sidebar-meta-size, 12px); }
 [data-desktop="true"] .nav-task-disclosure { margin-bottom: 0; }
 [data-desktop="true"] .nav-task-disclosure:not([open]) { color: var(--text); }
+/* Work tasks and proactive chat are different contexts. Keep the chat group
+   close enough to remain discoverable, but give it an unmistakable boundary. */
+[data-desktop="true"] .nav-chat-group {
+  margin-top: clamp(16px, 1.8vh, 24px);
+  padding-top: clamp(12px, 1.3vh, 18px);
+  border-top: 1px solid var(--workbench-divider);
+}
 [data-desktop="true"] .nav-chat-group .project-row { margin-top: 2px; }
 [data-desktop="true"] .nav-tools {
   flex: 0 0 auto;
@@ -1745,6 +1752,10 @@
 @media (max-height: 760px) {
   [data-desktop="true"] .nav-primary-group { margin-bottom: 8px; }
   [data-desktop="true"] .nav-primary-group + .nav-primary-group { padding-top: 6px; }
+  [data-desktop="true"] .nav-chat-group {
+    margin-top: 12px;
+    padding-top: 10px;
+  }
   [data-desktop="true"] .nav-history-content .session-history { max-height: 16vh; }
   [data-desktop="true"] .nav-tools { padding-top: 9px; }
 }
