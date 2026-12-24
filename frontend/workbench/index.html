@@ -464,9 +464,13 @@
   [data-desktop="true"] .environment-document-split .file-tree {
     align-content: start;
   }
+  [data-desktop="true"] .environment-document-split > .environment-pane:first-child .file-tree {
+    flex: 0 1 auto;
+    max-height: min(48vh, 520px);
+  }
   [data-desktop="true"] .schedule-artifacts-section {
     flex: 0 0 auto;
-    margin-top: clamp(24px, 6vh, 48px);
+    margin-top: clamp(72px, 12vh, 180px);
     padding-top: 14px;
     border-top: 1px solid var(--line);
   }
