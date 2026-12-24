@@ -113,6 +113,61 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return call(f'/runtime/schedules/{match.group(1)}')
         raise ValueError('invalid schedule path')
 
+    def schedule_artifacts():
+        # This is a read-only view assembled from the same Runtime schedule
+        # list and occurrence ledger used by the schedule screen.  The bridge
+        # does not scan the output directory or invent paths; occurrences()
+        # already validates each document against Runtime's configured output
+        # root before returning it.
+        plans = schedules('/schedules')
+        plan_rows = plans.get('schedules', plans) if isinstance(plans, dict) else plans
+        plan_by_id = {int(row['id']): row for row in (plan_rows or []) if row.get('id') is not None}
+        runs = []
+        before = cursor_id = None
+        for _ in range(50):
+            query = '/schedules/history?days=3650'
+            if before is not None:
+                query += f'&before={quote(str(before), safe="")}&cursor_id={cursor_id}'
+            page = schedules(query)
+            batch = page.get('runs', []) if isinstance(page, dict) else []
+            if not batch:
+                break
+            runs.extend(batch)
+            if not page.get('more') or len(runs) >= 1500:
+                break
+            last = batch[-1]
+            before, cursor_id = last.get('due'), last.get('plan_id')
+            if before is None or cursor_id is None:
+                break
+
+        grouped = {}
+        for run in runs:
+            documents = []
+            for kind, relative_path in (run.get('documents') or {}).items():
+                if not relative_path:
+                    continue
+                path = str(relative_path).replace('\\', '/').lstrip('/')
+                name = path.rsplit('/', 1)[-1]
+                documents.append({'path': path, 'name': name, 'kind': kind})
+            if not documents:
+                continue
+            plan_id = run.get('plan_id')
+            plan = plan_by_id.get(int(plan_id)) if plan_id is not None else None
+            if not plan:
+                continue
+            group = grouped.setdefault(int(plan_id), {'plan_id': int(plan_id),
+                'title': (plan.get('spec') or {}).get('title') or '未命名定时任务', 'runs': []})
+            group['runs'].append({
+                'run_id': f"{plan_id}:{run.get('due')}",
+                'due': run.get('due'),
+                'status': run.get('status'),
+                'documents': documents,
+            })
+        for group in grouped.values():
+            group['runs'].sort(key=lambda row: (row.get('due') or 0), reverse=True)
+            group['latest_at'] = group['runs'][0].get('due') if group['runs'] else None
+        return {'groups': sorted(grouped.values(), key=lambda row: (row.get('latest_at') or 0), reverse=True)}
+
     def console_data(section, body):
         if section == 'sandbox':
             return call('/runtime/sandbox')
@@ -806,9 +861,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(call(self.path)).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     self.reply(b'{}', status=502)
-            elif urlsplit(self.path).path in {'/schedules', '/schedules/options', '/schedules/history'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
+            elif urlsplit(self.path).path in {'/schedules', '/schedules/options', '/schedules/history', '/schedule-artifacts'} or re.fullmatch(r'/schedules/[1-9][0-9]*', urlsplit(self.path).path):
                 try:
-                    result = schedules(self.path)
+                    result = schedule_artifacts() if urlsplit(self.path).path == '/schedule-artifacts' else schedules(self.path)
                     payload = {'schedules': result} if self.path == '/schedules' and isinstance(result, list) else result
                     self.reply(json.dumps(payload, ensure_ascii=False).encode())
                 except HTTPError as error:

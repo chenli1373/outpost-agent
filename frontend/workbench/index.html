@@ -456,6 +456,80 @@
     .run-trace-copy strong, .run-trace-copy span, .run-trace-copy small { display:block; }
     .run-trace-copy strong { color:var(--text); font-weight:600; }
     .run-trace-copy small { color:var(--red); margin-top:2px; }
+
+  /* 工作目录与定时任务产物：连续的 outline view，不用空白撑开条目。 */
+  [data-desktop="true"] .environment-document-split > .environment-pane:first-child {
+    overflow: auto;
+  }
+  [data-desktop="true"] .environment-document-split .file-tree {
+    align-content: start;
+  }
+  [data-desktop="true"] .schedule-artifacts-section {
+    flex: 0 0 auto;
+    margin-top: clamp(24px, 6vh, 48px);
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  [data-desktop="true"] .schedule-artifacts-heading {
+    min-height: 30px;
+    margin-bottom: 4px;
+  }
+  [data-desktop="true"] .schedule-artifacts-heading .file-pane-title {
+    margin: 0;
+    font-size: var(--panel-title-size);
+  }
+  [data-desktop="true"] .schedule-artifacts-refresh {
+    margin-left: auto;
+  }
+  [data-desktop="true"] .schedule-artifacts-tree {
+    max-height: none;
+    overflow: visible;
+  }
+  [data-desktop="true"] .schedule-artifact-group,
+  [data-desktop="true"] .schedule-artifact-run {
+    margin: 0;
+    padding: 0;
+  }
+  [data-desktop="true"] .schedule-artifact-group > summary,
+  [data-desktop="true"] .schedule-artifact-run > summary {
+    display: flex;
+    align-items: center;
+    min-height: 32px;
+    gap: 7px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    color: var(--text);
+    cursor: pointer;
+    list-style: none;
+  }
+  [data-desktop="true"] .schedule-artifact-group > summary::-webkit-details-marker,
+  [data-desktop="true"] .schedule-artifact-run > summary::-webkit-details-marker { display: none; }
+  [data-desktop="true"] .schedule-artifact-group > summary::before,
+  [data-desktop="true"] .schedule-artifact-run > summary::before {
+    content: '▸';
+    width: 12px;
+    flex: 0 0 12px;
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+  }
+  [data-desktop="true"] .schedule-artifact-group[open] > summary::before,
+  [data-desktop="true"] .schedule-artifact-run[open] > summary::before { content: '▾'; }
+  [data-desktop="true"] .schedule-artifact-group > summary:hover,
+  [data-desktop="true"] .schedule-artifact-run > summary:hover { background: var(--surface-soft); }
+  [data-desktop="true"] .schedule-artifact-run { margin-left: 20px; }
+  [data-desktop="true"] .schedule-artifact-file { min-height: 32px; padding-block: 4px; padding-left: 40px; }
+  [data-desktop="true"] .schedule-artifacts-empty,
+  [data-desktop="true"] .schedule-artifacts-loading {
+    margin: 4px 8px 8px;
+    color: var(--muted);
+    font-size: var(--panel-meta-size);
+  }
+  [data-desktop="true"] .schedule-artifact-summary .file-tree-kind { flex: 0 0 14px; }
+  @media (prefers-reduced-motion: reduce) {
+    [data-desktop="true"] .schedule-artifact-group > summary,
+    [data-desktop="true"] .schedule-artifact-run > summary { transition: none; }
+  }
 </style>
 <style>
 .handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}

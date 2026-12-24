@@ -1678,6 +1678,12 @@ function renderWorkspaceEnvironment(parent) {
   directorySearch.placeholder = '搜索文件和文件夹';
   directorySearch.setAttribute('aria-label', '搜索工作目录');
   const tree = element(directoryPane, 'div', '', 'file-tree');
+  const scheduleSection = element(directoryPane, 'section', '', 'schedule-artifacts-section');
+  const scheduleHeading = element(scheduleSection, 'div', '', 'file-pane-heading schedule-artifacts-heading');
+  element(scheduleHeading, 'strong', '定时任务产物', 'file-pane-title');
+  const scheduleRefresh = button(scheduleHeading, '↻', () => loadScheduleArtifacts(scheduleSection, openPreview), 'icon-button workspace-action schedule-artifacts-refresh');
+  scheduleRefresh.setAttribute('aria-label', '刷新定时任务产物');
+  scheduleRefresh.title = '刷新定时任务产物';
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
   documentResizer.setAttribute('role', 'separator');
   documentResizer.setAttribute('aria-orientation', 'vertical');
@@ -1774,7 +1780,7 @@ function renderWorkspaceEnvironment(parent) {
   parent.openDocument = openPreview;
   mountPreview('');
   bindResizer(documentResizer, 'documents');
-  if (live) loadEnvironmentData(tree, previewHost, directorySearch, directoryToggle, directoryTitle, action => { toggleRootDirectory = action; }, openPreview);
+  if (live) loadEnvironmentData(tree, previewHost, directorySearch, directoryToggle, directoryTitle, action => { toggleRootDirectory = action; }, openPreview, scheduleSection);
   else {
     directoryTitle.textContent = '工作目录';
     tree.replaceChildren();
@@ -1977,7 +1983,7 @@ function preloadWorkspace() {
   }).catch(() => {});
 }
 
-async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, directoryTitle, setRootToggle, openPreview) {
+async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, directoryTitle, setRootToggle, openPreview, scheduleSection) {
   let contract = null;
   try { contract = await workspaceContract(); } catch (error) {
     tree.dataset.workspaceError = error.message || '工作区协议不可用。';
@@ -2038,6 +2044,7 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
     render();
   });
   render();
+  loadScheduleArtifacts(scheduleSection, openPreview);
   // 根节点默认展开，并在工作台初始化时预取真实内容。
   if (!model.loaded && !rootLoading) {
     rootLoading = true;
@@ -2054,6 +2061,75 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
       directoryToggle.title = rootExpanded ? '收起工作目录' : '展开工作目录';
       render();
     });
+  }
+}
+
+function scheduleArtifactTime(value) {
+  if (value == null || value === '') return '未知时间';
+  const date = new Date(Number(value) * 1000);
+  if (Number.isNaN(date.getTime())) return '未知时间';
+  const now = new Date();
+  const sameDay = date.toDateString() === now.toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const hhmm = date.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hour12:false});
+  if (sameDay) return `今天 ${hhmm}`;
+  if (date.toDateString() === yesterday.toDateString()) return `昨天 ${hhmm}`;
+  return `${date.toLocaleDateString([], {month:'numeric', day:'numeric'})} ${hhmm}`;
+}
+
+function renderScheduleArtifactTree(section, groups, openPreview) {
+  section.querySelector('.schedule-artifacts-tree')?.remove();
+  const tree = element(section, 'div', '', 'file-tree schedule-artifacts-tree');
+  if (!groups.length) {
+    element(tree, 'p', '暂无已生成的定时任务产物', 'schedule-artifacts-empty');
+    return;
+  }
+  const addDocument = (parent, document) => {
+    const row = button(parent, '', () => {
+      // Runtime returns paths relative to the configured output root. The
+      // workspace bridge exposes that root as the virtual `artifacts/` node.
+      openPreview(`artifacts/${document.path}`, document.name);
+    }, 'file-tree-entry schedule-artifact-file');
+    row.setAttribute('aria-label', `${document.name}，定时任务产物`);
+    element(row, 'span', '', 'file-tree-caret');
+    element(row, 'span', '', 'file-tree-kind file');
+    element(row, 'span', document.name, 'file-tree-name');
+    row.title = document.name;
+  };
+  for (const group of groups) {
+    const groupDetails = element(tree, 'details', '', 'schedule-artifact-group');
+    groupDetails.open = false;
+    const summary = element(groupDetails, 'summary', '', 'schedule-artifact-summary');
+    element(summary, 'span', '', 'file-tree-kind folder');
+    element(summary, 'strong', group.title, 'file-tree-name');
+    for (const run of group.runs || []) {
+      const runDetails = element(groupDetails, 'details', '', 'schedule-artifact-run');
+      runDetails.open = false;
+      const runSummary = element(runDetails, 'summary', '', 'schedule-artifact-summary');
+      element(runSummary, 'span', '', 'file-tree-kind folder');
+      element(runSummary, 'span', scheduleArtifactTime(run.due), 'file-tree-name');
+      for (const document of run.documents || []) addDocument(runDetails, document);
+    }
+  }
+}
+
+async function loadScheduleArtifacts(section, openPreview) {
+  if (!section) return;
+  section.querySelector('[data-error=\"true\"]')?.remove();
+  const current = section.querySelector('.schedule-artifacts-tree');
+  if (!current) element(section, 'p', '正在读取…', 'schedule-artifacts-loading');
+  try {
+    const response = await fetch('/schedule-artifacts', {headers:{'X-Preview':key}, cache:'no-store'});
+    if (!response.ok) throw Error('定时任务产物暂时无法读取');
+    const data = await response.json();
+    section.querySelector('.schedule-artifacts-loading')?.remove();
+    renderScheduleArtifactTree(section, Array.isArray(data.groups) ? data.groups : [], openPreview);
+  } catch (error) {
+    section.querySelector('.schedule-artifacts-loading')?.remove();
+    section.querySelector('.schedule-artifacts-tree')?.remove();
+    const empty = element(section, 'p', error.message || '定时任务产物暂时无法读取', 'schedule-artifacts-empty');
+    empty.dataset.error = 'true';
   }
 }
 
