@@ -1657,6 +1657,116 @@
   }
 }
 
+
+/* Conversation navigation hierarchy: the upper region is for conversations,
+   while low-frequency tools stay anchored as a separate lower region. */
+[data-desktop="true"] .sidebar nav {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+[data-desktop="true"] .nav-conversations {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+[data-desktop="true"] .nav-zone-label {
+  padding: 3px 10px 8px;
+  color: var(--subtle);
+  font-size: var(--sidebar-copy-size, 13px);
+  font-weight: 650;
+  letter-spacing: .01em;
+}
+[data-desktop="true"] .nav-conversations .nav-section {
+  margin-top: 5px;
+  padding-top: 7px;
+  border-top: 1px solid var(--workbench-divider);
+}
+[data-desktop="true"] .nav-conversations .nav-section:first-of-type {
+  margin-top: 0;
+}
+[data-desktop="true"] .nav-conversations .section-label {
+  padding: 2px 10px 5px;
+  font-size: var(--sidebar-copy-size, 13px);
+  font-weight: 650;
+}
+[data-desktop="true"] .nav-conversations .area-detail {
+  display: block;
+  margin-top: 2px;
+  color: var(--subtle);
+  font-size: var(--sidebar-meta-size, 12px);
+  font-weight: 400;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-desktop="true"] .nav-conversations .main-area-item,
+[data-desktop="true"] .nav-conversations .proactive-area-item {
+  padding-block: 8px;
+}
+[data-desktop="true"] .nav-history-disclosure {
+  margin-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--workbench-divider) 72%, transparent);
+}
+[data-desktop="true"] .nav-history-disclosure > summary {
+  min-height: 32px;
+  padding: 7px 10px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--sidebar-meta-size, 12px);
+  user-select: none;
+}
+[data-desktop="true"] .nav-history-disclosure > summary::-webkit-details-marker { display: none; }
+[data-desktop="true"] .nav-history-disclosure > summary::before {
+  content: '›';
+  display: inline-block;
+  width: 14px;
+  color: var(--subtle);
+  font-size: 16px;
+  line-height: 1;
+  transition: transform .16s ease;
+}
+[data-desktop="true"] .nav-history-disclosure[open] > summary::before { transform: rotate(90deg); }
+[data-desktop="true"] .nav-history-disclosure > summary:hover,
+[data-desktop="true"] .nav-history-disclosure > summary:focus-visible {
+  color: var(--text);
+  background: color-mix(in srgb, var(--workbench-selected) 62%, transparent);
+  border-radius: var(--workbench-radius-control);
+  outline: none;
+}
+[data-desktop="true"] .nav-history-content {
+  min-height: 0;
+  padding-bottom: 3px;
+}
+[data-desktop="true"] .nav-history-content .session-history {
+  max-height: min(25vh, 15rem);
+  margin-top: 0;
+}
+[data-desktop="true"] .nav-guidance {
+  margin: 4px 10px 7px;
+  color: var(--subtle);
+  font-size: var(--sidebar-meta-size, 12px);
+  line-height: 1.45;
+}
+[data-desktop="true"] .nav-tools {
+  flex: 0 0 auto;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--workbench-divider);
+}
+[data-desktop="true"] .nav-tools .section-label { padding-top: 0; }
+@media (max-height: 760px) {
+  [data-desktop="true"] .nav-history-content .session-history { max-height: 18vh; }
+  [data-desktop="true"] .nav-conversations .nav-section { margin-top: 3px; padding-top: 5px; }
+  [data-desktop="true"] .nav-conversations .area-item,
+  [data-desktop="true"] .nav-conversations .nav-create { min-height: 34px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-desktop="true"] .nav-history-disclosure > summary::before { transition: none; }
+}
+
 </style>
 </head>
 <body data-layout="c">

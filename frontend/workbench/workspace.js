@@ -163,7 +163,7 @@ function syncDesktopWindowState() {
 function updateDesktopChrome() {
   const context = $('#workspaceContext');
   const detail = $('#workspaceContextDetail');
-  context.textContent = area === 'work' ? '工作对话' : area === 'proactive' ? '主动聊天' : '总会话';
+  context.textContent = area === 'work' ? '工作任务' : area === 'proactive' ? '主动聊天' : '总会话';
   detail.textContent = area === 'work' ? navigationLabel('work_tasks') : area === 'proactive' ? '独立上下文' : '';
   if (!scheduleOverlay.hidden) {
     context.textContent = '定时任务';
@@ -631,7 +631,7 @@ function archivePage() {
   for (const session of archivedSessions.values()) {
     const card=element(panel,'section','','detail-card');
     element(card,'strong',session.title);
-    element(card,'small',session.proactive?'主动聊天 · 恢复后可查看历史':'工作对话');
+    element(card,'small',session.proactive?'主动聊天 · 恢复后可查看历史':'工作任务');
     button(card,'恢复',()=>sessionAction(session,'restore',session.proactive),'secondary');
   }
 }
@@ -711,42 +711,89 @@ function renderSessionGroups(parent, list, rowFactory) {
     entries.forEach(session => rowFactory(group, session));
   }
 }
+function historyDisclosure(parent, label, list, rowFactory) {
+  const disclosure = element(parent, 'details', '', 'nav-history-disclosure');
+  const summary = element(disclosure, 'summary', label);
+  summary.setAttribute('aria-label', label);
+  const content = element(disclosure, 'div', '', 'nav-history-content');
+  renderSessionGroups(content, list, rowFactory);
+  return disclosure;
+}
+function mainSessionRow(parent, session, action, active=false) {
+  const item = element(parent, 'div', '', 'project-row main-session-row');
+  item.classList.toggle('active', active);
+  item.setAttribute('aria-current', String(active));
+  item.tabIndex = 0;
+  item.setAttribute('role', 'button');
+  const label = session.title || '总会话';
+  const accessible = [label, '总会话 Session', sessionTime(session)].filter(Boolean).join('，');
+  item.setAttribute('aria-label', accessible);
+  const title = element(item, 'div', '', 'project-row-title');
+  element(title, 'strong', label);
+  element(title, 'time', sessionTime(session));
+  item.title = accessible;
+  item.onclick = event => { if (!event.target.closest('.session-actions-menu')) { closeSessionMenus(); action(); } };
+  item.onkeydown = event => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); action(); }
+  };
+  return item;
+}
 function navigate() {
   closeSessionMenus();
   document.querySelectorAll('.session-actions-menu').forEach(menu => menu.remove());
   const nav = $('nav');
   nav.replaceChildren();
-  sessionSearch(nav);
 
-  const work = navSection(nav, '工作对话', '当前目录');
-  const total = button(work, '', () => { setArea('daily'); }, 'area-item');
+  const conversations = element(nav, 'div', '', 'nav-conversations');
+  sessionSearch(conversations);
+  element(conversations, 'div', '对话', 'nav-zone-label');
+
+  const main = navSection(conversations, '总会话');
+  const total = button(main, '', () => setArea('daily'), 'area-item main-area-item');
   const totalActive = scheduleOverlay.hidden && area === 'daily';
   total.classList.toggle('active', totalActive);
   total.setAttribute('aria-current', String(totalActive));
   element(total, 'strong', '总会话');
-
-  const workSessions = live ? workThreads : sessions.filter(session => session.work);
-  renderSessionGroups(work, workSessions.filter(sessionMatches), (parent, session) => {
-    const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '新工作对话';
-    const active = scheduleOverlay.hidden && area === 'work' && session === current;
-    sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作 Session', sessionStatus(session, active));
+  element(total, 'span', dailySession?.title || '当前会话', 'area-detail');
+  const createMain = button(main, '＋ 新建总会话', () => createMainSession(), 'quiet-button nav-create');
+  createMain.disabled = busy || attachmentBusy > 0;
+  const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
+  historyDisclosure(main, '总会话历史', mainHistory, (parent, session) => {
+    mainSessionRow(parent, session, () => switchMainSession(session.id), false);
   });
-  const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
-  createWork.disabled = busy || attachmentBusy > 0;
 
-  const chat = navSection(nav, '主动聊天', '独立上下文');
-  const proactive = button(chat, '', () => setArea('proactive'), 'area-item');
+  const work = navSection(conversations, '工作任务');
+  const workSessions = live ? workThreads : sessions.filter(session => session.work);
+  const visibleWork = workSessions.filter(session => session !== hub || session.threadId || session.messages?.length || session.draft || session.task_id).filter(sessionMatches);
+  if (visibleWork.length) {
+    renderSessionGroups(work, visibleWork, (parent, session) => {
+      const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '工作任务';
+      const active = scheduleOverlay.hidden && area === 'work' && session === current;
+      sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作任务 Session', sessionStatus(session, active));
+    });
+  } else {
+    element(work, 'p', sessionQuery ? '没有匹配的工作任务' : '任务会从总会话中自动创建', 'nav-guidance');
+  }
+
+  const chat = navSection(conversations, '主动聊天');
+  const proactive = button(chat, '', () => setArea('proactive'), 'area-item proactive-area-item');
   const proactiveActive = scheduleOverlay.hidden && area === 'proactive' && !proactiveCurrent;
   proactive.classList.toggle('active', proactiveActive);
   proactive.setAttribute('aria-current', String(proactiveActive));
   element(proactive, 'strong', '主动聊天');
+  element(proactive, 'span', '独立上下文，不读取工作内容', 'area-detail');
   if (proactiveUnread) element(proactive, 'span', '新', 'badge');
-  renderSessionGroups(chat, proactiveSessions.filter(sessionMatches), (parent, session) => {
+  if (proactiveCurrent) {
+    const active = scheduleOverlay.hidden && area === 'proactive';
+    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => switchProactiveSession(proactiveCurrent.id), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
+  }
+  const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
+  createChat.disabled = busy;
+  const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
+  historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
     const active = scheduleOverlay.hidden && area === 'proactive' && session.id === proactiveCurrent?.id;
     sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), active, '独立聊天 Session', sessionStatus(session, active));
   });
-  const createChat = button(chat, '＋ 新建聊天', () => createProactiveChat(), 'quiet-button nav-create');
-  createChat.disabled = busy;
 
   const lowFrequency = navSection(nav, '其他功能');
   const tools = [
@@ -758,7 +805,7 @@ function navigate() {
   const toolIcons = {
     '工作总览':'M4 3.5h16a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM7 9l1.5 1.5L11 7.7M14 9h3M7 15h10',
     '微信连接':'M15 9c0-3.3-3-5.5-6.5-5.5S2 6 2 9c0 1.8.9 3.3 2.4 4.3L4 16l3-1.6 1.4.1M22 14.6c0-3-2.7-5.1-6-5.1s-6 2.1-6 5.1 2.7 5 6 5l1.9-.3 2.8 1.4-.5-2.6a4.6 4.6 0 0 0 1.8-3.5ZM14 14h.1m3.6 0h.1',
-    '定时任务':'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2',
+    '定时任务':'M21 12a9 9 0 1 1-18 0 9 9 0 1 1-18 0ZM12 7v5l3.5 2',
     '设置':'M3 7h4m5 0h9M3 17h9m5 0h4M12 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM17 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z'
   };
   for (const [name, detail, kind] of tools) {
@@ -791,33 +838,39 @@ function rememberVisibleSession() {
   if (area === 'proactive') proactiveCurrent = current;
   if (area === 'work') hub = current;
 }
-function createWorkSession() {
-  if (modelSaving || busy || attachmentBusy) return;
-  if (live) {
-    // Creating a work conversation is a local workspace action. Do not route
-    // through switchSession(null): that path intentionally keeps an already
-    // empty conversation focused, which made the new-session button appear to
-    // do nothing and left the old draft/messages on screen.
-    rememberVisibleSession();
-    const session = newThread();
-    hub = current = session;
-    area = 'work';
-    opened = '';
-    editor.value = '';
-    attachments = [];
-    $('#notice').textContent = '已新建工作对话，不会自动启动后台任务。';
+async function switchMainSession(sessionId) {
+  if (!live || modelSaving || busy || attachmentBusy || sessionId == null) return;
+  rememberVisibleSession();
+  if (area !== 'daily') {
+    area = 'daily';
+    current = dailySession;
+    editor.value = current?.draft || '';
+    attachments = current?.attachments || [];
     renderAttachments();
-    navigate();
-    render();
-    feed.scrollTop = 0;
-    editor.focus();
-    saveDesktop(true);
+  }
+  if (String(current?.id) === String(sessionId)) {
+    drawer(false); navigate(); render(); editor.focus();
     return;
   }
-  const session = {id:`work-${workThreads.length + sessions.length + 1}`, title:'新工作对话', work:true, messages:[]};
-  sessions.unshift(session);
-  setArea('work');
-  switchSession(session);
+  await sync(null, String(sessionId));
+  editor.focus();
+}
+async function createMainSession() {
+  if (!live || modelSaving || busy || attachmentBusy) return;
+  rememberVisibleSession();
+  if (area !== 'daily') {
+    area = 'daily';
+    current = dailySession;
+    editor.value = current?.draft || '';
+    attachments = current?.attachments || [];
+    renderAttachments();
+  }
+  await sync(null, 'new');
+  editor.value = '';
+  attachments = [];
+  renderAttachments();
+  $('#notice').textContent = '已新建总会话。工作任务请继续在总会话中下达。';
+  navigate(); render(); editor.focus();
 }
 async function loadProactiveSessions(selectId=null, activate=false) {
   if (!live || proactiveLoading) return;
@@ -871,12 +924,6 @@ async function createProactiveChat() {
   } catch { $('#notice').textContent = '新建聊天失败，请稍后重试。'; }
 }
 
-function nextSessionArea(session) {
-  if (session.work === true) return 'work';
-  if (session.work === false) return 'daily';
-  return area === 'work' && session !== sessions[0] ? 'work' : 'daily';
-}
-
 async function loadThreadHistory(session) {
   const {messages}=await desktopRequest(`/conversations/work/${session.threadId}`);
   if (!session.messages.length) session.messages=messages;
@@ -890,7 +937,7 @@ async function switchSession(session) {
     if (session?.needsHistory) {
       try {
         await loadThreadHistory(session);
-      } catch { $('#notice').textContent='无法读取工作对话，请重试。'; return; }
+      } catch { $('#notice').textContent='无法读取工作任务，请重试。'; return; }
       if (area!=='work' || busy) return;
     }
     Object.assign(hub,{draft:editor.value,scroll:feed.scrollTop,attachments});
@@ -898,7 +945,7 @@ async function switchSession(session) {
     hub = current = session || newThread();
     editor.value = hub.draft || '';
     attachments = hub.attachments || [];
-    $('#notice').textContent = desktop ? '可在左侧找回工作对话。' : '各段对话共用当前工作。对话只在本窗口保留。';
+    $('#notice').textContent = desktop ? '可在左侧找回工作任务。' : '各段对话共用当前工作。对话只在本窗口保留。';
     show('',false); renderAttachments(); render();
     feed.scrollTop = hub.scroll ?? feed.scrollHeight;
     editor.focus(); return;
