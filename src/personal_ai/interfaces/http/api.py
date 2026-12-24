@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
 from ...application.desktop_documents import Upload
+from ...application.model_connections import ModelConnectionInput, ModelConnectionStore
 from ...application.document_routing import classify_request
 from ...application.background_tasks import BackgroundSupervisor
 from ...adapters.pi.profiles import ModelProfile
@@ -2321,6 +2322,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     skill_library: SkillLibrary
     package_candidates: PackageCandidates
     package_comparisons: PackageComparisons
+    model_connections = ModelConnectionStore(state)
     skill_sets: dict[Path, SkillVersions]
     app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)],
                   docs_url=None, redoc_url=None, openapi_url=None)
@@ -5368,6 +5370,52 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                'available': reason is None, 'reason': reason})
         return {'current': current.get('alias'), 'name': current.get('model'), 'models': models,
                 'default': (default or {}).get('model'), 'level': level, 'session_id': number}
+
+    @app.get('/model-connections')
+    async def list_model_connections():
+        return {'connections': model_connections.list()}
+
+    @app.post('/model-connections')
+    async def create_model_connection(request: ModelConnectionInput):
+        try:
+            return model_connections.add(request)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.delete('/model-connections/{connection_id}')
+    async def delete_model_connection(connection_id: str):
+        try:
+            model_connections.remove(connection_id)
+        except KeyError as error:
+            raise HTTPException(404, '模型连接不存在') from error
+        return {'deleted': True, 'id': connection_id}
+
+    @app.post('/model-connections/{connection_id}/discover')
+    async def discover_model_connection(connection_id: str):
+        try:
+            return model_connections.discover(connection_id)
+        except KeyError as error:
+            raise HTTPException(404, '模型连接不存在') from error
+        except (DirectoryUnavailable, ValueError) as error:
+            raise HTTPException(502, str(error)) from error
+
+    @app.post('/model-connections/{connection_id}/models/{model_name}/probe')
+    async def probe_model_connection(connection_id: str, model_name: str):
+        try:
+            return model_connections.probe(connection_id, model_name)
+        except KeyError as error:
+            raise HTTPException(404, '模型连接不存在') from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @app.post('/model-connections/{connection_id}/models/{model_name}')
+    async def add_model_connection_model(connection_id: str, model_name: str):
+        try:
+            return model_connections.add_manual_model(connection_id, model_name)
+        except KeyError as error:
+            raise HTTPException(404, '模型连接不存在') from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @app.get('/conversation-models')
     async def available_chat_models():

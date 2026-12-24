@@ -2696,7 +2696,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
   } else if (live) {
-    if (name==='已归档') archivePage(); else if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
+    if (name==='已归档') archivePage(); else if (name==='交接记录') handoffPage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='模型连接') modelConnectionsPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -4878,6 +4878,41 @@ function consoleSettings(parent) {
     section.ontoggle=()=>{ if (section.open) consoleSection(host,key); };
   }
 }
+async function modelConnectionsPage() {
+  const intro = element(panel, 'p', '连接由你单独配置，不读取 CC Switch；模型目录只是候选，实际可用性需要单独检测。');
+  const actions = element(panel, 'div', '', 'button-row');
+  button(actions, '添加模型连接', async () => {
+    const name = prompt('连接名称，例如：我的中转站');
+    const base_url = name && prompt('API 地址（不要填写 API Key）');
+    const protocol = base_url && prompt('协议：openai-completions / openai-responses / anthropic-messages', 'openai-completions');
+    const api_key = protocol && prompt('API Key（只保存在本机私有状态中）');
+    if (!name || !base_url || !protocol || !api_key) return;
+    try { await desktopRequest('/model-connections', {name, base_url, protocol, api_key}); $('#notice').textContent='连接已保存；请点击发现模型。'; modelConnectionsPage(); }
+    catch (error) { $('#notice').textContent=error.message || '连接保存失败，请检查地址和协议。'; }
+  }, 'primary');
+  try {
+    const data = await desktopRequest('/model-connections');
+    if (!data.connections?.length) { stateCard(panel, '还没有模型连接', '可以添加任意兼容接口，也可以稍后手动填写模型 ID。'); return; }
+    for (const connection of data.connections) {
+      const card = element(panel, 'section', '', 'detail-card');
+      const title = element(card, 'div', '', 'title-line');
+      element(title, 'strong', connection.name);
+      element(title, 'small', connection.has_key ? '已配置凭据' : '缺少凭据');
+      element(card, 'p', `${connection.protocol} · ${connection.base_url}`);
+      const row = element(card, 'div', '', 'button-row');
+      button(row, '发现模型', async () => { try { await desktopRequest(`/model-connections/${connection.id}/discover`, {}); modelConnectionsPage(); } catch (error) { $('#notice').textContent=error.message || '模型目录读取失败；可以手动添加模型 ID。'; } }, 'secondary');
+      button(row, '手动添加模型', async () => { const model = prompt('填写远端模型 ID'); if (!model) return; try { await desktopRequest(`/model-connections/${connection.id}/models/${encodeURIComponent(model)}`, {}); modelConnectionsPage(); } catch (error) { $('#notice').textContent=error.message || '模型添加失败。'; } }, 'quiet-button');
+      button(row, '删除连接', async () => { if (!confirm(`删除“${connection.name}”？`)) return; try { await fetch(`/model-connections/${connection.id}`, {method:'DELETE',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin}}); modelConnectionsPage(); } catch { $('#notice').textContent='删除状态暂时无法确认。'; } }, 'quiet-button');
+      for (const modelItem of connection.models || []) {
+        const modelRow = element(card, 'div', '', 'result-row');
+        element(modelRow, 'strong', modelItem.id);
+        element(modelRow, 'small', `${modelItem.source === 'manual' ? '手动添加' : '目录发现'} · ${modelItem.status === 'available' ? '已验证可用' : modelItem.status === 'unavailable' ? `不可用${modelItem.status_reason ? ` · ${modelItem.status_reason}` : ''}` : '尚未验证'}`);
+        button(modelRow, '检测', async () => { try { await desktopRequest(`/model-connections/${connection.id}/models/${encodeURIComponent(modelItem.id)}/probe`, {}); modelConnectionsPage(); } catch (error) { $('#notice').textContent=error.message || '模型检测失败。'; } }, 'quiet-button');
+      }
+    }
+  } catch (error) { stateCard(panel, '暂时无法读取模型连接', error.message || '请稍后重试。', '重新读取', modelConnectionsPage, 'error'); }
+}
+
 async function settingsPage() {
   consoleSettings(panel);
   button(panel,'已归档会话',()=>show('已归档'),'secondary');
@@ -4897,6 +4932,7 @@ async function settingsPage() {
     element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
     const links = element(box, 'div', '', 'button-row');
     button(links, '微信连接', () => show('微信连接'), 'secondary');
+    button(links, '模型连接', () => show('模型连接'), 'secondary');
     button(links, '查看主动聊天', () => setArea('proactive'), 'quiet-button');
   } catch {
     box.replaceChildren();

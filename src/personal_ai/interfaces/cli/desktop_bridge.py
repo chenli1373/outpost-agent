@@ -763,7 +763,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
-            if re.fullmatch(r'/conversation-models(?:/(?:main|work|proactive)/[0-9]{1,18})?|/conversations/work(?:/[1-9][0-9]{0,17})?|/console/(?:sandbox|system|recovery|trace/[1-9][0-9]*|budget|skills|connections|quality)', self.path):
+            if re.fullmatch(r'/conversation-models(?:/(?:main|work|proactive)/[0-9]{1,18})?|/conversations/work(?:/[1-9][0-9]{0,17})?|/console/(?:sandbox|system|recovery|trace/[1-9][0-9]*|budget|skills|connections|quality)|/model-connections', self.path):
                 return self.console_request()
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-contract':
@@ -971,6 +971,27 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps(error_payload('upstream_unavailable', '定时任务操作暂时无法确认', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
+            model_connection_match = re.fullmatch(r'/model-connections(?:/([a-f0-9]{16})(?:/discover|/models/([^/]+)(?:/probe)?)?)?', self.path)
+            if model_connection_match:
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(size)) if size else {}
+                    if not isinstance(payload, dict): return self.send_error(400)
+                    connection_id, model_name = model_connection_match.groups()
+                    if self.path.endswith('/discover'):
+                        upstream = f'/model-connections/{connection_id}/discover'
+                    elif self.path.endswith('/probe'):
+                        upstream = f'/model-connections/{connection_id}/models/{model_name}/probe'
+                    elif connection_id and model_name:
+                        upstream = f'/model-connections/{connection_id}/models/{model_name}'
+                    else:
+                        upstream = '/model-connections'
+                    result = call(upstream, 'POST', payload)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode(), status=201 if upstream == '/model-connections' else 200)
+                except HTTPError as error:
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                    return self.reply(json.dumps({'error': '模型连接操作失败'}, ensure_ascii=False).encode(), status=502)
             if self.path == '/conversation-prediction':
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
@@ -1119,6 +1140,17 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return self._wechat_mutation('PUT')
 
         def do_DELETE(self):
+            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
+                return self.send_error(403)
+            match = re.fullmatch(r'/model-connections/([a-f0-9]{16})', self.path)
+            if match:
+                try:
+                    result = call(self.path, 'DELETE', None)
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(json.dumps({'error': '模型连接删除失败'}, ensure_ascii=False).encode(), status=502)
             return self._wechat_mutation('DELETE')
 
         def store_clipboard_file(self, raw):
