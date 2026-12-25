@@ -9,5 +9,8 @@
     "@earendil-works/pi-coding-agent": "0.99.2",
     "silk-wasm": "3.7.1",
     "node": "24.x"
+  },
+  "scripts": {
+    "test": "node --test .personal-ai-dev/tests/pi/*.test.mjs"
   }
 }
