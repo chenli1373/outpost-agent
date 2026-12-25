@@ -124,3 +124,28 @@ def remove_window_record(state, launcher_pid, window_pid):
             path.unlink()
     except (FileNotFoundError, OSError, ValueError, TypeError):
         pass
+
+
+def cleanup_previous_runtime(state, root):
+    """Stop a previous local runtime even when it was started without a desktop window."""
+    state = Path(state).resolve()
+    root = Path(root).resolve()
+    pids = []
+    for entry in Path('/proc').glob('[0-9]*'):
+        try:
+            pid = int(entry.name)
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        command = _cmdline(pid)
+        exact_state = str(state) in command
+        exact_root_launcher = (('dev_launcher.py' in command or 'product_launcher.py' in command)
+                               and str(root) in command and ' personal_ai ' not in command)
+        if exact_state and ('-m personal_ai' in command or 'product_launcher.py' in command or 'dev_launcher.py' in command):
+            pids.append(pid)
+        elif exact_root_launcher:
+            pids.append(pid)
+    for pid in sorted(set(pids), reverse=True):
+        _stop(pid, '旧 Outpost 运行时')
+    return bool(pids)

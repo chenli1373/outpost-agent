@@ -15,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
 from ...config import settings
-from .desktop_lifecycle import cleanup_previous_window, remove_window_record, write_window_record
+from .desktop_lifecycle import cleanup_previous_runtime, cleanup_previous_window, remove_window_record, write_window_record
 
 PORT = 8765
 
@@ -69,6 +69,7 @@ def main(root, argv=()):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cleanup_previous_runtime(state, source_root)
     identity = None
     if args.desktop:
         # Never reuse a hidden/old desktop instance. Only the exact product
