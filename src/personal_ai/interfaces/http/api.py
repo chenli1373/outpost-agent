@@ -3881,12 +3881,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if choice is not None:
                     choice.consume(db, route, selected)
 
+            pinned = bool(route.get('pinned'))
             input_ref = {}
             def bind_input(db, task_id, session_id, input_id):
                 if action in {'reference', 'fork'}:
                     validate_target(db)
                 if selected is None or action in {'reference', 'fork'}:
-                    runtime_service.runtime.set_work_display(task_id, 'pinned' if route.get('pinned') else 'auto', db=db)
+                    runtime_service.runtime.set_work_display(task_id, 'pinned' if pinned else 'auto', db=db)
                 proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
                 input_ref['id'] = input_id
 
@@ -3938,7 +3939,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
-                                               batch_item=batch_item, entry=entry)
+                                               batch_item=batch_item, pinned=pinned, entry=entry)
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result['status'], 'reused': False, 'queued': False, 'input_id': input_ref['id'],
                     'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
@@ -3978,7 +3979,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 decision.update(error_category=type(error).__name__, error=str(error)[:300])
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
-        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=False, entry='desktop'):
+        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=False,
+                                      pinned=False, entry='desktop'):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4151,7 +4153,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
-                submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source, batch_item=batch_item)
+                submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source,
+                                     batch_item=batch_item, pinned=pinned)
                 if work_source and require_task_model(work_source['task_id']) != selection:
                     raise StateConflict('来源任务和当前模型配置不同，请先核对资料共享范围。')
             if record_trial is not None:

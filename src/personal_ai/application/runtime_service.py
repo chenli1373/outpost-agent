@@ -177,7 +177,7 @@ class RuntimeService:
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
                      admission: ExecutionAdmission | None = None,
-                     watch_baseline=False, upload=None, delegated=False, work_source=None, batch_item=False):
+                     watch_baseline=False, upload=None, delegated=False, work_source=None, batch_item=False, pinned=False):
         self._validate_execution_admission(admission, operation='submit')
         if upload:
             upload.check(references, prompt)
@@ -266,6 +266,9 @@ class RuntimeService:
                 dispatch = (f'你正在执行 Outpost 已受理的任务 #{task_id}。用户原文中的派发、新建或后台运行要求已由总会话落实，'
                             '不是需要你再次执行的步骤。直接完成其中的业务要求；工具权限仅约束具体业务操作，'
                             '不要因缺少管理工具而否认已接单，也不要再次请求创建此任务。' if delegated else '')
+                if delegated and pinned:
+                    dispatch += ('受理时总会话已将本任务设为固定展示。只需完成业务内容，'
+                                 '不要再请求任务管理权限，也不要把固定展示解释为定时执行。')
                 if delegated and batch_item:
                     dispatch += ('本任务是批量委托中已拆分的一项。原文中的总数量和分工描述针对整批，'
                                  '只执行分给你的这一项，遵守共同要求。其余项已单独分派，不要追问或代做。')

@@ -570,8 +570,10 @@ class RuntimeStore:
             ORDER BY a.id""", (task_id, reply['session_id'], boundary[0], reply['artifact_id']))
         # 同一轮多次修改同一路径时，只能引用最后一次写入，不能退回中间稿。
         files = {r['path']: r for r in rows if not name or Path(r['path']).name == name}
-        if len(files) != 1:
-            raise StateConflict('该版没有匹配的文件，或存在多个候选。请核对版本和文件名。')
+        if not files:
+            raise StateConflict('该版没有匹配的文件，请核对版本和文件名。')
+        if len(files) > 1:
+            raise StateConflict('该版有多个匹配的文件，请明确指定唯一的文件名。')
         item = next(iter(files.values()))
         state = archive_states(db, [task_id]).get((task_id, item['id']))
         if item['status'] != 'ready' or not state or state[0] not in {'saved', 'separate'}:
@@ -597,7 +599,7 @@ class RuntimeStore:
                 WHERE t.id=? AND t.mode='interactive' AND t.status='completed' AND t.session_deleted_at IS NULL
                     AND t.session_archived=0 AND m.role='assistant' AND (? IS NULL OR a.version=?)
                 ORDER BY a.id DESC LIMIT 1""", (task_id, version, version)).fetchone()
-            if (not row or row['artifact_id'] > through_artifact or row['status'] != 'ready'
+            if (not row or row['artifact_id'] > through_artifact or row['status'] not in {'ready', 'accepted'}
                     or self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}):
                 raise StateConflict('来源成果不可用或已经变化，请核对任务与版本。')
             data = {'result': row['content']}
