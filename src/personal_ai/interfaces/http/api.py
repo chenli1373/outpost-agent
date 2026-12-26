@@ -1989,23 +1989,55 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('无法读取当前 Pi 模型的上下文窗口配置') from error
 
                 def format_work_receipt(snapshot, event):
+                    """Write a short, user-facing result receipt back to the originating main session.
+
+                    The task session keeps the complete trace and final response. The main session only
+                    needs the conclusion, a few concrete outcomes, artifact locations, and an actionable
+                    caveat when something was not completed.
+                    """
                     status = event.get('status') or snapshot.get('status')
-                    labels = {'completed': '已完成', 'failed': '未完成', 'cancelled': '已取消',
-                              'interrupted': '已中断', 'context_limit': '已暂停'}
-                    lines = [f"工作任务 #{snapshot['task_id']}：{labels.get(status, status or '已结束')}。"]
+                    labels = {
+                        'completed': ('✅', '已完成'),
+                        'succeeded': ('✅', '已完成'),
+                        'failed': ('❌', '未完成'),
+                        'cancelled': ('⏹️', '已取消'),
+                        'interrupted': ('⏸️', '已中断'),
+                        'context_limit': ('⚠️', '已暂停'),
+                    }
+                    icon, label = labels.get(status, ('ℹ️', '已结束'))
+                    goal = ' '.join(str(snapshot.get('goal') or '').split())
+                    if len(goal) > 72:
+                        goal = goal[:69].rstrip() + '…'
+                    title = f'{icon} {label}' + (f'：{goal}' if goal else '')
+                    lines = [title]
+
                     result = snapshot.get('result') or {}
-                    text = (result.get('text') or '').strip()
-                    if text:
-                        lines += ['', text]
+                    raw = ' '.join(str(result.get('text') or '').split())
+                    if raw:
+                        # Keep the receipt scannable. The task session remains the source for the full
+                        # response, so do not dump a long model answer into the main conversation.
+                        clipped = len(raw) > 900
+                        summary = raw[:897].rstrip() + '…' if clipped else raw
+                        lines += ['', '完成内容：', f'- {summary}']
+                        if clipped:
+                            lines.append('完整结果：请打开对应的任务会话查看')
+
                     files = [item for item in snapshot.get('files', ()) if item.get('path')]
                     if files:
                         lines += ['', '产物：']
-                        lines.extend(f"- {Path(item['path']).name}：{item['path']}" for item in files)
-                    elif status == 'completed':
-                        lines += ['', '本次没有单独文件产物，完整结果已显示在上面。']
-                    if status not in {'completed'}:
-                        reason = event.get('reason') or '执行未正常完成'
-                        lines += ['', f'原因：{reason}']
+                        for item in files[:5]:
+                            path = str(item['path'])
+                            lines.append(f'- {Path(path).name} · {path}')
+                        if len(files) > 5:
+                            lines.append(f'- 另有 {len(files) - 5} 个产物，请打开任务会话查看')
+                    elif status in {'completed', 'succeeded'} and not raw:
+                        lines += ['', '结果：任务已完成，但没有单独的文字或文件产物。']
+
+                    if status not in {'completed', 'succeeded'}:
+                        reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
+                        lines += ['', '需要注意：', f'- {reason}']
+                        if status in {'failed', 'interrupted', 'context_limit'}:
+                            lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
                     return '\n'.join(lines)
 
                 def deliver_work_receipt(event):
