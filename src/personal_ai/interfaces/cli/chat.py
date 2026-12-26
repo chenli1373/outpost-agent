@@ -5111,7 +5111,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                     if selected and 0 < selected <= len(options):
                                         row = options[selected-1]
                                         receipt = call_api('/runtime/work-progress/confirm', method='POST', body={
-                                            'task_id': row['id'], 'revision': row['updated_at'], 'action': plan['intent'],
+                                            'task_id': row['id'], 'revision': row.get('control_revision', row['updated_at']), 'action': plan['intent'],
                                             'prompt': plan['prompt'], 'message_id': reply['id'], 'confirmed': True})
                                         print(receipt['message'])
                                     continue

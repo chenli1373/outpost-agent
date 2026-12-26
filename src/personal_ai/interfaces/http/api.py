@@ -88,7 +88,7 @@ from ...application.work_dreams import consolidate
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, WorkChoice, WorkConfirmation, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
@@ -610,7 +610,7 @@ class WorkProgressAction(WorkProgressDialogue):
     message_id: int = Field(gt=0, strict=True)
     task_id: int = Field(strict=True, gt=0, le=2**63-1)
     revision: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus']
+    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse']
     confirmed: Literal[True]
 
 
@@ -2794,10 +2794,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         async def apply_work_action(request, plan):
             selected = next((row for row in plan['candidates'] if row['id'] == request.task_id), None)
-            if plan['intent'] != request.action or not selected or selected['updated_at'] != request.revision:
+            if plan['intent'] != request.action or not selected or selected.get('control_revision', selected['updated_at']) != request.revision:
                 raise StateConflict('工作已变化，请重新查看进度后再操作。')
             task_id = request.task_id
             runtime = runtime_service.runtime
+            if request.action in DISPLAY_POLICIES:
+                display = runtime.set_work_display(task_id, DISPLAY_POLICIES[request.action],
+                                                   expected_revision=request.revision)
+                label = WORK_PROGRESS_ACTIONS[request.action][0]
+                return dict(task_id=task_id, action=request.action, status=selected['status'], **display,
+                            message=f'任务 #{task_id} 已{label}，执行状态和历史结果不变。')
             if request.action == 'focus':
                 result = selected
             elif request.action == 'retry':

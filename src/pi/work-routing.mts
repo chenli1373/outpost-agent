@@ -47,7 +47,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
             workspace: workspaceSelector,
             fragment: { type: 'string', minLength: 1 },
             target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
-            operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
+            operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'pin', 'expand', 'collapse', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
           } },
         },
         target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。resume、reference、fork 只填本轮明确引用的 #编号或完整任务名，不填目录。' },
@@ -87,11 +87,11 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'manage_work',
     label: '查看或管理工作',
-    description: '用于已有工作的查询和执行控制。恢复暂停任务、按原要求继续运行用 operation=resume，不追加新输入。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
+    description: '用于已有工作的查询、展示和执行控制。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。恢复暂停任务、按原要求继续运行用 operation=resume，不追加新输入。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
     parameters: {
       type: 'object',
       properties: {
-        operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'handoff'] },
+        operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'pin', 'expand', 'collapse'] },
         workspace: workspaceSelector,
         target: { type: 'string', maxLength: 4096, description: '单个编号用 #数字，查询多个编号时留空，由系统核对原文中的全部编号。即使有指代词，只要给出了任务主题，也必须逐字摘录主题的连续片段。不要包含泛称、引号或动作。只有完全没有主题或编号时才按范围筛选。' },
         scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '全部、当前、上一个焦点或最近更新。没有明确指向时使用 all。' },

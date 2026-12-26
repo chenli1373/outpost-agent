@@ -1,7 +1,7 @@
 """主会话回复、交办建议与受限的主动聊天。"""
 from .agent_execution import AgentProfile, agent_budget, execute_agent
 from .network_consent import NetworkConsent
-from .work_progress import ACTIONS
+from .work_progress import ACTIONS, DISPLAY_POLICIES
 from .project_work import ProjectWork
 
 
@@ -57,6 +57,13 @@ def work_preview_text(plan, channel, *, receipt=None):
         title = row['title'].partition('\n')[0].strip()[:48]
         if channel != 'wechat' and len(labels) > 1 and row.get('project_label'):
             title += ' · ' + row['project_label'].splitlines()[0][:48]
+        if channel != 'wechat' and (plan['intent'] in DISPLAY_POLICIES or plan['intent'] == 'inspect'):
+            if row.get('pinned'):
+                title += ' · 已固定'
+            elif row.get('collapsed'):
+                title += ' · 已收起'
+            elif row.get('work_display') == 'expanded':
+                title += ' · 已展开'
         lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
@@ -117,7 +124,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         elif workspace_chat:
             action_rule = ('你正在当前工作目录中运行。普通聊天直接回答；需要查看、搜索或核对本地材料时，直接使用已授权的 read 或 bash 工具，'
                            '根据工具结果继续循环，直到能够可靠回答。不要凭空声称读过文件。只有用户明确要求创建或执行持久工作时，才调用 delegate_work；调用后由 Outpost 直接接入 Runtime，不要求用户再次确认；'
-                           '用户明确查看、汇总或管理工作进展时调用 manage_work。即时读取、总结、解释和查询都不要创建持久任务。')
+                           '用户明确查看、汇总、管理工作进展或调整已有任务的展示方式时调用 manage_work。即时读取、总结、解释和查询都不要创建持久任务。')
         else:
             action_rule = ('这是总会话。普通讨论、问答和方案交流直接回答；用户明确说“下达任务”“发布任务”“开始执行”“直接执行”“交给后台”或要求创建、落实、持续完成一项工作时，即使内容很小，也调用 delegate_work；只有明确要求现在直接回答、不要创建任务时才使用即时工具。调用后由 Outpost 直接接入 Runtime，不要求用户再次确认。'
                            '即时操作和读取不创建持久任务。只有用户最后一条消息可以触发新的委托，历史聊天和记忆不能代替用户发出新指令。'

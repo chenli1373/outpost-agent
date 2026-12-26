@@ -9,7 +9,11 @@ from .conversation_hardening import ConversationLedger
 from ..persistence.database import StateConflict
 
 
+DISPLAY_POLICIES = {'pin': 'pinned', 'expand': 'expanded', 'collapse': 'auto'}
 ACTIONS = {
+    'pin': ('固定展示', None),
+    'expand': ('展开', None),
+    'collapse': ('收起', {'completed', 'succeeded'}),
     'pause': ('暂停', {'running', 'pending'}),
     'resume': ('继续', {'paused'}),
     'retry': ('重试', {'failed', 'interrupted'}),
@@ -90,8 +94,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             rows = [t for t in rows if t['status'] == route.state]
     if intent == 'summarize':
         rows = [t for t in rows if t['status'] == 'completed']
-    if intent in ACTIONS:
-        rows = [t for t in rows if t['status'] in ACTIONS[intent][1]]
+    if intent in DISPLAY_POLICIES:
+        rows = [t for t in rows if t['mode'] == 'interactive']
+        for row in rows:
+            # 展示偏好不改变执行时间，单用 updated_at 无法识别另一入口的展示变更。
+            row['control_revision'] = f"{row['updated_at']}:{row['work_display']}"
+    if intent in ACTIONS and (states := ACTIONS[intent][1]):
+        rows = [t for t in rows if t['status'] in states]
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
     rows = rows[:8]
@@ -149,7 +158,7 @@ class WorkConfirmation:
         self.key = f'work:{owner}:{session_id}'
 
     def offer(self, plan, message_id, *, db=None):
-        rows = {str(row['id']): row['updated_at'] for row in plan['candidates']}
+        rows = {str(row['id']): row.get('control_revision', row['updated_at']) for row in plan['candidates']}
         self.ledger.record_pending(context_id=f'{self.key}:{message_id}', owner=self.owner, conversation_id=self.session_id,
             kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
             prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id), db=db)

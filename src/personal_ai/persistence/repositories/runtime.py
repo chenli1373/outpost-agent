@@ -4411,16 +4411,17 @@ class RuntimeStore:
         return {'work_display': policy, 'pinned': policy == 'pinned',
                 'collapsed': policy == 'auto' and status in {'completed', 'succeeded'}}
 
-    def set_work_display(self, task_id, policy, *, db=None):
+    def set_work_display(self, task_id, policy, *, db=None, expected_revision=None):
         """展示偏好属于 Task，不切换 Worker，不改执行版本、归档和审批。"""
         if policy not in {'auto', 'expanded', 'pinned'}:
             raise StateConflict('未知的工作展示方式。')
         with (self.store.session() if db is None else nullcontext(db)) as connection:
             row = connection.execute("""UPDATE runtime_tasks SET work_display=? WHERE id=?
                 AND mode='interactive' AND session_deleted_at IS NULL AND session_archived=0
-                RETURNING status""", (policy, task_id)).fetchone()
+                AND (? IS NULL OR updated_at || ':' || work_display=?)
+                RETURNING status""", (policy, task_id, expected_revision, expected_revision)).fetchone()
             if row is None:
-                raise StateConflict('工作不可用或已归档。')
+                raise StateConflict('工作已变化或不可用，请重新核对。')
             return self.work_display(policy, row['status'])
 
     def archive_interactive(self, task_id, session_id, archived):
