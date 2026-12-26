@@ -3859,12 +3859,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             directory = str(root)
             sessions = runtime_service.runtime.project_sessions(directory)
             latest = sessions[0] if sessions else None
-            trust = None
+            # 总会话已经明确指定当前项目；给本轮绑定目录的临时信任，
+            # 不写入持久信任，也不扩大到项目外。
+            trust = runtime_service.directory_identity(root)
             try:
                 if runtime_service.directory_trust(root).get('trusted'):
                     trust = 'saved'
             except (OSError, StateConflict):
-                trust = None
+                pass
             entry = 'wechat' if wechat_generation is not None else 'desktop'
             # 任务已经由总会话明确下达；项目规则只做当前版本核对，不再生成二次确认卡片。
             rules_revision = revision(root, project_work_prompt(root))
