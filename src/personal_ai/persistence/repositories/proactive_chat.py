@@ -806,7 +806,7 @@ class ProactiveChatRecords(WorkContext):
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
         db.execute('''INSERT INTO main_conversation_messages(id,role,source,content,created_at,session_id,image_count)
             VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
-        if not proactive_session:
+        if not proactive_session and source != 'work_notice':
             db.execute('INSERT INTO main_work_index VALUES (?,?)', (message_id, classify(role, content)))
         if local_chat and (number := work_items.focus(db, session_id)):
             db.execute('INSERT INTO main_work_members VALUES (?,?)', (message_id, number))
@@ -1388,6 +1388,19 @@ class ProactiveChatRecords(WorkContext):
                 args = (task_id, input_id, input_id)
             return [row['receipt'] for row in db.execute(query, args)]
 
+    def deliver_work_result(self, db, task_id, input_id, text, notice):
+        """原位更新每个派发槽位，同一输入在每个原会话只追加一次状态通知。"""
+        owners = set()
+        for receipt in self.work_receipt_messages(task_id, input_id=input_id, db=db):
+            if self.record_work_receipt(receipt, text, db=db, task_id=task_id, input_id=input_id):
+                owner = db.execute("""SELECT s.id FROM main_conversation_messages m
+                    JOIN main_conversation_sessions s ON s.id=m.session_id
+                    WHERE m.id=? AND s.archived=0""", (receipt,)).fetchone()
+                if owner:
+                    owners.add(owner['id'])
+        for owner in sorted(owners):
+            self._append_message(db, 'assistant', 'work_notice', notice, self.clock().isoformat(), session_id=owner)
+
     def record_work_receipt(self, message_id, text, *, db=None, task_id=None, input_id=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE main_conversation_messages SET source='work_receipt', content=?
@@ -1402,7 +1415,7 @@ class ProactiveChatRecords(WorkContext):
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None, session_id=None, proactive_session=False, display=False):
+    def messages(self, *, limit=None, session_id=None, proactive_session=False, display=False, include_notices=True):
         with self.store.session() as db:
             if proactive_session:
                 session_id = self._proactive_session(db) or 0
@@ -1414,6 +1427,8 @@ class ProactiveChatRecords(WorkContext):
                        if display else 'content')
             visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
+            if not include_notices:
+                visible += " AND source!='work_notice'"
             if limit is None:
                 return [dict(row) for row in db.execute(visible + ' ORDER BY id', (session_id,))]
             return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', (session_id, limit))]))

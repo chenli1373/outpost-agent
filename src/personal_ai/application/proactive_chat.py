@@ -94,7 +94,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        '请换一个切入点，避免原样复述或换词重复同一招呼。'
                        '接续历史时，只在资料给出时间依据的情况下使用「昨天」等具体时间表述，缺少依据时用「上次」。'
                        if source == 'proactive' else '请自然地回复用户最后一条消息。')
-        history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id)
+        history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id, include_notices=False)
         previous = history[-1] if history else None
         if proactive_session:
             proactive_meta = records.proactive_session()

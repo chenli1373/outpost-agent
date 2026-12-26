@@ -2609,10 +2609,11 @@ class RuntimeStore:
                              (session_id,)).fetchone()
         return row['id'] if row else None
 
-    def completion_snapshot(self, task_id, *, session_id, input_id, status):
+    def completion_snapshot(self, task_id, *, session_id, input_id, status, db=None):
         """回执只接受当前 Worker 本轮输入产生的结果，不借用上轮产物。"""
-        with self.store.session() as db:
-            db.execute('BEGIN')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
             worker = self._current_executor(db, task_id, session_id)
             if not worker or worker['task_status'] != status or worker['status'] != status or not input_id:
                 return None

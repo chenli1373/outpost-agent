@@ -2038,7 +2038,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
-                    return '\n'.join(lines)
+                    return '\n'.join(lines), f'任务 #{snapshot["task_id"]} {label}，原回执已更新。'
 
                 def deliver_work_receipt(event):
                     if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit'}:
@@ -2050,16 +2050,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         input_id = event.get('input_id')
                         if not input_id or not event.get('session_id'):
                             return
-                        message_ids = proactive.work_receipt_messages(task_id, input_id=input_id)
-                        if not message_ids:
-                            return
-                        snapshot = runtime_store.completion_snapshot(task_id, session_id=event['session_id'],
-                                                                    input_id=input_id, status=event['status'])
-                        if snapshot is None:
-                            return
-                        text = format_work_receipt(snapshot, event)
-                        for message_id in message_ids:
-                            proactive.record_work_receipt(message_id, text, task_id=task_id, input_id=input_id)
+                        with store.session() as db:
+                            db.execute('BEGIN IMMEDIATE')
+                            snapshot = runtime_store.completion_snapshot(task_id, session_id=event['session_id'],
+                                input_id=input_id, status=event['status'], db=db)
+                            if snapshot is None:
+                                return
+                            text, notice = format_work_receipt(snapshot, event)
+                            proactive.deliver_work_result(db, task_id, input_id, text, notice)
                     except Exception:
                         logger.exception('failed to deliver Runtime result to main conversation', extra={'task_id': task_id})
 
@@ -6568,7 +6566,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selected_runner = runner
         if selected_runner is None:
             raise StateConflict('尚未配置聊天模型')
-        history = proactive.messages(limit=24, session_id=owner, display=True)
+        history = proactive.messages(limit=24, session_id=owner, display=True, include_notices=False)
         context = []
         for item in history:
             role = '用户' if item.get('role') == 'user' else '助手'
