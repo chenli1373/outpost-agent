@@ -6253,7 +6253,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         label = {'time':'已更新时间','text':'已更新内容','run':'已提交运行','cancel':'已取消','resume':'已恢复','pause':'已暂停'}[action]
         return f'计划 #{number} {label}。'
 
-    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, conversation_hints=None):
+    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
@@ -6501,7 +6501,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             with trace_scope(trace):
                 result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
-                                                    session_id=session_id, conversation_hints=conversation_hints)
+                                                    session_id=session_id, request_id=request_id,
+                                                    conversation_hints=conversation_hints)
         except asyncio.CancelledError:
             trace_store.finish_operation(conversation_operation, status='cancelled', summary='普通会话被用户中断', error_category='user_interrupt')
             ledger.finish(envelope.request_id, status='cancelled', decision={
