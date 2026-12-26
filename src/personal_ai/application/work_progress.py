@@ -23,7 +23,7 @@ TERMINAL = {'completed', 'cancelled', 'succeeded'}
 def preview(text, tasks, runtime, *, suggestion, route=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
-    rows = [] if intent in {'create', 'approve', 'handoff'} else [dict(t) for t in tasks]
+    rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
     if route:
         target = route.target.strip()
         if target:
@@ -85,7 +85,6 @@ def preview(text, tasks, runtime, *, suggestion, route=None):
                         AND role='assistant' AND content<>'' ORDER BY id DESC LIMIT 1''', (row['session_id'],)).fetchone()
                     row['result_summary'] = answer[0] if answer else None
     messages = {'create': '确认后将按这段要求新建工作。', 'approve': '请核对具体操作和影响，再决定是否允许。',
-                'handoff': '请核对从主会话交来的要求。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
     if intent == 'inspect' and not count:
         messages[intent] = ('没有符合这次查询的工作。' if tasks else '目前还没有工作。直接告诉我想做什么，我会在这里跟进。')
@@ -97,7 +96,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None):
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
-                requires_confirmation=intent in ACTIONS or intent in ('create', 'approve', 'handoff'))
+                requires_confirmation=intent in ACTIONS or intent in ('create', 'approve'))
 
 
 class WorkConfirmation:

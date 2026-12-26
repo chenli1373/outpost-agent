@@ -959,7 +959,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
         return message
 
-    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None, new_draft=False, direct_work=False):
+    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -970,32 +970,18 @@ class ProactiveChatRecords(WorkContext):
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
-            if handoff is not None:
-                if direct_work:
-                    # 工作请求已经在总会话中明确下达。这里只记录用户可见的即时状态，
-                    # 不再创建交接草稿、不生成二次确认入口；Runtime 任务由入口层直接接管。
-                    text = '正在创建工作任务…'
-                else:
-                    owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
-                    request = db.execute("""SELECT id,content FROM main_conversation_messages WHERE session_id=?
-                        AND role='user' ORDER BY id DESC LIMIT 1""", (owner,)).fetchone()
-                    if not request:
-                        raise StateConflict('没有可核对的交办原文。')
-                    item = self.create_handoff(goal=request['content'], session_id=owner, db=db,
-                        context_refs=[f"main_message:{request['id']}"])
-                    handoff.update(item)
-                    text = (f"交办摘要 #{item['id']} 已保存，尚未执行。")
+            if work_request is not None:
+                # 工作请求已由入口层直接提交 Runtime，不生成用户交接草稿。
+                text = '正在创建工作任务…'
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
-            if handoff is not None and not direct_work:
-                db.execute('INSERT INTO main_handoff_replies(draft_id,reply_id) VALUES (?,?)', (item['id'], message_id))
             if recall is not None:
                 db.execute('''INSERT INTO main_conversation_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
                                            json.dumps(recall.get('diagnostics', {}))))
-            if source == 'reply' and not proactive_session and handoff is None:
+            if source == 'reply' and not proactive_session and work_request is None:
                 owner = session_id or self._current(db)
                 if draft_base:
                     versions = work_outputs.drafts(db, owner)

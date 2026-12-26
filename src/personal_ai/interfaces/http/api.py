@@ -579,29 +579,6 @@ class DreamChange(BaseModel):
     confirmation: str = Field(default='', max_length=64)
 
 
-class DailyHandoffCreate(BaseModel):
-    handoff_type: Literal['explicit_user_request', 'confirmed_candidate'] = 'explicit_user_request'
-    goal: str = Field(min_length=1, max_length=4000, pattern=r'\S')
-    confirmed_requirements: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
-    open_questions: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
-    context_refs: list[Annotated[str, Field(min_length=1, max_length=200, pattern=r'\S')]] = Field(default_factory=list, max_length=40)
-    excluded_content: list[Annotated[str, Field(min_length=1, max_length=2000, pattern=r'\S')]] = Field(default_factory=list, max_length=20)
-    session_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
-
-
-class DailyHandoffChange(BaseModel):
-    status: Literal['confirmed', 'declined']
-    revision: str | None = None
-
-
-class DailyHandoffEdit(DailyHandoffCreate):
-    revision: str = Field(min_length=1)
-    status: Literal['draft']
-
-
-class HandoffStart(BaseModel):
-    revision: str = Field(min_length=1)
-
 
 class InlineDraft(BaseModel):
     original: str = Field(min_length=1, max_length=2000)
@@ -636,10 +613,6 @@ class WorkProgressAction(WorkProgressDialogue):
     action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus']
     confirmed: Literal[True]
 
-
-class DailyHandoffLink(BaseModel):
-    revision: str | None = None
-    task_id: int = Field(gt=0, le=2**63 - 1)
 
 
 class ConversationWorkChange(BaseModel):
@@ -2653,7 +2626,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         title=item['project_label'], task_ids=[]))
                     group['task_ids'].append(item['id'])
             return dict(space='work', session_role='work_progress', tasks=items, projects=list(projects.values()),
-                        handoffs=proactive.handoffs(status='confirmed'))
+)
 
         @app.post('/runtime/work-progress/dialogue')
         async def work_progress_dialogue(request: WorkProgressDialogue):
@@ -2694,12 +2667,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if plan := response.get('work_preview'):
                 return dict(plan, routing='agent_loop', message_id=response['message_id'],
                             request_id=response['request_id'], decision_id=response['decision_id'], target=response['target'])
-            handoff = response.get('handoff')
-            if handoff:
+            work_request = response.get('work_request')
+            if work_request:
                 result = await asyncio.to_thread(work_progress_plan, request, 'create')
                 result['routing'] = 'agent_loop'
                 result['message_id'] = response.get('message_id')
-                result.update(handoff=handoff, request_id=response['request_id'],
+                result.update(work_request=work_request, request_id=response['request_id'],
                               decision_id=response['decision_id'], target=response['target'])
                 return result
             assistant = next((item['content'] for item in reversed(response.get('messages', ()))
@@ -2730,14 +2703,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
                                            suggestion=suggestion, route=route)
             if proactive is not None:
-                if result['intent'] == 'handoff':
-                    result['handoffs'] = proactive.handoffs(status='confirmed')[:8]
-                elif result['candidates']:
-                    links = proactive.handoffs(status='linked')
+                if result['candidates']:
                     for task in result['candidates']:
-                        task['sources'] = [dict(id=h['id'], session_id=h['source_session_id'], goal=h['goal'],
-                            excluded_content=h['excluded_content'], confirmed_requirements=h['confirmed_requirements'],
-                            open_questions=h['open_questions']) for h in links if h['target_task_id'] == task['id']]
+                        task['sources'] = []
             if result['candidates']:
                 pending = TaskDecisions(runtime_service).pending()
                 for task in result['candidates']:
@@ -2812,7 +2780,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_role': 'main_conversation',
                     'unread': False,
                     'unread_count': 0,
-                    'active_session_id': proactive.handoff_link()['owner'] if proactive is not None else None,
+                    'active_session_id': proactive.active_session_id() if proactive is not None else None,
                     'read_only': False,
                     'write_enabled': True,
                     'capabilities': ['conversation', 'work.route', 'web.read', 'runtime.status.read'],
@@ -3807,46 +3775,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return None
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
-
-        @app.post('/runtime/work-progress/{handoff_id}/start', status_code=202)
-        async def start_handoff(handoff_id: int, request: HandoffStart, inbox: Inbox):
-            return await start_confirmed_work(handoff_id, request.revision, inbox)
-
-        async def start_confirmed_work(handoff_id, revision, inbox, *, wechat=None):
-            if not managed_runtime:
-                raise StateConflict('当前服务无法创建工作任务。')
-            try:
-                item = proactive.handoff(handoff_id)
-            except KeyError as error:
-                raise HTTPException(404, '交接不存在') from error
-            if item['status'] != 'confirmed' or revision != item['updated_at']:
-                raise StateConflict('请先核对并确认最新交接摘要。')
-            prompt = item['goal']
-            if item['confirmed_requirements']:
-                prompt += '\n已确认要求：\n' + '\n'.join(item['confirmed_requirements'])
-            if item['open_questions']:
-                prompt += '\n以下问题未决定，涉及这些问题先询问，不自行执行：\n' + '\n'.join(item['open_questions'])
-
-            def link(db, task_id, session_id, message_id):
-                owner = item['source_session_id']
-                if wechat is not None:
-                    if not db.execute("""SELECT 1 FROM wechat_private_binding WHERE generation=? AND active=1
-                            AND main_session_id=? AND selection=?""", (wechat, owner, f'main:{owner}')).fetchone():
-                        raise StateConflict('微信共享会话已变化，未执行。')
-                    db.execute('INSERT INTO wechat_private_sessions VALUES (?,?,?)', (wechat, f'task:{task_id}', task_id))
-                elif proactive._current(db) != owner:
-                    raise StateConflict('总会话已切换，请回到原会话确认。')
-                runtime_service.runtime._event(db, task_id, session_id, 'work_progress_focus', {'action': 'handoff', 'source': handoff_id})
-                result = db.execute("""UPDATE main_conversation_handoff_records SET target_task_id=?, status='linked',updated_at=?
-                    WHERE id=? AND status='confirmed' AND updated_at=?""",
-                    (task_id, proactive.clock().isoformat(), handoff_id, revision))
-                if not result.rowcount:
-                    raise StateConflict('交接已处理或内容已变更，请刷新。')
-
-                proactive.link_receipt(db, handoff_id, owner, task_id, message_id)
-
-            return await submit_runtime_task(RuntimeTaskRequest(prompt=prompt, mode='background'), inbox,
-                                             record_trial=link, entry='wechat_text' if wechat else 'desktop')
 
         async def start_direct_work(prompt, route, *, wechat_generation=None, request_id=None):
             """将总会话任务路由到目录唯一的 Runtime 工作会话。
@@ -5506,7 +5434,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if space is not None:
             if number:
                 proactive.require_conversation(space, number)
-            elif space != 'main' or proactive.handoff_link()['owner']:
+            elif space != 'main' or proactive.active_session_id():
                 raise StateConflict('会话已变化，请重新打开')
         saved = proactive.session_model(number) if number else None
         level = proactive.session_thinking(number) if number else None
@@ -5678,7 +5606,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if model_catalog is not None:
             selection = daily_model_choice(model_alias, proactive_session=proactive_session, session_id=session_id)
             selected, _ = frozen_runner(selection)
-            owner = proactive.proactive_session()['id'] if proactive_session else session_id or proactive.handoff_link()['owner']
+            owner = proactive.proactive_session()['id'] if proactive_session else session_id or proactive.active_session_id()
             level = proactive.session_thinking(owner) if owner else None
             if level is not None and proactive.session_model(owner) == selection:
                 alias = selection['alias']
@@ -5910,47 +5838,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def main_conversation_tool_events(generation_id: int | None = Query(default=None, gt=0), limit: int = Query(default=100, ge=1, le=500)):
         return {'items': proactive.tool_events(generation_id, limit=limit)}
 
-    @app.get('/main-conversation/handoffs')
-    def daily_handoffs(session_id: int | None = Query(default=None, gt=0), status: str | None = None):
-        if session_id is not None:
-            proactive.require_main_session(session_id)
-        return {'items': proactive.handoffs(session_id=session_id, status=status)}
-
-    @app.post('/main-conversation/handoffs', status_code=201)
-    def create_daily_handoff(request: DailyHandoffCreate):
-        if request.session_id is not None:
-            proactive.require_main_session(request.session_id)
-        return proactive.create_handoff(**request.model_dump())
-
-    @app.get('/main-conversation/handoffs/{handoff_id}')
-    def get_daily_handoff(handoff_id: int):
-        try:
-            return proactive.handoff(handoff_id)
-        except KeyError as error:
-            raise HTTPException(404, '交接记录不存在') from error
-
-    @app.post('/main-conversation/handoffs/{handoff_id}', status_code=200)
-    def change_daily_handoff(handoff_id: int, request: DailyHandoffChange | DailyHandoffEdit):
-        try:
-            item = proactive.update_handoff(handoff_id, status=request.status, revision=request.revision,
-                changes=request.model_dump() if isinstance(request, DailyHandoffEdit) else None)
-        except KeyError as error:
-            raise HTTPException(404, '交接记录不存在') from error
-        return item
-
-    @app.post('/main-conversation/handoffs/{handoff_id}/link', status_code=200)
-    def link_daily_handoff(handoff_id: int, request: DailyHandoffLink):
-        try:
-            if runtime_service is None or runtime_service.runtime is None:
-                raise KeyError(request.task_id)
-            runtime_service.runtime.task(request.task_id)
-            current = proactive.handoff(handoff_id)
-            if current['status'] != 'confirmed':
-                raise StateConflict('请先确认交接摘要，再关联工作任务。')
-            return proactive.update_handoff(handoff_id, status='linked', target_task_id=request.task_id, revision=request.revision)
-        except KeyError as error:
-            raise HTTPException(404, '交接记录或任务不存在') from error
-
     @app.get('/main-conversation/work-patterns')
     def main_work_patterns(inbox: Inbox):
         return proactive.work_pattern_report(inbox=inbox)
@@ -5997,9 +5884,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         proactive.record_draft_path(message, target)
         return {'path': str(target)}
 
-    @app.get('/main-conversation/handoff-link')
-    async def main_handoff_link():
-        return {'handoff_link': proactive.handoff_link() if managed_runtime else None}
+    @app.get('/main-conversation/state')
+    async def main_conversation_state():
+        return {'owner': proactive.active_session_id() if managed_runtime else 0}
 
     @app.post('/main-conversation/work')
     async def main_work(request: ConversationWorkChange):
@@ -6190,23 +6077,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return await reply_wechat_chat(text, generation, session_id=session_id,
                                       answer_to=answer_to, request_id=request_id, images=images, shown_materials=shown_materials)
 
-    handoff_choice = re.compile(r'(确认交接|继续讨论|取消交接)\s*#?([1-9][0-9]{0,17})[。！]?')
-
-    def handoff_dialogue(text, session_id):
-        choice = handoff_choice.fullmatch(text.strip())
-        if choice:
-            status = 'confirmed' if choice[1] == '确认交接' else 'declined'
-            try:
-                item = proactive.handoff(int(choice[2]))
-                if item['source_session_id'] != session_id or item['status'] != 'draft':
-                    raise KeyError
-                if item['updated_at'] != item['created_at']:
-                    return {'text': '摘要已在其他地方修改，请在工作台核对后确认。'}
-                item = proactive.update_handoff(item['id'], status=status, revision=item['updated_at'])
-            except (KeyError, StateConflict):
-                return {'text': '这条交接不在当前聊天中或已处理，请核对编号。'}
-            return {'item': item, 'text': '已放入工作总览，尚未执行。' if status == 'confirmed' else '已暂缓，我们继续聊。'}
-
     async def reply_wechat_chat(text, generation, *, session_id=None, answer_to=None, request_id=None, images=(), shown_materials=None):
         try:
             request = MainConversationPrompt(prompt=text, answer_to=answer_to, request_id=request_id, entry='wechat',
@@ -6384,27 +6254,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 receipt = proactive.record_control_history(request.prompt, text, session_id=session_id)
                 return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=session_id),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
-            if (not is_proactive and not request.images
-                    and request.answer_to is None and handoff_choice.fullmatch(request.prompt.strip())):
-                owner = (proactive.proactive_session()['id'] if is_proactive else
-                         session_id or proactive.active_session_id())
-                if not owner:
-                    raise StateConflict('主动消息会话已变化。')
-                notice = handoff_dialogue(request.prompt, owner)
-                item = notice.get('item')
-                if item and item['status'] == 'confirmed' and wechat_generation and managed_runtime:
-                    validate_share()
-                    try:
-                        submitted = await start_confirmed_work(item['id'], item['updated_at'], select_inbox(), wechat=wechat_generation)
-                        notice['text'] = f"已交办任务 #{submitted['task_id']}，可随时询问进度。"
-                    except (StateConflict, HTTPException):
-                        notice['text'] = '交接已确认，未能核实启动结果。请在工作总览查看，不要重复交办。'
-                receipt = proactive.record_control_history(request.prompt, notice['text'],
-                    session_id=owner, proactive_session=is_proactive)
-                return {'message_id': receipt['reply_message_id'],
-                        'messages': proactive.messages(proactive_session=is_proactive, session_id=owner),
-                        'conversation_space': 'proactive' if is_proactive else 'main',
-                        'session_kind': 'proactive_message' if is_proactive else 'main_conversation'}
             if model_catalog is not None or request.model_alias is not None:
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
                 if not is_proactive and session_id is None and proactive.session_model() != choice:
@@ -6470,8 +6319,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if work_task.get('task_id'):
                         proactive.link_direct_work_receipt(message_id, work_task['task_id'],
                                                        work_task.get('input_id'), work_task.get('queue_id'))
-                    hints.pop('handoff', None)
-                    hints.pop('handoff_link', None)
                     if work_task.get('started') is False:
                         with store.session() as db:
                             db.execute("UPDATE main_conversation_messages SET content=? WHERE id=? AND source='reply'",
@@ -6529,8 +6376,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
                     'conversation_space': 'proactive' if is_proactive else 'main',
                     'session_kind': 'proactive_message' if is_proactive else 'main_conversation',
-                    **hints,
-                    **({'handoff_link': proactive.handoff_link(message_id)} if hints.get('handoff') and wechat_generation is None else {})}
+                    **hints}
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None,
@@ -6597,7 +6443,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                       decision={
                           'protocol_version': 'conversation-1.5',
                           'target': target.dump(),
-                          'handoff': result.get('handoff'),
                           'final_reply': next((row.get('content') for row in reversed(result.get('messages', ()))
                                                if row.get('role') == 'assistant'), None),
                           'user_correction': None,

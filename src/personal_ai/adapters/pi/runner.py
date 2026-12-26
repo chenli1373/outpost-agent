@@ -85,7 +85,7 @@ class WorkRoute(BaseModel):
     state: Literal['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
     operation: Literal['inspect', 'summarize', 'pause', 'resume', 'retry',
-                       'cancel', 'update', 'focus', 'approve', 'handoff'] | None = None
+                       'cancel', 'update', 'focus', 'approve'] | None = None
 
 
     @model_validator(mode='after')

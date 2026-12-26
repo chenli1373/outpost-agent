@@ -5275,24 +5275,12 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             print('已取消交办，原输入已保留。')
                             draft = submitted_draft
                             continue
-                    if handoff and permission_menu('确认交办这项工作？', ['暂不执行', '确认交办'],
-                            details=[str(bound).translate(_TERMINAL_CONTROLS), prompt.translate(_TERMINAL_CONTROLS)]) != 1:
-                        print('草稿已保留，尚未执行。')
-                        continue
                     references = confirm_references(prompt, continued_project if start_new else task,
                                                     model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths, allow_upload=not include_git)
                     if references is None:
                         draft = submitted_draft
                         continue
                     body = {'prompt': prompt} | references
-                    if handoff:
-                        confirmed = call_api(f"/main-conversation/handoffs/{handoff['id']}", method='POST',
-                            body={'status': 'confirmed', 'revision': handoff['updated_at']})
-                        body['handoff_link'] = dict(result['handoff_link'], draft_id=confirmed['id'], revision=confirmed['updated_at'])
-                    elif workspace_chat and task is None:
-                        link = call_api('/main-conversation/handoff-link').get('handoff_link')
-                        if link:
-                            body['handoff_link'] = link
                     if input_images:
                         body['images'] = [{'path': str(path)} for path in input_images]
                     if directory_trust:

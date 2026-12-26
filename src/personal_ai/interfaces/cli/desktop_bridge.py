@@ -79,7 +79,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             return json.load(response)
 
     def owner():
-        return call('/main-conversation/handoff-link')['handoff_link']['owner']
+        return call('/main-conversation/state')['owner']
 
     def memory_expiry(value):
         if value is None or value == '':
@@ -851,16 +851,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
-            elif self.path == '/main-conversation/handoffs':
-                try:
-                    self.reply(json.dumps(call('/main-conversation/handoffs')).encode())
-                except (OSError, HTTPError, KeyError, TypeError, ValueError):
-                    self.reply(b'{"items":[]}', status=502)
-            elif re.fullmatch(r'/main-conversation/handoffs(?:/[1-9][0-9]*)?', self.path):
-                try:
-                    self.reply(json.dumps(call(self.path)).encode())
-                except (OSError, HTTPError, KeyError, TypeError, ValueError):
-                    self.reply(b'{"items":[]}', status=502)
             elif self.path in ('/integrations/wechat', '/integrations/wechat/sessions', '/integrations/wechat/files') or re.fullmatch(r'/integrations/wechat/reports/[1-9][0-9]*', self.path):
                 try:
                     self.reply(json.dumps(call(self.path)).encode())
@@ -928,17 +918,16 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/chat/stop', '/conversation-fork', '/artifact-action',
-                       '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
+                       '/artifact-feedback', '/artifact-revise', '/workspace-action',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main',
                        '/conversation-prediction')
-            handoff_match = re.fullmatch(r'/main-conversation/handoffs/([1-9][0-9]*)(/link)?', self.path)
             wechat_match = re.fullmatch(r'/integrations/wechat/(?:files/([1-9][0-9]*)|sessions/([1-9][0-9]*)|reports/([1-9][0-9]*))', self.path)
             proactive_send_match = re.fullmatch(r'/proactive-session/([1-9][0-9]*)/send', self.path)
             start = re.fullmatch(r'/runtime/work-progress/[1-9][0-9]{0,18}/start', self.path)
             schedule_create = self.path in {'/schedules', '/schedules/preview', '/schedules/suggestions'}
             schedule_action = re.fullmatch(r'/schedules/([1-9][0-9]*)/(pause|resume|cancel|hide|run|retry)', urlsplit(self.path).path)
             console_action = re.fullmatch(r'/conversation-models/(?:main|work|proactive)/[0-9]{1,18}|/conversations/(?:work|(?:work|proactive)/[1-9][0-9]{0,17}/manage)|/main-conversation/sessions/[1-9][0-9]{0,17}/manage|/console/(?:budget|revoke|feedback|save/[1-9][0-9]*)', self.path)
-            if ((self.path not in allowed and not console_action and not handoff_match and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
+            if ((self.path not in allowed and not console_action and not start and not wechat_match and not proactive_send_match and not schedule_create and not schedule_action)
                     or self.headers.get('Host') != host
                     or self.headers.get('Origin') != 'http://' + host):
                 return self.send_error(403)
@@ -1074,21 +1063,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
                     return self.reply(json.dumps({'error':'微信操作暂时无法确认'}).encode(), status=502)
-            if self.path == '/main-conversation/handoffs' or handoff_match:
-                try:
-                    size = int(self.headers.get('Content-Length', '0'))
-                    if not 0 < size <= 65536:
-                        return self.send_error(413)
-                    payload = json.loads(self.rfile.read(size))
-                    if handoff_match:
-                        handoff_id, suffix = handoff_match.groups()
-                        path = f'/main-conversation/handoffs/{handoff_id}' + ('/link' if suffix else '')
-                    else:
-                        path = '/main-conversation/handoffs'
-                    result = call(path, 'POST', payload)
-                except (OSError, HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-                    return self.reply(b'{}', status=409)
-                return self.reply(json.dumps(result).encode(), status=200 if handoff_match else 201)
             if proactive_send_match or self.path in ('/proactive-create', '/memory/action', '/decision', '/settings/action', '/proactive-read',
                              '/proactive-send', '/artifact-action', '/artifact-feedback', '/artifact-revise'):
                 self.chat(None)

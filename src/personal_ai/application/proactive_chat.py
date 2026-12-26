@@ -322,7 +322,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         new_draft = bool(route and route.action == 'draft')
         if new_draft:
             route = None
-        handoff = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume'} else None
+        work_request = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume'} else None
         if route and route.action == 'client_control':
             if route.target not in controls:
                 raise StateConflict('当前入口未开放这项操作。')
@@ -355,20 +355,17 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 text = '\n'.join(lines)
             else:
                 text = '当前无法核对工作进度，未执行操作。'
-        direct_work = bool(delegation_routes is not None and handoff)
+        direct_work = bool(delegation_routes is not None and work_request)
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
-            handoff=handoff, new_draft=new_draft, direct_work=direct_work)
+            work_request=work_request, new_draft=new_draft, direct_work=direct_work)
         if network and network.proposal and not network.executed:
             network.offer(message_id)
         if network and network.receipt and previous:
             records.record_lookup(previous['id'], generation, network.receipt)
         if hints is not None and route:
-            if handoff:
-                if direct_work:
-                    hints['work_request'] = handoff
-                else:
-                    hints['handoff'] = handoff
+            if work_request:
+                hints['work_request'] = work_request
             else:
                 hints['delegation'] = route.model_dump(exclude_none=True)
     except asyncio.CancelledError:
