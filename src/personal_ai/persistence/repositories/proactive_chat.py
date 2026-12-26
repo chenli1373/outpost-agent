@@ -1342,20 +1342,26 @@ class ProactiveChatRecords(WorkContext):
         if connection is None:
             with self.store.session() as db:
                 return self.direct_work_candidates(receipt, connection=db)
-        rows = connection.execute("""SELECT DISTINCT t.id, t.status, p.directory, t.updated_at,
+        owner = connection.execute('SELECT session_id FROM main_conversation_messages WHERE id=?', (receipt,)).fetchone()
+        return self.session_work_candidates(owner[0], connection) if owner else []
+
+    @staticmethod
+    def session_work_candidates(owner, connection):
+        # 排队也会在同一事务绑定回执，但不一定更新任务时间或生成结果。
+        rows = connection.execute("""SELECT t.id, t.status, p.directory, t.updated_at,
+                    count(l.receipt) AS dispatch_revision,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
                     (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'
                      ORDER BY id DESC LIMIT 1) AS latest_version,
                     (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                      ORDER BY attempt DESC,id DESC LIMIT 1) AS worker_id
-                FROM main_conversation_messages origin
-                JOIN main_conversation_messages m ON m.session_id=origin.session_id
+                FROM main_conversation_messages m
                 JOIN main_work_tasks l ON l.receipt=m.id
                 JOIN runtime_tasks t ON t.id=l.task
                 JOIN runtime_project_sessions p ON p.task_id=t.id
-                WHERE origin.id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
-                    AND t.mode='interactive' ORDER BY t.id""", (receipt,))
+                WHERE m.session_id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
+                    AND t.mode='interactive' GROUP BY t.id ORDER BY t.id""", (owner,))
         return [dict(row) for row in rows]
 
     @staticmethod

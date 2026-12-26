@@ -3869,6 +3869,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 candidates = [row for row in original_tasks if live.get(row['id']) == row and
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
                 if selected is not None and selected not in candidates:
+                    current = live.get(selected['id'])
+                    if (action == 'resume' and choice is None and current is not None
+                            and current['directory'] == selected['directory']
+                            and current['dispatch_revision'] > selected['dispatch_revision']
+                            and (wechat_generation is None or clawbot.connector.is_shared(selected['id']))):
+                        number = selected['id']
+                        return {'started': False, 'choices': [current], 'message': (
+                            f'任务 #{number} 的要求已从第 {selected["dispatch_revision"]} 版更新到第 '
+                            f'{current["dispatch_revision"]} 版。本次修改已保留为草稿，未执行。'
+                            f'核对后如要追加，请回复「回执 #{receipt} 选择任务 #{number}」。')}
                     raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
                 if selected is None:
                     options = project.choice_candidates(route['fragment'], target, candidates)
@@ -6144,18 +6154,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def reply_main_chat(request: MainConversationPrompt, http_request: Request):
         current = asyncio.current_task()
         request_id = http_request.headers.get('X-Request-ID') or request.request_id
-        foreground_executions.register(scope='main-conversation', request_id=request_id,
+        scope = f'main-conversation:{request.entry}'
+        foreground_executions.register(scope=scope, request_id=request_id,
                                        task=current, entry=request.entry)
         try:
             return await reply_main_conversation(request, request_id=request_id)
         finally:
-            foreground_executions.unregister(scope='main-conversation', task=current)
+            foreground_executions.unregister(scope=scope, task=current)
 
     @app.post('/main-conversation/interrupt')
     async def interrupt_main_chat(request: dict | None = None):
         request_id = request.get('request_id') if isinstance(request, dict) else None
         try:
-            result = foreground_executions.interrupt(scope='main-conversation',
+            result = foreground_executions.interrupt(scope='main-conversation:desktop',
                                                      request_id=request_id, entry='desktop')
         except StateConflict as error:
             message = str(error)
@@ -6308,6 +6319,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_main_session(session_id)
             return binding
 
+        # 在等待会话执行锁之前冻结用户提交时的可见任务和派发版本。
+        if bound_owner is not None and request.draft_base is None and managed_runtime:
+            if wechat_generation is not None:
+                validate_share()
+            with store.session() as db:
+                db.execute('BEGIN')
+                artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
+                original_tasks = proactive.session_work_candidates(bound_owner, db)
+                snapshot = progress_snapshot(db)
+                visible_at_input = {row['id'] for row in snapshot[0]}
+                if wechat_generation is not None:
+                    visible_at_input &= clawbot.connector.shared_task_ids(db, wechat_generation)
+            if wechat_generation is not None:
+                original_tasks = [row for row in original_tasks if row['id'] in visible_at_input]
+
         async with foreground_reply():
             if bound_owner is not None and session_id is None and proactive.active_session_id() != bound_owner:
                 raise StateConflict('排队时总会话已切换，请在原会话重新发送。')
@@ -6421,17 +6447,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 hints.update(conversation_hints)
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
-                with store.session() as db:
-                    db.execute('BEGIN')
-                    artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
-                    original_tasks = proactive.direct_work_candidates(origin, connection=db)
-                    snapshot = progress_snapshot(db)
-                    visible_at_input = {row['id'] for row in snapshot[0]}
-                    if wechat_generation is not None:
-                        visible_at_input &= clawbot.connector.shared_task_ids(db, wechat_generation)
-                if wechat_generation is not None:
-                    validate_share()
-                    original_tasks = [row for row in original_tasks if row['id'] in visible_at_input]
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
