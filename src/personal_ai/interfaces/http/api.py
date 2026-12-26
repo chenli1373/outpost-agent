@@ -94,6 +94,7 @@ from ...persistence.repositories.proactive_chat import ProactiveChatRecords, Sta
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
+from ...application.execution_slots import ExecutionSlots
 from ...runtime import RuntimeService, RuntimeStore
 from ...persistence.repositories.session_inputs import SessionInputs
 from ...application.agent_execution import AgentExecutionService, agent_budget
@@ -1031,7 +1032,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     workflows = {path: Workflow(workflow_specs[name], Wiki(state / 'wiki', path))
                  for name, path in sources.items()}
     wake = asyncio.Event()
-    auxiliary = asyncio.Lock()
+    auxiliary = ExecutionSlots()
     main_reply_lock = asyncio.Lock()
     prediction_lock = asyncio.Lock()
     pending_replies = 0

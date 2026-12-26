@@ -164,6 +164,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 row['artifacts'] = [dict(a) for a in db.execute('''SELECT id,version,kind,created_at,status FROM runtime_artifacts
                     WHERE task_id=? AND kind IN ('runtime_response','runtime_file') ORDER BY id DESC LIMIT 3''', (row['id'],))]
                 row['archived_result'] = row['status'] == 'completed'
+                if row['status'] == 'running':
+                    row['execution_wait_reason'] = runtime.execution_wait_reason(row['id'], db=db)
                 row['task_scope'] = f"task:{row['id']}"
                 reason = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (row['id'],)).fetchone()
                 if reason and row['status'] in ATTENTION:

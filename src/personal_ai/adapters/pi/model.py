@@ -1295,6 +1295,9 @@ class PiModelAdapter:
                 replay_path = str(snapshot)
             except OSError:
                 return self._deny(call, 'replay_file_workspace_unavailable')
+        if self.dispatch_permission_blocker and (reason := self.dispatch_permission_blocker()):
+            self._tool_stop_reason = reason
+            return self._deny(call, reason)
         # Persist before the RPC reply: the worker can act as soon as it receives it.
         record_id = self._runtime.record_tool_call(
             self._task_id, self._session_id, call, model_call_id=self._model_call_id,

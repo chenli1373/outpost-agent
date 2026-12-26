@@ -119,7 +119,7 @@ class SessionInputs:
             return {'id': number, 'status': 'queued'}
 
     @staticmethod
-    def show_input_state(db, task_id, input_id, revision, *, paused=False, applied=True):
+    def show_input_state(db, task_id, input_id, revision, *, paused=False, applied=True, waiting=None, acquired=False):
         if not input_id:
             return
         if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
@@ -127,6 +127,10 @@ class SessionInputs:
         requirement = f'第 {revision} 版要求' if revision else '本轮要求'
         if paused:
             state = f'已暂停，{requirement}尚未完成。'
+        elif waiting:
+            state = f'{requirement}已排队，{waiting}。'
+        elif acquired and not applied:
+            state = f'已开始准备处理{requirement}。'
         elif applied:
             state = f'已采用{requirement}，正在处理。'
         else:

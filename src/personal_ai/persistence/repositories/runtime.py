@@ -4877,6 +4877,13 @@ class RuntimeStore:
                     **({'read_file_count': len(broker.read_files)} if broker.read_files is not None else {}),
                 })
 
+    def execution_wait_reason(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("""SELECT type,json_extract(detail,'$.reason') FROM runtime_events
+                WHERE task_id=? AND type IN ('execution_waiting','execution_acquired','task_scheduled','session_finished')
+                ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+            return row[1] if row and row[0] == 'execution_waiting' else None
+
     def event(self, task_id, session_id, event_type, detail):
         with self.store.session() as db:
             self._event(db, task_id, session_id, event_type, detail)
@@ -4963,16 +4970,32 @@ class RuntimeStore:
             expected = 'running' if status == 'paused' else 'paused'
             if not self._transition(db, task_id, session_id, status, now, expected=expected):
                 return False
-            current = db.execute("""SELECT json_extract(e.detail,'$.input_id') AS input_id,
-                        json_extract(e.detail,'$.task_revision') AS revision,t.applied_revision
-                    FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
-                    WHERE e.task_id=? AND e.session_id=? AND e.type='user_message'
-                    ORDER BY e.id DESC LIMIT 1""", (task_id, session_id)).fetchone()
-            if current:
-                self.inputs.show_input_state(db, task_id, current['input_id'], current['revision'],
-                    paused=status == 'paused', applied=bool(current['revision'] and current['revision'] == current['applied_revision']))
+            self._show_execution_state(db, task_id, session_id, paused=status == 'paused',
+                                       waiting=self.execution_wait_reason(task_id, db=db))
             self._event(db, task_id, session_id, event_type, {'status': status})
             return True
+
+    def execution_queue_state(self, task_id, session_id, reason=None):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = self._current_executor(db, task_id, session_id)
+            if not current or current['task_status'] not in {'running', 'paused'}:
+                return
+            self._event(db, task_id, session_id, 'execution_waiting' if reason else 'execution_acquired',
+                        {'reason': reason} if reason else {})
+            self._show_execution_state(db, task_id, session_id, paused=current['task_status'] == 'paused',
+                                       waiting=reason, acquired=not reason)
+
+    def _show_execution_state(self, db, task_id, session_id, *, paused, waiting, acquired=False):
+        current = db.execute("""SELECT json_extract(e.detail,'$.input_id') AS input_id,
+                    json_extract(e.detail,'$.task_revision') AS revision,t.applied_revision
+                FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
+                WHERE e.task_id=? AND e.session_id=? AND e.type='user_message'
+                ORDER BY e.id DESC LIMIT 1""", (task_id, session_id)).fetchone()
+        if current:
+            self.inputs.show_input_state(db, task_id, current['input_id'], current['revision'],
+                paused=paused, waiting=waiting, acquired=acquired,
+                applied=bool(current['revision'] and current['revision'] == current['applied_revision']))
 
     def mcp_identities(self, task_id):
         with self.store.session() as db:

@@ -70,6 +70,8 @@ def work_preview_text(plan, channel, *, receipt=None):
         elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
             title += ' · ' + '、'.join(row['needs_decision'])
         state = states.get(row['status'], '状态待核对')
+        if row.get('execution_wait_reason'):
+            state = '排队中 · ' + row['execution_wait_reason']
         if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
             state += ' · ' + reason
         if plan['intent'] == 'retry' and row.get('input_revision'):

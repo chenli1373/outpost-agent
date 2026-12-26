@@ -13,6 +13,7 @@ from typing import Callable
 from unicodedata import category
 
 from ..domain.work_versions import DRAFT_GUIDE
+from .execution_slots import ExecutionSlots, requires_exclusive_turn
 from .desktop_documents import DesktopDocuments
 from .project_work import ProjectWork
 from .conversation_hardening import ConversationLedger, ExecutionAdmission
@@ -118,7 +119,7 @@ class RuntimeService:
         self.max_tool_calls = max_tool_calls
         self.max_tool_proposals = max_tool_proposals
         self.max_context_chars = None
-        self._slots = execution_slots if execution_slots is not None else asyncio.Semaphore(max_concurrency)
+        self._slots = execution_slots if execution_slots is not None else ExecutionSlots(max_concurrency)
         self._notify_scheduler = notify_scheduler
         self._jobs: dict[int, asyncio.Task] = {}
         self._suspending = set()
@@ -923,6 +924,13 @@ class RuntimeService:
             return
 
     def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False, upload=None):
+        # 首次响应必须反映提交时的队列状态，无需等到 Worker 开始运行或有新通知。
+        initial_wait = None
+        self.runtime.event(task_id, session_id, 'task_scheduled', {})
+        if not paused and isinstance(self._slots, ExecutionSlots):
+            initial_wait = self._slots.wait_reason(bool(overwrite) or requires_exclusive_turn(permission))
+            if initial_wait:
+                self.runtime.execution_queue_state(task_id, session_id, initial_wait)
         if ordered_input:
             self._ordered_input_tasks.add(task_id)
         resume_event = asyncio.Event()
@@ -934,7 +942,8 @@ class RuntimeService:
         self._finished_progress.pop(task_id, None)
         if permission is not None:
             self._permissions[task_id] = permission
-        job = asyncio.create_task(self._run(task_id, session_id, overwrite=overwrite, upload=upload))
+        job = asyncio.create_task(self._run(task_id, session_id, overwrite=overwrite, upload=upload,
+                                            initial_wait=initial_wait))
         self._jobs[task_id] = job
         job.add_done_callback(lambda completed: self._remember(task_id, completed))
 
@@ -1107,8 +1116,7 @@ class RuntimeService:
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
                 (task_id,)).fetchone()
 
-    async def _run(self, task_id, session_id, *, overwrite=None, upload=None):
-        self.runtime.event(task_id, session_id, 'task_scheduled', {})
+    async def _run(self, task_id, session_id, *, overwrite=None, upload=None, initial_wait=None):
         input_detail = self.runtime.latest_input_detail(session_id)
         resume_event = self._resume_events[task_id]
         turn_slot_held = False
@@ -1173,12 +1181,34 @@ class RuntimeService:
             if self._notify_scheduler is not None:
                 self._notify_scheduler()
 
+        exclusive = bool(overwrite)
+
         async def acquire_slot():
+            nonlocal exclusive, initial_wait
+            queued, initial_wait = initial_wait, None
+
+            def waiting(reason):
+                nonlocal queued
+                if queued != reason:
+                    self.runtime.execution_queue_state(task_id, session_id, reason)
+                    queued = reason
+
             while True:
                 await resume_event.wait()
-                await self._slots.acquire()
-                if resume_event.is_set():
-                    return
+                exclusive = exclusive or requires_exclusive_turn(permission)
+                if isinstance(self._slots, ExecutionSlots):
+                    await self._slots.acquire(exclusive=exclusive, waiting=waiting)
+                else:
+                    await self._slots.acquire()
+                try:
+                    if queued:
+                        self.runtime.execution_queue_state(task_id, session_id)
+                        queued = None
+                    if resume_event.is_set() and (exclusive or not requires_exclusive_turn(permission)):
+                        return
+                except BaseException:
+                    release_slot()
+                    raise
                 release_slot()
 
         @asynccontextmanager
@@ -1261,6 +1291,7 @@ class RuntimeService:
                 requests = self.skill_management.requests(task_id)
                 installer = task['skill_scope'] == 'installed' and self.skill_management.is_installer(task['skill_version'])
                 if requests or installer:
+                    exclusive = True
                     from ..skills.management import MANAGEMENT_TOOL, PROPOSAL_TOOL
                     if policy is None:
                         raise StateConflict('Skill 管理需要受控工具 Runtime')
@@ -1299,7 +1330,12 @@ class RuntimeService:
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
             if isinstance(adapter, PiModelAdapter):
-                adapter.dispatch_permission_blocker = partial(self._dispatch_permission_blocker, task_id, permission)
+                def check_dispatch():
+                    if not exclusive and requires_exclusive_turn(permission):
+                        return 'execution_scope_changed'
+                    return self._dispatch_permission_blocker(task_id, permission)
+
+                adapter.dispatch_permission_blocker = check_dispatch
             if scheduled is not None and isinstance(adapter, PiModelAdapter):
                 adapter.reserve_scheduled_request = reserve_continuation
                 adapter.report_search = report_search
@@ -2842,6 +2878,8 @@ class RuntimeService:
 
     def status(self, task_id, *, after=None):
         task = self.runtime.task(task_id)
+        if task['status'] == 'running' and (reason := self.runtime.execution_wait_reason(task_id)):
+            task['execution_wait_reason'] = reason
         task['artifacts'] = self.runtime.artifacts(task_id)
         task['steps'] = self.runtime.task_steps(task_id)
         task['resume_plan'] = self.runtime.resume_plan(task_id)
