@@ -17,7 +17,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确要求开始、执行、落实或交办持久工作时调用。只表达交接意图，不执行工作。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，续办已有项目使用 resume。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替交接。即时读取、查询、解释和普通聊天直接用文字回答。',
+    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，续办已有项目使用 resume。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
     parameters: {
       type: 'object',
       properties: {

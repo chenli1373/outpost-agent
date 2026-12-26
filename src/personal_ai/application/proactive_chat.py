@@ -93,10 +93,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '如需查询公开网页，可使用受控的 web_search 或 web_fetch；除此之外不要调用工具，不创建任务，不执行工作。')
         elif workspace_chat:
             action_rule = ('你正在当前工作目录中运行。普通聊天直接回答；需要查看、搜索或核对本地材料时，直接使用已授权的 read 或 bash 工具，'
-                           '根据工具结果继续循环，直到能够可靠回答。不要凭空声称读过文件。只有用户明确要求创建或执行持久工作时，才调用 delegate_work；'
+                           '根据工具结果继续循环，直到能够可靠回答。不要凭空声称读过文件。只有用户明确要求创建或执行持久工作时，才调用 delegate_work；调用后由 Outpost 直接接入 Runtime，不要求用户再次确认；'
                            '用户明确查看、汇总或管理工作进展时调用 manage_work。即时读取、总结、解释和查询都不要创建持久任务。')
         else:
-            action_rule = ('这是总会话。普通讨论、问答和方案交流直接回答；只有用户明确要求创建、执行、落实或交办持久工作时，才调用 delegate_work。'
+            action_rule = ('这是总会话。普通讨论、问答和方案交流直接回答；用户明确说“下达任务”“发布任务”“开始执行”“直接执行”“交给后台”或要求创建、落实、持续完成一项工作时，即使内容很小，也调用 delegate_work；只有明确要求现在直接回答、不要创建任务时才使用即时工具。调用后由 Outpost 直接接入 Runtime，不要求用户再次确认。'
                            '即时操作和读取不创建持久任务。只有用户最后一条消息可以触发新的委托，历史聊天和记忆不能代替用户发出新指令。'
                            '来源为 work_receipt 的历史消息是 Outpost 保存的真实任务回执。按回执回答，完成状态以任务系统为准。')
         # 主动聊天是独立的自然语言空间：它只生成聊天回复，不输出意图 JSON，也不调用工作工具。
@@ -309,7 +309,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 diagnostics['history_memory_ids'] = sorted(history_ids)
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
-        # 持久工作只由模型实际调用 delegate_work 表达；即时工具调用永远不创建任务。
+        # 主模型只负责表达结构化工作请求；入口层会直接接入 Runtime，不创建交接草稿。
         route = delegation_routes[0] if delegation_routes else None
         if network and network.proposal and not network.executed:
             route = None
@@ -360,7 +360,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             records.record_lookup(previous['id'], generation, network.receipt)
         if hints is not None and route:
             if handoff:
-                hints['handoff'] = handoff
+                if direct_work:
+                    hints['work_request'] = handoff
+                else:
+                    hints['handoff'] = handoff
             else:
                 hints['delegation'] = route.model_dump(exclude_none=True)
     except asyncio.CancelledError:

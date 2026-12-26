@@ -528,7 +528,7 @@ class PiModelAdapter:
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self.work_routing:
-            guidance += ' 只有用户明确要求创建、执行、落实或交办持久工作时才调用 delegate_work；查看、汇总或管理已有工作时调用 manage_work。即时读取、搜索、解释和普通聊天不要创建持久工作。'
+            guidance += ' 用户明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时，即使内容很小，也调用 delegate_work；只有明确要求现在直接回答、不要创建任务时才使用即时工具。调用后由 Outpost 直接接入 Runtime，不要求用户再次确认。查看、汇总或管理已有工作时调用 manage_work。即时读取、搜索、解释和普通聊天不要创建持久工作。'
         if self._can_request_web_fetch() or self._can_request_web_search():
             guidance += ' 如需读取公开网页，直接提议调用 web_fetch；如需搜索公开资料，直接提议调用 web_search。系统会核对联网授权。调研时先单独发起搜索，已取得可信 content 正文时可直接核对，只有摘要或正文不足才逐条调用 web_fetch，逐字复制前十项中最相关的一条 url，禁止猜测或改写地址。纯联网任务无需探测目录或调用 bash。用户明确指定搜索词时逐字采用，不添加项目或上下文信息，默认不请求附带正文。'
         if ('web_fetch' in names or self._can_request_web_fetch() or

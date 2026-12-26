@@ -2517,6 +2517,37 @@ class RuntimeStore:
                    LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
                    WHERE a.task_id=? ORDER BY a.id''', (task_id,))]
 
+    def completion_snapshot(self, task_id):
+        """Return the persisted user-facing result and delivery locations for a task."""
+        with self.store.session() as db:
+            task = db.execute('SELECT id,goal,status,updated_at FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            if task is None:
+                raise KeyError(task_id)
+            result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
+                    m.content AS text
+                FROM runtime_artifacts a
+                LEFT JOIN runtime_messages m ON m.id=CAST(substr(a.content_ref,17) AS INTEGER)
+                WHERE a.task_id=? AND a.kind='runtime_response'
+                ORDER BY a.id DESC LIMIT 1""", (task_id,)).fetchone()
+            files = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.status,a.content_ref,
+                    f.path AS file_path
+                FROM runtime_artifacts a
+                LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+                WHERE a.task_id=? AND a.kind='runtime_file' ORDER BY a.id""", (task_id,)).fetchall()
+            archived = {}
+            for row in db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,)):
+                try:
+                    detail = json.loads(row['detail'])
+                    archived[detail['artifact_id']] = detail.get('path')
+                except (TypeError, ValueError, KeyError):
+                    continue
+        return {
+            'task_id': task['id'], 'goal': task['goal'], 'status': task['status'],
+            'updated_at': task['updated_at'],
+            'result': (dict(result) | {'text': result['text'] or ''} if result else None),
+            'files': [dict(row) | {'path': archived.get(row['id']) or row['file_path']} for row in files],
+        }
+
     def task_steps(self, task_id, attempt_id=None):
         with self.store.session() as db:
             rows = db.execute("""SELECT * FROM runtime_task_steps

@@ -967,30 +967,24 @@ class ProactiveChatRecords(WorkContext):
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
             if handoff is not None:
-                owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
-                request = db.execute("""SELECT id,content FROM main_conversation_messages WHERE session_id=?
-                    AND role='user' ORDER BY id DESC LIMIT 1""", (owner,)).fetchone()
-                if not request:
-                    raise StateConflict('没有可核对的交办原文。')
-                item = self.create_handoff(goal=request['content'], session_id=owner, db=db,
-                    context_refs=[f"main_message:{request['id']}"])
-                if direct_work and item['status'] == 'draft':
-                    db.execute("UPDATE main_conversation_handoff_records SET status='confirmed',updated_at=? WHERE id=?",
-                               (now, item['id']))
-                    item = self.handoff(item['id'], db=db)
-                handoff.update(item)
                 if direct_work:
+                    # 工作请求已经在总会话中明确下达。这里只记录用户可见的即时状态，
+                    # 不再创建交接草稿、不生成二次确认入口；Runtime 任务由入口层直接接管。
                     text = '正在创建工作任务…'
                 else:
-                    text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
-                            f"交办摘要 #{item['id']} 已确认，尚未执行。")
-                    if item['status'] == 'draft':
-                        text += (f"回复“确认交接 {item['id']}”继续进入受控工作流程，"
-                                 f"或回复“继续讨论 {item['id']}”补充需求。")
+                    owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
+                    request = db.execute("""SELECT id,content FROM main_conversation_messages WHERE session_id=?
+                        AND role='user' ORDER BY id DESC LIMIT 1""", (owner,)).fetchone()
+                    if not request:
+                        raise StateConflict('没有可核对的交办原文。')
+                    item = self.create_handoff(goal=request['content'], session_id=owner, db=db,
+                        context_refs=[f"main_message:{request['id']}"])
+                    handoff.update(item)
+                    text = (f"交办摘要 #{item['id']} 已保存，尚未执行。")
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
-            if handoff is not None:
+            if handoff is not None and not direct_work:
                 db.execute('INSERT INTO main_handoff_replies(draft_id,reply_id) VALUES (?,?)', (item['id'], message_id))
             if recall is not None:
                 db.execute('''INSERT INTO main_conversation_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
@@ -1247,13 +1241,26 @@ class ProactiveChatRecords(WorkContext):
                 db.execute('INSERT INTO main_work_tasks VALUES (?,?,?)', (receipt, task_id, input_id))
         return record
 
+    def link_direct_work_receipt(self, message_id, task_id, input_id=None):
+        """Associate the initial main-session reply with an automatically started Runtime task."""
+        with self.store.session() as db:
+            row = db.execute("SELECT id,source,role FROM main_conversation_messages WHERE id=?", (message_id,)).fetchone()
+            if row is None or row['role'] != 'assistant' or row['source'] != 'reply':
+                raise StateConflict('无法关联工作结果回传消息。')
+            db.execute('INSERT OR REPLACE INTO main_work_tasks VALUES (?,?,?)', (message_id, task_id, input_id))
+
+    def work_receipt_messages(self, task_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return [row['receipt'] for row in db.execute("""SELECT receipt FROM main_work_tasks l
+                JOIN main_conversation_messages m ON m.id=l.receipt
+                WHERE l.task=? AND m.role='assistant' AND m.source='reply' ORDER BY l.receipt""", (task_id,))]
+
     def record_work_receipt(self, message_id, text, *, db=None, task_id=None, input_id=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE main_conversation_messages SET source='work_receipt', content=?
-                WHERE id=? AND source='reply'
-                AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""", (text, message_id))
+                WHERE id=? AND role='assistant' AND source='reply'""", (text, message_id))
             if updated.rowcount and task_id:
-                db.execute('INSERT INTO main_work_tasks VALUES (?,?,?)', (message_id, task_id, input_id))
+                db.execute('INSERT OR REPLACE INTO main_work_tasks VALUES (?,?,?)', (message_id, task_id, input_id))
             return updated.rowcount == 1
 
     def message(self, message_id):
