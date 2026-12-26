@@ -920,6 +920,43 @@ class ProactiveChatRecords(WorkContext):
                                if reason in ('exact', 'keyword'))
             return matches
 
+    def history_work_sources(self, messages):
+        """按存储的绑定追踪回执和转述，不从回复正文猜测任务编号。"""
+        if not messages:
+            return {}
+        with self.store.session() as db:
+            rows = db.execute("""WITH first_work AS (SELECT u.session_id,min(u.id) AS start
+                FROM main_work_tasks a JOIN main_conversation_messages u ON a.receipt=u.id GROUP BY u.session_id)
+                SELECT m.id,m.source,l.task,r.diagnostics,m.id>f.start AS after_work,o.receipt AS dispatch
+                FROM main_conversation_messages m LEFT JOIN main_work_tasks l ON l.receipt=m.id
+                LEFT JOIN first_work f ON f.session_id=m.session_id
+                LEFT JOIN work_dispatch_operations o ON o.receipt=m.id
+                LEFT JOIN main_conversation_memory_recall r ON r.message=m.id
+                WHERE m.role='assistant' AND m.id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(sorted(messages)),))
+            sources = {}
+            for row in rows:
+                if row['task'] is not None:
+                    sources[row['id']] = {row['task']}
+                    continue
+                tracked = json.loads(row['diagnostics'] or '{}').get('history_work_ids')
+                if row['dispatch'] is not None:
+                    # 未绑定的多项派发回执会被独立更新，不能沿用首项的模型来源。
+                    sources[row['id']] = None
+                elif tracked is not None:
+                    sources[row['id']] = set(tracked)
+                elif row['source'] == 'work_receipt' or row['after_work']:
+                    # 旧库未记录转述关系，无法证明其中没有已经撤回的成果。
+                    sources[row['id']] = None
+            return sources
+
+    def shared_history_tasks(self, generation, owner):
+        with self.store.session() as db:
+            return {r[0] for r in db.execute("""SELECT s.task_id FROM wechat_private_sessions s
+                JOIN wechat_private_binding b ON b.generation=s.generation AND b.active=1
+                JOIN runtime_tasks t ON t.id=s.task_id AND t.session_archived=0 AND t.session_deleted_at IS NULL
+                WHERE b.generation=? AND b.main_session_id=?""", (generation, owner))}
+
     def recall_dependencies(self, messages):
         if not messages:
             return {}
@@ -950,6 +987,7 @@ class ProactiveChatRecords(WorkContext):
                 diagnostics = json.loads(row['diagnostics'] or '{}')
                 if diagnostics.get('channel') == 'wechat':
                     return None
+                diagnostics.pop('history_work_ids', None)
                 if inherited := diagnostics.pop('history_memory_ids', []):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}

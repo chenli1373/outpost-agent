@@ -3975,6 +3975,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             pinned = bool(route.get('pinned'))
             input_ref = {}
             def bind_input(db, task_id, session_id, input_id):
+                if wechat_generation is not None and not db.execute("""SELECT 1 FROM wechat_private_binding b
+                        JOIN main_conversation_messages m ON m.session_id=b.main_session_id
+                        WHERE b.active=1 AND b.generation=? AND m.id=?""", (wechat_generation, receipt)).fetchone():
+                    raise StateConflict('微信总会话共享已变更，未派发。')
                 if action in {'reference', 'fork'}:
                     validate_target(db)
                 if selected is None or action in {'reference', 'fork'}:
@@ -6275,11 +6279,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
-        if len(result.get('work_operations', ())) > 1:
-            replies = {row['id']: row['content'] for row in result['messages']}
-            return '\n'.join(replies[item['receipt']] for item in result['work_operations'])
         if proposal := result.get('client_control'):
             return {'client_control': proposal, 'message_id': result['message_id']}
+        if session_id is not None:
+            # 绑定生成本次微信回复所用的工作范围，交付和语音复用时重新核对。
+            operations = result.get('work_operations', ())
+            ids = [op['receipt'] for op in operations] or [result['message_id']]
+            sources = proactive.history_work_sources(ids)
+            scope = set()
+            replies = {row['id']: row['content'] for row in result['messages']}
+            if not operations:
+                # 普通聊天沿用实际模型输入；本地控制回执独立生成，不能假定来源为空。
+                tracked = sources.get(result['message_id'], set())
+                if tracked is None:
+                    return '请在电脑端核对本轮操作结果。'
+                scope.update(tracked)
+            for op in operations:
+                mid = op['receipt']
+                if number := op.get('task_id'):
+                    if not clawbot.connector.is_shared(number):
+                        replies[mid] = f'任务 #{number} 的共享范围请在电脑端核对。'
+                    else:
+                        scope.add(number)
+                elif plan := op.get('work_preview'):
+                    scope.update(row['id'] for row in plan['candidates'])
+                elif sources.get(mid) is None:
+                    replies[mid] = f'请在电脑端核对回执 #{mid}。'
+            return {'text': '\n'.join(replies[mid] for mid in ids), 'work_scope': sorted(scope)}
         if model_question(reply):
             return {'question_id': result['message_id'], 'text': reply}
         return reply

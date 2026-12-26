@@ -139,6 +139,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                        '接续历史时，只在资料给出时间依据的情况下使用「昨天」等具体时间表述，缺少依据时用「上次」。'
                        if source == 'proactive' else '请自然地回复用户最后一条消息。')
         history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id, include_notices=False)
+        # 总会话共享和任务共享是两份授权。先过滤，再交给网络确认、历史摘录和模型。
+        work_sources = {}
+        if shared_binding is not None:
+            generation_id = shared_binding()['generation']
+            shared_tasks = records.shared_history_tasks(generation_id, session_id)
+            work_sources = records.history_work_sources({row['id'] for row in history if row['role'] == 'assistant'})
+            history = [row for row in history if row['id'] not in work_sources or
+                       (work_sources[row['id']] is not None and work_sources[row['id']] <= shared_tasks)]
         previous = history[-1] if history else None
         if proactive_session:
             proactive_meta = records.proactive_session()
@@ -340,7 +348,17 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         # 只追踪裁剪后仍会发送的历史。旧回复可能已经转述过更早的内容。
         history_ids = {number for mid in reply_ids() for number in dependencies.get(mid, ())}
 
+        included_replies = reply_ids()
+        if not proactive_session and shared_binding is None:
+            work_sources = records.history_work_sources(included_replies)
+        work_ids = {task for mid in included_replies for task in (work_sources.get(mid) or ())}
+
         def authorize():
+            if shared_binding is not None:
+                binding = shared_binding()
+                if (not binding or binding['generation'] != generation_id or binding['main_session_id'] != session_id
+                        or not work_ids <= records.shared_history_tasks(generation_id, session_id)):
+                    raise StateConflict('工作共享范围已变化，请重新发送。')
             if source == 'proactive':
                 observe_tick()
             if validate_model is not None:
@@ -444,6 +462,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 text = work_preview_text(plan, hints.get('channel'))
             else:
                 text = '当前无法核对工作进度，未执行操作。'
+        if recall is not None and not proactive_session:
+            if hints and (plan := hints.get('work_preview')):
+                work_ids.update(item['id'] for item in plan['candidates'])
+            # 无法追溯的旧回复不因再次转述变成已核实来源。
+            if all(work_sources.get(mid, set()) is not None for mid in included_replies):
+                diagnostics['history_work_ids'] = sorted(work_ids)
         direct_work = bool(delegation_routes is not None and work_request)
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,

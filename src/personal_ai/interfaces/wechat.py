@@ -215,6 +215,8 @@ class WeChatConnector:
             if 'last_user_activity' not in binding_columns:
                 db.execute('ALTER TABLE wechat_private_binding ADD COLUMN last_user_activity REAL NOT NULL DEFAULT 0')
             input_columns = {row['name'] for row in db.execute('PRAGMA table_info(wechat_private_inputs)')}
+            if 'work_scope' not in input_columns:
+                db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN work_scope TEXT')
             if 'mode_reminder' not in input_columns:
                 db.execute('ALTER TABLE wechat_private_inputs ADD COLUMN mode_reminder INTEGER NOT NULL DEFAULT 0')
 
@@ -465,6 +467,18 @@ class WeChatConnector:
                 if not db.execute('DELETE FROM wechat_private_sessions WHERE generation=? AND selection=?',
                                   (generation, selection)).rowcount:
                     return False
+                # 总会话的待发文本或语音也可能引用工作成果。撤回后不能因重新共享而补发。
+                db.execute("""UPDATE wechat_private_inputs SET status='notice',
+                    text='工作共享范围已变更，请在电脑端核对本轮进度。'
+                    WHERE generation=? AND selection LIKE 'main:%'
+                      AND NOT EXISTS (SELECT 1 FROM wechat_private_outbox WHERE input_id=wechat_private_inputs.id)
+                      AND status IN ('main_running','main_reply','send_voice')
+                      AND (work_scope IS NULL OR EXISTS (SELECT 1 FROM json_each(work_scope) WHERE value=?))""",
+                    (generation, task_id))
+                # 保留已发送/发送结果未知的凭据，但不再允许按旧授权朗读。
+                db.execute("""UPDATE wechat_private_inputs SET work_scope=NULL
+                    WHERE generation=? AND selection LIKE 'main:%' AND status='main_reply'
+                      AND EXISTS (SELECT 1 FROM json_each(work_scope) WHERE value=?)""", (generation, task_id))
                 for row in db.execute('''SELECT id FROM wechat_private_inputs
                     WHERE generation=? AND selection=? AND status='queued' ''', (generation, selection)).fetchall():
                     self.runtime.inputs.release_external(db, f"wechat:{row['id']}")
@@ -933,7 +947,7 @@ class WeChatConnector:
             return True
         if command in {'朗读上一条回复', '读一下刚才的回复', '把上一条回复读给我听', '语音朗读上一条回复'}:
             if item['selection'].startswith('main:'):
-                old = db.execute('''SELECT i.text AS content FROM wechat_private_inputs i
+                old = db.execute('''SELECT i.text AS content,i.work_scope FROM wechat_private_inputs i
                     JOIN wechat_private_outbox o ON o.input_id=i.id AND o.status='sent'
                     WHERE i.generation=? AND i.selection=? AND i.status='main_reply' ORDER BY i.id DESC LIMIT 1''',
                                  (item['generation'], item['selection'])).fetchone()
@@ -947,8 +961,10 @@ class WeChatConnector:
                     SELECT 1 FROM runtime_messages n WHERE n.session_id=i.session_id AND n.role='user'
                     AND n.id>i.input_id AND n.id<m.id)
                 ORDER BY i.id DESC,m.id LIMIT 1''', (item['generation'], item['selection'])).fetchone()
-            if old:
-                db.execute("UPDATE wechat_private_inputs SET status='send_voice',text=? WHERE id=?", (old['content'], item['id']))
+            if old and (not item['selection'].startswith('main:') or old['work_scope'] is not None):
+                scope = old['work_scope'] if item['selection'].startswith('main:') else None
+                db.execute("UPDATE wechat_private_inputs SET status='send_voice',text=?,work_scope=? WHERE id=?",
+                           (old['content'], scope, item['id']))
             else:
                 db.execute("UPDATE wechat_private_inputs SET status='notice',text=? WHERE id=?",
                            ('当前会话还没有可朗读的任务回复。', item['id']))
@@ -1293,6 +1309,7 @@ class WeChatConnector:
         if row is None:
             return
         status = 'notice'
+        work_scope = None
         try:
             kwargs = {}
             # source_id 在接收时以 generation 唯一约束保存；把它作为稳定请求键，
@@ -1339,6 +1356,7 @@ class WeChatConnector:
                                 raise StateConflict('原会话已失效')
                     return
                 status = 'main_reply'
+                work_scope = '[]'
             else:
                 text = await self.proactive_reply(row['text'], row['generation'], **kwargs)
         except (StateConflict, ValueError, RuntimeError) as error:
@@ -1359,10 +1377,15 @@ class WeChatConnector:
                     pass
             else:
                 text = '主动聊天暂时无法回复，请在电脑端查看会话。'
+        if isinstance(text, dict):
+            # 主会话提问也是结构化回复，不能把字典直接写入 SQLite 的正文列。
+            if 'work_scope' in text:
+                work_scope = json.dumps(text['work_scope'])
+            text = text['text']
         with self.store.session() as db:
             # 共享撤回时已替换为本地提示，迟到的回复不能覆盖它，即使同一会话再次共享。
-            db.execute('''UPDATE wechat_private_inputs SET status=?,text=?
-                WHERE id=? AND status=?''', (status, text, row['id'], row['status']))
+            db.execute('''UPDATE wechat_private_inputs SET status=?,text=?,work_scope=?
+                WHERE id=? AND status=?''', (status, text, work_scope, row['id'], row['status']))
 
     @staticmethod
     def _approval_text(number, task_id, request):
@@ -1804,6 +1827,18 @@ class WeChatConnector:
                 AND NOT EXISTS(SELECT 1 FROM wechat_private_outbox o WHERE o.input_id=i.id)
                 ORDER BY i.id LIMIT 1''').fetchone()
             if row is not None:
+                # 只核验待领记录，旧库未追踪来源的正文不跨端补发。
+                if row['selection'].startswith('main:') and row['status'] in ('main_reply', 'send_voice'):
+                    scope = row['work_scope']
+                    if scope is None or db.execute("""SELECT 1 FROM json_each(?) r WHERE NOT EXISTS (
+                            SELECT 1 FROM wechat_private_sessions s JOIN runtime_tasks t ON t.id=s.task_id
+                            JOIN wechat_private_binding b ON b.generation=s.generation AND b.active=1
+                            WHERE s.generation=? AND 'main:'||b.main_session_id=? AND s.task_id=r.value
+                              AND t.session_archived=0 AND t.session_deleted_at IS NULL) LIMIT 1""",
+                            (scope, row['generation'], row['selection'])).fetchone():
+                        db.execute("""UPDATE wechat_private_inputs SET status='notice',
+                            text='工作共享范围已变更，请在电脑端核对本轮进度。' WHERE id=?""", (row['id'],))
+                        return None
                 db.execute("INSERT INTO wechat_private_outbox VALUES (?,'sending',NULL)", (row['id'],))
             return row
 
