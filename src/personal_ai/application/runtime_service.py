@@ -35,7 +35,7 @@ from .agent_execution import AgentExecutionService
 from ..rsi.diagnosis import delivery_issue, decision as improvement_decision
 from ..runtime.context.compactor import EXCERPT_PREFIX
 from ..runtime.context.summary import summary_request
-from ..persistence.repositories.runtime import RuntimeStore
+from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
 from ..persistence.repositories.discovery import DiscoveryRecords
 from ..observability.usage import runtime_usage
 from ..runtime.hooks import RuntimeHooks, emit_compaction_hook, emit_observation, hook_block_reason
@@ -1333,6 +1333,8 @@ class RuntimeService:
                 status=status, reason={'awaiting_user': 'tool_result_missing', 'completed': 'model_stop'}.get(status, cancel_reason),
             )
             raise
+        except StaleModelResult:
+            return RunResult('interrupted', None, 0, 'stale_model_result')
         except Exception as error:
             current = self.runtime.task(task_id)
             if current['status'] in ('running', 'paused'):

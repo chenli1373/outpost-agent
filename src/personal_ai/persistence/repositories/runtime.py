@@ -21,6 +21,10 @@ from .history_index import (clear_history_index, history_index_maintenance, hist
                              initialize_history_index, search_history_index)
 
 
+class StaleModelResult(StateConflict):
+    """旧调用不能完成、打断或标记当前输入失败。"""
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -510,6 +514,8 @@ class RuntimeStore:
                 db.execute('ALTER TABLE runtime_model_calls ADD COLUMN tokens_partial INTEGER NOT NULL DEFAULT 0')
             if 'token_usage' not in model_columns:
                 db.execute('ALTER TABLE runtime_model_calls ADD COLUMN token_usage TEXT')
+            if 'input_event_id' not in model_columns:
+                db.execute('ALTER TABLE runtime_model_calls ADD COLUMN input_event_id INTEGER')
             if 'model_selection' not in model_columns:
                 db.execute('ALTER TABLE runtime_model_calls ADD COLUMN model_selection TEXT')
             if 'resolution' not in tool_columns:
@@ -908,9 +914,11 @@ class RuntimeStore:
         now = _now()
         with self.store.session() as db:
             call_id = db.execute('''INSERT INTO runtime_model_calls(
-                                    task_id,session_id,turn,started_at,model_selection)
-                                VALUES (?,?,?,?,(SELECT model_selection FROM runtime_tasks WHERE id=?))
-                                RETURNING id''', (task_id, session_id, turn, now, task_id)).fetchone()[0]
+                                    task_id,session_id,turn,started_at,model_selection,input_event_id)
+                                VALUES (?,?,?,?,(SELECT model_selection FROM runtime_tasks WHERE id=?),
+                                        (SELECT max(id) FROM runtime_events WHERE task_id=? AND session_id=?
+                                            AND type='user_message'))
+                                RETURNING id''', (task_id, session_id, turn, now, task_id, task_id, session_id)).fetchone()[0]
 
             if context_summary_through is None:
                 db.execute('UPDATE runtime_output_continuations SET target_call_id=? WHERE session_id=? AND target_call_id IS NULL',
@@ -1571,6 +1579,9 @@ class RuntimeStore:
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
                      round_model_ceiling=None, existing_material_only=False, requires_file=False):
+        if followup:
+            # 同一 Worker 可服务多轮；上一输入未收口的调用不再有提交资格。
+            self.reconcile_interrupted_model_calls(db, task_id, session_id)
         if reference_entries:
             names = [Path(path).name for path, _ in reference_entries]
             db.execute('INSERT INTO runtime_input_materials VALUES (?,?)', (message_id, json.dumps(names, ensure_ascii=False)))
@@ -1609,10 +1620,16 @@ class RuntimeStore:
         with self.store.session() as db:
             call = db.execute('''UPDATE runtime_model_calls
                                  SET status=?,stop_reason=?,tokens=?,tokens_partial=?,finished_at=?,token_usage=?
-                                 WHERE id=? RETURNING task_id,session_id,turn''',
+                                 WHERE id=? AND status='started' AND input_event_id IS (
+                                     SELECT max(e.id) FROM runtime_events e
+                                     WHERE e.task_id=runtime_model_calls.task_id
+                                       AND e.session_id=runtime_model_calls.session_id AND e.type='user_message'
+                                 ) RETURNING task_id,session_id,turn''',
                               (status, stop_reason, tokens, tokens_partial, _now(),
                                token_usage.model_dump_json() if token_usage is not None else None, model_call_id)).fetchone()
             if call is None:
+                if db.execute('SELECT 1 FROM runtime_model_calls WHERE id=?', (model_call_id,)).fetchone():
+                    raise StaleModelResult('模型调用已结束或所属输入已变化，未覆盖当前结果。')
                 raise KeyError(model_call_id)
             if partial_text:
                 if stop_reason != 'length' or final_text is not None:
@@ -4076,7 +4093,7 @@ class RuntimeStore:
                         claimed.append({'task_id': task_id, 'status': status})
         return claimed
 
-    def claim_desktop_outcome(self, task_id, session_id, status):
+    def claim_desktop_outcome(self, task_id, session_id, status, *, input_id=None):
         if status == 'cancelled':
             return False
         with self.store.session() as db:
@@ -4084,6 +4101,14 @@ class RuntimeStore:
                 WITH outcome AS (
                     SELECT e.id FROM runtime_tasks t JOIN runtime_events e ON e.task_id=t.id
                     WHERE t.id=:task_id AND t.status=:status AND e.type='session_finished'
+                      AND (:status!='completed' OR NOT EXISTS (
+                          SELECT 1 FROM runtime_input_queue WHERE task_id=t.id AND status='queued'
+                      ))
+                      AND :input_id IS (
+                          SELECT json_extract(u.detail,'$.input_id') FROM runtime_events u
+                          WHERE u.task_id=t.id AND u.session_id=:session_id AND u.type='user_message'
+                          ORDER BY u.id DESC LIMIT 1
+                      )
                       AND e.session_id=:session_id AND e.session_id=(
                           SELECT s.id FROM runtime_sessions s WHERE s.task_id=t.id AND s.role='executor'
                           ORDER BY s.attempt DESC,s.id DESC LIMIT 1
@@ -4100,7 +4125,8 @@ class RuntimeStore:
                     AND e.detail=json_object('outcome_event_id',outcome.id)
                 )
                 RETURNING json_extract(detail,'$.outcome_event_id')
-            ''', {'task_id': task_id, 'session_id': session_id, 'status': status, 'now': _now()}).fetchone()
+            ''', {'task_id': task_id, 'session_id': session_id, 'status': status,
+                  'input_id': input_id, 'now': _now()}).fetchone()
             return row[0] if row else None
 
     def background_confirmations(self, *, db=None):

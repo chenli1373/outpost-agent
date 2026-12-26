@@ -2091,7 +2091,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         return
                     if event['status'] == 'completed' and not task['notify_completion']:
                         return
-                    if outcome_id := runtime_store.claim_desktop_outcome(task['id'], event['session_id'], event['status']):
+                    if outcome_id := runtime_store.claim_desktop_outcome(
+                            task['id'], event['session_id'], event['status'], input_id=event.get('input_id')):
                         artifact = runtime_store.artifacts(task['id'])[-1:]
                         delivery = None
                         if artifact:
@@ -3870,16 +3871,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
                 if selected is not None and selected not in candidates:
                     current = live.get(selected['id'])
-                    if (action == 'resume' and choice is None and current is not None
-                            and current['directory'] == selected['directory']
-                            and current['dispatch_revision'] > selected['dispatch_revision']
-                            and (wechat_generation is None or clawbot.connector.is_shared(selected['id']))):
+                    if (action != 'resume' or choice is not None or current is None
+                            or current['directory'] != selected['directory']
+                            or (wechat_generation is not None and not clawbot.connector.is_shared(selected['id']))):
+                        raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
+                    if current['dispatch_revision'] > selected['dispatch_revision']:
                         number = selected['id']
                         return {'started': False, 'choices': [current], 'message': (
                             f'任务 #{number} 的要求已从第 {selected["dispatch_revision"]} 版更新到第 '
                             f'{current["dispatch_revision"]} 版。本次修改已保留为草稿，未执行。'
                             f'核对后如要追加，请回复「回执 #{receipt} 选择任务 #{number}」。')}
-                    raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
+                    # 判断期间同一输入正常完工，不是另一条修改；仍用新快照做事务校验。
+                    if (selected['status'] != 'running' or current['status'] != 'completed'
+                            or selected['input_event_id'] is None or route.get('fresh_context')
+                            or current != dict(selected, status='completed', updated_at=current['updated_at'],
+                                               latest_version=current['latest_version'])):
+                        raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
+                    selected = current
                 if selected is None:
                     options = project.choice_candidates(route['fragment'], target, candidates)
                     if not options:

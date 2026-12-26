@@ -1350,6 +1350,7 @@ class ProactiveChatRecords(WorkContext):
         # 排队也会在同一事务绑定回执，但不一定更新任务时间或生成结果。
         rows = connection.execute("""SELECT t.id, t.status, p.directory, t.updated_at,
                     count(l.receipt) AS dispatch_revision,
+                    (SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='user_message') AS input_event_id,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
                     (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'

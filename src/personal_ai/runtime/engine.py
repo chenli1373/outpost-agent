@@ -7,7 +7,7 @@ from .context import ContextLimit, compact_messages, runtime_context_bytes
 from ..domain.calls import ModelAdapter, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError, ModelTimeout
 from ..domain.session import Message
 from ..persistence.database import StateConflict
-from ..persistence.repositories.runtime import RuntimeStore
+from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
 from .context.compactor import project_skill_repetitions
 from .context.summary import SUMMARY_PREFIX, summary_request
 from .hooks import RuntimeHooks, emit_compaction_hook, emit_observation, record_auto_compaction_block
@@ -279,6 +279,8 @@ class AgentLoop:
                     and not self.runtime.reconcile_interrupted_tools(task_id, session_id)):
                 status, reason = self.cancellation_outcome() if self.cancellation_outcome else ('cancelled', 'cancelled')
                 self.runtime.finish(task_id, session_id, status, reason=reason)
+            raise
+        except StaleModelResult:
             raise
         except Exception:
             if (self.runtime.task(task_id)['status'] in {'running', 'paused'}
