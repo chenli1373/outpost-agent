@@ -6612,7 +6612,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # 明确给出时间的消息以统一定时协议为准。即使模型误提议了
                 # delegate_work，也不能在这里落成普通 Runtime 任务；复用后面的
                 # calendar_offer/确认账本，不另建执行旁路。
-                if explicit_schedule and calendar_chat and not hints.get('client_control'):
+                if explicit_schedule and calendar_chat:
                     hints.pop('work_request', None)
                     hints['client_control'] = {'target': 'schedule.create'}
                 # 总会话明确交办后直接进入 Runtime：不创建交接草稿，也不要求二次确认。

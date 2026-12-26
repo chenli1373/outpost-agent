@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from .calendar_tasks import CalendarTasks, SHANGHAI
 from ..skills.scheduled.profiles import weekly_request, report_title
 
-HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或'
+HELP = ('用「明天 09:00 提醒我交材料」「每天 09:00 帮我整理今日计划」或「每隔 10 分钟提醒我看进度」或'
         '「每周一上午九点帮我用 $brief 整理计划」。说“有没有漏掉的任务”查进度，'
         '也可以说“查看计划 1”“暂停计划 1”或“恢复计划 1”。')
 _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天]|\d{4}-\d{2}-\d{2})\s*'
@@ -13,6 +13,7 @@ _ORDER = re.compile(r'^(?:请)?\s*(今天|明天|后天|下周[一二三四五�
 _NUMBER = r'(?:[0-9]{1,4}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])'
 _DAILY = re.compile(r'^(?:请)?每天(?:第一次|首次)?(?:开机|启动|打开)(?:\s*Outpost)?\s*(?:后|时)[，, ]*(提醒我|帮我)\s*(\S.*)$', re.I)
 _RELATIVE = re.compile(rf'^(?:请)?({_NUMBER})\s*(秒|分钟|小时)后[，, ]*(提醒我|帮我)\s*(\S.*)$')
+_INTERVAL = re.compile(rf'^(?:请)?每(?:隔)?\s*({_NUMBER})?\s*(秒|分钟|小时)[，, ]*(提醒我|帮我)\s*(\S.*)$')
 _CLOCK = re.compile(rf'^(?:请)?(今天|明天|后天|下周[一二三四五六日天]|每天|每周[一二三四五六日天])\s*'
                     rf'(早上|上午|下午|晚上)?\s*({_NUMBER})(?:点(半|\d{{1,2}}分?)?|[:：](\d{{2}}))'
                     r'[，, ]*(提醒我|帮我)\s*(\S.*)$')
@@ -98,7 +99,7 @@ def _normalize_order(text):
 def schedule_order(text):
     """仅为已选定的创建操作规范化时间，不把消息改派为其他操作。"""
     text = _normalize_order(_weekly_order(_spoken_time(text.strip().rstrip('。'))))
-    if repeated_order(text, datetime.now(SHANGHAI)) or any(pattern.fullmatch(text) for pattern in (_CLOCK, _RELATIVE, _DAILY, _ORDER)):
+    if repeated_order(text, datetime.now(SHANGHAI)) or any(pattern.fullmatch(text) for pattern in (_CLOCK, _RELATIVE, _INTERVAL, _DAILY, _ORDER)):
         return text
     return None
 
@@ -173,7 +174,14 @@ def conversation_order(text, now):
         raise ValueError(HELP)
     if repeated := repeated_order(request, now):
         return repeated
-    if match := _RELATIVE.fullmatch(request):
+    interval_rule = False
+    if match := _INTERVAL.fullmatch(request):
+        amount = _number(match[1] or '一') * {'秒':1, '分钟':60, '小时':3600}[match[2]]
+        if amount < 60:
+            raise ValueError('重复周期至少为一分钟。')
+        due, repeat, action, body = now + timedelta(seconds=amount), amount, match[3], match[4]
+        interval_rule = True
+    elif match := _RELATIVE.fullmatch(request):
         amount = _number(match[1]) * {'秒':1, '分钟':60, '小时':3600}[match[2]]
         due, repeat, action, body = now + timedelta(seconds=amount), None, match[3], match[4]
     elif match := _ORDER.fullmatch(_normalize(request)):
@@ -181,7 +189,10 @@ def conversation_order(text, now):
         action, body = match[5], match[6]
     else:
         raise ValueError(HELP)
-    if due <= now or (repeat and due.second):
+    if due <= now or (repeat in (86400, 604800) and due.second):
         raise ValueError('请指定未来时间，重复任务请精确到分钟。')
-    rule = _fixed_rule(due, repeat) if repeat else {'schedule_mode':'once', 'start_at':due.isoformat()}
+    if interval_rule:
+        rule = {'schedule_mode':'interval', 'start_at':due.isoformat(), 'repeat_seconds':repeat}
+    else:
+        rule = _fixed_rule(due, repeat) if repeat else {'schedule_mode':'once', 'start_at':due.isoformat()}
     return rule, due, 'reminder' if action=='提醒我' else 'task', body.strip()
