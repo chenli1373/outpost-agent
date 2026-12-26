@@ -281,6 +281,10 @@ class WeChatConnector:
                     JOIN wechat_private_sessions s ON i.generation=s.generation AND i.selection=s.selection
                     WHERE i.status='queued' ORDER BY i.id""").fetchall():
                 self._reserve(db, row['task_id'], row['id'])
+            # 进程退出可能发生在渠道认领后、回执落库前。期次和统一账本一起收口，
+            # 不把缺失回执当作发送失败或回滚已完成的本地交付。
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_runs'").fetchone():
+                db.execute("UPDATE calendar_runs SET wechat_status='unknown' WHERE wechat_status='sending'")
             db.execute("""UPDATE runtime_delivery_attempts SET status='unknown',retry_allowed=0,
                 error_category='delivery_interrupted',finished_at=CURRENT_TIMESTAMP
                 WHERE channel='wechat' AND status='sending'""")
