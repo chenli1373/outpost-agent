@@ -26,6 +26,18 @@ class SessionInputs:
             if 'runtime_message_id' not in columns:
                 db.execute('ALTER TABLE runtime_input_queue ADD COLUMN runtime_message_id INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS runtime_input_runtime_message ON runtime_input_queue(runtime_message_id)')
+            # 旧队列不能凭目录或最新会话推断归属。异常项仅转为可取回草稿。
+            invalid = []
+            for row in db.execute("""SELECT q.*,s.task_id AS worker_task,s.role,
+                    (SELECT id FROM runtime_sessions WHERE task_id=q.task_id AND role='executor'
+                     ORDER BY attempt DESC,id DESC LIMIT 1) AS current_worker
+                    FROM runtime_input_queue q LEFT JOIN runtime_sessions s ON s.id=q.session_id
+                    WHERE q.status='queued' AND q.source='local'"""):
+                if (row['worker_task'] != row['task_id'] or row['role'] != 'executor'
+                        or row['current_worker'] != row['session_id'] or row['runtime_message_id'] is not None
+                        or not row['prompt'] or sha256(row['prompt'].encode()).hexdigest() != row['digest']):
+                    invalid.append((row['id'],))
+            db.executemany("UPDATE runtime_input_queue SET status='draft' WHERE id=? AND status='queued'", invalid)
 
     @staticmethod
     def first(db, task_id):

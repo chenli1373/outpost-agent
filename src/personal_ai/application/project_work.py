@@ -28,7 +28,8 @@ class ProjectWork:
                 raise StateConflict('无法完整核对各项要求，请分开提交。')
             rest = rest[len(fragment):].lstrip(' ，,；;。\t\r\n')
             action = {'new_task': 'project' if item.target else 'current', 'task_append': 'resume',
-                      'task_control': 'manage_work', 'task_query': 'manage_work', 'ambiguous': 'ambiguous'}[item.kind]
+                      'task_control': 'manage_work', 'task_query': 'manage_work',
+                      'reference': 'reference', 'fork': 'fork', 'ambiguous': 'ambiguous'}[item.kind]
             if item.target and item.target not in fragment:
                 action = 'ambiguous'
             result.append(dict(item.model_dump(exclude_none=True), action=action, fragment=fragment))
@@ -49,6 +50,14 @@ class ProjectWork:
             if len(matches) == 1:
                 return matches[0]
         return None
+
+    @staticmethod
+    def source_version(prompt):
+        versions = set(re.findall(r'第\s*([1-9][0-9]{0,17})\s*版', prompt))
+        versions.update(re.findall(r'(?i)(?<![a-z0-9])v([1-9][0-9]{0,17})(?![a-z0-9])', prompt))
+        if len(versions) > 1:
+            raise StateConflict('请只指定一个来源版本。')
+        return int(versions.pop()) if versions else None
 
     def resolve(self, value: str) -> Path:
         if value == '当前目录' and self.launch_directory is not None:

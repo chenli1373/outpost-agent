@@ -551,12 +551,35 @@ class RuntimeStore:
             initialize_history_index(db)
         self.inputs = SessionInputs(store)
 
+    def work_source(self, task_id, *, policy, through_artifact, version=None, db=None):
+        """只定位收到请求前已完成的文字成果。派生额外携带原目标，不复制授权或工具历史。"""
+        if policy not in {'reference', 'fork'}:
+            raise StateConflict('无效的工作来源策略。')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            row = db.execute("""SELECT t.goal,t.updated_at,a.id AS artifact_id,a.version,a.status,
+                    a.session_id,m.id AS message_id,m.content FROM runtime_tasks t
+                JOIN runtime_artifacts a ON a.task_id=t.id AND a.kind='runtime_response'
+                JOIN runtime_messages m ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
+                WHERE t.id=? AND t.mode='interactive' AND t.status='completed' AND t.session_deleted_at IS NULL
+                    AND t.session_archived=0 AND m.role='assistant' AND (? IS NULL OR a.version=?)
+                ORDER BY a.id DESC LIMIT 1""", (task_id, version, version)).fetchone()
+            if (not row or row['artifact_id'] > through_artifact or row['status'] != 'ready'
+                    or self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}):
+                raise StateConflict('来源成果不可用或已经变化，请核对任务与版本。')
+            data = {'result': row['content']}
+            if policy == 'fork':
+                data['goal'] = row['goal']
+            payload = json.dumps(data, ensure_ascii=False)
+            return dict(policy=policy, task_id=task_id, artifact_id=row['artifact_id'], version=row['version'],
+                        session_id=row['session_id'], message_id=row['message_id'], updated_at=row['updated_at'],
+                        digest=sha256(payload.encode()).hexdigest(), payload=payload)
+
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
                           input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
                           project_rules=None, project_progress=False, project_access=None, record_input=None,
-                          initial_turn_ceiling=None, **task_options):
+                          initial_turn_ceiling=None, work_source=None, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -575,6 +598,13 @@ class RuntimeStore:
                 if project_progress:
                     self._event(db, task_id, session_id, 'project_progress_started', {})
             now = _now()
+            if work_source:
+                current = self.work_source(work_source['task_id'], policy=work_source['policy'], db=db,
+                                           through_artifact=work_source['artifact_id'], version=work_source['version'])
+                if current != work_source:
+                    raise StateConflict('受理前来源成果已变化。')
+                self._event(db, task_id, session_id, 'work_source_pinned',
+                            {key: value for key, value in current.items() if key != 'payload'})
             if prepare_messages is None:
                 system = system_messages(task_id)
             else:

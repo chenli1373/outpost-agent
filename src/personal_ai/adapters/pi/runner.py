@@ -71,7 +71,7 @@ class InboxSelection(BaseModel):
 
 class WorkOperation(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'ambiguous']
+    kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous']
     fragment: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
     target: str = Field(default='', max_length=4096)
     operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'] | None = None
@@ -90,7 +90,7 @@ class WorkRoute(BaseModel):
     # One envelope is shared by the main session, CLI, desktop and WeChat.
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
-    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch']
+    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch', 'reference', 'fork']
     operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
     target: str = Field(default='', max_length=4096)
     materials: InboxSelection | None = None
@@ -131,7 +131,7 @@ class WorkRoute(BaseModel):
             raise ValueError('工作控制不能新建跟进')
         if self.action == 'current' and self.target:
             raise ValueError('当前目录不接受额外目标')
-        if self.action in ('project', 'resume') and (not self.target.strip() or '://' in self.target):
+        if self.action in ('project', 'resume', 'reference', 'fork') and (not self.target.strip() or '://' in self.target):
             raise ValueError('请指定有效的项目名称或路径')
         return self
 

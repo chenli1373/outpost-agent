@@ -25,6 +25,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Reques
 from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 
+from ...persistence.migration import backup_dispatch_upgrade
 from ...application.desktop_documents import Upload
 from ...application.model_connections import ModelConnectionInput, ModelConnectionStore
 from ...application.document_routing import classify_request
@@ -1940,6 +1941,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise RuntimeError('Another service is already using this state directory') from error
+            backup_dispatch_upgrade((state / 'tickets.sqlite3').absolute())
             store = Store(state / 'tickets.sqlite3')
             material_inbox = InboxArchive(inbox_root, store) if unified_inbox else None
             load_registered_models()
@@ -3799,14 +3801,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
-        async def start_direct_work(prompt, route, *, receipt, entry, request_id, task_boundary, wechat_generation=None):
+        async def start_direct_work(prompt, route, *, receipt, entry, request_id, task_boundary, artifact_boundary, wechat_generation=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
             project = project_work()
             action, target = route['action'], route.get('target', '').strip()
-            selected = None
-            if action == 'resume':
+            selected = source = None
+            if action in {'resume', 'reference', 'fork'}:
                 candidates = [row for row in proactive.direct_work_candidates(receipt) if row['id'] <= task_boundary]
                 if wechat_generation is not None:
                     candidates = [row for row in candidates if clawbot.connector.is_shared(row['id'])]
@@ -3814,7 +3816,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if selected is None:
                     options = [f"#{row['id']} · {row['title'][:80]}" for row in candidates[-8:]]
                     return {'started': False, 'message': '\n'.join([
-                        '未能唯一定位要续办的任务。请指定任务编号，尚未执行。', *options])}
+                        '未能唯一定位来源任务。请指定任务编号，尚未执行。', *options])}
                 root = project.resolve(selected['directory'])
                 if str(root) != selected['directory']:
                     raise StateConflict('工作目录已变化，请重新确认。')
@@ -3834,7 +3836,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not access['trusted'] and (wechat_generation is not None or root != Path(launch_directory).resolve()):
                 raise StateConflict('请先在本机核对并授权目标目录，尚未派发。')
             trust = 'saved' if access['trusted'] else None
-            if selected:
+            if selected and action in {'reference', 'fork'}:
+                require_task_model(selected['id'])
+                source = runtime_service.runtime.work_source(selected['id'], policy=action,
+                    through_artifact=artifact_boundary, version=project.source_version(prompt))
+            if selected and action == 'resume':
                 task_id = selected['id']
                 if selected['status'] == 'running':
                     def bind_queue(db, number):
@@ -3860,9 +3866,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 request_id=request_id, prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
-            result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, entry=entry)
+            result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source, entry=entry)
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
-                    'status': result['status'], 'reused': False, 'queued': False, 'input_id': input_ref['id']}
+                    'status': result['status'], 'reused': False, 'queued': False, 'input_id': input_ref['id'],
+                    'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox,
@@ -3899,7 +3906,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 decision.update(error_category=type(error).__name__, error=str(error)[:300])
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
-        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, entry='desktop'):
+        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, entry='desktop'):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4072,7 +4079,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
-                submit_kwargs.update(record_input=bind_input, delegated=True)
+                submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source)
+                if work_source and require_task_model(work_source['task_id']) != selection:
+                    raise StateConflict('来源任务和当前模型配置不同，请先核对资料共享范围。')
             if record_trial is not None:
                 submit_kwargs['record_input'] = record_trial
             if request.upload:
@@ -6285,7 +6294,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
                 with store.session() as db:
-                    task_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_tasks').fetchone()[0]
+                    task_boundary, artifact_boundary = db.execute('''SELECT
+                        coalesce((SELECT max(id) FROM runtime_tasks),0),
+                        coalesce((SELECT max(id) FROM runtime_artifacts),0)''').fetchone()
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
@@ -6338,7 +6349,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 result = dict(started=False, status='waiting', message=f'请明确第 {item["position"]} 项的要求和目标，尚未执行。')
                             else:
                                 result = await start_direct_work(
-                                    fragment, proposal, receipt=receipt, request_id=item['operation_id'], task_boundary=task_boundary,
+                                    fragment, proposal, receipt=receipt, request_id=item['operation_id'],
+                                    task_boundary=task_boundary, artifact_boundary=artifact_boundary,
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     wechat_generation=wechat_generation)
                         except (StateConflict, HTTPException) as error:

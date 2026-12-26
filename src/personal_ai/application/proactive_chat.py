@@ -342,7 +342,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         new_draft = bool(route and route.action == 'draft')
         if new_draft:
             route = None
-        work_request = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume', 'batch'} else None
+        work_request = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume', 'batch', 'reference', 'fork'} else None
         if work_request and hints and (dispatch := hints.get('dispatch')):
             if not previous or previous['id'] != dispatch['origin'] or previous['role'] != 'user':
                 raise StateConflict('本轮消息已变化，未派发。')

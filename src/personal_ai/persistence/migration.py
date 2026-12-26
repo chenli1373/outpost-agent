@@ -156,3 +156,33 @@ def migration_contract(db):
                 trigger_count=sum(kind == 'trigger' for kind, *_ in schema['objects']),
                 checked_fields=checked, skipped_tables=skipped, issues=findings,
                 note='只检查列出的源库字段和约束，本次未连接 PostgreSQL 或执行迁移。')
+
+
+def backup_dispatch_upgrade(path):
+    """服务独占锁内、任何写入前备份旧库；校验失败不得继续升级。"""
+    from contextlib import closing
+    from pathlib import Path
+    import sqlite3
+    from tempfile import NamedTemporaryFile
+
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as original:
+        tables = {r[0] for r in original.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if 'work_dispatch_operations' in tables or not tables.intersection({'main_work_tasks', 'runtime_tasks'}):
+            return None
+        # SQLite backup 包括已提交的 WAL，不复制运行锁或外部配置。
+        with NamedTemporaryFile(dir=path.parent, prefix='before-dispatch-', suffix='.sqlite3', delete=False) as f:
+            backup = Path(f.name)
+        with closing(sqlite3.connect(backup)) as copy:
+            original.backup(copy)
+        with closing(sqlite3.connect(backup.as_uri() + '?mode=ro', uri=True)) as check:
+            if check.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+                raise StateConflict('任务升级前备份未通过完整性检查，未升级。')
+            for table in tables.intersection({'main_work_tasks', 'runtime_tasks', 'runtime_sessions',
+                                              'runtime_attempts', 'runtime_input_queue', 'runtime_artifacts',
+                                              'runtime_delivery_attempts', 'main_conversation_messages'}):
+                count = f'SELECT count(*) FROM {table}'
+                if original.execute(count).fetchone() != check.execute(count).fetchone():
+                    raise StateConflict('备份期间工作记录已变化，未升级。')
+        return backup
