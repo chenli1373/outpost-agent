@@ -69,12 +69,29 @@ class InboxSelection(BaseModel):
         return self
 
 
+class WorkOperation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'ambiguous']
+    fragment: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+    target: str = Field(default='', max_length=4096)
+    operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'] | None = None
+
+    @model_validator(mode='after')
+    def validate_kind(self):
+        query = self.operation in ('inspect', 'summarize')
+        if ((self.kind == 'task_query') != query or
+                (self.kind == 'task_control') != (self.operation is not None and not query)):
+            raise ValueError('操作和工作类型不匹配')
+        return self
+
+
 class WorkRoute(BaseModel):
     model_config = ConfigDict(extra='forbid')
     # One envelope is shared by the main session, CLI, desktop and WeChat.
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
-    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft']
+    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch']
+    operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
     target: str = Field(default='', max_length=4096)
     materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
@@ -90,6 +107,10 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if (self.action == 'batch') != (self.operations is not None):
+            raise ValueError('复合委托必须包含有序操作')
+        if self.operations and (self.target or self.progress is not None):
+            raise ValueError('复合委托只能逐项指定目标')
         if self.action == 'draft' and (self.target or self.progress is not None):
             raise ValueError('文稿回复不能附带操作')
         if (self.materials is not None) != (self.action == 'client_control' and self.target.startswith('inbox.')):

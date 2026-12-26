@@ -306,7 +306,7 @@ class ConversationLedger:
                     return 'completed', json.loads(row['response_json'])
                 if row['status'] in {'pending', 'running'}:
                     raise StateConflict('这条消息正在处理中，请勿重复提交。')
-                if row['status'] == 'failed':
+                if row['status'] in {'failed', 'cancelled'}:
                     # A failed request may be retried only by sending a new id.
                     raise StateConflict('这条消息此前处理失败，请重新发送。')
             db.execute('''INSERT INTO conversation_decisions

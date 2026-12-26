@@ -2,6 +2,7 @@
 from .agent_execution import AgentProfile, agent_budget, execute_agent
 from .network_consent import NetworkConsent
 from .work_progress import ACTIONS
+from .project_work import ProjectWork
 
 
 import asyncio
@@ -44,6 +45,25 @@ def require_draft_access(required, visible):
         raise DraftMemoryRestricted('无法核对这份旧稿当时用了哪些个人记忆。请先在本机查看原稿，再发来愿意分享的部分。')
     if not required <= visible:
         raise DraftMemoryRestricted('这份原稿可能包含当前未授权的个人记忆，已停止改写。可以在本机查看原稿，再把愿意分享的部分发给我。')
+
+
+def work_preview_text(plan, channel, *, receipt=None):
+    lines = [plan['message']]
+    states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
+              'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
+              'cancelled': '已取消', 'awaiting_user': '等你确认'}
+    for row in plan['candidates']:
+        title = row['title'].partition('\n')[0].strip()[:48]
+        lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
+    if plan['intent'] in ACTIONS and plan['candidates']:
+        plan['label'] = ACTIONS[plan['intent']][0]
+        if receipt is not None or channel == 'wechat':
+            suffix = f' 回执 #{receipt}' if receipt is not None else ''
+            example = plan['candidates'][0]['id']
+            lines.append(f"尚未执行。确认请回复「确认{plan['label']} #{example}{suffix}」，任务编号换成你选的工作。")
+        else:
+            lines.append('尚未执行，请先核对并确认。')
+    return '\n'.join(lines)
 
 
 async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
@@ -322,7 +342,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         new_draft = bool(route and route.action == 'draft')
         if new_draft:
             route = None
-        work_request = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume'} else None
+        work_request = route.model_dump(exclude_none=True) if route and route.action in {'current', 'project', 'resume', 'batch'} else None
+        if work_request and hints and (dispatch := hints.get('dispatch')):
+            if not previous or previous['id'] != dispatch['origin'] or previous['role'] != 'user':
+                raise StateConflict('本轮消息已变化，未派发。')
+            work_request = dict(dispatch, operations=ProjectWork.operations(dispatch['prompt'], route))
         if route and route.action == 'client_control':
             if route.target not in controls:
                 raise StateConflict('当前入口未开放这项操作。')
@@ -338,21 +362,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if route and route.action == 'manage_work':
             if hints is not None and (preview := hints.get('preview_work')):
                 plan = hints['work_preview'] = preview(route)
-                lines = [plan['message']]
-                states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
-                          'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
-                          'cancelled': '已取消', 'awaiting_user': '等你确认'}
-                for row in plan['candidates']:
-                    title = row['title'].partition('\n')[0].strip()[:48]
-                    lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
-                if plan['intent'] in ACTIONS and plan['candidates']:
-                    plan['label'] = ACTIONS[plan['intent']][0]
-                    if hints.get('channel') == 'wechat':
-                        example = plan['candidates'][0]['id']
-                        lines.append(f"尚未执行。确认请回复「确认{plan['label']} #{example}」，编号换成你选的工作。")
-                    else:
-                        lines.append('尚未执行，请先核对并确认。')
-                text = '\n'.join(lines)
+                text = work_preview_text(plan, hints.get('channel'))
             else:
                 text = '当前无法核对工作进度，未执行操作。'
         direct_work = bool(delegation_routes is not None and work_request)

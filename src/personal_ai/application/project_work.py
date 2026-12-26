@@ -16,6 +16,27 @@ class ProjectWork:
         self.launch_directory = launch_directory
 
     @staticmethod
+    def operations(prompt, route):
+        """只允许拆分原文，不接受模型改写、重排或遗漏限定条件。"""
+        if not route.operations:
+            return [dict(route.model_dump(exclude_none=True), fragment=prompt)]
+        rest = prompt.strip()
+        result = []
+        for item in route.operations:
+            fragment = item.fragment.strip()
+            if not rest.startswith(fragment):
+                raise StateConflict('无法完整核对各项要求，请分开提交。')
+            rest = rest[len(fragment):].lstrip(' ，,；;。\t\r\n')
+            action = {'new_task': 'project' if item.target else 'current', 'task_append': 'resume',
+                      'task_control': 'manage_work', 'task_query': 'manage_work', 'ambiguous': 'ambiguous'}[item.kind]
+            if item.target and item.target not in fragment:
+                action = 'ambiguous'
+            result.append(dict(item.model_dump(exclude_none=True), action=action, fragment=fragment))
+        if rest:
+            raise StateConflict('有未核对的要求，请分开提交。')
+        return result
+
+    @staticmethod
     def continuation(prompt, target, candidates):
         """续办必须有用户本轮给出的唯一任务引用，目录和更新时间不是引用。"""
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))

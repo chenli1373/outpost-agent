@@ -88,7 +88,7 @@ from ...application.conversation_hardening import (ConversationLedger, Execution
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, WorkConfirmation, preview as work_progress_preview
-from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access
+from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
@@ -99,7 +99,7 @@ from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
 from ...adapters.pi.balance import balance_route, query_balance
-from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError
+from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, WorkRoute
 from ...workflows import Workflow
 from ...workflows.research import SPEC as RESEARCH_WORKFLOW
 from ...workflows.weekly import SPEC as WEEKLY_WORKFLOW
@@ -2229,6 +2229,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if set_persona is not None:
                         set_persona(persona.prompt())
             store.recover()
+            if managed_runtime:
+                proactive.recover_dispatches()
             evaluations.recover()
             if isinstance(runtime_service, RuntimeService):
                 await lifecycle().startup(discovery)
@@ -2697,14 +2699,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if plan := response.get('work_preview'):
                 return dict(plan, routing='agent_loop', message_id=response['message_id'],
                             request_id=response['request_id'], decision_id=response['decision_id'], target=response['target'])
-            work_request = response.get('work_request')
-            if work_request:
-                result = await asyncio.to_thread(work_progress_plan, request, 'create')
-                result['routing'] = 'agent_loop'
-                result['message_id'] = response.get('message_id')
-                result.update(work_request=work_request, request_id=response['request_id'],
-                              decision_id=response['decision_id'], target=response['target'])
-                return result
             assistant = next((item['content'] for item in reversed(response.get('messages', ()))
                               if item.get('role') == 'assistant'), response.get('message', ''))
             return {
@@ -2747,10 +2741,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             owner = request.thread_id or proactive.active_session_id()
             if request.thread_id:
                 proactive.require_conversation('work', owner)
-            last = proactive.messages(session_id=owner, limit=1)
-            if not last or request.message_id != last[0]['id']:
+            if not proactive.has_reply(owner, request.message_id):
                 raise StateConflict('会话已变化，请重新核对操作。')
-            WorkConfirmation(store, 'local', owner).claim(request.action, request.task_id, last[0]['id'],
+            WorkConfirmation(store, 'local', owner).claim(request.action, request.task_id, request.message_id,
                                                          prompt=request.prompt, revision=request.revision)
             plan = work_progress_plan(request, request.action, {request.task_id})
             result = await apply_work_action(request, plan)
@@ -3806,7 +3799,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
-        async def start_direct_work(prompt, route, *, receipt, entry, request_id, wechat_generation=None):
+        async def start_direct_work(prompt, route, *, receipt, entry, request_id, task_boundary, wechat_generation=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -3814,12 +3807,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             action, target = route['action'], route.get('target', '').strip()
             selected = None
             if action == 'resume':
-                candidates = proactive.direct_work_candidates(receipt)
+                candidates = [row for row in proactive.direct_work_candidates(receipt) if row['id'] <= task_boundary]
                 if wechat_generation is not None:
                     candidates = [row for row in candidates if clawbot.connector.is_shared(row['id'])]
                 selected = project.continuation(prompt, target, candidates)
                 if selected is None:
-                    options = [f"#{row['id']} · {row['title']}" for row in candidates[-8:]]
+                    options = [f"#{row['id']} · {row['title'][:80]}" for row in candidates[-8:]]
                     return {'started': False, 'message': '\n'.join([
                         '未能唯一定位要续办的任务。请指定任务编号，尚未执行。', *options])}
                 root = project.resolve(selected['directory'])
@@ -3837,8 +3830,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
                 input_ref['id'] = input_id
 
-            trust = ('saved' if runtime_service.directory_trust(root).get('trusted')
-                      else runtime_service.directory_identity(root))
+            access = runtime_service.directory_trust(root)
+            if not access['trusted'] and (wechat_generation is not None or root != Path(launch_directory).resolve()):
+                raise StateConflict('请先在本机核对并授权目标目录，尚未派发。')
+            trust = 'saved' if access['trusted'] else None
             if selected:
                 task_id = selected['id']
                 if selected['status'] == 'running':
@@ -3862,7 +3857,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
             directory = str(root)
             request = RuntimeTaskRequest(
-                prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
+                request_id=request_id, prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, entry=entry)
@@ -6082,6 +6077,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         reply = next((row['content'] for row in result['messages'] if row['id'] == result['message_id']), None)
         if reply is None:
             raise StateConflict('微信聊天回复不可用')
+        if len(result.get('work_operations', ())) > 1:
+            replies = {row['id']: row['content'] for row in result['messages']}
+            return '\n'.join(replies[item['receipt']] for item in result['work_operations'])
         if proposal := result.get('client_control'):
             return {'client_control': proposal, 'message_id': result['message_id']}
         if model_question(reply):
@@ -6175,7 +6173,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         label = {'time':'已更新时间','text':'已更新内容','run':'已提交运行','cancel':'已取消','resume':'已恢复','pause':'已暂停'}[action]
         return f'计划 #{number} {label}。'
 
-    async def _reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None):
+    async def _reply_main_conversation(request: MainConversationPrompt, *, bound_owner, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None):
         nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
@@ -6192,6 +6190,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return binding
 
         async with foreground_reply():
+            if bound_owner is not None and session_id is None and proactive.active_session_id() != bound_owner:
+                raise StateConflict('排队时总会话已切换，请在原会话重新发送。')
             cancel_dream()
             is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
             if wechat_generation is not None:
@@ -6222,25 +6222,32 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     receipt = proactive.record_control_history(request.prompt,text,session_id=owner)
                     return {'message_id':receipt['reply_message_id'],'messages':proactive.messages(session_id=owner),
                             'conversation_space':'main','session_kind':'main_conversation'}
-            if (wechat_generation is not None and not is_proactive and managed_runtime and not request.images
-                    and (confirm := re.fullmatch(r'确认([^#\s]+)\s*#([1-9][0-9]{0,17})', request.prompt.strip()))
+            if (not is_proactive and managed_runtime and not request.images and not request.draft_base
+                    and (confirm := re.fullmatch(r'确认([^#\s]+)\s*#([1-9][0-9]{0,17})(?:\s+回执\s*#([1-9][0-9]{0,17}))?[。！]?', request.prompt.strip()))
+                    and (confirm[3] or wechat_generation is not None)
                     and (action := next((key for key, (label, _) in WORK_PROGRESS_ACTIONS.items() if label == confirm[1]), None))):
                 number = int(confirm[2])
-                last = proactive.messages(session_id=session_id, limit=1)
+                channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
                 try:
-                    if not last or not clawbot.connector.is_shared(number):
+                    if wechat_generation is not None and not clawbot.connector.is_shared(number):
                         raise StateConflict('请先确认这项工作仍在微信共享范围内。')
-                    pending = WorkConfirmation(store, f'wechat:{wechat_generation}', session_id)
-                    prompt, revision = pending.claim(action, number, last[0]['id'])
-                    control = WorkProgressAction(message_id=last[0]['id'], prompt=prompt, task_id=number, action=action, revision=revision, confirmed=True)
+                    last = proactive.messages(session_id=bound_owner, limit=1)
+                    reply_id = int(confirm[3]) if confirm[3] else last[0]['id'] if last else None
+                    if not reply_id or not proactive.has_reply(bound_owner, reply_id):
+                        raise StateConflict('未找到对应回执，请重新核对工作。')
+                    pending = WorkConfirmation(store, channel, bound_owner)
+                    prompt, revision = pending.claim(action, number, reply_id)
+                    control = WorkProgressAction(message_id=reply_id, prompt=prompt, task_id=number,
+                                                 action=action, revision=revision, confirmed=True)
                     plan = work_progress_plan(control, action, {number})
-                    validate_share()
+                    if wechat_generation is not None:
+                        validate_share()
                     result = await apply_work_action(control, plan)
                     text = result['message']
                 except StateConflict as error:
                     text = str(error)
-                receipt = proactive.record_control_history(request.prompt, text, session_id=session_id)
-                return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=session_id),
+                receipt = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
+                return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=bound_owner),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
             if model_catalog is not None or request.model_alias is not None:
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
@@ -6263,7 +6270,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 except DraftMemoryRestricted as error:
                     raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             content = request.prompt
-            proactive.user_activity(
+            origin = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 answer_to=request.answer_to)
@@ -6277,12 +6284,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 hints.update(conversation_hints)
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
-                def preview_work(route):
-                    visible = None
+                with store.session() as db:
+                    task_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_tasks').fetchone()[0]
+                hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
+                def preview_work(route, fragment=request.prompt):
+                    if len(fragment) > 4000:
+                        raise StateConflict('控制要求过长，请缩短后单独提交。')
+                    visible = {task['id'] for task in work_sessions() if task['id'] <= task_boundary}
                     if wechat_generation is not None:
                         validate_share()
-                        visible = {task['id'] for task in work_sessions() if clawbot.connector.is_shared(task['id'])}
-                    plan = work_progress_plan(WorkProgressDialogue(prompt=request.prompt), route.operation,
+                        visible = {number for number in visible if clawbot.connector.is_shared(number)}
+                    plan = work_progress_plan(WorkProgressDialogue(prompt=fragment), route.operation,
                                               visible, route)
                     if wechat_generation is not None:
                         plan.pop('handoffs', None)
@@ -6300,18 +6312,44 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     images=tuple(item.model_dump() for item in request.images), workspace_chat=routing_enabled)
                 # 总会话明确交办后直接进入 Runtime：不创建交接草稿，也不要求二次确认。
                 work_request = hints.pop('work_request', None) if routing_enabled and managed_runtime else None
+                hints.pop('dispatch', None)
                 if work_request:
-                    if wechat_generation is not None:
-                        validate_share()
-                    work_task = await start_direct_work(
-                        request.prompt, work_request, receipt=message_id, request_id=request_id,
-                        entry='wechat' if wechat_generation is not None else request.entry,
-                        wechat_generation=wechat_generation)
-                    hints['work_task'] = work_task
-                    if work_task.get('started') is False:
-                        with store.session() as db:
-                            db.execute("UPDATE main_conversation_messages SET content=? WHERE id=? AND source='reply'",
-                                       (work_task['message'], message_id))
+                    channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
+                    operations = proactive.dispatch_operations(request_id)
+                    results = []
+                    for item in operations:
+                        if wechat_generation is not None:
+                            validate_share()
+                        receipt = item['receipt']
+                        proposal = item.pop('proposal')
+                        fragment = proposal['fragment']
+                        action = proposal['action']
+                        try:
+                            if action == 'manage_work':
+                                selector = WorkRoute(action=action, operation=proposal['operation'], target=proposal['target'])
+                                plan = preview_work(selector, fragment)
+                                message = work_preview_text(plan, hints['channel'], receipt=receipt)
+                                waiting = plan['requires_confirmation'] and plan['candidates']
+                                if waiting:
+                                    WorkConfirmation(store, channel, bound_owner).offer(plan, receipt)
+                                result = dict(started=False, message=message, work_preview=plan,
+                                              status='waiting' if waiting else 'reviewed')
+                            elif action == 'ambiguous':
+                                result = dict(started=False, status='waiting', message=f'请明确第 {item["position"]} 项的要求和目标，尚未执行。')
+                            else:
+                                result = await start_direct_work(
+                                    fragment, proposal, receipt=receipt, request_id=item['operation_id'], task_boundary=task_boundary,
+                                    entry='wechat' if wechat_generation is not None else request.entry,
+                                    wechat_generation=wechat_generation)
+                        except (StateConflict, HTTPException) as error:
+                            result = dict(started=False, status='rejected',
+                                          message=str(error.detail if isinstance(error, HTTPException) else error))
+                        if result.get('started') is False:
+                            proactive.resolve_dispatch(receipt, result.setdefault('status', 'waiting'), result['message'])
+                        results.append({**item, **result})
+                    hints['work_operations'] = results
+                    if len(results) == 1:
+                        hints['work_task'] = results[0]
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。主会话上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:
@@ -6352,14 +6390,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('会话已变化，请重新核对计划。')
             if (plan := hints.get('work_preview')) and plan['candidates']:
                 channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
-                owner = session_id or proactive.active_session_id()
+                owner = bound_owner
                 WorkConfirmation(store, channel, owner).offer(plan, message_id)
             hints.pop('network_owner', None)
             hints.pop('preview_work', None)
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
-            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=session_id, display=True), 'persona_name': persona_name,
+            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=bound_owner, display=True), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),
@@ -6374,9 +6412,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('消息可能含有凭据，未发送给模型。请移除凭据后再试。')
         request_id = request_id or request.request_id
         is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
+        bound_owner = None if is_proactive else session_id or proactive.active_session_id()
         target = resolve_target(
             proactive=is_proactive,
-            conversation_id=proactive_session_id if is_proactive else session_id,
+            conversation_id=proactive_session_id if is_proactive else bound_owner,
             source='binding' if wechat_generation else 'default',
         )
         entry = ('wechat_text' if wechat_generation is not None else
@@ -6385,6 +6424,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
             previous_context={'answer_to': request.answer_to, 'draft_base': request.draft_base,
+                              'binding': wechat_generation,
                               'controls': request.client_controls, 'shown_materials': request.shown_materials, 'model': request.model_alias},
         )
         ledger = ConversationLedger(store)
@@ -6392,14 +6432,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if state == 'completed':
             return cached
         trace_store = TraceStore(store)
-        trace = trace_store.start(envelope.request_id, entry, session_id=proactive_session_id or session_id)
+        trace = trace_store.start(envelope.request_id, entry, session_id=proactive_session_id or bound_owner)
         conversation_operation = trace_store.operation(
             trace, kind='conversation_run', status='running',
-            session_id=proactive_session_id or session_id,
+            session_id=proactive_session_id or bound_owner,
             summary='普通会话 Agent Loop 已开始')
         try:
             with trace_scope(trace):
-                result = await _reply_main_conversation(request, proactive_session_id=proactive_session_id,
+                result = await _reply_main_conversation(request, bound_owner=bound_owner, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, request_id=envelope.request_id,
                                                     conversation_hints=conversation_hints)

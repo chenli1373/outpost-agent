@@ -181,6 +181,13 @@ class ProactiveChatRecords(WorkContext):
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                 queue_id INTEGER NOT NULL REFERENCES runtime_input_queue(id) ON DELETE CASCADE
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS work_dispatch_operations (
+                receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL REFERENCES conversation_decisions(request_id),
+                origin INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, proposal TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'proposed', UNIQUE(request_id,position)
+            )""")
             # 本机回执可能含文件名，只用于界面；模型历史、摘要和记忆不读取它。
             db.execute("""CREATE TABLE IF NOT EXISTS local_reply_receipts (
                 message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
@@ -523,6 +530,8 @@ class ProactiveChatRecords(WorkContext):
                                                session_id=session_id)
                 if answer_to is not None and not proactive_session:
                     db.execute('INSERT INTO main_question_answers VALUES (?,?)', (message, answer_to))
+                return message
+
     @staticmethod
     def _validate_question(db, owner, answer_to, *, local):
         last = db.execute('''SELECT id,source,content FROM main_conversation_messages
@@ -976,6 +985,19 @@ class ProactiveChatRecords(WorkContext):
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
+            if work_request and work_request.get('request_id'):
+                origin = work_request['origin']
+                if not db.execute("""SELECT 1 FROM main_conversation_messages u
+                        JOIN main_conversation_messages r ON r.session_id=u.session_id
+                        WHERE u.id=? AND u.role='user' AND r.id=? AND u.content=?""",
+                        (origin, message_id, work_request['prompt'])).fetchone():
+                    raise StateConflict('原消息或会话已变化，未派发。')
+                for position, proposal in enumerate(work_request['operations'], 1):
+                    receipt = message_id if position == 1 else self._append_message(
+                        db, 'assistant', source, text, now, session_id=session_id)
+                    db.execute("""INSERT INTO work_dispatch_operations(receipt,request_id,origin,position,proposal)
+                        VALUES (?,?,?,?,?)""", (receipt, work_request['request_id'], origin, position,
+                                                json.dumps(proposal, ensure_ascii=False)))
             if recall is not None:
                 db.execute('''INSERT INTO main_conversation_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
@@ -1231,11 +1253,67 @@ class ProactiveChatRecords(WorkContext):
                 db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)', (receipt, task_id, input_id))
         return record
 
+    def has_reply(self, owner, message_id):
+        with self.store.session() as db:
+            return bool(db.execute("""SELECT 1 FROM main_conversation_messages
+                WHERE session_id=? AND id=? AND role='assistant' AND source='reply'""",
+                (owner, message_id)).fetchone())
+
+    def recover_dispatches(self):
+        """仅重建已持久化的接单回执。未提交项不自动执行，也不重跑 Pi。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            interrupted = db.execute("""SELECT request_id,target_json FROM conversation_decisions d
+                WHERE d.status='running' AND EXISTS (SELECT 1 FROM work_dispatch_operations o
+                WHERE o.request_id=d.request_id)""").fetchall()
+            for request in interrupted:
+                key = request['request_id']
+                rows = db.execute("""SELECT o.*,m.content,m.source,m.created_at,l.task,l.input_id,q.queue_id
+                    FROM work_dispatch_operations o JOIN main_conversation_messages m ON m.id=o.receipt
+                    LEFT JOIN main_work_tasks l ON l.receipt=o.receipt
+                    LEFT JOIN work_receipt_queue q ON q.receipt=o.receipt
+                    WHERE o.request_id=? ORDER BY o.position""", (key,)).fetchall()
+                messages, results = [], []
+                for row in rows:
+                    receipt, content, status = row['receipt'], row['content'], row['status']
+                    if status == 'proposed':
+                        status, content = 'interrupted', '派发在受理前中断，此项未执行，请重新提交此项。'
+                        db.execute('UPDATE work_dispatch_operations SET status=? WHERE receipt=?', (status, receipt))
+                        db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (content, receipt))
+                    messages.append(dict(id=receipt, role='assistant', source=row['source'], content=content,
+                                         created_at=row['created_at'], image_count=0))
+                    results.append(dict(operation_id=f'dispatch:{receipt}', position=row['position'], receipt=receipt,
+                                        origin=row['origin'], status=status, task_id=row['task'], input_id=row['input_id'],
+                                        queue_id=row['queue_id'], started=row['task'] is not None, message=content))
+                response = dict(request_id=key, decision_id=key, idempotency_key=key, recovered=True,
+                                target=json.loads(request['target_json']), message_id=messages[0]['id'],
+                                messages=messages, work_operations=results, conversation_space='main',
+                                session_kind='main_conversation')
+                if len(results) == 1:
+                    response['work_task'] = results[0]
+                db.execute("""UPDATE conversation_decisions SET status='completed',completed_at=CURRENT_TIMESTAMP,
+                    decision_json=?,response_json=? WHERE request_id=? AND status='running'""",
+                    (json.dumps({'recovered': True}), json.dumps(response, ensure_ascii=False), key))
+
+    def dispatch_operations(self, request_id):
+        with self.store.session() as db:
+            return [dict(operation_id=f"dispatch:{row['receipt']}", receipt=row['receipt'],
+                         position=row['position'], origin=row['origin'], proposal=json.loads(row['proposal']),
+                         status=row['status']) for row in db.execute("""SELECT * FROM work_dispatch_operations
+                         WHERE request_id=? ORDER BY position""", (request_id,))]
+
+    def resolve_dispatch(self, receipt, status, message):
+        with self.store.session() as db:
+            if not db.execute("""UPDATE work_dispatch_operations SET status=?
+                    WHERE receipt=? AND status='proposed'""", (status, receipt)).rowcount:
+                raise StateConflict('操作已处理，请查看原回执。')
+            db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (message, receipt))
+
     def direct_work_candidates(self, receipt):
         """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""
         with self.store.session() as db:
             rows = db.execute("""SELECT DISTINCT t.id, t.status, p.directory,
-                    coalesce(t.session_name, substr(t.goal, 1, 80)) AS title
+                    coalesce(t.session_name, t.goal) AS title
                 FROM main_conversation_messages origin
                 JOIN main_conversation_messages m ON m.session_id=origin.session_id
                 JOIN main_work_tasks l ON l.receipt=m.id
@@ -1253,9 +1331,13 @@ class ProactiveChatRecords(WorkContext):
         text = f'任务 #{task_id} 已排队。' if queue_id is not None else f'已受理任务 #{task_id}。'
         updated = db.execute("""UPDATE main_conversation_messages SET content=?
             WHERE id=? AND role='assistant' AND source='reply'
-            AND NOT EXISTS (SELECT 1 FROM main_work_tasks WHERE receipt=?)""", (text, message_id, message_id))
+            AND NOT EXISTS (SELECT 1 FROM main_work_tasks WHERE receipt=?)
+            AND NOT EXISTS (SELECT 1 FROM work_dispatch_operations WHERE receipt=? AND status!='proposed')""",
+            (text, message_id, message_id, message_id))
         if not updated.rowcount:
             raise StateConflict('工作回执不存在或已经绑定。')
+        db.execute("UPDATE work_dispatch_operations SET status='accepted' WHERE receipt=? AND status='proposed'",
+                   (message_id,))
         db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)',
                    (message_id, task_id, input_id))
         if queue_id is not None:

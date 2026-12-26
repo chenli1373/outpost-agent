@@ -110,12 +110,12 @@ class WorkConfirmation:
 
     def offer(self, plan, message_id):
         rows = {str(row['id']): row['updated_at'] for row in plan['candidates']}
-        self.ledger.record_pending(context_id=self.key, owner=self.owner, conversation_id=self.session_id,
+        self.ledger.record_pending(context_id=f'{self.key}:{message_id}', owner=self.owner, conversation_id=self.session_id,
             kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
             prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id))
 
     def claim(self, action, task, message_id, *, prompt=None, revision=None):
-        pending = self.ledger.peek_pending(self.key, expected_revision=str(message_id))
+        pending = self.ledger.peek_pending(f'{self.key}:{message_id}', expected_revision=str(message_id))
         if pending is None:
             raise StateConflict('操作已处理或过期，请重新查看工作进度。')
         proposal = json.loads(pending['candidates'])['items']
@@ -125,6 +125,6 @@ class WorkConfirmation:
                 or (revision is not None and revision != expected)
                 or (prompt is not None and not focus and proposal['prompt'] != prompt.strip())):
             raise StateConflict('操作和上次核对的内容不一致，请重新确认。')
-        if not self.ledger.consume_pending(self.key, expected_revision=str(message_id)):
+        if not self.ledger.consume_pending(f'{self.key}:{message_id}', expected_revision=str(message_id)):
             raise StateConflict('这次操作已处理，请查看最新进度。')
         return proposal['prompt'], expected
