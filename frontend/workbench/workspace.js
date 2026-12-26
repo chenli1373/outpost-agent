@@ -2697,7 +2697,7 @@ const dailyPositions = new Map();
 // Only persist display text. Never replay a pending operation or reattach a file.
 let desktopReady = false, saveTimer;
 function saveDesktop(immediate=false) {
-  if (!desktopReady || !stamp) return;
+  if (!desktopReady || (!stamp && !retryRequest)) return;
   clearTimeout(saveTimer);
   if (!immediate) {saveTimer = setTimeout(()=>saveDesktop(true), 160); return;}
   const daily = new Map([...drafts].map(([id,item])=>[id,item.text]));
@@ -2718,7 +2718,7 @@ function restoreDesktop(saved) {
     dailySession = sessions.find(session => session.id === saved.mainId) || dailySession;
     current = saved.area === 'work' ? hub : dailySession;
     opened = saved.opened === '主动消息' ? '' : (saved.opened || '');
-    for (const [id,text] of saved.daily || []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
+    for (const [id,text] of saved.main ?? saved.daily ?? []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
     editor.value = current.draft || drafts.get(current.id)?.text || '';
     $('#theme').value = saved.theme || 'system'; theme();
     if (saved.sidebarHidden) { document.body.classList.add('hide-nav'); setNavigationToggle(false); }
@@ -2781,10 +2781,6 @@ async function stopCurrentChat() {
 }
 async function sync(text, target, sentImages=[], requestId=null) {
   if (busy) return;
-  // While a message is in flight, keep the editor read-only. This prevents a
-  // draft typed during the request from being confused with the submitted
-  // message when the response switches/reconciles the session.
-  const submittedText = text;
   busy = true;
   activeRequestId = text ? requestId : null;
   stopLiveTracePolling();
@@ -2796,7 +2792,6 @@ async function sync(text, target, sentImages=[], requestId=null) {
     renderLiveTrace(null);
   }
   $('#stopButton').hidden = !(area === 'daily' && text);
-  if (text) editor.readOnly = true;
   if (!stamp) setConnectionState('connecting');
   let stale = false;
   $('#sendButton').disabled = true;
@@ -2855,15 +2850,11 @@ async function sync(text, target, sentImages=[], requestId=null) {
     drawer(false);
     model = data.model || model;
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
-    if (submittedText) {
-      // A successful response is the commit point for the message. Clear both
-      // the visible editor and the per-session draft so a later render,
-      // desktop save, or session reconciliation cannot resurrect the sent
-      // request. Failed/unknown requests take the recovery path below and
-      // deliberately keep the original text.
-      current.draft = '';
+    if (text) {
+      // 请求发出后编辑器只属于下一条草稿，即使用户又输入了相同文字。
+      rememberVisibleSession();
       drafts.delete(current.id);
-      if (editor.value.trim() === submittedText.trim() || !editor.value.trim()) editor.value = '';
+      saveDesktop(true);
     }
     setConnectionState('connected');
     retryRequest = null;
@@ -2877,6 +2868,8 @@ async function sync(text, target, sentImages=[], requestId=null) {
       editor.value = [text,editor.value].filter(Boolean).join('\n');
       retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
       attachments = [...sentImages.map(item => ({...item})), ...attachments];
+      rememberVisibleSession();
+      saveDesktop(true);
       renderAttachments();
     }
     requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
@@ -3105,6 +3098,11 @@ function send() {
   const referenceCount = sentImages.filter(item => item.kind === 'file').length;
   current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live});
   editor.value = '';
+  if (live) {
+    current.draft = '';
+    drafts.delete(current.id);
+    saveDesktop(true);
+  }
   renderAttachments();
   render();
   feed.scrollTop = feed.scrollHeight;
@@ -3306,7 +3304,7 @@ async function pollConversation() {
     });
     if (!response.ok) return;
     const data = await response.json();
-    if (String(data.owner) !== String(current.id) || previousStamp !== stamp) return;
+    if (busy || area !== 'daily' || String(data.owner) !== String(current.id) || previousStamp !== stamp) return;
     const incoming = data.messages || [];
     const previousLast = current.messages.at(-1);
     const incomingLast = incoming.at(-1);
