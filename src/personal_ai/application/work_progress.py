@@ -106,8 +106,20 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             if number:
                 rows = [t for t in rows if t['id'] == int(number[1])]
             else:
-                rows = [t for t in rows if target.casefold() in t['title'].partition('\n')[0].casefold()
-                        or target.casefold() in (t.get('project_label') or '').casefold()]
+                exact = [t for t in rows if target.casefold() in t['title'].partition('\n')[0].casefold()
+                         or target.casefold() in (t.get('project_label') or '').casefold()]
+                if exact:
+                    rows = exact
+                elif intent in ACTIONS:
+                    # The model may shorten a user-provided topic while retaining
+                    # the target in the original text. Do not execute on similarity;
+                    # use stable-term intersection only to produce confirmation
+                    # candidates. An empty intersection remains empty.
+                    target_terms = runtime.reference_terms(target)
+                    rows = [t for t in rows if target_terms.intersection(
+                        runtime.reference_terms(t.get('title') or ''))]
+                else:
+                    rows = []
         if route.days_ago is not None:
             day = datetime.now().date() - timedelta(days=route.days_ago)
             rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == day]
