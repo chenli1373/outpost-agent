@@ -88,7 +88,7 @@ from ...application.work_dreams import consolidate
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, WorkChoice, WorkConfirmation, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, WorkChoice, WorkConfirmation, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
@@ -2663,6 +2663,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                              project_label=Path(row['directory']).name if row['directory'] else row['work_progress_project'],
                              **runtime_service.runtime.work_display(row['work_display'], row['status'])) for row in rows]
 
+        def work_counts(tasks):
+            visible = {item['id'] for item in tasks}
+            pending = [item for item in TaskDecisions(runtime_service).pending() if item.get('task_id') in visible]
+            approvals = {item['task_id'] for item in pending if item['type'] not in {'runtime_watch', 'runtime_recovery'}}
+            attention = {item['id'] for item in tasks if item['status'] in ATTENTION}
+            attention.update(item['task_id'] for item in pending)
+            return {'total': len(tasks), 'running': sum(item['status'] in {'running', 'pending'} for item in tasks),
+                    'pending_approval': len(approvals), 'needs_attention': len(attention - approvals)}
+
         @app.get('/runtime/work-progress')
         def work_progress(collapsed: bool | None = None):
             items = [item for item in work_sessions() if collapsed is None or item['collapsed'] == collapsed]
@@ -2692,22 +2701,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.thread_id:
                 proactive.require_conversation('work', session_id)
             tasks = work_sessions()
-            catalog = [
-                {'id': item['id'], 'title': item['title'], 'status': item['status'],
-                 'focused': bool(item.get('focused')), 'updated_at': item['updated_at']}
-                for item in tasks
-            ]
-            hints = {
-                'channel': 'desktop',
-                'work_status': {
-                    'total': len(catalog),
-                    'running': sum(item['status'] in {'running', 'pending'} for item in catalog),
-                    'pending_approval': 0,
-                    'needs_attention': sum(item['status'] in {'blocked', 'failed', 'interrupted', 'awaiting_user'}
-                                           for item in catalog),
-                },
-                'work_catalog': catalog,
-            }
+            # 工作选择由同一轮的可见快照核对，不把全部历史标题放进模型输入。
+            hints = {'channel': 'desktop', 'work_status': work_counts(tasks)}
             # The normal helper needs the user prompt as a stored turn. Keep the
             # actual request construction in the shared reply path so idempotency,
             # target resolution and error handling stay identical to CLI/WeChat.
@@ -2747,16 +2742,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 tasks = [t for t in tasks if t['id'] == request.task_id]
                 if not tasks:
                     raise HTTPException(404, '找不到这项工作')
+            # 等待审批的任务可能仍是 running，必须在候选截断之前合并待办状态。
+            decisions = {}
+            if tasks:
+                for item in TaskDecisions(runtime_service).pending():
+                    decisions.setdefault(item['task_id'], []).append(item['missing'])
+            for task in tasks:
+                task['needs_decision'] = decisions.get(task['id'], [])
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
                                            suggestion=suggestion, route=route)
             if proactive is not None:
                 if result['candidates']:
                     for task in result['candidates']:
                         task['sources'] = []
-            if result['candidates']:
-                pending = TaskDecisions(runtime_service).pending()
-                for task in result['candidates']:
-                    task['needs_decision'] = [item['missing'] for item in pending if item['task_id'] == task['id']]
             return result
 
         @app.post('/runtime/work-progress/confirm')
@@ -2831,11 +2829,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             """Return the main session, isolated proactive chat and work counters."""
             daily = proactive.proactive_session() if proactive is not None else {'id': None, 'unread': False}
             tasks = work_sessions()
-            pending = TaskDecisions(runtime_service).pending()
-            approvals = {item['task_id'] for item in pending if item.get('task_id') and
-                         item['type'] not in {'runtime_watch', 'runtime_recovery'}}
-            running_statuses = {'running', 'pending'}
-            attention_statuses = {'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
             main_space = {
                     'space': 'main',
                     'session_role': 'main_conversation',
@@ -2862,10 +2855,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'work_tasks': {
                     'space': 'work',
                     'session_role': 'work_progress',
-                    'running': sum(item.get('status') in running_statuses for item in tasks),
-                    'pending_approval': len(approvals),
-                    'needs_attention': sum(item['id'] not in approvals and item['status'] in attention_statuses for item in tasks),
-                    'total': len(tasks),
+                    **work_counts(tasks),
                 },
             }
 

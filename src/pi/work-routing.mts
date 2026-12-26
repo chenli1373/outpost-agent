@@ -64,7 +64,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
         operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'handoff'] },
         target: { type: 'string', maxLength: 4096, description: '精确编号用 #数字，或仅填工作名称的连续片段。指代、时间和状态用筛选字段，其他情况留空。' },
         scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '全部、当前、上一个焦点或最近更新。没有明确指向时使用 all。' },
-        state: { type: 'string', enum: ['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'], description: '用户明确要求的状态。active 表示未结束。' },
+        state: { type: 'string', enum: ['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'], description: '查询待处理、需要用户介入的工作时用 attention（含待审批和受阻），不要省略。active 表示所有未结束的工作。' },
         days_ago: { type: 'integer', minimum: 0, maximum: 36500, description: '按本地更新日期筛选，今天为 0，昨天为 1。没有时间约束则省略。' },
       },
       required: ['operation', 'target'], additionalProperties: false,

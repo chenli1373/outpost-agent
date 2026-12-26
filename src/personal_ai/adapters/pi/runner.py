@@ -111,7 +111,7 @@ class WorkRoute(BaseModel):
     next_topic: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[^\n\r]+$')
     quote: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r'\S')
     scope: Literal['all', 'focused', 'previous', 'latest'] | None = None
-    state: Literal['active', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
+    state: Literal['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
     operation: Literal['inspect', 'summarize', 'pause', 'resume', 'retry',
                        'cancel', 'update', 'focus', 'approve'] | None = None

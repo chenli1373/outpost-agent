@@ -17,6 +17,7 @@ ACTIONS = {
     'update': ('补充要求', {'completed', 'running'}),
     'focus': ('设为当前工作', {'running', 'paused', 'pending', 'blocked', 'awaiting_user', 'failed', 'interrupted'}),
 }
+ATTENTION = {'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}
 TERMINAL = {'completed', 'cancelled', 'succeeded'}
 
 
@@ -46,6 +47,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None):
             rows = rows[:1]
         if route.state == 'active':
             rows = [t for t in rows if t['status'] not in TERMINAL]
+        elif route.state == 'attention':
+            rows = [t for t in rows if t['status'] in ATTENTION or t.get('needs_decision')]
         elif route.state:
             rows = [t for t in rows if t['status'] == route.state]
     if intent == 'summarize':

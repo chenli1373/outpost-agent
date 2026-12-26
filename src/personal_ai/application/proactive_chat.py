@@ -153,9 +153,6 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             control += '需要核实本机状态、历史操作或某次回复实际使用的记忆时，必须通过 client_control 请求对应记录，不能从本轮上下文推断。'
         if not proactive_session and hints and 'work_status' in hints:
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
-        if not proactive_session and hints and 'work_catalog' in hints:
-            control += ('\n本轮可用于定位工作的只读目录（仅用于选择，不代表已执行任何操作）：'
-                        + json.dumps(hints['work_catalog'], ensure_ascii=False))
         memory_model = memory_model or model
         work = []
         if history and not proactive_session and session_id is None:
