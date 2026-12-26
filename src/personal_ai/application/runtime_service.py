@@ -177,7 +177,7 @@ class RuntimeService:
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
                      admission: ExecutionAdmission | None = None,
-                     watch_baseline=False, upload=None, delegated=False, work_source=None):
+                     watch_baseline=False, upload=None, delegated=False, work_source=None, batch_item=False):
         self._validate_execution_admission(admission, operation='submit')
         if upload:
             upload.check(references, prompt)
@@ -266,6 +266,9 @@ class RuntimeService:
                 dispatch = (f'你正在执行 Outpost 已受理的任务 #{task_id}。用户原文中的派发、新建或后台运行要求已由总会话落实，'
                             '不是需要你再次执行的步骤。直接完成其中的业务要求；工具权限仅约束具体业务操作，'
                             '不要因缺少管理工具而否认已接单，也不要再次请求创建此任务。' if delegated else '')
+                if delegated and batch_item:
+                    dispatch += ('本任务是批量委托中已拆分的一项。原文中的总数量和分工描述针对整批，'
+                                 '只执行分给你的这一项，遵守共同要求。其余项已单独分派，不要追问或代做。')
                 contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location, dispatch) if content)
                 return contents, user
 
@@ -1142,6 +1145,9 @@ class RuntimeService:
                 if turn_slot_held:
                     release_slot()
                     turn_slot_held = False
+            # 进行中的模型请求可以返回，但暂停期间不提交结果，也不占用其他任务的执行槽。
+            while not resume_event.is_set():
+                await resume_event.wait()
 
         async def before_script_dispatch():
             nonlocal turn_slot_held
