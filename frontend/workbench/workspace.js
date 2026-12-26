@@ -221,7 +221,6 @@ function renderAttachments() {
   });
   $('#sendButton').disabled = !stamp || (busy && !acceptingQueue) || attachmentBusy > 0;
   $('#sendButton').textContent = acceptingQueue ? '排队' : '发送';
-  $('#delegate').disabled = !stamp || busy || attachmentBusy > 0;
 
 }
 async function addImage(file) {
@@ -2782,6 +2781,10 @@ async function stopCurrentChat() {
 }
 async function sync(text, target, sentImages=[], requestId=null) {
   if (busy) return;
+  // While a message is in flight, keep the editor read-only. This prevents a
+  // draft typed during the request from being confused with the submitted
+  // message when the response switches/reconciles the session.
+  const submittedText = text;
   busy = true;
   activeRequestId = text ? requestId : null;
   stopLiveTracePolling();
@@ -2793,6 +2796,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     renderLiveTrace(null);
   }
   $('#stopButton').hidden = !(area === 'daily' && text);
+  if (text) editor.readOnly = true;
   if (!stamp) setConnectionState('connecting');
   let stale = false;
   $('#sendButton').disabled = true;
@@ -2851,6 +2855,16 @@ async function sync(text, target, sentImages=[], requestId=null) {
     drawer(false);
     model = data.model || model;
     if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
+    if (submittedText) {
+      // A successful response is the commit point for the message. Clear both
+      // the visible editor and the per-session draft so a later render,
+      // desktop save, or session reconciliation cannot resurrect the sent
+      // request. Failed/unknown requests take the recovery path below and
+      // deliberately keep the original text.
+      current.draft = '';
+      drafts.delete(current.id);
+      if (editor.value.trim() === submittedText.trim() || !editor.value.trim()) editor.value = '';
+    }
     setConnectionState('connected');
     retryRequest = null;
     renderRecovery();
@@ -2873,7 +2887,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     $('#stopButton').hidden = true;
     if (!current.messages.some(message => message.trace)) renderLiveTrace(null, true);
     editor.readOnly = false;
-    $('#delegate').disabled = $('#sendButton').disabled = !stamp;
+    $('#sendButton').disabled = !stamp;
     const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     render();
     if (target) show('');
@@ -3019,7 +3033,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
 }
 async function submitMaterialTask(text, sentImages) {
   busy = true;
-  editor.readOnly = $('#sendButton').disabled = $('#delegate').disabled = true;
+  editor.readOnly = $('#sendButton').disabled = true;
   $('#notice').textContent = '正在提交材料任务…';
   try {
     const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
