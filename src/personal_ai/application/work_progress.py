@@ -148,6 +148,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
     rows = rows[:8]
+    # 先选择最近的候选，再在同一会话中按派发顺序展示，不改变控制和焦点语义。
+    if route and numbers and intent in {'inspect', 'summarize'} and all(t.get('dispatch_sequence') for t in rows):
+        rows.sort(key=lambda item: item['dispatch_sequence'])
     for task in rows:
         plan = runtime.resume_plan(task['id'])
         failures = runtime.project_archive_failures(task['id'])

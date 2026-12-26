@@ -2682,10 +2682,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_todo():
             return TaskDecisions(runtime_service).pending()
 
-        def work_sessions(connection=None):
+        def work_sessions(connection=None, *, owner=None):
             if connection is None:
                 with runtime_service.runtime.store.session() as db:
-                    return work_sessions(db)
+                    return work_sessions(db, owner=owner)
             rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.work_display,t.updated_at,t.created_at,t.project_digest AS project_id,
                     {SessionInputs.DESIRED_SQL} AS desired_revision,t.input_revision,t.applied_revision,t.result_revision,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
@@ -2694,11 +2694,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     coalesce(t.session_name,substr(t.goal,1,100)) AS title,p.directory,
                     (SELECT json_extract(detail,'$.label') FROM runtime_events WHERE type='work_progress_project'
                      AND task_id=t.id ORDER BY id DESC LIMIT 1) AS work_progress_project,
+                    (SELECT d.dispatch_sequence FROM work_dispatch_sequences d
+                     WHERE d.task=t.id AND d.owner=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))) AS dispatch_sequence,
+                    (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'
+                     ORDER BY id DESC LIMIT 1) AS latest_version,
                     (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                      ORDER BY attempt DESC,id DESC LIMIT 1) AS session_id,
                     EXISTS(SELECT 1 FROM runtime_artifacts WHERE task_id=t.id) AS has_artifacts
                     FROM runtime_tasks t LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
-                    WHERE t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY t.updated_at DESC,t.id DESC""")
+                    WHERE t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY t.updated_at DESC,t.id DESC""", (owner,))
             return [dict(row, space='work', session_role='task', conversation_space='work',
                              runtime_task_id=row['id'], parent_session_id=('project:' + row['project_id'] if row['project_id'] else 'work_progress'),
                              memory_scope=('project:' + row['project_id'] if row['project_id'] else f"task:{row['id']}"),
@@ -2764,9 +2768,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'decision_id': response['decision_id'], 'target': response['target'],
             }
 
-        def progress_snapshot(db):
+        def progress_snapshot(db, owner=None):
             order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
-            return work_sessions(db), order
+            return work_sessions(db, owner=owner), order
 
         def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None):
             if snapshot is None:
@@ -3984,12 +3988,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if selected is None or action in {'reference', 'fork'}:
                     runtime_service.runtime.mark_chat_detached(task_id, db=db)
                     runtime_service.runtime.set_work_display(task_id, 'pinned' if pinned else 'auto', db=db)
-                proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
+                input_ref['dispatch_sequence'] = proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
                 if positions := route.get('depends_on'):
                     if wechat_generation is not None:
                         raise StateConflict('请在本机核对前置成果的共享范围，尚未派发依赖项。')
                     runtime_service.runtime.dependencies.declare(db, receipt, task_id, session_id, positions)
-                input_ref['id'] = input_id
+                input_ref['input_id'] = input_id
 
             access = runtime_service.directory_trust(root)
             if not access['trusted'] and (wechat_generation is not None or root != Path(launch_directory).resolve()):
@@ -4014,11 +4018,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             return {'started': False, 'message': f'已暂停任务 #{task_id}，未把新要求加入旧上下文。请先核对已发出的操作。'}
                         raise StateConflict('任务状态已变化，未提交材料变更。')
                     def bind_queue(db, number):
-                        proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
+                        input_ref['dispatch_sequence'] = proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
                     queued = runtime_service.runtime.inputs.enqueue(
                         task_id, request_id, prompt, validate_target=validate_target, record_queue=bind_queue)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
-                            'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id']}
+                            'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id'], **input_ref}
                 answering = (selected['status'] == 'blocked'
                              and runtime_service.runtime.attempts(task_id)[-1]['reason'] == 'user_input_required')
                 if selected['status'] not in {'completed', 'context_limit'} and not answering:
@@ -4033,7 +4037,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if handle is None:
                     raise StateConflict('任务状态已变化，未能续办。')
                 return {'task_id': task_id, 'session_id': handle.session_id, 'status': 'running',
-                        'reused': True, 'queued': False, 'input_id': input_ref['id'],
+                        'reused': True, 'queued': False, **input_ref,
                         'source_session_id': handle.source_session_id}
 
             directory = str(root)
@@ -4053,7 +4057,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                batch_item=batch_item, pinned=pinned, entry=entry,
                                                context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')))
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
-                    'status': result['status'], 'reused': False, 'queued': False, 'input_id': input_ref['id'],
+                    'status': result['status'], 'reused': False, 'queued': False, **input_ref,
                     'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
 
         @app.post('/runtime/tasks', status_code=202)
@@ -6444,7 +6448,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 db.execute('BEGIN')
                 artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
                 original_tasks = proactive.session_work_candidates(bound_owner, db)
-                snapshot = progress_snapshot(db)
+                snapshot = progress_snapshot(db, bound_owner)
                 visible_at_input = {row['id'] for row in snapshot[0]}
                 if wechat_generation is not None:
                     visible_at_input &= clawbot.connector.shared_task_ids(db, wechat_generation)

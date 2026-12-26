@@ -96,9 +96,17 @@ def work_preview_text(plan, channel, *, receipt=None):
                     state += f'，最近采用第 {applied} 版'
                 if result:
                     state += f'，上次结果按第 {result} 版生成'
+        if plan['intent'] in {'inspect', 'summarize'}:
+            if version := row.get('latest_version'):
+                state += f' · 最新回复第 {version} 版'
+            if channel != 'wechat':
+                for delivery in row.get('deliveries', ()):
+                    state += f" · 产物 #{delivery['artifact_id']}（第 {delivery['version']} 版）{delivery['channel']}：{delivery['status']}"
         if row.get('archive_warning'):
             state += ' · ' + row['archive_warning']
-        lines.append(f"#{row['id']} · {title} · {state}")
+        sequence = row.get('dispatch_sequence')
+        prefix = f'第 {sequence} 项 · ' if sequence is not None else ''
+        lines.append(f"{prefix}#{row['id']} · {title} · {state}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':

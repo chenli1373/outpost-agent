@@ -193,6 +193,40 @@ class ProactiveChatRecords(WorkContext):
                 position INTEGER NOT NULL, proposal TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'proposed', UNIQUE(request_id,position)
             )""")
+            # 每个总会话为一次真正受理的新派发分配稳定序号。它独立于 task_id、消息 id 和批次 position，
+            # 续办/重做沿用原任务序号，重启或剩余任务变化都不会重新编号。
+            db.execute("""CREATE TABLE IF NOT EXISTS work_dispatch_sequences (
+                owner INTEGER NOT NULL REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+                task INTEGER NOT NULL,
+                dispatch_sequence INTEGER NOT NULL,
+                origin INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                first_receipt INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(owner, task),
+                UNIQUE(owner, dispatch_sequence)
+            )""")
+            db.execute('CREATE INDEX IF NOT EXISTS work_dispatch_sequences_task ON work_dispatch_sequences(task)')
+            # 序号上界独立于回执生命周期，即使最后一条被移除也不复用旧号。
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='work_dispatch_counters'").fetchone():
+                db.execute("""CREATE TABLE work_dispatch_counters (
+                    owner INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+                    last_sequence INTEGER NOT NULL)""")
+                # 只在升级时回填，可核验的新任务按首张回执排序。无来源的旧工作不猜归属。
+                db.execute("""WITH first AS (
+                    SELECT u.session_id AS owner,l.task,min(o.receipt) AS receipt
+                    FROM work_dispatch_operations o JOIN main_work_tasks l ON l.receipt=o.receipt
+                    JOIN main_conversation_messages u ON u.id=o.origin AND u.role='user'
+                    JOIN main_conversation_messages r ON r.id=o.receipt AND r.session_id=u.session_id
+                    WHERE o.status='accepted' AND json_valid(o.proposal)
+                      AND json_extract(o.proposal,'$.action') IN ('current','project','reference','fork')
+                      AND NOT EXISTS (SELECT 1 FROM work_dispatch_sequences d WHERE d.owner=u.session_id)
+                    GROUP BY u.session_id,l.task)
+                    INSERT INTO work_dispatch_sequences(owner,task,dispatch_sequence,origin,first_receipt,created_at)
+                    SELECT owner,task,row_number() OVER (PARTITION BY owner ORDER BY f.receipt),o.origin,f.receipt,r.created_at
+                    FROM first f JOIN work_dispatch_operations o ON o.receipt=f.receipt
+                    JOIN main_conversation_messages r ON r.id=f.receipt""")
+                db.execute("""INSERT INTO work_dispatch_counters SELECT owner,max(dispatch_sequence)
+                    FROM work_dispatch_sequences GROUP BY owner""")
             # 本机回执可能含文件名，只用于界面；模型历史、摘要和记忆不读取它。
             db.execute("""CREATE TABLE IF NOT EXISTS local_reply_receipts (
                 message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
@@ -1326,9 +1360,10 @@ class ProactiveChatRecords(WorkContext):
                 WHERE o.request_id=d.request_id)""").fetchall()
             for request in interrupted:
                 key = request['request_id']
-                rows = db.execute("""SELECT o.*,m.content,m.source,m.created_at,l.task,l.input_id,q.queue_id
+                rows = db.execute("""SELECT o.*,m.content,m.source,m.created_at,l.task,l.input_id,q.queue_id,d.dispatch_sequence
                     FROM work_dispatch_operations o JOIN main_conversation_messages m ON m.id=o.receipt
                     LEFT JOIN main_work_tasks l ON l.receipt=o.receipt
+                    LEFT JOIN work_dispatch_sequences d ON d.owner=m.session_id AND d.task=l.task
                     LEFT JOIN work_receipt_queue q ON q.receipt=o.receipt
                     WHERE o.request_id=? ORDER BY o.position""", (key,)).fetchall()
                 messages, results = [], []
@@ -1342,6 +1377,7 @@ class ProactiveChatRecords(WorkContext):
                                          created_at=row['created_at'], image_count=0))
                     results.append(dict(operation_id=f'dispatch:{receipt}', position=row['position'], receipt=receipt,
                                         origin=row['origin'], status=status, task_id=row['task'], input_id=row['input_id'],
+                                        dispatch_sequence=row['dispatch_sequence'],
                                         queue_id=row['queue_id'], started=row['task'] is not None, message=content))
                 response = dict(request_id=key, decision_id=key, idempotency_key=key, recovered=True,
                                 target=json.loads(request['target_json']), message_id=messages[0]['id'],
@@ -1395,6 +1431,8 @@ class ProactiveChatRecords(WorkContext):
         # 排队也会在同一事务绑定回执，但不一定更新任务时间或生成结果。
         rows = connection.execute(f"""SELECT t.id, t.status, p.directory, t.updated_at,
                     coalesce({SessionInputs.DESIRED_SQL}, count(l.receipt)) AS dispatch_revision,
+                    (SELECT d.dispatch_sequence FROM work_dispatch_sequences d
+                     WHERE d.owner=? AND d.task=t.id LIMIT 1) AS dispatch_sequence,
                     (SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='user_message') AS input_event_id,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
@@ -1407,7 +1445,7 @@ class ProactiveChatRecords(WorkContext):
                 JOIN runtime_tasks t ON t.id=l.task
                 JOIN runtime_project_sessions p ON p.task_id=t.id
                 WHERE m.session_id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
-                    AND t.mode='interactive' GROUP BY t.id ORDER BY t.id""", (owner,))
+                    AND t.mode='interactive' GROUP BY t.id ORDER BY t.id""", (owner, owner))
         return [dict(row) for row in rows]
 
     @staticmethod
@@ -1434,8 +1472,26 @@ class ProactiveChatRecords(WorkContext):
                    (message_id,))
         db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)',
                    (message_id, task_id, input_id))
+        operation = db.execute("""SELECT r.session_id,o.origin,r.created_at FROM work_dispatch_operations o
+            JOIN main_conversation_messages r ON r.id=o.receipt
+            JOIN main_conversation_messages u ON u.id=o.origin AND u.session_id=r.session_id AND u.role='user'
+            WHERE o.receipt=? AND o.status='accepted'
+              AND json_extract(o.proposal,'$.action') IN ('current','project','reference','fork')""", (message_id,)).fetchone()
+        if operation:
+            owner, origin, created = operation
+            if not db.execute("SELECT 1 FROM work_dispatch_sequences WHERE owner=? AND task=?",
+                              (owner, task_id)).fetchone():
+                db.execute("""INSERT INTO work_dispatch_counters VALUES (?,1)
+                    ON CONFLICT(owner) DO UPDATE SET last_sequence=last_sequence+1""", (owner,))
+                db.execute("""INSERT INTO work_dispatch_sequences(owner,task,dispatch_sequence,origin,first_receipt,created_at)
+                    SELECT owner,?,last_sequence,?,?,? FROM work_dispatch_counters WHERE owner=?""",
+                    (task_id, origin, message_id, created, owner))
         if queue_id is not None:
             db.execute('INSERT INTO work_receipt_queue(receipt,queue_id) VALUES (?,?)', (message_id, queue_id))
+
+        return db.execute("""SELECT d.dispatch_sequence FROM main_conversation_messages r
+            LEFT JOIN work_dispatch_sequences d ON d.owner=r.session_id AND d.task=? WHERE r.id=?""",
+            (task_id, message_id)).fetchone()[0]
 
     def pending_work_results(self):
         """只枚举已结束但未写回的确切输入，恢复时不提交任务或发送渠道通知。"""
