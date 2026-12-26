@@ -6308,6 +6308,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
                     validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images), workspace_chat=routing_enabled)
+                # 明确的持久工作请求直接进入统一 Runtime task loop，不再停留在交接草稿或等待用户二次确认。
+                delegated = hints.get('handoff') if routing_enabled and managed_runtime else None
+                if delegated:
+                    if delegated.get('status') != 'confirmed':
+                        raise StateConflict('任务交接状态无法确认，未启动工作。')
+                    submitted = await start_confirmed_work(
+                        delegated['id'], delegated['updated_at'], select_inbox(),
+                        wechat=wechat_generation)
+                    hints['work_task'] = {'task_id': submitted['task_id'], 'status': submitted.get('status', 'running')}
+                    hints.pop('handoff', None)
+                    hints.pop('handoff_link', None)
             except ContextLimit as error:
                 raise HTTPException(409, '消息已保存。主会话上下文额度不足，请缩短消息或分段发送。') from error
             except DraftMemoryRestricted as error:

@@ -352,7 +352,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 text = '当前无法核对工作进度，未执行操作。'
         message_id = records.complete(generation, text,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
-            handoff=handoff, new_draft=new_draft)
+            handoff=handoff, new_draft=new_draft,
+            direct_work=bool(delegation_routes is not None and handoff))
         if network and network.proposal and not network.executed:
             network.offer(message_id)
         if network and network.receipt and previous:

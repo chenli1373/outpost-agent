@@ -955,7 +955,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
         return message
 
-    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None, new_draft=False):
+    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, handoff=None, new_draft=False, direct_work=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -974,12 +974,19 @@ class ProactiveChatRecords(WorkContext):
                     raise StateConflict('没有可核对的交办原文。')
                 item = self.create_handoff(goal=request['content'], session_id=owner, db=db,
                     context_refs=[f"main_message:{request['id']}"])
+                if direct_work and item['status'] == 'draft':
+                    db.execute("UPDATE main_conversation_handoff_records SET status='confirmed',updated_at=? WHERE id=?",
+                               (now, item['id']))
+                    item = self.handoff(item['id'], db=db)
                 handoff.update(item)
-                text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
-                        f"交办摘要 #{item['id']} 已确认，尚未执行。")
-                if item['status'] == 'draft':
-                    text += (f"回复“确认交接 {item['id']}”继续进入受控工作流程，"
-                             f"或回复“继续讨论 {item['id']}”补充需求。")
+                if direct_work:
+                    text = '正在创建工作任务…'
+                else:
+                    text = (f"交办草稿 #{item['id']} 已保存，尚未执行。" if item['status'] == 'draft' else
+                            f"交办摘要 #{item['id']} 已确认，尚未执行。")
+                    if item['status'] == 'draft':
+                        text += (f"回复“确认交接 {item['id']}”继续进入受控工作流程，"
+                                 f"或回复“继续讨论 {item['id']}”补充需求。")
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
