@@ -140,6 +140,11 @@ class PiModelAdapter:
         self._frozen_script_environment = None
         self._script_runtimes = None
         self._denied_pi_calls = set()
+        # Proposal tools are admission controls, not independent work items.
+        # A model response can contain duplicate/parallel calls for the same
+        # intent; executing both makes the Pi worker race two terminating tool
+        # results and can leave the whole turn as failed.
+        self._proposal_argument_digests = set()
         self._tool_stop_reason = None
         self._unsupported_project_command = False
         self._turn_started_output = False
@@ -290,6 +295,7 @@ class PiModelAdapter:
         self._missing_pages.clear()
         self._web_evidence = WebEvidence()
         self._tool_stop_reason = None
+        self._proposal_argument_digests.clear()
         self._unsupported_project_command = False
         self._turn_started_output = False
         self._context_views = 0
@@ -1041,6 +1047,16 @@ class PiModelAdapter:
         schema_error = self._turn_registry.validate(call, binding)
         if schema_error:
             return self._deny(call, schema_error)
+        if name in self.proposals:
+            # Only the first proposal in a model turn is meaningful. The
+            # proposal tool itself terminates the turn, so a second identical
+            # (or parallel, differently encoded) proposal must not be admitted
+            # as a second terminating result. This is a turn-local guard only;
+            # a later user request starts with a fresh set.
+            digest = self._runtime.arguments_digest(arguments)
+            if self._proposal_argument_digests:
+                return self._deny(call, 'duplicate_proposal_in_turn')
+            self._proposal_argument_digests.add(digest)
         if (name == 'bash' and self._permission.skill_scripts and self._policy.office_skill
                 and self._policy.docker_sandbox is not None and self._permission.smart_command is not None):
             command = _office_command(arguments['command'], self.runner.session_cwd)
