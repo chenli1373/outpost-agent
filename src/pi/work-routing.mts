@@ -4,6 +4,9 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'client_control', 'inbox', 'draft_version']);
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
 
+const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
+  description: '仅查询或控制指定工作区时填写。逐字摘录工作区简称、绝对路径或“当前目录”，不得把目录当成任务名。' };
+
 const workFields = {
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；只改格式时省略。' },
@@ -41,6 +44,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target'], properties: {
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },
             ...workFields,
+            workspace: workspaceSelector,
             fragment: { type: 'string', minLength: 1 },
             target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
             operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
@@ -88,7 +92,8 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       type: 'object',
       properties: {
         operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'handoff'] },
-        target: { type: 'string', maxLength: 4096, description: '精确编号用 #数字，或仅填工作名称的连续片段。指代、时间和状态用筛选字段，其他情况留空。' },
+        workspace: workspaceSelector,
+        target: { type: 'string', maxLength: 4096, description: '单个编号用 #数字，查询多个编号时留空，由系统核对原文中的全部编号。即使有指代词，只要给出了任务主题，也必须逐字摘录主题的连续片段。不要包含泛称、引号或动作。只有完全没有主题或编号时才按范围筛选。' },
         scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '全部、当前、上一个焦点或最近更新。没有明确指向时使用 all。' },
         state: { type: 'string', enum: ['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'], description: '查询待处理、需要用户介入的工作时用 attention（含待审批和受阻），不要省略。active 表示所有未结束的工作。' },
         days_ago: { type: 'integer', minimum: 0, maximum: 36500, description: '按本地更新日期筛选，今天为 0，昨天为 1。没有时间约束则省略。' },

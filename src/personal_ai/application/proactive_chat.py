@@ -52,14 +52,17 @@ def work_preview_text(plan, channel, *, receipt=None):
     states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
               'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
               'cancelled': '已取消', 'awaiting_user': '等你确认'}
+    labels = {row.get('project_label') for row in plan['candidates']}
     for row in plan['candidates']:
         title = row['title'].partition('\n')[0].strip()[:48]
+        if channel != 'wechat' and len(labels) > 1 and row.get('project_label'):
+            title += ' · ' + row['project_label'].splitlines()[0][:48]
         lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':
             suffix = f' 回执 #{receipt}' if receipt is not None else ''
-            example = plan['candidates'][0]['id']
+            example = plan['candidates'][0]['id'] if len(plan['candidates']) == 1 else '任务编号'
             lines.append(f"尚未执行。确认请回复「确认{plan['label']} #{example}{suffix}」，任务编号换成你选的工作。")
         else:
             lines.append('尚未执行，请先核对并确认。')

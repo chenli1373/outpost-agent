@@ -2353,7 +2353,7 @@ class RuntimeStore:
             return result
 
     @staticmethod
-    def _reference_terms(text):
+    def reference_terms(text):
         """提取可用于对象定位的稳定词，避免把整句交给每个入口各自猜。"""
         text = str(text or '').lower()
         stop = {
@@ -2429,7 +2429,7 @@ class RuntimeStore:
         text = str(text or '').strip()
         if not text:
             return {'status': 'not_found', 'resolved': None, 'candidates': [], 'needs': ['原话']}
-        terms = self._reference_terms(text)
+        terms = self.reference_terms(text)
         anchor = self._reference_anchor(text)
         explicit_id = anchor['id'] if anchor and anchor['kind'] == 'task' else None
         explicit_target = self._reference_target_kind(text) if anchor else None

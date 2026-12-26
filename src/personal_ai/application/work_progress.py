@@ -21,26 +21,51 @@ ATTENTION = {'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted', 'con
 TERMINAL = {'completed', 'cancelled', 'succeeded'}
 
 
-def preview(text, tasks, runtime, *, suggestion, route=None):
+def _topic_candidates(text, rows, runtime):
+    # 只收窄待用户确认的候选，不据相似度决定执行对象。
+    topic = re.sub(r'任务|工作|一下|帮我|之前|那个|这个|取消|暂停|继续|重试|补充要求|设为当前', ' ', text)
+    terms = runtime.reference_terms(topic)
+    matches = [row for row in rows if terms.intersection(runtime.reference_terms(row['title']))]
+    return matches or rows
+
+
+def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
+    if route and route.workspace:
+        # 只比较已可见任务的绑定，不访问模型提出的路径，也不把本机路径返回给渠道。
+        workspace = route.workspace.strip()
+        if workspace not in text:
+            rows = []
+        elif workspace == '当前目录':
+            rows = [t for t in rows if current_directory and t.get('directory') == str(current_directory)]
+        else:
+            rows = [t for t in rows if workspace in (t.get('directory'), t.get('project_label'))]
+    for row in rows:
+        row.pop('directory', None)
     if route:
         target = route.target.strip()
-        if intent in ACTIONS:
-            # 本轮点名是控制范围的上限。即便模型漏填目标，也不能按状态改选别的工作。
-            numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
-            if numbers:
-                rows = [t for t in rows if str(t['id']) in numbers]
-            else:
-                folded = text.casefold()
-                named = [t for t in rows if t.get('title') and t['title'].casefold() in folded]
-                if named:
-                    rows = named
-            if target and target.casefold().replace('＃', '#') not in text.casefold().replace('＃', '#'):
-                rows = []
+        scope = route.scope
+        # 编号来自本项原文，不让模型漏填或只返回首项时把查询扩大到整个工作区。
+        numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
+        if numbers:
+            rows = [t for t in rows if str(t['id']) in numbers]
+            if intent in {'inspect', 'summarize'}:
+                target = ''
+                scope = None  # 明示编号优先于推断的相对位置。
+        elif intent in ACTIONS or not target:
+            folded = text.casefold()
+            named = [t for t in rows if t.get('title') and t['title'].casefold() in folded]
+            if named:
+                rows = named
+            elif (intent in ACTIONS and not target and not route.workspace and not route.state
+                  and route.days_ago is None and route.scope in (None, 'all')):
+                rows = _topic_candidates(text, rows, runtime)
         if target:
-            number = re.fullmatch(r'[#＃]?([1-9][0-9]{0,18})', target)
+            if intent in ACTIONS and target.casefold().replace('＃', '#') not in text.casefold().replace('＃', '#'):
+                rows = []
+            number = re.fullmatch(r'(?:任务\s*)?[#＃]?([1-9][0-9]{0,18})', target)
             if number:
                 rows = [t for t in rows if t['id'] == int(number[1])]
             else:
@@ -50,12 +75,12 @@ def preview(text, tasks, runtime, *, suggestion, route=None):
             day = datetime.now().date() - timedelta(days=route.days_ago)
             rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == day]
         # Locate the referent before state filtering: never substitute another actionable task.
-        if route.scope == 'focused':
+        if scope == 'focused':
             rows = [t for t in rows if t.get('focused')]
-        elif route.scope == 'previous':
+        elif scope == 'previous':
             rows = sorted((t for t in rows if t.get('focus_order') and not t.get('focused')),
                           key=lambda t: t['focus_order'], reverse=True)[:1]
-        elif route.scope == 'latest':
+        elif scope == 'latest':
             rows = rows[:1]
         if route.state == 'active':
             rows = [t for t in rows if t['status'] not in TERMINAL]

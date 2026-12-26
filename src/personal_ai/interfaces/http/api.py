@@ -2739,7 +2739,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             for task in tasks:
                 task['focused'] = task is current
                 task['focus_order'] = order.get(task['id'])
-                task.pop('directory')
             if request.task_id is not None and not isinstance(request, WorkProgressAction):
                 tasks = [t for t in tasks if t['id'] == request.task_id]
                 if not tasks:
@@ -2752,7 +2751,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             for task in tasks:
                 task['needs_decision'] = decisions.get(task['id'], [])
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
-                                           suggestion=suggestion, route=route)
+                                           suggestion=suggestion, route=route, current_directory=launch_directory)
             if proactive is not None:
                 if result['candidates']:
                     for task in result['candidates']:
@@ -6452,7 +6451,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         action = proposal['action']
                         try:
                             if action == 'manage_work':
-                                selector = WorkRoute(action=action, operation=proposal['operation'], target=proposal['target'])
+                                selector = WorkRoute(action=action, operation=proposal['operation'],
+                                                     target=proposal['target'], workspace=proposal.get('workspace'))
                                 plan = preview_work(selector, fragment)
                                 message = work_preview_text(plan, hints['channel'], receipt=receipt)
                                 waiting = plan['requires_confirmation'] and plan['candidates']

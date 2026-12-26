@@ -75,6 +75,7 @@ class WorkOperation(BaseModel):
     kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous']
     fragment: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
     target: str = Field(default='', max_length=4096)
+    workspace: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
@@ -85,6 +86,8 @@ class WorkOperation(BaseModel):
 
     @model_validator(mode='after')
     def validate_kind(self):
+        if self.workspace and self.kind not in {'task_control', 'task_query'}:
+            raise ValueError('只有查询和控制可以按工作区筛选')
         if self.context_quotes and not self.fresh_context and self.kind not in {'new_task'}:
             raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.kind not in {'new_task'}:
@@ -112,6 +115,7 @@ class WorkRoute(BaseModel):
     shared_suffix: str | None = Field(default=None, max_length=4096)
     operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
     target: str = Field(default='', max_length=4096)
+    workspace: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
@@ -132,6 +136,8 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.workspace and self.action != 'manage_work':
+            raise ValueError('只有查询和控制可以按工作区筛选')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
             raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.action not in {'current', 'project'}:
