@@ -1325,7 +1325,7 @@ class ProactiveChatRecords(WorkContext):
                 raise StateConflict('操作已处理，请查看原回执。')
             db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (message, receipt))
 
-    def finish_work_control(self, receipt, task_id, message, *, accepted, confirmation):
+    def finish_work_control(self, receipt, task_id, message, *, accepted, confirmation, action):
         with self.store.session() as db:
             if not db.execute("""UPDATE main_conversation_messages SET content=?
                     WHERE id=? AND session_id=? AND role='assistant' AND source='reply'""",
@@ -1334,9 +1334,11 @@ class ProactiveChatRecords(WorkContext):
             changed = db.execute("""UPDATE work_dispatch_operations SET status=?
                 WHERE receipt=? AND status='waiting' AND json_extract(proposal,'$.action')='manage_work'""",
                 ('accepted' if accepted else 'rejected', receipt)).rowcount
-            if changed:
-                db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?',
-                           (f'任务 #{task_id} · {message}', receipt))
+            if changed or action in {'pause', 'resume', 'cancel', 'retry'}:
+                # 单项控制同样消费一次性确认，不能继续展示可执行的旧确认指令。
+                db.execute("""UPDATE main_conversation_messages SET content=? WHERE id=? AND session_id=?
+                           AND source='reply' AND role='assistant'""",
+                           (f'回执 #{receipt} 已处理。{message}', receipt, confirmation['session_id']))
 
     def direct_work_candidates(self, receipt, *, connection=None):
         """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""

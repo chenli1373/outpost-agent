@@ -118,15 +118,24 @@ class SessionInputs:
             return {'id': number, 'status': 'queued'}
 
     @staticmethod
-    def show_applied(db, task_id, input_id, revision):
+    def show_input_state(db, task_id, input_id, revision, *, paused=False, applied=True):
+        if not input_id:
+            return
         if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
             return
+        requirement = f'第 {revision} 版要求' if revision else '本轮要求'
+        if paused:
+            state = f'已暂停，{requirement}尚未完成。'
+        elif applied:
+            state = f'已采用{requirement}，正在处理。'
+        else:
+            state = f'已恢复，等待处理{requirement}。'
         db.execute("""UPDATE main_conversation_messages SET content=?
             WHERE source='reply' AND role='assistant' AND id IN (
                 SELECT l.receipt FROM main_work_tasks l LEFT JOIN work_receipt_queue r ON r.receipt=l.receipt
                 LEFT JOIN runtime_input_queue q ON q.id=r.queue_id AND q.task_id=l.task
                 WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=?)""",
-            (f'任务 #{task_id} 已采用第 {revision} 版要求，正在处理。', task_id, input_id))
+            (f'任务 #{task_id} {state}', task_id, input_id))
 
     def reserve_external(self, db, task_id, request_id):
         session = self._session(db, task_id)

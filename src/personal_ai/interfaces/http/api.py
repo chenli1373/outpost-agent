@@ -2795,12 +2795,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (StateConflict, HTTPException) as error:
                 message = str(error.detail if isinstance(error, HTTPException) else error)
                 proactive.finish_work_control(request.message_id, request.task_id, message, accepted=False,
-                                              confirmation=receipt)
+                                              confirmation=receipt, action=request.action)
                 if chat:
                     return None, receipt
                 raise
             proactive.finish_work_control(request.message_id, request.task_id, result['message'], accepted=True,
-                                          confirmation=receipt)
+                                          confirmation=receipt, action=request.action)
             return result, receipt
 
         async def apply_work_action(request, plan):
@@ -2848,8 +2848,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = await {'pause': control.pause, 'resume': control.resume, 'cancel': control.cancel}[request.action](task_id)
             if request.action not in ('pause', 'cancel'):
                 runtime.event(task_id, selected['session_id'], 'work_progress_focus', {'action': request.action})
-            return dict(task_id=task_id, action=request.action, status=result.get('status'),
-                        message=f'已提交{WORK_PROGRESS_ACTIONS[request.action][0]}请求。')
+            state = result.get('status')
+            outcome = {('pause', 'paused'): '已暂停', ('resume', 'running'): '已恢复执行',
+                       ('cancel', 'cancelled'): '已取消'}.get((request.action, state))
+            message = f'任务 #{task_id} {outcome}。' if outcome else f'任务 #{task_id} 已提交{WORK_PROGRESS_ACTIONS[request.action][0]}请求。'
+            return dict(task_id=task_id, action=request.action, status=state, message=message)
 
         @app.get('/navigation-summary')
         async def navigation_summary():

@@ -962,7 +962,7 @@ class RuntimeStore:
                           AND applied_revision IS NOT ?""", (row['revision'], task_id, row['revision'], row['revision'])).rowcount:
                 self._event(db, task_id, session_id, 'task_revision_applied', {
                     'task_revision': row['revision'], 'input_id': row['input_id'], 'model_call_id': call_id})
-                self.inputs.show_applied(db, task_id, row['input_id'], row['revision'])
+                self.inputs.show_input_state(db, task_id, row['input_id'], row['revision'])
 
     def has_context_summary_attempt_for_user_turn(self, task_id, session_id):
         with self.store.session() as db:
@@ -4908,6 +4908,14 @@ class RuntimeStore:
             expected = 'running' if status == 'paused' else 'paused'
             if not self._transition(db, task_id, session_id, status, now, expected=expected):
                 return False
+            current = db.execute("""SELECT json_extract(e.detail,'$.input_id') AS input_id,
+                        json_extract(e.detail,'$.task_revision') AS revision,t.applied_revision
+                    FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
+                    WHERE e.task_id=? AND e.session_id=? AND e.type='user_message'
+                    ORDER BY e.id DESC LIMIT 1""", (task_id, session_id)).fetchone()
+            if current:
+                self.inputs.show_input_state(db, task_id, current['input_id'], current['revision'],
+                    paused=status == 'paused', applied=bool(current['revision'] and current['revision'] == current['applied_revision']))
             self._event(db, task_id, session_id, event_type, {'status': status})
             return True
 
