@@ -44,7 +44,7 @@ from ...skills.artifact_rules import artifact_rules
 from ...skills.scheduled.declarations import declaration
 from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
-from ...application.schedule_dialogue import conversation_order
+from ...application.schedule_dialogue import conversation_order, schedule_order
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -6368,7 +6368,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             rows = require_calendar().occurrences(plan_id=number,limit=5)['runs']
             labels = {'completed':'完成','failed':'失败','partial':'部分完成','missed':'错过','reminded':'已提醒',
                       'pending':'等待','running':'执行中','cancelled':'已取消'}
-            return '\n'.join(f"{datetime.fromtimestamp(r['due'], SHANGHAI):%m-%d %H:%M} · {labels.get(r['status'],'待核对')}" for r in rows) or '暂无执行记录。', None
+            lines = []
+            for row in rows:
+                status = labels.get(row['status'], '待核对')
+                if row['status'] == 'pending' and row['reason'] == 'waiting_for_previous_occurrence':
+                    status = '已排队，等待同一计划的前一期结束'
+                lines.append(f"{datetime.fromtimestamp(row['due'], SHANGHAI):%m-%d %H:%M} · {status}")
+            return '\n'.join(lines) or '暂无执行记录。', None
         if action in {'edit','skip','redo','text','cancel','run'}:
             # 模型选择动作，程序核实范围。不能把一次性的要求提升为永久改动。
             scope = prompt.replace(control['quote'], '', 1) if control.get('quote') else prompt
@@ -6558,7 +6564,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
                 answer_to=request.answer_to)
-            # 主会话允许模型在明确要求持久工作时调用 delegate_work；即时工具调用不创建任务。
+            # 有明确时间的安排必须先进入定时协议，不能被“写作/执行任务”的普通
+            # delegate_work 提案抢走；解析仍在统一 calendar_offer 中完成，不增加旁路。
+            explicit_schedule = (not is_proactive and not request.images and not request.draft_base
+                                 and schedule_order(request.prompt) is not None)
             routing_enabled = not is_proactive and request.draft_base is None
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else request.entry}
@@ -6600,6 +6609,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     shared_binding=validate_share if session_id is not None and wechat_generation is not None else None,
                     validate_share=validate_share if wechat_generation is not None else None,
                     images=tuple(item.model_dump() for item in request.images), workspace_chat=routing_enabled)
+                # 明确给出时间的消息以统一定时协议为准。即使模型误提议了
+                # delegate_work，也不能在这里落成普通 Runtime 任务；复用后面的
+                # calendar_offer/确认账本，不另建执行旁路。
+                if explicit_schedule and calendar_chat and not hints.get('client_control'):
+                    hints.pop('work_request', None)
+                    hints['client_control'] = {'target': 'schedule.create'}
                 # 总会话明确交办后直接进入 Runtime：不创建交接草稿，也不要求二次确认。
                 work_request = hints.pop('work_request', None) if routing_enabled and managed_runtime else None
                 hints.pop('dispatch', None)

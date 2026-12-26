@@ -784,6 +784,23 @@ class CalendarTasks:
             pass
         self._notify(row, notify, spec['title'] + '已保存')
 
+    def _wait_for_previous(self, row):
+        # A global free slot is not a per-plan lock. Include retries in backoff
+        # and running occurrences recovered from a previous scheduler process.
+        key = (row['plan_id'], row['due'])
+        with self.store.session() as db:
+            blocked = db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=? AND
+                (status='running' OR (status='pending' AND due<?)) LIMIT 1""", key).fetchone()
+            if blocked:
+                if row['reason'] != 'waiting_for_previous_occurrence':
+                    db.execute("""UPDATE calendar_runs SET reason='waiting_for_previous_occurrence'
+                        WHERE plan_id=? AND due=? AND status='pending'""", key)
+                return True
+            if row['reason'] == 'waiting_for_previous_occurrence':
+                db.execute("""UPDATE calendar_runs SET reason=NULL WHERE plan_id=? AND due=?
+                    AND status='pending' AND reason='waiting_for_previous_occurrence'""", key)
+            return False
+
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
         if self.skills is not None:
             self._poll_sources(now)
@@ -913,6 +930,8 @@ class CalendarTasks:
                     self._finish(db, row, 'missed', reason, finished=now)
                 continue
             if row['state'] != 'active':
+                continue
+            if self._wait_for_previous(row):
                 continue
             if (parent := spec.get('after_plan')) and not self._ready(parent, row['due']):
                 if row['reason'] != 'waiting_for_parent':

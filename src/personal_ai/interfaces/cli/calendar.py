@@ -19,6 +19,7 @@ _REASONS = {'source_unavailable': '数据源已变更或不可用，请重新确
             'source_failed': '读取材料失败，请检查数据源后再试。',
             'waiting_for_parent': '等待前置计划当期完成', 'script_failed': '脚本执行失败，请检查版本、沙箱和输出',
             'skill_unavailable': '原技能已更新或不可用。请确认已安装，再用原来的要求新建计划。旧记录会保留。', 'waiting_for_source': '等待本期数据采集',
+            'waiting_for_previous_occurrence': '等待同一计划的前一期结束',
             'waiting_for_budget': '自动任务额度不足，等待可用额度。可说“查看定时任务额度”',
             'window_elapsed_waiting_for_budget': '补跑窗口内未取得自动模型额度',
             'window_elapsed': '已过允许补做的时间，本次跳过', 'authorization_expired': '授权已过期',
