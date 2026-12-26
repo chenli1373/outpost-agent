@@ -1348,7 +1348,7 @@ class ProactiveChatRecords(WorkContext):
         """随 Runtime 输入一起提交，避免执行先结束、回执后绑定。"""
         if (input_id is None) == (queue_id is None):
             raise StateConflict('工作回执需要唯一的输入或排队记录。')
-        text = (f'任务 #{task_id} 的补充要求已排队，尚未生效。当前轮完成后再处理。'
+        text = (f'任务 #{task_id} 的补充要求已排队，尚未生效。将按接收顺序处理。'
                 if queue_id is not None else f'已受理任务 #{task_id}。')
         updated = db.execute("""UPDATE main_conversation_messages SET content=?
             WHERE id=? AND role='assistant' AND source='reply'

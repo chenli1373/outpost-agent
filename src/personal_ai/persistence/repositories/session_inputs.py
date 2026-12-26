@@ -140,6 +140,18 @@ class SessionInputs:
             if changed:
                 self._sync_receipts(db, ('draft',), task_id=task_id)
 
+    @staticmethod
+    def verify_consumed(db, head, session_id, message_id):
+        row = db.execute('SELECT status,session_id,runtime_message_id FROM runtime_input_queue WHERE id=?',
+                         (head['id'],)).fetchone()
+        if head['source'] == 'external':
+            # 外部渠道只保存占位，accept 会释放占位，原文由渠道自己的事务接收。
+            if row is None:
+                return
+        elif row and tuple(row) == ('accepted', session_id, message_id):
+            return
+        raise StateConflict('前一条要求仍在排队，未插入新的执行轮次。')
+
     @classmethod
     def accept(cls, db, task_id, session_id, source, request_id, runtime_message_id=None):
         head = cls.first(db, task_id)

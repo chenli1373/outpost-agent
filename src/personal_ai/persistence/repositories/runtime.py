@@ -1074,7 +1074,8 @@ class RuntimeStore:
                 validate_target(db)
             if self.store.active_multiturn_replay(db, task_id) != harness_replay:
                 raise StateConflict('当前追问由原任务逐轮复验管理')
-            if (fresh_context or record_input is None) and not harness_replay and self.inputs.first(db, task_id):
+            head = None if harness_replay else self.inputs.first(db, task_id)
+            if head and (fresh_context or record_input is None):
                 raise StateConflict('已有消息排队，请用 /queue 查看，或等它处理完再提交')
             task = db.execute('''SELECT mode,status,model_call_limit,updated_at,session_archived FROM runtime_tasks
                                 WHERE id=? AND session_deleted_at IS NULL''', (task_id,)).fetchone()
@@ -1189,6 +1190,9 @@ class RuntimeStore:
                             {'due_at': scheduled_due, 'revision': revision, 'input_id': message_id})
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
+            # 回执绑定不等于领取队首。只有实际消费了原队首才能提交本轮，包括轮换后的续接。
+            if head:
+                self.inputs.verify_consumed(db, head, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
             self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,

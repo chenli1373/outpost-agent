@@ -3910,8 +3910,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     through_artifact=artifact_boundary, version=project.source_version(prompt, latest=selected['latest_version']))
             if selected and action == 'resume':
                 task_id = selected['id']
-                if selected['status'] == 'running':
+                # 上轮结束到调度器认领队首之间，任务暂为 completed，仍须按接收顺序处理。
+                if selected['status'] == 'running' or (selected['status'] == 'completed'
+                        and runtime_service.runtime.inputs.has_pending(task_id)):
                     if route.get('fresh_context'):
+                        if selected['status'] != 'running':
+                            raise StateConflict('已有补充要求排队，请先核对排队内容再更改材料范围。')
                         if await runtime_service.pause(task_id, validate_target=validate_target):
                             return {'started': False, 'message': f'已暂停任务 #{task_id}，未把新要求加入旧上下文。请先核对已发出的操作。'}
                         raise StateConflict('任务状态已变化，未提交材料变更。')
@@ -3921,7 +3925,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     queued = runtime_service.runtime.inputs.enqueue(
                         task_id, request_id, prompt, record_queue=bind_queue)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
-                            'status': 'running', 'reused': True, 'queued': True, 'queue_id': queued['id']}
+                            'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id']}
                 if selected['status'] not in {'completed', 'context_limit'}:
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
                 require_task_model(task_id)
