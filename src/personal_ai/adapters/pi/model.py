@@ -159,6 +159,7 @@ class PiModelAdapter:
         self.request_web_approval = None
         self.search_sources = None
         self.review_local = None
+        self.dispatch_permission_blocker = None
         self.reserve_scheduled_request = None
         self.report_search = None
         self._report_search_lock = asyncio.Lock()
@@ -884,6 +885,13 @@ class PiModelAdapter:
                         view = sizes | {'model_call_id': self._model_call_id}
                         if components is not None:
                             view['components'] = components
+                        # Pi 在一次 Runtime turn 内也可能向供应商连续发起请求。
+                        if self._tool_stop_reason in {'docker_sandbox_failed', 'docker_sandbox_timeout', 'project_check_failed'}:
+                            result = {'allowed': False, 'reason': self._tool_stop_reason}
+                        if result['allowed'] and self.dispatch_permission_blocker:
+                            if reason := self.dispatch_permission_blocker():
+                                self._tool_stop_reason = reason
+                                result = {'allowed': False, 'reason': reason}
                         if (result['allowed'] and self._context_approved and self.reserve_scheduled_request
                                 and not self.reserve_scheduled_request()):
                             self._tool_stop_reason = 'scheduled_budget_exhausted'
@@ -1356,6 +1364,7 @@ class PiModelAdapter:
                 async with asyncio.timeout(180):
                     result = await self._run_project_check(call_id, check, arguments, authorized)
             except (OSError, ValueError, TimeoutError, SandboxError) as error:
+                self._tool_stop_reason = 'project_check_failed'
                 self._event('project_check_failed', {'tool_call_id': call_id, 'detail': str(error)})
                 return {'allowed': True, 'status': 'failed', 'text': '项目检查未完成，请核对输入、授权和沙箱状态。'}
             return self._sandbox_result(result)
@@ -1373,8 +1382,11 @@ class PiModelAdapter:
                                                   {'tool_call_id': call_id, 'image': image}),
                 )
         except TimeoutError:
+            self._tool_stop_reason = 'docker_sandbox_timeout'
+            self._event('docker_sandbox_timeout', {'tool_call_id': call_id})
             return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
         except (OSError, SandboxError) as error:
+            self._tool_stop_reason = 'docker_sandbox_failed'
             self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
             message = 'Docker 任务沙箱无法执行，请检查本机沙箱配置'
             if office_argv:

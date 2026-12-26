@@ -88,7 +88,7 @@ from ...application.work_dreams import consolidate
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, work_failure_message, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
@@ -101,7 +101,7 @@ from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
 from ...adapters.pi.balance import balance_route, query_balance
-from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, WorkRoute, provider_failure_message
+from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, WorkRoute
 from ...workflows import Workflow
 from ...workflows.research import SPEC as RESEARCH_WORKFLOW
 from ...workflows.weekly import SPEC as WEEKLY_WORKFLOW
@@ -2005,6 +2005,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'cancelled': ('⏹️', '已取消'),
                         'interrupted': ('⏸️', '已中断'),
                         'context_limit': ('⚠️', '已暂停'),
+                        'output_limit': ('⚠️', '输出被截断'),
+                        'iteration_limit': ('⚠️', '轮次用尽'),
                         'blocked': ('⚠️', '受阻'),
                         'awaiting_user': ('⏳', '等待处理'),
                     }
@@ -2028,13 +2030,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         # response, so do not dump a long model answer into the main conversation.
                         clipped = len(raw) > 900
                         summary = raw[:897].rstrip() + '…' if clipped else raw
-                        lines += ['', '完成内容：', summary]
+                        lines += ['', '完成内容：' if status in {'completed', 'succeeded'} else '部分内容：', summary]
                         if clipped:
                             lines.append('完整结果：请打开对应的任务会话查看')
 
                     files = [item for item in snapshot.get('files', ()) if item.get('path')]
                     if files:
-                        lines += ['', '产物：']
+                        lines += ['', '产物：' if status in {'completed', 'succeeded'} else '部分产物（本轮未完成）：']
                         for item in files[:5]:
                             path = str(item['path'])
                             lines.append(f'- {Path(path).name} · {path}')
@@ -2045,20 +2047,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                     if status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
-                        reason = {
-                            'cancelled': '已按要求取消，未继续执行。',
-                            'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
-                            'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
-                            'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
-                            'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
-                        }.get(reason, provider_failure_message(reason) or reason)
+                        reason = work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。'
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
                     return '\n'.join(lines), f'任务 #{snapshot["task_id"]} {label}，原回执已更新。'
 
                 def deliver_work_receipt(event):
-                    if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit', 'blocked', 'awaiting_user'}:
+                    if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit', 'blocked', 'awaiting_user'}:
                         return
                     task_id = event.get('task_id')
                     if not task_id:
@@ -2075,12 +2071,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 return
                             text, notice = format_work_receipt(snapshot, event)
                             proactive.deliver_work_result(db, task_id, input_id, text, notice,
-                                provisional=event['status'] in {'blocked', 'awaiting_user'})
+                                provisional=event['status'] in {'blocked', 'awaiting_user', 'output_limit'},
+                                outcome=snapshot['outcome'])
+                            return snapshot
                     except Exception:
                         logger.exception('failed to deliver Runtime result to main conversation', extra={'task_id': task_id})
 
                 def remind_runtime_outcome(event):
-                    deliver_work_receipt(event)
+                    snapshot = deliver_work_receipt(event)
                     if not desktop_notifications or not desktop_notifications.available:
                         return
                     task = runtime_store.task(event['task_id'])
@@ -2096,11 +2094,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         return
                     if outcome_id := runtime_store.claim_desktop_outcome(
                             task['id'], event['session_id'], event['status'], input_id=event.get('input_id')):
-                        artifact = runtime_store.artifacts(task['id'])[-1:]
+                        # 失败提醒不是交付，不能把上一轮产物再次登记为已送达。
+                        artifact = (snapshot['result'] if snapshot and event['status'] == 'completed'
+                                    and snapshot['outcome'] == outcome_id else None)
                         delivery = None
                         if artifact:
                             delivery = runtime_store.record_delivery(
-                                task['id'], artifact[0]['id'], channel='desktop', target='desktop',
+                                task['id'], artifact['id'], channel='desktop', target='desktop',
                                 idempotency_key=f'desktop:{task["id"]}:{outcome_id}',
                                 status='sending')
                         try:

@@ -265,7 +265,8 @@ class AgentLoop:
                 reason = 'output_limit' if turn.stop_reason == 'length' else turn.stop_reason
                 status = {'output_limit': 'output_limit', 'context_limit': 'context_limit',
                           'context_compaction_blocked': 'context_limit',
-                          'tool_proposal_limit': 'blocked',
+                          'permission_revoked': 'blocked', 'permission_expired': 'blocked',
+                          'project_trust_revoked': 'blocked', 'tool_proposal_limit': 'blocked',
                           'tool_policy_unavailable': 'blocked', 'tool_policy_timeout': 'blocked',
                           'tool_budget_exhausted': 'blocked', 'tool_batch_hook_blocked': 'blocked',
                           'permission_not_authorized': 'blocked', 'unattended_permission_blocked': 'blocked',

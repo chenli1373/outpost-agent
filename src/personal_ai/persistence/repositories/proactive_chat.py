@@ -182,6 +182,10 @@ class ProactiveChatRecords(WorkContext):
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                 queue_id INTEGER NOT NULL REFERENCES runtime_input_queue(id) ON DELETE CASCADE
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS work_notice_outcomes (
+                receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+                outcome INTEGER NOT NULL
+            )""")
             db.execute("""CREATE TABLE IF NOT EXISTS work_dispatch_operations (
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                 request_id TEXT NOT NULL REFERENCES conversation_decisions(request_id),
@@ -1408,7 +1412,7 @@ class ProactiveChatRecords(WorkContext):
                 JOIN runtime_attempts a ON a.id=s.attempt_id
                 JOIN runtime_tasks t ON t.id=l.task AND t.status=s.status AND t.session_deleted_at IS NULL
                 WHERE r.source='reply' AND r.role='assistant'
-                    AND t.status IN ('completed','failed','cancelled','interrupted','context_limit','blocked','awaiting_user')""")]
+                    AND t.status IN ('completed','failed','cancelled','interrupted','context_limit','output_limit','iteration_limit','blocked','awaiting_user')""")]
 
     def work_receipt_messages(self, task_id, *, input_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -1427,7 +1431,7 @@ class ProactiveChatRecords(WorkContext):
                 args = (task_id, input_id, input_id)
             return [row['receipt'] for row in db.execute(query, args)]
 
-    def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False):
+    def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False, outcome=None):
         """原位更新每个派发槽位，同一输入在每个原会话只追加一次状态通知。"""
         owners = set()
         for receipt in self.work_receipt_messages(task_id, input_id=input_id, db=db):
@@ -1435,6 +1439,20 @@ class ProactiveChatRecords(WorkContext):
                 # 等待审批或补授权时保留输入绑定；重启重放相同状态不重复通知。
                 changed = db.execute("""UPDATE main_conversation_messages SET content=?
                     WHERE id=? AND source='reply' AND content<>?""", (text, receipt, text)).rowcount
+                if outcome is not None:
+                    # 文案更新不是新事件。旧库只认同会话、本次结束之后已有的完全相同通知。
+                    previous = db.execute('SELECT outcome FROM work_notice_outcomes WHERE receipt=?',
+                                          (receipt,)).fetchone()
+                    if previous and previous[0] == outcome:
+                        continue
+                    db.execute('INSERT OR REPLACE INTO work_notice_outcomes VALUES (?,?)', (receipt, outcome))
+                    if not previous and db.execute("""SELECT 1 FROM main_conversation_messages n
+                        JOIN main_conversation_messages r ON r.session_id=n.session_id
+                        JOIN runtime_events e ON e.id=? AND e.task_id=?
+                        WHERE r.id=? AND n.id>r.id AND n.source='work_notice' AND n.content=?
+                          AND julianday(n.created_at)>=julianday(e.created_at) LIMIT 1""",
+                        (outcome, task_id, receipt, notice)).fetchone():
+                        continue
             else:
                 changed = self.record_work_receipt(receipt, text, db=db, task_id=task_id, input_id=input_id)
             if changed:

@@ -6,7 +6,37 @@ from hashlib import sha256
 import json
 
 from .conversation_hardening import ConversationLedger
+from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
+
+
+def work_failure_message(reason):
+    """回执和进度共用已核实的 Runtime 原因，不展示原始异常内容。"""
+    messages = {
+        'cancelled': '已按要求取消，未继续执行。',
+        'permission_revoked': '任务授权已撤销，已停止后续请求。',
+        'permission_expired': '任务授权已过期，已停止后续请求。',
+        'project_trust_revoked': '原目录授权已失效，请重新核对目录。',
+        'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
+        'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+        'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
+        'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
+        'docker_sandbox_failed': '沙箱执行或交付校验失败，请核对沙箱配置和授权。',
+        'docker_sandbox_timeout': '沙箱等待或执行超时，请核对操作记录后再决定是否重试。',
+        'project_check_failed': '项目检查未完成，请核对输入、授权和沙箱状态。',
+        'tool_hook_failed': '工具检查失败，未执行该操作。',
+        'tool_policy_timeout': '工具权限核对超时。',
+        'tool_policy_unavailable': '暂时无法核对工具权限。',
+        'tool_budget_exhausted': '工具调用额度已用完。',
+        'tool_proposal_limit': '工具请求次数已达上限。',
+        'web_approval_not_granted': '联网请求未获授权。',
+        'overwrite_requires_explicit_authorization': '覆盖文件需要单独确认。',
+        'context_limit': '已达到上下文上限，请缩小材料范围。',
+        'context_compaction_blocked': '上下文压缩受阻，请核对任务记录。',
+        'output_limit': '已达到模型输出上限，未生成完整结果。',
+        'max_turns': '已达到任务轮次上限，请核对已有结果和剩余额度。',
+    }
+    return messages.get(reason) or provider_failure_message(reason)
 
 
 DISPLAY_POLICIES = {'pin': 'pinned', 'expand': 'expanded', 'collapse': 'auto'}
@@ -132,7 +162,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 row['archived_result'] = row['status'] == 'completed'
                 row['task_scope'] = f"task:{row['id']}"
                 reason = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (row['id'],)).fetchone()
-                if reason and row['status'] in ('blocked','failed','interrupted'):
+                if reason and row['status'] in ATTENTION:
                     row['blocker'] = row['blocker'] or reason[0]
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:

@@ -25,7 +25,7 @@ from ..artifacts.exports import _write_atomic, export_runtime_artifact
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR,
                                render_runtime_skill, runtime_preference_prompt, runtime_skill_prompt,
                                runtime_skill_reference_prompt, runtime_skill_resources_prompt)
-from ..domain.calls import (PI_LOCAL_FAILURE_REASONS, TRANSIENT_PROVIDER_ERRORS, ModelAdapter, ToolGateway,
+from ..domain.calls import (PI_LOCAL_FAILURE_REASONS, TRANSIENT_PROVIDER_ERRORS, ModelAdapter, ModelDispatchBlocked, ToolGateway,
                             is_non_patchable_runtime_reason)
 from ..domain.session import FILE_REFERENCE_HEADER, Message, directory_reference_preview
 from ..persistence.database import StateConflict
@@ -928,6 +928,25 @@ class RuntimeService:
         self._jobs[task_id] = job
         job.add_done_callback(lambda completed: self._remember(task_id, completed))
 
+    def _dispatch_permission_blocker(self, task_id, permission):
+        # 排队、暂停和 Pi 内部多轮调用期间授权都可能失效。实时授权还包含不可持久化的目录检查。
+        for broker in (self.runtime.permission_broker(task_id), permission):
+            if broker is None:
+                continue
+            state = broker.effective_state
+            if state in {'revoked', 'expired'}:
+                return f'permission_{state}'
+            if broker.project_access is not None and not broker.project_access():
+                return 'project_trust_revoked'
+        return None
+
+    def _require_resume_permission(self, task_id, permission):
+        reason = self._dispatch_permission_blocker(task_id, permission)
+        if reason == 'project_trust_revoked':
+            raise StateConflict('原目录授权已失效，需重新确认目录后才能恢复。')
+        if reason:
+            raise StateConflict('任务授权已撤销或过期，需核对授权后才能恢复。')
+
     async def resume_persisted(self, task_id, *, validate_model=None):
         self._require_non_calendar(task_id)
         if task_id in self._jobs:
@@ -945,12 +964,8 @@ class RuntimeService:
         if plan.status == 'running':
             self._require_discovery_authorization(task_id)
         permission = self._restore_project_permission(plan.permission, task_id)
-        if plan.status == 'running' and self.runtime.recovery_candidates(
-                task_id=task_id, background_only=True, project_only=True):
-            if permission.effective_state in {'revoked', 'expired'}:
-                raise StateConflict('后台任务的工具授权已撤销或过期，需核对授权后才能恢复。')
-            if permission.project_access is not None and not permission.project_access():
-                raise StateConflict('后台任务的原目录授权已失效，需重新确认目录后才能恢复。')
+        if plan.status == 'running':
+            self._require_resume_permission(task_id, permission)
         if validate_model is not None:
             validate_model(task_id)
         if not self.runtime.record_recovery(task_id, plan.session_id, plan.status,
@@ -1171,6 +1186,8 @@ class RuntimeService:
             await acquire_slot()
             turn_slot_held = True
             try:
+                if reason := self._dispatch_permission_blocker(task_id, permission):
+                    raise ModelDispatchBlocked(reason)
                 yield
             finally:
                 if turn_slot_held:
@@ -1271,6 +1288,8 @@ class RuntimeService:
                                                        weekly=scheduled['job_mode'] == 'report' or bool(scheduled['source']))
             selection = task['model_selection']
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
+            if isinstance(adapter, PiModelAdapter):
+                adapter.dispatch_permission_blocker = partial(self._dispatch_permission_blocker, task_id, permission)
             if scheduled is not None and isinstance(adapter, PiModelAdapter):
                 adapter.reserve_scheduled_request = reserve_continuation
                 adapter.report_search = report_search
@@ -1869,6 +1888,7 @@ class RuntimeService:
         session_id = self._sessions.get(task_id)
         if job is None or job.done() or job.cancelling() or event is None or session_id is None:
             return False
+        self._require_resume_permission(task_id, self._permissions.get(task_id))
         if not self.runtime.resume(task_id, session_id):
             return False
         event.set()

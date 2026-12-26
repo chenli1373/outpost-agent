@@ -1,7 +1,7 @@
 """主会话回复、交办建议与受限的主动聊天。"""
 from .agent_execution import AgentProfile, agent_budget, execute_agent
 from .network_consent import NetworkConsent
-from .work_progress import ACTIONS, DISPLAY_POLICIES
+from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, work_failure_message
 from .project_work import ProjectWork
 
 
@@ -13,7 +13,7 @@ import json
 import logging
 from sqlite3 import OperationalError
 
-from ..adapters.pi.runner import WorkerError, provider_failure_message
+from ..adapters.pi.runner import WorkerError
 from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
@@ -51,7 +51,8 @@ def work_preview_text(plan, channel, *, receipt=None):
     lines = [plan['message']]
     states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
               'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
-              'cancelled': '已取消', 'awaiting_user': '等你确认'}
+              'cancelled': '已取消', 'awaiting_user': '等你确认', 'context_limit': '上下文受限',
+              'output_limit': '输出被截断', 'iteration_limit': '轮次用尽'}
     labels = {row.get('project_label') for row in plan['candidates']}
     for row in plan['candidates']:
         title = row['title'].partition('\n')[0].strip()[:48]
@@ -69,7 +70,7 @@ def work_preview_text(plan, channel, *, receipt=None):
         elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
             title += ' · ' + '、'.join(row['needs_decision'])
         state = states.get(row['status'], '状态待核对')
-        if row['status'] == 'failed' and (reason := provider_failure_message(row.get('blocker'))):
+        if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
             state += ' · ' + reason
         if plan['intent'] == 'retry' and row.get('input_revision'):
             state += f" · 将重做第 {row['input_revision']} 版要求"

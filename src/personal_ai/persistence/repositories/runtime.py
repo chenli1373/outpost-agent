@@ -2793,11 +2793,14 @@ class RuntimeStore:
             worker = self._current_executor(db, task_id, session_id)
             if not worker or worker['task_status'] != status or worker['status'] != status or not input_id:
                 return None
-            event = db.execute("""SELECT detail FROM runtime_events WHERE task_id=? AND session_id=?
+            event = db.execute("""SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?
                                 AND type='user_message' ORDER BY id DESC LIMIT 1""", (task_id, session_id)).fetchone()
             detail = json.loads(event['detail']) if event else {}
             if detail.get('input_id') != input_id or 'through_artifact' not in detail:
                 return None
+            outcome = db.execute("""SELECT max(id) FROM runtime_events WHERE task_id=? AND session_id=?
+                AND id>? AND type='session_finished' AND json_extract(detail,'$.status')=?""",
+                (task_id, session_id, event['id'], status)).fetchone()[0]
             task = db.execute('SELECT id,goal,status,updated_at,result_revision FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
             pending_input = self.inputs.first(db, task_id) is not None
             goal = '' if detail.get('followup') else task['goal']
@@ -2821,6 +2824,7 @@ class RuntimeStore:
                 except (TypeError, ValueError, KeyError):
                     continue
         return {
+            'outcome': outcome,
             'task_id': task['id'], 'goal': goal, 'status': task['status'], 'pending_input': pending_input,
             'updated_at': task['updated_at'], 'input_id': input_id,
             'result_revision': task['result_revision'] if result else None,
