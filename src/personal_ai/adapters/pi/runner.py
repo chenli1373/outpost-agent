@@ -39,22 +39,30 @@ class WorkerError(RuntimeError):
 def _provider_failure(record):
     code = record['error']
     usage = {key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record}
+    if message := provider_failure_message(code):
+        return WorkerError(message, reason=code, **usage)
+
+
+def provider_failure_message(code):
+    """入口共用已知失败原因，不将未知供应商响应当作展示文案。"""
+    if not isinstance(code, str):
+        return None
     if code == 'provider_authentication':
-        return WorkerError(PI_AUTH_ERROR, reason=code, **usage)
+        return PI_AUTH_ERROR
     messages = {
-        'model_budget': '模型请求额度已达到上限或额度记录不可用',
+        'model_budget': '模型请求额度已用完或不可用，请核对额度后再重试',
         'provider_error': '模型请求失败，Pi 未提供 HTTP 状态码',
         'provider_connection': '模型服务连接失败或响应流中断',
         'provider_timeout': '模型服务客户端请求超时',
         'provider_quota_exhausted': '模型供应商额度已耗尽',
         'provider_overloaded': '模型服务在响应流中报告过载',
-        'provider_protocol': '模型协议状态错误，请重新建立会话并核对工具调用 ID',
+        'provider_protocol': '模型协议状态错误，请核对会话和工具调用记录',
         'provider_context_limit': '模型服务拒绝了超出上下文上限的请求',
     }
     if code in messages:
-        return WorkerError(messages[code], reason=code, **usage)
+        return messages[code]
     if match := re.fullmatch(r'provider_http_([45][0-9]{2})', code):
-        return WorkerError(f'模型服务返回 HTTP {match[1]}', reason=code, **usage)
+        return f'模型服务返回 HTTP {match[1]}'
 
 
 class InboxSelection(BaseModel):

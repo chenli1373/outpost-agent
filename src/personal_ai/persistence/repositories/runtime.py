@@ -768,16 +768,26 @@ class RuntimeStore:
 
     def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
                      validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False,
-                     trusted_project_write=False):
+                     trusted_project_write=False, work_progress_revision=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if validate_retry is not None:
                 validate_retry(db=db)
-            task = db.execute('SELECT status FROM runtime_tasks WHERE id=? AND session_deleted_at IS NULL',
+            task = db.execute('SELECT status,updated_at,mode,session_archived FROM runtime_tasks WHERE id=? AND session_deleted_at IS NULL',
                               (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
-            if task['status'] not in {'failed', 'cancelled', 'context_limit', 'output_limit', 'blocked'}:
+            if work_progress_revision is not None:
+                if (task['updated_at'] != work_progress_revision or task['session_archived']
+                        or task['status'] not in {'completed', 'failed', 'interrupted', 'cancelled'}
+                        or self.inputs.first(db, task_id) or self.store.active_multiturn_replay(db, task_id)):
+                    raise StateConflict('工作已变化或仍有要求待处理，请核对后再重试。')
+                if task['status'] == 'completed' and task['mode'] != 'interactive':
+                    raise StateConflict('请在原任务入口核对这次重做。')
+                if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND side_effect IS NOT 'none'
+                        AND status NOT IN ('denied','proposed') LIMIT 1""", (task_id,)).fetchone():
+                    raise StateConflict('之前已发出可能产生副作用的操作，未重试。请先核对操作记录。')
+            elif task['status'] not in {'failed', 'cancelled', 'context_limit', 'output_limit', 'blocked'}:
                 return None
             if db.execute('''SELECT 1 FROM runtime_tool_calls WHERE task_id=?
                              AND (status='unknown' OR (status='dispatched' AND side_effect IS NOT 'none'))
@@ -831,10 +841,12 @@ class RuntimeStore:
                 AND type='user_message' AND json_extract(detail,'$.input_id')<=? ORDER BY id DESC LIMIT 1""",
                 (task_id, previous['id'], source[-1]['id'])).fetchone()
             detail = json.loads(prior['detail']) if prior else {}
-            if detail.get('task_revision') and detail.get('input_id') in copied:
+            if detail.get('input_id') in copied:
                 detail.update(input_id=copied[detail['input_id']], retry_of=prior['id'], through_artifact=db.execute(
                     'SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0])
-                db.execute('UPDATE runtime_tasks SET input_revision=? WHERE id=?', (detail['task_revision'], task_id))
+                # 新尝试必须自行采用这一版，不能沿用旧 Worker 的执行确认。
+                db.execute('UPDATE runtime_tasks SET input_revision=?,applied_revision=NULL WHERE id=?',
+                           (detail.get('task_revision'), task_id))
                 self._event(db, task_id, session_id, 'user_message', detail)
             self.start_attempt(task_id, session_id, db=db)
             if preserve_initial_pause:

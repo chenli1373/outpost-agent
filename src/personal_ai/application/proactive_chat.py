@@ -13,7 +13,7 @@ import json
 import logging
 from sqlite3 import OperationalError
 
-from ..adapters.pi.runner import WorkerError
+from ..adapters.pi.runner import WorkerError, provider_failure_message
 from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
@@ -69,6 +69,10 @@ def work_preview_text(plan, channel, *, receipt=None):
         elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
             title += ' · ' + '、'.join(row['needs_decision'])
         state = states.get(row['status'], '状态待核对')
+        if row['status'] == 'failed' and (reason := provider_failure_message(row.get('blocker'))):
+            state += ' · ' + reason
+        if plan['intent'] == 'retry' and row.get('input_revision'):
+            state += f" · 将重做第 {row['input_revision']} 版要求"
         if plan['intent'] in {'inspect', 'summarize'} and (desired := row.get('desired_revision')):
             applied, result = row.get('applied_revision'), row.get('result_revision')
             if row['status'] == 'completed' and desired != row.get('input_revision'):
@@ -77,7 +81,7 @@ def work_preview_text(plan, channel, *, receipt=None):
                 state += f' · 结果对应第 {result} 版要求'
             else:
                 state += f' · 已接收第 {desired} 版要求'
-                if applied:
+                if applied and row['status'] not in {'failed', 'cancelled', 'interrupted'}:
                     state += f'，最近采用第 {applied} 版'
                 if result:
                     state += f'，上次结果按第 {result} 版生成'

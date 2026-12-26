@@ -101,7 +101,7 @@ from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
 from ...adapters.git_worktrees import worktree_location
 from ...adapters.pi.balance import balance_route, query_balance
-from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, WorkRoute
+from ...adapters.pi.runner import PI_CALL_TIMEOUT, PI_THINKING_CHANGED, PiRunner, WorkerError, WorkRoute, provider_failure_message
 from ...workflows import Workflow
 from ...workflows.research import SPEC as RESEARCH_WORKFLOW
 from ...workflows.weekly import SPEC as WEEKLY_WORKFLOW
@@ -2051,7 +2051,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
                             'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
                             'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
-                        }.get(reason, reason)
+                        }.get(reason, provider_failure_message(reason) or reason)
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
@@ -2791,7 +2791,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             receipt = proactive.record_control_history(confirmation, '正在核对操作结果，请勿重复提交。', session_id=owner)
             try:
                 plan = work_progress_plan(request, request.action, {request.task_id})
-                result = await apply_work_action(request, plan)
+                result = await apply_work_action(request, plan, confirmation=receipt)
             except (StateConflict, HTTPException) as error:
                 message = str(error.detail if isinstance(error, HTTPException) else error)
                 proactive.finish_work_control(request.message_id, request.task_id, message, accepted=False,
@@ -2803,7 +2803,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                           confirmation=receipt, action=request.action)
             return result, receipt
 
-        async def apply_work_action(request, plan):
+        async def apply_work_action(request, plan, *, confirmation):
             selected = next((row for row in plan['candidates'] if row['id'] == request.task_id), None)
             if plan['intent'] != request.action or not selected or selected.get('control_revision', selected['updated_at']) != request.revision:
                 raise StateConflict('工作已变化，请重新查看进度后再操作。')
@@ -2823,7 +2823,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.action == 'focus':
                 result = selected
             elif request.action == 'retry':
-                result = await retry_runtime_task(task_id, expected_attempt_id=None)
+                require_task_model(task_id)
+
+                def bind_retry(number, attempt_id, *, db):
+                    # 使用确认回复作为本次尝试的结果槽，保留上一次交付及其绑定。
+                    row = db.execute("""SELECT json_extract(e.detail,'$.input_id') FROM runtime_events e
+                        JOIN runtime_sessions s ON s.id=e.session_id AND s.task_id=e.task_id
+                        WHERE s.attempt_id=? AND e.task_id=? AND e.type='user_message'
+                        ORDER BY e.id DESC LIMIT 1""", (attempt_id, number)).fetchone()
+                    if not row or not row[0]:
+                        raise StateConflict('无法核对原输入，未重试。请打开原工作核对。')
+                    proactive.link_direct_work_receipt(db, confirmation['reply_message_id'], number, input_id=row[0])
+
+                handle = await runtime_service.retry(task_id, work_progress_revision=request.revision,
+                                                     record_retry=bind_retry)
+                if not handle:
+                    raise StateConflict('当前状态或授权不允许重试，请先核对待办和工具记录。')
+                runtime.event(task_id, handle.session_id, 'work_progress_focus', {'action': 'retry'})
+                return dict(task_id=task_id, action=request.action, status='running', session_id=handle.session_id,
+                            attempt_id=handle.attempt_id, message=f'任务 #{task_id} 已按原要求开始重试，原记录已保留。')
             elif request.action == 'update':
                 require_task_model(task_id)
                 if selected['status'] == 'running':

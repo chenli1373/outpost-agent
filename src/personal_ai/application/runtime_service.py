@@ -266,7 +266,9 @@ class RuntimeService:
                                  '若限定回复内容则不附带其他信息。')
                 dispatch = (f'你正在执行 Outpost 已受理的任务 #{task_id}。用户原文中的派发、新建或后台运行要求已由总会话落实，'
                             '不是需要你再次执行的步骤。直接完成其中的业务要求；工具权限仅约束具体业务操作，'
-                            '不要因缺少管理工具而否认已接单，也不要再次请求创建此任务。' if delegated else '')
+                            '不要因缺少管理工具而否认已接单，也不要再次请求创建此任务。'
+                            '按最新修改替换冲突的旧要求，保留其余约束。提交前核对整份回复的数量、范围和格式，'
+                            '明确限定数量时，附注、备选或示例也不得额外增加交付项。' if delegated else '')
                 if delegated and pinned:
                     dispatch += ('受理时总会话已将本任务设为固定展示。只需完成业务内容，'
                                  '不要再请求任务管理权限，也不要把固定展示解释为定时执行。')
@@ -969,7 +971,7 @@ class RuntimeService:
                                    'task_recovery_blocked', {'message': str(error)})
 
     async def retry(self, task_id, *, overwrite_record_id=None, expected_attempt_id=None,
-                    validate_retry=None, record_retry=None, preserve_initial_pause=False):
+                    validate_retry=None, record_retry=None, preserve_initial_pause=False, work_progress_revision=None):
         self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
@@ -980,6 +982,7 @@ class RuntimeService:
             trusted_write = (broker.project_access is not None and broker.project_access()
                              and not broker.unattended and not broker.project_read_only and broker.state != 'revoked')
         retry = self.runtime.create_retry(task_id, require_authorized=bool(self.permission_factory),
+                                          work_progress_revision=work_progress_revision,
                                           trusted_project_write=trusted_write,
                                           overwrite_record_id=overwrite_record_id,
                                           expected_attempt_id=expected_attempt_id,

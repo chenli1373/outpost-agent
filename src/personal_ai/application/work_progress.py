@@ -17,7 +17,7 @@ ACTIONS = {
     'collapse': ('收起', {'completed', 'succeeded'}),
     'pause': ('暂停', {'running', 'pending'}),
     'resume': ('继续', {'paused'}),
-    'retry': ('重试', {'failed', 'interrupted'}),
+    'retry': ('重试', {'failed', 'interrupted', 'cancelled', 'completed'}),
     'cancel': ('取消', {'paused', 'running', 'pending', 'blocked', 'awaiting_user'}),
     'update': ('补充要求', {'completed', 'running'}),
     'focus': ('设为当前工作', {'running', 'paused', 'pending', 'blocked', 'awaiting_user', 'failed', 'interrupted'}),
@@ -95,6 +95,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             rows = [t for t in rows if t['status'] == route.state]
     if intent == 'summarize':
         rows = [t for t in rows if t['status'] == 'completed']
+    if intent == 'retry' and route and not (numbers or route.target.strip() or route.scope in {'focused', 'previous', 'latest'}):
+        # 不把没有指明对象的失败重试扩大为重做所有历史工作。
+        rows = [t for t in rows if t['status'] in {'failed', 'interrupted'}]
     if intent == 'deny_tool':
         rows = [t for t in rows if t.get('authorization_request')]
         for row in rows:
@@ -151,6 +154,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                             '没有找到匹配的待授权工具请求，未改变任何权限。')
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
+    if intent == 'retry' and rows:
+        messages[intent] = '将按原要求重新执行一次，保留上次记录和结果。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'approve'))
