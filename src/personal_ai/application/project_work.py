@@ -28,7 +28,7 @@ class ProjectWork:
         if prefix:
             if not rest.startswith(prefix):
                 raise StateConflict('无法核对开头的共同要求，请分开提交。')
-            rest = rest[len(prefix):].lstrip(separators)
+            rest = rest[len(prefix):].lstrip(separators + '：:')
         result = []
         for item in route.operations:
             fragment = item.fragment.strip()

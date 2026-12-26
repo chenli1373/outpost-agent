@@ -113,6 +113,9 @@ try {
         const messages = await client.getMessages();
         const last = messages.at(-1);
         const beforeTool = messages.at(-2);
+        // 多个终止提案没有唯一的用户授权，不能任选第一条或最后一条派发。
+        const conflictingProposals = last?.role === 'toolResult' && beforeTool?.role === 'toolResult'
+          && proposalTools.includes(last.toolName) && proposalTools.includes(beforeTool.toolName);
         const route = last?.role === 'toolResult' && proposalTools.includes(last.toolName) && !last.isError
           && beforeTool?.role === 'assistant' && beforeTool.content.filter(part => part.type === 'toolCall').length === 1
           ? last.details : undefined;
@@ -122,6 +125,8 @@ try {
           const text = last?.role === 'toolResult' && last.toolName === 'compose_draft'
             ? last.content.filter(part => part.type === 'text').map(part => part.text).join('') : '正在核对任务去向。';
           console.log(JSON.stringify({ text, delegation: route, ...usage.result() }));
+        } else if (conflictingProposals && !failure) {
+          console.log(JSON.stringify({ text: '这次没有执行工作提案。请明确要操作哪一项，或分开提交独立要求。', ...usage.result() }));
         } else if (failure) {
           console.log(JSON.stringify({ error: failure, ...usage.result() }));
           process.exitCode = 1;

@@ -2,7 +2,7 @@ from ...personalization.privacy import contains_credential
 from ...application.background import execute_ticket, extract_observation_skill, propose_persona_change, learn_from_ticket
 import asyncio
 from copy import copy
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import fcntl
 from hashlib import sha256
@@ -5700,7 +5700,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     expires > monotonic() for expires in foreground_chat_clients.values()):
                 desktop_notifications.proactive(proactive.proactive_session()['id'])
 
-        async with auxiliary:
+        # 前台总会话已由 foreground_reply 串行化。不能再排到所控制的 Worker 后面，
+        # 否则暂停、取消等提案只能在该工作结束后才开始解析。
+        foreground = source == 'reply' and workspace_chat and not proactive_session
+        async with nullcontext() if foreground else auxiliary:
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
