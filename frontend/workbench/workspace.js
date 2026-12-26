@@ -598,7 +598,7 @@ function closeSessionMenus(except=null) {
   });
 }
 function sessionAction(session, kind, isProactive=false) {
-  const collection = isProactive ? proactiveSessions : workThreads;
+  const collection = isProactive ? proactiveSessions : (session?.work ? workThreads : sessions);
   if (kind === 'rename') {
     const next = window.prompt('重命名会话', session.title || '未命名会话');
     if (next === null) return;
@@ -742,6 +742,19 @@ function navigate() {
     const active = area === 'work' && session === current;
     sessionRow(parent, session, label, () => { setArea('work'); switchSession(session); }, active, '工作 Session', sessionStatus(session, active));
   });
+  // 总会话本身是入口，但每个总会话也必须能在入口下被找回。
+  // 之前这里只渲染了“总会话”按钮，实际同步到的 sessions 没有任何可见出口，
+  // 于是用户会误以为历史被回退或丢失。历史列表复用同一套分组、滚动和操作菜单，
+  // 点击后仍走正式的 /switch 链路，不在前端另建会话状态。
+  if (live) {
+    const historyLabel = element(work, 'div', '历史会话', 'session-subsection-label');
+    historyLabel.setAttribute('aria-hidden', 'true');
+    renderSessionGroups(work, sessions, (parent, session) => {
+      const label = session.title || session.messages?.find(message => message.role === 'user')?.content || '总会话';
+      const active = area === 'daily' && String(session.id) === String(current?.id);
+      sessionRow(parent, session, label, () => { setArea('daily'); switchSession(session); }, active, '总会话', sessionStatus(session, active));
+    });
+  }
   const createWork = button(work, '＋ 新建工作对话', () => createWorkSession(), 'quiet-button nav-create');
   createWork.disabled = busy || attachmentBusy > 0;
 
