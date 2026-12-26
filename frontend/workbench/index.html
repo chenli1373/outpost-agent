@@ -294,9 +294,6 @@
     .palette-option {overflow-wrap:anywhere}
     .project-row[aria-current=true],.side-item.active {color:var(--blue);background:var(--blue-soft)}
     .area-item { position:relative; display:block; width:100%; padding:11px 12px; margin:2px 0; border-radius:12px; background:transparent; color:var(--text); text-align:left; }
-    .handoff-button { margin-top:8px; padding:5px 8px; border-radius:7px; color:var(--blue); background:transparent; font-size:12px; opacity:.9; }
-    .handoff-button:hover { background:var(--blue-soft); }
-    .handoff-button.handoff-done { color:var(--green); cursor:default; }
     .area-item:hover { background:var(--surface-soft); }
     .area-item.active { background:var(--blue-soft); color:var(--blue); }
     .area-item strong, .area-item span { display:block; }
@@ -407,11 +404,26 @@
     }
     @media(prefers-reduced-motion:no-preference){button {transition:background-color .15s}}
     @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:root,[data-theme]{--surface:var(--surface-solid)}}
+    .run-status{margin:0 2px 8px;color:var(--muted);font-size:12px}
+    .live-run-details{border-top:1px solid var(--line);padding-top:8px}
+    .live-run-details summary{display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none}
+    .live-run-details summary::-webkit-details-marker{display:none}
+    .live-run-summary .live-run-copy{display:grid;gap:2px;min-width:0}
+    .live-run-summary .live-run-copy strong{color:var(--text);font-weight:600}
+    .live-run-summary .live-run-copy span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .live-run-list{display:grid;gap:7px;margin:8px 0 2px 15px}
+    .run-trace-row{display:grid;grid-template-columns:8px minmax(0,1fr);gap:8px;align-items:start}
+    .run-trace-dot{width:7px;height:7px;margin-top:6px;border-radius:50%;background:var(--blue)}
+    .run-trace-row.completed .run-trace-dot,.run-trace-row.succeeded .run-trace-dot{background:var(--green)}
+    .run-trace-row.failed .run-trace-dot,.run-trace-row.error .run-trace-dot{background:var(--red)}
+    .run-trace-row.waiting .run-trace-dot,.run-trace-row.pending .run-trace-dot{background:var(--amber)}
+    .run-trace-copy strong,.run-trace-copy span,.run-trace-copy small{display:block}
+    .run-trace-copy strong{color:var(--text);font-weight:600}
+    .run-trace-copy small{color:var(--red);margin-top:2px}
+    .run-trace{margin-top:10px;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+    .run-trace summary{cursor:pointer;color:var(--subtle)}
 </style>
 <style>
-.handoff-card{margin:8px 0 18px;padding:14px 16px;border:1px solid color-mix(in srgb,var(--blue) 24%,var(--line));border-radius:14px;background:color-mix(in srgb,var(--blue-soft) 42%,var(--surface-solid));}
-.handoff-head{display:flex;justify-content:space-between;gap:12px;align-items:center}.handoff-status{color:var(--blue);font-size:12px}.handoff-goal{margin:8px 0;color:var(--text);font-weight:600}.handoff-facts{display:grid;gap:4px;color:var(--muted);font-size:13px}.handoff-note{margin:10px 0 0;color:var(--muted);font-size:13px}.handoff-card.declined{border-color:var(--line);background:var(--surface-soft)}.handoff-card.declined .handoff-status{color:var(--muted)}
-.handoff-editor{display:grid;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.handoff-edit-field{display:grid;gap:5px;color:var(--muted);font-size:12px}.handoff-edit-field input,.handoff-edit-field textarea{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:8px;padding:8px;background:var(--surface-solid);color:var(--text);font:inherit;resize:vertical}.handoff-task-list{display:grid;gap:7px;margin-top:10px}.handoff-task-list button{text-align:left;white-space:normal;min-height:36px}.inspector-intro{color:var(--muted);line-height:1.7}.empty-note{color:var(--muted);padding:24px 0}
 .hub-work { margin: 12px 0; padding: 16px; background: var(--surface-solid); border: 1px solid var(--line); border-radius: 15px; overflow-wrap: anywhere; }
 .hub-work.focused { border-inline-start: 3px solid var(--blue); }
 .hub-work strong { display:block; margin-top:4px; font-size:1.08em; }
@@ -1295,10 +1307,11 @@
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>
         <p id="notice" role="status"></p>
+        <div id="runStatus" class="run-status" aria-live="polite" hidden></div>
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
         <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
-        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button" id="delegate" hidden disabled>交给后台</button><button class="send-button" id="sendButton">发送</button></div>
+        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="send-button" id="sendButton">发送</button></div>
       </div>
     </main>
     <div id="inspectorResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作环境宽度" tabindex="0"></div>
