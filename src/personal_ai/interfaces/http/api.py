@@ -729,6 +729,7 @@ class RuntimeFollowupRequest(RuntimePrompt):
     project_rules_choice: str | None = Field(default=None, pattern=r'^(keep|[0-9a-f]{64})$')
     include_git: bool = Field(default=False, strict=True)
     existing_material_only: bool = Field(default=False, strict=True)
+    fresh_context: bool = Field(default=False, strict=True)
 
 
 class RuntimeOutputContinuation(BaseModel):
@@ -3912,7 +3913,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
-                    task_id, prompt, directory_trust=trust, project_rules_choice='keep', record_input=bind_input,
+                    task_id, prompt, directory_trust=trust, project_rules_choice='keep',
+                    fresh_context=bool(route.get('fresh_context')), record_input=bind_input,
                     validate_target=validate_target,
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
                 if handle is None:
@@ -4974,6 +4976,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 reference_options['include_git'] = True
             if request.existing_material_only:
                 reference_options['existing_material_only'] = True
+            if request.fresh_context:
+                reference_options['fresh_context'] = True
             if request.handoff_link:
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')

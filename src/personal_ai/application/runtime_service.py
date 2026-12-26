@@ -620,17 +620,19 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
-                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
+                       directory_trust=None, existing_material_only=False, fresh_context=False, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
         if upload:
             upload.check(references, prompt)
-            if start_paused or include_git or scheduled_due or harness_replay or existing_material_only:
+            if start_paused or include_git or scheduled_due or harness_replay or existing_material_only or fresh_context:
                 raise StateConflict("请在当前交互会话重新确认文件。")
         self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
         if existing_material_only:
+            if fresh_context:
+                raise StateConflict('干净重建不能复用已有资料模式。')
             if references or include_git or start_paused or project_rules_choice or directory_trust or scheduled_due or harness_replay:
                 raise StateConflict('使用已有资料的续接只使用当前会话记录。')
             self._require_discovery_authorization(task_id)
@@ -642,6 +644,8 @@ class RuntimeService:
                 return None
             self._schedule(task_id, session_id, permission=self.runtime.permission_broker(task_id))
             return RuntimeHandle(task_id, session_id)
+        if fresh_context and (not references or not prompt.strip()):
+            raise StateConflict('干净重建必须同时提供本轮完整要求和允许使用的材料。')
         permission = self.runtime.permission_broker(task_id) if self.permission_factory else None
         input_text = prompt if references else replay_input_text
         bound = self.runtime.project_directory(task_id)
@@ -713,6 +717,13 @@ class RuntimeService:
                     raise StateConflict('工作目录授权已变化，未续接。')
                 if project_rules is None:
                     project_rules = previous or None
+        if fresh_context:
+            current = self.runtime.latest_session(task_id)
+            with self.runtime.store.session() as db:
+                through = db.execute('SELECT coalesce(max(id),0) FROM runtime_messages WHERE session_id=?',
+                                     (current['id'],)).fetchone()[0]
+            rotation = (current['id'], through, self.runtime.task(task_id)['model_selection'],
+                        self.runtime.fresh_worker_checkpoint(current['id'], through))
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if references and not include_git or remember or scheduled_due is not None else None,
                                                   input_text=input_text, images=images,
