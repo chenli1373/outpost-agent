@@ -1600,7 +1600,8 @@ class RuntimeService:
         visible = output or (published if base_id == artifact_id else None)
         self.runtime.record_delivery_resolution(task_id, related, decision, output=visible, selected=artifact_id,
                                                 published=published, base_artifact=base_id, base=current, identity=identity,
-                                                output_identity=delivery_identity(visible) if visible else None)
+                                                output_identity=delivery_identity(visible) if visible else None,
+                                                output_text=draft if output else current)
         return {'path': str(published), 'draft_path': str(output) if output is not None else None}
 
     def _archive_project_artifacts(self, task_id, directory, *, retry=False):
@@ -1656,7 +1657,7 @@ class RuntimeService:
         identities = self.runtime.published_identities(task_id)
         blocked_paths = set()
         for item in items:
-            output = identity = None
+            output = identity = published_text = None
             try:
                 if destination.resolve() != destination:
                     raise ValueError('归档路径不得重定向')
@@ -1687,7 +1688,8 @@ class RuntimeService:
                     else:
                         _write_atomic(output, draft, overwrite=False)
                     identity = delivery_identity(output)
-                    require_delivery_version(output, identity, draft if previous is None else merged)
+                    published_text = draft if previous is None else merged
+                    require_delivery_version(output, identity, published_text)
                     identities[str(output)] = identity
                 else:
                     office = False
@@ -1697,7 +1699,9 @@ class RuntimeService:
                     output = export_runtime_artifact(artifact, destination, office=office)
                     if item['kind'] in {'runtime_file', 'runtime_response'}:
                         identity = delivery_identity(output)
-                self.runtime.record_project_archive(task_id, item['id'], str(output), identity=identity)
+                        published_text = artifact['content']
+                self.runtime.record_project_archive(task_id, item['id'], str(output), identity=identity,
+                                                    published_text=published_text)
                 self.runtime.record_delivery(task_id, item['id'], channel='local', target=str(output),
                                               idempotency_key=f'local-file:{item["id"]}:{sha256(str(output).encode()).hexdigest()}',
                                               status='sent', request_digest=sha256(str(output).encode()).hexdigest())
@@ -2626,10 +2630,7 @@ class RuntimeService:
         # 历史稿只取原任务的快照。对照文件时使用占用同一交付位置的最后一份快照。
         latest = next(f for f in reversed(task['files']) if f['path'] == item['path'])
         artifact = self.runtime.read_artifact(task_id, artifact_id)
-        try:
-            current = self.read_published_artifact(task_id, latest['id'])['content']
-        except StateConflict as error:
-            raise StateConflict('原来的交付文件已移走、改名或无法读取。请核对文件位置后再试，历史稿仍保留。') from error
+        current = self.read_published_artifact(task_id, latest['id'])['content']
         if current != self.runtime.read_artifact(task_id, latest['id'])['content']:
             raise StateConflict('这份文件在交付后有变化。已保留你的修改，请在原任务中核对文件后再继续。')
         if artifact.get('sha256') and sha256(artifact['content'].encode()).hexdigest() != artifact['sha256']:
@@ -2660,15 +2661,16 @@ class RuntimeService:
         if (not path or self.project_archive_root is None
                 or not Path(path).is_relative_to(self.project_archive_root.resolve())):
             raise StateConflict('找不到已保存的文件')
-        if not retained and any(number > artifact_id and target == path for number, target in archives.items()):
-            raise StateConflict('这份文件已有新版本，请从历史交付记录查看指定版本。')
         try:
-            identity = self.runtime.published_identities(task_id).get(path)
+            identity, digest = self.runtime.published_version(task_id, artifact_id, path)
             if identity and delivery_identity(Path(path)) != identity:
                 raise StateConflict('原文件已被替换，请核对文件位置或查看历史交付记录。')
             content = delivery_text(Path(path))
-            if not identity and content != self.runtime.read_artifact(task_id, artifact_id).get('content'):
-                raise StateConflict('这份旧交付无法核对原文件身份，请查看历史交付记录。')
+            if digest:
+                if sha256(content.encode()).hexdigest() != digest:
+                    raise StateConflict('原文件内容已变化，请核对磁盘版本或查看历史交付记录。')
+            elif content != self.runtime.read_artifact(task_id, artifact_id).get('content'):
+                raise StateConflict('这份旧交付无法核对原文件内容，请查看历史交付记录。')
             return {'content': content}
         except StateConflict:
             raise

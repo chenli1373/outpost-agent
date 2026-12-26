@@ -1543,17 +1543,19 @@ class RuntimeStore:
         return sources
 
     def record_delivery_resolution(self, task_id, numbers, decision, *, output, selected,
-                                   published, base_artifact, base, identity, output_identity):
+                                   published, base_artifact, base, identity, output_identity, output_text):
         with self.store.session() as db:
             if base_artifact is not None:
                 db.execute('INSERT OR REPLACE INTO runtime_delivery_text_bases VALUES (?,?,?)',
                            (task_id, base_artifact, base))
             if output is not None:
                 self._event(db, task_id, None, 'project_artifact_archived',
-                            {'artifact_id': selected, 'path': str(output), 'identity': output_identity})
+                            {'artifact_id': selected, 'path': str(output), 'identity': output_identity,
+                             'published_sha256': sha256(output_text.encode()).hexdigest()})
             self._event(db, task_id, None, 'delivery_conflict_resolved',
                         {'artifact_ids': numbers, 'decision': decision, 'path': str(published),
-                         'identity': identity, 'base_artifact': base_artifact, 'retained_only': decision == 'separate' and base_artifact == selected})
+                         'identity': identity, 'published_sha256': sha256(base.encode()).hexdigest(),
+                         'base_artifact': base_artifact, 'retained_only': decision == 'separate' and base_artifact == selected})
 
     def delivery_text_base(self, task_id, artifact_id):
         with self.store.session() as db:
@@ -1570,9 +1572,23 @@ class RuntimeStore:
         with self.store.session() as db:
             return [failure for _, failure in archive_states(db, [task_id]).values() if failure is not None]
 
-    def record_project_archive(self, task_id, artifact_id, path, *, identity=None):
+    def record_project_archive(self, task_id, artifact_id, path, *, identity=None, published_text=None):
         self.event(task_id, None, 'project_artifact_archived',
-                   {'artifact_id': artifact_id, 'path': path, 'identity': identity})
+                   {'artifact_id': artifact_id, 'path': path, 'identity': identity,
+                    'published_sha256': sha256(published_text.encode()).hexdigest() if published_text is not None else None})
+
+    def published_version(self, task_id, artifact_id, path):
+        # 只读当次发布或冲突处理时的凭据；后续同步工作副本不能改变登记内容。
+        with self.store.session() as db:
+            row = db.execute("""SELECT detail FROM runtime_events WHERE task_id=?
+                AND type IN ('project_artifact_archived','delivery_conflict_resolved')
+                AND json_extract(detail,'$.path')=? ORDER BY id DESC LIMIT 1""", (task_id, path)).fetchone()
+        if not row:
+            raise StateConflict('找不到该版本的交付记录。')
+        detail = json.loads(row[0])
+        if detail.get('artifact_id', detail.get('base_artifact')) != artifact_id:
+            raise StateConflict('这份文件已有新版本，请从历史交付记录查看指定版本。')
+        return detail.get('identity'), detail.get('published_sha256')
 
     def published_identities(self, task_id):
         with self.store.session() as db:
