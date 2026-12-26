@@ -94,9 +94,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         clean = str(value).rstrip('/\\')
         return clean.rsplit('/', 1)[-1].rsplit('\\', 1)[-1] or clean
 
-    def needs_user_attention(row):
-        return row.get('pending_action') in {'confirm_tool', 'approve_write', 'authorize_tool', 'recover'} or bool(row.get('recovery_block_message'))
-
     def delivery_label(row):
         if row['channel'] == 'local' and row['status'] == 'sent':
             return '已保存到本机'
@@ -234,7 +231,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         raise ValueError(section)
 
     def activity(path):
-        tasks = call('/runtime/tasks')
+        # 总览和详情共用工作清单，不能用最近 20 个后台任务判断可见性。
+        tasks = call('/runtime/work-progress')['tasks']
         if path == '/activity':
             try:
                 watches = call('/runtime/project-watches')
@@ -248,6 +246,10 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                               'need_content','side_effect','otherwise','reason','scope','capability',
                               'capabilities','expires_at','artifact_id','channel','state','title')
             pending = call('/runtime/todo')
+            attention = {item['task_id'] for item in pending if item.get('task_id')}
+            recovery = {}
+            if any(item['type'] == 'runtime_recovery' for item in pending):
+                recovery = {item['id']: item.get('recovery_block_message') for item in call('/runtime/tasks')}
             for row in pending:
                 if row.get('type') == 'runtime_web_approval' and not row.get('tool'):
                     detail = call(f"/runtime/tasks/{int(row['task_id'])}").get('pending_web_approval')
@@ -259,10 +261,12 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         'status': row.get('status'),
                         'created_at': row.get('created_at'),
                         'updated_at': row.get('updated_at'),
-                        'project_label': project_label(row.get('project_directory')),
+                        'project_label': row.get('project_label'),
+                        'pinned': row['pinned'],
+                        'collapsed': row['collapsed'],
                         'has_artifacts': row.get('has_artifacts'),
-                        'needs_attention': needs_user_attention(row),
-                        'recovery_message': row.get('recovery_block_message'),
+                        'needs_attention': row['id'] in attention,
+                        'recovery_message': recovery.get(row['id']),
                     } for row in tasks],
                     'pending': [{k: row.get(k) for k in pending_fields if k in row}
                                 for row in pending],
