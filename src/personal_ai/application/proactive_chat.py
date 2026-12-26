@@ -355,7 +355,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if work_request and hints and (dispatch := hints.get('dispatch')):
             if not previous or previous['id'] != dispatch['origin'] or previous['role'] != 'user':
                 raise StateConflict('本轮消息已变化，未派发。')
-            work_request = dict(dispatch, operations=ProjectWork.operations(dispatch['prompt'], route))
+            try:
+                operations = ProjectWork.operations(dispatch['prompt'], route)
+            except StateConflict as error:
+                # 提案未完整覆盖用户原文，尚未提交任何操作。作为明确结果持久化，避免客户端误重发。
+                route = work_request = None
+                text = f'本次未派发任何任务。{error}'
+            else:
+                work_request = dict(dispatch, operations=operations)
         if route and route.action == 'client_control':
             if route.target not in controls:
                 raise StateConflict('当前入口未开放这项操作。')

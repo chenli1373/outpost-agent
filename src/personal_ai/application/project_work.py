@@ -22,21 +22,42 @@ class ProjectWork:
         if not route.operations:
             return [dict(route.model_dump(exclude_none=True), fragment=prompt)]
         rest = prompt.strip()
+        prefix = (route.shared_prefix or '').strip()
+        suffix = (route.shared_suffix or '').strip()
+        separators = ' ，,；;。\t\r\n'
+        if prefix:
+            if not rest.startswith(prefix):
+                raise StateConflict('无法核对开头的共同要求，请分开提交。')
+            rest = rest[len(prefix):].lstrip(separators)
         result = []
         for item in route.operations:
             fragment = item.fragment.strip()
             if not rest.startswith(fragment):
                 raise StateConflict('无法完整核对各项要求，请分开提交。')
-            rest = rest[len(fragment):].lstrip(' ，,；;。\t\r\n')
+            rest = rest[len(fragment):].lstrip(separators)
             action = {'new_task': 'project' if item.target else 'current', 'task_append': 'resume',
                       'task_control': 'manage_work', 'task_query': 'manage_work',
                       'reference': 'reference', 'fork': 'fork', 'ambiguous': 'ambiguous'}[item.kind]
             if item.target and item.target not in fragment:
                 action = 'ambiguous'
-            result.append(dict(item.model_dump(exclude_none=True), action=action, fragment=fragment))
+            operation = dict(item.model_dump(exclude_none=True), action=action, fragment=fragment)
+            if prefix:
+                operation['shared_prefix'] = prefix
+            if suffix:
+                operation['shared_suffix'] = suffix
+            result.append(operation)
+        if suffix:
+            if not rest.startswith(suffix):
+                raise StateConflict('无法核对末尾的共同要求，请分开提交。')
+            rest = rest[len(suffix):].lstrip(separators)
         if rest:
             raise StateConflict('有未核对的要求，请分开提交。')
         return result
+
+    @staticmethod
+    def operation_input(operation):
+        return '\n'.join(operation[key] for key in ('shared_prefix', 'fragment', 'shared_suffix')
+                         if operation.get(key))
 
     @staticmethod
     def continuation(prompt, target, candidates):

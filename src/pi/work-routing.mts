@@ -28,15 +28,17 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
         ...newTaskFields,
+        shared_prefix: { type: 'string', maxLength: 4096, description: '仅 batch：原文开头明确适用于所有独立项的共同约束，逐字引用。没有则省略。' },
+        shared_suffix: { type: 'string', maxLength: 4096, description: '仅 batch：原文末尾明确适用于所有独立项的共同约束，逐字引用。不要漏掉或只给最后一项。没有则省略。' },
         operations: {
           type: 'array', minItems: 2, maxItems: 12,
-          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。独立工作才拆分；控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
+          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。共同约束用 shared_prefix、shared_suffix，不在 fragment 重复。只在工作相互独立时拆分；要求整体执行或存在依赖时先澄清，不派发。控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target'], properties: {
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },
             ...newTaskFields,
             fragment: { type: 'string', minLength: 1 },
             target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
-            operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅控制或查询时提供。' },
+            operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
           } },
         },
         target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。resume、reference、fork 只填本轮明确引用的 #编号或完整任务名，不填目录。' },

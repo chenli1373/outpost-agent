@@ -95,6 +95,8 @@ class WorkRoute(BaseModel):
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
     action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch', 'reference', 'fork']
+    shared_prefix: str | None = Field(default=None, max_length=4096)
+    shared_suffix: str | None = Field(default=None, max_length=4096)
     operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
     target: str = Field(default='', max_length=4096)
     title: str | None = Field(default=None, max_length=200)
@@ -117,6 +119,8 @@ class WorkRoute(BaseModel):
             raise ValueError('只有新建任务可指定名称和固定展示')
         if (self.action == 'batch') != (self.operations is not None):
             raise ValueError('复合委托必须包含有序操作')
+        if (self.shared_prefix or self.shared_suffix) and not self.operations:
+            raise ValueError('只有复合委托可携带共同要求')
         if self.operations and (self.target or self.progress is not None):
             raise ValueError('复合委托只能逐项指定目标')
         if self.action == 'draft' and (self.target or self.progress is not None):

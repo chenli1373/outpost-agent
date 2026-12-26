@@ -3837,7 +3837,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             action, target = route['action'], route.get('target', '').strip()
             selected = source = None
             if action in {'resume', 'reference', 'fork'}:
-                selected = project.continuation(prompt, target, original_tasks)
+                selected = project.continuation(route['fragment'], target, original_tasks)
                 live = {row['id']: row for row in proactive.direct_work_candidates(receipt)}
                 candidates = [row for row in original_tasks if live.get(row['id']) == row and
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
@@ -3896,7 +3896,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             directory = str(root)
             title = (route.get('title') or '').strip()
             try:
-                name = normalize_session_name(title) if title and title in prompt else None
+                name = normalize_session_name(title) if title and title in route['fragment'] else None
             except ValueError:
                 name = None
             request = RuntimeTaskRequest(
@@ -6381,7 +6381,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             validate_share()
                         receipt = item['receipt']
                         proposal = item.pop('proposal')
-                        fragment = proposal['fragment']
+                        fragment = ProjectWork.operation_input(proposal)
                         action = proposal['action']
                         try:
                             if action == 'manage_work':
