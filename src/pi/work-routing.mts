@@ -24,7 +24,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
         operations: {
           type: 'array', minItems: 2, maxItems: 12,
-          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。独立工作才拆分；有未明确依赖的项用 ambiguous。',
+          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。独立工作才拆分；控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target'], properties: {
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },
             fragment: { type: 'string', minLength: 1 },

@@ -1309,11 +1309,24 @@ class ProactiveChatRecords(WorkContext):
                 raise StateConflict('操作已处理，请查看原回执。')
             db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (message, receipt))
 
-    def direct_work_candidates(self, receipt):
-        """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""
+    def finish_work_control(self, receipt, task_id, message, *, accepted):
         with self.store.session() as db:
-            rows = db.execute("""SELECT DISTINCT t.id, t.status, p.directory,
-                    coalesce(t.session_name, t.goal) AS title
+            changed = db.execute("""UPDATE work_dispatch_operations SET status=?
+                WHERE receipt=? AND status='waiting' AND json_extract(proposal,'$.action')='manage_work'""",
+                ('accepted' if accepted else 'rejected', receipt)).rowcount
+            if changed:
+                db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?',
+                           (f'任务 #{task_id} · {message}', receipt))
+
+    def direct_work_candidates(self, receipt, *, connection=None):
+        """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""
+        if connection is None:
+            with self.store.session() as db:
+                return self.direct_work_candidates(receipt, connection=db)
+        rows = connection.execute("""SELECT DISTINCT t.id, t.status, p.directory, t.updated_at,
+                    coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
+                    (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
+                     ORDER BY attempt DESC,id DESC LIMIT 1) AS worker_id
                 FROM main_conversation_messages origin
                 JOIN main_conversation_messages m ON m.session_id=origin.session_id
                 JOIN main_work_tasks l ON l.receipt=m.id
@@ -1321,7 +1334,7 @@ class ProactiveChatRecords(WorkContext):
                 JOIN runtime_project_sessions p ON p.task_id=t.id
                 WHERE origin.id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
                     AND t.mode='interactive' ORDER BY t.id""", (receipt,))
-            return [dict(row) for row in rows]
+        return [dict(row) for row in rows]
 
     @staticmethod
     def link_direct_work_receipt(db, message_id, task_id, *, input_id=None, queue_id=None):

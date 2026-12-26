@@ -284,6 +284,12 @@ class WeChatConnector:
                 WHERE channel='wechat' AND status='sending'""")
         self.service.shared_session = self.is_shared
 
+    @staticmethod
+    def shared_task_ids(db, generation):
+        return {row[0] for row in db.execute("""SELECT s.task_id FROM wechat_private_sessions s
+            JOIN wechat_private_binding b ON b.generation=s.generation
+            WHERE b.active=1 AND s.generation=?""", (generation,))}
+
     def is_shared(self, task_id):
         with self.store.session() as db:
             return db.execute("""SELECT 1 FROM wechat_private_sessions s JOIN wechat_private_binding b

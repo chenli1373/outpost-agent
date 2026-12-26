@@ -2634,9 +2634,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_todo():
             return TaskDecisions(runtime_service).pending()
 
-        def work_sessions():
-            with runtime_service.runtime.store.session() as db:
-                rows = db.execute("""SELECT t.id,t.status,t.mode,t.updated_at,t.created_at,t.project_digest AS project_id,
+        def work_sessions(connection=None):
+            if connection is None:
+                with runtime_service.runtime.store.session() as db:
+                    return work_sessions(db)
+            rows = connection.execute("""SELECT t.id,t.status,t.mode,t.updated_at,t.created_at,t.project_digest AS project_id,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
@@ -2648,7 +2650,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     EXISTS(SELECT 1 FROM runtime_artifacts WHERE task_id=t.id) AS has_artifacts
                     FROM runtime_tasks t LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
                     WHERE t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY t.updated_at DESC,t.id DESC""")
-                return [dict(row, space='work', session_role='task', conversation_space='work',
+            return [dict(row, space='work', session_role='task', conversation_space='work',
                              runtime_task_id=row['id'], parent_session_id=('project:' + row['project_id'] if row['project_id'] else 'work_progress'),
                              memory_scope=('project:' + row['project_id'] if row['project_id'] else f"task:{row['id']}"),
                              project_label=Path(row['directory']).name if row['directory'] else row['work_progress_project']) for row in rows]
@@ -2716,10 +2718,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'decision_id': response['decision_id'], 'target': response['target'],
             }
 
-        def work_progress_plan(request, suggestion, visible=None, route=None):
-            tasks = [t for t in work_sessions() if visible is None or t['id'] in visible]
-            with runtime_service.runtime.store.session() as db:
-                order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
+        def progress_snapshot(db):
+            order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
+            return work_sessions(db), order
+
+        def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None):
+            if snapshot is None:
+                with runtime_service.runtime.store.session() as db:
+                    snapshot = progress_snapshot(db)
+            rows, order = snapshot
+            tasks = [dict(t) for t in rows if visible is None or t['id'] in visible]
             current = max((t for t in tasks if t['status'] not in ('completed','cancelled','succeeded') and t['id'] in order),
                           key=lambda t: order[t['id']], default=None)
             for task in tasks:
@@ -2751,10 +2759,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('会话已变化，请重新核对操作。')
             WorkConfirmation(store, 'local', owner).claim(request.action, request.task_id, request.message_id,
                                                          prompt=request.prompt, revision=request.revision)
-            plan = work_progress_plan(request, request.action, {request.task_id})
-            result = await apply_work_action(request, plan)
+            result = await apply_confirmed_action(request)
             label = WORK_PROGRESS_ACTIONS[request.action][0]
             proactive.record_control_history(f'确认{label} #{request.task_id}', result['message'], session_id=owner)
+            return result
+
+        async def apply_confirmed_action(request):
+            # 单项预览和批量操作共用确认流程；批量确认只收口原回执。
+            try:
+                plan = work_progress_plan(request, request.action, {request.task_id})
+                result = await apply_work_action(request, plan)
+            except (StateConflict, HTTPException) as error:
+                message = str(error.detail if isinstance(error, HTTPException) else error)
+                proactive.finish_work_control(request.message_id, request.task_id, message, accepted=False)
+                raise
+            proactive.finish_work_control(request.message_id, request.task_id, result['message'], accepted=True)
             return result
 
         async def apply_work_action(request, plan):
@@ -3805,7 +3824,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
-        async def start_direct_work(prompt, route, *, receipt, entry, request_id, task_boundary, artifact_boundary, wechat_generation=None):
+        async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, wechat_generation=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -3813,10 +3832,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             action, target = route['action'], route.get('target', '').strip()
             selected = source = None
             if action in {'resume', 'reference', 'fork'}:
-                candidates = [row for row in proactive.direct_work_candidates(receipt) if row['id'] <= task_boundary]
-                if wechat_generation is not None:
-                    candidates = [row for row in candidates if clawbot.connector.is_shared(row['id'])]
-                selected = project.continuation(prompt, target, candidates)
+                selected = project.continuation(prompt, target, original_tasks)
+                live = {row['id']: row for row in proactive.direct_work_candidates(receipt)}
+                candidates = [row for row in original_tasks if live.get(row['id']) == row and
+                              (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
+                if selected is not None and selected not in candidates:
+                    raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
                 if selected is None:
                     options = [f"#{row['id']} · {row['title'][:80]}" for row in candidates[-8:]]
                     return {'started': False, 'message': '\n'.join([
@@ -6252,10 +6273,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     prompt, revision = pending.claim(action, number, reply_id)
                     control = WorkProgressAction(message_id=reply_id, prompt=prompt, task_id=number,
                                                  action=action, revision=revision, confirmed=True)
-                    plan = work_progress_plan(control, action, {number})
                     if wechat_generation is not None:
                         validate_share()
-                    result = await apply_work_action(control, plan)
+                    result = await apply_confirmed_action(control)
                     text = result['message']
                 except StateConflict as error:
                     text = str(error)
@@ -6298,19 +6318,31 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
                 with store.session() as db:
-                    task_boundary, artifact_boundary = db.execute('''SELECT
-                        coalesce((SELECT max(id) FROM runtime_tasks),0),
-                        coalesce((SELECT max(id) FROM runtime_artifacts),0)''').fetchone()
+                    db.execute('BEGIN')
+                    artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
+                    original_tasks = proactive.direct_work_candidates(origin, connection=db)
+                    snapshot = progress_snapshot(db)
+                    visible_at_input = {row['id'] for row in snapshot[0]}
+                    if wechat_generation is not None:
+                        visible_at_input &= clawbot.connector.shared_task_ids(db, wechat_generation)
+                if wechat_generation is not None:
+                    validate_share()
+                    original_tasks = [row for row in original_tasks if row['id'] in visible_at_input]
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
                         raise StateConflict('控制要求过长，请缩短后单独提交。')
-                    visible = {task['id'] for task in work_sessions() if task['id'] <= task_boundary}
                     if wechat_generation is not None:
                         validate_share()
-                        visible = {number for number in visible if clawbot.connector.is_shared(number)}
                     plan = work_progress_plan(WorkProgressDialogue(prompt=fragment), route.operation,
-                                              visible, route)
+                                              visible_at_input, route, snapshot=snapshot)
+                    live = {row['id']: row for row in work_sessions()}
+                    for candidate in plan['candidates']:
+                        number = candidate['id']
+                        if (number not in live or any(live[number][key] != candidate[key] for key in
+                                ('updated_at', 'session_id', 'title', 'status', 'permission_state')) or
+                                (wechat_generation is not None and not clawbot.connector.is_shared(number))):
+                            raise StateConflict('候选工作已变化，请重新查询后再确认。')
                     if wechat_generation is not None:
                         plan.pop('handoffs', None)
                         for row in plan['candidates']:
@@ -6354,7 +6386,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             else:
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
-                                    task_boundary=task_boundary, artifact_boundary=artifact_boundary,
+                                    original_tasks=original_tasks, artifact_boundary=artifact_boundary,
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     wechat_generation=wechat_generation)
                         except (StateConflict, HTTPException) as error:
