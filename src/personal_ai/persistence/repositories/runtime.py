@@ -2517,6 +2517,12 @@ class RuntimeStore:
                    LEFT JOIN runtime_sessions s ON s.id=a.session_id AND s.task_id=a.task_id
                    WHERE a.task_id=? ORDER BY a.id''', (task_id,))]
 
+    def latest_input_id(self, session_id):
+        with self.store.session() as db:
+            row = db.execute("SELECT id FROM runtime_messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1",
+                             (session_id,)).fetchone()
+        return row['id'] if row else None
+
     def completion_snapshot(self, task_id):
         """Return the persisted user-facing result and delivery locations for a task."""
         with self.store.session() as db:
@@ -2534,6 +2540,19 @@ class RuntimeStore:
                 FROM runtime_artifacts a
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                 WHERE a.task_id=? AND a.kind='runtime_file' ORDER BY a.id""", (task_id,)).fetchall()
+            input_id = None
+            if result is not None:
+                assistant_id = int(result['content_ref'][len('runtime-message://'):]) if str(result['content_ref']).startswith('runtime-message://') else None
+                if assistant_id is not None:
+                    input_row = db.execute("""SELECT id FROM runtime_messages
+                        WHERE session_id=(SELECT session_id FROM runtime_messages WHERE id=?)
+                          AND role='user' AND id<? ORDER BY id DESC LIMIT 1""", (assistant_id, assistant_id)).fetchone()
+                    input_id = input_row['id'] if input_row else None
+            if input_id is None:
+                input_row = db.execute("""SELECT m.id FROM runtime_messages m
+                    JOIN runtime_sessions s ON s.id=m.session_id
+                    WHERE s.task_id=? AND m.role='user' ORDER BY m.id DESC LIMIT 1""", (task_id,)).fetchone()
+                input_id = input_row['id'] if input_row else None
             archived = {}
             for row in db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,)):
                 try:
@@ -2543,7 +2562,7 @@ class RuntimeStore:
                     continue
         return {
             'task_id': task['id'], 'goal': task['goal'], 'status': task['status'],
-            'updated_at': task['updated_at'],
+            'updated_at': task['updated_at'], 'input_id': input_id,
             'result': (dict(result) | {'text': result['text'] or ''} if result else None),
             'files': [dict(row) | {'path': archived.get(row['id']) or row['file_path']} for row in files],
         }

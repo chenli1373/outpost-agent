@@ -667,7 +667,7 @@ class RuntimeService:
                 continue
 
             def accept(db, task, session, message):
-                inputs.accept(db, task, session, 'local', item['request_id'])
+                inputs.accept(db, task, session, 'local', item['request_id'], runtime_message_id=message)
 
             try:
                 validate_model(task_id)

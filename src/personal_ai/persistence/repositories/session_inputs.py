@@ -22,6 +22,10 @@ class SessionInputs:
                 CREATE INDEX IF NOT EXISTS runtime_input_order
                     ON runtime_input_queue(task_id,id) WHERE status='queued';
             """)
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_input_queue)')}
+            if 'runtime_message_id' not in columns:
+                db.execute('ALTER TABLE runtime_input_queue ADD COLUMN runtime_message_id INTEGER')
+            db.execute('CREATE INDEX IF NOT EXISTS runtime_input_runtime_message ON runtime_input_queue(runtime_message_id)')
 
     @staticmethod
     def first(db, task_id):
@@ -97,11 +101,12 @@ class SessionInputs:
                 WHERE task_id=? AND status='queued' AND source='local'""", (task_id,))
 
     @classmethod
-    def accept(cls, db, task_id, session_id, source, request_id):
+    def accept(cls, db, task_id, session_id, source, request_id, runtime_message_id=None):
         head = cls.first(db, task_id)
         if not head or (head['source'], head['request_id'], head['session_id']) != (source, request_id, session_id):
             raise StateConflict('队列或目标会话已变化，请重新核对')
         if source == 'external':
             cls.release_external(db, request_id)
         else:
-            db.execute("UPDATE runtime_input_queue SET status='accepted',prompt=NULL WHERE id=?", (head['id'],))
+            db.execute("UPDATE runtime_input_queue SET status='accepted',prompt=NULL,runtime_message_id=? WHERE id=?",
+                   (runtime_message_id, head['id']))

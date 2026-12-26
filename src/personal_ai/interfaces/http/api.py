@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 from hashlib import sha256
 from itertools import count
+from collections import defaultdict
 import json
 import logging
 import re
@@ -57,7 +58,7 @@ from ...persistence.repositories import project_watch
 from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
-from ...runtime.context import ContextLimit
+from ...runtime.context import ContextLimit, runtime_context_bytes
 from ...domain.session import ImageAttachment
 from ...domain.calls import ModelAuthenticationError, ModelDispatchBlocked, is_completed_read_error
 from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, failed_skill_validations, VALIDATION_RULES_CHANGED
@@ -1058,6 +1059,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     auxiliary = asyncio.Lock()
     main_reply_lock = asyncio.Lock()
     prediction_lock = asyncio.Lock()
+    project_session_locks = defaultdict(asyncio.Lock)
     pending_replies = 0
 
     @asynccontextmanager
@@ -2037,13 +2039,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit'}:
                         return
                     task_id = event.get('task_id')
-                    if not task_id or not proactive.work_receipt_messages(task_id):
+                    if not task_id:
                         return
                     try:
                         snapshot = runtime_store.completion_snapshot(task_id)
+                        # 一个 Runtime 任务可以连续接收来自不同总会话的请求；只把本轮
+                        # 结果写回与本轮 Runtime 输入绑定的主会话消息，避免串回旧来源。
+                        input_id = snapshot.get('input_id')
+                        message_ids = proactive.work_receipt_messages(task_id, input_id=input_id)
+                        if not message_ids and input_id is None:
+                            message_ids = proactive.work_receipt_messages(task_id)
+                        if not message_ids:
+                            return
                         text = format_work_receipt(snapshot, event)
-                        for message_id in proactive.work_receipt_messages(task_id):
-                            proactive.record_work_receipt(message_id, text, task_id=task_id)
+                        for message_id in message_ids:
+                            proactive.record_work_receipt(message_id, text, task_id=task_id, input_id=input_id)
                     except Exception:
                         logger.exception('failed to deliver Runtime result to main conversation', extra={'task_id': task_id})
 
@@ -3839,11 +3849,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                              record_trial=link, entry='wechat_text' if wechat else 'desktop')
 
         async def start_direct_work(prompt, route, *, wechat_generation=None, request_id=None):
-            """把总会话明确交办直接接入当前项目的 Runtime 会话。
+            """将总会话任务路由到目录唯一的 Runtime 工作会话。
 
-            工作请求不再先写交接草稿。当前目录已有工作会话时，始终复用最近更新的
-            一个；没有时才创建第一个交互 Runtime 会话。正在执行的会话把请求排队到
-            同一会话，已完成的会话追加新一轮，避免同一目录不断产生孤立任务。
+            这是控制面能力，不是桌面专用逻辑：同一目录串行复用一个活动工作会话，
+            每次请求保留自己的主会话回执绑定；上下文接近限制时先复用 Pi 的压缩，
+            压缩仍不足才从最新完整回复分支并归档旧会话。
             """
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -3857,45 +3867,93 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 root = project_work().resolve('当前目录')
             root = Path(root).resolve(strict=True)
             directory = str(root)
-            sessions = runtime_service.runtime.project_sessions(directory)
-            latest = sessions[0] if sessions else None
-            # 总会话已经明确指定当前项目；给本轮绑定目录的临时信任，
-            # 不写入持久信任，也不扩大到项目外。
-            trust = runtime_service.directory_identity(root)
-            try:
-                if runtime_service.directory_trust(root).get('trusted'):
-                    trust = 'saved'
-            except (OSError, StateConflict):
-                pass
-            entry = 'wechat' if wechat_generation is not None else 'desktop'
-            # 任务已经由总会话明确下达；项目规则只做当前版本核对，不再生成二次确认卡片。
-            rules_revision = revision(root, project_work_prompt(root))
-            if latest:
-                task_id = int(latest['task_id'])
-                task = runtime_service.runtime.task(task_id)
-                status = task['status']
-                if status == 'running':
-                    queue_id = request_id or f'direct-work:{uuid4().hex}'
-                    queued = runtime_service.runtime.inputs.enqueue(task_id, queue_id, prompt)
-                    return {'task_id': task_id, 'session_id': latest['session_id'], 'status': status,
-                            'reused': True, 'queued': True, 'queue_id': queued['id']}
-                if status not in {'paused', 'awaiting_user', 'cancelled'}:
-                    handle = await runtime_service.followup(
-                        task_id, prompt, directory_trust=trust, project_rules_choice='keep',
-                        admission=ExecutionAdmission.system('followup', task_id=task_id))
-                    if handle is not None:
+            # 同一 Runtime 进程内按目录串行解析/创建，避免并发请求各自看到“没有会话”而重复创建。
+            # 任务创建和后续恢复仍然走 Runtime 的持久事务，不引入旁路存储。
+            async with project_session_locks[directory]:
+                sessions = runtime_service.runtime.project_sessions(directory)
+                latest = sessions[0] if sessions else None
+                trust = runtime_service.directory_identity(root)
+                try:
+                    if runtime_service.directory_trust(root).get('trusted'):
+                        trust = 'saved'
+                except (OSError, StateConflict):
+                    pass
+                entry = 'wechat' if wechat_generation is not None else 'desktop'
+                rules_revision = revision(root, project_work_prompt(root))
+
+                if latest:
+                    task_id = int(latest['task_id'])
+                    task = runtime_service.runtime.task(task_id)
+                    status = task['status']
+                    if status == 'running':
+                        queue_id = request_id or f'direct-work:{uuid4().hex}'
+                        queued = runtime_service.runtime.inputs.enqueue(task_id, queue_id, prompt)
+                        return {'task_id': task_id, 'session_id': latest['session_id'], 'status': status,
+                                'reused': True, 'queued': True, 'queue_id': queued['id']}
+
+                    if status in {'completed', 'context_limit'}:
+                        # 先把快到窗口的会话交给 Runtime 自己压缩。压缩后的 context view
+                        # 是 Pi 执行链的正式状态，不能在 HTTP 层另建摘要或拼接历史。
+                        session = runtime_service.runtime.latest_session(task_id)
+                        messages, _ = runtime_service.runtime.model_messages(session['id'])
+                        context_limit = runtime_context_bytes(task.get('model_selection'))
+                        used_bytes = sum(len(message.content.encode('utf-8')) for message in messages)
+                        near_limit = context_limit is not None and used_bytes >= int(context_limit * 0.72)
+                        if near_limit:
+                            try:
+                                await runtime_service.compact(task_id)
+                                session = runtime_service.runtime.latest_session(task_id)
+                                messages, _ = runtime_service.runtime.model_messages(session['id'])
+                                used_bytes = sum(len(message.content.encode('utf-8')) for message in messages)
+                                near_limit = context_limit is not None and used_bytes >= int(context_limit * 0.82)
+                            except (ContextLimit, StateConflict, ValueError):
+                                near_limit = True
+
+                        input_ref = {}
+                        def record_input(db, _task_id, _session_id, message_id):
+                            input_ref['id'] = message_id
+
+                        if not near_limit:
+                            handle = await runtime_service.followup(
+                                task_id, prompt, directory_trust=trust, project_rules_choice='keep',
+                                record_input=record_input,
+                                admission=ExecutionAdmission.system('followup', task_id=task_id))
+                            if handle is not None:
+                                return {'task_id': handle.task_id, 'session_id': handle.session_id, 'status': 'running',
+                                        'reused': True, 'queued': False, 'input_id': input_ref.get('id')}
+
+                        # 压缩后仍接近限制，使用 Runtime 正式 fork 继承压缩视图/工作目录，
+                        # 再归档旧任务。旧会话保留用于追溯，不再成为目录活动会话。
+                        snapshot = runtime_service.runtime.completion_snapshot(task_id)
+                        result = snapshot.get('result') or {}
+                        artifact_id = result.get('id')
+                        if artifact_id is None:
+                            raise StateConflict('工作会话上下文接近上限，但没有可用于连续接续的完整回复；请先完成当前会话。')
+                        handle = runtime_service.fork(task_id, artifact_id=artifact_id,
+                                                      name=f'{task.get("session_name") or "工作会话"} · 续接',
+                                                      prompt=prompt)
+                        runtime_service.archive_interactive(latest['session_id'], True)
+                        runtime_service.runtime.event(task_id, latest['session_id'], 'project_session_rotated', {
+                            'directory': directory, 'new_task_id': handle.task_id,
+                            'new_session_id': handle.session_id, 'reason': 'context_near_limit',
+                        })
                         return {'task_id': handle.task_id, 'session_id': handle.session_id, 'status': 'running',
-                                'reused': True, 'queued': False}
-                return {'task_id': task_id, 'session_id': latest['session_id'], 'status': status,
-                        'reused': True, 'queued': False, 'started': False,
-                        'message': '当前目录最近的工作会话暂时不能继续执行，已保留原任务状态。'}
-            request = RuntimeTaskRequest(
-                prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
-                project_key=directory, project_rules_choice=rules_revision,
-                directory_trust=trust, notify_completion=True)
-            result = await submit_runtime_task(request, select_inbox(), entry=entry)
-            return {'task_id': result['task_id'], 'session_id': result['session_id'],
-                    'status': result.get('status', 'running'), 'reused': False, 'queued': False}
+                                'reused': False, 'rotated': True, 'queued': False,
+                                'input_id': runtime_service.runtime.latest_input_id(handle.session_id),
+                                'previous_task_id': task_id}
+
+                    return {'task_id': task_id, 'session_id': latest['session_id'], 'status': status,
+                            'reused': True, 'queued': False, 'started': False,
+                            'message': '当前目录最近的工作会话暂时不能继续执行，已保留原任务状态。'}
+
+                request = RuntimeTaskRequest(
+                    prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
+                    project_key=directory, project_rules_choice=rules_revision,
+                    directory_trust=trust, notify_completion=True)
+                result = await submit_runtime_task(request, select_inbox(), entry=entry)
+                return {'task_id': result['task_id'], 'session_id': result['session_id'],
+                        'status': result.get('status', 'running'), 'reused': False, 'queued': False,
+                        'input_id': runtime_service.runtime.latest_input_id(result['session_id'])}
 
         @app.post('/runtime/tasks', status_code=202)
         async def create_runtime_task(request: RuntimeTaskRequest, inbox: Inbox,
@@ -6410,7 +6468,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         request.prompt, work_request, wechat_generation=wechat_generation, request_id=request_id)
                     hints['work_task'] = work_task
                     if work_task.get('task_id'):
-                        proactive.link_direct_work_receipt(message_id, work_task['task_id'], work_task.get('queue_id'))
+                        proactive.link_direct_work_receipt(message_id, work_task['task_id'],
+                                                       work_task.get('input_id'), work_task.get('queue_id'))
                     hints.pop('handoff', None)
                     hints.pop('handoff_link', None)
                     if work_task.get('started') is False:
