@@ -21,7 +21,17 @@ let layoutPreferences = {sidebar:252, inspector:500, documents:40};
 try { layoutPreferences = {...layoutPreferences, ...JSON.parse(localStorage.getItem(layoutPreferenceKey) || '{}')}; } catch {}
 const dialog = $('dialog');
 const search = $('dialog input');
-const system = matchMedia('(prefers-color-scheme: dark)');
+// The prediction UI is optional in the current workbench. Keep its state explicit
+// so a missing optional element cannot abort the whole desktop bootstrap.
+const prediction = $('#prediction');
+let predictionTimer = null;
+let predictionController = null;
+let predictionRevision = 0;
+let predictionRequest = 0;
+const mediaQuery = query => typeof window.matchMedia === 'function'
+  ? window.matchMedia(query)
+  : {matches:false, addEventListener(){}, addListener(){}};
+const system = mediaQuery('(prefers-color-scheme: dark)');
 let attachments = [];
 let drawerReturnFocus = null;
 let attachmentBusy = 0;
@@ -32,7 +42,8 @@ function theme() {
   const value = $('#theme').value;
   document.documentElement.dataset.theme = value === 'system' ? (system.matches ? 'dark' : 'light') : value;
 }
-system.onchange = theme;
+if (typeof system.addEventListener === 'function') system.addEventListener('change', theme);
+else if (typeof system.addListener === 'function') system.addListener(theme);
 $('#theme').onchange = theme;
 // Linux desktop opens in a calm dark workbench by default. The user can still
 // choose Light or System, and a saved desktop preference is restored below.
@@ -480,7 +491,7 @@ function drawer(show) {
 }
 $('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
 $('#menu').onclick = () => {
-  if (live && matchMedia('(min-width:1021px)').matches) {
+  if (live && mediaQuery('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
     setNavigationToggle(!hidden);
     saveDesktop();
@@ -873,7 +884,6 @@ function switchSession(session) {
     if (busy || attachmentBusy || session===hub) return;
     if (!session && !hub.messages.length && !editor.value && !attachments.length) {editor.focus(); return;}
     Object.assign(hub,{draft:editor.value,scroll:feed.scrollTop,attachments});
-    for (const message of hub.messages) if (message.plan) message.plan.closed=true;
     hub = current = session || newThread();
     editor.value = hub.draft || '';
     attachments = hub.attachments || [];
@@ -989,7 +999,7 @@ function setPanelToggle(opened, label='工作环境') {
   toggle.title = action;
 }
 function panelMotionDuration() {
-  return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
+  return mediaQuery('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
 }
 function render() {
   saveDesktop();
@@ -1007,7 +1017,7 @@ function render() {
     empty.id = 'empty';
     element(empty,'span',area === 'proactive' ? '主动聊天' : (current === hub ? '工作进展' : '主会话'),'empty-kicker');
     element(empty,'h2',area === 'proactive' ? '想聊点什么？' : (current === hub ? '接下来处理什么？' : '有什么想聊的？'));
-    element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再保存为工作摘要。' : '输入一句话开始，也可以从左侧切换会话。'));
+    element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问，也可以交办需要持续处理的事情。' : '输入一句话开始，也可以从左侧切换会话。'));
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkProgressDialogue('现在有哪些工作？'),'secondary');
@@ -1030,7 +1040,6 @@ function render() {
     } else {
       readReply(element(content,'div','','message-text'),message.content);
       renderTrace(content, message.trace);
-      if (message.plan) hubChoices(content, message.plan);
       copyText(content,message.content,'复制回复');
     }
     if (!live && current === sessions[0] && message === current.messages[1]) {
@@ -1901,7 +1910,7 @@ function show(name,focus=true) {
     button(panel,'按这一版修改',()=>{
       if (current!==sessions[0]) switchSession(sessions[0]);
       editor.value += (editor.value ? '\n' : '')+`请基于《调研报告》第 ${version} 版修改：`;
-      if (matchMedia('(max-width:1020px)').matches || document.body.dataset.layout==='b') show('');
+      if (mediaQuery('(max-width:1020px)').matches || document.body.dataset.layout==='b') show('');
       editor.focus();
     },'primary');
   } else {
@@ -2195,76 +2204,6 @@ async function hubRequest(path, data) {
   if (!response.ok) throw Error(response.status === 409 ? '工作状态有变化，请重新核对。' : '暂时无法连接工作进展。');
   return response.json();
 }
-function hubChoices(content, plan) {
-  const labels = {pause:'暂停',resume:'继续',retry:'重试',cancel:'取消工作',update:'补充要求',focus:'设为当前工作'};
-  const label = labels[plan.intent];
-  const active = !plan.closed && !busy;
-  if (active && ['create','route'].includes(plan.intent)) {
-    element(content,'p','创建后会在后台处理，方便查看进度和找回成果。仅使用本次要求，不授予额外权限。','inspector-intro');
-    button(content,'确认工作摘要',()=>runHub(plan), 'primary');
-    button(content,'暂不创建',()=>{plan.closed=true;render();editor.focus();});
-  }
-  for (const row of plan.candidates) {
-    const card = element(content,'section','',`hub-work${row.focused ? ' focused' : ''}`);
-    card.setAttribute('aria-label', row.title);
-    const status = [row.focused ? '当前工作' : '', row.project_label, states[row.status] || '待处理', shortTime(row.updated_at)];
-    element(card,'div',status.filter(Boolean).join(' · '),'hub-status');
-    element(card,'strong',row.title);
-    if (row.result_summary) element(card,'p',row.result_summary,'message-text');
-    if (row.needs_decision?.length) {
-      element(card,'p',row.needs_decision.join('。'));
-      button(card,'核对待处理事项',()=>show('待我处理'),'secondary');
-    } else if (row.blocker) element(card,'p','这一步遇到了问题，请查看任务详情。');
-    if (row.next_step) element(card,'p',`已完成 ${row.steps_done} 步，下一步是${row.next_step}`);
-    if (row.artifacts?.length || row.deliveries.length || row.sources?.length || row.completed_steps?.length) {
-      const details = element(card,'details');
-      element(details,'summary','查看步骤、成果和来源');
-      for (const step of row.completed_steps || []) element(details,'p',`已完成 · ${step}`);
-      for (const artifact of row.artifacts || []) {
-        element(details,'p',`成果 #${artifact.id} · 第 ${artifact.version} 版 · ${shortTime(artifact.created_at)}`);
-        for (const d of row.deliveries.filter(d=>d.artifact_id===artifact.id)) {
-          element(details,'div',`${d.channel} · ${d.status}`,'hub-status');
-          if (d.target && d.target!==d.channel && d.target!=='runtime-message') {
-            const location = element(details,'details');
-            element(location,'summary','查看保存位置');
-            element(location,'small',d.target);
-          }
-        }
-      }
-      for (const source of row.sources || []) {
-        element(details,'p',`来自主会话 · ${source.goal}`);
-        if (source.confirmed_requirements?.length) element(details,'p','已确认 · '+source.confirmed_requirements.join('、'));
-        if (source.open_questions?.length) element(details,'p','待确认 · '+source.open_questions.join('、'));
-        if (source.excluded_content.length) element(details,'small','不包含 · '+source.excluded_content.join('、'));
-      }
-    }
-    const actions = element(card,'div','','button-row');
-    if (label && active) {
-      button(actions,`确认${label}`,()=>runHub(plan,row),'secondary');
-      button(actions,'暂不操作',()=>{plan.closed=true;render();editor.focus();});
-    } else if (active && !row.focused && ['paused','running','pending','blocked','failed','interrupted'].includes(row.status)) {
-      button(actions,'设为当前工作',()=>runHub(plan,row,'focus'),'secondary');
-    }
-    button(actions,'查看详情',()=>openTask(row));
-  }
-  if (plan.intent === 'inspect' && !plan.candidates.length && plan.message.includes('工作成果')) button(content,'查看工作成果',()=>show('产物'));
-  if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
-}
-async function runHub(plan, row, action=plan.intent) {
-  if (busy || plan.closed || area !== 'work') return;
-  plan.closed = true;
-  busy = editor.readOnly = true;
-  renderAttachments(); render();
-  try {
-    const result = row ? await hubRequest('/runtime/work-progress/confirm', {prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt});
-    hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
-  } catch (error) {
-    hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
-  } finally {
-    busy = editor.readOnly = false;
-    renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
-  }
-}
 const outbox = [];
 let acceptingQueue = false;
 function showQueue() {
@@ -2291,9 +2230,8 @@ async function submitWorkProgressDialogue(text, queued=false) {
   let advance = false;
   try {
     const plan = await hubRequest('/runtime/work-progress/dialogue',{prompt:text,previous});
-    for (const m of hub.messages) if (m.plan) m.plan.closed = true;
     const inline = plan.intent==='reply' && plan.message.length<=8000 ? {original:plan.original,draft:plan.message} : undefined;
-    hub.messages.push({role:'assistant',content:plan.message,plan,inline});
+    hub.messages.push({role:'assistant',content:plan.message,inline});
     advance = !plan.requires_confirmation;
     $('#notice').textContent = '';
     await refreshNavigationSummary();
@@ -3157,6 +3095,10 @@ async function detail(task) {
   update();
 }
 if (live) {
+  // Paint a usable shell before any network request. A slow or temporarily unavailable
+  // Runtime must not leave the desktop window blank; sync() will replace this state.
+  navigate();
+  render();
   preloadWorkspace();
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
