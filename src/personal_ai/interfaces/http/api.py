@@ -6282,8 +6282,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 validate_share()
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
-            calendar_chat = managed_runtime and request.client_controls and not is_proactive and not request.images and not request.draft_base and (
-                wechat_generation is not None or request.entry == 'desktop')
+            calendar_chat = (managed_runtime and not is_proactive and not request.images and not request.draft_base
+                             and (wechat_generation is not None or request.entry == 'desktop'))
             if calendar_chat:
                 owner = session_id or proactive.active_session_id()
                 channel = f'wechat:{wechat_generation}' if wechat_generation else 'desktop'
