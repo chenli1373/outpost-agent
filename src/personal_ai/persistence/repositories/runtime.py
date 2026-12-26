@@ -2526,7 +2526,7 @@ class RuntimeStore:
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
                     m.content AS text
                 FROM runtime_artifacts a
-                LEFT JOIN runtime_messages m ON m.id=CAST(substr(a.content_ref,17) AS INTEGER)
+                LEFT JOIN runtime_messages m ON m.id=CAST(substr(a.content_ref,19) AS INTEGER)
                 WHERE a.task_id=? AND a.kind='runtime_response'
                 ORDER BY a.id DESC LIMIT 1""", (task_id,)).fetchone()
             files = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.status,a.content_ref,
