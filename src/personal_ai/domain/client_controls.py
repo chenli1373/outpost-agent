@@ -102,7 +102,9 @@ SCHEDULE_ACTIONS = {
     'list': '查看定时任务', 'recovery': '查看漏跑计划', 'create': '预览新定时计划或提醒，只填 target；系统直接读取本轮原文，不填 quote 或 reference',
     'budget': '查询自动任务额度', 'limit': '设置自动任务额度，reference 填次数', 'history': '按计划编号查记录',
     'pause': '暂停指定计划', 'resume': '恢复指定计划', 'cancel': '取消指定计划', 'run': '立即运行指定计划',
-    'time': '修改指定计划时间，quote 填新时间', 'text': '修改指定计划内容，quote 填新内容',
+    'time': '修改指定计划时间，quote 填新时间', 'text': '修改以后各期模板，quote 填新内容',
+    'edit': '仅修改今天或下一期，quote 填完整新内容', 'skip': '只跳过今天或下一期，不取消计划',
+    'redo': '重做今天已结束的一期，沿用原要求和剩余额度',
 }
 CLIENT_CONTROLS.update({f'watch.{key}': value for key, value in WATCH_ACTIONS.items()})
 CLIENT_CONTROLS.update({f'schedule.{key}': value for key, value in SCHEDULE_ACTIONS.items()})
@@ -130,7 +132,7 @@ def validate_control(target, reference, quote):
         return
     numbered = (group == 'schedule' and action not in {'list', 'recovery', 'create', 'budget'}
                 or target in {'wechat.files-approve', 'wechat.files-deny'})
-    if numbered != (reference is not None) or bool(quote) != (target in {'schedule.time', 'schedule.text'}):
+    if numbered != (reference is not None) or bool(quote) != (target in {'schedule.time', 'schedule.text', 'schedule.edit'}):
         raise ValueError('本机操作的编号或内容不匹配')
 
 

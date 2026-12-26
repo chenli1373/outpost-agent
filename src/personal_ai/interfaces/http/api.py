@@ -1973,7 +1973,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
                 calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs",
-                                               skills=ScheduledSkills(skill_library, sandbox), runtime=runtime_store)
+                                               skills=ScheduledSkills(skill_library, sandbox), runtime=runtime_store, conversations=proactive)
 
                 def create_model_adapter(selected_runner, *, supports_tools=True):
                     return AgentExecutionService.adapter(selected_runner, reuse_session=True, authorize_dispatch=authorize_runtime_dispatch,
@@ -3613,7 +3613,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def create_calendar(request: CalendarRequest):
             return await save_calendar(request)
 
-        async def save_calendar(request, remote_owner=None):
+        async def save_calendar(request, remote_owner=None, *, owner=None):
             local = require_calendar()
             excluded = {'creation_key', 'confirmed'}
             excluded.update(k for k in ('wechat_generation', 'schedule_weekdays', 'schedule_day') if getattr(request,k) is None)
@@ -3637,7 +3637,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.wechat_generation != calendar_binding():
                     raise StateConflict('微信绑定已变化')
                 spec['remote_owner'] = remote_owner
-            plan = local.create(spec, due_at, request.creation_key, digest=digest)
+            plan = local.create(spec, due_at, request.creation_key, digest=digest, owner=owner)
             wake.set()
             return plan
 
@@ -6365,7 +6365,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             labels = {'completed':'完成','failed':'失败','partial':'部分完成','missed':'错过','reminded':'已提醒',
                       'pending':'等待','running':'执行中','cancelled':'已取消'}
             return '\n'.join(f"{datetime.fromtimestamp(r['due'], SHANGHAI):%m-%d %H:%M} · {labels.get(r['status'],'待核对')}" for r in rows) or '暂无执行记录。', None
-        label = {'time':'调整时间','text':'修改内容','pause':'暂停','resume':'恢复','run':'立即运行','cancel':'取消'}[action]
+        if action in {'edit','skip','redo','text','cancel','run'}:
+            # 模型选择动作，程序核实范围。不能把一次性的要求提升为永久改动。
+            scope = prompt.replace(control['quote'], '', 1) if control.get('quote') else prompt
+            today = bool(re.search('今天|今日|当天',scope))
+            upcoming = bool(re.search('下一[期次]|下[期次]',scope))
+            future = bool(re.search('以后|今后|之后|往后|每[天周月次期]|永久|从现在起',scope))
+            if action in {'edit','skip','redo'}:
+                if future or today == upcoming or (action=='redo' and not today):
+                    raise StateConflict('请明确是今天这期、下一期还是以后各期，未修改计划。')
+                offer = require_calendar().occurrence_offer(plan,action,now.timestamp(),today=today,text=control.get('quote'))
+                when = datetime.fromtimestamp(offer['due'], SHANGHAI)
+                label = {'edit':'修改','skip':'跳过','redo':'按原要求和剩余额度重做'}[action]
+                preview = f"仅{label}计划 #{number} · {when:%Y-%m-%d %H:%M:%S} 北京时间 · {offer['title']}，其他期次不变。"
+                if action=='edit':
+                    preview += '\n本期改为：' + offer['text']
+                return preview, dict(action=action,id=number,revision=plan['revision'],state=plan['state'],data=offer)
+            if today or upcoming or (action=='text' and not future and plan['spec'].get('schedule_mode')!='once'):
+                raise StateConflict('请明确是单期操作还是修改以后各期，未修改计划。')
+        label = {'time':'调整时间','text':'修改以后各期内容' ,'pause':'暂停','resume':'恢复','run':'立即运行','cancel':'取消'}[action]
         preview = f"{label} #{number} · {plan['spec']['title']}"
         proposal = {'action':action, 'id':number, 'revision':plan['revision'], 'state':plan['state']}
         if action == 'time':
@@ -6375,19 +6393,24 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if action == 'text':
             if plan['spec'].get('skill') or plan['spec'].get('source') or plan['spec'].get('network'):
                 raise StateConflict('修改这项任务需要重新核对能力和资料权限，请在电脑定时任务中编辑。')
-            proposal['data'] = {'text':control['quote']}
+            proposal['data'] = {'objective':control['quote'], 'title':control['quote'][:120]}
             preview += '\n' + control['quote']
         return preview, proposal
 
     async def apply_calendar_offer(proposal, generation, owner):
         action = proposal['action']
         if action == 'create':
-            result = await save_calendar(CalendarRequest(**proposal['data']), owner if generation else None)
+            result = await save_calendar(CalendarRequest(**proposal['data']), owner if generation else None, owner=owner)
             return f"已创建定时任务 #{result['id']}。"
         number = proposal['id']
         plan = next((p for p in visible_schedules(generation, owner) if p['id']==number),None)
         if not plan or plan['revision'] != proposal['revision'] or plan['state'] != proposal['state']:
             raise StateConflict('计划已变化，请重新核对。')
+        if action in {'edit','skip','redo'}:
+            require_calendar().apply_occurrence(plan,action,proposal['data'],datetime.now(timezone.utc).timestamp())
+            wake.set()
+            label = {'edit':'已修改','skip':'已跳过','redo':'已排队重做'}[action]
+            return f'计划 #{number} 本期{label}，其他期次不变。'
         if action in {'time','text'}:
             await change_calendar(number, CalendarChange(confirmed=True,revision=plan['revision'],**proposal['data']))
         elif action == 'run':
@@ -6465,7 +6488,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 context = f'schedule:{channel}:{owner}'
                 ledger = ConversationLedger(store)
                 if match := re.fullmatch(r'确认计划\s*#([1-9][0-9]{0,17})[。！]?',request.prompt.strip()):
-                    last = proactive.messages(session_id=owner,limit=1)
+                    last = proactive.messages(session_id=owner,limit=1,include_notices=False)
                     try:
                         pending = ledger.consume_pending(context,expected_revision=match[1]) if last and str(last[0]['id'])==match[1] else None
                         if not pending:

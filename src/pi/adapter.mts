@@ -113,10 +113,10 @@ try {
         const messages = await client.getMessages();
         const last = messages.at(-1);
         const beforeTool = messages.at(-2);
-        // 多个终止提案没有唯一的用户授权，不能任选第一条或最后一条派发。
-        const conflictingProposals = last?.role === 'toolResult' && beforeTool?.role === 'toolResult'
-          && proposalTools.includes(last.toolName) && proposalTools.includes(beforeTool.toolName);
-        const route = last?.role === 'toolResult' && proposalTools.includes(last.toolName) && !last.isError
+        // 即时工具与终止提案混发时，Pi 可能继续生成正文。不能把正文当成已经提交的回执。
+        const proposals = messages.filter(message => message.role === 'toolResult'
+          && proposalTools.includes(message.toolName) && !message.isError);
+        const route = proposals.length === 1 && last?.role === 'toolResult' && proposalTools.includes(last.toolName) && !last.isError
           && beforeTool?.role === 'assistant' && beforeTool.content.filter(part => part.type === 'toolCall').length === 1
           ? last.details : undefined;
         const failure = budgetBlocked ? 'model_budget'
@@ -125,8 +125,8 @@ try {
           const text = last?.role === 'toolResult' && last.toolName === 'compose_draft'
             ? last.content.filter(part => part.type === 'text').map(part => part.text).join('') : '正在核对任务去向。';
           console.log(JSON.stringify({ text, delegation: route, ...usage.result() }));
-        } else if (conflictingProposals && !failure) {
-          console.log(JSON.stringify({ text: '这次没有执行工作提案。请明确要操作哪一项，或分开提交独立要求。', ...usage.result() }));
+        } else if (proposals.length && !failure) {
+          console.log(JSON.stringify({ text: '本轮提案与其他调用没有形成唯一的提交记录，未执行提案。请单独发送要办理的要求。', ...usage.result() }));
         } else if (failure) {
           console.log(JSON.stringify({ error: failure, ...usage.result() }));
           process.exitCode = 1;

@@ -106,7 +106,8 @@ class ScheduledNetworkGateway:
 
 
 class CalendarTasks:
-    def __init__(self, store, output_root, *, skills=None, catalog=None, runtime=None):
+    def __init__(self, store, output_root, *, skills=None, catalog=None, runtime=None, conversations=None):
+        self.conversations = conversations
         self.skills = skills
         self.runtime = runtime
         self.jobs = {}
@@ -121,6 +122,10 @@ class CalendarTasks:
                     id INTEGER PRIMARY KEY, spec TEXT NOT NULL, due REAL,
                     state TEXT NOT NULL DEFAULT 'active', creation_key TEXT UNIQUE NOT NULL, creation_digest TEXT,
                     hidden_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS calendar_run_history (
+                    plan_id INTEGER NOT NULL REFERENCES calendar_plans(id), due REAL NOT NULL,
+                    attempt INTEGER NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(plan_id,due,attempt)
                 );
                 CREATE TABLE IF NOT EXISTS calendar_state (
                     plan_id INTEGER PRIMARY KEY REFERENCES calendar_plans(id), data TEXT NOT NULL
@@ -139,6 +144,10 @@ class CalendarTasks:
                     PRIMARY KEY (plan_id, due)
                 );
             ''')
+            if conversations is not None:
+                db.execute("""CREATE TABLE IF NOT EXISTS calendar_conversations (
+                    plan_id INTEGER PRIMARY KEY REFERENCES calendar_plans(id) ON DELETE CASCADE,
+                    owner INTEGER NOT NULL REFERENCES main_conversation_sessions(id) ON DELETE CASCADE)""")
             db.execute('CREATE INDEX IF NOT EXISTS calendar_timeline ON calendar_runs(due,plan_id)')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
 
@@ -160,7 +169,7 @@ class CalendarTasks:
             raise StateConflict('创建请求已用于不同的计划')
         return self._plan(row)
 
-    def create(self, spec, due, creation_key, *, digest=None):
+    def create(self, spec, due, creation_key, *, digest=None, owner=None):
         # A plan always carries one immutable Job Manifest. Scheduler fields and
         # execution fields are no longer inferred in the polling loop.
         manifest = self._job(spec)
@@ -181,6 +190,9 @@ class CalendarTasks:
             if row['creation_digest'] != digest:
                 raise StateConflict('创建请求已用于不同的计划')
             if inserted.rowcount:
+                if owner is not None:
+                    self.conversations.require_main_session(owner, db=db)
+                    db.execute('INSERT INTO calendar_conversations VALUES (?,?)', (row['id'],owner))
                 record_schedule(db, row['id'], 'create', spec)
             return self._plan(row)
 
@@ -258,6 +270,91 @@ class CalendarTasks:
                                FROM calendar_runs r WHERE plan_id=? ORDER BY due DESC""", (plan_id,)).fetchall()
             return [dict(row) | {'files': json.loads(row['files']) if row['files'] else None} for row in rows]
 
+    def occurrence_offer(self, plan, action, now, *, today=False, text=None):
+        """预览冻结到确定期次。手动立即运行不替代自然到期的那一期。"""
+        if plan['state'] != 'active' or now >= plan['spec']['expires']:
+            raise StateConflict('计划未启用或已过期。')
+        number = plan['id']
+        with self.store.session() as db:
+            rows = db.execute("""SELECT * FROM calendar_runs WHERE plan_id=? AND request_key IS NULL
+                AND (due>=? OR status IN ('pending','running')) ORDER BY due""", (number,
+                datetime.fromtimestamp(now, SHANGHAI).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())).fetchall()
+        dates = {r['due']: r for r in rows}
+        due = plan['due']
+        if due is not None and due < plan['spec']['expires']:
+            dates.setdefault(due, None)
+        if today:
+            day = datetime.fromtimestamp(now, SHANGHAI).date()
+            dates = {d:r for d,r in dates.items() if datetime.fromtimestamp(d, SHANGHAI).date() == day}
+            if due in dates and (following := self._calendar_next(plan['spec'], due)) is not None and (
+                    following < plan['spec']['expires'] and datetime.fromtimestamp(following, SHANGHAI).date() == day):
+                raise StateConflict('今天有多个期次，请明确具体时间。')
+        else:
+            dates = {d:r for d,r in dates.items() if d>now and (r is None or r['status']=='pending')}
+            if dates:
+                dates = {min(dates): dates[min(dates)]}
+        if len(dates) != 1:
+            raise StateConflict('没有唯一匹配的期次，请核对计划时间和记录。')
+        due, row = next(iter(dates.items()))
+        spec = json.loads(row['spec']) if row else plan['spec']
+        if spec.get('source') or spec.get('skill') or spec.get('network') or spec.get('wechat_generation') or spec.get('tool_calls'):
+            raise StateConflict('此期涉及额外授权，请在电脑端核对权限。')
+        if action == 'redo':
+            if not row or row['status'] not in ('reminded','completed','failed'):
+                raise StateConflict('本期尚未结束或不可重做。')
+        elif action not in ('skip','edit') or (row and (row['status'] != 'pending' or row['task_id'])):
+            raise StateConflict('本期已开始或结束，未改动计划。')
+        if action == 'edit' and (not text or not text.strip() or len(text)>4000):
+            raise StateConflict('请提供本期完整的新内容。')
+        return dict(due=due, previous=self._digest(dict(row)) if row else None, text=text,
+                    title=spec['title'], cursor=plan['due'])
+
+    def apply_occurrence(self, plan, action, offer, now):
+        number, due = plan['id'], offer['due']
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT * FROM calendar_plans WHERE id=?', (number,)).fetchone()
+            if (not current or current['state']!='active' or self._plan(current)['revision']!=plan['revision']
+                    or current['due']!=offer['cursor']):
+                raise StateConflict('计划已变化，请重新核对。')
+            row = db.execute('SELECT * FROM calendar_runs WHERE plan_id=? AND due=?',(number,due)).fetchone()
+            if (self._digest(dict(row)) if row else None) != offer['previous'] or (not row and due!=current['due']):
+                raise StateConflict('本期状态已变化，请重新核对。')
+            spec = json.loads(row['spec'] if row else current['spec'])
+            if max(now,due)>=spec['expires']:
+                raise StateConflict('本期授权已过期。')
+            if action == 'redo':
+                if row and row['task_id'] and db.execute('SELECT count(*) FROM runtime_model_calls WHERE task_id=?',
+                        (row['task_id'],)).fetchone()[0]+row['extra_calls']>=spec['model_calls']:
+                    raise StateConflict('本期模型额度已用完，未重做。')
+                if not row or row['status'] not in ('reminded','completed','failed'):
+                    raise StateConflict('本期无法重做。')
+                db.execute('INSERT OR IGNORE INTO calendar_run_history VALUES (?,?,?,?)',
+                           (number,due,row['attempt'],json.dumps(dict(row),ensure_ascii=False)))
+                db.execute("""UPDATE calendar_runs SET status='pending',stage='queued',queued_at=?,reason='manual_retry',
+                    started=NULL,finished=NULL,files=NULL,delivery='pending',notice='not_requested',excerpt=NULL,
+                    next_retry_at=NULL,failure_category=NULL,delivery_error=NULL,output_digest=NULL
+                    WHERE plan_id=? AND due=?""", (now,number,due))
+            else:
+                if action not in ('edit','skip') or (row and row['status']!='pending'):
+                    raise StateConflict('本期已开始或结束。')
+                if action=='edit':
+                    spec.update(objective=offer['text'],title=offer['text'][:120])
+                payload = json.dumps(spec, ensure_ascii=False, sort_keys=True)
+                # 提前固定的期次仍由原调度器认领，不移动模板时钟，不提前执行。
+                if not row:
+                    db.execute('INSERT INTO calendar_runs(plan_id,due,spec,plan_revision) VALUES(?,?,?,?)',
+                               (number,due,payload,plan['revision']))
+                if action=='skip':
+                    if due == current['due']:
+                        db.execute('UPDATE calendar_plans SET due=? WHERE id=?',
+                                   (self._calendar_next(plan['spec'],due),number))
+                    db.execute("""UPDATE calendar_runs SET status='cancelled',stage='cancelled',reason='user_skipped',
+                        delivery='not_delivered',finished=? WHERE plan_id=? AND due=?""", (now,number,due))
+                else:
+                    db.execute('UPDATE calendar_runs SET spec=? WHERE plan_id=? AND due=?',(payload,number,due))
+            record_schedule(db,number,'update',[f'occurrence:{due}',action])
+
     def retry_notification(self, plan_id, due, generation):
         with self.store.session() as db:
             if not generation or not db.execute("""UPDATE calendar_runs SET wechat_status='pending'
@@ -311,6 +408,9 @@ class CalendarTasks:
             row = db.execute('SELECT * FROM calendar_plans WHERE id=?', (original['id'],)).fetchone()
             if row is None or self._plan(row) != original:
                 raise StateConflict('计划已更新，请重新打开设置。')
+            if due != original['due'] and db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=?
+                    AND due=? AND status='pending'""", (original['id'],original['due'])).fetchone():
+                raise StateConflict('下一期已单独安排，请等该期结束后再调整时间。')
             if original['spec'].get('skill') != spec.get('skill'):
                 if db.execute("SELECT 1 FROM calendar_runs WHERE plan_id=? AND status IN ('pending','running')",
                               (original['id'],)).fetchone():
@@ -383,7 +483,7 @@ class CalendarTasks:
                     raise StateConflict('此请求已用于另一项计划')
                 return dict(existing)
             existing = db.execute("""SELECT plan_id,due,status FROM calendar_runs
-                                      WHERE plan_id=? AND status IN ('pending','running') ORDER BY due LIMIT 1""", (plan_id,)).fetchone()
+                                      WHERE plan_id=? AND due<=? AND status IN ('pending','running') ORDER BY due LIMIT 1""", (plan_id,now)).fetchone()
             if existing is not None:
                 return dict(existing)
             due = now
@@ -463,21 +563,32 @@ class CalendarTasks:
                 db.execute('UPDATE calendar_plans SET due=? WHERE id=?', (next_due, plan['id']))
             return [dict(row) for row in db.execute('''SELECT r.*, p.state FROM calendar_runs r
                 JOIN calendar_plans p ON p.id=r.plan_id
-                WHERE r.status IN ('pending','running') ORDER BY r.due, r.plan_id''')]
+                WHERE r.status IN ('pending','running') AND r.due<=? ORDER BY r.due, r.plan_id''', (now,))]
 
-    @staticmethod
-    def _finish(db, row, status, reason=None, *, delivery='not_delivered', files=None, started=None,
+    def _finish(self, db, row, status, reason=None, *, delivery='not_delivered', files=None, started=None,
                 finished=None, excerpt=None, failure_category=None, output_digest=None):
         spec = json.loads(row['spec'])
         notify = spec.get('wechat_generation') and status in ('completed','partial','reminded')
         stage = status if status in RUN_STAGES else ('failed' if status else row['stage'])
         failure_category = failure_category or (reason if status in {'failed', 'missed'} else None)
-        return db.execute("""UPDATE calendar_runs SET status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
+        saved = db.execute("""UPDATE calendar_runs SET attempt=attempt+CASE WHEN ?='reminded' THEN 1 ELSE 0 END,
+            status=?,reason=?,delivery=?,files=?,started=COALESCE(started,?),
             finished=?,excerpt=?,wechat_status=?,stage=?,next_retry_at=NULL,failure_category=?,output_digest=?,delivery_error=NULL
-            WHERE plan_id=? AND due=? AND status=?""",
-            (status, reason, delivery, json.dumps(files, ensure_ascii=False) if files else None, started, finished,
+            WHERE plan_id=? AND due=? AND status=? AND spec=? AND attempt=?""",
+            (status, status, reason, delivery, json.dumps(files, ensure_ascii=False) if files else None, started, finished,
              ' '.join((excerpt or '').split())[:240], 'pending' if notify else 'off', stage, failure_category,
-             output_digest, row['plan_id'], row['due'], row['status'])).rowcount
+             output_digest, row['plan_id'], row['due'], row['status'], row['spec'], row['attempt'])).rowcount
+
+        if saved and self.conversations is not None:
+            owner = db.execute('SELECT owner FROM calendar_conversations WHERE plan_id=?', (row['plan_id'],)).fetchone()
+            if owner:
+                when = datetime.fromtimestamp(row['due'], SHANGHAI)
+                label = {'reminded':'提醒','completed':'已完成','partial':'部分完成','missed':'已错过',
+                         'cancelled':'已取消','failed':'执行失败'}.get(status,'执行记录已更新')
+                body = spec['objective'] if status == 'reminded' else '请在定时任务的执行记录中查看。'
+                text = f"计划 #{row['plan_id']} · {when:%m-%d %H:%M} 北京时间 · {label}：{body}"
+                self.conversations.record_calendar_notice(db, owner['owner'], text)
+        return saved
 
     def _stage(self, row, stage, *, reason=None, input_digest=None, output_digest=None,
                failure_category=None, attempt=None, next_retry_at=None):
@@ -740,6 +851,8 @@ class CalendarTasks:
                         pages = self._read_sources(session['id'])
                         if not source or manifest.mode in {'answer', 'action'}:
                             target = self.output_root / 'scheduled' / str(row['plan_id']) / f"{row['due']:.6f}"
+                            if row['attempt'] > 1:
+                                target /= f"attempt-{row['attempt']}"
                             result_status, reply = evaluate_answer(manifest, reply)
                             if result_status != 'completed':
                                 status, reason = result_status, 'empty_result'
@@ -827,10 +940,10 @@ class CalendarTasks:
                 continue
             if manifest.mode == 'reminder':
                 with self.store.session() as db:
-                    saved = self._finish(db, row, 'reminded', 'delayed' if now - row['due'] >= 60 else None,
+                    saved = self._finish(db, row, 'reminded', 'delayed' if now - (row['queued_at'] or row['due']) >= 60 else None,
                                          delivery='local', started=now, finished=now)
                 if saved:
-                    self._notify(row, notify, '定时提醒（已延迟）' if now - row['due'] >= 60 else '定时提醒')
+                    self._notify(row, notify, '定时提醒（已延迟）' if now - (row['queued_at'] or row['due']) >= 60 else '定时提醒')
                 continue
             if source:
                 if row['plan_id'] in self.jobs:
@@ -923,18 +1036,25 @@ class CalendarTasks:
             def record(db, task_id, _session_id, _message_id):
                 count = db.execute('''UPDATE calendar_runs SET status='running',task_id=?,started=?,spec=?,reason=NULL,
                     stage='generating',attempt=attempt+1,next_retry_at=NULL,failure_category=NULL
-                    WHERE plan_id=? AND due=? AND status='pending' AND EXISTS(
+                    WHERE plan_id=? AND due=? AND status='pending' AND spec=? AND attempt=? AND EXISTS(
                         SELECT 1 FROM calendar_plans WHERE id=? AND state='active')''',
-                    (task_id, now, json.dumps(spec), row['plan_id'], row['due'], row['plan_id'])).rowcount
+                    (task_id, now, json.dumps(spec), row['plan_id'], row['due'], row['spec'], row['attempt'], row['plan_id'])).rowcount
                 if not count:
                     raise StateConflict('本期已处理或计划已暂停')
 
             try:
+                if row['task_id'] is not None:
+                    runtime.retry_calendar(row['task_id'], record)
+                    free = False
+                    continue
                 await runtime.submit(prompt, admission=ExecutionAdmission.system('submit'), goal=spec['title'], mode='background', model_selection=selection,
                                      model_call_limit=spec['model_calls'], tool_call_limit=spec['tool_calls'],
                                      calendar_permission=permission, record_input=record,
                                      notify_completion=False)
             except StateConflict:
+                if row['task_id'] is not None:
+                    with self.store.session() as db:
+                        self._finish(db,row,'failed','retry_unavailable',finished=now)
                 continue
             free = False
 
@@ -998,14 +1118,17 @@ class CalendarTasks:
         markdown = files.get('markdown')
         if not markdown:
             return None
+        version = max(1, row['attempt'])
         artifact = next((item for item in self.runtime.artifacts(row['task_id'])
                          if item['kind'] == 'scheduled_report' and item['content_ref'] == markdown
-                         and item['version'] == 1), None)
+                         and item['version'] == version), None)
         if artifact is None:
             artifact = self.runtime.record_artifact(
                 row['task_id'], session_id, kind='scheduled_report', format='markdown',
-                content_ref=markdown, version=1, status='ready')
+                content_ref=markdown, version=version, status='ready')
         key = f"scheduled:{row['plan_id']}:{row['due']:.6f}:local"
+        if version > 1:
+            key += f':attempt:{version}'
         delivery = self.runtime.record_delivery(
             row['task_id'], artifact['id'], channel='local', target=markdown,
             idempotency_key=key, status='pending',

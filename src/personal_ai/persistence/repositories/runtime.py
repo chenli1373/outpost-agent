@@ -770,7 +770,7 @@ class RuntimeStore:
 
     def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
                      validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False,
-                     trusted_project_write=False, work_progress_revision=None):
+                     trusted_project_write=False, work_progress_revision=None, calendar_retry=False):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if validate_retry is not None:
@@ -779,7 +779,18 @@ class RuntimeStore:
                               (task_id,)).fetchone()
             if task is None:
                 raise KeyError(task_id)
-            if work_progress_revision is not None:
+            if calendar_retry:
+                # 只接受调度器已确认的同一期无工具重做，保留原任务额度和历史。
+                if (not record_retry or task['mode'] != 'background' or task['session_archived'] or
+                        task['status'] not in {'completed','failed','interrupted','context_limit','output_limit'} or
+                        not db.execute("""SELECT 1 FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
+                            WHERE r.task_id=? AND r.status='pending' AND p.state='active'
+                            AND json_extract(r.spec,'$.network')=0 AND json_extract(r.spec,'$.tool_calls')=0
+                            AND json_extract(r.spec,'$.expires')>unixepoch()
+                            AND (SELECT count(*) FROM runtime_model_calls WHERE task_id=r.task_id)+r.extra_calls
+                                < json_extract(r.spec,'$.model_calls')""", (task_id,)).fetchone()):
+                    raise StateConflict('本期状态或剩余额度不允许重做。')
+            elif work_progress_revision is not None:
                 if (task['updated_at'] != work_progress_revision or task['session_archived']
                         or task['status'] not in {'completed', 'failed', 'interrupted', 'cancelled'}
                         or self.inputs.first(db, task_id) or self.store.active_multiturn_replay(db, task_id)):
@@ -797,6 +808,8 @@ class RuntimeStore:
                 return None
             permission = self.permission_broker(task_id, db=db)
             # A declared task can retry with its original empty grant.
+            if calendar_retry and (permission.state == 'revoked' or permission.capabilities):
+                raise StateConflict('原任务的授权范围已变化。')
             if require_authorized and permission.effective_state not in {'declared', 'authorized'}:
                 return None
             previous = db.execute('''SELECT id,attempt_id FROM runtime_sessions WHERE task_id=? AND role='executor'

@@ -1502,6 +1502,14 @@ class ProactiveChatRecords(WorkContext):
         for owner in sorted(owners):
             self._append_message(db, 'assistant', 'work_notice', notice, self.clock().isoformat(), session_id=owner)
 
+    def record_calendar_notice(self, db, owner, text):
+        # 与期次结果同事务，未绑定、已归档的会话不转发给当前会话。通知不进入模型上下文。
+        try:
+            self.require_main_session(owner, db=db)
+        except StateConflict:
+            return
+        self._append_message(db, 'assistant', 'work_notice', text, self.clock().isoformat(), session_id=owner)
+
     def record_work_receipt(self, message_id, text, *, db=None, task_id=None, input_id=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             updated = db.execute("""UPDATE main_conversation_messages SET source='work_receipt', content=?

@@ -197,8 +197,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             elif hints.get('channel') == 'desktop':
                 controls = schedules
             else:
-                controls = tuple(CLIENT_CONTROLS)
-            control += '明确要求定时执行或到时提醒时使用 client_control 的 schedule.create，管理已有计划使用相应 schedule 操作，不交办为普通后台工作。'
+                controls = tuple(key for key in CLIENT_CONTROLS if key not in {'schedule.edit','schedule.skip','schedule.redo'})
+            control += '明确要求定时执行或到时提醒时只调用 client_control 的 schedule.create，由调度器根据原文计算时间和生成确认，不查询系统时钟、不调用其他工具、不自行编写确认。管理已有计划使用相应 schedule 操作，不交办为普通后台工作。单期修改、跳过、重做与以后各期模板变更必须区分；范围不明确先询问。'
             if count := hints.get('shown_materials'):
                 control += f'本机刚展示了 {count} 份收件箱材料。若本轮指代这些材料，使用 inbox 工具，source=shown。文件正文未共享。'
         if 'memory.recall' in controls:
@@ -296,7 +296,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     raise StateConflict('本轮输入已变化，请重新提交。')
                 prior = history[:-1]
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
-                           '本轮必须调用 delegate_work，即使只需文字也一样。只有系统能生成受理回执；'
+                           '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
                            '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；明确要交付文件时设置 requires_file=true。'
                            '修改已有任务时调用 delegate_work 续办。排除旧依据时必须设置 fresh_context=true，'
                            '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，不改写本轮原文。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'

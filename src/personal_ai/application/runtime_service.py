@@ -1007,6 +1007,18 @@ class RuntimeService:
                 self.runtime.event(task_id, self.runtime.latest_session(task_id)['id'],
                                    'task_recovery_blocked', {'message': str(error)})
 
+    def retry_calendar(self, task_id, record):
+        if self.has_live_job(task_id):
+            raise StateConflict('本期仍在执行。')
+        retry = self.runtime.create_retry(task_id, require_authorized=False, calendar_retry=True,
+            record_retry=lambda task, attempt, *, db: record(db, task, None, None),
+            tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals))
+        if retry is None:
+            raise StateConflict('无法安全重做此期。')
+        session, attempt, permission = retry
+        self._schedule(task_id, session, permission=permission)
+        return RuntimeHandle(task_id, session, attempt)
+
     async def retry(self, task_id, *, overwrite_record_id=None, expected_attempt_id=None,
                     validate_retry=None, record_retry=None, preserve_initial_pause=False, work_progress_revision=None):
         self._require_non_calendar(task_id)
