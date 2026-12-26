@@ -1302,8 +1302,8 @@ class ProactiveChatRecords(WorkContext):
                          status=row['status']) for row in db.execute("""SELECT * FROM work_dispatch_operations
                          WHERE request_id=? ORDER BY position""", (request_id,))]
 
-    def resolve_dispatch(self, receipt, status, message):
-        with self.store.session() as db:
+    def resolve_dispatch(self, receipt, status, message, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.execute("""UPDATE work_dispatch_operations SET status=?
                     WHERE receipt=? AND status='proposed'""", (status, receipt)).rowcount:
                 raise StateConflict('操作已处理，请查看原回执。')
@@ -1324,6 +1324,7 @@ class ProactiveChatRecords(WorkContext):
             with self.store.session() as db:
                 return self.direct_work_candidates(receipt, connection=db)
         rows = connection.execute("""SELECT DISTINCT t.id, t.status, p.directory, t.updated_at,
+                    (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
                     (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'
                      ORDER BY id DESC LIMIT 1) AS latest_version,

@@ -74,6 +74,23 @@ class ProjectWork:
         return None
 
     @staticmethod
+    def choice_candidates(prompt, target, candidates):
+        numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
+        if numbers:
+            candidates = [row for row in candidates if str(row['id']) in numbers]
+        elif target:
+            if target not in prompt:
+                return []
+            candidates = [row for row in candidates if target in row['title']]
+        else:
+            # 模型漏填 target 时不把整个工作区暴露成“候选来源”：仅接受本轮片段中
+            # 逐字出现的任务标题；同名仍保留全部同名候选，等待用户选编号。
+            named = [row for row in candidates if row['title'] and row['title'] in prompt]
+            if named:
+                candidates = named
+        return candidates[-8:]
+
+    @staticmethod
     def source_version(prompt, *, latest=None):
         """只解析用户片段里的版本，不以新生成的成果解释「上一版」。"""
         versions = set()

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -355,10 +356,10 @@ class ConversationLedger:
                        kind: str, candidates: Any, prompt_digest: str,
                        expected_revision: str | None = None, ttl_seconds: int = 300,
                        candidate_snapshot_digest: str | None = None,
-                       source_message_id: str | None = None):
+                       source_message_id: str | None = None, db=None):
         if kind not in {'question', 'approval', 'choice', 'handoff'}:
             raise ValueError('invalid pending context kind')
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             db.execute('''INSERT OR REPLACE INTO conversation_pending_context
                 (context_id,owner,conversation_id,kind,candidates,prompt_digest,expected_revision,
                  created_at,expires_at,status)
@@ -394,9 +395,10 @@ class ConversationLedger:
             return row
 
     def consume_pending(self, context_id: str, *, expected_revision: str | None = None,
-                        candidate_snapshot_digest: str | None = None):
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
+                        candidate_snapshot_digest: str | None = None, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             row = db.execute('''SELECT * FROM conversation_pending_context
                 WHERE context_id=? AND status='active' AND expires_at>CURRENT_TIMESTAMP''', (context_id,)).fetchone()
             if row is None:

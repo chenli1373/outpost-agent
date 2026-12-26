@@ -128,3 +128,61 @@ class WorkConfirmation:
         if not self.ledger.consume_pending(f'{self.key}:{message_id}', expected_revision=str(message_id)):
             raise StateConflict('这次操作已处理，请查看最新进度。')
         return proposal['prompt'], expected
+
+
+class WorkChoice:
+    """把补充、引用、派生的目标选择绑定到原操作，选择本身不产生新委托。"""
+
+    def __init__(self, records, channel, owner, receipt):
+        self.records = records
+        self.ledger = ConversationLedger(records.store)
+        self.channel, self.owner, self.receipt = channel, owner, receipt
+        self.key = f'work-choice:{channel}:{owner}:{receipt}'
+
+    @staticmethod
+    def digest(value):
+        return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def offer(self, proposal, candidates, artifact_boundary, message):
+        # 不把目录、目标全文等私有内容复制进等待表。
+        tasks = {str(row['id']): self.digest(row) for row in candidates}
+        with self.records.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self.records.resolve_dispatch(self.receipt, 'waiting', message, db=db)
+            self.ledger.record_pending(context_id=self.key, owner=self.channel, conversation_id=self.owner,
+                kind='choice', candidates={'tasks': tasks, 'artifact_boundary': artifact_boundary},
+                prompt_digest=self.digest(proposal), expected_revision=str(self.receipt),
+                source_message_id=str(self.receipt), candidate_snapshot_digest=self.digest(tasks), db=db)
+
+    def resolve(self, task_id):
+        pending = self.ledger.peek_pending(self.key, expected_revision=str(self.receipt))
+        if not pending:
+            raise StateConflict('该选择已处理、已过期或不属于本会话，请重新核对。')
+        items = json.loads(pending['candidates'])['items']
+        expected = items['tasks'].get(str(task_id))
+        if not expected:
+            raise StateConflict('请选择原回执列出的任务，尚未执行。')
+        with self.records.store.session() as db:
+            row = db.execute("""SELECT o.proposal FROM work_dispatch_operations o
+                JOIN main_conversation_messages m ON m.id=o.receipt
+                WHERE o.receipt=? AND o.status='waiting' AND m.session_id=? AND m.source='reply'""",
+                (self.receipt, self.owner)).fetchone()
+        proposal = json.loads(row['proposal']) if row else None
+        if (not proposal or proposal['action'] not in {'resume', 'reference', 'fork'}
+                or self.digest(proposal) != pending['prompt_digest']):
+            raise StateConflict('原操作已变化，请重新核对。')
+        selected = next((row for row in self.records.direct_work_candidates(self.receipt)
+                         if row['id'] == task_id), None)
+        if not selected or self.digest(selected) != expected:
+            raise StateConflict('原任务已变化或不再可见，请重新核对后再提交。')
+        return proposal, selected, items['artifact_boundary']
+
+    def consume(self, db, proposal, selected):
+        row = self.ledger.consume_pending(self.key, expected_revision=str(self.receipt), db=db)
+        if (not row or row['prompt_digest'] != self.digest(proposal)
+                or json.loads(row['candidates'])['items']['tasks'].get(str(selected['id'])) != self.digest(selected)
+                or not db.execute("""UPDATE work_dispatch_operations SET status='proposed'
+                    WHERE receipt=? AND status='waiting' AND EXISTS (SELECT 1 FROM main_conversation_messages
+                    WHERE id=? AND session_id=? AND source='reply')""",
+                    (self.receipt, self.receipt, self.owner)).rowcount):
+            raise StateConflict('操作已处理或已过期，未重复执行。')

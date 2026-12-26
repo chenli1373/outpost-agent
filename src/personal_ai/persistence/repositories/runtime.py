@@ -993,10 +993,12 @@ class RuntimeStore:
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None, images=(),
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
-                        existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None):
+                        existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None, validate_target=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            if validate_target is not None:
+                validate_target(db)
             if self.store.active_multiturn_replay(db, task_id) != harness_replay:
                 raise StateConflict('当前追问由原任务逐轮复验管理')
             if record_input is None and not harness_replay and self.inputs.first(db, task_id):

@@ -608,7 +608,7 @@ class RuntimeService:
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
-                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None,
+                       directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
         if upload:
@@ -625,7 +625,7 @@ class RuntimeService:
             session_id = self.runtime.append_followup(
                 task_id, prompt + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
                 input_text=prompt, images=images, max_turns=self.max_turns, existing_material_only=True,
-                record_input=record_input, work_progress_revision=work_progress_revision)
+                record_input=record_input, work_progress_revision=work_progress_revision, validate_target=validate_target)
             if session_id is None:
                 return None
             self._schedule(task_id, session_id, permission=self.runtime.permission_broker(task_id))
@@ -709,7 +709,8 @@ class RuntimeService:
                                                   work_rules=global_rules, rotation=rotation,
                                                   project_rules=project_rules,
                                                   scheduled_due=scheduled_due, project_access=project_access,
-                                                  reference_entries=reference_entries, record_input=record_input)
+                                                  reference_entries=reference_entries, record_input=record_input,
+                                                  validate_target=validate_target)
         if session_id is None:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
