@@ -247,6 +247,67 @@ editor.addEventListener('drop', handleImageDrop);
 $('#attachImage').onclick = () => imagePicker.click();
 imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
 
+function predictionAllowed() {
+  return live && Boolean(stamp) && (area === 'daily' || area === 'work') && !busy && !attachmentBusy && !editor.readOnly;
+}
+function clearPrediction() {
+  if (predictionTimer) clearTimeout(predictionTimer);
+  predictionTimer = null;
+  predictionController?.abort();
+  predictionController = null;
+  predictionRevision++;
+  if (prediction) { prediction.hidden = true; prediction.textContent = ''; prediction.removeAttribute('tabindex'); delete prediction.dataset.suffix; }
+}
+function acceptPrediction() {
+  const suffix = prediction?.dataset.suffix || '';
+  if (!suffix || !predictionAllowed()) return false;
+  const end = editor.selectionStart === editor.value.length && editor.selectionEnd === editor.value.length;
+  if (!end) return false;
+  editor.value += suffix;
+  editor.selectionStart = editor.selectionEnd = editor.value.length;
+  clearPrediction();
+  editor.dispatchEvent(new Event('input', {bubbles:true}));
+  return true;
+}
+function schedulePrediction() {
+  clearPrediction();
+  if (!predictionAllowed()) return;
+  const draft = editor.value.trim();
+  if (!draft) return;
+  const revision = predictionRevision;
+  const request = ++predictionRequest;
+  predictionTimer = setTimeout(async () => {
+    const sessionId = area === 'work' ? current?.threadId : current?.id;
+    if (area === 'work' && !sessionId) return;
+    predictionController = new AbortController();
+    try {
+      const response = await fetch('/conversation-prediction', {
+        method:'POST', cache:'no-store', signal:predictionController.signal,
+        headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
+        body:JSON.stringify({space:area === 'work' ? 'work' : 'main', session_id:sessionId && Number(sessionId) > 0 ? Number(sessionId) : null, draft, draft_revision:revision})
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (request !== predictionRequest || revision !== predictionRevision || area === 'proactive' || editor.value.trim() !== draft) return;
+      const suffix = String(data.prediction || '');
+      if (!suffix) return;
+      prediction.dataset.suffix = suffix;
+      prediction.textContent = suffix;
+      prediction.hidden = false;
+      prediction.tabIndex = 0;
+      prediction.title = '点击接受预测';
+    } catch (error) {
+      if (error?.name !== 'AbortError') clearPrediction();
+    } finally { predictionController = null; }
+  }, 820);
+}
+editor.addEventListener('input', schedulePrediction);
+prediction?.addEventListener('click', acceptPrediction);
+prediction?.addEventListener('keydown', event => {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'Tab') { event.preventDefault(); acceptPrediction(); }
+  if (event.key === 'Escape') clearPrediction();
+});
+
 function setConnectionState(state) {
   connectionState = state;
   const retry = $('#connectionRetry');
@@ -262,6 +323,91 @@ function requireRefresh(stale, message) {
   $('#delegate').disabled = $('#sendButton').disabled = true;
   setConnectionState(stale ? 'stale' : 'offline');
   $('#notice').textContent = message;
+  renderRecovery();
+}
+function stopLiveTracePolling() {
+  if (liveTraceTimer) clearInterval(liveTraceTimer);
+  liveTraceTimer = null;
+}
+function renderLiveTrace(trace, done=false) {
+  const host = $('#runStatus');
+  if (!host) return;
+  host.replaceChildren();
+  if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) {
+    host.hidden = !busy;
+    if (busy) {
+      const row = element(host, 'div', '', 'live-run');
+      element(row, 'span', '', 'live-run-dot');
+      element(row, 'div', '正在建立本轮运行记录…', 'live-run-copy');
+    }
+    return;
+  }
+  host.hidden = false;
+  const operations = trace.operations;
+  const latest = operations.at(-1);
+  const failed = operations.some(item => ['failed','error'].includes(item.status));
+  const row = element(host, 'div', '', `live-run${failed ? ' failed' : ''}`);
+  element(row, 'span', '', 'live-run-dot');
+  const copy = element(row, 'div', '', 'live-run-copy');
+  const label = failed ? '本轮处理失败' : done ? '本轮处理完成' : '正在处理';
+  element(copy, 'strong', `${label} · ${operations.length} 步`);
+  element(copy, 'span', latest?.summary || trace.status || '等待下一步记录');
+}
+async function pollLiveTrace(requestId) {
+  try {
+    const response = await fetch(`/trace-request/${encodeURIComponent(requestId)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store'});
+    if (!response.ok) return;
+    const rows = await response.json();
+    const trace = Array.isArray(rows) ? rows[0] : null;
+    if (trace) renderLiveTrace(trace);
+  } catch {}
+}
+function clearRecovery(message='') {
+  retryRequest = null;
+  const recovery = $('#recovery');
+  if (recovery) recovery.replaceChildren();
+  if (message) $('#notice').textContent = message;
+}
+function renderRecovery() {
+  const recovery = $('#recovery');
+  if (!recovery) return;
+  recovery.replaceChildren();
+  if (!retryRequest) return;
+  const unknown = retryRequest.state === 'unknown';
+  const saved = retryRequest.state === 'saved';
+  const stale = retryRequest.state === 'stale';
+  const requiresRead = unknown || saved || stale;
+  const card = element(recovery, 'section', '', `recovery-card ${requiresRead ? 'unknown' : 'failed'}`);
+  const title = unknown ? '消息状态待核实' : saved ? '消息已保存，回复未完成' : stale ? '会话已更新，消息未发送' : '消息发送失败';
+  const detail = unknown
+    ? '本机没有确认这条消息是否送达。请先重新读取；不要直接重复发送。'
+    : saved
+      ? '原消息已经写入会话，但回复结果还没有确认。请先重新读取，不要重复发送。'
+      : stale
+        ? '当前会话已经发生变化，原消息没有发送。请重新读取后再决定是否发送。'
+        : '原消息已保留在输入框，没有自动重复发送。';
+  element(card, 'strong', title);
+  element(card, 'p', detail);
+  const actions = element(card, 'div', '', 'button-row');
+  if (requiresRead) {
+    button(actions, stale ? '重新读取会话' : '重新读取状态', () => {
+      if (busy) return;
+      retryRequest = null;
+      renderRecovery();
+      sync();
+    }, 'primary');
+  } else {
+    button(actions, '重试原发送', () => {
+      if (busy) return;
+      const text = editor.value.trim();
+      if (!text && !attachments.length) { $('#notice').textContent = '输入框里没有可重试的内容。'; return; }
+      retryRequest = null;
+      renderRecovery();
+      send();
+    }, 'primary');
+  }
+  button(actions, '保留草稿', () => clearRecovery('原消息已保留在输入框。'), 'secondary');
+  button(actions, '关闭', () => clearRecovery(), 'quiet-button');
 }
 function setNavigationToggle(expanded) {
   const toggle = $('#menu');
@@ -2082,11 +2228,14 @@ async function sync(text, target, sentImages=[], requestId=null) {
       headers:{'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
       body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
-    stale = response.status === 409;
+    let errorPayload = null;
     if (!response.ok) {
-      let detail = '';
-      try { detail = (await response.json()).error || ''; } catch {}
-      throw Error(detail || `本机服务返回 HTTP ${response.status}`);
+      try { errorPayload = await response.json(); } catch {}
+      stale = errorPayload?.error_code === 'session_stale';
+      if (errorPayload?.error?.startsWith('消息已保存')) errorPayload.state = 'saved';
+      const error = Error(errorPayload?.error || `本机服务返回 HTTP ${response.status}`);
+      error.outpostState = errorPayload?.state || (stale ? 'stale' : 'failed');
+      throw error;
     }
     const data = await response.json();
     const previous = current.id;
@@ -2127,11 +2276,11 @@ async function sync(text, target, sentImages=[], requestId=null) {
     if (text) {
       if (current.messages.at(-1)?.pending) current.messages.pop();
       editor.value = [text,editor.value].filter(Boolean).join('\n');
-      retryRequest = {id:requestId, text};
+      retryRequest = {id:requestId, text, state: stale ? 'stale' : (error?.outpostState === 'saved' ? 'saved' : (error?.outpostState === 'unknown' ? 'unknown' : 'failed'))};
       attachments = [...sentImages.map(item => ({...item})), ...attachments];
       renderAttachments();
     }
-    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
+    requireRefresh(stale, stale ? '会话已更新，消息没有发送。请重新读取会话，再决定是否发送。' : (error?.outpostState === 'saved' ? '消息已保存，但回复结果未确认。请重新读取会话，不要重复发送。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。')));
   } finally {
     busy = false;
     editor.readOnly = false;
