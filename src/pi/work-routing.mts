@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 // Only native, non-executing proposals may skip the execution bridge.
@@ -10,7 +11,7 @@ const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
 const workFields = {
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；普通追加、调整参数或格式时省略，不填 context_quotes。' },
-  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
+  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '普通续办 resume、task_append 直接使用原任务上下文，禁止填写此字段。只有新建或 fresh_context=true 的干净重建可用。本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
   requires_file: {type: 'boolean', description: '新任务要求生成、保存或修改文件时必须为 true。只需文字、读取已有文件或引用文件时省略。'},
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
@@ -26,7 +27,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       return {content: [{type: 'text', text}], details: {action: 'draft'}, terminate: true};
     },
   });
-  let correctionScope: string | undefined;
+  let correctionScope: object | undefined;
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
@@ -61,13 +62,22 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     async execute(_id, args, _signal, _update, ctx) {
       // 只在本轮 Pi 内提示一次逐字摘录错误。最终可见范围和任务归属仍由后端校验。
       const items = args.operations ?? [args];
+      const ordinaryAppend = (item: typeof items[number]) =>
+        ('kind' in item ? item.kind === 'task_append' : args.action === 'resume') && !item.fresh_context;
       const quotes = items.flatMap(item => item.context_quotes ?? []);
       if (quotes.length || correctionScope) {
-        const scope = JSON.stringify([args.action, args.shared_prefix, args.shared_suffix,
-          items.map(item => [item.target, 'kind' in item ? item.kind : args.action,
-            'fragment' in item ? item.fragment : null, item.fresh_context, !!item.context_quotes?.length])]);
-        if (correctionScope && correctionScope !== scope) {
+        const scope = {...args, operations: undefined, context_quotes: undefined,
+          items: items.map(item => ({...item, context_quotes: !ordinaryAppend(item) && !!item.context_quotes?.length}))};
+        if (correctionScope && !isDeepStrictEqual(correctionScope, scope)) {
           return {content: [{type: 'text', text: '材料修正改变了任务范围，未派发。'}], details: {}, isError: true, terminate: true};
+        }
+        // 普通续办由原 Worker 持有上下文，不能接受模型另带的材料或隐式改成重建。
+        if (items.some(item => ordinaryAppend(item) && item.context_quotes?.length)) {
+          if (correctionScope) {
+            return {content: [{type: 'text', text: '续办材料仍不符合要求，未派发。'}], details: {}, isError: true, terminate: true};
+          }
+          correctionScope = scope;
+          throw new Error('尚未派发。普通续办不接收 context_quotes。请仅删除普通续办项的该字段并重新提交，保持目标、原文和其他参数不变。若用户要求排除旧材料，请先澄清，不得取消材料限制。');
         }
         if (!correctionScope) {
           const entry = ctx.sessionManager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'user');
