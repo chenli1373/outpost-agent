@@ -4,6 +4,11 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'client_control', 'inbox', 'draft_version']);
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
 
+const newTaskFields = {
+  title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
+  pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
+};
+
 export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'compose_draft', label: '在会话中起草', exposure: 'model-only', defaultActive: true,
@@ -22,11 +27,13 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
+        ...newTaskFields,
         operations: {
           type: 'array', minItems: 2, maxItems: 12,
           description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。独立工作才拆分；控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target'], properties: {
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },
+            ...newTaskFields,
             fragment: { type: 'string', minLength: 1 },
             target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
             operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅控制或查询时提供。' },

@@ -74,10 +74,14 @@ class WorkOperation(BaseModel):
     kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous']
     fragment: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
     target: str = Field(default='', max_length=4096)
+    title: str | None = Field(default=None, max_length=200)
+    pinned: bool | None = Field(default=None, strict=True)
     operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'] | None = None
 
     @model_validator(mode='after')
     def validate_kind(self):
+        if (self.title or self.pinned is not None) and self.kind not in {'new_task', 'reference', 'fork'}:
+            raise ValueError('只有新建任务可指定名称和固定展示')
         query = self.operation in ('inspect', 'summarize')
         if ((self.kind == 'task_query') != query or
                 (self.kind == 'task_control') != (self.operation is not None and not query)):
@@ -93,6 +97,8 @@ class WorkRoute(BaseModel):
     action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch', 'reference', 'fork']
     operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
     target: str = Field(default='', max_length=4096)
+    title: str | None = Field(default=None, max_length=200)
+    pinned: bool | None = Field(default=None, strict=True)
     materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -107,6 +113,8 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if (self.title or self.pinned is not None) and self.action not in {'current', 'project', 'reference', 'fork'}:
+            raise ValueError('只有新建任务可指定名称和固定展示')
         if (self.action == 'batch') != (self.operations is not None):
             raise ValueError('复合委托必须包含有序操作')
         if self.operations and (self.target or self.progress is not None):

@@ -2636,7 +2636,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if connection is None:
                 with runtime_service.runtime.store.session() as db:
                     return work_sessions(db)
-            rows = connection.execute("""SELECT t.id,t.status,t.mode,t.updated_at,t.created_at,t.project_digest AS project_id,
+            rows = connection.execute("""SELECT t.id,t.status,t.mode,t.work_display,t.updated_at,t.created_at,t.project_digest AS project_id,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
@@ -2651,11 +2651,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return [dict(row, space='work', session_role='task', conversation_space='work',
                              runtime_task_id=row['id'], parent_session_id=('project:' + row['project_id'] if row['project_id'] else 'work_progress'),
                              memory_scope=('project:' + row['project_id'] if row['project_id'] else f"task:{row['id']}"),
-                             project_label=Path(row['directory']).name if row['directory'] else row['work_progress_project']) for row in rows]
+                             project_label=Path(row['directory']).name if row['directory'] else row['work_progress_project'],
+                             **runtime_service.runtime.work_display(row['work_display'], row['status'])) for row in rows]
 
         @app.get('/runtime/work-progress')
-        def work_progress():
-            items = work_sessions()
+        def work_progress(collapsed: bool | None = None):
+            items = [item for item in work_sessions() if collapsed is None or item['collapsed'] == collapsed]
+            items.sort(key=lambda item: (not item['pinned'], item['id']))
             projects = {}
             for item in items:
                 directory = item.pop('directory')
@@ -3198,6 +3200,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def archive_runtime_session(session_id: Annotated[int, Field(gt=0, le=2**63 - 1)], archived: bool):
             runtime_service.archive_interactive(session_id, archived)
             return {'archived': archived}
+
+        @app.put('/runtime/tasks/{task_id}/display')
+        async def set_work_display(task_id: Annotated[int, Field(gt=0, le=2**63 - 1)],
+                                   policy: Literal['auto', 'expanded', 'pinned']):
+            return runtime_service.runtime.set_work_display(task_id, policy)
 
         @app.put('/runtime/tasks/{task_id}/session-name')
         async def rename_runtime_session(task_id: Annotated[int, Field(gt=0, le=2**63 - 1)],
@@ -3852,6 +3859,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
             input_ref = {}
             def bind_input(db, task_id, session_id, input_id):
+                if selected is None or action in {'reference', 'fork'}:
+                    runtime_service.runtime.set_work_display(task_id, 'pinned' if route.get('pinned') else 'auto', db=db)
                 proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
                 input_ref['id'] = input_id
 
@@ -3885,8 +3894,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'source_session_id': handle.source_session_id}
 
             directory = str(root)
+            title = (route.get('title') or '').strip()
+            try:
+                name = normalize_session_name(title) if title and title in prompt else None
+            except ValueError:
+                name = None
             request = RuntimeTaskRequest(
-                request_id=request_id, prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
+                request_id=request_id, prompt=prompt, goal=prompt, session_name=name, mode='interactive', project_path=directory,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source, entry=entry)

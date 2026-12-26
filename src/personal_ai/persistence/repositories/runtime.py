@@ -385,6 +385,10 @@ class RuntimeStore:
             columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tasks)')}
             if 'session_deleted_at' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_deleted_at TEXT')
+            if 'work_display' not in columns:
+                # 旧工作保持原来的展示方式；新委托在受理事务内明确选择展示策略。
+                db.execute("""ALTER TABLE runtime_tasks ADD COLUMN work_display TEXT NOT NULL DEFAULT 'expanded'
+                    CHECK(work_display IN ('expanded','auto','pinned'))""")
             if 'session_archived' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_archived INTEGER NOT NULL DEFAULT 0')
             db.execute('CREATE TABLE IF NOT EXISTS runtime_retired_ids (kind TEXT PRIMARY KEY, id INTEGER NOT NULL)')
@@ -4308,6 +4312,23 @@ class RuntimeStore:
                               (task_id,)).fetchone()):
             raise StateConflict('请先结束当前任务，并取消仍在生效的定时跟进')
 
+    @staticmethod
+    def work_display(policy, status):
+        return {'work_display': policy, 'pinned': policy == 'pinned',
+                'collapsed': policy == 'auto' and status in {'completed', 'succeeded'}}
+
+    def set_work_display(self, task_id, policy, *, db=None):
+        """展示偏好属于 Task，不切换 Worker，不改执行版本、归档和审批。"""
+        if policy not in {'auto', 'expanded', 'pinned'}:
+            raise StateConflict('未知的工作展示方式。')
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            row = connection.execute("""UPDATE runtime_tasks SET work_display=? WHERE id=?
+                AND mode='interactive' AND session_deleted_at IS NULL AND session_archived=0
+                RETURNING status""", (policy, task_id)).fetchone()
+            if row is None:
+                raise StateConflict('工作不可用或已归档。')
+            return self.work_display(policy, row['status'])
+
     def archive_interactive(self, task_id, session_id, archived):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -4365,7 +4386,7 @@ class RuntimeStore:
         worktree_filter = json.dumps(worktree_digests) if worktree_digests else None
         with self.store.session() as db:
             rows = db.execute('''
-                SELECT s.id AS session_id, t.id AS task_id, t.status,
+                SELECT s.id AS session_id, t.id AS task_id, t.status, t.work_display,
                        coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
                        p.directory AS directory, t.updated_at,
                        EXISTS (SELECT 1 FROM runtime_events e
@@ -4383,7 +4404,8 @@ class RuntimeStore:
                 ORDER BY t.updated_at DESC, t.id DESC LIMIT ?
             ''', (archived, project_filter, worktree_filter, project_filter, worktree_filter,
                   name, name, title_contains, title_contains, branch_digest, branch_digest, -1 if picker else 20))
-            results = [dict(row) | {'chat_detached': bool(row['chat_detached'])} for row in rows]
+            results = [dict(row, chat_detached=bool(row['chat_detached'])) |
+                       self.work_display(row['work_display'], row['status']) for row in rows]
             if not picker:
                 for item in results:
                     del item['directory'], item['updated_at']
