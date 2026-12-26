@@ -1375,8 +1375,10 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
                 return self.reply(json.dumps(result).encode(), status=200 if result else 404)
-            if not lock.acquire(blocking=False):
-                return self.reply(b'{}', status=409)
+            writing = data is not None
+            if writing and not lock.acquire(blocking=False):
+                payload = error_payload('session_busy', '已有桌面操作正在处理，请稍后重试', retryable=True, state='known')
+                return self.reply(json.dumps(payload, ensure_ascii=False).encode(), status=409)
             try:
                 if data is not None:
                     if self.path.startswith('/runtime/work-progress/'):
@@ -1385,7 +1387,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             result = {'task_id': result['task_id']}
                         return self.reply(json.dumps(result).encode())
                     active = owner()
-                    last = call('/main-conversation?limit=1')['messages']
+                    suffix = f'&session_id={active}' if active else ''
+                    last = call('/main-conversation?limit=1' + suffix)['messages']
                     expected_session = f"{active}:{last[-1]['id'] if last else 0}"
                     if self.headers.get('X-Session') != expected_session:
                         payload = error_payload(
@@ -1425,14 +1428,19 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 request_id = self.headers.get('X-Request-ID')
                 if request is not None and request_id and 'request_id' not in request:
                     request['request_id'] = request_id
-                result = call('/main-conversation', 'POST', request) if request else call('/main-conversation')
+                if request:
+                    result = call('/main-conversation', 'POST', request)
+                else:
+                    # Pin each poll to one owner, after any requested switch.
+                    active = owner()
+                    result = call(f'/main-conversation?session_id={active}' if active else '/main-conversation')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
                 rows = call('/runtime/sessions?picker=true&include_main_conversation=true')
                 sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
                             for row in rows if str(row['session_id']).startswith('main-conversation:')]
-                payload = dict(messages=messages, reply=result.get('message_id'), owner=owner(),
+                payload = dict(messages=messages, reply=result.get('message_id'), owner=active,
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
                                model=result.get('model_alias') or (result.get('session_model') or {}).get('model'),
                                trace_id=result.get('trace_id'),
@@ -1444,7 +1452,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             except (OSError, KeyError, TypeError, ValueError):
                 return self.reply(json.dumps(error_payload('upstream_unavailable', '暂时无法读取本机服务结果', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
             finally:
-                lock.release()
+                if writing:
+                    lock.release()
             self.reply(json.dumps(payload).encode())
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Preview)
