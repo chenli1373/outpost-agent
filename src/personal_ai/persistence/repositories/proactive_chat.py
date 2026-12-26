@@ -1372,7 +1372,7 @@ class ProactiveChatRecords(WorkContext):
                 JOIN runtime_attempts a ON a.id=s.attempt_id
                 JOIN runtime_tasks t ON t.id=l.task AND t.status=s.status AND t.session_deleted_at IS NULL
                 WHERE r.source='reply' AND r.role='assistant'
-                    AND t.status IN ('completed','failed','cancelled','interrupted','context_limit')""")]
+                    AND t.status IN ('completed','failed','cancelled','interrupted','context_limit','blocked','awaiting_user')""")]
 
     def work_receipt_messages(self, task_id, *, input_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -1391,11 +1391,17 @@ class ProactiveChatRecords(WorkContext):
                 args = (task_id, input_id, input_id)
             return [row['receipt'] for row in db.execute(query, args)]
 
-    def deliver_work_result(self, db, task_id, input_id, text, notice):
+    def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False):
         """原位更新每个派发槽位，同一输入在每个原会话只追加一次状态通知。"""
         owners = set()
         for receipt in self.work_receipt_messages(task_id, input_id=input_id, db=db):
-            if self.record_work_receipt(receipt, text, db=db, task_id=task_id, input_id=input_id):
+            if provisional:
+                # 等待审批或补授权时保留输入绑定；重启重放相同状态不重复通知。
+                changed = db.execute("""UPDATE main_conversation_messages SET content=?
+                    WHERE id=? AND source='reply' AND content<>?""", (text, receipt, text)).rowcount
+            else:
+                changed = self.record_work_receipt(receipt, text, db=db, task_id=task_id, input_id=input_id)
+            if changed:
                 owner = db.execute("""SELECT s.id FROM main_conversation_messages m
                     JOIN main_conversation_sessions s ON s.id=m.session_id
                     WHERE m.id=? AND s.archived=0""", (receipt,)).fetchone()

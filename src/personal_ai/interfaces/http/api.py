@@ -2003,6 +2003,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'cancelled': ('⏹️', '已取消'),
                         'interrupted': ('⏸️', '已中断'),
                         'context_limit': ('⚠️', '已暂停'),
+                        'blocked': ('⚠️', '受阻'),
+                        'awaiting_user': ('⏳', '等待处理'),
                     }
                     icon, label = labels.get(status, ('ℹ️', '已结束'))
                     goal = ' '.join(str(snapshot.get('goal') or '').split())
@@ -2035,13 +2037,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                     if status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
+                        reason = {
+                            'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
+                            'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+                            'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
+                        }.get(reason, reason)
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
                     return '\n'.join(lines), f'任务 #{snapshot["task_id"]} {label}，原回执已更新。'
 
                 def deliver_work_receipt(event):
-                    if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit'}:
+                    if proactive is None or event.get('status') not in {'completed', 'failed', 'cancelled', 'interrupted', 'context_limit', 'blocked', 'awaiting_user'}:
                         return
                     task_id = event.get('task_id')
                     if not task_id:
@@ -2057,7 +2064,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             if snapshot is None:
                                 return
                             text, notice = format_work_receipt(snapshot, event)
-                            proactive.deliver_work_result(db, task_id, input_id, text, notice)
+                            proactive.deliver_work_result(db, task_id, input_id, text, notice,
+                                provisional=event['status'] in {'blocked', 'awaiting_user'})
                     except Exception:
                         logger.exception('failed to deliver Runtime result to main conversation', extra={'task_id': task_id})
 
