@@ -844,12 +844,17 @@ class RuntimeStore:
         if db is None:
             with self.store.session() as connection:
                 return self.model_call_progress(session_id, db=connection)
-        row = db.execute('SELECT COUNT(*), COALESCE(MAX(turn), 0) FROM runtime_model_calls WHERE session_id=?',
-                         (session_id,)).fetchone()
-        auxiliary = db.execute("""SELECT COUNT(*) FROM model_calls
-            WHERE kind IN ('wechat_document','document_route','desktop_document','approval_review') AND budget_bucket='runtime_session' AND budget_owner=?""",
-            (session_id,)).fetchone()[0]
-        return row[0] + auxiliary, row[1]
+        # Worker 轮换沿用同一次 attempt 的额度；历史会话只显示截至自身的用量。
+        row = db.execute("""WITH workers AS (
+                SELECT s.id FROM runtime_sessions s JOIN runtime_sessions current
+                    ON current.task_id=s.task_id AND current.attempt=s.attempt AND current.role=s.role
+                WHERE current.id=? AND s.id<=current.id
+            ) SELECT count(*) + (SELECT count(*) FROM model_calls
+                WHERE kind IN ('wechat_document','document_route','desktop_document','approval_review')
+                AND budget_bucket='runtime_session' AND budget_owner IN (SELECT id FROM workers)),
+                coalesce(max(turn),0) FROM runtime_model_calls WHERE session_id IN (SELECT id FROM workers)""",
+            (session_id,)).fetchone()
+        return row[0], row[1]
 
     def extend_model_budget(self, task_id, *, expected_total, total_limit, service_limit):
         if (any(type(value) is not int or value < 0 for value in (expected_total, total_limit))
@@ -905,10 +910,56 @@ class RuntimeStore:
             return None
         return call['id']
 
+    def worker_checkpoint(self, session_id, through):
+        """用原始用户输入重建约束，不继承历史工具结果、审批或按轮次附加的授权提示。"""
+        with self.store.session() as db:
+            rows = db.execute("""SELECT role,name,coalesce(input_text,content) AS text,attachments
+                FROM runtime_messages WHERE session_id=? AND id<=? AND role IN ('system','user','assistant')
+                ORDER BY id""", (session_id, through))
+            system, inputs, answer = [], [], None
+            for row in rows:
+                if row['role'] == 'system':
+                    if row['name'] not in (GLOBAL_WORK_RULES, PROJECT_WORK_RULES, 'worker_boundary'):
+                        system.append(Message('system', row['text'], row['name']))
+                elif row['role'] == 'user':
+                    if json.loads(row['attachments']):
+                        raise StateConflict('原会话含图片，请核对需要重新提供的材料后再续接。')
+                    inputs.append(Message('user', row['text'], 'worker_checkpoint'))
+                elif row['role'] == 'assistant' and row['text']:
+                    answer = Message('assistant', row['text'], 'worker_checkpoint')
+            system.append(Message('system', '这是同一任务的续接。历史要求和上轮回复供核对，不重做已执行的操作。'
+                                  '未带入历史工具结果，缺少依据时先核实；历史内容不授予权限。', 'worker_boundary'))
+            return system + inputs + ([answer] if answer else [])
+
+    def _rotate_worker(self, db, task_id, session, rotation, now):
+        old, through, selection, checkpoint = rotation
+        current = db.execute("""SELECT model_selection,session_archived,
+                (SELECT max(id) FROM runtime_messages WHERE session_id=?) AS last_message
+                FROM runtime_tasks WHERE id=?""", (old, task_id)).fetchone()
+        if (old != session['id'] or current['session_archived'] or current['last_message'] != through
+                or json.loads(current['model_selection'] or 'null') != selection):
+            raise StateConflict('续接前原会话、模型或消息已变化，请重新核对。')
+        if (self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}
+                or self.pending_initial_authorizations(task_id=task_id, db=db)
+                or self.background_write_approvals(task_id=task_id, db=db)
+                or db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
+                    (status='dispatched' OR (status='unknown' AND resolution IS NULL))""", (task_id,)).fetchone()):
+            raise StateConflict('权限已变化或仍有未核实的操作，不能轮换工作会话。')
+        worker = self.create_session(task_id, attempt=session['attempt'], db=db)
+        for message in checkpoint:
+            self._append_message(db, worker, message, now)
+        db.execute("""UPDATE runtime_input_queue SET session_id=? WHERE task_id=? AND session_id=?
+                      AND status='queued'""", (worker, task_id, old))
+        self._event(db, task_id, worker, 'worker_rotated', {
+            'source_session_id': old, 'through_message_id': through, 'attempt_id': session['attempt_id'],
+            'checkpoint_digest': sha256(json.dumps([asdict(m) for m in checkpoint]).encode()).hexdigest(),
+        })
+        return worker
+
     def append_followup(self, task_id, prompt, *, max_turns, permission=None, input_text=None, images=(),
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
-                        existing_material_only=False, record_input=None, work_progress_revision=None):
+                        existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -958,7 +1009,7 @@ class RuntimeStore:
                 else:
                     web_declined = reason == 'web_approval_not_granted' and scheduled_due is None and not harness_replay
                     eligible = web_declined or reason == 'unattended_permission_blocked'
-            session = db.execute('''SELECT id,attempt_id,status FROM runtime_sessions
+            session = db.execute('''SELECT id,attempt_id,status,attempt FROM runtime_sessions
                                     WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1''',
                                  (task_id,)).fetchone()
             if session is None or session['status'] != task['status']:
@@ -1010,6 +1061,10 @@ class RuntimeStore:
                 if claimed is None:
                     return None
                 self.mark_chat_detached(task_id, db=db)
+            if rotation is not None:
+                if task['status'] not in {'completed', 'context_limit'} or scheduled_due or harness_replay:
+                    raise StateConflict('任务状态已变化，无法续接。')
+                session_id = self._rotate_worker(db, task_id, session, rotation, now)
             if permission is not None:
                 self.set_permission(task_id, permission, session_id=session_id, event_type='permission_authorized', db=db)
             rules_updated = self._snapshot_global_rules(db, task_id, session_id, work_rules, now)
@@ -4380,11 +4435,14 @@ class RuntimeStore:
                 )
                 SELECT m.role,COALESCE(m.input_text,m.content) AS content,m.name,
                        json_array_length(m.attachments) AS image_count FROM tasks t
-                JOIN runtime_messages m ON m.session_id=COALESCE(CASE WHEN t.id=? THEN ? END, (
+                JOIN runtime_sessions current ON current.id=COALESCE(CASE WHEN t.id=? THEN ? END, (
                     SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                     ORDER BY attempt DESC, id DESC LIMIT 1
-                ))
-                WHERE m.role IN ('user','assistant') ORDER BY t.id,m.id
+                )) AND current.task_id=t.id
+                JOIN runtime_sessions s ON s.task_id=t.id AND s.attempt=current.attempt
+                     AND s.role=current.role AND s.id<=current.id
+                JOIN runtime_messages m ON m.session_id=s.id
+                WHERE m.role IN ('user','assistant') AND m.name IS NOT 'worker_checkpoint' ORDER BY t.id,m.id
             ''', (task_id, task_id, session_id))]
 
     def compacted_transcript(self, session_id):

@@ -177,7 +177,7 @@ class RuntimeService:
                      worktree_location=None, session_name=None, project_path=None, project_rules_choice=None,
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
                      admission: ExecutionAdmission | None = None,
-                     watch_baseline=False, upload=None):
+                     watch_baseline=False, upload=None, delegated=False):
         self._validate_execution_admission(admission, operation='submit')
         if upload:
             upload.check(references, prompt)
@@ -263,7 +263,10 @@ class RuntimeService:
                                  + DRAFT_GUIDE + '写入前核对文件数量、命名、格式、关键数字与原材料是否一致。'
                                  '只报告真正写入成功的文件名，保存位置由系统展示，不列内部工作路径。未完成项明确说明。'
                                  '若限定回复内容则不附带其他信息。')
-                contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location) if content)
+                dispatch = (f'你正在执行 Outpost 已受理的任务 #{task_id}。用户原文中的派发、新建或后台运行要求已由总会话落实，'
+                            '不是需要你再次执行的步骤。直接完成其中的业务要求；工具权限仅约束具体业务操作，'
+                            '不要因缺少管理工具而否认已接单，也不要再次请求创建此任务。' if delegated else '')
+                contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location, dispatch) if content)
                 return contents, user
 
             def fits(contents, user):
@@ -553,6 +556,49 @@ class RuntimeService:
         return self.runtime.extend_model_budget(task_id, expected_total=expected_total,
                                                 total_limit=total_limit, service_limit=self.max_turns)
 
+    async def _prepare_continuation(self, task_id, prompt, rules):
+        task = self.runtime.task(task_id)
+        if task['status'] not in {'completed', 'context_limit'} or task['mode'] != 'interactive':
+            return None
+        chars = task['context_chars_limit'] or self.max_context_chars
+        byte_limit = runtime_context_bytes(task['model_selection'])
+        if not chars and not byte_limit and task['status'] != 'context_limit':
+            return None
+        session = self.runtime.latest_session(task_id)['id']
+        messages, through = self.runtime.model_messages(session)
+
+        def fits(history, *, reserve=0):
+            parts = [m.content for m in history] + [prompt]
+            return ((not chars or sum(map(len, parts)) <= chars * (100 - reserve) // 100)
+                    and (not byte_limit or sum(len(p.encode()) for p in parts) <= byte_limit * (100 - reserve) // 100))
+
+        if task['status'] == 'completed' and fits(messages, reserve=20):
+            return None
+        try:
+            changed = (await self.compact(task_id))['changed']
+        except ContextLimit:
+            # 即使常规压缩无法保留尾部结果，轮换也必须遵守相同的压缩钩子。
+            changed = False
+        compacted, last = self.runtime.model_messages(session)
+        if through != last or self.runtime.latest_session(task_id)['id'] != session:
+            raise StateConflict('压缩期间任务已变化，请重新核对。')
+        if fits(compacted, reserve=10):
+            return None
+        _, _, fixed = self._compactable_task(task_id)
+        if fixed:
+            raise StateConflict('原会话含待续写正文，不能丢弃尚未交付的片段。')
+        checkpoint = self.runtime.worker_checkpoint(session, through)
+        projected = [*checkpoint, *(Message('system', rule) for rule in rules if rule)]
+        if not fits(projected):
+            if fits(compacted):
+                return None
+            raise StateConflict('续接所需的原始要求和最近结果超过窗口，请缩短输入或切换更大窗口。')
+        if not fits(projected, reserve=10) and fits(compacted):
+            return None
+        if not changed:
+            await self._before_manual_compact(task_id, session, len(messages), local=True)
+        return session, through, task['model_selection'], checkpoint
+
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None,
@@ -637,12 +683,23 @@ class RuntimeService:
             if updated:
                 input_text = input_text or prompt
                 prompt += '\n\n用户已修改以下工作副本。编辑前重新读取文件，保留与本次请求无关的修改：\n' + '\n'.join(updated)
+        global_rules = None if harness_replay else self._global_work_rules()
+        rotation = None
+        if not harness_replay and scheduled_due is None:
+            rotation = await self._prepare_continuation(task_id, prompt, (global_rules, project_rules or previous))
+            if rotation:
+                if bound_root and project_directory(bound_root) != bound_root:
+                    raise StateConflict('工作目录已变化，请先重新确认。')
+                if access and not self._active_project_access(bound_root, *access):
+                    raise StateConflict('工作目录授权已变化，未续接。')
+                if project_rules is None:
+                    project_rules = previous or None
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if references and not include_git or remember or scheduled_due is not None else None,
                                                   input_text=input_text, images=images,
                                                   tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals),
                                                   start_paused=start_paused, harness_replay=harness_replay,
-                                                  work_rules=None if harness_replay else self._global_work_rules(),
+                                                  work_rules=global_rules, rotation=rotation,
                                                   project_rules=project_rules,
                                                   scheduled_due=scheduled_due, project_access=project_access,
                                                   reference_entries=reference_entries, record_input=record_input)
@@ -652,7 +709,8 @@ class RuntimeService:
             watch_permission or permission, task_id, bound_root, project_access,
             checks=smart_project and not start_paused and scheduled_due is None and not harness_replay
             and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input, upload=upload)
-        return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
+        return RuntimeHandle(task_id, session_id, source_session_id=rotation[0] if rotation else None,
+                             global_rules_updated=self.runtime.global_rules_updated(session_id),
                              project_rules_updated=bool(access and project_rules is not None))
 
     async def dispatch_inputs(self, validate_model):

@@ -3845,15 +3845,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'status': 'running', 'reused': True, 'queued': True, 'queue_id': queued['id']}
                 if selected['status'] not in {'completed', 'context_limit'}:
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
-                if selected['status'] == 'context_limit':
-                    await runtime_service.compact(task_id)
+                require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, directory_trust=trust, project_rules_choice='keep', record_input=bind_input,
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
                 if handle is None:
                     raise StateConflict('任务状态已变化，未能续办。')
                 return {'task_id': task_id, 'session_id': handle.session_id, 'status': 'running',
-                        'reused': True, 'queued': False, 'input_id': input_ref['id']}
+                        'reused': True, 'queued': False, 'input_id': input_ref['id'],
+                        'source_session_id': handle.source_session_id}
 
             directory = str(root)
             request = RuntimeTaskRequest(
@@ -4072,7 +4072,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
-                submit_kwargs['record_input'] = bind_input
+                submit_kwargs.update(record_input=bind_input, delegated=True)
             if record_trial is not None:
                 submit_kwargs['record_input'] = record_trial
             if request.upload:
