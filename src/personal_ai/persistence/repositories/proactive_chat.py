@@ -1343,6 +1343,21 @@ class ProactiveChatRecords(WorkContext):
         if queue_id is not None:
             db.execute('INSERT INTO work_receipt_queue(receipt,queue_id) VALUES (?,?)', (message_id, queue_id))
 
+    def pending_work_results(self):
+        """只枚举已结束但未写回的确切输入，恢复时不提交任务或发送渠道通知。"""
+        with self.store.session() as db:
+            return [dict(row) for row in db.execute("""SELECT DISTINCT l.task AS task_id, m.session_id,
+                    m.id AS input_id, t.status, a.reason
+                FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
+                LEFT JOIN work_receipt_queue rq ON rq.receipt=l.receipt
+                LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id AND q.task_id=l.task
+                JOIN runtime_messages m ON m.id=coalesce(l.input_id,q.runtime_message_id) AND m.role='user'
+                JOIN runtime_sessions s ON s.id=m.session_id AND s.task_id=l.task AND s.role='executor'
+                JOIN runtime_attempts a ON a.id=s.attempt_id
+                JOIN runtime_tasks t ON t.id=l.task AND t.status=s.status AND t.session_deleted_at IS NULL
+                WHERE r.source='reply' AND r.role='assistant'
+                    AND t.status IN ('completed','failed','cancelled','interrupted','context_limit')""")]
+
     def work_receipt_messages(self, task_id, *, input_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
             if input_id is None:

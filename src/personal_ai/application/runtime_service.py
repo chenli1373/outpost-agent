@@ -1049,6 +1049,7 @@ class RuntimeService:
 
     async def _run(self, task_id, session_id, *, overwrite=None, upload=None):
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
+        input_detail = self.runtime.latest_input_detail(session_id)
         resume_event = self._resume_events[task_id]
         turn_slot_held = False
 
@@ -1152,7 +1153,6 @@ class RuntimeService:
 
         try:
             await resume_event.wait()
-            input_detail = self.runtime.latest_input_detail(session_id)
             existing_material_only = input_detail.get('existing_material_only', False)
             gateway = self.gateway_factory() if self.gateway_factory and not existing_material_only else None
             permission = self._permissions.get(task_id)
@@ -1294,7 +1294,7 @@ class RuntimeService:
                 self.runtime.finish(task_id, session_id, status, reason=cancel_reason)
             self._update_execution_step(task_id, session_id, 'failed', failure=cancel_reason)
             await emit_observation(
-                self.hooks, self.runtime, task_id, session_id, 'task_finished',
+                self.hooks, self.runtime, task_id, session_id, 'task_finished', input_id=input_detail.get('input_id'),
                 status=status, reason={'awaiting_user': 'tool_result_missing', 'completed': 'model_stop'}.get(status, cancel_reason),
             )
             raise
@@ -1307,7 +1307,7 @@ class RuntimeService:
                 reason = getattr(error, 'reason', type(error).__name__)
             self._update_execution_step(task_id, session_id, 'failed', failure=reason)
             self._record_failure_observation(task_id, session_id, reason)
-            await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
+            await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished', input_id=input_detail.get('input_id'),
                                   status='failed', reason=reason)
             raise
         else:
@@ -1321,7 +1321,7 @@ class RuntimeService:
                 bound = self.runtime.project_directory(task_id)
                 if bound or self.inbox_archive is not None:
                     self._archive_project_artifacts(task_id, bound)
-            await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
+            await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished', input_id=input_detail.get('input_id'),
                                   status=result.status, reason=result.reason)
             return result
         finally:
@@ -1879,6 +1879,7 @@ class RuntimeService:
                         and self.runtime.task(task_id)['status'] in ('running', 'paused')):
                     self.runtime.finish(task_id, session_id, status, reason=reason)
                     await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
+                                          input_id=self.runtime.latest_input_detail(session_id).get('input_id'),
                                           status=status, reason=reason)
 
         return stop()

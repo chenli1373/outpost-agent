@@ -2008,7 +2008,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     goal = ' '.join(str(snapshot.get('goal') or '').split())
                     if len(goal) > 72:
                         goal = goal[:69].rstrip() + '…'
-                    title = f'{icon} {label}' + (f'：{goal}' if goal else '')
+                    title = f"{icon} 任务 #{snapshot['task_id']} {label}" + (f'：{goal}' if goal else '')
                     lines = [title]
 
                     result = snapshot.get('result') or {}
@@ -2047,14 +2047,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if not task_id:
                         return
                     try:
-                        snapshot = runtime_store.completion_snapshot(task_id)
-                        # 一个 Runtime 任务可以连续接收来自不同总会话的请求；只把本轮
-                        # 结果写回与本轮 Runtime 输入绑定的主会话消息，避免串回旧来源。
-                        input_id = snapshot.get('input_id')
+                        input_id = event.get('input_id')
+                        if not input_id or not event.get('session_id'):
+                            return
                         message_ids = proactive.work_receipt_messages(task_id, input_id=input_id)
-                        if not message_ids and input_id is None:
-                            message_ids = proactive.work_receipt_messages(task_id)
                         if not message_ids:
+                            return
+                        snapshot = runtime_store.completion_snapshot(task_id, session_id=event['session_id'],
+                                                                    input_id=input_id, status=event['status'])
+                        if snapshot is None:
                             return
                         text = format_work_receipt(snapshot, event)
                         for message_id in message_ids:
@@ -2064,7 +2065,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 def remind_runtime_outcome(event):
                     deliver_work_receipt(event)
-                    if not desktop_notifications.available:
+                    if not desktop_notifications or not desktop_notifications.available:
                         return
                     task = runtime_store.task(event['task_id'])
                     pending = {'awaiting_user': runtime_store.background_confirmations,
@@ -2214,7 +2215,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     work_rules_root=work_rules_root,
                     project_archive_root=project_archive_root, inbox_archive=material_inbox,
                     require_execution_admission=True,
-                    hooks=RuntimeHooks({'task_finished': remind_runtime_outcome}) if desktop_notifications else None,
+                    hooks=RuntimeHooks({'task_finished': remind_runtime_outcome}),
                     **tool_config,
                 )
                 from ...application.approval_review import ApprovalReviewer
@@ -2236,6 +2237,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             evaluations.recover()
             if isinstance(runtime_service, RuntimeService):
                 await lifecycle().startup(discovery)
+            if managed_runtime:
+                for pending_result in proactive.pending_work_results():
+                    deliver_work_receipt(pending_result)
             wechat_jobs = []
             if managed_runtime or wechat_client is not None and isinstance(runtime_service, RuntimeService):
                 clawbot = ClawBot(state / 'wechat' / 'account.json', client=wechat_client, inbox=material_inbox,

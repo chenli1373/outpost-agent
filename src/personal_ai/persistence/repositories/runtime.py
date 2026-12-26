@@ -1476,7 +1476,8 @@ class RuntimeStore:
         if reference_entries:
             names = [Path(path).name for path, _ in reference_entries]
             db.execute('INSERT INTO runtime_input_materials VALUES (?,?)', (message_id, json.dumps(names, ensure_ascii=False)))
-        detail = {'chars': len(prompt)}
+        detail = {'chars': len(prompt), 'input_id': message_id,
+                  'through_artifact': db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]}
         if followup:
             detail['followup'] = True
         if rules_updated:
@@ -2608,36 +2609,31 @@ class RuntimeStore:
                              (session_id,)).fetchone()
         return row['id'] if row else None
 
-    def completion_snapshot(self, task_id):
-        """Return the persisted user-facing result and delivery locations for a task."""
+    def completion_snapshot(self, task_id, *, session_id, input_id, status):
+        """回执只接受当前 Worker 本轮输入产生的结果，不借用上轮产物。"""
         with self.store.session() as db:
+            db.execute('BEGIN')
+            worker = self._current_executor(db, task_id, session_id)
+            if not worker or worker['task_status'] != status or worker['status'] != status or not input_id:
+                return None
+            event = db.execute("""SELECT detail FROM runtime_events WHERE task_id=? AND session_id=?
+                                AND type='user_message' ORDER BY id DESC LIMIT 1""", (task_id, session_id)).fetchone()
+            detail = json.loads(event['detail']) if event else {}
+            if detail.get('input_id') != input_id or 'through_artifact' not in detail:
+                return None
             task = db.execute('SELECT id,goal,status,updated_at FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
-            if task is None:
-                raise KeyError(task_id)
+            boundary = detail['through_artifact']
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
-                    m.content AS text
-                FROM runtime_artifacts a
-                LEFT JOIN runtime_messages m ON m.id=CAST(substr(a.content_ref,19) AS INTEGER)
-                WHERE a.task_id=? AND a.kind='runtime_response'
-                ORDER BY a.id DESC LIMIT 1""", (task_id,)).fetchone()
+                    m.content AS text FROM runtime_artifacts a JOIN runtime_messages m
+                    ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
+                WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_response' AND a.id>?
+                    AND m.role='assistant' AND m.id>? AND a.status='ready'
+                ORDER BY a.id DESC LIMIT 1""", (task_id, session_id, boundary, input_id)).fetchone()
             files = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.status,a.content_ref,
-                    f.path AS file_path
-                FROM runtime_artifacts a
+                    f.path AS file_path FROM runtime_artifacts a
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
-                WHERE a.task_id=? AND a.kind='runtime_file' ORDER BY a.id""", (task_id,)).fetchall()
-            input_id = None
-            if result is not None:
-                assistant_id = int(result['content_ref'][len('runtime-message://'):]) if str(result['content_ref']).startswith('runtime-message://') else None
-                if assistant_id is not None:
-                    input_row = db.execute("""SELECT id FROM runtime_messages
-                        WHERE session_id=(SELECT session_id FROM runtime_messages WHERE id=?)
-                          AND role='user' AND id<? ORDER BY id DESC LIMIT 1""", (assistant_id, assistant_id)).fetchone()
-                    input_id = input_row['id'] if input_row else None
-            if input_id is None:
-                input_row = db.execute("""SELECT m.id FROM runtime_messages m
-                    JOIN runtime_sessions s ON s.id=m.session_id
-                    WHERE s.task_id=? AND m.role='user' ORDER BY m.id DESC LIMIT 1""", (task_id,)).fetchone()
-                input_id = input_row['id'] if input_row else None
+                WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>?
+                    AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary)).fetchall()
             archived = {}
             for row in db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,)):
                 try:
