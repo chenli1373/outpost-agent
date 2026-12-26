@@ -6491,12 +6491,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     timeout=min(20, PI_CALL_TIMEOUT),
                 )
             except asyncio.TimeoutError as error:
-                raise HTTPException(504, '预测暂时超时') from error
+                logger.warning('conversation prediction timed out: model=%s space=%s session_id=%s',
+                               getattr(isolated, 'model', None), request.space, owner)
+                raise HTTPException(504, '预测模型响应超时') from error
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                # 预测失败不能影响正式发送；前端将静默清除建议。
-                raise HTTPException(503, '预测暂时不可用')
+            except WorkerError as error:
+                logger.warning('conversation prediction model call failed: reason=%s model=%s space=%s session_id=%s',
+                               error.reason, getattr(isolated, 'model', None), request.space, owner, exc_info=True)
+                status, detail = {
+                    'provider_authentication': (502, '预测模型凭据无效'),
+                    'provider_timeout': (504, '预测模型响应超时'),
+                    'provider_connection': (502, '预测模型连接失败'),
+                    'provider_http_429': (503, '预测模型被供应商限流'),
+                    'provider_quota_exhausted': (502, '预测模型额度不足'),
+                    'provider_overloaded': (503, '预测模型暂时过载'),
+                    'provider_http_503': (503, '预测模型暂时不可用'),
+                    'provider_context_limit': (422, '预测上下文超过模型限制'),
+                    'model_budget': (429, '预测模型请求额度已达到上限'),
+                    'pi_settings': (500, '预测运行环境配置无效'),
+                }.get(error.reason, (502, '预测模型调用失败'))
+                raise HTTPException(status, detail, headers={'X-Outpost-Error': f'prediction-{error.reason}'}) from error
+            except Exception as error:
+                # 预测是可选辅助能力。保留真实错误分类和日志，但不让它污染普通发送。
+                logger.exception('conversation prediction unexpected failure: model=%s space=%s session_id=%s',
+                                 getattr(isolated, 'model', None), request.space, owner)
+                raise HTTPException(502, '预测运行失败，请稍后重试',
+                                    headers={'X-Outpost-Error': 'prediction-unexpected'}) from error
         prediction = (result.text or '').strip().replace('\r', ' ').replace('\n', ' ')
         if prediction.startswith(request.draft):
             prediction = prediction[len(request.draft):].lstrip()

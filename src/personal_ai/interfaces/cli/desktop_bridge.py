@@ -705,14 +705,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             pass
 
         def reply(self, body, mime='application/json', status=200):
-            self.send_response(status)
-            self.send_header('Content-Type', mime + '; charset=utf-8')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob:; child-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', mime + '; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self' data: blob:; child-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # 客户端取消请求时，连接断开是正常的，不要污染启动终端。
+                return
 
         def send_artifact_file(self, path, *, name, download):
             try:
@@ -1405,7 +1409,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     active = owner()
                     last = call('/main-conversation?limit=1')['messages']
                     if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
-                        return self.reply(b'{}', status=409)
+                        return self.reply(json.dumps(error_payload(
+                            'session_stale', '会话已更新，当前消息尚未发送，请重新读取会话',
+                            retryable=False, state='known')).encode(), status=409)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':
