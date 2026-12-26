@@ -51,6 +51,7 @@ from ...application.task_decisions import TaskDecisions
 from ...application.project_memory import ProjectMemory
 from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
+from ...application.work_rules import project_work_prompt, revision
 from ...application.project_followup import ProjectFollowup
 from ...persistence.repositories import project_watch
 from ...persistence.repositories.project_watch import claim_notices
@@ -3865,6 +3866,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (OSError, StateConflict):
                 trust = None
             entry = 'wechat' if wechat_generation is not None else 'desktop'
+            # 任务已经由总会话明确下达；项目规则只做当前版本核对，不再生成二次确认卡片。
+            rules_revision = revision(root, project_work_prompt(root))
             if latest:
                 task_id = int(latest['task_id'])
                 task = runtime_service.runtime.task(task_id)
@@ -3876,7 +3879,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'reused': True, 'queued': True, 'queue_id': queued['id']}
                 if status not in {'paused', 'awaiting_user', 'cancelled'}:
                     handle = await runtime_service.followup(
-                        task_id, prompt, directory_trust=trust,
+                        task_id, prompt, directory_trust=trust, project_rules_choice='keep',
                         admission=ExecutionAdmission.system('followup', task_id=task_id))
                     if handle is not None:
                         return {'task_id': handle.task_id, 'session_id': handle.session_id, 'status': 'running',
@@ -3886,7 +3889,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'message': '当前目录最近的工作会话暂时不能继续执行，已保留原任务状态。'}
             request = RuntimeTaskRequest(
                 prompt=prompt, goal=prompt, mode='interactive', project_path=directory,
-                project_key=directory, directory_trust=trust, notify_completion=True)
+                project_key=directory, project_rules_choice=rules_revision,
+                directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), entry=entry)
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result.get('status', 'running'), 'reused': False, 'queued': False}
