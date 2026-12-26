@@ -6347,11 +6347,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 processor=choice and choice.get('processor'), source=source, source_auto=True,
                 wait_seconds=1200 if entry and entry.collector else 0, wechat_generation=generation,
                 creation_key=uuid4().hex, confirmed=True)
-            rhythm = {'once':'仅一次','daily':'每天','weekly':'每周','weekdays':'周一至周五','monthly':'每月'}[rule['schedule_mode']]
-            if rhythm == '每周':
-                rhythm += '、'.join('一二三四五六日'[i] for i in rule.get('schedule_weekdays') or [rule['schedule_weekday']])
-            if rhythm == '每月':
-                rhythm += str(rule['schedule_day']) + '日（无此日跳过）'
+            mode = request.schedule_mode
+            if mode == 'interval':
+                seconds = rule['repeat_seconds']
+                scale, unit = next((n, u) for n, u in ((3600, '小时'), (60, '分钟'), (1, '秒')) if seconds % n == 0)
+                rhythm = f'每隔 {seconds // scale} {unit}'
+            elif mode == 'weekly':
+                days = rule.get('schedule_weekdays') or [rule['schedule_weekday']]
+                rhythm = '每周' + '、'.join('一二三四五六日'[i] for i in days)
+            elif mode == 'monthly':
+                rhythm = f"每月{rule['schedule_day']}日（无此日跳过）"
+            else:
+                rhythm = {'once': '仅一次', 'daily': '每天', 'weekdays': '周一至周五'}.get(mode)
+                if not rhythm:
+                    raise StateConflict('无法显示计划周期，未创建定时任务。')
             note = '提醒' if kind == 'reminder' else '执行任务，每次最多调用模型 4 次'
             if network:
                 note += '，允许公开联网 8 次'
