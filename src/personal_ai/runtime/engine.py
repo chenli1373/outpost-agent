@@ -267,7 +267,7 @@ class AgentLoop:
                           'tool_policy_unavailable': 'blocked', 'tool_policy_timeout': 'blocked',
                           'tool_budget_exhausted': 'blocked', 'tool_batch_hook_blocked': 'blocked',
                           'permission_not_authorized': 'blocked', 'unattended_permission_blocked': 'blocked',
-                          'web_approval_not_granted': 'blocked',
+                          'web_approval_not_granted': 'blocked', 'file_delivery_missing': 'blocked',
                           'overwrite_requires_explicit_authorization': 'blocked'}.get(reason, 'failed')
                 self.runtime.finish(task_id, session_id, status, reason=reason)
                 return RunResult(status, turn.text, turn_number, reason)

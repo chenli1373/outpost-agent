@@ -103,7 +103,10 @@ class ModelTurnRunner:
                 turn = replace(turn, text=f'{notice}\n\n{text}')
         if finalize_reply and turn.stop_reason == 'stop' and turn.text:
             if not self.runtime.reconcile_interrupted_tools(task_id, session_id):
-                final_text = turn.text
+                if self.runtime.missing_file_delivery(task_id, session_id):
+                    turn = replace(turn, stop_reason='file_delivery_missing')
+                else:
+                    final_text = turn.text
         usage = {'tokens': turn.tokens, 'tokens_partial': turn.tokens_partial, 'token_usage': turn.token_usage}
         try:
             artifact = self.runtime.finish_model_call(

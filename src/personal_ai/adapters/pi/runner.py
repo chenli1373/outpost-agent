@@ -77,10 +77,16 @@ class WorkOperation(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
+    context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
+    requires_file: bool | None = Field(default=None, strict=True)
     operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'] | None = None
 
     @model_validator(mode='after')
     def validate_kind(self):
+        if self.context_quotes and self.kind not in {'new_task'}:
+            raise ValueError('只有新工作可摘录总会话中的对话材料')
+        if self.requires_file and self.kind not in {'new_task'}:
+            raise ValueError('仅新建工作可指定文件交付')
         if self.source_file is not None and self.kind not in {'reference', 'fork'}:
             raise ValueError('只有引用或派生可指定来源文件')
         if (self.title or self.pinned is not None) and self.kind not in {'new_task', 'reference', 'fork'}:
@@ -105,6 +111,8 @@ class WorkRoute(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
+    context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
+    requires_file: bool | None = Field(default=None, strict=True)
     materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -119,6 +127,10 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.context_quotes and self.action not in {'current', 'project'}:
+            raise ValueError('只有新工作可摘录总会话中的对话材料')
+        if self.requires_file and self.action not in {'current', 'project'}:
+            raise ValueError('仅新建工作可指定文件交付')
         if self.source_file is not None and self.action not in {'reference', 'fork'}:
             raise ValueError('只有引用或派生可指定来源文件')
         if (self.title or self.pinned is not None) and self.action not in {'current', 'project', 'reference', 'fork'}:

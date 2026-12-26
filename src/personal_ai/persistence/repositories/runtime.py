@@ -558,16 +558,31 @@ class RuntimeStore:
     @staticmethod
     def _source_file_snapshot(db, task_id, reply, name):
         """按回执对应的输入区间取已交付快照，不打开工作目录或同名文件。"""
-        boundary = db.execute("""SELECT json_extract(detail,'$.through_artifact') FROM runtime_events
-            WHERE task_id=? AND session_id=? AND type='user_message'
-            AND json_extract(detail,'$.input_id')<? ORDER BY id DESC LIMIT 1""",
-            (task_id, reply['session_id'], reply['message_id'])).fetchone()
-        if not boundary or boundary[0] is None:
+        session, result = reply['session_id'], reply['artifact_id']
+        # 以唯一的回复写入事件封闭区间，不能跨过上一轮结束事件查找输入。
+        ends = db.execute("""SELECT id FROM runtime_events WHERE task_id=? AND session_id=?
+            AND type='artifact_written' AND json_extract(detail,'$.artifact_id')=?""",
+            (task_id, session, result)).fetchall()
+        if len(ends) != 1:
             raise StateConflict('无法核对该版本的文件范围。')
+        stop = ends[0][0]
+        start = db.execute("""SELECT id,type,json_extract(detail,'$.input_id'),json_extract(detail,'$.through_artifact')
+            FROM runtime_events WHERE task_id=? AND session_id=? AND id<?
+            AND type IN ('user_message','session_finished') ORDER BY id DESC LIMIT 1""",
+            (task_id, session, stop)).fetchone()
+        if not start or start[1] != 'user_message':
+            raise StateConflict('无法核对该版本的文件范围。')
+        first, _, input_id, watermark = start
+        if (input_id is None) != (watermark is None) or (input_id is not None and input_id >= reply['message_id']):
+            raise StateConflict('无法核对该版本的文件范围。')
+        # 历史输入未记水位时，仅承认同一 Worker 在该区间明确记录的文件写入。
         rows = db.execute("""SELECT a.id,a.status,f.path,f.sha256 FROM runtime_artifacts a
             JOIN runtime_file_snapshots f ON f.artifact_id=a.id
-            WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>? AND a.id<?
-            ORDER BY a.id""", (task_id, reply['session_id'], boundary[0], reply['artifact_id']))
+            WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id<?
+            AND (a.id>? OR (? IS NULL AND a.id IN (
+                SELECT json_extract(detail,'$.artifact_id') FROM runtime_events
+                WHERE task_id=? AND session_id=? AND type='artifact_written' AND id>? AND id<?)))
+            ORDER BY a.id""", (task_id, session, result, watermark, watermark, task_id, session, first, stop))
         # 同一轮多次修改同一路径时，只能引用最后一次写入，不能退回中间稿。
         files = {r['path']: r for r in rows if not name or Path(r['path']).name == name}
         if not files:
@@ -620,7 +635,7 @@ class RuntimeStore:
                           input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
                           project_rules=None, project_progress=False, project_access=None, record_input=None,
-                          initial_turn_ceiling=None, work_source=None, **task_options):
+                          initial_turn_ceiling=None, work_source=None, requires_file=False, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -663,7 +678,7 @@ class RuntimeStore:
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, rules_updated=rules_updated,
-                              round_model_ceiling=initial_turn_ceiling)
+                              round_model_ceiling=initial_turn_ceiling, requires_file=requires_file)
             if skill_catalog:
                 project_key = task_options.get('project_key')
                 if project_key and len(skill_catalog) > 1:
@@ -1091,7 +1106,7 @@ class RuntimeStore:
             session_id = session['id']
             if not existing_material_only and scheduled_due is None and not harness_replay:
                 resume_stopped = task['status'] == 'cancelled' or (
-                    task['status'] == 'blocked' and reason == 'user_confirmed_failed')
+                    task['status'] == 'blocked' and reason in {'user_confirmed_failed', 'file_delivery_missing'})
                 if task['status'] == 'failed' and reason in CORRECTABLE_READ_ERRORS:
                     if self.pending_initial_authorizations(task_id=task_id, db=db):
                         raise StateConflict('有工具授权待确认，请先处理后再继续。')
@@ -1493,6 +1508,18 @@ class RuntimeStore:
             return latest is not None and json.loads(latest['detail'])['digest'] != digest
         return previous is not None or bool(content)
 
+    def missing_file_delivery(self, task_id, session_id):
+        """文件交付必须有本轮的就绪快照，文字回复或上轮文件不能代替。"""
+        with self.store.session() as db:
+            return bool(db.execute("""WITH latest AS (
+                SELECT detail FROM runtime_events WHERE task_id=? AND session_id=? AND type='user_message'
+                ORDER BY id DESC LIMIT 1)
+                SELECT 1 FROM latest WHERE json_extract(detail,'$.requires_file')=1 AND NOT EXISTS (
+                    SELECT 1 FROM runtime_artifacts a JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+                    WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.status='ready'
+                    AND a.id>json_extract(latest.detail,'$.through_artifact'))""",
+                (task_id, session_id, task_id, session_id)).fetchone())
+
     def latest_input_detail(self, session_id):
         with self.store.session() as db:
             row = db.execute("""SELECT detail FROM runtime_events WHERE session_id=? AND type='user_message'
@@ -1516,12 +1543,14 @@ class RuntimeStore:
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
-                     round_model_ceiling=None, existing_material_only=False):
+                     round_model_ceiling=None, existing_material_only=False, requires_file=False):
         if reference_entries:
             names = [Path(path).name for path, _ in reference_entries]
             db.execute('INSERT INTO runtime_input_materials VALUES (?,?)', (message_id, json.dumps(names, ensure_ascii=False)))
         detail = {'chars': len(prompt), 'input_id': message_id,
                   'through_artifact': db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]}
+        if requires_file:
+            detail['requires_file'] = True
         if followup:
             detail['followup'] = True
         if rules_updated:

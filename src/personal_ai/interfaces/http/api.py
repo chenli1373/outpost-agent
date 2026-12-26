@@ -2041,6 +2041,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'cancelled': '已按要求取消，未继续执行。',
                             'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
                             'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+                            'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
                             'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
                         }.get(reason, reason)
                         lines += ['', '需要注意：', f'- {reason}']
@@ -3935,7 +3936,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
-                                               batch_item=batch_item, pinned=pinned, entry=entry)
+                                               batch_item=batch_item, pinned=pinned, entry=entry,
+                                               context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')))
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result['status'], 'reused': False, 'queued': False, 'input_id': input_ref['id'],
                     'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
@@ -3976,7 +3978,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
         async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=False,
-                                      pinned=False, entry='desktop'):
+                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4150,7 +4152,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
                 submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source,
-                                     batch_item=batch_item, pinned=pinned)
+                                     batch_item=batch_item, pinned=pinned, context_quotes=context_quotes, requires_file=requires_file)
                 if work_source and require_task_model(work_source['task_id']) != selection:
                     raise StateConflict('来源任务和当前模型配置不同，请先核对资料共享范围。')
             if record_trial is not None:
