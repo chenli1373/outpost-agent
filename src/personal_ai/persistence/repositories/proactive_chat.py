@@ -1259,6 +1259,21 @@ class ProactiveChatRecords(WorkContext):
                 WHERE session_id=? AND id=? AND role='assistant' AND source='reply'""",
                 (owner, message_id)).fetchone())
 
+    def restore_pending_dispatches(self, runtime):
+        """只补回能从原接单回执和输入核实的后台待办，不认领或重放在途任务。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            rows = db.execute("""SELECT DISTINCT l.task FROM main_work_tasks l
+                JOIN work_dispatch_operations o ON o.receipt=l.receipt AND o.status='accepted'
+                JOIN runtime_messages m ON m.id=l.input_id AND m.role='user'
+                JOIN runtime_sessions s ON s.id=m.session_id AND s.task_id=l.task AND s.role='executor'
+                JOIN runtime_tasks t ON t.id=l.task AND t.mode='interactive'
+                WHERE t.status IN ('blocked','awaiting_user') AND t.session_deleted_at IS NULL AND t.session_archived=0
+                AND json_extract(o.proposal,'$.action') IN ('current','project','fork','reference')
+                AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached')""").fetchall()
+            for row in rows:
+                runtime.mark_chat_detached(row['task'], db=db)
+
     def recover_dispatches(self):
         """仅重建已持久化的接单回执。未提交项不自动执行，也不重跑 Pi。"""
         with self.store.session() as db:

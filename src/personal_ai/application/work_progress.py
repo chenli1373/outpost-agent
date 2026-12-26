@@ -11,6 +11,7 @@ from ..persistence.database import StateConflict
 
 DISPLAY_POLICIES = {'pin': 'pinned', 'expand': 'expanded', 'collapse': 'auto'}
 ACTIONS = {
+    'deny_tool': ('拒绝授权', {'blocked'}),
     'pin': ('固定展示', None),
     'expand': ('展开', None),
     'collapse': ('收起', {'completed', 'succeeded'}),
@@ -94,6 +95,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             rows = [t for t in rows if t['status'] == route.state]
     if intent == 'summarize':
         rows = [t for t in rows if t['status'] == 'completed']
+    if intent == 'deny_tool':
+        rows = [t for t in rows if t.get('authorization_request')]
+        for row in rows:
+            row['control_revision'] = f"{row['updated_at']}:{row['session_id']}:{row['authorization_request']['id']}"
     if intent in DISPLAY_POLICIES:
         rows = [t for t in rows if t['mode'] == 'interactive']
         for row in rows:
@@ -141,6 +146,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             messages[intent] += ' 可以到「工作成果」查看已完成的内容。'
     if intent in ACTIONS:
         messages[intent] = f'请选择要{ACTIONS[intent][0]}的工作。' if rows else '没有找到当前能这样操作的工作。请查看进度或待处理事项。'
+    if intent == 'deny_tool':
+        messages[intent] = ('仅拒绝所选任务的本次工具授权请求，不取消任务，也不重试。' if rows else
+                            '没有找到匹配的待授权工具请求，未改变任何权限。')
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,

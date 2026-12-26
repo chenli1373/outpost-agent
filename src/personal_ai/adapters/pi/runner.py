@@ -82,7 +82,7 @@ class WorkOperation(BaseModel):
     context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
     requires_file: bool | None = Field(default=None, strict=True)
     fresh_context: bool | None = Field(default=None, strict=True)
-    operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'pin', 'expand', 'collapse', 'inspect', 'summarize'] | None = None
+    operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'pin', 'expand', 'collapse', 'deny_tool', 'inspect', 'summarize'] | None = None
 
     @model_validator(mode='after')
     def validate_kind(self):
@@ -131,7 +131,7 @@ class WorkRoute(BaseModel):
     state: Literal['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
     operation: Literal['inspect', 'summarize', 'pause', 'resume', 'retry',
-                       'cancel', 'update', 'focus', 'approve', 'pin', 'expand', 'collapse'] | None = None
+                       'cancel', 'update', 'focus', 'approve', 'pin', 'expand', 'collapse', 'deny_tool'] | None = None
 
 
     @model_validator(mode='after')

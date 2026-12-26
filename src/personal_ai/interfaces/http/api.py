@@ -610,7 +610,7 @@ class WorkProgressAction(WorkProgressDialogue):
     message_id: int = Field(gt=0, strict=True)
     task_id: int = Field(strict=True, gt=0, le=2**63-1)
     revision: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse']
+    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse', 'deny_tool']
     confirmed: Literal[True]
 
 
@@ -2247,6 +2247,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             store.recover()
             if managed_runtime:
                 proactive.recover_dispatches()
+                proactive.restore_pending_dispatches(runtime_store)
             evaluations.recover()
             if isinstance(runtime_service, RuntimeService):
                 await lifecycle().startup(discovery)
@@ -2749,11 +2750,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(404, '找不到这项工作')
             # 等待审批的任务可能仍是 running，必须在候选截断之前合并待办状态。
             decisions = {}
+            initial = {}
             if tasks:
                 for item in TaskDecisions(runtime_service).pending():
                     decisions.setdefault(item['task_id'], []).append(item['missing'])
+                    if item['type'] == 'runtime_initial_authorization':
+                        initial[item['task_id']] = item
             for task in tasks:
                 task['needs_decision'] = decisions.get(task['id'], [])
+                if suggestion == 'deny_tool' and (item := initial.get(task['id'])):
+                    task['authorization_request'] = {'tool': item['tool'], 'id': item['tool_record_id']}
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
                                            suggestion=suggestion, route=route, current_directory=launch_directory)
             if proactive is not None:
@@ -2798,6 +2804,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('工作已变化，请重新查看进度后再操作。')
             task_id = request.task_id
             runtime = runtime_service.runtime
+            if request.action == 'deny_tool':
+                runtime.reject_initial_authorization(task_id, selected['authorization_request']['id'],
+                    session_id=selected['session_id'], updated_at=selected['updated_at'])
+                return dict(task_id=task_id, action=request.action, status=selected['status'],
+                            message=f'已拒绝任务 #{task_id} 的本次工具授权请求，任务仍受阻，未执行工具。')
             if request.action in DISPLAY_POLICIES:
                 display = runtime.set_work_display(task_id, DISPLAY_POLICIES[request.action],
                                                    expected_revision=request.revision)
@@ -3893,6 +3904,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if action in {'reference', 'fork'}:
                     validate_target(db)
                 if selected is None or action in {'reference', 'fork'}:
+                    runtime_service.runtime.mark_chat_detached(task_id, db=db)
                     runtime_service.runtime.set_work_display(task_id, 'pinned' if pinned else 'auto', db=db)
                 proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
                 input_ref['id'] = input_id
@@ -6436,6 +6448,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 (wechat_generation is not None and not clawbot.connector.is_shared(number))):
                             raise StateConflict('候选工作已变化，请重新查询后再确认。')
                     if wechat_generation is not None:
+                        if route.operation == 'deny_tool':
+                            raise StateConflict('请在本机核对工具授权请求。')
                         plan.pop('handoffs', None)
                         for row in plan['candidates']:
                             for field in ('sources', 'deliveries', 'result_summary', 'permission_state'):

@@ -3993,11 +3993,28 @@ class RuntimeStore:
                     )
                 )
                 WHERE t.mode='interactive' AND t.status='blocked' AND p.state='declared'
+                AND c.resolution IS NULL AND t.session_deleted_at IS NULL AND t.session_archived=0
                 AND (t.id=:task_id OR (:task_id IS NULL AND EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                 )))
                 ORDER BY t.id
             """, {'task_id': task_id})]
+
+    def reject_initial_authorization(self, task_id, tool_record_id, *, session_id, updated_at):
+        """拒绝当前被拦截的工具请求，不撤销已有权限，也不重试任务。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            pending = self.pending_initial_authorizations(task_id=task_id, db=db)
+            if not pending or pending[0]['tool_record_id'] != tool_record_id:
+                raise StateConflict('这次授权请求已变化或已处理。')
+            changed = db.execute("""UPDATE runtime_tool_calls SET resolution='rejected'
+                WHERE id=? AND task_id=? AND session_id=? AND resolution IS NULL
+                AND EXISTS (SELECT 1 FROM runtime_tasks WHERE id=? AND updated_at=?)""",
+                (tool_record_id, task_id, session_id, task_id, updated_at)).rowcount
+            if not changed:
+                raise StateConflict('工作已变化，请重新核对授权请求。')
+            self._event(db, task_id, session_id, 'initial_authorization_rejected',
+                        {'tool_record_id': tool_record_id, 'tool': pending[0]['tool']})
 
     def background_write_approvals(self, *, task_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:

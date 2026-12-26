@@ -64,6 +64,10 @@ def work_preview_text(plan, channel, *, receipt=None):
                 title += ' · 已收起'
             elif row.get('work_display') == 'expanded':
                 title += ' · 已展开'
+        if channel != 'wechat' and (pending := row.get('authorization_request')):
+            title += f" · {pending['tool']} 授权请求 {pending['id']}"
+        elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
+            title += ' · ' + '、'.join(row['needs_decision'])
         lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
