@@ -68,7 +68,20 @@ def work_preview_text(plan, channel, *, receipt=None):
             title += f" · {pending['tool']} 授权请求 {pending['id']}"
         elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
             title += ' · ' + '、'.join(row['needs_decision'])
-        lines.append(f"#{row['id']} · {title} · {states.get(row['status'], '状态待核对')}")
+        state = states.get(row['status'], '状态待核对')
+        if plan['intent'] in {'inspect', 'summarize'} and (desired := row.get('desired_revision')):
+            applied, result = row.get('applied_revision'), row.get('result_revision')
+            if row['status'] == 'completed' and desired != row.get('input_revision'):
+                state = '仍有要求排队'
+            if desired == applied == result:
+                state += f' · 结果对应第 {result} 版要求'
+            else:
+                state += f' · 已接收第 {desired} 版要求'
+                if applied:
+                    state += f'，最近采用第 {applied} 版'
+                if result:
+                    state += f'，上次结果按第 {result} 版生成'
+        lines.append(f"#{row['id']} · {title} · {state}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':

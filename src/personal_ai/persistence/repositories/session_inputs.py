@@ -7,6 +7,18 @@ from ..database import StateConflict
 
 
 class SessionInputs:
+    # t 是任务行。草稿和撤回保留原编号，但不再是待执行的要求。
+    DESIRED_SQL = """coalesce((SELECT max(q.task_revision) FROM runtime_input_queue q
+                      WHERE q.task_id=t.id AND q.status='queued' AND q.source='local'), t.input_revision)"""
+
+    @staticmethod
+    def next_revision(db, task_id):
+        # 旧库按已记录输入留出序号，不反推旧结果、审批或执行状态。
+        return db.execute("""SELECT 1 + max(coalesce(t.input_revision,
+                (SELECT count(*) FROM runtime_events WHERE task_id=t.id AND type='user_message')),
+                coalesce((SELECT max(task_revision) FROM runtime_input_queue WHERE task_id=t.id),0))
+                FROM runtime_tasks t WHERE t.id=?""", (task_id,)).fetchone()[0]
+
     def __init__(self, store):
         self.store = store
         with store.session() as db:
@@ -23,6 +35,9 @@ class SessionInputs:
                     ON runtime_input_queue(task_id,id) WHERE status='queued';
             """)
             columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_input_queue)')}
+            if 'task_revision' not in columns:
+                db.execute('ALTER TABLE runtime_input_queue ADD COLUMN task_revision INTEGER')
+            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS runtime_queue_revision ON runtime_input_queue(task_id,task_revision)')
             if 'runtime_message_id' not in columns:
                 db.execute('ALTER TABLE runtime_input_queue ADD COLUMN runtime_message_id INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS runtime_input_runtime_message ON runtime_input_queue(runtime_message_id)')
@@ -39,6 +54,10 @@ class SessionInputs:
                     invalid.append((row['id'],))
             db.executemany("UPDATE runtime_input_queue SET status='draft' WHERE id=? AND status='queued'", invalid)
 
+            for number, task in db.execute("""SELECT id,task_id FROM runtime_input_queue
+                    WHERE status='queued' AND task_revision IS NULL ORDER BY id""").fetchall():
+                db.execute('UPDATE runtime_input_queue SET task_revision=? WHERE id=?',
+                           (self.next_revision(db, task), number))
             self._sync_receipts(db, ('draft', 'withdrawn'))
 
     @staticmethod
@@ -76,7 +95,7 @@ class SessionInputs:
             raise StateConflict('请先打开可用的交互会话')
         return row['id']
 
-    def enqueue(self, task_id, request_id, prompt, *, record_queue=None):
+    def enqueue(self, task_id, request_id, prompt, *, record_queue=None, validate_target=None):
         digest = sha256(prompt.encode()).hexdigest()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -90,16 +109,30 @@ class SessionInputs:
             task = db.execute('SELECT status FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
             if task['status'] not in ('running', 'completed') or self.store.active_multiturn_replay(db, task_id):
                 raise StateConflict('请先处理当前会话的待办，再发送消息')
-            number = db.execute("""INSERT INTO runtime_input_queue(task_id,session_id,source,request_id,prompt,digest)
-                VALUES (?,?,'local',?,?,?)""", (task_id, session, request_id, prompt, digest)).lastrowid
+            if validate_target is not None:
+                validate_target(db)
+            number = db.execute("""INSERT INTO runtime_input_queue(task_id,session_id,source,request_id,prompt,digest,task_revision)
+                VALUES (?,?,'local',?,?,?,?)""", (task_id, session, request_id, prompt, digest, self.next_revision(db, task_id))).lastrowid
             if record_queue is not None:
                 record_queue(db, number)
             return {'id': number, 'status': 'queued'}
 
+    @staticmethod
+    def show_applied(db, task_id, input_id, revision):
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
+            return
+        db.execute("""UPDATE main_conversation_messages SET content=?
+            WHERE source='reply' AND role='assistant' AND id IN (
+                SELECT l.receipt FROM main_work_tasks l LEFT JOIN work_receipt_queue r ON r.receipt=l.receipt
+                LEFT JOIN runtime_input_queue q ON q.id=r.queue_id AND q.task_id=l.task
+                WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=?)""",
+            (f'任务 #{task_id} 已采用第 {revision} 版要求，正在处理。', task_id, input_id))
+
     def reserve_external(self, db, task_id, request_id):
         session = self._session(db, task_id)
-        db.execute("""INSERT INTO runtime_input_queue(task_id,session_id,source,request_id)
-            VALUES (?,?,'external',?) ON CONFLICT(source,request_id) DO NOTHING""", (task_id, session, request_id))
+        db.execute("""INSERT INTO runtime_input_queue(task_id,session_id,source,request_id,task_revision)
+            VALUES (?,?,'external',?,?) ON CONFLICT(source,request_id) DO NOTHING""",
+            (task_id, session, request_id, self.next_revision(db, task_id)))
 
     @staticmethod
     def release_external(db, request_id):

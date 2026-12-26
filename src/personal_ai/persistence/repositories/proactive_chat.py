@@ -13,6 +13,7 @@ from ...config import settings
 from ..database import StateConflict
 from .. import chat_schema
 from . import work_dreams, work_items, work_outputs
+from .session_inputs import SessionInputs
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -1348,8 +1349,8 @@ class ProactiveChatRecords(WorkContext):
     @staticmethod
     def session_work_candidates(owner, connection):
         # 排队也会在同一事务绑定回执，但不一定更新任务时间或生成结果。
-        rows = connection.execute("""SELECT t.id, t.status, p.directory, t.updated_at,
-                    count(l.receipt) AS dispatch_revision,
+        rows = connection.execute(f"""SELECT t.id, t.status, p.directory, t.updated_at,
+                    coalesce({SessionInputs.DESIRED_SQL}, count(l.receipt)) AS dispatch_revision,
                     (SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='user_message') AS input_event_id,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
@@ -1370,8 +1371,14 @@ class ProactiveChatRecords(WorkContext):
         """随 Runtime 输入一起提交，避免执行先结束、回执后绑定。"""
         if (input_id is None) == (queue_id is None):
             raise StateConflict('工作回执需要唯一的输入或排队记录。')
-        text = (f'任务 #{task_id} 的补充要求已排队，尚未生效。将按接收顺序处理。'
-                if queue_id is not None else f'已受理任务 #{task_id}。')
+        if queue_id is not None:
+            queued = db.execute("""SELECT task_revision FROM runtime_input_queue WHERE id=? AND task_id=?
+                                 AND status='queued'""", (queue_id, task_id)).fetchone()
+            if not queued:
+                raise StateConflict('排队输入与任务不匹配。')
+            text = f'任务 #{task_id} 第 {queued[0]} 版要求已排队，尚未生效。将按接收顺序处理。'
+        else:
+            text = f'已受理任务 #{task_id}。'
         updated = db.execute("""UPDATE main_conversation_messages SET content=?
             WHERE id=? AND role='assistant' AND source='reply'
             AND NOT EXISTS (SELECT 1 FROM main_work_tasks WHERE receipt=?)

@@ -223,6 +223,8 @@ class AgentLoop:
                         task_id, session_id, turn_number, messages,
                         context_compacted=compacted is not None or reset_after_summary, finalize_reply=True,
                     )
+                except StaleModelResult:
+                    raise
                 except Exception as error:
                     if self.runtime.reconcile_interrupted_tools(task_id, session_id):
                         return RunResult('awaiting_user', None, turn_number, 'tool_result_missing')

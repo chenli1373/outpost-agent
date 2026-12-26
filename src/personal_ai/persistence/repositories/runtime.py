@@ -387,6 +387,9 @@ class RuntimeStore:
             if 'attachments' not in message_columns:
                 db.execute("ALTER TABLE runtime_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
             columns = {row['name'] for row in db.execute('PRAGMA table_info(runtime_tasks)')}
+            for pointer in ('input_revision', 'applied_revision', 'result_revision'):
+                if pointer not in columns:
+                    db.execute(f'ALTER TABLE runtime_tasks ADD COLUMN {pointer} INTEGER')
             if 'session_deleted_at' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_deleted_at TEXT')
             if 'work_display' not in columns:
@@ -807,7 +810,7 @@ class RuntimeStore:
                 overwrite = json.loads(row['preview'])
                 overwrite = {key: overwrite[key] for key in ('path', 'before_sha256', 'after_sha256')}
                 overwrite['arguments_digest'] = row['arguments_digest']
-            source = db.execute('''SELECT role,content,name,tool_call_id,attachments,input_text FROM runtime_messages
+            source = db.execute('''SELECT id,role,content,name,tool_call_id,attachments,input_text FROM runtime_messages
                                    WHERE session_id=? AND role IN ('system','user')
                                    AND name IS NOT 'output_continuation' ORDER BY id''',
                                 (previous['id'],)).fetchall()
@@ -819,9 +822,20 @@ class RuntimeStore:
             attempt = self.create_attempt(task_id, reason='manual_retry', db=db)
             session_id = self.create_session(task_id, attempt=attempt['number'], db=db)
             now = _now()
+            copied = {}
             for row in source:
                 message = Message(row['role'], row['content'], row['name'], row['tool_call_id'], tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]')))
-                self._append_message(db, session_id, message, now, input_text=row['input_text'])
+                copied[row['id']] = self._append_message(db, session_id, message, now, input_text=row['input_text'])
+            # 重试复用原规格，只绑定新尝试实际复制的输入，不能借用前一次的产物。
+            prior = db.execute("""SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?
+                AND type='user_message' AND json_extract(detail,'$.input_id')<=? ORDER BY id DESC LIMIT 1""",
+                (task_id, previous['id'], source[-1]['id'])).fetchone()
+            detail = json.loads(prior['detail']) if prior else {}
+            if detail.get('task_revision') and detail.get('input_id') in copied:
+                detail.update(input_id=copied[detail['input_id']], retry_of=prior['id'], through_artifact=db.execute(
+                    'SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0])
+                db.execute('UPDATE runtime_tasks SET input_revision=? WHERE id=?', (detail['task_revision'], task_id))
+                self._event(db, task_id, session_id, 'user_message', detail)
             self.start_attempt(task_id, session_id, db=db)
             if preserve_initial_pause:
                 first_control = db.execute("""SELECT type FROM runtime_events
@@ -928,6 +942,27 @@ class RuntimeStore:
                     'model_call_id': call_id, 'through_message_id': context_summary_through,
                 })
             return call_id
+
+    def apply_model_input(self, task_id, session_id, call_id):
+        """执行槽就绪后由 Worker 确认本轮输入；压缩和队列入库不是采用。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT json_extract(e.detail,'$.task_revision') AS revision,
+                    json_extract(e.detail,'$.input_id') AS input_id
+                FROM runtime_model_calls c LEFT JOIN runtime_events e ON e.id=c.input_event_id
+                WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.status='started'
+                  AND c.input_event_id IS (SELECT max(id) FROM runtime_events
+                      WHERE task_id=c.task_id AND session_id=c.session_id AND type='user_message')""",
+                (call_id, task_id, session_id)).fetchone()
+            if not row or not self._current_executor(db, task_id, session_id):
+                raise StaleModelResult('执行轮次已变更，未发送旧输入。')
+            if row['revision'] is None:
+                return
+            if db.execute("""UPDATE runtime_tasks SET applied_revision=? WHERE id=? AND input_revision=?
+                          AND applied_revision IS NOT ?""", (row['revision'], task_id, row['revision'], row['revision'])).rowcount:
+                self._event(db, task_id, session_id, 'task_revision_applied', {
+                    'task_revision': row['revision'], 'input_id': row['input_id'], 'model_call_id': call_id})
+                self.inputs.show_applied(db, task_id, row['input_id'], row['revision'])
 
     def has_context_summary_attempt_for_user_turn(self, task_id, session_id):
         with self.store.session() as db:
@@ -1203,6 +1238,7 @@ class RuntimeStore:
                 self.inputs.verify_consumed(db, head, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
             self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True,
+                              revision=head['task_revision'] if head else None,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
                               existing_material_only=existing_material_only)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
@@ -1578,14 +1614,16 @@ class RuntimeStore:
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
-                     round_model_ceiling=None, existing_material_only=False, requires_file=False):
+                     round_model_ceiling=None, existing_material_only=False, requires_file=False, revision=None):
         if followup:
             # 同一 Worker 可服务多轮；上一输入未收口的调用不再有提交资格。
             self.reconcile_interrupted_model_calls(db, task_id, session_id)
         if reference_entries:
             names = [Path(path).name for path, _ in reference_entries]
             db.execute('INSERT INTO runtime_input_materials VALUES (?,?)', (message_id, json.dumps(names, ensure_ascii=False)))
-        detail = {'chars': len(prompt), 'input_id': message_id,
+        revision = revision or self.inputs.next_revision(db, task_id)
+        db.execute('UPDATE runtime_tasks SET input_revision=? WHERE id=?', (revision, task_id))
+        detail = {'chars': len(prompt), 'input_id': message_id, 'task_revision': revision,
                   'through_artifact': db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]}
         if requires_file:
             detail['requires_file'] = True
@@ -2291,7 +2329,16 @@ class RuntimeStore:
             db.execute('''UPDATE runtime_file_revisions SET result=? WHERE result IS NULL AND input_id=(
                 SELECT max(id) FROM runtime_messages WHERE session_id=? AND role='user')''', (artifact['id'], session_id))
             self._event(db, task_id, session_id, 'model_turn', turn_detail)
-            self._event(db, task_id, session_id, 'artifact_written', {'artifact_id': artifact['id']})
+            evidence = {'artifact_id': artifact['id']}
+            revision = db.execute("""SELECT json_extract(e.detail,'$.task_revision') FROM runtime_model_calls c
+                JOIN runtime_events e ON e.id=c.input_event_id JOIN runtime_tasks t ON t.id=c.task_id
+                WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.status='completed'
+                  AND json_extract(e.detail,'$.task_revision')=t.applied_revision""",
+                (turn_detail.get('model_call_id'), task_id, session_id)).fetchone()
+            if revision:
+                evidence['task_revision'] = revision[0]
+                db.execute('UPDATE runtime_tasks SET result_revision=? WHERE id=?', (revision[0], task_id))
+            self._event(db, task_id, session_id, 'artifact_written', evidence)
             self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
             dispatch = db.execute('''SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?
                 AND type='project_schedule_dispatched' ORDER BY id DESC LIMIT 1''', (task_id, session_id)).fetchone()
@@ -2739,7 +2786,7 @@ class RuntimeStore:
             detail = json.loads(event['detail']) if event else {}
             if detail.get('input_id') != input_id or 'through_artifact' not in detail:
                 return None
-            task = db.execute('SELECT id,goal,status,updated_at FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            task = db.execute('SELECT id,goal,status,updated_at,result_revision FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
             pending_input = self.inputs.first(db, task_id) is not None
             goal = '' if detail.get('followup') else task['goal']
             boundary = detail['through_artifact']
@@ -2764,6 +2811,7 @@ class RuntimeStore:
         return {
             'task_id': task['id'], 'goal': goal, 'status': task['status'], 'pending_input': pending_input,
             'updated_at': task['updated_at'], 'input_id': input_id,
+            'result_revision': task['result_revision'] if result else None,
             'result': (dict(result) | {'text': result['text'] or ''} if result else None),
             'files': [dict(row) | {'path': archived.get(row['id']) or row['file_path']} for row in files],
         }
@@ -4403,7 +4451,8 @@ class RuntimeStore:
 
     def task(self, task_id, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
-            row = db.execute('SELECT * FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            row = db.execute(f'''SELECT t.*, {SessionInputs.DESIRED_SQL} AS desired_revision
+                                FROM runtime_tasks t WHERE t.id=?''', (task_id,)).fetchone()
             if row is None:
                 raise KeyError(task_id)
             return dict(row) | {'model_selection': json.loads(row['model_selection']) if row['model_selection'] else None,

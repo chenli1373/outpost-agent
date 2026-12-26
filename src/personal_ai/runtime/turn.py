@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
 
 from ..domain.calls import ModelAdapter, ModelDispatchBlocked, ModelProviderError, ModelTurn
-from ..persistence.repositories.runtime import RuntimeStore
+from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
 from .context import ContextLimit
 from .hooks import RuntimeHooks, emit_observation
 
@@ -63,10 +63,13 @@ class ModelTurnRunner:
                 if context_compacted and reset_context is not None:
                     await reset_context()
                 if context_summary_through is None:
+                    self.runtime.apply_model_input(task_id, session_id, model_call_id)
                     turn = await self.adapter.send(messages, self.registry.list())
                 else:
                     summarize = getattr(self.adapter, 'send_context_summary', None)
                     turn = await (summarize(messages) if summarize else self.adapter.send(messages, ()))
+        except StaleModelResult:
+            raise
         except asyncio.CancelledError:
             text = self.unfinished_text(model_call_id, cancelled=True) if finalize_reply and self.unfinished_text else None
             self.runtime.finish_model_call(model_call_id, status='cancelled', stop_reason='cancelled', interrupted_text=text)

@@ -95,6 +95,7 @@ from ...domain.questions import model_question
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
 from ...runtime import RuntimeService, RuntimeStore
+from ...persistence.repositories.session_inputs import SessionInputs
 from ...application.agent_execution import AgentExecutionService, agent_budget
 from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
@@ -2013,6 +2014,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         # 结果版本来自本轮产物；排队不是生效，也不是整个任务完成。
                         label = f"第 {result['version']} 版结果"
                         label += '已生成，仍有补充要求待处理' if snapshot['pending_input'] else '已完成'
+                        if snapshot.get('result_revision'):
+                            label += f"（按第 {snapshot['result_revision']} 版要求）"
                     goal = ' '.join(str(snapshot.get('goal') or '').split())
                     if len(goal) > 72:
                         goal = goal[:69].rstrip() + '…'
@@ -2653,7 +2656,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if connection is None:
                 with runtime_service.runtime.store.session() as db:
                     return work_sessions(db)
-            rows = connection.execute("""SELECT t.id,t.status,t.mode,t.work_display,t.updated_at,t.created_at,t.project_digest AS project_id,
+            rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.work_display,t.updated_at,t.created_at,t.project_digest AS project_id,
+                    {SessionInputs.DESIRED_SQL} AS desired_revision,t.input_revision,t.applied_revision,t.result_revision,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
@@ -3950,10 +3954,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             return {'started': False, 'message': f'已暂停任务 #{task_id}，未把新要求加入旧上下文。请先核对已发出的操作。'}
                         raise StateConflict('任务状态已变化，未提交材料变更。')
                     def bind_queue(db, number):
-                        validate_target(db)
                         proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
                     queued = runtime_service.runtime.inputs.enqueue(
-                        task_id, request_id, prompt, record_queue=bind_queue)
+                        task_id, request_id, prompt, validate_target=validate_target, record_queue=bind_queue)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id']}
                 if selected['status'] not in {'completed', 'context_limit'}:
