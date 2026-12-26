@@ -57,7 +57,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'manage_work',
     label: '查看或管理工作',
-    description: '用于已有工作的查询和执行控制。恢复暂停任务、按原要求继续运行用 operation=resume，不追加新输入。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。多个候选中只选一个时只调用一次，target 留空，不要为每个候选分别调用。与其他工作混合时改用一次 delegate_work 的 batch。',
+    description: '用于已有工作的查询和执行控制。恢复暂停任务、按原要求继续运行用 operation=resume，不追加新输入。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
     parameters: {
       type: 'object',
       properties: {

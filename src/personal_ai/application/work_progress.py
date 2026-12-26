@@ -27,8 +27,20 @@ def preview(text, tasks, runtime, *, suggestion, route=None):
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
     if route:
         target = route.target.strip()
+        if intent in ACTIONS:
+            # 本轮点名是控制范围的上限。即便模型漏填目标，也不能按状态改选别的工作。
+            numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
+            if numbers:
+                rows = [t for t in rows if str(t['id']) in numbers]
+            else:
+                folded = text.casefold()
+                named = [t for t in rows if t.get('title') and t['title'].casefold() in folded]
+                if named:
+                    rows = named
+            if target and target.casefold().replace('＃', '#') not in text.casefold().replace('＃', '#'):
+                rows = []
         if target:
-            number = re.fullmatch(r'#?([1-9][0-9]{0,18})', target)
+            number = re.fullmatch(r'[#＃]?([1-9][0-9]{0,18})', target)
             if number:
                 rows = [t for t in rows if t['id'] == int(number[1])]
             else:
