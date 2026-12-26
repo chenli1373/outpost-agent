@@ -3928,10 +3928,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             directory = str(root)
             title = (route.get('title') or '').strip()
             batch_item = 'kind' in route
-            if batch_item and route.get('shared_prefix') and (not title or title not in route['fragment']):
-                title = route['fragment'].strip()
             try:
-                name = normalize_session_name(title) if title and title in route['fragment'] else None
+                # prompt 已经按本项拆分，只包含共用要求和当前片段，不含兄弟任务。
+                name = normalize_session_name(title) if title and title in prompt else None
+                if not name and batch_item and route.get('shared_prefix'):
+                    name = normalize_session_name(route['fragment'])
             except ValueError:
                 name = None
             request = RuntimeTaskRequest(
