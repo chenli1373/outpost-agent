@@ -2018,6 +2018,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         label += '已生成，仍有补充要求待处理' if snapshot['pending_input'] else '已完成'
                         if snapshot.get('result_revision'):
                             label += f"（按第 {snapshot['result_revision']} 版要求）"
+                    files = snapshot.get('files', ())
+                    unpublished = [item for item in files if not item['path']]
+                    if unpublished and status == 'completed':
+                        icon = '⚠️'
+                        label = '结果已生成，文件交付待核对'
+                        if any(item['delivery_state'] == 'conflict' for item in unpublished):
+                            label = '文件保存冲突，草稿已保留'
+                        if snapshot['pending_input']:
+                            label += '，仍有补充要求待处理'
                     goal = ' '.join(str(snapshot.get('goal') or '').split())
                     if len(goal) > 72:
                         goal = goal[:69].rstrip() + '…'
@@ -2025,21 +2034,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     lines = [title]
 
                     raw = str(result.get('text') or '').strip()
-                    if raw:
+                    if raw and not any(item['delivery_state'] in {'conflict','failed'} for item in unpublished):
                         # Keep the receipt scannable. The task session remains the source for the full
                         # response, so do not dump a long model answer into the main conversation.
                         clipped = len(raw) > 900
                         summary = raw[:897].rstrip() + '…' if clipped else raw
-                        lines += ['', '完成内容：' if status in {'completed', 'succeeded'} else '部分内容：', summary]
+                        heading = '完成内容：' if status in {'completed', 'succeeded'} else '部分内容：'
+                        lines += ['', '任务回复（文件交付未核实）：' if unpublished else heading, summary]
                         if clipped:
                             lines.append('完整结果：请打开对应的任务会话查看')
 
-                    files = [item for item in snapshot.get('files', ()) if item.get('path')]
                     if files:
                         lines += ['', '产物：' if status in {'completed', 'succeeded'} else '部分产物（本轮未完成）：']
                         for item in files[:5]:
-                            path = str(item['path'])
-                            lines.append(f'- {Path(path).name} · {path}')
+                            location = item['path'] or {
+                                'conflict': '保存冲突，请在原任务中核对版本',
+                                'failed': '保存失败，可在原任务中重试保存',
+                                'keep': '已保留磁盘版本',
+                            }.get(item['delivery_state'], '仅有草稿，尚未核实交付')
+                            lines.append(f"- {item['name']} · {location}")
                         if len(files) > 5:
                             lines.append(f'- 另有 {len(files) - 5} 个产物，请打开任务会话查看')
                     elif status in {'completed', 'succeeded'} and not raw:

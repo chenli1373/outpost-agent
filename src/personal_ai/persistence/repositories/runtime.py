@@ -1516,17 +1516,17 @@ class RuntimeStore:
         return sources
 
     def record_delivery_resolution(self, task_id, numbers, decision, *, output, selected,
-                                   published, base_artifact, base):
+                                   published, base_artifact, base, identity, output_identity):
         with self.store.session() as db:
             if base_artifact is not None:
                 db.execute('INSERT OR REPLACE INTO runtime_delivery_text_bases VALUES (?,?,?)',
                            (task_id, base_artifact, base))
             if output is not None:
                 self._event(db, task_id, None, 'project_artifact_archived',
-                            {'artifact_id': selected, 'path': str(output)})
+                            {'artifact_id': selected, 'path': str(output), 'identity': output_identity})
             self._event(db, task_id, None, 'delivery_conflict_resolved',
                         {'artifact_ids': numbers, 'decision': decision, 'path': str(published),
-                         'base_artifact': base_artifact, 'retained_only': decision == 'separate' and base_artifact == selected})
+                         'identity': identity, 'base_artifact': base_artifact, 'retained_only': decision == 'separate' and base_artifact == selected})
 
     def delivery_text_base(self, task_id, artifact_id):
         with self.store.session() as db:
@@ -1543,8 +1543,16 @@ class RuntimeStore:
         with self.store.session() as db:
             return [failure for _, failure in archive_states(db, [task_id]).values() if failure is not None]
 
-    def record_project_archive(self, task_id, artifact_id, path):
-        self.event(task_id, None, 'project_artifact_archived', {'artifact_id': artifact_id, 'path': path})
+    def record_project_archive(self, task_id, artifact_id, path, *, identity=None):
+        self.event(task_id, None, 'project_artifact_archived',
+                   {'artifact_id': artifact_id, 'path': path, 'identity': identity})
+
+    def published_identities(self, task_id):
+        with self.store.session() as db:
+            rows = db.execute("""SELECT json_extract(detail,'$.path'), json_extract(detail,'$.identity')
+                FROM runtime_events WHERE task_id=? AND type IN ('project_artifact_archived','delivery_conflict_resolved')
+                ORDER BY id""", (task_id,))
+            return {path: identity for path, identity in rows}
 
     def remember_project_read_roots(self, task_id, paths):
         with self.store.session() as db:
@@ -2816,20 +2824,26 @@ class RuntimeStore:
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
                 WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>?
                     AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary)).fetchall()
-            archived = {}
-            for row in db.execute("SELECT detail FROM runtime_events WHERE task_id=? AND type='project_artifact_archived'", (task_id,)):
-                try:
-                    detail = json.loads(row['detail'])
-                    archived[detail['artifact_id']] = detail.get('path')
-                except (TypeError, ValueError, KeyError):
-                    continue
+            # 文件和回复分别核对。工作副本不是交付地址，同一路径仅展示本轮最终版本。
+            archived = {r[0]: r[1] for r in db.execute("""SELECT json_extract(detail,'$.artifact_id'),
+                json_extract(detail,'$.path') FROM runtime_events WHERE task_id=?
+                AND type='project_artifact_archived' ORDER BY id""", (task_id,))} if files else {}
+            states = archive_states(db, [task_id]) if files else {}
+            deliveries = {}
+            for row in files:
+                state, _ = states.get((task_id, row['id']), ('generated', None))
+                name = Path(row['file_path']).name if row['file_path'] else f"产物 #{row['id']}"
+                deliveries[row['file_path'] or row['id']] = dict(row) | {
+                    'name': name, 'delivery_state': state,
+                    'path': archived.get(row['id']) if state in {'saved', 'separate'} else None,
+                }
         return {
             'outcome': outcome,
             'task_id': task['id'], 'goal': goal, 'status': task['status'], 'pending_input': pending_input,
             'updated_at': task['updated_at'], 'input_id': input_id,
             'result_revision': task['result_revision'] if result else None,
             'result': (dict(result) | {'text': result['text'] or ''} if result else None),
-            'files': [dict(row) | {'path': archived.get(row['id']) or row['file_path']} for row in files],
+            'files': list(deliveries.values()),
         }
 
     def task_steps(self, task_id, attempt_id=None):

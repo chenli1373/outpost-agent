@@ -3,12 +3,26 @@
 from difflib import SequenceMatcher
 from pathlib import Path
 import re
+import stat
 
 from .file_evidence import FILE_EVIDENCE_LIMIT
 
 
 class DeliveryConflict(ValueError):
     pass
+
+
+def delivery_identity(path: Path) -> str:
+    info = path.lstat()
+    if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not info.st_ino):
+        raise DeliveryConflict('无法核对原文件身份或链接已变化')
+    return f'{info.st_dev}:{info.st_ino}'
+
+
+def require_delivery_version(path: Path, identity: str | None, content: str) -> None:
+    if not identity or delivery_identity(path) != identity or delivery_text(path) != content:
+        raise DeliveryConflict('文件在保存前发生变化，请核对磁盘版本')
 
 
 def delivery_text(path: Path) -> str:

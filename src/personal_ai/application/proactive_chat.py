@@ -86,6 +86,8 @@ def work_preview_text(plan, channel, *, receipt=None):
                     state += f'，最近采用第 {applied} 版'
                 if result:
                     state += f'，上次结果按第 {result} 版生成'
+        if row.get('archive_warning'):
+            state += ' · ' + row['archive_warning']
         lines.append(f"#{row['id']} · {title} · {state}")
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]

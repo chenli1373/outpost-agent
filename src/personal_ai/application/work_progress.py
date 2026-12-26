@@ -144,6 +144,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     rows = rows[:8]
     for task in rows:
         plan = runtime.resume_plan(task['id'])
+        failures = runtime.project_archive_failures(task['id'])
+        if failures:
+            task['archive_warning'] = '文件保存冲突' if any(f.get('conflict') for f in failures) else '文件保存失败'
         task['resume_state'] = plan['status']
         task['blocker'] = (plan['next_step'] or {}).get('failure_category')
         task['step_count'] = plan['total_count']

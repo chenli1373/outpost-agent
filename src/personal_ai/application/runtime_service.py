@@ -20,7 +20,7 @@ from ..adapters.pi.model import PiModelAdapter
 from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
-from ..artifacts.delivery import DeliveryConflict, delivery_text, delivery_title, merge_delivery
+from ..artifacts.delivery import DeliveryConflict, delivery_identity, delivery_text, delivery_title, merge_delivery, require_delivery_version
 from ..artifacts.exports import _write_atomic, export_runtime_artifact
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR,
                                render_runtime_skill, runtime_preference_prompt, runtime_skill_prompt,
@@ -1411,6 +1411,7 @@ class RuntimeService:
         staging = self._project_delivery_directory(task_id)
         root = self.project_archive_root.resolve()
         updated = []
+        identities = self.runtime.published_identities(task_id)
         for path, number in self.runtime.delivery_working_sources(task_id).items():
             published = Path(path)
             if not published.is_relative_to(root):
@@ -1425,6 +1426,8 @@ class RuntimeService:
                 base = self.runtime.delivery_text_base(task_id, number)
                 if base is None:
                     base = artifact['content']
+                if delivery_identity(published) != identities.get(path):
+                    continue
                 current = delivery_text(published)
                 if current != base and delivery_text(working) == base:
                     _write_atomic(working, current)
@@ -1440,7 +1443,7 @@ class RuntimeService:
         if task.get('session_deleted_at') or task_id in self._jobs or task['status'] in {'running', 'paused'}:
             raise StateConflict('请在任务结束后重新保存产物')
         if self.runtime.project_archive_failures(task_id):
-            self._archive_project_artifacts(task_id, self.runtime.project_directory(task_id))
+            self._archive_project_artifacts(task_id, self.runtime.project_directory(task_id), retry=True)
         result = self.status(task_id)
         result['delivery_retry_candidates'] = self.runtime.delivery_retry_candidates(task_id)
         return result
@@ -1468,6 +1471,7 @@ class RuntimeService:
         if artifact_id != latest:
             raise StateConflict(f'请从最新的冲突草稿 #{latest} 处理此文件')
         try:
+            identity = delivery_identity(published)
             current = delivery_text(published)
             draft = artifact['content']
             if decision is None:
@@ -1487,24 +1491,41 @@ class RuntimeService:
                 except FileExistsError:
                     if delivery_text(output) != draft:
                         raise
-            if delivery_text(published) != current:
-                raise DeliveryConflict('归档文件刚刚发生变化')
+            require_delivery_version(published, identity, current)
             _write_atomic(working, current)
         except (OSError, ValueError) as error:
             raise StateConflict('无法读取当前版本或保存草稿，请核对文件权限和路径') from error
         base_id = self.runtime.delivery_working_sources(task_id).get(str(published), artifact_id)
         visible = output or (published if base_id == artifact_id else None)
         self.runtime.record_delivery_resolution(task_id, related, decision, output=visible, selected=artifact_id,
-                                                published=published, base_artifact=base_id, base=current)
+                                                published=published, base_artifact=base_id, base=current, identity=identity,
+                                                output_identity=delivery_identity(visible) if visible else None)
         return {'path': str(published), 'draft_path': str(output) if output is not None else None}
 
-    def _archive_project_artifacts(self, task_id, directory):
+    def _archive_project_artifacts(self, task_id, directory, *, retry=False):
         if self.project_archive_root is None:
             return
         root = self.project_archive_root.resolve()
         archived = self.runtime.project_archives(task_id)
-        items = self.runtime.artifacts(task_id)
         task = self.runtime.task(task_id)
+        session = self.runtime.latest_session(task_id)['id']
+        boundary = self.runtime.latest_input_detail(session).get('through_artifact', 0)
+        failures = self.runtime.project_archive_failures(task_id)
+        failed_ids = {f.get('artifact_id') for f in failures}
+        resolved = self.runtime.delivery_resolutions(task_id)
+        # 旧库目录级失败没有产物编号，只可重试当前已完成的一轮。
+        current_round = not retry or (None in failed_ids and task['status'] == 'completed')
+        items = []
+        for item in self.runtime.artifacts(task_id):
+            if item['kind'] not in {'runtime_response', 'runtime_file', 'runtime_script_bundle'}:
+                continue
+            if item['status'] not in {'ready', 'accepted'} or item['id'] in archived or item['id'] in resolved:
+                continue
+            if ((current_round and item['session_id'] == session and item['id'] > boundary)
+                    or (retry and item['id'] in failed_ids)):
+                items.append(item)
+        if not items:
+            return
         created = datetime.fromisoformat(task['created_at']).astimezone()
 
         def component(value, fallback):
@@ -1513,29 +1534,28 @@ class RuntimeService:
 
         folder = (root / 'projects' / component(Path(directory).name, '项目')) if directory else root / 'tasks'
         first_file = next((item for item in items if item['kind'] == 'runtime_file'), None)
-        filename = self.runtime.read_artifact(task_id, first_file['id'])['path'] if first_file else None
+        filename = first_file.get('file_path') if first_file else None
         title = component(delivery_title(task.get('session_name'), task['goal'], filename), '任务')
         base = folder / created.strftime('%Y') / created.strftime('%m') / f'{created:%d}-{title}'
-        if base.parent.resolve() != base.parent:
-            self.runtime.event(task_id, None, 'project_archive_failed', {'error': '归档目录不得重定向'})
-            return
         try:
+            if base.parent.resolve() != base.parent:
+                raise DeliveryConflict('归档目录不得重定向')
             destination = self.runtime.delivery_directory(task_id, base, project=directory)
-        except OSError as error:
-            self.runtime.event(task_id, None, 'project_archive_failed', {'error': str(error)})
+            if destination is None:
+                return
+        except (OSError, DeliveryConflict) as error:
+            for item in items:
+                self.runtime.event(task_id, item['session_id'], 'project_archive_failed',
+                                   {'artifact_id': item['id'], 'reason': str(error), 'conflict': False})
             return
         staging = self._project_delivery_directory(task_id)
-        if self.runtime.project_archive_failures(task_id):
+        if failures and retry:
             self.runtime.event(task_id, None, 'project_archive_retried', {})
-        latest = self.runtime.delivery_working_sources(task_id) if self.inbox_archive is not None else {}
+        latest = self.runtime.delivery_working_sources(task_id)
+        identities = self.runtime.published_identities(task_id)
         blocked_paths = set()
-        resolved = self.runtime.delivery_resolutions(task_id)
         for item in items:
-            if item['kind'] not in {'runtime_response', 'runtime_file', 'runtime_script_bundle'}:
-                continue
-            if item['id'] in archived or item['id'] in resolved:
-                continue
-            output = None
+            output = identity = None
             try:
                 if destination.resolve() != destination:
                     raise ValueError('归档路径不得重定向')
@@ -1547,30 +1567,36 @@ class RuntimeService:
                     if output.resolve() != output:
                         raise DeliveryConflict('归档文件不得重定向')
                     draft = artifact['content']
+                    if sha256(draft.encode()).hexdigest() != artifact['sha256']:
+                        raise DeliveryConflict('文件快照校验失败')
                     previous = latest.get(str(output))
                     if previous is not None:
+                        if previous >= item['id']:
+                            raise DeliveryConflict('已有更新版本，不能发布较早的草稿')
                         base = self.runtime.delivery_text_base(task_id, previous)
                         if base is None:
                             base = self.runtime.read_artifact(task_id, previous)['content']
+                        expected = identities.get(str(output))
+                        if not expected or delivery_identity(output) != expected:
+                            raise DeliveryConflict('原文件身份已变化或无法核对')
                         current = delivery_text(output)
                         merged = merge_delivery(base, current, draft)
                         if merged != current:
-                            if delivery_text(output) != current:
-                                raise DeliveryConflict('文件在保存前再次变化')
-                            _write_atomic(output, merged)
+                            _write_atomic(output, merged, expected=(expected, current))
                     else:
-                        try:
-                            _write_atomic(output, draft, overwrite=False)
-                        except FileExistsError:
-                            if delivery_text(output) != draft:
-                                raise
+                        _write_atomic(output, draft, overwrite=False)
+                    identity = delivery_identity(output)
+                    require_delivery_version(output, identity, draft if previous is None else merged)
+                    identities[str(output)] = identity
                 else:
                     office = False
                     if item['kind'] == 'runtime_script_bundle':
                         environment = self.runtime.script_execution_environment(task_id, artifact['tool_record_id'])
                         office = bool(environment and environment.get('office_image'))
                     output = export_runtime_artifact(artifact, destination, office=office)
-                self.runtime.record_project_archive(task_id, item['id'], str(output))
+                    if item['kind'] in {'runtime_file', 'runtime_response'}:
+                        identity = delivery_identity(output)
+                self.runtime.record_project_archive(task_id, item['id'], str(output), identity=identity)
                 self.runtime.record_delivery(task_id, item['id'], channel='local', target=str(output),
                                               idempotency_key=f'local-file:{item["id"]}:{sha256(str(output).encode()).hexdigest()}',
                                               status='sent', request_digest=sha256(str(output).encode()).hexdigest())
@@ -2526,14 +2552,27 @@ class RuntimeService:
 
     def read_published_artifact(self, task_id, artifact_id, *, retained=False):
         self.runtime.task(task_id)
-        path = self.runtime.project_archives(task_id).get(artifact_id)
+        archives = self.runtime.project_archives(task_id)
+        path = archives.get(artifact_id)
         if retained:
             path = self.runtime.retained_delivery_paths(task_id).get(artifact_id)
         if (not path or self.project_archive_root is None
                 or not Path(path).is_relative_to(self.project_archive_root.resolve())):
             raise StateConflict('找不到已保存的文件')
+        if not retained and any(number > artifact_id and target == path for number, target in archives.items()):
+            raise StateConflict('这份文件已有新版本，请从历史交付记录查看指定版本。')
         try:
-            return {'content': delivery_text(Path(path))}
+            identity = self.runtime.published_identities(task_id).get(path)
+            if identity and delivery_identity(Path(path)) != identity:
+                raise StateConflict('原文件已被替换，请核对文件位置或查看历史交付记录。')
+            content = delivery_text(Path(path))
+            if not identity and content != self.runtime.read_artifact(task_id, artifact_id).get('content'):
+                raise StateConflict('这份旧交付无法核对原文件身份，请查看历史交付记录。')
+            return {'content': content}
+        except StateConflict:
+            raise
+        except FileNotFoundError as error:
+            raise StateConflict('已保存的文件已移动或缺失，仍可查看历史交付记录。') from error
         except (OSError, ValueError) as error:
             raise StateConflict('无法预览已保存的文件，仍可查看交付记录') from error
 

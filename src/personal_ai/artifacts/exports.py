@@ -11,6 +11,7 @@ from shlex import join as shell_join
 from shutil import rmtree
 import tempfile
 
+from .delivery import require_delivery_version
 
 
 MANIFEST_FIELDS = (
@@ -18,7 +19,8 @@ MANIFEST_FIELDS = (
     'auto_queued', 'feedback', 'usage', 'events', 'context_by_attempt',
 )
 
-def _write_atomic(path: Path, text: str | bytes, *, overwrite: bool = True) -> None:
+def _write_atomic(path: Path, text: str | bytes, *, overwrite: bool = True,
+                  expected: tuple[str, str] | None = None) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     options = {} if isinstance(text, bytes) else {'encoding': 'utf-8', 'newline': ''}
     stream = tempfile.NamedTemporaryFile('wb' if isinstance(text, bytes) else 'w', **options, dir=path.parent,
@@ -30,6 +32,8 @@ def _write_atomic(path: Path, text: str | bytes, *, overwrite: bool = True) -> N
             stream.flush()
             os.fsync(stream.fileno())
         if overwrite:
+            if expected is not None:
+                require_delivery_version(path, *expected)
             os.replace(temporary, path)
         else:
             os.link(temporary, path)
