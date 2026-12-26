@@ -1325,6 +1325,8 @@ class ProactiveChatRecords(WorkContext):
                 return self.direct_work_candidates(receipt, connection=db)
         rows = connection.execute("""SELECT DISTINCT t.id, t.status, p.directory, t.updated_at,
                     coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
+                    (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'
+                     ORDER BY id DESC LIMIT 1) AS latest_version,
                     (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                      ORDER BY attempt DESC,id DESC LIMIT 1) AS worker_id
                 FROM main_conversation_messages origin

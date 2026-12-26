@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from time import time
 
+from ..domain.work_versions import version_index
 from ..persistence.database import StateConflict
 from ..persistence.repositories.runtime import RuntimeStore
 from ..policy.permissions import protected_project_path
@@ -52,12 +53,26 @@ class ProjectWork:
         return None
 
     @staticmethod
-    def source_version(prompt):
-        versions = set(re.findall(r'第\s*([1-9][0-9]{0,17})\s*版', prompt))
-        versions.update(re.findall(r'(?i)(?<![a-z0-9])v([1-9][0-9]{0,17})(?![a-z0-9])', prompt))
+    def source_version(prompt, *, latest=None):
+        """只解析用户片段里的版本，不以新生成的成果解释「上一版」。"""
+        versions = set()
+        for match in re.finditer(r'第\s*[0-9零一二两三四五六七八九十百千万]+\s*版|第一稿|初稿|原稿|上一版|最新版|最后一版'
+                                 r'|(?<![a-zA-Z0-9])[vV][0-9]+(?:\.[0-9]+)*(?![a-zA-Z0-9])', prompt):
+            ref = match.group()
+            if len(ref) > 32:
+                raise StateConflict('版本编号过长，请核对。')
+            if ref[0] in 'vV':
+                value = int(ref[1:]) if ref[1:].isdecimal() else 0
+            elif ref in {'上一版', '最新版', '最后一版'} and latest is None:
+                raise StateConflict('未能核对来源的最新版本。')
+            else:
+                value = version_index(ref, latest)
+            if not 1 <= value < 2**63:
+                raise StateConflict('来源版本不存在或编号不明确，请用正整数指定。')
+            versions.add(value)
         if len(versions) > 1:
             raise StateConflict('请只指定一个来源版本。')
-        return int(versions.pop()) if versions else None
+        return versions.pop() if versions else None
 
     def resolve(self, value: str) -> Path:
         if value == '当前目录' and self.launch_directory is not None:

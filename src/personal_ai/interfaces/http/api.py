@@ -3871,7 +3871,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if selected and action in {'reference', 'fork'}:
                 require_task_model(selected['id'])
                 source = runtime_service.runtime.work_source(selected['id'], policy=action,
-                    through_artifact=artifact_boundary, version=project.source_version(prompt))
+                    through_artifact=artifact_boundary, version=project.source_version(prompt, latest=selected['latest_version']))
             if selected and action == 'resume':
                 task_id = selected['id']
                 if selected['status'] == 'running':
