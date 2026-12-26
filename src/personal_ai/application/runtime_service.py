@@ -122,6 +122,7 @@ class RuntimeService:
         self._slots = execution_slots if execution_slots is not None else ExecutionSlots(max_concurrency)
         self._notify_scheduler = notify_scheduler
         self._jobs: dict[int, asyncio.Task] = {}
+        self._waiting_dependencies = set()
         self._suspending = set()
         self._interrupted_jobs = set()
         self._service_stopped_jobs = set()
@@ -157,7 +158,8 @@ class RuntimeService:
         return job is not None and not job.done()
 
     def has_runnable_work(self):
-        return bool(self._focused_compactions) or any(event.is_set() for event in self._resume_events.values())
+        return bool(self._focused_compactions) or any(
+            event.is_set() and task not in self._waiting_dependencies for task, event in self._resume_events.items())
 
     def set_persona_store(self, persona_store):
         self._persona_store = persona_store
@@ -927,7 +929,7 @@ class RuntimeService:
         # 首次响应必须反映提交时的队列状态，无需等到 Worker 开始运行或有新通知。
         initial_wait = None
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
-        if not paused and isinstance(self._slots, ExecutionSlots):
+        if not paused and isinstance(self._slots, ExecutionSlots) and not self.runtime.dependencies.status(task_id):
             initial_wait = self._slots.wait_reason(bool(overwrite) or requires_exclusive_turn(permission))
             if initial_wait:
                 self.runtime.execution_queue_state(task_id, session_id, initial_wait)
@@ -994,7 +996,8 @@ class RuntimeService:
         return True
 
     async def recover_background_projects(self, *, validate_model=None):
-        for item in self.runtime.recovery_candidates(background_only=True, project_only=True):
+        candidates = self.runtime.recovery_candidates(background_only=True, project_only=True)
+        for item in sorted(candidates, key=lambda row: row['task_id']):
             if item['status'] != 'running':
                 continue
             task_id = item['task_id']
@@ -1115,6 +1118,38 @@ class RuntimeService:
                 r.started + json_extract(r.spec, '$.time_limit')) AS deadline
                 FROM calendar_runs r JOIN calendar_plans p ON r.plan_id=p.id WHERE r.task_id=?""",
                 (task_id,)).fetchone()
+
+    async def _prepare_dependencies(self, task_id, session_id, input_id, resume_event):
+        state = self.runtime.dependencies.status(task_id)
+        if not state or state['dependency_status'] != 'waiting':
+            return
+        self._waiting_dependencies.add(task_id)
+        try:
+            # 等待不占模型槽，不向上游传播下游的取消。重启后按持久化结果重验。
+            parents = [source['task_id'] for source in state['depends_on']]
+            while True:
+                jobs = set()
+                for parent in parents:
+                    status = self.runtime.task(parent)['status']
+                    if status == 'completed':
+                        continue
+                    if status not in {'running', 'paused'} or not self.has_live_job(parent):
+                        await resume_event.wait()
+                        raise StateConflict('前置任务未完成。')
+                    jobs.add(self._jobs[parent])
+                if not jobs:
+                    break
+                await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+            await resume_event.wait()
+            for source in state['depends_on']:
+                parent = source['task_id']
+                broker = self._restore_project_permission(self.runtime.permission_broker(parent), parent)
+                self._require_resume_permission(parent, broker)
+            task = self.runtime.task(task_id)
+            self.runtime.dependencies.pin(task_id, session_id, input_id,
+                                          context_bytes=runtime_context_bytes(task['model_selection']))
+        finally:
+            self._waiting_dependencies.discard(task_id)
 
     async def _run(self, task_id, session_id, *, overwrite=None, upload=None, initial_wait=None):
         input_detail = self.runtime.latest_input_detail(session_id)
@@ -1248,6 +1283,14 @@ class RuntimeService:
 
         try:
             await resume_event.wait()
+            try:
+                await self._prepare_dependencies(task_id, session_id, input_detail.get('input_id'), resume_event)
+            except StateConflict:
+                reason = 'dependency_unavailable'
+                self.runtime.finish(task_id, session_id, 'blocked', reason=reason)
+                await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
+                                       input_id=input_detail.get('input_id'), status='blocked', reason=reason)
+                return RunResult('blocked', None, 0, reason)
             existing_material_only = input_detail.get('existing_material_only', False)
             gateway = self.gateway_factory() if self.gateway_factory and not existing_material_only else None
             permission = self._permissions.get(task_id)
@@ -2878,6 +2921,8 @@ class RuntimeService:
 
     def status(self, task_id, *, after=None):
         task = self.runtime.task(task_id)
+        if dependency := self.runtime.dependencies.status(task_id):
+            task.update(dependency)
         if task['status'] == 'running' and (reason := self.runtime.execution_wait_reason(task_id)):
             task['execution_wait_reason'] = reason
         task['artifacts'] = self.runtime.artifacts(task_id)

@@ -2088,6 +2088,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             if snapshot is None:
                                 return
                             text, notice = format_work_receipt(snapshot, event)
+                            dependency = runtime_store.dependencies.status(task_id, db=db)
+                            if dependency and dependency.get('input_artifact_refs'):
+                                versions = '、'.join(f"#{s['task_id']} 第 {s['version']} 版" for s in dependency['input_artifact_refs'])
+                                text += '\n\n前置成果：' + versions
+                                if dependency['stale']:
+                                    text += '（前置结果已换版，本项可能过期，未自动重做）'
+                            elif dependency and event.get('reason') == 'dependency_unavailable':
+                                text += '\n前置任务：' + '、'.join(f"#{s['task_id']}" for s in dependency['depends_on'])
+                            if event['status'] == 'completed' and snapshot.get('result') and snapshot['result']['version'] > 1:
+                                affected = runtime_store.dependencies.affected(db, task_id, input_id, snapshot['result']['id'])
+                                if affected:
+                                    text += '\n\n依赖旧版的任务 ' + '、'.join(f'#{n}' for n in affected) + ' 可能过期，未自动重做。'
                             proactive.deliver_work_result(db, task_id, input_id, text, notice,
                                 provisional=event['status'] in {'blocked', 'awaiting_user', 'output_limit'},
                                 outcome=snapshot['outcome'])
@@ -3969,6 +3981,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     runtime_service.runtime.mark_chat_detached(task_id, db=db)
                     runtime_service.runtime.set_work_display(task_id, 'pinned' if pinned else 'auto', db=db)
                 proactive.link_direct_work_receipt(db, receipt, task_id, input_id=input_id)
+                if positions := route.get('depends_on'):
+                    if wechat_generation is not None:
+                        raise StateConflict('请在本机核对前置成果的共享范围，尚未派发依赖项。')
+                    runtime_service.runtime.dependencies.declare(db, receipt, task_id, session_id, positions)
                 input_ref['id'] = input_id
 
             access = runtime_service.directory_trust(root)
@@ -6519,7 +6535,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             raise StateConflict('请在本机核对工具授权请求。')
                         plan.pop('handoffs', None)
                         for row in plan['candidates']:
-                            for field in ('sources', 'deliveries', 'result_summary', 'permission_state'):
+                            for field in ('sources', 'deliveries', 'result_summary', 'permission_state',
+                                          'depends_on', 'input_artifact_refs', 'dependency_status', 'stale'):
                                 row.pop(field, None)
                     return plan
                 hints['preview_work'] = preview_work
@@ -6556,7 +6573,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 result = dict(started=False, message=message, work_preview=plan,
                                               status='waiting' if waiting else 'reviewed')
                             elif action == 'ambiguous':
-                                result = dict(started=False, status='waiting', message=f'请明确第 {item["position"]} 项的要求和目标，尚未执行。')
+                                message = proposal.get('dependency_error') or f'请明确第 {item["position"]} 项的要求和目标，尚未执行。'
+                                result = dict(started=False, status='waiting', message=message)
                             else:
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],

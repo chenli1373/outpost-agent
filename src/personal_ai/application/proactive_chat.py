@@ -70,6 +70,14 @@ def work_preview_text(plan, channel, *, receipt=None):
         elif channel != 'wechat' and row.get('needs_decision') and plan['intent'] == 'inspect':
             title += ' · ' + '、'.join(row['needs_decision'])
         state = states.get(row['status'], '状态待核对')
+        if channel != 'wechat' and row.get('dependency_status'):
+            names = '、'.join(f"#{s['task_id']}" for s in row['depends_on'])
+            if row['dependency_status'] in {'waiting', 'blocked'}:
+                state += (' · 等待前置任务 ' if row['dependency_status'] == 'waiting' else ' · 前置任务 ') + names
+            else:
+                state += ' · 已固定 ' + '、'.join(f"#{s['task_id']} 第 {s['version']} 版" for s in row['input_artifact_refs'])
+                if row['dependency_status'] == 'stale':
+                    state += ' · 前置结果已换版，本项可能过期，未自动重做'
         if row.get('execution_wait_reason'):
             state = '排队中 · ' + row['execution_wait_reason']
         if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):

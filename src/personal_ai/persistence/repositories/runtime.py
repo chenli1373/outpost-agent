@@ -17,6 +17,7 @@ from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, 
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
+from .work_dependencies import WorkDependencies
 from .history_index import (clear_history_index, history_index_maintenance, history_index_status,
                              initialize_history_index, search_history_index)
 
@@ -563,6 +564,7 @@ class RuntimeStore:
             initialize_runtime(db)
             initialize_history_index(db)
         self.inputs = SessionInputs(store)
+        self.dependencies = WorkDependencies(self)
 
     @staticmethod
     def _source_file_snapshot(db, task_id, reply, name):
@@ -939,6 +941,8 @@ class RuntimeStore:
     def start_model_call(self, task_id, session_id, turn, *, context_summary_through=None):
         now = _now()
         with self.store.session() as db:
+            if (state := self.dependencies.status(task_id, db=db)) and not state.get('input_artifact_refs'):
+                raise StateConflict('尚未固定前置成果，不能调用模型。')
             call_id = db.execute('''INSERT INTO runtime_model_calls(
                                     task_id,session_id,turn,started_at,model_selection,input_event_id)
                                 VALUES (?,?,?,?,(SELECT model_selection FROM runtime_tasks WHERE id=?),

@@ -19,6 +19,7 @@ def work_failure_message(reason):
         'project_trust_revoked': '原目录授权已失效，请重新核对目录。',
         'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+        'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
         'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
         'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
         'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
@@ -125,7 +126,11 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         elif route.state:
             rows = [t for t in rows if t['status'] == route.state]
     if intent == 'summarize':
-        rows = [t for t in rows if t['status'] == 'completed']
+        # 汇总显式编号不能静默丢掉未完成项；保留用户指定的状态过滤和可见范围。
+        if route and numbers and any(t['status'] != 'completed' for t in rows):
+            intent = 'inspect'
+        else:
+            rows = [t for t in rows if t['status'] == 'completed']
     if intent == 'retry' and route and not (numbers or route.target.strip() or route.scope in {'focused', 'previous', 'latest'}):
         # 不把没有指明对象的失败重试扩大为重做所有历史工作。
         rows = [t for t in rows if t['status'] in {'failed', 'interrupted'}]
@@ -166,6 +171,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 row['archived_result'] = row['status'] == 'completed'
                 if row['status'] == 'running':
                     row['execution_wait_reason'] = runtime.execution_wait_reason(row['id'], db=db)
+                if dependency := runtime.dependencies.status(row['id'], db=db):
+                    row.update(dependency)
                 row['task_scope'] = f"task:{row['id']}"
                 reason = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (row['id'],)).fetchone()
                 if reason and row['status'] in ATTENTION:

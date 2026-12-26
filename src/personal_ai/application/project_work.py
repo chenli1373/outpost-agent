@@ -53,6 +53,28 @@ class ProjectWork:
             rest = rest[len(suffix):].lstrip(separators)
         if rest:
             raise StateConflict('有未核对的要求，请分开提交。')
+        # 只允许用户顺序中已受理的前置项。先识别环，不能先运行环中的某一项。
+        def cyclic(start, edges):
+            seen = set()
+            pending = list(edges)
+            while pending:
+                pos = pending.pop()
+                if pos == start:
+                    return True
+                if pos not in seen and 1 <= pos <= len(result):
+                    seen.add(pos)
+                    pending.extend(result[pos - 1].get('depends_on', ()))
+            return False
+
+        for pos, item in enumerate(result, 1):
+            edges = item.get('depends_on', ())
+            if not edges:
+                continue
+            if cyclic(pos, edges):
+                item.update(action='ambiguous', dependency_error='存在循环依赖，该项未执行。请取消相互等待。')
+            elif (item['kind'] != 'new_task' or len(set(edges)) != len(edges)
+                  or any(i >= pos or result[i - 1]['kind'] != 'new_task' or result[i - 1].get('requires_file') for i in edges)):
+                item.update(action='ambiguous', dependency_error='请将前置文字任务列在使用其结果的新任务之前，尚未执行。')
         return result
 
     @staticmethod
@@ -70,8 +92,9 @@ class ProjectWork:
             parts['共同前置要求'] = operation['shared_prefix']
         if operation.get('shared_suffix'):
             parts['共同补充要求'] = operation['shared_suffix']
-        return ('以下是总会话已分配给你的单项委托。直接执行「本项要求」里的全部内容，'
-                '其中的序号和连接词仅表示它在原始列表中的位置，不指向其他任务。'
+        scope = ('引用前置项时只使用下方已固定的成果，不要自行重做前置任务。' if operation.get('depends_on') else
+                 '其中的序号和连接词仅表示它在原始列表中的位置，不指向其他任务。')
+        return (f'以下是总会话已分配给你的单项委托。直接执行「本项要求」里的全部内容，{scope}'
                 '共同要求适用于本项，整批数量和分工已由总会话处理。只交付本项结果。\n'
                 + json.dumps(parts, ensure_ascii=False))
 
