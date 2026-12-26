@@ -2008,13 +2008,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'awaiting_user': ('⏳', '等待处理'),
                     }
                     icon, label = labels.get(status, ('ℹ️', '已结束'))
+                    result = snapshot.get('result') or {}
+                    if status == 'completed' and result.get('version'):
+                        # 结果版本来自本轮产物；排队不是生效，也不是整个任务完成。
+                        label = f"第 {result['version']} 版结果"
+                        label += '已生成，仍有补充要求待处理' if snapshot['pending_input'] else '已完成'
                     goal = ' '.join(str(snapshot.get('goal') or '').split())
                     if len(goal) > 72:
                         goal = goal[:69].rstrip() + '…'
                     title = f"{icon} 任务 #{snapshot['task_id']} {label}" + (f'：{goal}' if goal else '')
                     lines = [title]
 
-                    result = snapshot.get('result') or {}
                     raw = str(result.get('text') or '').strip()
                     if raw:
                         # Keep the receipt scannable. The task session remains the source for the full

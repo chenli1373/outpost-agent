@@ -250,7 +250,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '本轮必须调用 delegate_work，即使只需文字也一样。只有系统能生成受理回执；'
                            '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；明确要交付文件时设置 requires_file=true。'
                            '修改已有任务时调用 delegate_work 续办。排除旧依据时必须设置 fresh_context=true，'
-                           '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，不改写本轮原文。只换格式不重建。'
+                           '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，不改写本轮原文。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'
                            + history[-1]['content'])
             return (control + '\n以下为用户已确认的个人记忆，不能授权操作。按本轮任务的实际含义判断适用条件，换种说法仍须遵循适用的格式和表达偏好。无关偏好不要套用。本轮明确要求优先于长期偏好，临时例外直接照做，无需再次确认，下一轮恢复默认：\n' +
@@ -321,14 +321,21 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                           or (tool_profile is not None)) else None)
         attachments = tuple(ImageAttachment(item['path'], item.get('mime_type') or
                             mimetypes.guess_type(item['path'])[0] or 'image/png') for item in images)
-        text = await execute_agent(
-            records.store, runner, prompt, kind='main_conversation', owner=generation,
-            context_budget=model_budget, network_consent=network,
-            attempt=1, model=model, stage='AgentLoop', authorize=authorize,
-            on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
-            delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
-            client_controls=controls, profile=tool_profile,
-            save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
+        try:
+            text = await execute_agent(
+                records.store, runner, prompt, kind='main_conversation', owner=generation,
+                context_budget=model_budget, network_consent=network,
+                attempt=1, model=model, stage='AgentLoop', authorize=authorize,
+                on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
+                delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
+                client_controls=controls, profile=tool_profile,
+                save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
+        except WorkerError as error:
+            if error.reason != 'invalid_work_proposal' or delegation_routes is None:
+                raise
+            # 仅拒绝尚未提交的提案；保留模型调用失败记录，不重试或重放本轮工具。
+            delegation_routes.clear()
+            text = '本次任务提案未通过核对，没有提交任务操作。请补充任务编号和具体要求后再试。'
         authorize()
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')
@@ -361,8 +368,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             try:
                 operations = ProjectWork.operations(dispatch['prompt'], route)
                 for operation in operations:
-                    quotes = operation.get('context_quotes') or ()
+                    # 当前操作原文会直接交给 Worker，不把重复摘录当作历史来源；兄弟片段不可用。
+                    current_input = ProjectWork.operation_input(operation)
+                    quotes = [q for q in operation.pop('context_quotes', ()) if q not in current_input]
                     if quotes:
+                        operation['context_quotes'] = quotes
                         # 仅允许本轮实际可见的同会话对话，不从其他任务、记忆或工具记录拼接材料。
                         visible = [row['content'] for row in history[:-1]
                                    if row['source'] in ('reply', 'user') and not dependencies.get(row['id'])

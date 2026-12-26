@@ -9,8 +9,8 @@ const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
 
 const workFields = {
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
-  fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；只改格式时省略。' },
-  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '重建时只逐字摘录用户原始输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
+  fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；普通追加、调整参数或格式时省略，不填 context_quotes。' },
+  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
   requires_file: {type: 'boolean', description: '新任务要求生成、保存或修改文件时必须为 true。只需文字、读取已有文件或引用文件时省略。'},
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },

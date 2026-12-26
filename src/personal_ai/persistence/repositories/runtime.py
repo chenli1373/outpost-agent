@@ -2719,6 +2719,7 @@ class RuntimeStore:
             if detail.get('input_id') != input_id or 'through_artifact' not in detail:
                 return None
             task = db.execute('SELECT id,goal,status,updated_at FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()
+            pending_input = self.inputs.first(db, task_id) is not None
             goal = '' if detail.get('followup') else task['goal']
             boundary = detail['through_artifact']
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
@@ -2740,7 +2741,7 @@ class RuntimeStore:
                 except (TypeError, ValueError, KeyError):
                     continue
         return {
-            'task_id': task['id'], 'goal': goal, 'status': task['status'],
+            'task_id': task['id'], 'goal': goal, 'status': task['status'], 'pending_input': pending_input,
             'updated_at': task['updated_at'], 'input_id': input_id,
             'result': (dict(result) | {'text': result['text'] or ''} if result else None),
             'files': [dict(row) | {'path': archived.get(row['id']) or row['file_path']} for row in files],

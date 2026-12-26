@@ -195,9 +195,14 @@ def _worker_result(record):
             record = json.loads(record)
         return WorkerResult.model_validate(record)
     except (ValidationError, ValueError) as error:
+        invalid_proposal = False
         if isinstance(error, ValidationError):
             # 不记录模型原文、工具参数或未知字段名。
             issues = error.errors(include_input=False, include_context=False, include_url=False)
+            invalid_proposal = bool(issues) and all(item['loc'][:1] == ('delegation',) for item in issues)
+            if invalid_proposal and isinstance(record, dict) and isinstance(record.get('delegation'), dict):
+                fields = sorted(WorkRoute.model_fields.keys() & record['delegation'].keys())
+                logging.getLogger(__name__).warning('Invalid proposal fields present: %s', fields)
             logging.getLogger(__name__).warning('Pi result validation failed: %s', [
                 (item['loc'][:1] == ('delegation',), item['type']) for item in issues[:5]])
         usage = {}
@@ -206,6 +211,8 @@ def _worker_result(record):
                 if field in record:
                     with suppress(ValidationError):
                         usage[field] = getattr(WorkerResult(text='-', **{field: record[field]}), field)
+        if invalid_proposal:
+            raise WorkerError('任务提案未通过校验', reason='invalid_work_proposal', **usage) from None
         raise _provider_failure({'error': 'provider_protocol', **usage}) from error
 
 

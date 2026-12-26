@@ -39,6 +39,29 @@ class SessionInputs:
                     invalid.append((row['id'],))
             db.executemany("UPDATE runtime_input_queue SET status='draft' WHERE id=? AND status='queued'", invalid)
 
+            self._sync_receipts(db, ('draft', 'withdrawn'))
+
+    @staticmethod
+    def _sync_receipts(db, statuses, *, task_id=None, number=None):
+        """与队列状态同事务更新原回执。独立 Runtime 无总会话表。"""
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
+            return
+        descriptions = {
+            'draft': '补充要求未生效，已保留为草稿，请核对后重新提交。',
+            'withdrawn': '补充要求已撤回，未生效。',
+            'accepted': '补充要求已进入工作会话，等待执行结果。',
+        }
+        for status in statuses:
+            db.execute("""UPDATE main_conversation_messages AS m
+                SET content='任务 #' || q.task_id || ' 的' || :description
+                FROM work_receipt_queue r JOIN runtime_input_queue q ON q.id=r.queue_id
+                JOIN main_work_tasks l ON l.receipt=r.receipt AND l.task=q.task_id AND l.input_id IS NULL
+                WHERE m.id=r.receipt AND m.source='reply' AND m.role='assistant'
+                  AND q.source='local' AND q.status=:status
+                  AND (:task IS NULL OR q.task_id=:task) AND (:number IS NULL OR q.id=:number)
+                  AND m.content != '任务 #' || q.task_id || ' 的' || :description""",
+                dict(description=descriptions[status], status=status, task=task_id, number=number))
+
     @staticmethod
     def first(db, task_id):
         return db.execute("""SELECT * FROM runtime_input_queue
@@ -99,6 +122,7 @@ class SessionInputs:
             if row is None:
                 raise StateConflict('这条消息已开始处理或不属于电脑端')
             db.execute("UPDATE runtime_input_queue SET status='withdrawn',prompt=NULL WHERE id=?", (number,))
+            self._sync_receipts(db, ('withdrawn',), number=number)
             return row['prompt']
 
     def ready(self):
@@ -111,8 +135,10 @@ class SessionInputs:
 
     def hold(self, task_id, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
-            db.execute("""UPDATE runtime_input_queue SET status='draft'
-                WHERE task_id=? AND status='queued' AND source='local'""", (task_id,))
+            changed = db.execute("""UPDATE runtime_input_queue SET status='draft'
+                WHERE task_id=? AND status='queued' AND source='local'""", (task_id,)).rowcount
+            if changed:
+                self._sync_receipts(db, ('draft',), task_id=task_id)
 
     @classmethod
     def accept(cls, db, task_id, session_id, source, request_id, runtime_message_id=None):
@@ -124,3 +150,4 @@ class SessionInputs:
         else:
             db.execute("UPDATE runtime_input_queue SET status='accepted',prompt=NULL,runtime_message_id=? WHERE id=?",
                    (runtime_message_id, head['id']))
+            cls._sync_receipts(db, ('accepted',), number=head['id'])
