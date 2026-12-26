@@ -1231,17 +1231,35 @@ class ProactiveChatRecords(WorkContext):
                 db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)', (receipt, task_id, input_id))
         return record
 
-    def link_direct_work_receipt(self, message_id, task_id, input_id=None, queue_id=None):
-        """Associate the initial main-session reply with an automatically started Runtime task."""
+    def direct_work_candidates(self, receipt):
+        """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""
         with self.store.session() as db:
-            row = db.execute("SELECT id,source,role FROM main_conversation_messages WHERE id=?", (message_id,)).fetchone()
-            if row is None or row['role'] != 'assistant' or row['source'] != 'reply':
-                raise StateConflict('无法关联工作结果回传消息。')
-            db.execute('INSERT OR REPLACE INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)',
-                       (message_id, task_id, input_id))
-            if queue_id is not None:
-                db.execute('INSERT OR REPLACE INTO work_receipt_queue(receipt,queue_id) VALUES (?,?)',
-                           (message_id, queue_id))
+            rows = db.execute("""SELECT DISTINCT t.id, t.status, p.directory,
+                    coalesce(t.session_name, substr(t.goal, 1, 80)) AS title
+                FROM main_conversation_messages origin
+                JOIN main_conversation_messages m ON m.session_id=origin.session_id
+                JOIN main_work_tasks l ON l.receipt=m.id
+                JOIN runtime_tasks t ON t.id=l.task
+                JOIN runtime_project_sessions p ON p.task_id=t.id
+                WHERE origin.id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
+                    AND t.mode='interactive' ORDER BY t.id""", (receipt,))
+            return [dict(row) for row in rows]
+
+    @staticmethod
+    def link_direct_work_receipt(db, message_id, task_id, *, input_id=None, queue_id=None):
+        """随 Runtime 输入一起提交，避免执行先结束、回执后绑定。"""
+        if (input_id is None) == (queue_id is None):
+            raise StateConflict('工作回执需要唯一的输入或排队记录。')
+        text = f'任务 #{task_id} 已排队。' if queue_id is not None else f'已受理任务 #{task_id}。'
+        updated = db.execute("""UPDATE main_conversation_messages SET content=?
+            WHERE id=? AND role='assistant' AND source='reply'
+            AND NOT EXISTS (SELECT 1 FROM main_work_tasks WHERE receipt=?)""", (text, message_id, message_id))
+        if not updated.rowcount:
+            raise StateConflict('工作回执不存在或已经绑定。')
+        db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)',
+                   (message_id, task_id, input_id))
+        if queue_id is not None:
+            db.execute('INSERT INTO work_receipt_queue(receipt,queue_id) VALUES (?,?)', (message_id, queue_id))
 
     def work_receipt_messages(self, task_id, *, input_id=None, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:

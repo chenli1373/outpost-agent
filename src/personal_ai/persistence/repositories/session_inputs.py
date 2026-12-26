@@ -41,7 +41,7 @@ class SessionInputs:
             raise StateConflict('请先打开可用的交互会话')
         return row['id']
 
-    def enqueue(self, task_id, request_id, prompt):
+    def enqueue(self, task_id, request_id, prompt, *, record_queue=None):
         digest = sha256(prompt.encode()).hexdigest()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -57,6 +57,8 @@ class SessionInputs:
                 raise StateConflict('请先处理当前会话的待办，再发送消息')
             number = db.execute("""INSERT INTO runtime_input_queue(task_id,session_id,source,request_id,prompt,digest)
                 VALUES (?,?,'local',?,?,?)""", (task_id, session, request_id, prompt, digest)).lastrowid
+            if record_queue is not None:
+                record_queue(db, number)
             return {'id': number, 'status': 'queued'}
 
     def reserve_external(self, db, task_id, request_id):

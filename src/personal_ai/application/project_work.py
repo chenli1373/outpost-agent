@@ -1,6 +1,7 @@
 """项目交办的入口无关规则。目录解析不授予访问权限。"""
 
 from pathlib import Path
+import re
 from time import time
 
 from ..persistence.database import StateConflict
@@ -13,6 +14,20 @@ class ProjectWork:
     def __init__(self, runtime: RuntimeStore, launch_directory: Path | None):
         self.runtime = runtime
         self.launch_directory = launch_directory
+
+    @staticmethod
+    def continuation(prompt, target, candidates):
+        """续办必须有用户本轮给出的唯一任务引用，目录和更新时间不是引用。"""
+        numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
+        if len(numbers) == 1:
+            number = next(iter(numbers))
+            if target.strip() in ('#' + number, '＃' + number):
+                return next((row for row in candidates if str(row['id']) == number), None)
+        if not numbers and target.strip() and target.strip() in prompt:
+            matches = [row for row in candidates if row['title'] == target.strip()]
+            if len(matches) == 1:
+                return matches[0]
+        return None
 
     def resolve(self, value: str) -> Path:
         if value == '当前目录' and self.launch_directory is not None:

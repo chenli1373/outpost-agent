@@ -17,12 +17,12 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，续办已有项目使用 resume。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
+    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；明确补充或续办已有任务使用 resume，缺少唯一目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume'] },
-        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。' },
+        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。resume 只填本轮明确引用的 #编号或完整任务名，不填目录。' },
         progress: { type: 'boolean', description: '用户交办的是项目进度跟进或续办该进度会话时设为 true。' },
       },
       required: ['action', 'target'], additionalProperties: false,
