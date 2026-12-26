@@ -555,8 +555,38 @@ class RuntimeStore:
             initialize_history_index(db)
         self.inputs = SessionInputs(store)
 
-    def work_source(self, task_id, *, policy, through_artifact, version=None, db=None):
-        """只定位收到请求前已完成的文字成果。派生额外携带原目标，不复制授权或工具历史。"""
+    @staticmethod
+    def _source_file_snapshot(db, task_id, reply, name):
+        """按回执对应的输入区间取已交付快照，不打开工作目录或同名文件。"""
+        boundary = db.execute("""SELECT json_extract(detail,'$.through_artifact') FROM runtime_events
+            WHERE task_id=? AND session_id=? AND type='user_message'
+            AND json_extract(detail,'$.input_id')<? ORDER BY id DESC LIMIT 1""",
+            (task_id, reply['session_id'], reply['message_id'])).fetchone()
+        if not boundary or boundary[0] is None:
+            raise StateConflict('无法核对该版本的文件范围。')
+        rows = db.execute("""SELECT a.id,a.status,f.path,f.sha256 FROM runtime_artifacts a
+            JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+            WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>? AND a.id<?
+            ORDER BY a.id""", (task_id, reply['session_id'], boundary[0], reply['artifact_id']))
+        # 同一轮多次修改同一路径时，只能引用最后一次写入，不能退回中间稿。
+        files = {r['path']: r for r in rows if not name or Path(r['path']).name == name}
+        if len(files) != 1:
+            raise StateConflict('该版没有匹配的文件，或存在多个候选。请核对版本和文件名。')
+        item = next(iter(files.values()))
+        state = archive_states(db, [task_id]).get((task_id, item['id']))
+        if item['status'] != 'ready' or not state or state[0] not in {'saved', 'separate'}:
+            raise StateConflict('来源文件未完成交付，请先核对原任务。')
+        raw = db.execute('SELECT content FROM runtime_file_snapshots WHERE artifact_id=?', (item['id'],)).fetchone()[0]
+        if sha256(raw).hexdigest() != item['sha256']:
+            raise StateConflict('来源文件快照校验失败。')
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError as error:
+            raise StateConflict('目前仅支持引用文本文件。') from error
+        return {'name': Path(item['path']).name, 'content': text}, item['id'], item['sha256']
+
+    def work_source(self, task_id, *, policy, through_artifact, version=None, source_file=None, db=None):
+        """只定位收到请求前已完成的文字或文件成果。派生额外携带原目标，不复制授权或工具历史。"""
         if policy not in {'reference', 'fork'}:
             raise StateConflict('无效的工作来源策略。')
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -571,12 +601,17 @@ class RuntimeStore:
                     or self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}):
                 raise StateConflict('来源成果不可用或已经变化，请核对任务与版本。')
             data = {'result': row['content']}
+            binding = {}
+            if source_file is not None:
+                file, number, digest = self._source_file_snapshot(db, task_id, row, source_file)
+                data = {'file': file}
+                binding = dict(source_file=source_file, file_artifact_id=number, file_sha256=digest)
             if policy == 'fork':
                 data['goal'] = row['goal']
             payload = json.dumps(data, ensure_ascii=False)
             return dict(policy=policy, task_id=task_id, artifact_id=row['artifact_id'], version=row['version'],
                         session_id=row['session_id'], message_id=row['message_id'], updated_at=row['updated_at'],
-                        digest=sha256(payload.encode()).hexdigest(), payload=payload)
+                        digest=sha256(payload.encode()).hexdigest(), payload=payload, **binding)
 
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
@@ -604,7 +639,8 @@ class RuntimeStore:
             now = _now()
             if work_source:
                 current = self.work_source(work_source['task_id'], policy=work_source['policy'], db=db,
-                                           through_artifact=work_source['artifact_id'], version=work_source['version'])
+                                           through_artifact=work_source['artifact_id'], version=work_source['version'],
+                                           source_file=work_source.get('source_file'))
                 if current != work_source:
                     raise StateConflict('受理前来源成果已变化。')
                 self._event(db, task_id, session_id, 'work_source_pinned',

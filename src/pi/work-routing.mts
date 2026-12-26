@@ -5,6 +5,7 @@ const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'cli
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
 
 const newTaskFields = {
+  source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
 };
@@ -22,7 +23,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一消息有多项独立工作或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 只用于追加要求或已完成任务的续办，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
+    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一消息有多项独立工作或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 只用于追加要求或已完成任务的续办，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字或文件成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
     parameters: {
       type: 'object',
       properties: {

@@ -76,10 +76,13 @@ class WorkOperation(BaseModel):
     target: str = Field(default='', max_length=4096)
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
+    source_file: str | None = Field(default=None, max_length=255)
     operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'] | None = None
 
     @model_validator(mode='after')
     def validate_kind(self):
+        if self.source_file is not None and self.kind not in {'reference', 'fork'}:
+            raise ValueError('只有引用或派生可指定来源文件')
         if (self.title or self.pinned is not None) and self.kind not in {'new_task', 'reference', 'fork'}:
             raise ValueError('只有新建任务可指定名称和固定展示')
         query = self.operation in ('inspect', 'summarize')
@@ -101,6 +104,7 @@ class WorkRoute(BaseModel):
     target: str = Field(default='', max_length=4096)
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
+    source_file: str | None = Field(default=None, max_length=255)
     materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -115,6 +119,8 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.source_file is not None and self.action not in {'reference', 'fork'}:
+            raise ValueError('只有引用或派生可指定来源文件')
         if (self.title or self.pinned is not None) and self.action not in {'current', 'project', 'reference', 'fork'}:
             raise ValueError('只有新建任务可指定名称和固定展示')
         if (self.action == 'batch') != (self.operations is not None):

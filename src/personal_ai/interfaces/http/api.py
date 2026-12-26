@@ -3896,7 +3896,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             trust = 'saved' if access['trusted'] else None
             if selected and action in {'reference', 'fork'}:
                 require_task_model(selected['id'])
-                source = runtime_service.runtime.work_source(selected['id'], policy=action,
+                source_file = route.get('source_file')
+                if source_file and source_file not in route['fragment']:
+                    raise StateConflict('请在本项要求中明确写出要引用的文件名。')
+                source = runtime_service.runtime.work_source(selected['id'], policy=action, source_file=source_file,
                     through_artifact=artifact_boundary, version=project.source_version(prompt, latest=selected['latest_version']))
             if selected and action == 'resume':
                 task_id = selected['id']
