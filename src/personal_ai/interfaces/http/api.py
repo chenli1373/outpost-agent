@@ -2018,6 +2018,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         label += '已生成，仍有补充要求待处理' if snapshot['pending_input'] else '已完成'
                         if snapshot.get('result_revision'):
                             label += f"（按第 {snapshot['result_revision']} 版要求）"
+                    if snapshot['question']:
+                        icon, label = '⏳', '等待补充'
                     files = snapshot.get('files', ())
                     unpublished = [item for item in files if not item['path']]
                     if unpublished and status == 'completed':
@@ -2058,7 +2060,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     elif status in {'completed', 'succeeded'} and not raw:
                         lines += ['', '结果：任务已完成，但没有单独的文字或文件产物。']
 
-                    if status not in {'completed', 'succeeded'}:
+                    if snapshot['question']:
+                        lines += ['', f"回复时请带上任务编号 #{snapshot['task_id']}。", snapshot['question']]
+                    elif status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
                         reason = work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。'
                         lines += ['', '需要注意：', f'- {reason}']
@@ -3900,6 +3904,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('当前服务暂时无法启动工作会话。')
             project = project_work()
             action, target = route['action'], route.get('target', '').strip()
+            batch_item = route if 'kind' in route else None
             source = None
             if action in {'resume', 'reference', 'fork'}:
                 if selected is None:
@@ -3993,11 +3998,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         task_id, request_id, prompt, validate_target=validate_target, record_queue=bind_queue)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id']}
-                if selected['status'] not in {'completed', 'context_limit'}:
+                answering = (selected['status'] == 'blocked'
+                             and runtime_service.runtime.attempts(task_id)[-1]['reason'] == 'user_input_required')
+                if selected['status'] not in {'completed', 'context_limit'} and not answering:
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
-                    task_id, prompt, directory_trust=trust, project_rules_choice='keep',
+                    task_id, prompt, batch_item=batch_item, directory_trust=trust, project_rules_choice='keep',
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,
                     validate_target=validate_target,
@@ -4010,7 +4017,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
             directory = str(root)
             title = (route.get('title') or '').strip()
-            batch_item = 'kind' in route
             try:
                 # prompt 已经按本项拆分，只包含共用要求和当前片段，不含兄弟任务。
                 name = normalize_session_name(title) if title and title in prompt else None
@@ -4064,7 +4070,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 decision.update(error_category=type(error).__name__, error=str(error)[:300])
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
-        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=False,
+        async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=None,
                                       pinned=False, entry='desktop', context_quotes=None, requires_file=False):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)

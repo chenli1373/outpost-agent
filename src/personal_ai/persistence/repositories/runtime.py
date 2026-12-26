@@ -1182,7 +1182,7 @@ class RuntimeStore:
             session_id = session['id']
             if not existing_material_only and scheduled_due is None and not harness_replay:
                 resume_stopped = task['status'] == 'cancelled' or (
-                    task['status'] == 'blocked' and reason in {'user_confirmed_failed', 'file_delivery_missing'})
+                    task['status'] == 'blocked' and reason in {'user_confirmed_failed', 'file_delivery_missing', 'user_input_required'})
                 if task['status'] == 'failed' and reason in CORRECTABLE_READ_ERRORS:
                     if self.pending_initial_authorizations(task_id=task_id, db=db):
                         raise StateConflict('有工具授权待确认，请先处理后再继续。')
@@ -1199,6 +1199,14 @@ class RuntimeStore:
                         AND reason='overwrite_requires_explicit_authorization' AND resolution='rejected' ''',
                         (session_id,)).fetchone())
                 eligible = eligible or resume_stopped
+            answer = reason == 'user_input_required' and resume_stopped
+            requires_file = False
+            if answer:
+                if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
+                    raise StateConflict('原任务授权已失效，请先检查任务权限。')
+                requires_file = db.execute("""SELECT json_extract(detail,'$.requires_file') FROM runtime_events
+                    WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1""",
+                    (task_id, session_id)).fetchone()[0]
             if web_declined or resume_stopped:
                 if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
                               (status='dispatched' OR (status='unknown' AND resolution IS NULL))""",
@@ -1245,11 +1253,13 @@ class RuntimeStore:
                             {'due_at': scheduled_due, 'revision': revision, 'input_id': message_id})
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
+            if answer:
+                self.inputs.close_question(db, task_id, session_id)
             # 回执绑定不等于领取队首。只有实际消费了原队首才能提交本轮，包括轮换后的续接。
             if head:
                 self.inputs.verify_consumed(db, head, session_id, message_id)
             self._transition(db, task_id, session_id, 'running', now)
-            self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True,
+            self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True, requires_file=requires_file,
                               revision=head['task_revision'] if head else None,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
                               existing_material_only=existing_material_only)
@@ -1674,7 +1684,7 @@ class RuntimeStore:
                 'stop_reason': stop_reason, 'tokens': tokens}
 
     def finish_model_call(self, model_call_id, *, status, stop_reason=None, tokens=None, tokens_partial=False,
-                          token_usage=None, final_text=None, partial_text=None, interrupted_text=None):
+                          token_usage=None, final_text=None, partial_text=None, interrupted_text=None, question_text=None):
         with self.store.session() as db:
             call = db.execute('''UPDATE runtime_model_calls
                                  SET status=?,stop_reason=?,tokens=?,tokens_partial=?,finished_at=?,token_usage=?
@@ -1689,6 +1699,16 @@ class RuntimeStore:
                 if db.execute('SELECT 1 FROM runtime_model_calls WHERE id=?', (model_call_id,)).fetchone():
                     raise StaleModelResult('模型调用已结束或所属输入已变化，未覆盖当前结果。')
                 raise KeyError(model_call_id)
+            if question_text:
+                if stop_reason != 'user_input_required' or final_text is not None:
+                    raise ValueError('待补充的问题不能同时作为完成结果')
+                # 和最终回复共用输入版本检查；问题保留在 Worker 历史，但不产生可交付版本。
+                task, session = call['task_id'], call['session_id']
+                message = self._append_message(db, session, Message('assistant', question_text, 'work_question'), _now())
+                detail = self.turn_detail(model_call_id, call['turn'], stop_reason, tokens, db=db)
+                self._event(db, task, session, 'model_turn', dict(detail, question_id=message))
+                self._finish(db, task, session, 'blocked', stop_reason, _now())
+                return None
             if partial_text:
                 if stop_reason != 'length' or final_text is not None:
                     raise ValueError('未完成正文只属于输出上限，不能同时保存为最终回复')
@@ -2825,6 +2845,11 @@ class RuntimeStore:
                 WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>?
                     AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary)).fetchall()
             # 文件和回复分别核对。工作副本不是交付地址，同一路径仅展示本轮最终版本。
+            question = None
+            if status == 'blocked':
+                question = db.execute("""SELECT content FROM runtime_messages WHERE session_id=? AND id>?
+                    AND role='assistant' AND name='work_question' ORDER BY id DESC LIMIT 1""",
+                    (session_id, input_id)).fetchone()
             archived = {r[0]: r[1] for r in db.execute("""SELECT json_extract(detail,'$.artifact_id'),
                 json_extract(detail,'$.path') FROM runtime_events WHERE task_id=?
                 AND type='project_artifact_archived' ORDER BY id""", (task_id,))} if files else {}
@@ -2838,7 +2863,7 @@ class RuntimeStore:
                     'path': archived.get(row['id']) if state in {'saved', 'separate'} else None,
                 }
         return {
-            'outcome': outcome,
+            'outcome': outcome, 'question': question[0] if question else None,
             'task_id': task['id'], 'goal': goal, 'status': task['status'], 'pending_input': pending_input,
             'updated_at': task['updated_at'], 'input_id': input_id,
             'result_revision': task['result_revision'] if result else None,

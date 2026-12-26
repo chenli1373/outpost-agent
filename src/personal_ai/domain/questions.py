@@ -26,7 +26,7 @@ class Question:
 _OPTION = re.compile(r'([1-8])[.、．)）]\s*(.{1,160})')
 
 
-def model_question(text):
+def model_question(text, *, marked_only=False):
     """只解析最终答复末尾的独立问题，不在文档、代码或流式片段中搜索选项。"""
     lines = [line.strip().replace('**', '') for line in text.splitlines() if line.strip()]
     if not lines or text.count('```') % 2 or text.count('~~~') % 2:
@@ -41,6 +41,8 @@ def model_question(text):
         return None
     title = lines[-1]
     marked = title.startswith(('请确认：', '请确认:'))
+    if marked_only and not marked:
+        return None
     if marked:
         title = title[4:].strip()
     elif not title.endswith(('？', '?')):

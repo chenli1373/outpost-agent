@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from sqlite3 import Error as SQLiteError
 
+from ..domain.questions import model_question
 from ..domain.calls import ModelAdapter, ModelDispatchBlocked, ModelProviderError, ModelTurn
 from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
 from .context import ContextLimit
@@ -106,7 +107,10 @@ class ModelTurnRunner:
                 turn = replace(turn, text=f'{notice}\n\n{text}')
         if finalize_reply and turn.stop_reason == 'stop' and turn.text:
             if not self.runtime.reconcile_interrupted_tools(task_id, session_id):
-                if self.runtime.missing_file_delivery(task_id, session_id):
+                if (model_question(turn.text, marked_only=True)
+                        and self.runtime.inputs.has_work_receipt(task_id, session_id)):
+                    turn = replace(turn, stop_reason='user_input_required')
+                elif self.runtime.missing_file_delivery(task_id, session_id):
                     turn = replace(turn, stop_reason='file_delivery_missing')
                 else:
                     final_text = turn.text
@@ -114,6 +118,7 @@ class ModelTurnRunner:
         try:
             artifact = self.runtime.finish_model_call(
                 model_call_id, status='completed', stop_reason=turn.stop_reason, final_text=final_text,
+                question_text=turn.text if turn.stop_reason == 'user_input_required' else None,
                 partial_text=turn.text if turn.stop_reason == 'length' and context_summary_through is None else None, **usage,
             )
         except SQLiteError as error:

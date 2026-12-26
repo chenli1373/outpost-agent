@@ -250,6 +250,8 @@ class AgentLoop:
                     raise
                 reset_after_summary = False
                 turn = execution.turn
+                if turn.stop_reason == 'user_input_required':
+                    return RunResult('blocked', turn.text, turn_number, turn.stop_reason)
                 if execution.artifact is not None:
                     await emit_observation(
                         self.hooks, self.runtime, task_id, session_id, 'artifact_written',

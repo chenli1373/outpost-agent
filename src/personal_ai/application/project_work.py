@@ -1,5 +1,6 @@
 """项目交办的入口无关规则。目录解析不授予访问权限。"""
 
+import json
 from pathlib import Path
 import re
 from time import time
@@ -58,6 +59,21 @@ class ProjectWork:
     def operation_input(operation):
         return '\n'.join(operation[key] for key in ('shared_prefix', 'fragment', 'shared_suffix')
                          if operation.get(key))
+
+    @classmethod
+    def assignment_prompt(cls, prompt, operation):
+        """保留核对过的原文边界。只有本项与共同要求可进入 Worker 的用户消息。"""
+        if not operation or not operation.get('fragment') or cls.operation_input(operation) != prompt:
+            raise StateConflict('无法核对本项分工与原始输入，请重新确认。')
+        parts = {'本项要求': operation['fragment']}
+        if operation.get('shared_prefix'):
+            parts['共同前置要求'] = operation['shared_prefix']
+        if operation.get('shared_suffix'):
+            parts['共同补充要求'] = operation['shared_suffix']
+        return ('以下是总会话已分配给你的单项委托。直接执行「本项要求」里的全部内容，'
+                '其中的序号和连接词仅表示它在原始列表中的位置，不指向其他任务。'
+                '共同要求适用于本项，整批数量和分工已由总会话处理。只交付本项结果。\n'
+                + json.dumps(parts, ensure_ascii=False))
 
     @staticmethod
     def continuation(prompt, target, candidates):

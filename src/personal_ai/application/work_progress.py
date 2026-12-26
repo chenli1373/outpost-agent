@@ -19,6 +19,7 @@ def work_failure_message(reason):
         'project_trust_revoked': '原目录授权已失效，请重新核对目录。',
         'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+        'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
         'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
         'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
         'docker_sandbox_failed': '沙箱执行或交付校验失败，请核对沙箱配置和授权。',
