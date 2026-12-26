@@ -1408,10 +1408,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         return self.reply(json.dumps(result).encode())
                     active = owner()
                     last = call('/main-conversation?limit=1')['messages']
-                    if self.headers.get('X-Session') != f"{active}:{last[-1]['id'] if last else 0}":
-                        return self.reply(json.dumps(error_payload(
+                    expected_session = f"{active}:{last[-1]['id'] if last else 0}"
+                    if self.headers.get('X-Session') != expected_session:
+                        payload = error_payload(
                             'session_stale', '会话已更新，当前消息尚未发送，请重新读取会话',
-                            retryable=False, state='known')).encode(), status=409)
+                            retryable=False, state='known')
+                        payload['current_session'] = expected_session
+                        return self.reply(json.dumps(payload).encode(), status=409)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
                     if self.path == '/task':

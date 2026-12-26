@@ -6460,11 +6460,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_main_session(session_id)
             except KeyError as error:
                 raise HTTPException(404, '总会话不存在') from error
-        owner = session_id or proactive.active_session_id()
+        # 预测是只读辅助能力。空的总会话不能因为输入预测而创建活动会话，
+        # 否则前端仍持有 `0:0`，下一次真实发送会被误判为 session_stale。
+        owner = session_id or 0
         selection = None
         if model_catalog is not None:
-            selection = daily_model_choice(session_id=owner) if request.space == 'main' else (
-                proactive.session_model(owner) or model_catalog.selection(model_catalog.default))
+            if request.space == 'main':
+                selection = daily_model_choice(session_id=owner) if owner > 0 else model_catalog.selection(model_catalog.default)
+            else:
+                selection = proactive.session_model(owner) or model_catalog.selection(model_catalog.default)
             try:
                 selected_runner, _ = frozen_runner(selection)
             except (OSError, ValueError) as error:
