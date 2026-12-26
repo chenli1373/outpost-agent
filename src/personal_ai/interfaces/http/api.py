@@ -2038,6 +2038,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
                         reason = {
+                            'cancelled': '已按要求取消，未继续执行。',
                             'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
                             'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
                             'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
@@ -2767,22 +2768,26 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('会话已变化，请重新核对操作。')
             WorkConfirmation(store, 'local', owner).claim(request.action, request.task_id, request.message_id,
                                                          prompt=request.prompt, revision=request.revision)
-            result = await apply_confirmed_action(request)
             label = WORK_PROGRESS_ACTIONS[request.action][0]
-            proactive.record_control_history(f'确认{label} #{request.task_id}', result['message'], session_id=owner)
+            result, _ = await apply_confirmed_action(request, owner, f'确认{label} #{request.task_id}')
             return result
 
-        async def apply_confirmed_action(request):
-            # 单项预览和批量操作共用确认流程；批量确认只收口原回执。
+        async def apply_confirmed_action(request, owner, confirmation, *, chat=False):
+            # 先保存确认，避免同步完成的取消通知出现在用户确认之前。
+            receipt = proactive.record_control_history(confirmation, '正在核对操作结果，请勿重复提交。', session_id=owner)
             try:
                 plan = work_progress_plan(request, request.action, {request.task_id})
                 result = await apply_work_action(request, plan)
             except (StateConflict, HTTPException) as error:
                 message = str(error.detail if isinstance(error, HTTPException) else error)
-                proactive.finish_work_control(request.message_id, request.task_id, message, accepted=False)
+                proactive.finish_work_control(request.message_id, request.task_id, message, accepted=False,
+                                              confirmation=receipt)
+                if chat:
+                    return None, receipt
                 raise
-            proactive.finish_work_control(request.message_id, request.task_id, result['message'], accepted=True)
-            return result
+            proactive.finish_work_control(request.message_id, request.task_id, result['message'], accepted=True,
+                                          confirmation=receipt)
+            return result, receipt
 
         async def apply_work_action(request, plan):
             selected = next((row for row in plan['candidates'] if row['id'] == request.task_id), None)
@@ -6349,11 +6354,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                  action=action, revision=revision, confirmed=True)
                     if wechat_generation is not None:
                         validate_share()
-                    result = await apply_confirmed_action(control)
-                    text = result['message']
                 except StateConflict as error:
-                    text = str(error)
-                receipt = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
+                    receipt = proactive.record_control_history(request.prompt, str(error), session_id=bound_owner)
+                else:
+                    _, receipt = await apply_confirmed_action(control, bound_owner, request.prompt, chat=True)
                 return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=bound_owner),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
             if model_catalog is not None or request.model_alias is not None:
@@ -6517,7 +6521,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if (plan := hints.get('work_preview')) and plan['candidates']:
                 channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
                 owner = bound_owner
-                WorkConfirmation(store, channel, owner).offer(plan, message_id)
+                with store.session() as db:
+                    if plan['intent'] in WORK_PROGRESS_ACTIONS:
+                        text = work_preview_text(plan, hints['channel'], receipt=message_id)
+                        if not db.execute("""UPDATE main_conversation_messages SET content=?
+                                WHERE id=? AND session_id=? AND source='reply' AND role='assistant'""",
+                                (text, message_id, owner)).rowcount:
+                            raise StateConflict('会话已变化，请重新核对操作。')
+                    WorkConfirmation(store, channel, owner).offer(plan, message_id, db=db)
             hints.pop('network_owner', None)
             hints.pop('preview_work', None)
             usage = proactive.reply_usage(message_id)

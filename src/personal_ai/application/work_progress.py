@@ -108,11 +108,11 @@ class WorkConfirmation:
         self.session_id = session_id
         self.key = f'work:{owner}:{session_id}'
 
-    def offer(self, plan, message_id):
+    def offer(self, plan, message_id, *, db=None):
         rows = {str(row['id']): row['updated_at'] for row in plan['candidates']}
         self.ledger.record_pending(context_id=f'{self.key}:{message_id}', owner=self.owner, conversation_id=self.session_id,
             kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
-            prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id))
+            prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id), db=db)
 
     def claim(self, action, task, message_id, *, prompt=None, revision=None):
         pending = self.ledger.peek_pending(f'{self.key}:{message_id}', expected_revision=str(message_id))

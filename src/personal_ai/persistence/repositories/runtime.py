@@ -4723,6 +4723,21 @@ class RuntimeStore:
         finish_watch(self, db, task_id, session_id, detail)
         self._event(db, task_id, session_id, 'session_finished', detail)
 
+    def cancel_blocked(self, task_id):
+        """受阻任务已没有运行中的协程，按当前执行轮次原子收口，不推断在途操作结果。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT s.id,s.status FROM runtime_tasks t
+                JOIN runtime_sessions s ON s.task_id=t.id AND s.role='executor'
+                WHERE t.id=? AND t.status='blocked' AND t.session_deleted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM runtime_tool_calls c WHERE c.task_id=t.id
+                    AND (c.status='dispatched' OR (c.status='unknown' AND c.resolution IS NULL)))
+                ORDER BY s.attempt DESC,s.id DESC LIMIT 1""", (task_id,)).fetchone()
+            if not row or row['status'] != 'blocked':
+                return None
+            self._finish(db, task_id, row['id'], 'cancelled', 'cancelled', _now())
+            return row['id']
+
     def pause(self, task_id, session_id):
         return self._set_control_state(task_id, session_id, 'paused', 'task_paused')
 

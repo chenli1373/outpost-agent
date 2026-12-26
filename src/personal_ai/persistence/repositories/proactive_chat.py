@@ -1309,8 +1309,12 @@ class ProactiveChatRecords(WorkContext):
                 raise StateConflict('操作已处理，请查看原回执。')
             db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (message, receipt))
 
-    def finish_work_control(self, receipt, task_id, message, *, accepted):
+    def finish_work_control(self, receipt, task_id, message, *, accepted, confirmation):
         with self.store.session() as db:
+            if not db.execute("""UPDATE main_conversation_messages SET content=?
+                    WHERE id=? AND session_id=? AND role='assistant' AND source='reply'""",
+                    (message, confirmation['reply_message_id'], confirmation['session_id'])).rowcount:
+                raise StateConflict('会话已变化，请重新核对操作。')
             changed = db.execute("""UPDATE work_dispatch_operations SET status=?
                 WHERE receipt=? AND status='waiting' AND json_extract(proposal,'$.action')='manage_work'""",
                 ('accepted' if accepted else 'rejected', receipt)).rowcount

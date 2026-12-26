@@ -1897,7 +1897,16 @@ class RuntimeService:
     async def cancel(self, task_id):
         cleanup = self._request_cancel(task_id)
         if cleanup is None:
-            return False
+            if self._calendar_run(task_id) is not None:
+                return False
+            session_id = self.runtime.cancel_blocked(task_id)
+            if session_id is None:
+                return False
+            self._update_execution_step(task_id, session_id, 'failed', failure='cancelled')
+            await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
+                                   input_id=self.runtime.latest_input_detail(session_id).get('input_id'),
+                                   status='cancelled', reason='cancelled')
+            return True
         await asyncio.shield(cleanup)
         return True
 
