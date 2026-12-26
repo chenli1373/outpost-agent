@@ -207,7 +207,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
         memory_model = memory_model or model
         work = []
-        if history and not proactive_session and session_id is None:
+        focused = None
+        if not proactive_session and delegation_routes is not None and not draft_base:
+            focused = records.numbered_work_context(history, session_id=session_id,
+                shared=shared_tasks if shared_binding is not None else None)
+        if focused is not None:
+            history, work = focused
+            control += '任务引用只表示历史绑定，不证明当前状态。查询进度、结果、失败原因必须调用 manage_work。'
+        elif history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
         if delegation_routes is not None:
@@ -349,6 +356,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         history_ids = {number for mid in reply_ids() for number in dependencies.get(mid, ())}
 
         included_replies = reply_ids()
+        if focused is not None and shared_binding is not None:
+            work_sources.update(records.history_work_sources(included_replies))
         if not proactive_session and shared_binding is None:
             work_sources = records.history_work_sources(included_replies)
         work_ids = {task for mid in included_replies for task in (work_sources.get(mid) or ())}

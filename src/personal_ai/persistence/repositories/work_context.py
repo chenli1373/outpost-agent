@@ -167,6 +167,41 @@ class WorkContext:
         return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
                 for ref in refs for item in self._entries(db, owner, exact=ref[0])]
 
+    def numbered_work_context(self, history, *, session_id=None, shared=None):
+        """按当前消息的显式引用检索。只决定提供哪些资料，不判断请求的动作。"""
+        if not history or history[-1]['role'] != 'user':
+            return None
+        query = history[-1]['content']
+        numbers = set()
+        for match in re.finditer(r'[#＃]([1-9][0-9]{0,17})(?![0-9])', query):
+            if not query[:match.start()].rstrip().endswith(('计划','回执','消息','版本','材料','产物','文件','审批')):
+                numbers.add(int(match[1]))
+        if not numbers:
+            return None
+        if shared is not None:
+            numbers.intersection_update(shared)
+        with self.store.session() as db:
+            owner = session_id or self._current(db)
+            rows = db.execute("""SELECT l.task,max(m.id) AS receipt FROM main_work_tasks l
+                JOIN main_conversation_messages m ON m.id=l.receipt
+                LEFT JOIN main_work_changes c ON c.owner=m.session_id AND c.message=m.id
+                WHERE m.session_id=? AND m.id<? AND c.message IS NULL
+                AND l.task IN (SELECT value FROM json_each(?)) GROUP BY l.task ORDER BY l.task LIMIT 32""",
+                (owner, history[-1]['id'], json.dumps(sorted(numbers)))).fetchall()
+            if not rows and not re.search(r'(?<!定时)任务\s*[#＃][1-9]', query):
+                return None
+            # 不展开历史结果、路径、任务名称或其他批次；实时详情由 manage_work 复核。
+            refs = [{'id':row['receipt'], 'kind':'任务引用', 'text':f"任务 #{row['task']}"} for row in rows]
+            # 保留紧邻的普通讨论，支持“按刚才的说法修改 #...”而不带入其他任务回执。
+            recent = history[-1:]
+            if (len(history) >= 3 and history[-3]['role'] == 'user' and history[-2]['source'] == 'reply'
+                    and not any(re.search(r'[#＃][0-9]', r['content']) for r in history[-3:-1])
+                    and not db.execute('''SELECT 1 FROM work_dispatch_operations WHERE receipt=?
+                        UNION ALL SELECT 1 FROM main_work_changes WHERE owner=? AND message IN (?,?)''',
+                        (history[-2]['id'], owner, history[-2]['id'], history[-3]['id'])).fetchone()):
+                recent = history[-3:]
+            return recent, refs
+
     def conversation_context(self, history, *, identity=None, byte_limit=24000, hints=None):
         with self.store.session() as db:
             owner = self._current(db)
