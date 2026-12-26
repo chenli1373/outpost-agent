@@ -4,9 +4,10 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'client_control', 'inbox', 'draft_version']);
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
 
-const newTaskFields = {
+const workFields = {
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
-  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '仅 current/project 或 new_task：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
+  fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；只改格式时省略。' },
+  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '重建时只逐字摘录用户原始输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
   requires_file: {type: 'boolean', description: '新任务要求生成、保存或修改文件时必须为 true。只需文字、读取已有文件或引用文件时省略。'},
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
@@ -22,6 +23,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       return {content: [{type: 'text', text}], details: {action: 'draft'}, terminate: true};
     },
   });
+  let correctionScope: string | undefined;
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
@@ -30,7 +32,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
-        ...newTaskFields,
+        ...workFields,
         shared_prefix: { type: 'string', maxLength: 4096, description: '仅 batch：原文开头的共同引导语（包括冒号前的交办说明）和明确适用于所有独立项的共同约束，逐字引用。没有则省略。' },
         shared_suffix: { type: 'string', maxLength: 4096, description: '仅 batch：原文末尾明确适用于所有独立项的共同约束，逐字引用。不要漏掉或只给最后一项。没有则省略。' },
         operations: {
@@ -38,7 +40,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
           description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。共同约束用 shared_prefix、shared_suffix，不在 fragment 重复。只在工作相互独立时拆分；要求整体执行或存在依赖时先澄清，不派发。控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target'], properties: {
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },
-            ...newTaskFields,
+            ...workFields,
             fragment: { type: 'string', minLength: 1 },
             target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
             operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
@@ -52,7 +54,29 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     exposure: 'model-only',
     defaultActive: true,
     promptSnippet: '仅在用户明确交办持久工作时使用',
-    async execute(_id, args) {
+    async execute(_id, args, _signal, _update, ctx) {
+      // 只在本轮 Pi 内提示一次逐字摘录错误。最终可见范围和任务归属仍由后端校验。
+      const items = args.operations ?? [args];
+      const quotes = items.flatMap(item => item.context_quotes ?? []);
+      if (quotes.length || correctionScope) {
+        const scope = JSON.stringify([args.action, args.shared_prefix, args.shared_suffix,
+          items.map(item => [item.target, 'kind' in item ? item.kind : args.action,
+            'fragment' in item ? item.fragment : null, item.fresh_context, !!item.context_quotes?.length])]);
+        if (correctionScope && correctionScope !== scope) {
+          return {content: [{type: 'text', text: '材料修正改变了任务范围，未派发。'}], details: {}, isError: true, terminate: true};
+        }
+        if (!correctionScope) {
+          const entry = ctx.sessionManager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'user');
+          if (entry?.type === 'message' && entry.message.role === 'user') {
+            const content = entry.message.content;
+            const text = typeof content === 'string' ? content : content.map(p => p.type === 'text' ? p.text : '').join('\n');
+            if (quotes.some(q => !text.includes(q) && !text.includes(JSON.stringify(q).slice(1, -1)))) {
+              correctionScope = scope;
+              throw new Error('尚未派发。context_quotes 含非原文，请仅修正摘录，逐段照抄用户原话，保留数字、标点及空格，不要拼接或改写。不能核对时请用户补充，不得取消材料限制。');
+            }
+          }
+        }
+      }
       return { content: [{ type: 'text', text: '已将任务去向交给 Outpost 核对。' }], details: args, terminate: true };
     },
   });

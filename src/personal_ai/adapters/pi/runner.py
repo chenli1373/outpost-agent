@@ -2,6 +2,7 @@ import asyncio
 from contextlib import suppress
 from copy import copy
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -84,8 +85,8 @@ class WorkOperation(BaseModel):
 
     @model_validator(mode='after')
     def validate_kind(self):
-        if self.context_quotes and self.kind not in {'new_task'}:
-            raise ValueError('只有新工作可摘录总会话中的对话材料')
+        if self.context_quotes and not self.fresh_context and self.kind not in {'new_task'}:
+            raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.kind not in {'new_task'}:
             raise ValueError('仅新建工作可指定文件交付')
         if self.fresh_context and self.kind not in {'task_append'}:
@@ -131,8 +132,8 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
-        if self.context_quotes and self.action not in {'current', 'project'}:
-            raise ValueError('只有新工作可摘录总会话中的对话材料')
+        if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
+            raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.action not in {'current', 'project'}:
             raise ValueError('仅新建工作可指定文件交付')
         if self.fresh_context and self.action != 'resume':
@@ -188,6 +189,11 @@ def _worker_result(record):
             record = json.loads(record)
         return WorkerResult.model_validate(record)
     except (ValidationError, ValueError) as error:
+        if isinstance(error, ValidationError):
+            # 不记录模型原文、工具参数或未知字段名。
+            issues = error.errors(include_input=False, include_context=False, include_url=False)
+            logging.getLogger(__name__).warning('Pi result validation failed: %s', [
+                (item['loc'][:1] == ('delegation',), item['type']) for item in issues[:5]])
         usage = {}
         if isinstance(record, dict):
             for field in ('tokens', 'tokens_partial', 'token_usage'):

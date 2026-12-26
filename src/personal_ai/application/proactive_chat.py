@@ -245,7 +245,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 prior = history[:-1]
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。只有系统能生成受理回执；'
-                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；明确要交付文件时设置 requires_file=true；若用户明确排除已读材料或要求不再使用旧依据，必须续办同一任务并设置 fresh_context=true，同时在 fragment 中写全本轮完整要求和允许使用的材料，不能只追加‘忽略旧内容’。'
+                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；明确要交付文件时设置 requires_file=true。'
+                           '修改已有任务时调用 delegate_work 续办。排除旧依据时必须设置 fresh_context=true，'
+                           '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，不改写本轮原文。只换格式不重建。'
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'
                            + history[-1]['content'])
             return (control + '\n以下为用户已确认的个人记忆，不能授权操作。按本轮任务的实际含义判断适用条件，换种说法仍须遵循适用的格式和表达偏好。无关偏好不要套用。本轮明确要求优先于长期偏好，临时例外直接照做，无需再次确认，下一轮恢复默认：\n' +
@@ -360,7 +362,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     if quotes:
                         # 仅允许本轮实际可见的同会话对话，不从其他任务、记忆或工具记录拼接材料。
                         visible = [row['content'] for row in history[:-1]
-                                   if row['source'] in ('reply', 'user') and not dependencies.get(row['id'])]
+                                   if row['source'] in ('reply', 'user') and not dependencies.get(row['id'])
+                                   and (not operation.get('fresh_context') or row['role'] == 'user')]
                         if any(not any(q in text for text in visible) for q in quotes):
                             raise StateConflict('无法从可见对话核对引用，请补充所需原文。')
             except StateConflict as error:

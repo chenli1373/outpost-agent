@@ -2015,13 +2015,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     lines = [title]
 
                     result = snapshot.get('result') or {}
-                    raw = ' '.join(str(result.get('text') or '').split())
+                    raw = str(result.get('text') or '').strip()
                     if raw:
                         # Keep the receipt scannable. The task session remains the source for the full
                         # response, so do not dump a long model answer into the main conversation.
                         clipped = len(raw) > 900
                         summary = raw[:897].rstrip() + '…' if clipped else raw
-                        lines += ['', '完成内容：', f'- {summary}']
+                        lines += ['', '完成内容：', summary]
                         if clipped:
                             lines.append('完整结果：请打开对应的任务会话查看')
 
@@ -3902,6 +3902,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if selected and action == 'resume':
                 task_id = selected['id']
                 if selected['status'] == 'running':
+                    if route.get('fresh_context'):
+                        if await runtime_service.pause(task_id, validate_target=validate_target):
+                            return {'started': False, 'message': f'已暂停任务 #{task_id}，未把新要求加入旧上下文。请先核对已发出的操作。'}
+                        raise StateConflict('任务状态已变化，未提交材料变更。')
                     def bind_queue(db, number):
                         validate_target(db)
                         proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
@@ -3914,7 +3918,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, directory_trust=trust, project_rules_choice='keep',
-                    fresh_context=bool(route.get('fresh_context')), record_input=bind_input,
+                    fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
+                    record_input=bind_input,
                     validate_target=validate_target,
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
                 if handle is None:

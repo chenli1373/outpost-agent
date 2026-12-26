@@ -65,7 +65,9 @@ class ProjectWork:
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
         if len(numbers) == 1:
             number = next(iter(numbers))
-            if target.strip() in ('#' + number, '＃' + number):
+            # 提案可以保留用户写在编号前的任务标签；编号仍须与原文唯一引用完全相同。
+            match = re.fullmatch(r'(?:任务\s*)?[#＃]([1-9][0-9]*)', target.strip())
+            if match and match[1] == number:
                 return next((row for row in candidates if str(row['id']) == number), None)
         if not numbers and target.strip() and target.strip() in prompt:
             matches = [row for row in candidates if row['title'] == target.strip()]
