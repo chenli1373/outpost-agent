@@ -1007,7 +1007,7 @@ function render() {
     empty.id = 'empty';
     element(empty,'span',area === 'proactive' ? '主动聊天' : (current === hub ? '工作进展' : '主会话'),'empty-kicker');
     element(empty,'h2',area === 'proactive' ? '想聊点什么？' : (current === hub ? '接下来处理什么？' : '有什么想聊的？'));
-    element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问；需要持续处理的事情，再保存为工作摘要。' : '输入一句话开始，也可以从左侧切换会话。'));
+    element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问，也可以交代一件事情。' : '输入一句话开始，也可以从左侧切换会话。'));
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkProgressDialogue('现在有哪些工作？'),'secondary');
@@ -2201,8 +2201,6 @@ function hubChoices(content, plan) {
   const active = !plan.closed && !busy;
   if (active && ['create','route'].includes(plan.intent)) {
     element(content,'p','创建后会在后台处理，方便查看进度和找回成果。仅使用本次要求，不授予额外权限。','inspector-intro');
-    button(content,'确认工作摘要',()=>runHub(plan), 'primary');
-    button(content,'暂不创建',()=>{plan.closed=true;render();editor.focus();});
   }
   for (const row of plan.candidates) {
     const card = element(content,'section','',`hub-work${row.focused ? ' focused' : ''}`);
@@ -2294,8 +2292,13 @@ async function submitWorkProgressDialogue(text, queued=false) {
     for (const m of hub.messages) if (m.plan) m.plan.closed = true;
     const inline = plan.intent==='reply' && plan.message.length<=8000 ? {original:plan.original,draft:plan.message} : undefined;
     hub.messages.push({role:'assistant',content:plan.message,plan,inline});
-    advance = !plan.requires_confirmation;
+    const directCreate = plan.requires_confirmation && ['create','route'].includes(plan.intent);
+    advance = !plan.requires_confirmation || directCreate;
     $('#notice').textContent = '';
+    if (directCreate) {
+      busy = false;
+      await runHub(plan);
+    }
     await refreshNavigationSummary();
   } catch (error) {
     if (hub.messages.at(-1)?.role==='user') {
