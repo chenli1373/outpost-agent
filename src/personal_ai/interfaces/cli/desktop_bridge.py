@@ -280,11 +280,22 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         for item in task['artifacts']:
             if item['kind'] not in ('runtime_response', 'runtime_file'):
                 continue
-            if version and str(item['id']) == version[0]:
-                return {'content': call(base + '/artifacts/' + version[0])['content']}
+            if version:
+                if str(item['id']) == version[0]:
+                    return {'content': call(base + '/artifacts/' + version[0])['content']}
+                continue
             location = item.get('file_path') if item['kind'] == 'runtime_file' else None
-            feedback = call(base + '/artifacts/' + str(item['id']) + '/feedback')
+            # Feedback requires a completed task and execution round; older files remain readable.
+            feedback = None
+            if task['status'] == 'completed':
+                try:
+                    feedback = call(base + '/artifacts/' + str(item['id']) + '/feedback')
+                except HTTPError as error:
+                    if error.code != 409:
+                        raise
+                    error.close()
             files.append(dict(id=item['id'], name=Path(location).name if location else '任务结果',
+                              feedback_available=feedback is not None, published=bool(item.get('archive_path')),
                               file_url=(f'/artifact-file/{number}/{item["id"]}' if location else None),
                               version=item['version'], accepted=item['id'] in task.get('accepted_artifact_ids', ()),
                               feedback=feedback.get('notes', feedback.get('items', [])) if isinstance(feedback, dict) else [],
@@ -722,14 +733,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 # 客户端取消请求时，连接断开是正常的，不要污染启动终端。
                 return
 
-        def send_artifact_file(self, path, *, name, download):
-            try:
-                size = path.stat().st_size
-                if not path.is_file() or size > 128 * 1024 * 1024:
-                    return self.send_error(404)
-                content = path.read_bytes()
-            except (OSError, ValueError):
-                return self.send_error(404)
+        def send_artifact_file(self, content, *, name, download):
+            if len(content) > 128 * 1024 * 1024:
+                return self.send_error(413)
             mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
             disposition = 'attachment' if download else 'inline'
             clean_name = name.replace('\\', '_').replace('"', '_').replace('\r', '_').replace('\n', '_')
@@ -823,11 +829,15 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     location = item.get('file_path') if item else None
                     if not location:
                         return self.send_error(404)
-                    path = Path(location).resolve(strict=True)
-                    if not path.is_file():
-                        return self.send_error(404)
-                    return self.send_artifact_file(path, name=path.name, download=parsed.query == 'download=1')
-                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    # Deliver the exact bytes checked by the Runtime, never a mutable working copy.
+                    suffix = '?published=true' if item.get('archive_path') else ''
+                    result = call(f'/runtime/tasks/{task_id}/artifacts/{artifact_id}{suffix}')
+                    return self.send_artifact_file(result['content'].encode('utf-8'), name=Path(location).name,
+                                                   download=parsed.query == 'download=1')
+                except HTTPError as error:
+                    return self.reply(json.dumps({'error': self.upstream_error(error)},
+                                                 ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
                     return self.send_error(404)
             parsed = urlsplit(self.path)
             if match := re.fullmatch(r'/environment/([1-9][0-9]*)', parsed.path):
@@ -1465,7 +1475,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps(dict(messages=messages, owner=active,
                         history_has_more=bool(result.get('history_has_more'))), ensure_ascii=False).encode())
                 rows = call('/runtime/sessions?picker=true&include_main_conversation=true')
-                sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
+                sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title'],
+                             **({'updated_at': row['updated_at']} if row.get('updated_at') else {})}
                             for row in rows if str(row['session_id']).startswith('main-conversation:')]
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=active,
                                history_has_more=bool(result.get('history_has_more')),
