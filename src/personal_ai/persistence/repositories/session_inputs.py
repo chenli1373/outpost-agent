@@ -42,6 +42,16 @@ class SessionInputs:
             if 'runtime_message_id' not in columns:
                 db.execute('ALTER TABLE runtime_input_queue ADD COLUMN runtime_message_id INTEGER')
             db.execute('CREATE INDEX IF NOT EXISTS runtime_input_runtime_message ON runtime_input_queue(runtime_message_id)')
+            db.execute('BEGIN IMMEDIATE')
+            # 独立入口没有总会话回执；已有回执则必须与队列指向同一任务，且尚未绑定输入。
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
+                db.execute("""UPDATE runtime_input_queue SET status='draft'
+                    WHERE status='queued' AND source='local' AND id IN (
+                        SELECT q.id FROM work_receipt_queue r JOIN runtime_input_queue q ON q.id=r.queue_id
+                        LEFT JOIN main_work_tasks l ON l.receipt=r.receipt
+                        WHERE q.status='queued' AND q.source='local'
+                          AND (l.task IS NOT q.task_id OR l.input_id IS NOT NULL)
+                    )""")
             # 旧队列不能凭目录或最新会话推断归属。异常项仅转为可取回草稿。
             invalid = []
             for row in db.execute("""SELECT q.*,s.task_id AS worker_task,s.role,
