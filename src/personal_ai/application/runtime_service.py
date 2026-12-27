@@ -934,12 +934,16 @@ class RuntimeService:
         except (KeyError, OSError, StateConflict, ValueError):
             return
 
+    def _exclusive_turn(self, task_id, permission):
+        private = self._project_delivery_directory(task_id) if permission and permission.write_roots else None
+        return requires_exclusive_turn(permission, private_delivery=private)
+
     def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False, upload=None):
         # 首次响应必须反映提交时的队列状态，无需等到 Worker 开始运行或有新通知。
         initial_wait = None
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
         if not paused and isinstance(self._slots, ExecutionSlots) and not self.runtime.dependencies.status(task_id):
-            initial_wait = self._slots.wait_reason(bool(overwrite) or requires_exclusive_turn(permission))
+            initial_wait = self._slots.wait_reason(bool(overwrite) or self._exclusive_turn(task_id, permission))
             if initial_wait:
                 self.runtime.execution_queue_state(task_id, session_id, initial_wait)
         if ordered_input:
@@ -1275,7 +1279,7 @@ class RuntimeService:
 
             while True:
                 await resume_event.wait()
-                exclusive = exclusive or requires_exclusive_turn(permission)
+                exclusive = exclusive or self._exclusive_turn(task_id, permission)
                 if isinstance(self._slots, ExecutionSlots):
                     await self._slots.acquire(exclusive=exclusive, waiting=waiting)
                 else:
@@ -1285,7 +1289,7 @@ class RuntimeService:
                         waited = True
                         self.runtime.execution_queue_state(task_id, session_id)
                         queued = None
-                    if resume_event.is_set() and (exclusive or not requires_exclusive_turn(permission)):
+                    if resume_event.is_set() and (exclusive or not self._exclusive_turn(task_id, permission)):
                         return waited
                 except BaseException:
                     release_slot()
@@ -1425,9 +1429,11 @@ class RuntimeService:
             adapter = self.model_adapter_factory(selection) if selection else self.adapter_factory()
             if isinstance(adapter, PiModelAdapter):
                 def check_dispatch():
-                    if not exclusive and requires_exclusive_turn(permission):
+                    if reason := self._dispatch_permission_blocker(task_id, permission):
+                        return reason
+                    if not exclusive and self._exclusive_turn(task_id, permission):
                         return 'execution_scope_changed'
-                    return self._dispatch_permission_blocker(task_id, permission)
+                    return None
 
                 adapter.dispatch_permission_blocker = check_dispatch
             if scheduled is not None and isinstance(adapter, PiModelAdapter):

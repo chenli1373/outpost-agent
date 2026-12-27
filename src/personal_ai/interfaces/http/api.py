@@ -2885,8 +2885,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not handle:
                     raise StateConflict('当前状态或授权不允许重试，请先核对待办和工具记录。')
                 runtime.event(task_id, handle.session_id, 'work_progress_focus', {'action': 'retry'})
+                waiting = runtime.execution_wait_reason(task_id)
+                progress = f'重试已排队，{waiting}' if waiting else '已按原要求开始重试'
                 return dict(task_id=task_id, action=request.action, status='running', session_id=handle.session_id,
-                            attempt_id=handle.attempt_id, message=f'任务 #{task_id} 已按原要求开始重试，原记录已保留。')
+                            attempt_id=handle.attempt_id, message=f'任务 #{task_id} {progress}，原记录已保留。')
             elif request.action == 'update':
                 require_task_model(task_id)
                 if selected['status'] == 'running':
