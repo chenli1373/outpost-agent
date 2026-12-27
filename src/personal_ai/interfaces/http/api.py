@@ -5921,10 +5921,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     expires > monotonic() for expires in foreground_chat_clients.values()):
                 desktop_notifications.proactive(proactive.proactive_session()['id'])
 
-        # 前台总会话已由 foreground_reply 串行化。不能再排到所控制的 Worker 后面，
-        # 否则暂停、取消等提案只能在该工作结束后才开始解析。
-        foreground = source == 'reply' and workspace_chat and not proactive_session
-        async with nullcontext() if foreground else auxiliary:
+        # 用户回复已由 foreground_reply 按角色串行化。Companion 不访问工作区，
+        # 不应与 Worker 争抢独占槽；仅自动主动消息仍需等待后台空闲。
+        async with nullcontext() if source == 'reply' else auxiliary:
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
