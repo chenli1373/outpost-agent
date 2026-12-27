@@ -446,11 +446,18 @@ class Memory:
             return [row for row in current.values() if not (local_slots and row['scope'] == 'global'
                     and row['key'].startswith('natural_') and preference_slot(row['value']) in local_slots)]
 
-    def main_context(self, model):
-        if not self.sharing('main-conversation', model):
+    def shared_preference_context(self, model, *, consumer='main'):
+        """返回经明确共享的用户偏好；不代表消费者可以读取对方会话。"""
+        if consumer not in {'main', 'companion'} or not self.sharing('main-conversation', model):
             return []
         return [row for row in self.active_for('global')
                 if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
+
+    def main_context(self, model):
+        return self.shared_preference_context(model, consumer='main')
+
+    def companion_context(self, model):
+        return self.shared_preference_context(model, consumer='companion')
 
     def shared_context(self, model, binding, session_id):
         if (not session_id or not binding or not binding['active'] or binding['main_session_id'] != session_id

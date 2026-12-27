@@ -11,6 +11,49 @@ def anchors(query):
     return tuple(dict.fromkeys((a or b).lower() for a, b in _ANCHOR.findall(query)))[:8]
 
 
+_TOPIC_STOP = {
+    '之前', '刚才', '现在', '最近', '那个', '这个', '一篇', '一份', '一个', '几个',
+    '故事', '文章', '任务', '工作', '事情', '结果', '状态', '进度', '版本', '内容',
+    '看看', '查看', '查下', '查一下', '帮我', '请帮', '写完', '做好', '完成',
+    '不要', '继续', '修改', '改一下', '分别', '各自', '有没有', '是否',
+}
+_TOPIC_EDGE = set('的了呢吗吧啊那这和与或把被对在从是有没将要很都也再个篇我写看查做完好新任怎么')
+
+
+def topic_terms(text):
+    """提取用于历史主题检索的保守词片段，不用于任务选择或执行。"""
+    text = str(text or '')
+    found = set()
+    for run in re.findall(r'[一-鿿]{2,}', text):
+        for size in (2, 3, 4):
+            found.update(run[index:index + size] for index in range(len(run) - size + 1))
+    found.update(re.findall(r'(?<![a-z0-9])([a-z][a-z0-9_.-]{2,})', text.casefold()))
+    return {term for term in found
+            if term not in _TOPIC_STOP
+            and not any(word in term for word in _TOPIC_STOP)
+            and not any(char in _TOPIC_EDGE for char in term)}
+
+
+def has_distinct_work_topic(query, titles):
+    """判断当前输入是否包含一个相对少见的、已登记工作主题。
+
+    这只控制历史检索范围，不能选择任务、改变路由或授权操作。常见功能词和
+    工作管理词不会触发收窄，避免把所有旧工作带入上下文。
+    """
+    if len(query) > 600:
+        return False
+    wanted = topic_terms(query)
+    if not wanted:
+        return False
+    frequency = {term: 0 for term in wanted}
+    count = 0
+    for title in titles:
+        count += 1
+        for term in wanted & topic_terms(str(title or '')[:160]):
+            frequency[term] += 1
+    return count >= 8 and any(0 < hits <= min(6, max(2, count // 5))
+                              for hits in frequency.values())
+
 def excerpt(text, terms):
     """引文和编号比首尾截取可靠，保留命中处的邻近原话。"""
     if not terms:

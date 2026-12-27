@@ -1,5 +1,5 @@
 """主会话回复、交办建议与受限的主动聊天。"""
-from .agent_execution import AgentProfile, agent_budget, execute_agent
+from .agent_execution import AgentProfile, AgentRole, agent_budget, execute_agent
 from .network_consent import NetworkConsent
 from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, work_failure_message
 from .project_work import ProjectWork
@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 # 主动聊天只允许无工作上下文的公开网络查询；本地文件、Shell、任务和写入工具不在此能力集合中。
 PROACTIVE_CHAT_PROFILE = AgentProfile(
     name='proactive_chat',
+    role=AgentRole.COMPANION,
+    context_scope='companion',
     tools=('web_search', 'web_fetch'),
     capabilities=('network.read',),
     side_effect='controlled',
@@ -256,6 +258,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                         '只查看进度、已有结果或失败原因用 manage_work。inspect 会结束本轮，不能用作执行前的检查。'
                         '明确要求原任务继续产出或改变交付内容，单项直接用 delegate_work(action=resume)，'
                         '无需先查状态或读取旧结果，原工作会话负责接续。仅解除暂停用 manage_work(operation=resume)。')
+        elif (not proactive_session and session_id is None and len(history) >= 24
+              and (hints or {}).get('dispatch', {}).get('focused_topic')):
+            # 标题只用于限制回溯；不把候选编号、目录、状态或其他任务的正文送给模型。
+            history = records.adjacent_discussion(history)
         elif history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
@@ -277,7 +283,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         def read_memories():
             if shared_binding is not None:
                 return memory.shared_context(memory_model, shared_binding(), session_id)
-            return memory.main_context(memory_model)
+            return memory.companion_context(memory_model) if proactive_session else memory.main_context(memory_model)
 
         available, memories, diagnostics = [], [], {}
         reasons = {}

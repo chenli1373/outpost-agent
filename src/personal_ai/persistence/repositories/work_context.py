@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start
+from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start, topic_terms
 from ...domain.preference import limits_previous_feedback, one_off_feedback
 from ...domain.work_summary import WorkSummary
 from ...domain.work_events import events_from_statement, repeated_methods, review_observations
@@ -82,7 +82,7 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None, recall=False):
+    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None, recall=False, focused=False):
         if not owner:
             return []
         if item_number is None and not exact and not search:
@@ -141,6 +141,26 @@ class WorkContext:
                 selected[item['id']] = item
         if recall:
             return [item for _, item in sorted(items, key=lambda entry: (entry[0], entry[1]['id']))[-3:]]
+        if focused:
+            # 长会话的主题查询只返回与当前主题有证据关联的原话；不能把最近
+            # 的审批、其他任务状态和无关计划按固定类别一并带入模型。
+            focus = topic_terms(query)
+            # 长的连续主题词优先；例如“小水獭”命中时不因“小水壶”等
+            # 二字片段把其他任务的正文带入。只有没有可靠长词命中时才退回二字词。
+            long_focus = {term for term in focus if len(term) >= 3}
+            long_ranked = []
+            short_ranked = []
+            for _, item in items:
+                terms = topic_terms(item['text'][:1500])
+                long_match = len(long_focus & terms)
+                short_match = len(focus & terms)
+                if long_match:
+                    long_ranked.append((long_match, item['id'], item))
+                elif short_match:
+                    short_ranked.append((short_match, item['id'], item))
+            ranked = long_ranked or short_ranked
+            ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+            return [item for _, _, item in sorted(ranked[:8], key=lambda entry: entry[1])]
         take(items[:1])
         take(items[-5:])
         for kind in ('用户变更', '用户更正', '用户选择', '用户回答', '用户要求', '目标与进度', '任务状态'):
@@ -166,6 +186,20 @@ class WorkContext:
             ORDER BY message LIMIT 4""", (owner, current))
         return [dict(item, kind='用户指定参考资料', text=item['text'][:480])
                 for ref in refs for item in self._entries(db, owner, exact=ref[0])]
+
+    def adjacent_discussion(self, history, *, db=None, owner=None):
+        if db is None:
+            with self.store.session() as connection:
+                return self.adjacent_discussion(history, db=connection, owner=self._current(connection))
+        # 保留紧邻的普通讨论，支持“按刚才的说法修改 #...”而不带入其他任务回执。
+        recent = history[-1:]
+        if (len(history) >= 3 and history[-3]['role'] == 'user' and history[-2]['source'] == 'reply'
+                and not any(re.search(r'[#＃][0-9]', r['content']) for r in history[-3:-1])
+                and not db.execute('''SELECT 1 FROM work_dispatch_operations WHERE receipt=?
+                    UNION ALL SELECT 1 FROM main_work_changes WHERE owner=? AND message IN (?,?)''',
+                    (history[-2]['id'], owner, history[-2]['id'], history[-3]['id'])).fetchone()):
+            recent = history[-3:]
+        return recent
 
     def numbered_work_context(self, history, *, session_id=None, shared=None):
         """按当前消息的显式引用检索。只决定提供哪些资料，不判断请求的动作。"""
@@ -210,14 +244,7 @@ class WorkContext:
                       AND NOT EXISTS (SELECT 1 FROM runtime_artifacts a WHERE a.task_id=t.id
                           AND a.kind!='runtime_response')""", (rows[0]['task'],)).fetchone():
                 refs[0]['text'] += '（历史产物仅有聊天回复，未登记文件）'
-            # 保留紧邻的普通讨论，支持“按刚才的说法修改 #...”而不带入其他任务回执。
-            recent = history[-1:]
-            if (len(history) >= 3 and history[-3]['role'] == 'user' and history[-2]['source'] == 'reply'
-                    and not any(re.search(r'[#＃][0-9]', r['content']) for r in history[-3:-1])
-                    and not db.execute('''SELECT 1 FROM work_dispatch_operations WHERE receipt=?
-                        UNION ALL SELECT 1 FROM main_work_changes WHERE owner=? AND message IN (?,?)''',
-                        (history[-2]['id'], owner, history[-2]['id'], history[-3]['id'])).fetchone()):
-                recent = history[-3:]
+            recent = self.adjacent_discussion(history, db=db, owner=owner)
             # 本机紧邻的同任务修改可以作为重新选材的原文。不能把整批、旧 Worker 或助手产物带回来。
             if (shared is None and len(numbers) == 1 and rows and len(history) >= 3
                     and history[-2]['source'] == 'work_receipt' and history[-2]['id'] == rows[0]['receipt']
@@ -267,8 +294,9 @@ class WorkContext:
                 recent = [row for row in recent if row['id'] > through or row['source'] == 'work_receipt'
                           or row in recent[-3:]]
             summary = WorkSummary() if current or len(history) >= 16 else None
+            focused = bool((hints or {}).get('dispatch', {}).get('focused_topic'))
             earlier = self._entries(db, owner, before=history[0]['id'], after=through,
-                                    query=history[-1]['content'], summary=summary)
+                                    query=history[-1]['content'], summary=summary, focused=focused)
             if snapshot:
                 # 空闲摘要没有保留全部细节，明确的编号或短语按原工作范围回查。
                 if anchors(history[-1]['content']):
@@ -291,10 +319,11 @@ class WorkContext:
             for row in recent:
                 if row['source'] == 'work_receipt' and row['id'] not in changes:
                     row['content'] = _task_info(db, row['id'], row['content'])
-            earlier.extend(self._references(db, owner, current))
-            overview = work_items.listing(db, owner, limit=8)
-            if overview:
-                earlier.append({'未完成工作': overview, '当前事项编号': current or None})
+            if not focused:
+                earlier.extend(self._references(db, owner, current))
+                overview = work_items.listing(db, owner, limit=8)
+                if overview:
+                    earlier.append({'未完成工作': overview, '当前事项编号': current or None})
             return distinct_history(recent, earlier)
 
     def _summary(self, db, owner, number):

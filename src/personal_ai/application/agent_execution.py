@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
+from enum import StrEnum
 import logging
 
 logger = logging.getLogger(__name__)
@@ -34,13 +35,31 @@ from ..runtime.hooks import RuntimeHooks
 from ..observability.trace_context import current_trace_id, TraceStore
 
 
+class AgentRole(StrEnum):
+    """稳定的逻辑 Agent 身份；共享执行基础设施，不共享默认上下文。"""
+
+    MAIN = "main"
+    WORKER = "worker"
+    COMPANION = "companion"
+
+
 @dataclass(frozen=True)
 class AgentProfile:
     name: str
+    role: AgentRole = AgentRole.MAIN
+    context_scope: str = "main"
     tools: tuple[str, ...] = ()
     capabilities: tuple[str, ...] = ()
     side_effect: str = "none"
     approval: str = "automatic_if_authorized"
+
+    def __post_init__(self):
+        if not self.name or not self.context_scope:
+            raise ValueError('Agent profile requires name and context scope')
+        if self.role == AgentRole.COMPANION and self.context_scope not in {'companion', 'shared-preferences'}:
+            raise ValueError('Companion agent cannot use a work or main context scope')
+        if self.role == AgentRole.COMPANION and set(self.tools) - {'web_search', 'web_fetch'}:
+            raise ValueError('Companion agent tool allowlist contains a non-public tool')
 
 
 @dataclass(frozen=True)
@@ -208,6 +227,11 @@ class AgentExecutionService:
                       authorize_in_transaction=None, validate_result=None,
                       save_result=None, save_cancelled=None, on_event=None, foreground=None, gateway=None) -> AgentResult:
         events = []
+        if request.profile.role == AgentRole.COMPANION and request.work_routing:
+            raise ValueError('Companion agent cannot dispatch work')
+        if request.profile.role == AgentRole.WORKER and request.context_budget is None:
+            # Worker budgets are normally supplied by Runtime; make the invariant explicit.
+            raise ValueError('Worker agent requires a Runtime context budget')
         call_id = started = None
         reason, tokens, tokens_partial = 'failed', None, False
         token_usage = None
@@ -295,7 +319,7 @@ async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', 
     """统一执行入口；业务层只拿正文，生命周期由 AgentExecutionService 管理。"""
     if profile is None:
         profile = (AgentProfile(
-                    name=kind,
+                    name=kind, role=AgentRole.MAIN, context_scope='main',
                     # Workspace conversations expose the same native Pi capability set as
                     # Runtime tasks.  PolicyReview/PermissionBroker still gate every
                     # side effect; omitting edit/write here silently made the main
@@ -303,7 +327,7 @@ async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', 
                     tools=('read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'),
                     capabilities=('document.read', 'artifact.edit', 'artifact.write',
                                   'shell.command', 'network.read'),
-                    side_effect='controlled', approval='policy_required') if foreground else AgentProfile(name=kind))
+                    side_effect='controlled', approval='policy_required') if foreground else AgentProfile(name=kind, role=AgentRole.MAIN, context_scope='main'))
     elif profile.tools and foreground is None:
         raise ValueError('tool-enabled agent profiles require a foreground runtime')
     request = AgentRequest(

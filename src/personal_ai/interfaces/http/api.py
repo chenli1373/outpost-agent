@@ -92,6 +92,7 @@ from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTEN
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
+from ...domain.conversation_quality import has_distinct_work_topic
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
 from ...application.execution_slots import ExecutionSlots
@@ -1943,7 +1944,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks, background_supervisor
         with (state / 'service.lock').open('a') as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquire_lock(lock, blocking=False)
             except BlockingIOError as error:
                 raise RuntimeError('Another service is already using this state directory') from error
             backup_dispatch_upgrade((state / 'tickets.sqlite3').absolute(), upgrade_runtime=managed_runtime)
