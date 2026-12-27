@@ -106,6 +106,7 @@ class PiModelAdapter:
         self.supports_tools = supports_tools
         self.retry_transient = retry_transient
         self.work_routing = work_routing
+        self.work_input_chars = 0
         self.client_controls = {key: CLIENT_CONTROLS[key] for key in client_controls}
         self.proposals = ('delegate_work', 'manage_work', 'compose_draft')
         if any(name.startswith('inbox.') for name in self.client_controls):
@@ -703,6 +704,8 @@ class PiModelAdapter:
 
     def _proposal_environment(self):
         env = {'PERSONAL_AI_PROPOSAL_TOOLS': ','.join(self.proposals)}
+        if self.work_input_chars:
+            env['PERSONAL_AI_WORK_INPUT_CHARS'] = str(self.work_input_chars)
         if self.client_controls:
             env['PERSONAL_AI_CLIENT_CONTROLS'] = json.dumps(self.client_controls, ensure_ascii=False)
         return env
@@ -1638,7 +1641,7 @@ class PiModelAdapter:
                         self._task_id, self._session_id,
                         ToolCall(call_id, name, {}), model_call_id=self._model_call_id)
                 if record_id is not None:
-                    side_effect = self._side_effect(name)
+                    side_effect = 'none' if self.work_routing and name in self.proposals else self._side_effect(name)
                     project_file = None
                     if dispatched and status == 'ok' and file_target is not None:
                         path = Path(tool_input['path'])
@@ -1655,6 +1658,9 @@ class PiModelAdapter:
                             and isinstance(parts[0], dict) and parts[0].get('type') == 'text'):
                         native_read_path = tool_input['path']
                     reason = None
+                    if (name == 'delegate_work' and self.work_routing and isinstance(result.get('details'), dict)
+                            and result['details'].get('revisionRequested') is True):
+                        reason = 'proposal_revision_requested'
                     if status == 'failed':
                         reason = 'tool_execution_failed' if was_dispatched else 'tool_not_dispatched'
                         if not was_dispatched:

@@ -49,6 +49,7 @@ def require_draft_access(required, visible):
 
 def work_preview_text(plan, channel, *, receipt=None):
     lines = [plan['message']]
+    requested = set(re.findall(r'[#＃]([1-9][0-9]*)', plan.get('prompt', '')))
     states = {'completed': '已完成', 'succeeded': '已完成', 'running': '进行中', 'pending': '待处理',
               'failed': '失败', 'interrupted': '已中断', 'blocked': '受阻', 'paused': '已暂停',
               'cancelled': '已取消', 'awaiting_user': '等你确认', 'context_limit': '上下文受限',
@@ -116,6 +117,9 @@ def work_preview_text(plan, channel, *, receipt=None):
         sequence = row.get('dispatch_sequence')
         prefix = f'第 {sequence} 项 · ' if sequence is not None else ''
         lines.append(f"{prefix}#{row['id']} · {title} · {state}")
+        if (channel != 'wechat' and plan['intent'] in {'inspect', 'summarize'} and str(row['id']) in requested
+                and row['status'] == 'completed' and row.get('result_summary')):
+            lines.append('最新回复摘录：' + row['result_summary'])
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':
@@ -419,6 +423,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
                 delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway,
                 client_controls=controls, profile=tool_profile,
+                work_input_chars=len(previous['content']) if foreground and delegation_routes is not None and previous else 0,
                 save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
         except WorkerError as error:
             if error.reason != 'invalid_work_proposal' or delegation_routes is None:

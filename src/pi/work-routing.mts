@@ -18,6 +18,24 @@ const workFields = {
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
 };
 
+// 只做提交前反馈。最终分项、可见范围与受理仍由 ProjectWork 按原始输入核对。
+function coversInput(input: string, items: {fragment: string}[], prefix = '', suffix = '') {
+  let rest = input.trim();
+  function take(value: string, leading = false) {
+    const part = value.trim();
+    if (!part || !rest.startsWith(part)) return false;
+    rest = rest.slice(part.length).replace(leading ? /^[ ，,；;。\t\r\n：:]+/u : /^[ ，,；;。\t\r\n]+/u, '');
+    return true;
+  }
+  return (!prefix.trim() || take(prefix, true)) && items.every(item => take(item.fragment))
+    && (!suffix.trim() || take(suffix)) && !rest;
+}
+
+function requestRevision(text: string) {
+  // 提案尚未进入 Runtime，核对反馈不是一次失败的工具执行，也不是可受理的提案。
+  return {content: [{type: 'text' as const, text}], details: {revisionRequested: true}, terminate: false};
+}
+
 export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'compose_draft', label: '在会话中起草', exposure: 'model-only', defaultActive: true,
@@ -29,6 +47,8 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     },
   });
   let correctionScope: object | undefined;
+  let splitCorrection: object | undefined;
+  const inputChars = Number(process.env.PERSONAL_AI_WORK_INPUT_CHARS);
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
@@ -66,6 +86,23 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
     async execute(_id, args, _signal, _update, ctx) {
       // 只在本轮 Pi 内提示一次逐字摘录错误。最终可见范围和任务归属仍由后端校验。
       const items = args.operations ?? [args];
+      if (splitCorrection || (args.action === 'batch' && args.operations && Number.isSafeInteger(inputChars) && inputChars > 0)) {
+        const scope = {...args, shared_prefix: undefined, shared_suffix: undefined,
+          operations: args.operations?.map(item => ({...item, fragment: undefined}))};
+        if (splitCorrection && !isDeepStrictEqual(splitCorrection, scope)) {
+          return {content: [{type: 'text', text: '拆分修正改变了操作范围，未派发。'}], details: {}, isError: true, terminate: true};
+        }
+        const entry = ctx.sessionManager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'user');
+        if (args.operations && entry?.type === 'message' && entry.message.role === 'user') {
+          const content = entry.message.content;
+          const text = typeof content === 'string' ? content : content.map(p => p.type === 'text' ? p.text : '').join('\n');
+          const input = Array.from(text).slice(-inputChars).join('');
+          if (!coversInput(input, args.operations, args.shared_prefix, args.shared_suffix) && !splitCorrection && !correctionScope) {
+            splitCorrection = scope;
+            return requestRevision('尚未派发。分项未逐字覆盖本轮用户原文。请重新调用 delegate_work，只修正 shared_prefix、fragment 和 shared_suffix。开头引导语、连接词、空格、编号和末尾限制都要原样保留，其他字段不变。');
+          }
+        }
+      }
       const ordinaryAppend = (item: typeof items[number]) =>
         ('kind' in item ? item.kind === 'task_append' : args.action === 'resume') && !item.fresh_context;
       const quotes = items.flatMap(item => item.context_quotes ?? []);
@@ -77,20 +114,20 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
         }
         // 普通续办由原 Worker 持有上下文，不能接受模型另带的材料或隐式改成重建。
         if (items.some(item => ordinaryAppend(item) && item.context_quotes?.length)) {
-          if (correctionScope) {
+          if (correctionScope || splitCorrection) {
             return {content: [{type: 'text', text: '续办材料仍不符合要求，未派发。'}], details: {}, isError: true, terminate: true};
           }
           correctionScope = scope;
-          throw new Error('尚未派发。普通续办不接收 context_quotes。请仅删除普通续办项的该字段并重新提交，保持目标、原文和其他参数不变。若用户要求排除旧材料，请先澄清，不得取消材料限制。');
+          return requestRevision('尚未派发。普通续办不接收 context_quotes。请仅删除普通续办项的该字段并重新提交，保持目标、原文和其他参数不变。若用户要求排除旧材料，请先澄清，不得取消材料限制。');
         }
-        if (!correctionScope) {
+        if (!correctionScope && !splitCorrection) {
           const entry = ctx.sessionManager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'user');
           if (entry?.type === 'message' && entry.message.role === 'user') {
             const content = entry.message.content;
             const text = typeof content === 'string' ? content : content.map(p => p.type === 'text' ? p.text : '').join('\n');
             if (quotes.some(q => !text.includes(q) && !text.includes(JSON.stringify(q).slice(1, -1)))) {
               correctionScope = scope;
-              throw new Error('尚未派发。context_quotes 含非原文，请仅修正摘录，逐段照抄用户原话，保留数字、标点及空格，不要拼接或改写。不能核对时请用户补充，不得取消材料限制。');
+              return requestRevision('尚未派发。context_quotes 含非原文，请仅修正摘录，逐段照抄用户原话，保留数字、标点及空格，不要拼接或改写。不能核对时请用户补充，不得取消材料限制。');
             }
           }
         }
