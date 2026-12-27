@@ -654,6 +654,7 @@ class ConversationPrediction(BaseModel):
 
 
 class MainConversationPrompt(RuntimePrompt):
+    history_limit: int | None = Field(default=None, ge=1, le=100, strict=True)
     model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     answer_to: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -6014,13 +6015,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/main-conversation')
     async def main_conversation_history(limit: int | None = Query(default=None, ge=1, le=100),
+                                 before_id: int | None = Query(default=None, gt=0, le=2**63 - 1),
                                  session_id: int | None = Query(default=None, gt=0, le=2**63 - 1)):
         saved = proactive.session_model(session_id)
         selection = (saved or model_catalog.selection(model_catalog.default)
                      if model_catalog is not None else native_selection())
         identity = selected_model_id(selection)
         memory_identity = main_conversation_memory_identity(selection)
-        return {'messages': proactive.messages(limit=limit, session_id=session_id, display=True), 'status': proactive.get(),
+        rows = proactive.messages(limit=(limit + 1 if limit is not None else None), before_id=before_id,
+                                  session_id=session_id, display=True)
+        has_more = limit is not None and len(rows) > limit
+        if has_more:
+            rows = rows[-limit:]
+        return {'messages': rows, 'history_has_more': has_more, 'status': proactive.get(),
                 'session_title': proactive.current_session_title() if session_id is None else None,
                 'session_model': selection,
                 'memory_sharing': {'enabled': memory.sharing('main-conversation', memory_identity),
@@ -6525,6 +6532,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
 
+        def reply_history(owner):
+            limit = request.history_limit
+            rows = proactive.messages(session_id=owner, proactive_session=is_proactive, display=True,
+                                      limit=limit + 1 if limit else None)
+            if not limit:
+                return {'messages': rows}
+            return {'messages': rows[-limit:], 'history_has_more': len(rows) > limit}
+
         def validate_share():
             binding = clawbot.connector.binding()
             if binding is None or binding['generation'] != wechat_generation:
@@ -6579,7 +6594,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     text = str(error.detail if isinstance(error, HTTPException) else error)
                     result = dict(started=False, status='rejected', message=text)
                 reply = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
-                return {'message_id': reply['reply_message_id'], 'messages': proactive.messages(session_id=bound_owner),
+                return {'message_id': reply['reply_message_id'], **reply_history(bound_owner),
                         'work_task': dict(result, receipt=receipt, operation_id=operation),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
             if calendar_chat:
@@ -6602,7 +6617,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     except ValueError:
                         text = '计划参数有误，请重新核对。'
                     receipt = proactive.record_control_history(request.prompt,text,session_id=owner)
-                    return {'message_id':receipt['reply_message_id'],'messages':proactive.messages(session_id=owner),
+                    return {'message_id':receipt['reply_message_id'],**reply_history(owner),
                             'conversation_space':'main','session_kind':'main_conversation'}
             if (not is_proactive and managed_runtime and not request.images and not request.draft_base
                     and (confirm := re.fullmatch(r'确认([^#\s]+)\s*#([1-9][0-9]{0,17})(?:\s+回执\s*#([1-9][0-9]{0,17}))?[。！]?', request.prompt.strip()))
@@ -6627,7 +6642,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     receipt = proactive.record_control_history(request.prompt, str(error), session_id=bound_owner)
                 else:
                     _, receipt = await apply_confirmed_action(control, bound_owner, request.prompt, chat=True)
-                return {'message_id': receipt['reply_message_id'], 'messages': proactive.messages(session_id=bound_owner),
+                return {'message_id': receipt['reply_message_id'], **reply_history(bound_owner),
                         'conversation_space': 'main', 'session_kind': 'main_conversation'}
             if model_catalog is not None or request.model_alias is not None:
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
@@ -6811,7 +6826,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             usage = proactive.reply_usage(message_id)
             if usage['reported_tokens'] is not None and usage['tokens'] is None:
                 usage['token_status'] = 'partial'
-            return {'message_id': message_id, 'messages': proactive.messages(proactive_session=is_proactive, session_id=bound_owner, display=True), 'persona_name': persona_name,
+            return {'message_id': message_id, **reply_history(bound_owner), 'persona_name': persona_name,
                     'model_alias': selection['alias'] if selection else None,
                     'context_window': selection.get('context_window') if selection else None, 'usage': usage,
                     'session_title': '主动聊天' if is_proactive else proactive.current_session_title(),

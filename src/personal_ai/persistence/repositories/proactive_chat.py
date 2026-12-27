@@ -1580,7 +1580,13 @@ class ProactiveChatRecords(WorkContext):
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None, session_id=None, proactive_session=False, display=False, include_notices=True):
+    def messages(self, *, limit=None, before_id=None, session_id=None, proactive_session=False, display=False, include_notices=True):
+        """Return visible conversation messages, optionally paging backwards by message id.
+
+        ``limit`` and ``before_id`` are presentation concerns. Agent context callers keep
+        the existing unbounded behaviour, while clients can load a bounded recent window
+        without changing the stored conversation or model context.
+        """
         with self.store.session() as db:
             if proactive_session:
                 session_id = self._proactive_session(db) or 0
@@ -1592,8 +1598,13 @@ class ProactiveChatRecords(WorkContext):
                        if display else 'content')
             visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
+            params = [session_id]
+            if before_id is not None:
+                visible += ' AND id<?'
+                params.append(before_id)
             if not include_notices:
                 visible += " AND source!='work_notice'"
             if limit is None:
-                return [dict(row) for row in db.execute(visible + ' ORDER BY id', (session_id,))]
-            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', (session_id, limit))]))
+                return [dict(row) for row in db.execute(visible + ' ORDER BY id', params)]
+            params.append(limit)
+            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', params)]))

@@ -890,7 +890,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
                     self.reply(json.dumps(error_payload('upstream_unavailable', '本轮过程暂时无法读取', retryable=True, state='unknown'), ensure_ascii=False).encode(), status=502)
-            elif self.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
+            elif parsed.path == '/chat' or re.fullmatch(r'/activity(?:/[1-9][0-9]{0,18}){0,2}', self.path):
                 self.chat(None)
             else:
                 self.send_error(404)
@@ -1375,6 +1375,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
                 return self.reply(json.dumps(result).encode(), status=200 if result else 404)
+            # Older workbenches do not have a cursor UI; keep their full history contract.
+            limit = self.headers.get('X-History-Limit')
+            if limit is not None and not re.fullmatch(r'[1-9][0-9]?|100', limit):
+                return self.send_error(400)
+            query = urlsplit(self.path).query
+            if query and (not limit or not re.fullmatch(r'before_id=[1-9][0-9]{0,18}', query)):
+                return self.send_error(400)
             writing = data is not None
             if writing and not lock.acquire(blocking=False):
                 payload = error_payload('session_busy', '已有桌面操作正在处理，请稍后重试', retryable=True, state='known')
@@ -1442,18 +1449,26 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 if request is not None and request_id and 'request_id' not in request:
                     request['request_id'] = request_id
                 if request:
+                    if limit:
+                        request['history_limit'] = int(limit)
                     result = call('/main-conversation', 'POST', request)
                 else:
                     # Pin each poll to one owner, after any requested switch.
                     active = owner()
-                    result = call(f'/main-conversation?session_id={active}' if active else '/main-conversation')
+                    params = [part for part in (f'session_id={active}' if active else '',
+                              f'limit={limit}' if limit else '', query) if part]
+                    result = call('/main-conversation' + ('?' + '&'.join(params) if params else ''))
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
+                if query or self.headers.get('X-History-Only') == '1':
+                    return self.reply(json.dumps(dict(messages=messages, owner=active,
+                        history_has_more=bool(result.get('history_has_more'))), ensure_ascii=False).encode())
                 rows = call('/runtime/sessions?picker=true&include_main_conversation=true')
                 sessions = [{'id': int(row['session_id'].split(':')[1]), 'title': row['title']}
                             for row in rows if str(row['session_id']).startswith('main-conversation:')]
                 payload = dict(messages=messages, reply=result.get('message_id'), owner=active,
+                               history_has_more=bool(result.get('history_has_more')),
                                sessions=sessions, tokens=(result.get('usage') or {}).get('reported_tokens'),
                                model=result.get('model_alias') or (result.get('session_model') or {}).get('model'),
                                trace_id=result.get('trace_id'),
