@@ -10,10 +10,11 @@ from ..policy.permissions import ToolDecision
 
 
 class NetworkConsent:
+    _NETWORK_ACTION = r'(?:联网|上网|搜索|查询|查(?:网页|资料)?)'
     _REJECTION = re.compile(
-        r'^(?:不用(?:联网|上网|搜索|查(?:网页|资料)?)?|不要(?:联网|上网|搜索|查(?:网页|资料)?)?|'
-        r'拒绝(?:联网|上网|搜索|查(?:网页|资料)?)?|取消(?:联网|搜索|查询)?|别(?:联网|上网|搜索|查(?:网页|资料)?))'
-        r'[。！!，,、\s]*$'
+        r'(?:(?:算了|谢谢)[，,\s]*)?(?:先|暂时)?'
+        rf'(?:算了|(?:不用|不要|拒绝|取消){_NETWORK_ACTION}?|(?:别|不){_NETWORK_ACTION})'
+        r'(?:了|吧)?(?:[，,\s]*谢谢)?[。！!，,、\s]*'
     )
 
     def __init__(self, store, owner, session, history, model):
