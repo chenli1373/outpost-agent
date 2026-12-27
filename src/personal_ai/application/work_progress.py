@@ -260,6 +260,30 @@ class WorkConfirmation:
             kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
             prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id), db=db)
 
+    def refine_workspace(self, origin, text, route, rows, visible):
+        """目录澄清仅收窄紧邻的同类预览，不拿模型从历史带出的编号授权。"""
+        if (route.operation not in ACTIONS or not route.workspace or route.workspace.strip() not in text
+                or re.search(r'[#＃][0-9]', text) or route.scope not in (None, 'all')
+                or route.target.strip() in text):
+            return route, visible
+        with self.ledger.store.session() as db:
+            previous = db.execute("""SELECT id,source FROM main_conversation_messages
+                WHERE session_id=? AND id<? ORDER BY id DESC LIMIT 1""", (self.session_id, origin)).fetchone()
+        if not previous or previous['source'] != 'reply':
+            return route, visible
+        receipt = previous['id']
+        pending = self.ledger.peek_pending(f'{self.key}:{receipt}', expected_revision=str(receipt))
+        if not pending:
+            return route, visible
+        proposal = json.loads(pending['candidates'])['items']
+        if proposal['action'] != route.operation:
+            return route, visible
+        # 当前可见性、原候选版本、用户明示的目录必须同时成立。保留目录内全部
+        # 候选，仍由常规预览生成新回执，绝不在澄清时消费或执行旧操作。
+        eligible = {row['id'] for row in rows if row['id'] in visible
+                    and proposal['tasks'].get(str(row['id'])) == row['updated_at']}
+        return route.model_copy(update={'target': ''}), eligible
+
     def claim(self, action, task, message_id, *, prompt=None, revision=None):
         pending = self.ledger.peek_pending(f'{self.key}:{message_id}', expected_revision=str(message_id))
         if pending is None:

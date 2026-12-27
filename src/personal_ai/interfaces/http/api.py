@@ -6611,8 +6611,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('控制要求过长，请缩短后单独提交。')
                     if wechat_generation is not None:
                         validate_share()
+                    visible = visible_at_input
+                    if fragment == request.prompt and route.operation in WORK_PROGRESS_ACTIONS:
+                        channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
+                        route, visible = WorkConfirmation(store, channel, bound_owner).refine_workspace(
+                            origin, fragment, route, snapshot[0], visible)
                     plan = work_progress_plan(WorkProgressDialogue(prompt=fragment), route.operation,
-                                              visible_at_input, route, snapshot=snapshot)
+                                              visible, route, snapshot=snapshot)
                     live = {row['id']: row for row in work_sessions()}
                     for candidate in plan['candidates']:
                         number = candidate['id']
