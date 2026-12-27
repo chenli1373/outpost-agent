@@ -4,6 +4,12 @@ import asyncio
 from dataclasses import dataclass
 
 
+@dataclass(frozen=True)
+class _QueueCredit:
+    arrived: float
+    waited: float
+
+
 @dataclass(eq=False)
 class _Request:
     task_id: int | None
@@ -11,6 +17,14 @@ class _Request:
     priority: int
     arrived: float
     ready: asyncio.Future
+    credit: _QueueCredit | None
+
+    def age(self, now):
+        return now - self.arrived + (self.credit.waited if self.credit else 0)
+
+    @property
+    def first_arrival(self):
+        return self.credit.arrived if self.credit else self.arrived
 
 
 class ExecutionSlots:
@@ -28,10 +42,11 @@ class ExecutionSlots:
     def locked(self):
         return bool(self._active or self._queue)
 
-    def wait_reason(self, exclusive):
-        if self._exclusive or exclusive and self._active or any(r.exclusive for r in self._queue):
+    def wait_reason(self, exclusive, *, scheduled=()):
+        if (self._exclusive or any(scheduled) or (exclusive and (self._active or scheduled))
+                or any(r.exclusive for r in self._queue)):
             return '等待共享资源释放'
-        if self._queue or self._active >= self.capacity:
+        if self._queue or self._active + len(scheduled) >= self.capacity:
             return '等待执行槽位'
         return None
 
@@ -46,7 +61,8 @@ class ExecutionSlots:
         while self._queue and not self._exclusive and self._active < self.capacity:
             now = asyncio.get_running_loop().time()
             def rank(request):
-                return min(1, request.priority + int((now - request.arrived) / self.aging_seconds))
+                level = min(1, request.priority + int(request.age(now) / self.aging_seconds))
+                return level, -request.first_arrival
 
             request = max(self._queue, key=rank)
             if request.ready.cancelled():
@@ -57,18 +73,18 @@ class ExecutionSlots:
             self._queue.remove(request)
             self._active += 1
             self._exclusive = request.exclusive
-            request.ready.set_result(None)
+            request.ready.set_result(_QueueCredit(request.first_arrival, request.age(now)))
 
-    async def acquire(self, *, exclusive=True, waiting=None, task_id=None, priority=0):
+    async def acquire(self, *, exclusive=True, waiting=None, task_id=None, priority=0, credit=None):
         loop = asyncio.get_running_loop()
-        request = _Request(task_id, exclusive, priority, loop.time(), loop.create_future())
+        request = _Request(task_id, exclusive, priority, loop.time(), loop.create_future(), credit)
         reason = self.wait_reason(exclusive)
         self._queue.append(request)
         self._dispatch()
         try:
             if not request.ready.done() and waiting:
                 waiting(reason or '等待执行槽位')
-            await request.ready
+            return await request.ready
         except BaseException:
             if request in self._queue:
                 self._queue.remove(request)

@@ -122,6 +122,8 @@ class RuntimeService:
         self._slots = execution_slots if execution_slots is not None else ExecutionSlots(max_concurrency)
         self._notify_scheduler = notify_scheduler
         self._jobs: dict[int, asyncio.Task] = {}
+        # 同一批受理可能早于 Worker 首次运行。仅用于首张回执判断，不预占许可。
+        self._scheduled_demands: dict[int, bool] = {}
         self._waiting_dependencies = set()
         self._suspending = set()
         self._interrupted_jobs = set()
@@ -943,9 +945,11 @@ class RuntimeService:
         initial_wait = None
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
         if not paused and isinstance(self._slots, ExecutionSlots) and not self.runtime.dependencies.status(task_id):
-            initial_wait = self._slots.wait_reason(bool(overwrite) or self._exclusive_turn(task_id, permission))
+            exclusive = bool(overwrite) or self._exclusive_turn(task_id, permission)
+            initial_wait = self._slots.wait_reason(exclusive, scheduled=self._scheduled_demands.values())
             if initial_wait:
                 self.runtime.execution_queue_state(task_id, session_id, initial_wait)
+            self._scheduled_demands[task_id] = exclusive
         if ordered_input:
             self._ordered_input_tasks.add(task_id)
         resume_event = asyncio.Event()
@@ -1119,6 +1123,7 @@ class RuntimeService:
     def _remember(self, task_id, job):
         if self._jobs.get(task_id) is not job:
             return
+        self._scheduled_demands.pop(task_id, None)
         self._suspending.discard(task_id)
         self._interrupted_jobs.discard(job)
         self._service_stopped_jobs.discard(job)
@@ -1266,8 +1271,12 @@ class RuntimeService:
 
         exclusive = bool(overwrite)
 
-        async def acquire_slot():
-            nonlocal exclusive, initial_wait
+        # 启动槽只核对输入，不能消耗等待提升。仅把实际排队时长结转到首次派发，
+        # 不计准备上下文和执行耗时，后续模型回合重新排队。
+        startup_wait = None
+
+        async def acquire_slot(*, startup=False):
+            nonlocal exclusive, initial_wait, startup_wait
             queued, initial_wait = initial_wait, None
             waited = False
 
@@ -1281,8 +1290,10 @@ class RuntimeService:
                 await resume_event.wait()
                 exclusive = exclusive or self._exclusive_turn(task_id, permission)
                 if isinstance(self._slots, ExecutionSlots):
-                    await self._slots.acquire(exclusive=exclusive, waiting=waiting, task_id=task_id,
-                                              priority=self.runtime.execution_priority(task_id))
+                    self._scheduled_demands.pop(task_id, None)
+                    startup_wait = await self._slots.acquire(
+                        exclusive=exclusive, waiting=waiting, task_id=task_id,
+                        priority=self.runtime.execution_priority(task_id), credit=startup_wait)
                 else:
                     await self._slots.acquire()
                 try:
@@ -1291,6 +1302,8 @@ class RuntimeService:
                         self.runtime.execution_queue_state(task_id, session_id)
                         queued = None
                     if resume_event.is_set() and (exclusive or not self._exclusive_turn(task_id, permission)):
+                        if not startup:
+                            startup_wait = None
                         return waited
                 except BaseException:
                     release_slot()
@@ -1300,7 +1313,7 @@ class RuntimeService:
         @asynccontextmanager
         async def start_slot():
             nonlocal input_detail
-            waited = await acquire_slot()
+            waited = await acquire_slot(startup=True)
             try:
                 if waited and not (overwrite or upload or scheduled):
                     input_detail = self.runtime.prepare_waiting_input(
@@ -2064,6 +2077,7 @@ class RuntimeService:
         if not self.runtime.pause(task_id, session_id, validate_target=validate_target):
             return False
         event.clear()
+        self._scheduled_demands.pop(task_id, None)
         if self._notify_scheduler is not None:
             self._notify_scheduler()
         await self.hooks.emit('task_paused', task_id=task_id, session_id=session_id)
