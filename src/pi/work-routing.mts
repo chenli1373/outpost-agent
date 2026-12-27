@@ -32,7 +32,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一消息有多项工作（含明确前后依赖）或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 只用于追加要求或已完成任务的续办，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字或文件成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
+    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一消息有多项工作（含明确前后依赖）或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 用于改变进行中任务的要求、追加内容或已完成任务的续办，主题不完整也由本工具澄清，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字或文件成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
     parameters: {
       type: 'object',
       properties: {
@@ -51,11 +51,11 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
               description: '仅 new_task 明确要求等待或使用本批其他新任务的文字结果时必填。填前置项在 operations 的序号（从1开始，不是任务编号），如第三项使用前两项则填 [1,2]。循环依赖也如实标记，由系统拒绝。独立项省略。'},
             workspace: workspaceSelector,
             fragment: { type: 'string', minLength: 1 },
-            target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他填写片段中的任务编号或任务名，指代不明留空。' },
+            target: { type: 'string', maxLength: 4096, description: '新工作填项目或留空表示当前目录；其他逐字摘录片段中的任务编号、名称或主题，不从历史补编号，无明确指代留空。' },
             operation: { type: 'string', enum: ['pause', 'resume', 'retry', 'cancel', 'update', 'pin', 'expand', 'collapse', 'deny_tool', 'inspect', 'summarize'], description: '仅 task_control 和 task_query 必填；其他类型必须省略。补充和修改原任务用 task_append，不附加 operation。' },
           } },
         },
-        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。resume、reference、fork 只填本轮明确引用的 #编号或完整任务名，不填目录。' },
+        target: { type: 'string', maxLength: 4096, description: '跨项目时逐字引用用户本轮给出的项目短名或路径。当前目录用空字符串。resume、reference、fork 逐字摘录本轮明确引用的 #编号、任务名或主题片段，不填目录，不从历史推断编号。' },
         progress: { type: 'boolean', description: '用户交办的是项目进度跟进或续办该进度会话时设为 true。' },
       },
       required: ['action', 'target'], additionalProperties: false,
@@ -101,7 +101,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'manage_work',
     label: '查看或管理工作',
-    description: '用于已有工作的查询、展示和执行控制。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
+    description: '只用于已有工作的查询、展示和执行控制。要求改动内容或交付形式时不要调用本工具定位，直接用 delegate_work(action=resume)。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
     parameters: {
       type: 'object',
       properties: {

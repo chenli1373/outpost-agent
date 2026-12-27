@@ -119,16 +119,30 @@ class ProjectWork:
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
         if numbers:
             candidates = [row for row in candidates if str(row['id']) in numbers]
-        elif target:
-            if target not in prompt:
-                return []
+        elif target and target in prompt and any(target in row['title'] for row in candidates):
             candidates = [row for row in candidates if target in row['title']]
         else:
-            # 模型漏填 target 时不把整个工作区暴露成“候选来源”：仅接受本轮片段中
-            # 逐字出现的任务标题；同名仍保留全部同名候选，等待用户选编号。
-            named = [row for row in candidates if row['title'] and row['title'] in prompt]
+            # 模型可能把话题改写成历史编号。只用本轮原文与可见标题生成澄清项，
+            # 不能用提案中的编号选中任务，即使相关候选只有一项。
+            # 明确摘录的主题优先，避免把本轮新增的交付形式当作旧工作的名称。
+            topic = target if target and target in prompt else prompt
+            named = [row for row in candidates if row['title'] and row['title'] in topic]
             if named:
-                candidates = named
+                return named[-8:]
+            terms = RuntimeStore.reference_terms(topic)
+            scores = []
+            for row in candidates:
+                common = terms & RuntimeStore.reference_terms(row['title'])
+                if common:
+                    scores.append((len(common), max(map(len, common)), row))
+            if scores:
+                scores.sort(key=lambda item: item[:2], reverse=True)
+                if topic != prompt or not target:
+                    return [row for count, length, row in scores if (count, length) == scores[0][:2]][:8]
+                # 只有模型补写的编号、没有原文主题边界时，不把最相似的一条当成唯一选择。
+                return [row for count, length, row in scores if count > 1 or length > 2][:8]
+            if target:
+                return []
         return candidates[-8:]
 
     @staticmethod

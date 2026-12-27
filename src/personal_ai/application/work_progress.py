@@ -313,6 +313,23 @@ class WorkChoice:
     def digest(value):
         return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
+    @staticmethod
+    def selection(records, owner, prompt):
+        number = r'[#＃]([1-9][0-9]{0,17})'
+        if match := re.fullmatch(rf'回执\s*{number}\s*选择任务\s*{number}[。！]?', prompt.strip()):
+            return int(match[1]), int(match[2])
+        if not (match := re.fullmatch(rf'(?:我选|选|选择)\s*(?:任务\s*)?{number}[。！]?', prompt.strip())):
+            return None
+        # 短回复仅紧接单项澄清时绑定；不能靠最近任务、未处理清单或模型猜测回执。
+        with records.store.session() as db:
+            row = db.execute("""SELECT o.receipt FROM work_dispatch_operations o
+                WHERE o.receipt=(SELECT max(id) FROM main_conversation_messages
+                    WHERE session_id=? AND source!='work_notice') AND o.status='waiting'
+                  AND json_extract(o.proposal,'$.action') IN ('resume','reference','fork')
+                  AND NOT EXISTS (SELECT 1 FROM work_dispatch_operations b
+                      WHERE b.request_id=o.request_id AND b.receipt!=o.receipt)""", (owner,)).fetchone()
+        return (row[0], int(match[1])) if row else None
+
     def offer(self, proposal, candidates, artifact_boundary, message):
         # 不把目录、目标全文等私有内容复制进等待表。
         tasks = {str(row['id']): self.digest(row) for row in candidates}

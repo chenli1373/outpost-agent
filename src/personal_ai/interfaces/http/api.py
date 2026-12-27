@@ -3968,9 +3968,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('没有可核对的来源，请检查原任务编号和名称。未执行。')
                     lines = [f"#{row['id']} · {row['title'].splitlines()[0][:60]} · {Path(row['directory']).name}"
                              for row in options]
+                    instruction = (f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'
+                                   if batch_item else f'如果是这项，请回复「选 #{options[0]["id"]}」。' if len(options) == 1
+                                   else '请回复「选 #编号」，填入你要选的任务编号。')
                     return {'started': False, 'choices': options, 'message': '\n'.join([
-                        '尚未执行，请选择一项来源任务。', *lines,
-                        f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'])}
+                        '尚未执行，请选择一项来源任务。', *lines, instruction])}
                 root = project.resolve(selected['directory'])
                 if str(root) != selected['directory']:
                     raise StateConflict('工作目录已变化，请重新确认。')
@@ -6510,8 +6512,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                              and (wechat_generation is not None or request.entry == 'desktop'))
             choice_channel = f'wechat:{wechat_generation}' if wechat_generation is not None else request.entry
             if (not is_proactive and managed_runtime and not request.images and not request.draft_base
-                    and (match := re.fullmatch(r'回执\s*[#＃]([1-9][0-9]{0,17})\s*选择任务\s*[#＃]([1-9][0-9]{0,17})[。！]?', request.prompt.strip()))):
-                receipt, number = int(match[1]), int(match[2])
+                    and (selection := WorkChoice.selection(proactive, bound_owner, request.prompt))):
+                receipt, number = selection
                 pending = WorkChoice(proactive, choice_channel, bound_owner, receipt)
                 operation = f'dispatch:{receipt}'
                 try:
