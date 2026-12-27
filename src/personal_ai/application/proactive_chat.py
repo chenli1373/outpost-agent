@@ -103,6 +103,11 @@ def work_preview_text(plan, channel, *, receipt=None):
                 state += ' · 工作会话已续接'
             if version := row.get('latest_version'):
                 state += f' · 最新回复第 {version} 版'
+                # 产物自增的版本不能证明这份回复采用了哪次用户输入。
+                if 'result_revision' in row and row['result_revision'] is None:
+                    state += '，对应的要求版本未知'
+            elif 'desired_revision' in row and row['desired_revision'] is None:
+                state += ' · 要求版本未知'
             if channel != 'wechat':
                 for delivery in row.get('deliveries', ()):
                     state += f" · 产物 #{delivery['artifact_id']}（第 {delivery['version']} 版）{delivery['channel']}：{delivery['status']}"
