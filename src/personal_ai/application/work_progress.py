@@ -108,7 +108,8 @@ def _current_blocker(db, task_id):
     return reason
 
 
-def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None):
+def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None,
+            shared_topics=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
@@ -148,6 +149,12 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             else:
                 exact = [t for t in rows if target.casefold() in t['title'].partition('\n')[0].casefold()
                          or target.casefold() in (t.get('project_label') or '').casefold()]
+                # 分项标题省略了批次共同要求。只在标题未命中时按本轮明示的原词查找，
+                # 不将共同原文加入候选回执或执行输入。
+                if (not exact and shared_topics and not numbers and len(target) >= 2
+                        and target.casefold() in text.casefold()):
+                    exact = [t for t in rows if any(target.casefold() in part.casefold()
+                             for part in shared_topics.get(t['id'], ()))]
                 if exact:
                     rows = exact
                 elif intent in ACTIONS:
@@ -156,8 +163,21 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                     # use stable-term intersection only to produce confirmation
                     # candidates. An empty intersection remains empty.
                     target_terms = runtime.reference_terms(target)
-                    rows = [t for t in rows if target_terms.intersection(
-                        runtime.reference_terms(t.get('title') or ''))]
+                    # 数量等短词可能撞上无关标题。共同要求只接受较长的连续原词，
+                    # 同时命中时仅预览最长的匹配，仍由用户逐项确认。
+                    matches = []
+                    threshold = 1
+                    for row in rows:
+                        terms = target_terms & runtime.reference_terms(row.get('title') or '')
+                        if shared_topics and not numbers:
+                            for part in shared_topics.get(row['id'], ()):
+                                common = target_terms & runtime.reference_terms(part)
+                                terms.update(term for term in common if len(term) >= 3)
+                                longest = max(map(len, common), default=0)
+                                if longest >= 3:
+                                    threshold = max(threshold, longest)
+                        matches.append((row, max(map(len, terms), default=0)))
+                    rows = [row for row, score in matches if score >= threshold]
                 else:
                     rows = []
         if route.days_ago is not None:

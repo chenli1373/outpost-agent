@@ -2774,16 +2774,28 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'decision_id': response['decision_id'], 'target': response['target'],
             }
 
-        def progress_snapshot(db, owner=None):
+        def progress_snapshot(db, owner=None, *, local_topics=False):
             order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
             aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
-            return work_sessions(db, owner=owner), order, aliases
+            # 仅本机原总会话可用已接单的共同要求定位分项，材料重建后不再引用旧要求。
+            topics = {}
+            if local_topics and owner is not None:
+                for task, prefix, suffix in db.execute("""SELECT d.task,
+                        json_extract(o.proposal,'$.shared_prefix'),json_extract(o.proposal,'$.shared_suffix')
+                        FROM work_dispatch_sequences d JOIN work_dispatch_operations o
+                        ON o.receipt=d.first_receipt AND o.origin=d.origin
+                        WHERE d.owner=? AND o.status='accepted' AND json_valid(o.proposal)
+                        AND json_extract(o.proposal,'$.kind')='new_task'
+                        AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=d.task
+                                        AND e.type='material_scope_reset')""", (owner,)):
+                    topics[task] = tuple(part for part in (prefix, suffix) if isinstance(part, str) and part)
+            return work_sessions(db, owner=owner), order, aliases, topics
 
         def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None, refinement=None):
             if snapshot is None:
                 with runtime_service.runtime.store.session() as db:
                     snapshot = progress_snapshot(db)
-            rows, order, aliases = snapshot
+            rows, order, aliases, topics = snapshot
             tasks = [dict(t) for t in rows if visible is None or t['id'] in visible]
             current = max((t for t in tasks if t['status'] not in ('completed','cancelled','succeeded') and t['id'] in order),
                           key=lambda t: order[t['id']], default=None)
@@ -6522,7 +6534,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 db.execute('BEGIN')
                 artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
                 original_tasks = proactive.session_work_candidates(bound_owner, db)
-                snapshot = progress_snapshot(db, bound_owner)
+                snapshot = progress_snapshot(db, bound_owner, local_topics=wechat_generation is None)
                 visible_at_input = {row['id'] for row in snapshot[0]}
                 if wechat_generation is not None:
                     visible_at_input &= clawbot.connector.shared_task_ids(db, wechat_generation)
