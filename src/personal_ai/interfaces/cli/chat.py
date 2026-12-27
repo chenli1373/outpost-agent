@@ -727,6 +727,10 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 outcome = '等待接管'
             elif status in ('running', 'paused'):
                 continue
+            elif (status == 'completed' and current.get('desired_revision') is not None
+                  and current['desired_revision'] != current.get('input_revision')):
+                # 上轮已结束但后续输入还未被领取，不能把整项工作报为完成。
+                continue
             elif (current.get('pending_confirmation') or current.get('pending_write_approval')
                     or current.get('pending_initial_authorization')):
                 outcome = '需要你处理'
@@ -3354,9 +3358,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         target = None
                     if target is not None:
                         candidates_for_resume = target['sessions']
-                        if len(candidates_for_resume) == 1:
-                            resume = str(candidates_for_resume[0]['session_id'])
-                        elif candidates_for_resume:
+                        if candidates_for_resume:
                             selected = choose_project_session(target['directory'], candidates_for_resume)
                             if selected is not None:
                                 resume = str(selected['session_id'])
@@ -4980,8 +4982,6 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 new_project = None
                 start_new = False
                 include_git = False
-                handoff = None
-                continued_project = None
                 if workspace_chat and command == '/work':
                     target = _WORK_TARGET.fullmatch(args[0]) if args else None
                     if target is None:
@@ -5008,8 +5008,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         if queued_prompt:
                             draft = previous_draft
                         result, duration = request_main_reply(body, queue=daily_queue)
-                        # 统一协议不再返回工作候选菜单；需要交接时由主模型产生 handoff，
-                        # CLI 只展示交接结果并等待确认，不重新拼接旧路由输入。
+                        # 派发由总会话原子接单；CLI 只展示本次绑定的回执，不按目录再次提交。
                         daily_title, daily_title_loaded = result.get('session_title'), True
                         last_main_reply = {
                             'status': 'main_reply', 'usage': result.get('usage'),
@@ -5097,31 +5096,42 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                                 continue
                             deferred_input = f'/wechat {action}'
                             continue
-                        handoff = result.get('handoff')
-                        if handoff is None and not inbox_paths:
-                            reply = next((msg for msg in result['messages'] if msg['id'] == result['message_id']), None)
-                            if reply is not None:
-                                display_message(reply['content'])
-                                plan = result.get('work_preview')
-                                if plan and plan.get('label') and not queued_prompt:
-                                    options = plan['candidates']
-                                    labels = [f"#{row['id']} · {row['title'].splitlines()[0][:50]}".translate(_TERMINAL_CONTROLS)
-                                              for row in options]
-                                    selected = permission_menu(f"确认{plan['label']}哪项工作？", ['取消', *labels])
-                                    if selected and 0 < selected <= len(options):
-                                        row = options[selected-1]
-                                        receipt = call_api('/runtime/work-progress/confirm', method='POST', body={
-                                            'task_id': row['id'], 'revision': row.get('control_revision', row['updated_at']), 'action': plan['intent'],
-                                            'prompt': plan['prompt'], 'message_id': reply['id'], 'confirmed': True})
-                                        print(receipt['message'])
-                                    continue
-                                scope = tuple(result.get('long_work', ()))
-                                if scope and scope not in suggested_handoffs:
-                                    suggested_handoffs.add(scope)
-                                    print('这件事已经聊了不少。可以继续聊，或说“换个新会话继续”，已有要求和稿件会跟过去。')
-                                if duration is not None:
-                                    composer.turn_duration(format_turn_duration(duration))
-                                daily_question_id = offer_question(reply['content'], daily_queue, reply['id'])
+                        messages = {msg['id']: msg for msg in result['messages']}
+                        operations = result.get('work_operations') or ()
+                        receipts = dict.fromkeys(item['receipt'] for item in operations)
+                        if not receipts:
+                            receipts[result['message_id']] = None
+                        for receipt in receipts:
+                            if receipt in messages:
+                                display_message(messages[receipt]['content'])
+                            else:
+                                print_error(f'回执 #{receipt} 未返回，请查看总会话记录。')
+                        for item in operations:
+                            if item.get('task_id') and item.get('status') in ('running', 'queued'):
+                                watched_tasks.add(item['task_id'])
+                                delegated_tasks.add(item['task_id'])
+                        reply = messages.get(result['message_id'])
+                        if reply is not None:
+                            plan = result.get('work_preview')
+                            if plan and plan.get('label') and not queued_prompt:
+                                options = plan['candidates']
+                                labels = [f"#{row['id']} · {row['title'].splitlines()[0][:50]}".translate(_TERMINAL_CONTROLS)
+                                          for row in options]
+                                selected = permission_menu(f"确认{plan['label']}哪项工作？", ['取消', *labels])
+                                if selected and 0 < selected <= len(options):
+                                    row = options[selected-1]
+                                    receipt = call_api('/runtime/work-progress/confirm', method='POST', body={
+                                        'task_id': row['id'], 'revision': row.get('control_revision', row['updated_at']), 'action': plan['intent'],
+                                        'prompt': plan['prompt'], 'message_id': reply['id'], 'confirmed': True})
+                                    print(receipt['message'])
+                                continue
+                            scope = tuple(result.get('long_work', ()))
+                            if scope and scope not in suggested_handoffs:
+                                suggested_handoffs.add(scope)
+                                print('这件事已经聊了不少。可以继续聊，或说“换个新会话继续”，已有要求和稿件会跟过去。')
+                            if duration is not None:
+                                composer.turn_duration(format_turn_duration(duration))
+                            daily_question_id = offer_question(reply['content'], daily_queue, reply['id'])
                     except HTTPError as error:
                         daily_title_loaded = False
                         print_error(str(http_error_detail(error)).translate(_TERMINAL_CONTROLS))
@@ -5133,19 +5143,8 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         print_error('未收到回复结果。可用 /resume 核对聊天记录。')
                         draft = merge_drafts(submitted_draft, *daily_queue, draft)
                         daily_queue.clear()
-                    if handoff is None and not inbox_paths:
-                        task_id, opened_history = None, False
-                        break
-                    if handoff is not None:
-                        action, target = handoff['action'], handoff['target']
-                        mentioned = target and re.search(r'(?<![a-zA-Z0-9_./~+-])' + re.escape(target)
-                                                         + r'(?![a-zA-Z0-9_./~+-])', prompt)
-                        if action == 'current' or mentioned:
-                            new_project = '当前目录' if action == 'current' else target
-                            start_new = True
-                        else:
-                            print('请告诉我目标项目的路径或已登记短名。')
-                            continue
+                    task_id, opened_history = None, False
+                    break
                 if workspace_chat and command == '/git':
                     if not args or not _REFERENCE.search(args[0]):
                         print(_COMMANDS['/git'])
@@ -5238,36 +5237,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             opened_history = False
                             break
                     bound = task.get('project_directory') if task and not start_new else None
-                    background_handoff = False
                     if start_new:
-                        project_query = {'project_path': new_project}
-                        if handoff and handoff.get('progress'):
-                            project_query['progress_only'] = 'true'
-                        target = call_api('/runtime/project-sessions?' + urlencode(project_query))
+                        target = call_api('/runtime/project-sessions?' + urlencode({'project_path': new_project}))
                         bound = target['directory']
-                        background_handoff = handoff is not None
-                        if handoff is not None and handoff['action'] == 'resume':
-                            sessions = target['sessions']
-                            if not sessions:
-                                print('此项目还没有可续办的会话。原输入已保留。')
-                                draft = submitted_draft
-                                continue
-                            selected = sessions[0] if len(sessions) == 1 else choose_project_session(bound, sessions)
-                            if selected is None:
-                                draft = submitted_draft
-                                continue
-                            continued_project = call_api(f"/runtime/tasks/{selected['task_id']}")
-                            if options := _followup_options(continued_project):
-                                reason, _ = options
-                                draft = submitted_draft
-                                if not continued_project.get('session_deleted_at') and permission_menu(
-                                        reason, ['打开项目会话并带上这条消息', '留在主会话'], selected=1) == 0:
-                                    task_id, opened_history = continued_project['id'], True
-                                    resumed_task = continued_project
-                                    break
-                                if continued_project.get('session_deleted_at'):
-                                    print_error('目标会话已删除，原输入已保留。')
-                                continue
                     directory_trust = None
                     if bound is not None and workspace_chat:
                         directory_trust = confirm_directory_trust(bound)
@@ -5275,7 +5247,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                             print('已取消交办，原输入已保留。')
                             draft = submitted_draft
                             continue
-                    references = confirm_references(prompt, continued_project if start_new else task,
+                    references = confirm_references(prompt, None if start_new else task,
                                                     model_alias, project_root=bound, trusted=bool(directory_trust), inbox_paths=inbox_paths, allow_upload=not include_git)
                     if references is None:
                         draft = submitted_draft
@@ -5285,40 +5257,29 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         body['images'] = [{'path': str(path)} for path in input_images]
                     if directory_trust:
                         body['directory_trust'] = directory_trust
-                        if (review_revision and directory_trust == 'saved' and not handoff and not inbox_paths
+                        if (review_revision and directory_trust == 'saved' and not inbox_paths
                                 and (command == '/work' or task and not command.startswith('/'))):
                             body['approval_review'] = review_revision
                     if include_git:
                         body['include_git'] = True
-                    if continued_project is not None:
-                        number = continued_project['id']
-                        if not directory_trust:
-                            body.update(confirm_project_rules(task_id=number))
-                        submitted = call_api(f'/runtime/tasks/{number}/followup', method='POST', body=body)
-                        if not background_handoff:
-                            task_id = number
-                    elif task is None or start_new:
+                    if task is None or start_new:
                         if model_alias:
                             body['model_alias'] = model_alias
                         if start_new:
                             body['project_path'] = bound
                             if not directory_trust:
                                 body.update(confirm_project_rules(project_path=bound))
-                            if handoff and handoff.get('progress'):
-                                body['project_progress'] = True
                         elif session_project:
                             body['project_key'] = session_project
-                        if pending_session_name and not background_handoff:
+                        if pending_session_name:
                             body['session_name'] = pending_session_name
                         submitted = call_api('/runtime/tasks', method='POST', body=body)
-                        if not background_handoff:
-                            task_id = submitted['task_id']
-                            if start_new and not styled_chat:
-                                print(f'开始：{prompt.splitlines()[0][:100]}'.translate(_TERMINAL_CONTROLS), flush=True)
+                        task_id = submitted['task_id']
+                        if start_new and not styled_chat:
+                            print(f'开始：{prompt.splitlines()[0][:100]}'.translate(_TERMINAL_CONTROLS), flush=True)
                         if submitted.get('global_rules_updated'):
                             print('全局工作规则已更新')
-                        if not background_handoff:
-                            pending_session_name = None
+                        pending_session_name = None
                     else:
                         if task.get('project_directory') and not directory_trust:
                             body.update(confirm_project_rules(task_id=task_id))
@@ -5333,17 +5294,7 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                         inbox_question[:] = [item for item in inbox_question if item['path'] not in inbox_paths]
                     if submitted and submitted.get('project_rules_updated'):
                         print('项目工作规则已加载或更新。')
-                    if background_handoff:
-                        number = submitted['task_id']
-                        watched_tasks.add(number)
-                        delegated_tasks.add(number)
-                        print(f'已交办后台任务 #{number} · {bound}'.translate(_TERMINAL_CONTROLS), flush=True)
-                        call_api(f'/runtime/tasks/{number}/detach', method='POST')
-                        continue
-                    if handoff is not None and daily_queue:
-                        detached_inputs[task_id] = (draft, daily_queue, True)
-                        daily_queue = deque()
-                    elif queue and not start_new:
+                    if queue and not start_new:
                         detached_inputs[task_id] = (previous_draft if queued_prompt else draft, queue, True)
                 except HTTPError as error:
                     if error.code in (404, 409, 422):
