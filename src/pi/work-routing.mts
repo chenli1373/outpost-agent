@@ -141,14 +141,15 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'manage_work',
     label: '查看或管理工作',
-    description: '只用于已有工作的查询、展示和执行控制。要求改动内容或交付形式时不要调用本工具定位，直接用 delegate_work(action=resume)。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。调整已有任务的调度顺序、加急、降低或恢复普通优先级，分别用 priority_high（优先办理）、priority_low（可以晚点做）、priority_normal（恢复普通）。不改变内容，不是置顶或暂停。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。本轮点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。仅在没有明确名称或编号时留空。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
+    description: '只用于已有工作的查询、展示和执行控制。要求改动内容或交付形式时不要调用本工具定位，直接用 delegate_work(action=resume)。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。调整已有任务的调度顺序、加急、降低或恢复普通优先级，分别用 priority_high（优先办理）、priority_low（可以晚点做）、priority_normal（恢复普通）。不改变内容，不是置顶或暂停。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。单项点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。一次查询多个不同主题必须用 topics，target 留空；刚才或最近的多项工作用 scope=latest，分别取各主题最新一项。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
     parameters: {
       type: 'object',
       properties: {
         operation: { type: 'string', enum: ['inspect', 'summarize', 'pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'approve', 'pin', 'expand', 'collapse', 'deny_tool', 'priority_high', 'priority_normal', 'priority_low'] },
         workspace: workspaceSelector,
-        target: { type: 'string', maxLength: 4096, description: '单个编号用 #数字，查询多个编号时留空，由系统核对原文中的全部编号。即使有指代词，只要给出了任务主题，也必须逐字摘录主题的连续片段。不要包含泛称、引号或动作。只有完全没有主题或编号时才按范围筛选。' },
-        scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '全部、当前、上一个焦点或最近更新。没有明确指向时使用 all。' },
+        target: { type: 'string', maxLength: 4096, description: '单个编号用 #数字，查询多个编号或使用 topics 时留空。单主题即使有指代词，也必须逐字摘录主题的连续片段。不要包含泛称、引号或动作。只有完全没有主题或编号时才按范围筛选。' },
+        topics: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 100 }, description: '仅 inspect、summarize 多主题查询必填。逐项摘录本轮原文中最有辨识度的连续关键词，不要带通用类别词、动作或指代，不补写历史词。多个编号无需填写。' },
+        scope: { type: 'string', enum: ['all', 'focused', 'previous', 'latest'], description: '当前 focused、上一个焦点 previous、最近更新 latest。多主题默认每个主题最近一项，只有明确要求全部历史才用 all。未指定主题和范围时列出全部。' },
         state: { type: 'string', enum: ['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'], description: '查询待处理、需要用户介入的工作时用 attention（含待审批和受阻），不要省略。active 表示所有未结束的工作。' },
         days_ago: { type: 'integer', minimum: 0, maximum: 36500, description: '按本地更新日期筛选，今天为 0，昨天为 1。没有时间约束则省略。' },
       },

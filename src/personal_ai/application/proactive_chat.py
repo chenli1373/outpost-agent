@@ -104,6 +104,9 @@ def work_preview_text(plan, channel, *, receipt=None):
                 state += ' · 已按新材料范围重建工作会话'
             elif row.get('worker_transition') == 'worker_rotated':
                 state += ' · 工作会话已续接'
+            if (row['status'] == 'cancelled' and 'has_artifacts' in row and not row['has_artifacts']
+                    and not row.get('latest_version') and not row.get('deliveries')):
+                state += ' · 没有登记产物'
             if version := row.get('latest_version'):
                 state += f' · 最新回复第 {version} 版'
                 # 产物自增的版本不能证明这份回复采用了哪次用户输入。

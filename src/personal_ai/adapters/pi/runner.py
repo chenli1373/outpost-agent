@@ -141,6 +141,7 @@ class WorkRoute(BaseModel):
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
     next_topic: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[^\n\r]+$')
     quote: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r'\S')
+    topics: list[Annotated[str, Field(min_length=1, max_length=100, pattern=r'\S')]] | None = Field(default=None, min_length=2, max_length=8)
     scope: Literal['all', 'focused', 'previous', 'latest'] | None = None
     state: Literal['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
@@ -150,6 +151,9 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.topics and (self.operation not in {'inspect', 'summarize'} or self.target.strip()
+                            or self.scope not in {None, 'latest', 'all'}):
+            raise ValueError('多个主题只能用于只读查询，不能同时指定单个目标或焦点')
         if self.workspace and self.action not in {'manage_work', 'resume', 'reference', 'fork'}:
             raise ValueError('工作区筛选只适用于已有任务')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:

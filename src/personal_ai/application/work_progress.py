@@ -111,10 +111,34 @@ def _current_blocker(db, task_id):
     return reason
 
 
+def _abbreviated_topic(term, title):
+    # 只读查询允许省略标题中间的修饰语，两端各至少两个字符且必须按原顺序完整匹配。
+    title = title.partition('\n')[0].casefold()
+    for split in range(2, len(term) - 1):
+        start = title.find(term[:split])
+        if start >= 0 and title.find(term[split:], start + split) >= 0:
+            return True
+    return False
+
+
+def _topic_rows(rows, target, text, shared_topics, *, query=False):
+    term = target.casefold()
+    exact = [t for t in rows if term in t['title'].partition('\n')[0].casefold()
+             or term in (t.get('project_label') or '').casefold()]
+    # 共同要求仅用于原文定位，不带入回执或执行输入。
+    if not exact and shared_topics and len(target) >= 2 and term in text.casefold():
+        exact = [t for t in rows if any(term in part.casefold() for part in shared_topics.get(t['id'], ()))]
+    if not exact and query and len(term) >= 4 and term in text.casefold():
+        return [t for t in rows if _abbreviated_topic(term, t['title'])]
+    return exact
+
+
 def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None,
             shared_topics=None, local_owner=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
+    topics = None
+    missing_topics = 0
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
     if route and route.workspace:
         # 只比较已可见任务的绑定，不访问模型提出的路径，也不把本机路径返回给渠道。
@@ -130,12 +154,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         scope = route.scope
         # 编号来自本项原文，不让模型漏填或只返回首项时把查询扩大到整个工作区。
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
+        topics = route.topics if not numbers and intent in {'inspect', 'summarize'} else None
         if numbers:
             rows = [t for t in rows if str(t['id']) in numbers]
             if intent in {'inspect', 'summarize'}:
                 target = ''
                 scope = None  # 明示编号优先于推断的相对位置。
-        elif intent in ACTIONS or not target:
+        elif not topics and (intent in ACTIONS or not target):
             folded = text.casefold()
             named = [t for t in rows if t.get('title') and t['title'].casefold() in folded]
             if named:
@@ -150,14 +175,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             if number:
                 rows = [t for t in rows if t['id'] == int(number[1])]
             else:
-                exact = [t for t in rows if target.casefold() in t['title'].partition('\n')[0].casefold()
-                         or target.casefold() in (t.get('project_label') or '').casefold()]
-                # 分项标题省略了批次共同要求。只在标题未命中时按本轮明示的原词查找，
-                # 不将共同原文加入候选回执或执行输入。
-                if (not exact and shared_topics and not numbers and len(target) >= 2
-                        and target.casefold() in text.casefold()):
-                    exact = [t for t in rows if any(target.casefold() in part.casefold()
-                             for part in shared_topics.get(t['id'], ()))]
+                exact = _topic_rows(rows, target, text, shared_topics if not numbers else None,
+                                    query=intent in {'inspect', 'summarize'})
                 if exact:
                     rows = exact
                 elif intent in ACTIONS:
@@ -187,7 +206,15 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             day = datetime.now().date() - timedelta(days=route.days_ago)
             rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == day]
         # Locate the referent before state filtering: never substitute another actionable task.
-        if scope == 'focused':
+        if topics:
+            selected = set()
+            for topic in dict.fromkeys(t.strip().casefold() for t in topics):
+                matches = _topic_rows(rows, topic, text, shared_topics, query=True) if topic in text.casefold() else []
+                if not matches:
+                    missing_topics += 1
+                selected.update(t['id'] for t in (matches if scope == 'all' else matches[:1]))
+            rows = [t for t in rows if t['id'] in selected]
+        elif scope == 'focused':
             rows = [t for t in rows if t.get('focused')]
         elif scope == 'previous':
             rows = sorted((t for t in rows if t.get('focus_order') and not t.get('focused')),
@@ -296,6 +323,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         messages[intent] = ('没有符合这次查询的工作。' if tasks else '目前还没有工作。直接告诉我想做什么，我会在这里跟进。')
         if any(t['status'] == 'completed' for t in tasks):
             messages[intent] += ' 可以到「工作成果」查看已完成的内容。'
+    if topics and scope != 'all' and count:
+        messages[intent] += ' 每个主题只列最近更新的一项。'
+    if missing_topics:
+        messages[intent] += f' 有 {missing_topics} 个主题未找到匹配工作，请补充名称或编号。'
     if intent in ACTIONS:
         messages[intent] = f'请选择要{ACTIONS[intent][0]}的工作。' if rows else '没有找到当前能这样操作的工作。请查看进度或待处理事项。'
     if intent == 'deny_tool':
