@@ -88,7 +88,7 @@ from ...application.work_dreams import consolidate
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
@@ -612,7 +612,7 @@ class WorkProgressAction(WorkProgressDialogue):
     message_id: int = Field(gt=0, strict=True)
     task_id: int = Field(strict=True, gt=0, le=2**63-1)
     revision: str = Field(min_length=1, max_length=100)
-    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse', 'deny_tool']
+    action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse', 'deny_tool', 'priority_high', 'priority_normal', 'priority_low']
     confirmed: Literal[True]
 
 
@@ -2692,7 +2692,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if connection is None:
                 with runtime_service.runtime.store.session() as db:
                     return work_sessions(db, owner=owner)
-            rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.work_display,t.updated_at,t.created_at,t.project_digest AS project_id,
+            rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.work_display,t.execution_priority,t.updated_at,t.created_at,t.project_digest AS project_id,
                     {SessionInputs.DESIRED_SQL} AS desired_revision,t.input_revision,t.applied_revision,t.result_revision,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
@@ -2873,6 +2873,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     session_id=selected['session_id'], updated_at=selected['updated_at'])
                 return dict(task_id=task_id, action=request.action, status=selected['status'],
                             message=f'已拒绝任务 #{task_id} 的本次工具授权请求，任务仍受阻，未执行工具。')
+            if request.action in PRIORITY_ACTIONS:
+                priority = PRIORITY_ACTIONS[request.action]
+                status = runtime_service.set_execution_priority(task_id, priority, expected_revision=request.revision)
+                label = WORK_PROGRESS_ACTIONS[request.action][0]
+                return dict(task_id=task_id, action=request.action, status=status, execution_priority=priority,
+                            message=f'任务 #{task_id} 已{label}，从下一次分配执行槽位起生效。')
             if request.action in DISPLAY_POLICIES:
                 display = runtime.set_work_display(task_id, DISPLAY_POLICIES[request.action],
                                                    expected_revision=request.revision)

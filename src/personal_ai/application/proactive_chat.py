@@ -1,7 +1,7 @@
 """主会话回复、交办建议与受限的主动聊天。"""
 from .agent_execution import AgentProfile, agent_budget, execute_agent
 from .network_consent import NetworkConsent
-from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, work_failure_message
+from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, work_failure_message
 from .project_work import ProjectWork
 
 
@@ -81,6 +81,8 @@ def work_preview_text(plan, channel, *, receipt=None):
                     state += ' · 前置结果已换版，本项可能过期，未自动重做'
         if row.get('execution_wait_reason'):
             state = '排队中 · ' + row['execution_wait_reason']
+        if row.get('execution_priority') or plan['intent'] in PRIORITY_ACTIONS or plan['intent'] == 'inspect':
+            state += f" · {PRIORITY_LABELS[row.get('execution_priority', 0)]}优先级"
         if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
             state += ' · ' + reason
         if plan['intent'] == 'retry' and row.get('input_revision'):

@@ -402,6 +402,9 @@ class RuntimeStore:
                     db.execute(f'ALTER TABLE runtime_tasks ADD COLUMN {pointer} INTEGER')
             if 'session_deleted_at' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN session_deleted_at TEXT')
+            if 'execution_priority' not in columns:
+                db.execute("""ALTER TABLE runtime_tasks ADD COLUMN execution_priority INTEGER NOT NULL DEFAULT 0
+                              CHECK(execution_priority IN (-1,0,1))""")
             if 'work_display' not in columns:
                 # 旧工作保持原来的展示方式；新委托在受理事务内明确选择展示策略。
                 db.execute("""ALTER TABLE runtime_tasks ADD COLUMN work_display TEXT NOT NULL DEFAULT 'expanded'
@@ -4846,6 +4849,22 @@ class RuntimeStore:
     def work_display(policy, status):
         return {'work_display': policy, 'pinned': policy == 'pinned',
                 'collapsed': policy == 'auto' and status in {'completed', 'succeeded'}}
+
+    def execution_priority(self, task_id):
+        with self.store.session() as db:
+            return db.execute('SELECT execution_priority FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()[0]
+
+    def set_execution_priority(self, task_id, priority, *, expected_revision):
+        if type(priority) is not int or priority not in (-1, 0, 1):
+            raise ValueError('无效的任务优先级')
+        with self.store.session() as db:
+            row = db.execute("""UPDATE runtime_tasks SET execution_priority=?,updated_at=?
+                WHERE id=? AND updated_at=? AND session_deleted_at IS NULL AND session_archived=0
+                RETURNING status""", (priority, _now(), task_id, expected_revision)).fetchone()
+            if not row:
+                raise StateConflict('工作已变化，请重新核对优先级。')
+            self._event(db, task_id, None, 'execution_priority_changed', {'priority': priority})
+            return row['status']
 
     def set_work_display(self, task_id, policy, *, db=None, expected_revision=None):
         """展示偏好属于 Task，不切换 Worker，不改执行版本、归档和审批。"""

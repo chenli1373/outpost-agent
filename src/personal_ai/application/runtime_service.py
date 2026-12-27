@@ -1281,7 +1281,8 @@ class RuntimeService:
                 await resume_event.wait()
                 exclusive = exclusive or self._exclusive_turn(task_id, permission)
                 if isinstance(self._slots, ExecutionSlots):
-                    await self._slots.acquire(exclusive=exclusive, waiting=waiting)
+                    await self._slots.acquire(exclusive=exclusive, waiting=waiting, task_id=task_id,
+                                              priority=self.runtime.execution_priority(task_id))
                 else:
                     await self._slots.acquire()
                 try:
@@ -2047,6 +2048,12 @@ class RuntimeService:
         self.runtime.set_permission(task_id, proposed, session_id=session_id, event_type='permission_revoked')
         broker.state = proposed.state
         return True
+
+    def set_execution_priority(self, task_id, priority, *, expected_revision):
+        status = self.runtime.set_execution_priority(task_id, priority, expected_revision=expected_revision)
+        if isinstance(self._slots, ExecutionSlots):
+            self._slots.reprioritize(task_id, priority)
+        return status
 
     async def pause(self, task_id, *, validate_target=None):
         job = self._jobs.get(task_id)

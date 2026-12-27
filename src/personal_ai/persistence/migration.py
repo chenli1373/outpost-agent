@@ -176,7 +176,7 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
         dispatch_tables = {'work_dispatch_operations', 'work_dispatch_sequences', 'work_dispatch_counters',
                            'work_receipt_queue', 'work_notice_outcomes'}
         required_columns = {
-            'runtime_tasks': {'input_revision', 'applied_revision', 'result_revision'},
+            'runtime_tasks': {'input_revision', 'applied_revision', 'result_revision', 'execution_priority'},
             'runtime_input_queue': {'task_revision', 'runtime_message_id'},
         }
         runtime_upgrade = upgrade_runtime and any(

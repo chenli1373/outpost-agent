@@ -44,7 +44,10 @@ def work_failure_message(reason):
 
 
 DISPLAY_POLICIES = {'pin': 'pinned', 'expand': 'expanded', 'collapse': 'auto'}
+PRIORITY_ACTIONS = {'priority_high': 1, 'priority_normal': 0, 'priority_low': -1}
+PRIORITY_LABELS = {1: '高', 0: '普通', -1: '低'}
 ACTIONS = {
+    **{key: (f'设为{PRIORITY_LABELS[level]}优先级', None) for key, level in PRIORITY_ACTIONS.items()},
     'deny_tool': ('拒绝授权', {'blocked'}),
     'pin': ('固定展示', None),
     'expand': ('展开', None),
@@ -290,6 +293,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     if intent == 'deny_tool':
         messages[intent] = ('仅拒绝所选任务的本次工具授权请求，不取消任务，也不重试。' if rows else
                             '没有找到匹配的待授权工具请求，未改变任何权限。')
+    if intent in PRIORITY_ACTIONS and rows:
+        messages[intent] = f'将所选任务{ACTIONS[intent][0]}。仅影响排队顺序，不打断当前操作，也不会自动启动或重试。'
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
     if retry_blocker:

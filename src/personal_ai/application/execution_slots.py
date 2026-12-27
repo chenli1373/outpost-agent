@@ -1,51 +1,89 @@
 """Runtime 回合共享并发额度；维护和可能改变共享资源的回合独占。"""
 
 import asyncio
+from dataclasses import dataclass
+
+
+@dataclass(eq=False)
+class _Request:
+    task_id: int | None
+    exclusive: bool
+    priority: int
+    arrived: float
+    ready: asyncio.Future
 
 
 class ExecutionSlots:
+    # 每等待一段时间提升一级。最高级仍按原到达顺序，不重置已等待的时间。
+    aging_seconds = 30
+
     def __init__(self, capacity=2):
         if capacity < 1:
             raise ValueError('capacity must be positive')
         self.capacity = capacity
-        self._entry = asyncio.Lock()
-        self._permits = asyncio.BoundedSemaphore(capacity)
+        self._queue = []
         self._active = 0
         self._exclusive = False
 
     def locked(self):
-        # 调度器只在没有执行中或正在认领的回合时发起维护。
-        return bool(self._active or self._entry.locked())
+        return bool(self._active or self._queue)
 
     def wait_reason(self, exclusive):
-        if self._entry.locked() or self._permits.locked() or exclusive and self._active:
-            return '等待共享资源释放' if exclusive or self._exclusive else '等待执行槽位'
+        if self._exclusive or exclusive and self._active or any(r.exclusive for r in self._queue):
+            return '等待共享资源释放'
+        if self._queue or self._active >= self.capacity:
+            return '等待执行槽位'
         return None
 
-    async def acquire(self, *, exclusive=True, waiting=None):
-        # 只有队首可领取许可。独占者等待读者排空时，新读者不能插队。
-        if waiting and (reason := self.wait_reason(exclusive)):
-            waiting(reason)
-        async with self._entry:
-            count = 0
-            try:
-                for _ in range(self.capacity if exclusive else 1):
-                    await self._permits.acquire()
-                    count += 1
-            except BaseException:
-                for _ in range(count):
-                    self._permits.release()
-                raise
+    def reprioritize(self, task_id, priority):
+        for request in self._queue:
+            if request.task_id == task_id:
+                request.priority = priority
+        self._dispatch()
+
+    def _dispatch(self):
+        # 同一事件循环内先预留再唤醒，独占请求排到队首后不再放入后续读者。
+        while self._queue and not self._exclusive and self._active < self.capacity:
+            now = asyncio.get_running_loop().time()
+            def rank(request):
+                return min(1, request.priority + int((now - request.arrived) / self.aging_seconds))
+
+            request = max(self._queue, key=rank)
+            if request.ready.cancelled():
+                self._queue.remove(request)
+                continue
+            if request.exclusive and self._active:
+                break
+            self._queue.remove(request)
             self._active += 1
-            self._exclusive = exclusive
+            self._exclusive = request.exclusive
+            request.ready.set_result(None)
+
+    async def acquire(self, *, exclusive=True, waiting=None, task_id=None, priority=0):
+        loop = asyncio.get_running_loop()
+        request = _Request(task_id, exclusive, priority, loop.time(), loop.create_future())
+        reason = self.wait_reason(exclusive)
+        self._queue.append(request)
+        self._dispatch()
+        try:
+            if not request.ready.done() and waiting:
+                waiting(reason or '等待执行槽位')
+            await request.ready
+        except BaseException:
+            if request in self._queue:
+                self._queue.remove(request)
+                self._dispatch()
+            elif not request.ready.cancelled():
+                # 唤醒与协程实际恢复之间也可能收到取消。
+                self.release()
+            raise
 
     def release(self):
         if not self._active:
             raise RuntimeError('执行槽位未被占用')
         self._active -= 1
-        for _ in range(self.capacity if self._exclusive else 1):
-            self._permits.release()
         self._exclusive = False
+        self._dispatch()
 
     async def __aenter__(self):
         await self.acquire()
