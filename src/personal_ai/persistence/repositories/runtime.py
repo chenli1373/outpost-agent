@@ -803,6 +803,29 @@ class RuntimeStore:
             })
             return task_id
 
+    def blocked_retry_ready(self, task_id, *, db):
+        """仅允许已获对应权限的交互任务重试；不替代补充、覆盖或结果核实。"""
+        from ...capabilities.registry import PI_TOOL_BINDINGS
+
+        row = db.execute("""SELECT a.reason, s.id FROM runtime_tasks t
+            JOIN runtime_sessions s ON s.task_id=t.id AND s.role='executor'
+            JOIN runtime_attempts a ON a.id=s.attempt_id
+            WHERE t.id=? AND t.mode='interactive' AND t.status='blocked'
+            ORDER BY s.attempt DESC,s.id DESC LIMIT 1""", (task_id,)).fetchone()
+        if not row or row['reason'] not in {'file_delivery_missing', 'permission_not_authorized'}:
+            return False
+        grant = self.permission_broker(task_id, db=db)
+        if grant.effective_state != 'authorized':
+            return False
+        if row['reason'] == 'file_delivery_missing':
+            return 'artifact.write' in grant.capabilities
+        denied = db.execute("""SELECT tool,resolution FROM runtime_tool_calls
+            WHERE session_id=? AND status='denied' AND reason='permission_not_authorized'
+            ORDER BY id DESC LIMIT 1""", (row['id'],)).fetchone()
+        return bool(denied and denied['resolution'] is None and any(
+            binding.pi_name == denied['tool'] and binding.capability in grant.capabilities
+            for binding in PI_TOOL_BINDINGS))
+
     def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
                      validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False,
                      trusted_project_write=False, work_progress_revision=None, calendar_retry=False):
@@ -827,7 +850,8 @@ class RuntimeStore:
                     raise StateConflict('本期状态或剩余额度不允许重做。')
             elif work_progress_revision is not None:
                 if (task['updated_at'] != work_progress_revision or task['session_archived']
-                        or task['status'] not in {'completed', 'failed', 'interrupted', 'cancelled'}
+                        or (task['status'] not in {'completed', 'failed', 'interrupted', 'cancelled'}
+                            and not self.blocked_retry_ready(task_id, db=db))
                         or self.inputs.first(db, task_id) or self.store.active_multiturn_replay(db, task_id)):
                     raise StateConflict('工作已变化或仍有要求待处理，请核对后再重试。')
                 if task['status'] == 'completed' and task['mode'] != 'interactive':

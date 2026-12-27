@@ -559,9 +559,14 @@ class PiModelAdapter:
     def _with_tool_permissions(self, prompt):
         if self.work_assignment:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
-                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
-                       '仅撰写或修改文字时，只返回用户要的正文，不附工具、权限或写回说明。'
-                       '如确需操作文件或外部服务，仍须遵守权限并按真实执行回执报告。')
+                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。')
+            if self._runtime is not None and self._runtime.missing_file_delivery(self._task_id, self._session_id):
+                prompt += ('本轮明确要求交付文件，不能只回复正文。共同要求中的保存位置和格式也适用于本项。'
+                           '通过对应文件工具完成交付，新建普通文件用 write。项目相对路径以绑定目录为准。'
+                           '遵守授权范围，不能覆盖时保留原件。根据工具回执报告结果，不重复已成功的操作。')
+            else:
+                prompt += ('仅撰写或修改文字时，只返回用户要的正文，不附工具、权限或写回说明。'
+                           '如确需操作文件或外部服务，仍须遵守权限并按真实执行回执报告。')
         if self._permission is not None and not self._permission.unattended:
             prompt = QUESTION_GUIDE + prompt
         if not self._active_tools:

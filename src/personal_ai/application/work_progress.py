@@ -51,7 +51,7 @@ ACTIONS = {
     'collapse': ('收起', {'completed', 'succeeded'}),
     'pause': ('暂停', {'running', 'pending'}),
     'resume': ('继续', {'paused'}),
-    'retry': ('重试', {'failed', 'interrupted', 'cancelled', 'completed'}),
+    'retry': ('重试', {'blocked', 'failed', 'interrupted', 'cancelled', 'completed'}),
     'cancel': ('取消', {'paused', 'running', 'pending', 'blocked', 'awaiting_user'}),
     'update': ('补充要求', {'completed', 'running'}),
     'focus': ('设为当前工作', {'running', 'paused', 'pending', 'blocked', 'awaiting_user', 'failed', 'interrupted'}),
@@ -187,6 +187,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             row['control_revision'] = control_revision(intent, row)
     if intent in ACTIONS and (states := ACTIONS[intent][1]):
         rows = [t for t in rows if t['status'] in states]
+    if intent == 'retry' and any(t['status'] == 'blocked' for t in rows):
+        with runtime.store.session() as db:
+            rows = [t for t in rows if t['status'] != 'blocked' or runtime.blocked_retry_ready(t['id'], db=db)]
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
     rows = rows[:8]
