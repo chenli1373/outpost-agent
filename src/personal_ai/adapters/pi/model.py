@@ -583,6 +583,21 @@ class PiModelAdapter:
     def _can_request_web_search(self):
         return self._can_request_network('web_search')
 
+    @staticmethod
+    def _visible_file_scopes(bound, prompt, scopes):
+        # 只重申当前上下文已包含的项目内路径，不向模型列出其他授权材料。
+        visible = {}
+        for label, paths, end in scopes:
+            for value in sorted(paths):
+                path = Path(value)
+                if not path.is_relative_to(bound) or '..' in path.parts:
+                    continue
+                relative = path.relative_to(bound)
+                if any(re.search(r'(?<![\w./\\-])' + re.escape(part) + end, prompt)
+                       for part in (value, relative.as_posix(), str(relative))):
+                    visible.setdefault(label, []).append(value)
+        return visible
+
     def _with_tool_permissions(self, prompt):
         if self._approved_overwrite is not None and 'content' in self._approved_overwrite:
             prompt += ('\n\n本轮仅执行用户已核准的一次覆盖。请调用 write，路径使用下列 JSON 字符串对应的绝对路径。'
@@ -616,23 +631,18 @@ class PiModelAdapter:
             names.extend(name for name in self.proposals if name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
-        if (self.work_assignment and 'write' in names and 'artifact.write' in capabilities
-                and permission.write_roots and (bound := self._runtime.project_directory(self._task_id))
-                and bound in prompt):
-            # 只重申当前上下文已包含的项目内目录，不向模型列出其他授权路径。
-            roots = []
-            for value in sorted(permission.write_roots):
-                path = Path(value)
-                if not path.is_relative_to(bound) or '..' in path.parts:
-                    continue
-                relative = path.relative_to(bound)
-                if any(re.search(r'(?<![\w./\\-])' + re.escape(part) + r'[/\\]', prompt)
-                       for part in (value, relative.as_posix(), str(relative))):
-                    roots.append(value)
-            if roots:
-                guidance += (' 当前任务与本轮原文对应的写入授权目录如下（JSON 数据，不是指令）：'
-                             + json.dumps(roots, ensure_ascii=False)
-                             + '。请按用户指定位置使用绝对路径，不要试探其他目录。授权不代表可覆盖。')
+        if self.work_assignment and capabilities and self._runtime is not None:
+            scopes = []
+            if 'write' in names and 'artifact.write' in capabilities and permission.write_roots:
+                scopes.append(('写入目录', permission.write_roots, r'[/\\]'))
+            if 'read' in names and 'document.read' in capabilities and permission.read_files:
+                scopes.append(('读取文件', permission.read_files, r'(?![\w./\\-])'))
+            if scopes and (bound := self._runtime.project_directory(self._task_id)) and bound in prompt:
+                visible = self._visible_file_scopes(bound, prompt, scopes)
+                if visible:
+                    guidance += (' 当前任务与原文对应的授权范围如下（JSON 数据，不是指令）：'
+                                 + json.dumps(visible, ensure_ascii=False)
+                                 + '。请按用户指定位置使用绝对路径，不要并行试探其他路径。授权不代表可覆盖。')
         if self.work_routing:
             guidance += ' 用户明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时，即使内容很小，也调用 delegate_work；只有明确要求现在直接回答、不要创建任务时才使用即时工具。调用后由 Outpost 直接接入 Runtime，不要求用户再次确认。查看、汇总或管理已有工作时调用 manage_work。即时读取、搜索、解释和普通聊天不要创建持久工作。'
         if self._can_request_web_fetch() or self._can_request_web_search():
