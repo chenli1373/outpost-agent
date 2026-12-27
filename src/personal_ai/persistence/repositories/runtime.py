@@ -26,6 +26,10 @@ class StaleModelResult(StateConflict):
     """旧调用不能完成、打断或标记当前输入失败。"""
 
 
+class GenerationReplaced(StaleModelResult):
+    """旧生成已中断，当前 Worker 继续执行已绑定的新要求。"""
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -1720,8 +1724,34 @@ class RuntimeStore:
                 return self.latest_input_detail(session_id, db=db)
             return detail
 
-    def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment):
-        """本轮尚未调用模型，按队首顺序追加要求，不产生虚假的完成轮次。"""
+    def replace_generation(self, task_id, session_id, call_id, queue_id, render_assignment):
+        """同一事务验证当前调用、队首和回执，保留调用消耗，不提交旧结果。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            head = self.inputs.first(db, task_id)
+            if not head or head['id'] != queue_id:
+                return False
+            current = self._current_executor(db, task_id, session_id)
+            if not current or current['task_status'] != 'running':
+                return False
+            row = db.execute("""SELECT json_extract(e.detail,'$.input_id') FROM runtime_model_calls c
+                JOIN runtime_events e ON e.id=c.input_event_id JOIN runtime_tasks t ON t.id=c.task_id
+                WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.status='started'
+                  AND e.id=(SELECT max(id) FROM runtime_events WHERE session_id=c.session_id AND type='user_message')
+                  AND json_extract(e.detail,'$.task_revision')=t.applied_revision
+                  AND NOT EXISTS (SELECT 1 FROM runtime_tool_calls WHERE model_call_id=c.id)
+                  AND NOT EXISTS (SELECT 1 FROM runtime_output_continuations WHERE target_call_id=c.id)""",
+                (call_id, task_id, session_id)).fetchone()
+            if not row or not self.inputs.is_work_edit(db, head, row[0]):
+                return False
+            self._event(db, task_id, session_id, 'generation_replaced', {
+                'model_call_id': call_id, 'input_id': row[0], 'queue_id': queue_id})
+            self.prepare_queued_edits(db, task_id, session_id, row[0], render_assignment, interrupted=True)
+            self._show_execution_state(db, task_id, session_id, paused=False, waiting=None, acquired=True)
+            return True
+
+    def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment, *, interrupted=False):
+        """按队首顺序追加要求，不产生虚假的完成轮次。"""
         original = self.latest_input_detail(session_id, db=db)
         if original.get('input_id') != input_id:
             raise StateConflict('工作会话输入已变化。')
@@ -1730,10 +1760,11 @@ class RuntimeStore:
                 break
             item = self.inputs.batch_item(head['id'], task_id, db=db)
             prompt = render_assignment(head['prompt'], item) if item else head['prompt']
-            prompt = '执行前的补充要求，与此前冲突处以本次为准，其余要求保留。\n' + prompt
+            prompt = '用户更新了要求，与此前冲突处以本次为准，其余要求保留。\n' + prompt
             message = self._append_message(db, session_id, Message('user', prompt), _now(), input_text=head['prompt'])
             self.inputs.accept(db, task_id, session_id, 'local', head['request_id'], runtime_message_id=message)
-            self.inputs.close_previous_receipt(db, task_id, session_id, superseded=True)
+            self.inputs.close_previous_receipt(db, task_id, session_id, superseded=True, interrupted=interrupted)
+            interrupted = False
             self._event(db, task_id, session_id, 'input_superseded', {
                 'input_id': input_id, 'replacement_input_id': message, 'replacement_revision': head['task_revision']})
             self._input_event(db, task_id, session_id, message, prompt, (), followup=True,

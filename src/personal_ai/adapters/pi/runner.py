@@ -91,6 +91,7 @@ class WorkOperation(BaseModel):
     context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
     requires_file: bool | None = Field(default=None, strict=True)
     fresh_context: bool | None = Field(default=None, strict=True)
+    replace_current: bool | None = Field(default=None, strict=True)
     operation: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'pin', 'expand', 'collapse', 'deny_tool', 'inspect', 'summarize'] | None = None
 
     @model_validator(mode='after')
@@ -101,6 +102,8 @@ class WorkOperation(BaseModel):
             raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.kind not in {'new_task', 'reference', 'fork'}:
             raise ValueError('仅新建工作可指定文件交付')
+        if self.replace_current and (self.kind != 'task_append' or self.fresh_context):
+            raise ValueError('替换当前要求只适用于未变更材料范围的续办')
         if self.fresh_context and self.kind not in {'task_append'}:
             raise ValueError('干净重建只适用于已有任务的续办')
         if self.source_file is not None and self.kind not in {'reference', 'fork'}:
@@ -131,6 +134,7 @@ class WorkRoute(BaseModel):
     context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
     requires_file: bool | None = Field(default=None, strict=True)
     fresh_context: bool | None = Field(default=None, strict=True)
+    replace_current: bool | None = Field(default=None, strict=True)
     materials: InboxSelection | None = None
     progress: bool | None = Field(default=None, strict=True)
     reference: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -151,6 +155,8 @@ class WorkRoute(BaseModel):
             raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.action not in {'current', 'project', 'reference', 'fork'}:
             raise ValueError('仅新建工作可指定文件交付')
+        if self.replace_current and (self.action != 'resume' or self.fresh_context):
+            raise ValueError('替换当前要求只适用于未变更材料范围的续办')
         if self.fresh_context and self.action != 'resume':
             raise ValueError('干净重建只适用于已有任务的续办')
         if self.source_file is not None and self.action not in {'reference', 'fork'}:

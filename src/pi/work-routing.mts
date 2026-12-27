@@ -9,6 +9,7 @@ const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
   description: '仅查询或控制指定工作区时填写。逐字摘录工作区简称、绝对路径或“当前目录”，不得把目录当成任务名。' };
 
 const workFields = {
+  replace_current: { type: 'boolean', description: '仅 resume 或 task_append。用户明确改掉当前正在做的要求、不要原版本时填 true；要求等原结果再继续、追加另一份内容、意思不明确时填 false。不得与 fresh_context 同用。' },
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；普通追加、调整参数或格式时省略，不填 context_quotes。' },
   context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '普通续办 resume、task_append 直接使用原任务上下文，禁止填写此字段。只有新建或 fresh_context=true 的干净重建可用。本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },

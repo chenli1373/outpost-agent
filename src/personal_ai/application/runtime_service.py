@@ -630,7 +630,7 @@ class RuntimeService:
         return session, through, task['model_selection'], checkpoint
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
-                       batch_item=None, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
+                       batch_item=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, fresh_context=False, context_quotes=None, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
@@ -665,9 +665,12 @@ class RuntimeService:
             rotation = self.runtime.fresh_worker_rotation(task_id, context_quotes)
             directory_trust = None
         permission = self.runtime.permission_broker(task_id) if self.permission_factory else None
-        input_text = prompt if references or fresh_context or batch_item else replay_input_text
+        input_text = prompt if references or fresh_context or batch_item or after_completion else replay_input_text
         if batch_item:
             prompt = ProjectWork.assignment_prompt(prompt, batch_item)
+        if after_completion:
+            prompt = ('这条要求在上一轮执行中收到，现在上一轮已完成。请核对已交付的结果，只处理新增要求，'
+                      '不要重做已经完成的操作，也不要重复输出旧成果，除非用户明确要求。\n' + prompt)
         if fresh_context:
             permission = PermissionBroker() if permission is not None else None
             if context_quotes:
@@ -781,8 +784,10 @@ class RuntimeService:
 
             try:
                 validate_model(task_id)
+                operation = inputs.queued_operation(item['id'], task_id) or {}
                 handle = await self.followup(task_id, item['prompt'], record_input=accept,
-                    batch_item=inputs.batch_item(item['id'], task_id),
+                    batch_item=operation if 'kind' in operation else None,
+                    after_completion=operation.get('replace_current') is False,
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
             except (StateConflict, KeyError, ValueError):
                 handle = None
@@ -1180,7 +1185,9 @@ class RuntimeService:
         turn_slot_held = False
 
         async def before_turn():
+            nonlocal input_detail
             await resume_event.wait()
+            input_detail = self.runtime.latest_input_detail(session_id)
             self._require_discovery_authorization(task_id)
 
         scheduled = self._calendar_run(task_id)
@@ -1442,6 +1449,8 @@ class RuntimeService:
                         adapter.review_local = partial(self.approval_reviewer.local, task_id, proposal)
                     adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
             if isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
+                adapter.allow_replacement = (task['mode'] == 'interactive' and not (scheduled or overwrite or upload)
+                                             and self.runtime.inputs.has_work_receipt(task_id, session_id))
                 self._steering_adapters[task_id] = adapter
             result = await AgentExecutionService.run_session(
                 adapter, self.runtime, task_id, session_id, registry=management_registry,
@@ -2108,6 +2117,14 @@ class RuntimeService:
             return True
         await asyncio.shield(cleanup)
         return True
+
+    def replace_generation(self, task_id, queue_id):
+        adapter = self._steering_adapters.get(task_id)
+        job = self._jobs.get(task_id)
+        if not adapter or not job or job.done() or job.cancelling():
+            return False
+        return adapter.replace_generation(lambda session, call: self.runtime.replace_generation(
+            task_id, session, call, queue_id, ProjectWork.assignment_prompt))
 
     def steer(self, task_id, steer_id, text):
         self._require_non_calendar(task_id)

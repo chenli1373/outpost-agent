@@ -7,7 +7,7 @@ from .context import ContextLimit, compact_messages, runtime_context_bytes
 from ..domain.calls import ModelAdapter, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError, ModelTimeout
 from ..domain.session import Message
 from ..persistence.database import StateConflict
-from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
+from ..persistence.repositories.runtime import GenerationReplaced, RuntimeStore, StaleModelResult
 from .context.compactor import project_skill_repetitions
 from .context.summary import SUMMARY_PREFIX, summary_request
 from .hooks import RuntimeHooks, emit_compaction_hook, emit_observation, record_auto_compaction_block
@@ -223,6 +223,10 @@ class AgentLoop:
                         task_id, session_id, turn_number, messages,
                         context_compacted=compacted is not None or reset_after_summary, finalize_reply=True,
                     )
+                except GenerationReplaced:
+                    # 已消费的模型轮次仍计入预算；重新从 Runtime 构建输入。
+                    reset_after_summary = False
+                    continue
                 except StaleModelResult:
                     raise
                 except Exception as error:

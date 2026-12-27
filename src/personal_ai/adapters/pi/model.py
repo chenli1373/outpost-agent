@@ -28,7 +28,7 @@ from ...domain.calls import (
 )
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
-from ...persistence.repositories.runtime import RuntimeStore
+from ...persistence.repositories.runtime import GenerationReplaced, RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
 from ...runtime.web_evidence import WebEvidence
@@ -124,6 +124,10 @@ class PiModelAdapter:
         self._policy: PolicyReview | None = None
         self._permission: PermissionBroker | None = None
         self._model_call_id = None
+        self.allow_replacement = False
+        self._generation = None
+        self._replaced = False
+        self._replacement_blocked = False
         self._pi_tool_records = {}
         self._sandbox_approvals = {}
         self._office_inputs = None
@@ -259,7 +263,40 @@ class PiModelAdapter:
         finally:
             self.progress, self.retry_transient = progress, retry
 
+    def replace_generation(self, claim):
+        # 同一事件循环内核验并认领，期间不能让工具审批或派发插入。
+        pending = self._generation
+        if (not pending or pending.done() or pending.cancelling() or not self._context_approved
+                or self._replacement_blocked or self._tool_stop_reason or self._replaced):
+            return False
+        if not claim(self._session_id, self._model_call_id):
+            return False
+        self._replaced = True
+        self._mcp_token = uuid4().hex
+        pending.cancel()
+        return True
+
     async def send(self, messages: list[Message], tools) -> ModelTurn:
+        if not self.allow_replacement:
+            return await self._generate(messages, tools)
+        self._replacement_blocked = self._replaced = self._context_approved = False
+        self._generation = asyncio.create_task(self._generate(messages, tools))
+        try:
+            try:
+                result = await self._generation
+            except (asyncio.CancelledError, Exception):
+                # 关闭旧 Pi 进程时可能收到断连而非取消；旧调用不能再提交失败覆盖新要求。
+                if not self._replaced or asyncio.current_task().cancelling():
+                    raise
+            if self._replaced:
+                raise GenerationReplaced('已按新要求停止旧生成。')
+            return result
+        finally:
+            self._generation = None
+            if self._replaced:
+                await self.close()
+
+    async def _generate(self, messages, tools):
         if not self.supports_tools:
             return await self._send(messages, (), self.registry, None)
         available = self._permission
@@ -638,7 +675,10 @@ class PiModelAdapter:
         return bool(self._session is not None and getattr(self._session, 'steering_ready', False))
 
     def steer(self, steer_id, text):
-        return self.steering_ready and self._session.steer(steer_id, text)
+        accepted = self.steering_ready and self._session.steer(steer_id, text)
+        if accepted:
+            self._replacement_blocked = True
+        return accepted
 
     async def _send_reused(self, messages, on_dispatch):
         if self._active_tools and self._runtime is None:
@@ -769,6 +809,7 @@ class PiModelAdapter:
         return {'allowed': True}
 
     async def _handle_connection(self, reader, writer):
+        generation = self._mcp_token
         try:
             while True:
                 try:
@@ -778,6 +819,8 @@ class PiModelAdapter:
                     return
                 request = None
                 try:
+                    if self._replaced or generation != self._mcp_token:
+                        return
                     request = json.loads(line)
                     if request.get('kind') == 'pi_sandbox_command':
                         if request.get('token') != self._mcp_token:
@@ -902,6 +945,7 @@ class PiModelAdapter:
                             view['blocked_reason'] = result['reason']
                         self._event('pi_context_view', view)
                     else:
+                        self._replacement_blocked = True
                         binding = self._mcp_tools.get(request.get('tool'))
                         if binding is None:
                             if any(tool.pi_name == request.get('tool') for tool in self._mcp_tools.values()):
@@ -1481,6 +1525,8 @@ class PiModelAdapter:
         if not isinstance(event, dict):
             return
         event_type = event.get('type')
+        if event_type in ('steering_applied', 'tool_execution_start'):
+            self._replacement_blocked = True
         if event_type in ('steering_applied', 'steering_rejected'):
             if event_type == 'steering_applied':
                 # A retry from the original context would omit the applied instruction.

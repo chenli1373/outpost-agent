@@ -202,7 +202,7 @@ class SessionInputs:
             return row['prompt']
 
     @staticmethod
-    def close_previous_receipt(db, task_id, session_id, *, superseded=False):
+    def close_previous_receipt(db, task_id, session_id, *, superseded=False, interrupted=False):
         """新输入已绑定；只收口上一轮提问或未执行的要求，不让恢复流程再次把它列为待办。"""
         db.execute("""UPDATE main_conversation_messages SET source='work_receipt',content=?
             WHERE role='assistant' AND source='reply' AND id IN (
@@ -212,7 +212,8 @@ class SessionInputs:
                 WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=(
                     SELECT json_extract(detail,'$.input_id') FROM runtime_events
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1))""",
-            (f'任务 #{task_id} 本版未单独执行，已并入后续要求。' if superseded else
+            (f'任务 #{task_id} 已按修改请求停止上一版生成，未交付该版结果。' if interrupted else
+             f'任务 #{task_id} 本版未单独执行，已并入后续要求。' if superseded else
              f'任务 #{task_id} 已收到补充，进展请查看该任务的最新回执。', task_id, task_id, session_id))
 
     def has_work_receipt(self, task_id, session_id):
@@ -236,14 +237,20 @@ class SessionInputs:
         return bool(db.execute("""SELECT 1 FROM work_receipt_queue q
             JOIN main_work_tasks n ON n.receipt=q.receipt AND n.task=? AND n.input_id IS NULL
             JOIN main_conversation_messages m ON m.id=n.receipt AND m.source='reply'
+            LEFT JOIN work_dispatch_operations o ON o.receipt=n.receipt
             JOIN main_conversation_messages p ON p.session_id=m.session_id AND p.source='reply'
             JOIN main_work_tasks a ON a.receipt=p.id AND a.task=n.task
             LEFT JOIN work_receipt_queue r ON r.receipt=a.receipt
             LEFT JOIN runtime_input_queue i ON i.id=r.queue_id AND i.task_id=a.task
-            WHERE q.queue_id=? AND coalesce(a.input_id,i.runtime_message_id)=? LIMIT 1""",
+            WHERE q.queue_id=? AND coalesce(a.input_id,i.runtime_message_id)=?
+              AND json_extract(o.proposal,'$.replace_current') IS NOT 0 LIMIT 1""",
             (head['task_id'], head['id'], input_id)).fetchone())
 
     def batch_item(self, queue_id, task_id, *, db=None):
+        item = self.queued_operation(queue_id, task_id, db=db)
+        return item if item and 'kind' in item else None
+
+    def queued_operation(self, queue_id, task_id, *, db=None):
         """排队续办按原回执取已接收的分工，不使用当前焦点或重新拆分。"""
         with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
@@ -253,9 +260,7 @@ class SessionInputs:
                 JOIN work_dispatch_operations o ON o.receipt=q.receipt AND o.status='accepted'
                 WHERE q.queue_id=? AND t.task=?""", (queue_id, task_id)).fetchone()
             if row:
-                operation = json.loads(row[0])
-                if 'kind' in operation:
-                    return operation
+                return json.loads(row[0])
         return None
 
     def ready(self):

@@ -4035,6 +4035,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         input_ref['dispatch_sequence'] = proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
                     queued = runtime_service.runtime.inputs.enqueue(
                         task_id, request_id, prompt, validate_target=validate_target, record_queue=bind_queue)
+                    if route.get('replace_current') and queued['status'] == 'queued':
+                        try:
+                            if runtime_service.replace_generation(task_id, queued['id']):
+                                return dict(task_id=task_id, session_id=runtime_service.runtime.latest_session(task_id)['id'],
+                                            status='running', reused=True, queued=False, queue_id=queued['id'], **input_ref)
+                        except (StateConflict, OperationalError):
+                            # 受理已提交。检查点不可用时保留原队列，不重复提交或谎报生效。
+                            logger.warning('任务 #%s 未切换生成，保留排队输入', task_id)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id'], **input_ref}
                 answering = (selected['status'] == 'blocked'
