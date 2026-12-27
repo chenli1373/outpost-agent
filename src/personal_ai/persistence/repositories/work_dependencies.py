@@ -32,6 +32,32 @@ class WorkDependencies:
         db.execute("UPDATE main_conversation_messages SET content=? WHERE id=? AND source='reply'",
                    (f'任务 #{task_id} 等待前置任务 {names} 的结果。', receipt))
 
+    def pinned_sources(self, task_id, *, db=None):
+        """只重取已固定的版本。上游后续交付不替换旧依据；干净重建截断旧绑定。"""
+        with (self.runtime.store.session() if db is None else nullcontext(db)) as db:
+            event = db.execute("""SELECT type,detail FROM runtime_events WHERE task_id=?
+                AND type IN ('work_source_pinned','work_dependencies_pinned','material_scope_reset')
+                ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+            if not event or event['type'] == 'material_scope_reset':
+                return []
+            detail = json.loads(event['detail'])
+            joined = event['type'] == 'work_dependencies_pinned'
+            refs = detail['input_artifact_refs'] if joined else [detail]
+            sources = []
+            for index, ref in enumerate(refs):
+                source = self.runtime.work_source(ref['task_id'], policy=ref.get('policy', 'reference'),
+                    through_artifact=ref['artifact_id'], version=ref['version'],
+                    source_file=ref.get('source_file'), pinned_digest=ref['digest'], db=db)
+                if any(source.get(key) != ref.get(key) for key in ('file_artifact_id', 'file_sha256')):
+                    raise StateConflict('固定来源校验失败，请重新核对原任务和版本。')
+                if joined:
+                    parent = detail['depends_on'][index]
+                    if parent['task_id'] != source['task_id']:
+                        raise StateConflict('前置项与固定来源不一致。')
+                    source['position'] = parent['position']
+                sources.append(source)
+            return sources
+
     def status(self, task_id, *, db=None):
         with (self.runtime.store.session() if db is None else nullcontext(db)) as db:
             row = db.execute("""SELECT type,detail FROM runtime_events WHERE task_id=?

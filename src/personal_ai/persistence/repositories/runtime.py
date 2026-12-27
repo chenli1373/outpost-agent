@@ -641,7 +641,8 @@ class RuntimeStore:
             raise StateConflict('目前仅支持引用文本文件。') from error
         return {'name': Path(item['path']).name, 'content': text}, item['id'], item['sha256']
 
-    def work_source(self, task_id, *, policy, through_artifact, version=None, source_file=None, db=None):
+    def work_source(self, task_id, *, policy, through_artifact, version=None, source_file=None, db=None,
+                    pinned_digest=None):
         """只定位收到请求前已完成的文字或文件成果。派生额外携带原目标，不复制授权或工具历史。"""
         if policy not in {'reference', 'fork'}:
             raise StateConflict('无效的工作来源策略。')
@@ -650,9 +651,11 @@ class RuntimeStore:
                     a.session_id,m.id AS message_id,m.content FROM runtime_tasks t
                 JOIN runtime_artifacts a ON a.task_id=t.id AND a.kind='runtime_response'
                 JOIN runtime_messages m ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
-                WHERE t.id=? AND t.mode='interactive' AND t.status='completed' AND t.session_deleted_at IS NULL
+                WHERE t.id=? AND t.mode='interactive' AND t.session_deleted_at IS NULL
+                    AND (t.status='completed' OR (? AND a.id=?))
                     AND t.session_archived=0 AND m.role='assistant' AND (? IS NULL OR a.version=?)
-                ORDER BY a.id DESC LIMIT 1""", (task_id, version, version)).fetchone()
+                ORDER BY a.id DESC LIMIT 1""", (task_id, pinned_digest is not None, through_artifact,
+                                                version, version)).fetchone()
             if (not row or row['artifact_id'] > through_artifact or row['status'] not in {'ready', 'accepted'}
                     or self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}):
                 raise StateConflict('来源成果不可用或已经变化，请核对任务与版本。')
@@ -667,9 +670,13 @@ class RuntimeStore:
                     AND type='material_scope_reset' AND session_id<=?""", (task_id, row['session_id'])).fetchone():
                 data['goal'] = row['goal']
             payload = json.dumps(data, ensure_ascii=False)
+            digest = sha256(payload.encode()).hexdigest()
+            # 已受理的下游按固定产物续办，不跟随上游正在执行的新一版。
+            if pinned_digest is not None and (row['artifact_id'] != through_artifact or digest != pinned_digest):
+                raise StateConflict('固定来源校验失败，请重新核对原任务和版本。')
             return dict(policy=policy, task_id=task_id, artifact_id=row['artifact_id'], version=row['version'],
                         session_id=row['session_id'], message_id=row['message_id'], updated_at=row['updated_at'],
-                        digest=sha256(payload.encode()).hexdigest(), payload=payload, **binding)
+                        digest=digest, payload=payload, **binding)
 
     def create_submission(self, goal, prompt, *, system_messages=None, prepare_messages=None,
                           permission=None, start_paused=False,
@@ -1279,6 +1286,8 @@ class RuntimeStore:
                 if claimed is None:
                     return None
                 self.mark_chat_detached(task_id, db=db)
+            if not fresh_context:
+                self.dependencies.pinned_sources(task_id, db=db)
             if rotation is not None:
                 if task['status'] not in {'completed', 'context_limit'} or scheduled_due or harness_replay:
                     raise StateConflict('任务状态已变化，无法续接。')

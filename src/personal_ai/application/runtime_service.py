@@ -964,10 +964,20 @@ class RuntimeService:
                 return f'permission_{state}'
             if broker.project_access is not None and not broker.project_access():
                 return 'project_trust_revoked'
+        try:
+            for source in self.runtime.dependencies.pinned_sources(task_id):
+                parent = source['task_id']
+                broker = self._restore_project_permission(self.runtime.permission_broker(parent), parent)
+                if broker.project_access is not None and not broker.project_access():
+                    return 'dependency_unavailable'
+        except (KeyError, StateConflict):
+            return 'dependency_unavailable'
         return None
 
     def _require_resume_permission(self, task_id, permission):
         reason = self._dispatch_permission_blocker(task_id, permission)
+        if reason == 'dependency_unavailable':
+            raise StateConflict('固定来源已失效，请重新核对原任务和版本。')
         if reason == 'project_trust_revoked':
             raise StateConflict('原目录授权已失效，需重新确认目录后才能恢复。')
         if reason:
