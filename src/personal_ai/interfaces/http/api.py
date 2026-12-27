@@ -1709,10 +1709,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if result != 'yielded':
             package_comparisons.advance_sample_repair(job['candidate'])
 
-    def cancel_proactive_chat():
+    def interrupt_automatic_chat():
+        # 调度器持有自动生成直到退出；前台只发取消信号，不等模型进程清理，
+        # 也不提前清空句柄。活动版本在写回时拦截迟到的自动回复。
         if (chat_job is not None and chat_job is not asyncio.current_task()
                 and not chat_job.done() and not chat_job.cancelling()):
             chat_job.cancel()
+
+    def cancel_proactive_chat():
+        interrupt_automatic_chat()
         if desktop_notifications is not None:
             desktop_notifications.withdraw_proactive()
 
@@ -1879,8 +1884,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         logger.info('本周反馈暂未整理，空闲后再试')
             if (proactive_clock_ready and runner is not None and chat_job is None
                     and (proactive_defer_pending or proactive.ready())):
-                if (proactive_defer_pending or active or evaluation_job or repair_job or extraction_job
-                        or auxiliary.locked() or pending or runtime_runnable()):
+                if (proactive_defer_pending or pending_replies or foreground_busy() or active
+                        or evaluation_job or repair_job or extraction_job or auxiliary.locked() or pending or runtime_runnable()):
                     try:
                         proactive.reserve(has_runnable_work=True)
                     except OperationalError:
@@ -5901,7 +5906,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def occupied():
             if source == 'reply':
                 return False
-            if (active or evaluation_job or repair_job or extraction_job or runtime_runnable()
+            if (foreground_busy() or active or evaluation_job or repair_job or extraction_job or runtime_runnable()
                     or store.has_runnable_ticket(workflows, model_id) or discovery.pending()):
                 return True
             if store.has_unresolved_ticket():
@@ -6055,7 +6060,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                    'model': identity, 'memory_identity': memory_identity}}
 
     async def switch_main_conversation(action, session_id=None):
-        nonlocal chat_job
         if main_reply_lock.locked():
             raise StateConflict('请等当前聊天回复结束后重试')
         async with main_reply_lock:
@@ -6073,16 +6077,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if selection is None:
                         raise StateConflict('原 API 已不提供该会话绑定的模型')
                     model_choice(selection['alias'])
-            if chat_job is not None:
-                chat_job.cancel()
-                await asyncio.gather(chat_job, return_exceptions=True)
-                chat_job = None
             try:
                 proactive.change_session(action, session_id, selection=selection)
             except KeyError as error:
                 raise HTTPException(404, '主会话不存在') from error
-            if desktop_notifications is not None:
-                desktop_notifications.withdraw_proactive()
+            cancel_proactive_chat()
             return {'model_selection': selection, 'api_changed': changed} if selection else {}
 
     @app.post('/main-conversation/fork')
@@ -6550,7 +6549,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return f'计划 #{number} {label}。'
 
     async def _reply_main_conversation(request: MainConversationPrompt, *, bound_owner, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None):
-        nonlocal chat_job
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
 
@@ -6598,6 +6596,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 validate_share()
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
+            interrupt_automatic_chat()
             calendar_chat = (managed_runtime and not is_proactive and not request.images and not request.draft_base
                              and (wechat_generation is not None or request.entry == 'desktop'))
             choice_channel = f'wechat:{wechat_generation}' if wechat_generation is not None else request.entry
@@ -6671,10 +6670,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 choice = daily_model_choice(request.model_alias, proactive_session=is_proactive, session_id=session_id)
                 if not is_proactive and session_id is None and proactive.session_model() != choice:
                     proactive.set_session_model(choice)
-            if chat_job is not None:
-                chat_job.cancel()
-                await asyncio.gather(chat_job, return_exceptions=True)
-                chat_job = None
             # 主会话统一承载普通交流和工作控制。只有主动聊天保持纯对话，
             # 不把没有 task_id 当成不能聊天，也不要求用户手动切换工作空间。
             if request.draft_base is not None:
