@@ -2450,34 +2450,44 @@ class RuntimeStore:
 
     def resolve_unknown_tool(self, task_id, resolution, *, tool_record_id=None, tool_budget_caps=(None, None),
                              validate_resume=None):
+        from ...policy.approvals import validate_resolution
+        validate_resolution(resolution)
         now = _now()
-        status = {'succeeded': 'running', 'failed': 'blocked', 'cancelled': 'cancelled'}[resolution]
-        reason = None if status == 'running' else f'user_confirmed_{resolution}'
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute(
-                '''SELECT c.id,c.session_id,c.reason,c.tool,c.call_id FROM runtime_tool_calls AS c
+            query = """SELECT c.id,c.session_id,c.reason,c.tool,c.call_id FROM runtime_tool_calls AS c
                    JOIN runtime_tasks AS t ON t.id=c.task_id
-                   WHERE t.id=? AND t.status='awaiting_user' AND c.status='unknown' AND c.resolution IS NULL
-                   ORDER BY c.id DESC LIMIT 1''', (task_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            if tool_record_id is None:
-                if row['reason'] == 'tool_result_missing':
-                    return None
-            elif tool_record_id != row['id']:
+                   WHERE t.id=? AND t.status='awaiting_user' AND c.status='unknown' AND c.resolution IS NULL"""
+            params = [task_id]
+            if tool_record_id is not None:
+                query += ' AND c.id=?'
+                params.append(tool_record_id)
+            else:
+                query += ' ORDER BY c.id DESC LIMIT 1'
+            row = db.execute(query, params).fetchone()
+            if row is None or (tool_record_id is None and row['reason'] == 'tool_result_missing'):
                 return None
             session_id = row['session_id']
-            if status == 'running':
-                if db.execute('''SELECT 1 FROM runtime_tool_calls
-                        WHERE session_id=? AND status='unknown' AND resolution IS NULL AND id!=? LIMIT 1''',
-                              (session_id, row['id'])).fetchone():
-                    status = 'awaiting_user'
-                elif validate_resume is not None:
+            db.execute('UPDATE runtime_tool_calls SET resolution=? WHERE id=?', (resolution, row['id']))
+            # 同轮可有多笔在途操作。全部核实前不结束、不恢复；最后一笔成功也不能覆盖先前失败。
+            pending = db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND session_id=?
+                AND status='unknown' AND resolution IS NULL LIMIT 1""", (task_id, session_id)).fetchone()
+            # 只沿用上一笔未收口的核实结果，不把同一 Worker 历史轮次的失败带入新要求。
+            previous = db.execute("""SELECT json_extract(detail,'$.pending_outcome') FROM runtime_events
+                WHERE task_id=? AND session_id=? AND type='confirmation_resolved' ORDER BY id DESC LIMIT 1""",
+                (task_id, session_id)).fetchone()
+            outcomes = {resolution, previous[0] if previous else None}
+            outcome = 'cancelled' if 'cancelled' in outcomes else 'failed' if 'failed' in outcomes else 'succeeded'
+            if pending:
+                status, reason = 'awaiting_user', 'tool_result_missing'
+            elif outcome != 'succeeded':
+                status = 'cancelled' if outcome == 'cancelled' else 'blocked'
+                reason = f'user_confirmed_{outcome}'
+            else:
+                status, reason = 'running', None
+                if validate_resume is not None:
                     validate_resume(task_id)
             self._transition(db, task_id, session_id, status, now, reason=reason)
-            db.execute('UPDATE runtime_tool_calls SET resolution=? WHERE id=?', (resolution, row['id']))
             if resolution == 'succeeded':
                 content = json.dumps({
                     'tool_record_id': row['id'], 'tool': row['tool'], 'tool_call_id': row['call_id'],
@@ -2486,8 +2496,9 @@ class RuntimeStore:
                 self._append_message(db, session_id, Message('confirmation', content), now)
             self._event(db, task_id, session_id, 'confirmation_resolved', {
                 'resolution': resolution, 'tool_record_id': row['id'], 'resume': status == 'running',
+                **({'pending_outcome': outcome} if pending else {}),
             })
-            if reason is not None:
+            if status in {'cancelled', 'blocked'}:
                 self._event(db, task_id, session_id, 'session_finished', {'status': status, 'reason': reason})
             if status == 'running':
                 db.execute('''UPDATE runtime_output_continuations SET target_call_id=NULL

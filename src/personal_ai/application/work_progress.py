@@ -24,6 +24,7 @@ def work_failure_message(reason):
         'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
         'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
         'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
+        'user_confirmed_failed': '已核实有操作失败，未自动重试。',
         'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
         'docker_sandbox_failed': '沙箱执行或交付校验失败，请核对沙箱配置和授权。',
         'docker_sandbox_timeout': '沙箱等待或执行超时，请核对操作记录后再决定是否重试。',
