@@ -597,6 +597,29 @@ class RuntimeStore:
         # 同一轮多次修改同一路径时，只能引用最后一次写入，不能退回中间稿。
         files = {r['path']: r for r in rows if not name or Path(r['path']).name == name}
         if not files:
+            # 文件树也会把文字回复归档成可打开的 .txt 产物。引用协议必须
+            # 同时支持 runtime_file 和 runtime_response，且只认归档事件中的
+            # 固定路径/哈希，不能回退读取当前目录的同名文件。
+            response = db.execute("""SELECT a.id,a.status,m.content,
+                    json_extract(e.detail,'$.path') AS path,
+                    json_extract(e.detail,'$.published_sha256') AS published_sha256
+                FROM runtime_artifacts a
+                JOIN runtime_messages m ON m.session_id=a.session_id
+                    AND a.content_ref='runtime-message://' || m.id AND m.role='assistant'
+                JOIN runtime_events e ON e.task_id=a.task_id
+                    AND e.type='project_artifact_archived'
+                    AND json_extract(e.detail,'$.artifact_id')=a.id
+                WHERE a.id=? AND a.task_id=? AND a.session_id=? AND a.kind='runtime_response'
+                ORDER BY e.id DESC LIMIT 1""", (result, task_id, session)).fetchone()
+            if response and response['path'] and (not name or Path(response['path']).name == name):
+                content = response['content'] or ''
+                digest = sha256(content.encode('utf-8')).hexdigest()
+                if response['published_sha256'] and digest != response['published_sha256']:
+                    raise StateConflict('来源文件快照校验失败。')
+                state = archive_states(db, [task_id]).get((task_id, result))
+                if not state or state[0] not in {'saved', 'separate'}:
+                    raise StateConflict('来源文件未完成交付，请先核对原任务。')
+                return {'name': Path(response['path']).name, 'content': content}, result, digest
             raise StateConflict('该版没有匹配的文件，请核对版本和文件名。')
         if len(files) > 1:
             raise StateConflict('该版有多个匹配的文件，请明确指定唯一的文件名。')
