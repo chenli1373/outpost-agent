@@ -15,7 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from ...__main__ import main as cli_main
 from ...config import settings
-from .desktop_lifecycle import cleanup_previous_runtime, cleanup_previous_window, remove_window_record, write_window_record
+from .desktop_lifecycle import cleanup_previous_runtime, cleanup_previous_window, run_desktop
 
 PORT = 8765
 
@@ -112,26 +112,7 @@ def main(root, argv=()):
             server, url = desktop_server(root / 'frontend' / 'workbench', state, port, mode='product', desktop=True,
                                          workspace_roots={'project': launch_directory, 'artifacts': output_root,
                                                          'inbox': inbox})
-            desktop_url_file = state / 'desktop-url'
-            desktop_url_file.write_text(identity, encoding='utf-8')
-            try:
-                host = Path(__file__).resolve().with_name('linux_window.py')
-                icon = root / 'frontend' / 'workbench' / 'outpost.svg'
-                with subprocess.Popen(['/usr/bin/python3', '-I', str(host), identity, str(state), str(icon)],
-                                      stdin=subprocess.PIPE, start_new_session=True) as window:
-                    write_window_record(state, source_root, identity, os.getpid(), window.pid)
-                    try:
-                        window.stdin.write((url + '\n').encode())
-                        window.stdin.flush()
-                        print('关闭窗口后继续后台工作。再次启动会清理旧窗口并加载当前代码，Ctrl+Q 完全退出。', flush=True)
-                        if window.wait():
-                            sys.exit('桌面窗口启动失败，请检查 GTK 3 和 WebKitGTK 4.0。')
-                    finally:
-                        remove_window_record(state, os.getpid(), window.pid)
-            finally:
-                server.shutdown()
-                server.server_close()
-                desktop_url_file.unlink(missing_ok=True)
+            run_desktop(server, url, state, root, identity)
             return
         cli_main([*options, 'runtime-chat', *chat_options])
     except KeyboardInterrupt:
