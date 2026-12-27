@@ -68,6 +68,7 @@ class RuntimeStore:
                 CREATE TABLE IF NOT EXISTS runtime_tasks (
                     id INTEGER PRIMARY KEY,
                     goal TEXT NOT NULL,
+                    agent_role TEXT NOT NULL DEFAULT 'worker',
                     mode TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'running',
                     skill_version TEXT,
@@ -428,6 +429,8 @@ class RuntimeStore:
             if not db.execute("SELECT 1 FROM runtime_schema_migrations WHERE name='legacy_hook_context_forks'").fetchone():
                 self._migrate_hook_context_forks(db)
                 db.execute("INSERT INTO runtime_schema_migrations(name) VALUES ('legacy_hook_context_forks')")
+            if 'agent_role' not in columns:
+                db.execute("ALTER TABLE runtime_tasks ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'worker'")
             if 'skill_scope' not in columns:
                 db.execute('ALTER TABLE runtime_tasks ADD COLUMN skill_scope TEXT')
             if 'observation_scope' not in columns:
@@ -760,12 +763,16 @@ class RuntimeStore:
                 })
             return task_id, session_id
 
-    def create_task(self, goal, *, mode='interactive', skill_version=None, skill_scope=None,
+    def create_task(self, goal, *, mode='interactive', agent_role='worker', skill_version=None, skill_scope=None,
                     model_call_limit=None, tool_call_limit=None,
                     tool_proposal_limit=None, context_chars_limit=None, memory_chars_used=None,
                     memory_token_estimate=None, observation_scope=None,
                     project_key=None, preference_ids=(), notify_completion=True, previous_task_id=None,
                     model_selection=None, worktree_location=None, session_name=None, trace_entry=None, db=None):
+        if agent_role not in {'main', 'worker', 'companion'}:
+            raise ValueError('unknown agent_role')
+        if agent_role == 'companion' and mode != 'interactive':
+            raise ValueError('companion agent tasks must be interactive')
         if model_call_limit is not None and model_call_limit < 0:
             raise ValueError('model_call_limit must be non-negative')
         if tool_call_limit is not None and tool_call_limit < 0:
@@ -781,14 +788,14 @@ class RuntimeStore:
         now = _now()
         with (self.store.session() if db is None else nullcontext(db)) as db:
             task_id = db.execute('''INSERT INTO runtime_tasks(
-                                        id,goal,mode,skill_version,skill_scope,model_call_limit,tool_call_limit,
+                                        id,goal,agent_role,mode,skill_version,skill_scope,model_call_limit,tool_call_limit,
                                         tool_proposal_limit,context_chars_limit,memory_chars_used,memory_token_estimate,created_at,updated_at,
                                         observation_scope,project_digest,preference_ids,notify_completion,previous_task_id,
                                         model_selection,worktree_location,session_name)
                                     VALUES ((SELECT max(coalesce((SELECT max(id) FROM runtime_tasks),0),
                                                         coalesce((SELECT id FROM runtime_retired_ids WHERE kind='task'),0))+1),
-                                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
-                                 (goal, mode, skill_version, skill_scope, model_call_limit, tool_call_limit,
+                                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id''',
+                                 (goal, agent_role, mode, skill_version, skill_scope, model_call_limit, tool_call_limit,
                                   tool_proposal_limit, context_chars_limit, memory_chars_used, memory_token_estimate, now, now, observation_scope,
                                   sha256(project_key.encode()).hexdigest() if project_key else None,
                                   json.dumps(preference_ids), notify_completion, previous_task_id,
@@ -806,7 +813,7 @@ class RuntimeStore:
                                       VALUES (?,?,?,?,?) RETURNING id''',
                                     (task_id, 1, skill_version, now, now)).fetchone()[0]
             self._event(db, task_id, None, 'task_created', {
-                'mode': mode, 'attempt': 1, 'attempt_id': attempt_id,
+                'mode': mode, 'agent_role': agent_role, 'attempt': 1, 'attempt_id': attempt_id,
             })
             return task_id
 

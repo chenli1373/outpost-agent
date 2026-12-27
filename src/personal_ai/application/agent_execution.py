@@ -179,7 +179,8 @@ class AgentExecutionService:
         adapter.work_input_chars = request.work_input_chars
         adapter.progress = on_event
         limit = 12 if foreground else 0
-        task = runtime.create_task(request.profile.name, mode='interactive', model_call_limit=1,
+        task = runtime.create_task(request.profile.name, mode='interactive', agent_role=request.profile.role.value,
+            model_call_limit=1,
             tool_call_limit=limit, tool_proposal_limit=limit, context_chars_limit=None,
             model_selection={'model': request.model, 'context_window': budget.context_window,
                              'max_output_tokens': budget.output_reserve}, notify_completion=False,
