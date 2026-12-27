@@ -86,6 +86,13 @@ export default function (pi: ExtensionAPI) {
   }
   const granted = process.env.PERSONAL_AI_GRANTED_TOOL_NAMES;
   const pathScopedSkills = process.env.PERSONAL_AI_PATH_SCOPED_SKILLS === '1';
+  let completedToolIds: string[] = [];
+  if (process.env.PERSONAL_AI_WORK_CHECKPOINTS === '1') {
+    pi.on('agent_start', () => { completedToolIds = []; });
+    pi.on('turn_end', ({ toolResults }) => {
+      completedToolIds.push(...toolResults.map(result => result.toolCallId));
+    });
+  }
   let skillPathCallIds: string[] = [];
   if (pathScopedSkills) {
     pi.on('agent_start', () => { skillPathCallIds = []; });
@@ -157,6 +164,7 @@ export default function (pi: ExtensionAPI) {
         const approval = await askPython({ kind: 'pi_context_view', token: process.env.PERSONAL_AI_CONTEXT_TOKEN,
           json_chars: [...serialized].length, utf8_bytes: Buffer.byteLength(serialized, 'utf8'),
           components: contextBreakdown(messages),
+          ...(completedToolIds.length ? { completed_tool_ids: completedToolIds } : {}),
           ...(blocked ? { blocked: true, breakdown } : {}),
           ...(compacted ? { projection: { json_chars_before: [...JSON.stringify(full)].length,
             utf8_bytes_before: Buffer.byteLength(JSON.stringify(full), 'utf8') } } : {}) },

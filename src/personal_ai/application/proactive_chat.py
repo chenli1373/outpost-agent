@@ -329,7 +329,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 pending = any(item.get('kind') == '等待用户补充的任务引用' for item in work)
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
-                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；引用或派生时用 source_file 指定输入文件。只有用户明确要求输出文件时才设置 requires_file=true；引用文件后只写文字时省略 requires_file。'
+                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；引用或派生时用 source_file 指定输入文件。新建和续办（含 task_append）本次明确要求输出文件时设置 requires_file=true；引用文件后只写文字时省略 requires_file。'
                            '本轮目的是让已有任务改变交付内容或继续产出时，单项直接调用 delegate_work(action=resume)，'
                            '无论在做还是已完成。只说主题、没给编号也一样：target 逐字摘录本轮主题，不能从历史补编号，系统负责澄清。'
                            '不要先用 manage_work 查询或定位，它会结束本轮，无法交办修改。用户明确改变当前要求、不再需要原版本时设 replace_current=true；要求先完成再追加时设为 false。排除旧依据时设置 fresh_context=true，重建后原任务历史完全不可见。若指定保留部分旧材料，必须同时'

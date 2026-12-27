@@ -1229,7 +1229,7 @@ class RuntimeStore:
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
                         existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None, fresh_context=False, validate_target=None,
-                        context_quotes=None):
+                        context_quotes=None, requires_file=False):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1308,11 +1308,10 @@ class RuntimeStore:
                         (session_id,)).fetchone())
                 eligible = eligible or resume_stopped
             answer = reason == 'user_input_required' and resume_stopped
-            requires_file = False
             if answer:
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
-                requires_file = db.execute("""SELECT json_extract(detail,'$.requires_file') FROM runtime_events
+                requires_file = requires_file or db.execute("""SELECT json_extract(detail,'$.requires_file') FROM runtime_events
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1""",
                     (task_id, session_id)).fetchone()[0]
             if web_declined or resume_stopped:
@@ -1735,6 +1734,19 @@ class RuntimeStore:
             return latest is not None and json.loads(latest['detail'])['digest'] != digest
         return previous is not None or bool(content)
 
+    def retained_files(self, task_id, session_id, detail, *, db=None):
+        """换版链中已经落盘的工具快照，仅供归档展示，不抵扣本版文件要求。"""
+        effects = detail.get('completed_effect_ids')
+        if not effects:
+            return set()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return {row[0] for row in db.execute("""SELECT f.artifact_id FROM runtime_file_snapshots f
+                JOIN runtime_tool_calls c ON c.id=f.tool_record_id
+                JOIN runtime_artifacts a ON a.id=f.artifact_id AND a.task_id=c.task_id AND a.session_id=c.session_id
+                WHERE c.task_id=? AND c.session_id=? AND c.status='ok' AND c.side_effect!='none'
+                  AND a.kind='runtime_file' AND a.status='ready' AND c.id IN (SELECT value FROM json_each(?))""",
+                (task_id, session_id, json.dumps(effects)))}
+
     def missing_file_delivery(self, task_id, session_id):
         """文件交付必须有本轮的就绪快照，文字回复或上轮文件不能代替。"""
         with self.store.session() as db:
@@ -1789,59 +1801,86 @@ class RuntimeStore:
                 return self.latest_input_detail(session_id, db=db)
             return detail
 
-    def replace_generation(self, task_id, session_id, call_id, queue_id, render_assignment):
+    def replace_generation(self, task_id, session_id, call_id, queue_id, render_assignment, *, completed_tool_ids=()):
         """同一事务验证当前调用、队首和回执，保留调用消耗，不提交旧结果。"""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             head = self.inputs.first(db, task_id)
-            if not head or head['id'] != queue_id:
+            if not head or (queue_id is not None and head['id'] != queue_id):
                 return False
+            queue_id = head['id']
+            if completed_tool_ids:
+                operation = self.inputs.queued_operation(queue_id, task_id, db=db)
+                if not operation or operation.get('replace_current') is not True:
+                    return False
             current = self._current_executor(db, task_id, session_id)
-            if not current or current['task_status'] != 'running':
+            if not current or current['task_status'] != 'running' or current['status'] != 'running':
                 return False
             row = db.execute("""SELECT json_extract(e.detail,'$.input_id') FROM runtime_model_calls c
                 JOIN runtime_events e ON e.id=c.input_event_id JOIN runtime_tasks t ON t.id=c.task_id
                 WHERE c.id=? AND c.task_id=? AND c.session_id=? AND c.status='started'
                   AND e.id=(SELECT max(id) FROM runtime_events WHERE session_id=c.session_id AND type='user_message')
                   AND json_extract(e.detail,'$.task_revision')=t.applied_revision
-                  AND NOT EXISTS (SELECT 1 FROM runtime_tool_calls WHERE model_call_id=c.id)
                   AND NOT EXISTS (SELECT 1 FROM runtime_output_continuations WHERE target_call_id=c.id)""",
                 (call_id, task_id, session_id)).fetchone()
             if not row or not self.inputs.is_work_edit(db, head, row[0]):
                 return False
+            # 不能只检查最后一个工具：并行批次、跨批次、缺失结果都必须逐项核对。
+            tools = db.execute('''SELECT c.id,c.call_id,c.tool,c.side_effect,c.status,c.finished_at,EXISTS (
+                SELECT 1 FROM runtime_messages m WHERE m.session_id=c.session_id AND m.role='tool'
+                    AND m.tool_call_id=c.call_id AND m.name=c.tool) AS recorded
+                FROM runtime_tool_calls c WHERE c.model_call_id=? AND c.session_id=? AND c.task_id=?''',
+                (call_id, session_id, task_id)).fetchall()
+            if (len(tools) != len(completed_tool_ids) or {t['call_id'] for t in tools} != set(completed_tool_ids)
+                    or any(t['status'] != 'ok' or not t['finished_at'] or not t['recorded'] for t in tools)):
+                return False
             self._event(db, task_id, session_id, 'generation_replaced', {
-                'model_call_id': call_id, 'input_id': row[0], 'queue_id': queue_id})
-            self.prepare_queued_edits(db, task_id, session_id, row[0], render_assignment, interrupted=True)
+                'model_call_id': call_id, 'input_id': row[0], 'queue_id': queue_id,
+                'completed_tool_ids': completed_tool_ids})
+            self.prepare_queued_edits(db, task_id, session_id, row[0], render_assignment,
+                                      interrupted=True, completed_tools=tools)
             self._show_execution_state(db, task_id, session_id, paused=False, waiting=None, acquired=True)
             return True
 
-    def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment, *, interrupted=False):
+    def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment, *,
+                             interrupted=False, completed_tools=()):
         """按队首顺序追加要求，不产生虚假的完成轮次。"""
         original = self.latest_input_detail(session_id, db=db)
         if original.get('input_id') != input_id:
             raise StateConflict('工作会话输入已变化。')
+        current_effects = [t['id'] for t in completed_tools if t['side_effect'] != 'none']
+        effects = [*original.get('completed_effect_ids', ()), *current_effects]
+        requires_file = original.get('requires_file') and not self.retained_files(
+            task_id, session_id, {'completed_effect_ids': current_effects}, db=db)
         while head := self.inputs.first(db, task_id):
             if not self.inputs.is_work_edit(db, head, input_id):
                 break
-            item = self.inputs.batch_item(head['id'], task_id, db=db)
+            operation = self.inputs.queued_operation(head['id'], task_id, db=db) or {}
+            requires_file = operation.get('requires_file', requires_file)
+            item = operation if 'kind' in operation else None
             prompt = render_assignment(head['prompt'], item) if item else head['prompt']
             prompt = '用户更新了要求，与此前冲突处以本次为准，其余要求保留。\n' + prompt
+            if completed_tools:
+                prompt = ('上一版已完成以下操作：' + '、'.join(t['tool'] for t in completed_tools) + '。操作未撤销；请核对已有工具结果，'
+                          '不重复已完成的操作，不把旧产物当作新交付。若影响不明确，先向用户确认。\n' + prompt)
             message = self._append_message(db, session_id, Message('user', prompt), _now(), input_text=head['prompt'])
             self.inputs.accept(db, task_id, session_id, 'local', head['request_id'], runtime_message_id=message)
-            self.inputs.close_previous_receipt(db, task_id, session_id, superseded=True, interrupted=interrupted)
+            self.inputs.close_previous_receipt(db, task_id, session_id, superseded=True, interrupted=interrupted,
+                                               completed_tools=completed_tools)
+            completed_tools = ()
             interrupted = False
             self._event(db, task_id, session_id, 'input_superseded', {
                 'input_id': input_id, 'replacement_input_id': message, 'replacement_revision': head['task_revision']})
             self._input_event(db, task_id, session_id, message, prompt, (), followup=True,
-                              revision=head['task_revision'], requires_file=original.get('requires_file'),
+                              revision=head['task_revision'], requires_file=requires_file,
                               existing_material_only=original.get('existing_material_only'),
-                              round_model_ceiling=original.get('round_model_ceiling'))
+                              round_model_ceiling=original.get('round_model_ceiling'), completed_effect_ids=effects)
             input_id = message
         return input_id
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
                      round_model_ceiling=None, existing_material_only=False, requires_file=False, revision=None,
-                     context_quotes=None):
+                     completed_effect_ids=(), context_quotes=None):
         if followup:
             # 同一 Worker 可服务多轮；上一输入未收口的调用不再有提交资格。
             self.reconcile_interrupted_model_calls(db, task_id, session_id)
@@ -1859,6 +1898,8 @@ class RuntimeStore:
             if start < 0:
                 raise StateConflict('无法定位本次引用的原文摘录。')
             detail['quoted_material'] = [start, len(payload), sha256(payload.encode()).hexdigest()]
+        if completed_effect_ids:
+            detail['completed_effect_ids'] = completed_effect_ids
         if requires_file:
             detail['requires_file'] = True
         if followup:
@@ -2431,6 +2472,15 @@ class RuntimeStore:
                                    AND prior.arguments_digest=current.arguments_digest
                                  WHERE current.id=? AND prior.id<current.id AND prior.status='unknown'
                                  LIMIT 1''', (tool_record_id,)).fetchone() is not None
+
+    def repeats_replaced_effect(self, task_id, session_id, call):
+        """只约束此次换版链；正常独立续办不继承旧版的重复操作限制。"""
+        with self.store.session() as db:
+            ids = self.latest_input_detail(session_id, db=db).get('completed_effect_ids')
+            return bool(ids and db.execute("""SELECT 1 FROM runtime_tool_calls
+                WHERE id IN (SELECT value FROM json_each(?)) AND task_id=? AND status='ok'
+                  AND tool=? AND arguments_digest=? LIMIT 1""",
+                (json.dumps(ids), task_id, call.name, self.arguments_digest(call.arguments))).fetchone())
 
     def repeats_unknown_tool_call(self, task_id, call):
         with self.store.session() as db:
@@ -3037,6 +3087,7 @@ class RuntimeStore:
             pending_input = self.inputs.first(db, task_id) is not None
             goal = '' if detail.get('followup') else task['goal']
             boundary = detail['through_artifact']
+            retained = self.retained_files(task_id, session_id, detail, db=db)
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
                     m.content AS text FROM runtime_artifacts a JOIN runtime_messages m
                     ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
@@ -3046,8 +3097,9 @@ class RuntimeStore:
             files = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.status,a.content_ref,
                     f.path AS file_path FROM runtime_artifacts a
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
-                WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id>?
-                    AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary)).fetchall()
+                WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file'
+                    AND (a.id>? OR a.id IN (SELECT value FROM json_each(?)))
+                    AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary, json.dumps(sorted(retained)))).fetchall()
             # 文件和回复分别核对。工作副本不是交付地址，同一路径仅展示本轮最终版本。
             question = None
             if status == 'blocked':
@@ -3064,6 +3116,7 @@ class RuntimeStore:
                 name = Path(row['file_path']).name if row['file_path'] else f"产物 #{row['id']}"
                 deliveries[row['file_path'] or row['id']] = dict(row) | {
                     'name': name, 'delivery_state': state,
+                    **({'retained': True} if row['id'] in retained else {}),
                     'path': archived.get(row['id']) if state in {'saved', 'separate'} else None,
                 }
         return {

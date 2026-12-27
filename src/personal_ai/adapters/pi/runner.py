@@ -100,8 +100,8 @@ class WorkOperation(BaseModel):
             raise ValueError('工作区筛选只适用于已有任务')
         if self.context_quotes and not self.fresh_context and self.kind not in {'new_task'}:
             raise ValueError('只有新工作或重建时可摘录材料')
-        if self.requires_file and self.kind not in {'new_task', 'reference', 'fork'}:
-            raise ValueError('仅新建工作可指定文件交付')
+        if self.requires_file and self.kind not in {'new_task', 'task_append', 'reference', 'fork'}:
+            raise ValueError('仅新建或续办工作可指定文件交付')
         if self.replace_current and (self.kind != 'task_append' or self.fresh_context):
             raise ValueError('替换当前要求只适用于未变更材料范围的续办')
         if self.fresh_context and self.kind not in {'task_append'}:
@@ -153,8 +153,8 @@ class WorkRoute(BaseModel):
             raise ValueError('工作区筛选只适用于已有任务')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
             raise ValueError('只有新工作或重建时可摘录材料')
-        if self.requires_file and self.action not in {'current', 'project', 'reference', 'fork'}:
-            raise ValueError('仅新建工作可指定文件交付')
+        if self.requires_file and self.action not in {'resume', 'current', 'project', 'reference', 'fork'}:
+            raise ValueError('仅新建或续办工作可指定文件交付')
         if self.replace_current and (self.action != 'resume' or self.fresh_context):
             raise ValueError('替换当前要求只适用于未变更材料范围的续办')
         if self.fresh_context and self.action != 'resume':

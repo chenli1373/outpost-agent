@@ -202,7 +202,7 @@ class SessionInputs:
             return row['prompt']
 
     @staticmethod
-    def close_previous_receipt(db, task_id, session_id, *, superseded=False, interrupted=False):
+    def close_previous_receipt(db, task_id, session_id, *, superseded=False, interrupted=False, completed_tools=()):
         """新输入已绑定；只收口上一轮提问或未执行的要求，不让恢复流程再次把它列为待办。"""
         db.execute("""UPDATE main_conversation_messages SET source='work_receipt',content=?
             WHERE role='assistant' AND source='reply' AND id IN (
@@ -212,7 +212,8 @@ class SessionInputs:
                 WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=(
                     SELECT json_extract(detail,'$.input_id') FROM runtime_events
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1))""",
-            (f'任务 #{task_id} 已按修改请求停止上一版生成，未交付该版结果。' if interrupted else
+            (f'任务 #{task_id} 上一版已完成 {len(completed_tools)} 次工具调用，操作未撤销。已停止旧版后续生成。' if completed_tools else
+             f'任务 #{task_id} 已按修改请求停止上一版生成，未交付该版结果。' if interrupted else
              f'任务 #{task_id} 本版未单独执行，已并入后续要求。' if superseded else
              f'任务 #{task_id} 已收到补充，进展请查看该任务的最新回执。', task_id, task_id, session_id))
 

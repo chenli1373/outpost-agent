@@ -2056,7 +2056,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 'failed': '保存失败，可在原任务中重试保存',
                                 'keep': '已保留磁盘版本',
                             }.get(item['delivery_state'], '仅有草稿，尚未核实交付')
-                            lines.append(f"- {item['name']} · {location}")
+                            file_prefix = '上一版已生成 · ' if item.get('retained') else ''
+                            lines.append(f"- {file_prefix}{item['name']} · {location}")
                         if len(files) > 5:
                             lines.append(f'- 另有 {len(files) - 5} 个产物，请打开任务会话查看')
                     elif status in {'completed', 'succeeded'} and not raw:
@@ -4079,6 +4080,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, batch_item=batch_item, directory_trust=trust, project_rules_choice='keep',
+                    requires_file=bool(route.get('requires_file')),
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,
                     validate_target=validate_target,

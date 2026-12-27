@@ -632,7 +632,7 @@ class RuntimeService:
         return session, through, task['model_selection'], checkpoint
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
-                       batch_item=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
+                       batch_item=None, requires_file=False, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, fresh_context=False, context_quotes=None, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
@@ -751,7 +751,7 @@ class RuntimeService:
                     project_rules = previous or None
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if fresh_context or references and not include_git or remember or scheduled_due is not None else None,
-                                                  input_text=input_text, images=images,
+                                                  input_text=input_text, images=images, requires_file=requires_file,
                                                   tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals),
                                                   start_paused=start_paused, harness_replay=harness_replay,
                                                   work_rules=global_rules, rotation=rotation, fresh_context=fresh_context,
@@ -791,6 +791,7 @@ class RuntimeService:
                 handle = await self.followup(task_id, item['prompt'], record_input=accept,
                     batch_item=operation if 'kind' in operation else None,
                     after_completion=operation.get('replace_current') is False,
+                    requires_file=bool(operation.get('requires_file')),
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
             except (StateConflict, KeyError, ValueError):
                 handle = None
@@ -1464,7 +1465,9 @@ class RuntimeService:
             if isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
                 adapter.work_assignment = (task['mode'] == 'interactive' and not (scheduled or overwrite or upload)
                                            and self.runtime.inputs.has_work_receipt(task_id, session_id))
-                adapter.allow_replacement = adapter.work_assignment
+                if adapter.work_assignment:
+                    adapter.claim_replacement = partial(self.runtime.replace_generation, task_id,
+                                                        render_assignment=ProjectWork.assignment_prompt)
                 self._steering_adapters[task_id] = adapter
             result = await AgentExecutionService.run_session(
                 adapter, self.runtime, task_id, session_id, registry=management_registry,
@@ -1652,7 +1655,9 @@ class RuntimeService:
         archived = self.runtime.project_archives(task_id)
         task = self.runtime.task(task_id)
         session = self.runtime.latest_session(task_id)['id']
-        boundary = self.runtime.latest_input_detail(session).get('through_artifact', 0)
+        detail = self.runtime.latest_input_detail(session)
+        boundary = detail.get('through_artifact', 0)
+        retained = self.runtime.retained_files(task_id, session, detail)
         failures = self.runtime.project_archive_failures(task_id)
         failed_ids = {f.get('artifact_id') for f in failures}
         resolved = self.runtime.delivery_resolutions(task_id)
@@ -1664,7 +1669,7 @@ class RuntimeService:
                 continue
             if item['status'] not in {'ready', 'accepted'} or item['id'] in archived or item['id'] in resolved:
                 continue
-            if ((current_round and item['session_id'] == session and item['id'] > boundary)
+            if ((current_round and item['session_id'] == session and (item['id'] > boundary or item['id'] in retained))
                     or (retry and item['id'] in failed_ids)):
                 items.append(item)
         if not items:
@@ -1703,7 +1708,8 @@ class RuntimeService:
                 if destination.resolve() != destination:
                     raise ValueError('归档路径不得重定向')
                 artifact = self.runtime.read_artifact(task_id, item['id'])
-                if item['kind'] == 'runtime_file' and Path(artifact['path']).is_relative_to(staging):
+                # 被替代版本只归档独立快照，不能将旧稿发布到新版本工作路径。
+                if item['kind'] == 'runtime_file' and item['id'] not in retained and Path(artifact['path']).is_relative_to(staging):
                     output = destination / Path(artifact['path']).relative_to(staging)
                     if output in blocked_paths:
                         raise DeliveryConflict('同一产物的较早版本仍待保存')
@@ -2137,8 +2143,7 @@ class RuntimeService:
         job = self._jobs.get(task_id)
         if not adapter or not job or job.done() or job.cancelling():
             return False
-        return adapter.replace_generation(lambda session, call: self.runtime.replace_generation(
-            task_id, session, call, queue_id, ProjectWork.assignment_prompt))
+        return adapter.replace_generation(queue_id)
 
     def steer(self, task_id, steer_id, text):
         self._require_non_calendar(task_id)

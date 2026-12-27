@@ -126,7 +126,9 @@ class PiModelAdapter:
         self._policy: PolicyReview | None = None
         self._permission: PermissionBroker | None = None
         self._model_call_id = None
-        self.allow_replacement = False
+        self.claim_replacement = None
+        self._completed_tool_ids = ()
+        self._tools_pending = False
         self._generation = None
         self._replaced = False
         self._replacement_blocked = False
@@ -266,13 +268,36 @@ class PiModelAdapter:
         finally:
             self.progress, self.retry_transient = progress, retry
 
-    def replace_generation(self, claim):
+    async def _tool_checkpoint(self, ids):
+        # Pi 的 turn_end 先于下次上下文检查，但 stdout 的结果可能晚于桥接请求到达。
+        if (not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids)
+                or len(set(ids)) != len(ids) or not self._context_approved):
+            return False
+        generation = self._mcp_token
+        try:
+            async with asyncio.timeout(4):
+                while True:
+                    self._tool_batch_changed.clear()
+                    calls = self._runtime.resolved_tool_batch(self._session_id, self._model_call_id, ids)
+                    if calls is not None:
+                        break
+                    await self._tool_batch_changed.wait()
+        except TimeoutError:
+            return False
+        if generation != self._mcp_token or any(call['status'] != 'ok' for call in calls):
+            return False
+        self._completed_tool_ids = tuple(ids)
+        self._tools_pending = False
+        return True
+
+    def replace_generation(self, queue_id):
         # 同一事件循环内核验并认领，期间不能让工具审批或派发插入。
         pending = self._generation
         if (not pending or pending.done() or pending.cancelling() or not self._context_approved
-                or self._replacement_blocked or self._tool_stop_reason or self._replaced):
+                or self._tools_pending or self._replacement_blocked or self._tool_stop_reason or self._replaced):
             return False
-        if not claim(self._session_id, self._model_call_id):
+        if not self.claim_replacement or not self.claim_replacement(
+                self._session_id, self._model_call_id, queue_id, completed_tool_ids=self._completed_tool_ids):
             return False
         self._replaced = True
         self._mcp_token = uuid4().hex
@@ -280,8 +305,10 @@ class PiModelAdapter:
         return True
 
     async def send(self, messages: list[Message], tools) -> ModelTurn:
-        if not self.allow_replacement:
+        if not self.claim_replacement:
             return await self._generate(messages, tools)
+        self._completed_tool_ids = ()
+        self._tools_pending = False
         self._replacement_blocked = self._replaced = self._context_approved = False
         self._generation = asyncio.create_task(self._generate(messages, tools))
         try:
@@ -729,6 +756,8 @@ class PiModelAdapter:
         env = {'PERSONAL_AI_TOOL_HOST': '127.0.0.1', 'PERSONAL_AI_TOOL_PORT': str(port),
                'PERSONAL_AI_TOOL_NAMES': ','.join([*native_names, *self._mcp_tools]),
                'PERSONAL_AI_CONTEXT_TOKEN': self._mcp_token}
+        if self.claim_replacement:
+            env['PERSONAL_AI_WORK_CHECKPOINTS'] = '1'
         if self.work_routing:
             env.update(self._proposal_environment())
         if self._tool_hooks is not None and 'after_tool_batch' in self._tool_hooks.handlers:
@@ -947,6 +976,8 @@ class PiModelAdapter:
                         # 工具层已作出终止决定时，不再允许模型改用其他工具或消耗下一次请求。
                         if self._tool_stop_reason:
                             result = {'allowed': False, 'reason': self._tool_stop_reason}
+                        checkpoint = (result['allowed'] and self.claim_replacement and request.get('completed_tool_ids')
+                                      and await self._tool_checkpoint(request['completed_tool_ids']))
                         if result['allowed'] and self.dispatch_permission_blocker:
                             if reason := self.dispatch_permission_blocker():
                                 self._tool_stop_reason = reason
@@ -955,13 +986,15 @@ class PiModelAdapter:
                                 and not self.reserve_scheduled_request()):
                             self._tool_stop_reason = 'scheduled_budget_exhausted'
                             result = {'allowed': False, 'reason': self._tool_stop_reason}
+                        if result['allowed'] and checkpoint and self.replace_generation(None):
+                            result = {'allowed': False, 'reason': 'generation_replaced'}
                         if result['allowed']:
                             self._context_approved = True
                         else:
                             view['blocked_reason'] = result['reason']
                         self._event('pi_context_view', view)
                     else:
-                        self._replacement_blocked = True
+                        self._tools_pending = True
                         binding = self._mcp_tools.get(request.get('tool'))
                         if binding is None:
                             if any(tool.pi_name == request.get('tool') for tool in self._mcp_tools.values()):
@@ -1164,6 +1197,9 @@ class PiModelAdapter:
                 return self._deny(call, 'unsupported_native_tool_path')
         if not isinstance(native_call_id, str) or not native_call_id:
             return self._deny(call, 'tool_call_id_required')
+        if (self.claim_replacement and binding.side_effect != 'none'
+                and self._runtime.repeats_replaced_effect(self._task_id, self._session_id, call)):
+            return self._deny(call, 'tool_replay_blocked')
         if self._runtime.repeats_unknown_tool_call(self._task_id, call):
             return self._deny(call, 'tool_replay_blocked')
         if self._tool_hooks is not None and 'before_tool_call' in self._tool_hooks.handlers:
@@ -1541,7 +1577,9 @@ class PiModelAdapter:
         if not isinstance(event, dict):
             return
         event_type = event.get('type')
-        if event_type in ('steering_applied', 'tool_execution_start'):
+        if event_type == 'tool_execution_start':
+            self._tools_pending = True
+        if event_type == 'steering_applied':
             self._replacement_blocked = True
         if event_type in ('steering_applied', 'steering_rejected'):
             if event_type == 'steering_applied':
