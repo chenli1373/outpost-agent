@@ -189,8 +189,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                 '不包含任何工作上下文。请自然接续，不要提及会话、摘要或内部实现：\n' + handoff)
         network = None
         if source == 'reply' and (workspace_chat or proactive_session):
-            channel = (hints or {}).get('network_owner', 'local') if workspace_chat else 'proactive'
-            network = NetworkConsent(records.store, channel, session_id or records.active_session_id(), history, model)
+            if proactive_session:
+                channel, owner = 'proactive', proactive_meta['id']
+                if owner is None:
+                    raise StateConflict('主动聊天会话已变化，请刷新后重试。')
+            else:
+                channel = (hints or {}).get('network_owner', 'local')
+                owner = session_id or records.active_session_id()
+            network = NetworkConsent(records.store, channel, owner, history, model)
             if network.approved:
                 instruction += '用户只批准调用一次以下工具，逐字使用这些参数，不添加任何信息：' + json.dumps(network.approved, ensure_ascii=False)
         if proactive_session:
@@ -395,6 +401,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 prompt = candidate
             else:
                 memories.pop(0)
+        # 记录裁剪后实际送入模型的上下文规模，不保存提示词或材料正文。
+        diagnostics['context_counts'] = {'messages': len(history), 'work_excerpts': len(work),
+                                         'images': len(images)}
         if selected > len(memories):
             diagnostics['context_trimmed'] = selected - len(memories)
         if memories:
