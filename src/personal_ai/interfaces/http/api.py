@@ -1945,7 +1945,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise RuntimeError('Another service is already using this state directory') from error
-            backup_dispatch_upgrade((state / 'tickets.sqlite3').absolute())
+            backup_dispatch_upgrade((state / 'tickets.sqlite3').absolute(), upgrade_runtime=managed_runtime)
             store = Store(state / 'tickets.sqlite3')
             material_inbox = InboxArchive(inbox_root, store) if unified_inbox else None
             load_registered_models()

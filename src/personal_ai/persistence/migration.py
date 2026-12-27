@@ -158,7 +158,7 @@ def migration_contract(db):
                 note='只检查列出的源库字段和约束，本次未连接 PostgreSQL 或执行迁移。')
 
 
-def backup_dispatch_upgrade(path):
+def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
     """服务独占锁内、任何写入前备份旧库；校验失败不得继续升级。"""
     from contextlib import closing
     from pathlib import Path
@@ -169,7 +169,20 @@ def backup_dispatch_upgrade(path):
         return None
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as original:
         tables = {r[0] for r in original.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if 'work_dispatch_operations' in tables or not tables.intersection({'main_work_tasks', 'runtime_tasks'}):
+        if not tables.intersection({'main_work_tasks', 'runtime_tasks'}):
+            return None
+        # 派发回执、序号回填与 Runtime 输入版本在不同版本引入。不能仅凭有回执表
+        # 就跳过后续升级；未启用 Runtime 的服务本次不迁移任务和队列。
+        dispatch_tables = {'work_dispatch_operations', 'work_dispatch_sequences', 'work_dispatch_counters',
+                           'work_receipt_queue', 'work_notice_outcomes'}
+        required_columns = {
+            'runtime_tasks': {'input_revision', 'applied_revision', 'result_revision'},
+            'runtime_input_queue': {'task_revision', 'runtime_message_id'},
+        }
+        runtime_upgrade = upgrade_runtime and any(
+            table in tables and not columns.issubset(row[1] for row in original.execute(f'PRAGMA table_info({table})'))
+            for table, columns in required_columns.items())
+        if dispatch_tables <= tables and not runtime_upgrade:
             return None
         # SQLite backup 包括已提交的 WAL，不复制运行锁或外部配置。
         with NamedTemporaryFile(dir=path.parent, prefix='before-dispatch-', suffix='.sqlite3', delete=False) as f:
@@ -179,7 +192,8 @@ def backup_dispatch_upgrade(path):
         with closing(sqlite3.connect(backup.as_uri() + '?mode=ro', uri=True)) as check:
             if check.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                 raise StateConflict('任务升级前备份未通过完整性检查，未升级。')
-            for table in tables.intersection({'main_work_tasks', 'runtime_tasks', 'runtime_sessions',
+            for table in tables.intersection(dispatch_tables | {'main_work_tasks', 'runtime_tasks', 'runtime_sessions',
+                                              'runtime_messages', 'runtime_events', 'runtime_model_calls',
                                               'runtime_attempts', 'runtime_input_queue', 'runtime_artifacts',
                                               'runtime_delivery_attempts', 'main_conversation_messages'}):
                 count = f'SELECT count(*) FROM {table}'
