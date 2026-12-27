@@ -1,7 +1,9 @@
 """工作进展只路由和展示摘要，执行及权限留给 Runtime。"""
+import os
 import re
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from hashlib import sha256
 import json
 
@@ -66,7 +68,28 @@ def _topic_candidates(text, rows, runtime):
     return matches or rows
 
 
-def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None):
+def _workspace_rows(rows, workspace, runtime, current_directory, aliases):
+    # 只比较已登记的绑定，不探测模型提供的目录。绝对路径和短名的优先级与
+    # ProjectWork.resolve 一致，别名未命中可见工作时不能退回另一个目录的同名末段。
+    path = Path(workspace)
+    if workspace == '当前目录':
+        directory = str(current_directory) if current_directory else None
+    elif path.is_absolute():
+        directory = str(path)
+    else:
+        name = workspace.rstrip(os.sep + (os.altsep or ''))
+        alias = aliases.get if aliases is not None else runtime.project_alias
+        directory = alias(workspace)
+        if directory is None and name != workspace:
+            directory = alias(name)
+        if directory is None:
+            if len(path.parts) != 1 or name != path.name or name == '..':
+                return []
+            return [row for row in rows if row.get('project_label') == name]
+    return [row for row in rows if directory and row.get('directory') == directory]
+
+
+def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
@@ -75,10 +98,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         workspace = route.workspace.strip()
         if workspace not in text:
             rows = []
-        elif workspace == '当前目录':
-            rows = [t for t in rows if current_directory and t.get('directory') == str(current_directory)]
         else:
-            rows = [t for t in rows if workspace in (t.get('directory'), t.get('project_label'))]
+            rows = _workspace_rows(rows, workspace, runtime, current_directory, aliases)
     for row in rows:
         row.pop('directory', None)
     if route:

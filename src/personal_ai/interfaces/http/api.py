@@ -2774,13 +2774,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         def progress_snapshot(db, owner=None):
             order = dict(db.execute("SELECT task_id,MAX(id) FROM runtime_events WHERE type='work_progress_focus' GROUP BY task_id"))
-            return work_sessions(db, owner=owner), order
+            aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
+            return work_sessions(db, owner=owner), order, aliases
 
         def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None):
             if snapshot is None:
                 with runtime_service.runtime.store.session() as db:
                     snapshot = progress_snapshot(db)
-            rows, order = snapshot
+            rows, order, aliases = snapshot
             tasks = [dict(t) for t in rows if visible is None or t['id'] in visible]
             current = max((t for t in tasks if t['status'] not in ('completed','cancelled','succeeded') and t['id'] in order),
                           key=lambda t: order[t['id']], default=None)
@@ -2804,7 +2805,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if suggestion == 'deny_tool' and (item := initial.get(task['id'])):
                     task['authorization_request'] = {'tool': item['tool'], 'id': item['tool_record_id']}
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
-                                           suggestion=suggestion, route=route, current_directory=launch_directory)
+                                           suggestion=suggestion, route=route, current_directory=launch_directory, aliases=aliases)
             if proactive is not None:
                 if result['candidates']:
                     for task in result['candidates']:
