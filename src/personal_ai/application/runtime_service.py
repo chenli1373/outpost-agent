@@ -40,7 +40,7 @@ from ..runtime.context.summary import summary_request
 from ..persistence.repositories.runtime import RuntimeStore, StaleModelResult
 from ..persistence.repositories.discovery import DiscoveryRecords
 from ..observability.usage import runtime_usage
-from ..runtime.hooks import RuntimeHooks, emit_compaction_hook, emit_observation, hook_block_reason
+from ..runtime.hooks import RuntimeHooks, emit_compaction_hook, emit_observation, hook_block_reason, record_auto_compaction_block
 from ..runtime.recovery import RuntimeRecovery
 from ..runtime.report_search import ReportSearch
 from ..runtime.script_environment import RuntimeScriptEnvironments
@@ -418,6 +418,7 @@ class RuntimeService:
             tool_proposal_limit=min(proposal_limits, default=None), context_chars_limit=self.max_context_chars,
             prepare_messages=prepare_messages, record_input=record_input, start_paused=start_paused,
             initial_turn_ceiling=3 if watch_baseline else None, work_source=work_source, requires_file=requires_file,
+            context_quotes=context_quotes,
             work_rules=work_rules,
             project_directory=str(bound_root) if bound_root is not None else None, project_rules=project_rules,
             project_progress=project_progress, project_access=project_access,
@@ -606,7 +607,7 @@ class RuntimeService:
         if task['status'] == 'completed' and fits(messages, reserve=20):
             return None
         try:
-            changed = (await self.compact(task_id))['changed']
+            changed = (await self.compact(task_id, manual=False))['changed']
         except ContextLimit:
             # 即使常规压缩无法保留尾部结果，轮换也必须遵守相同的压缩钩子。
             changed = False
@@ -627,7 +628,7 @@ class RuntimeService:
         if not fits(projected, reserve=10) and fits(compacted):
             return None
         if not changed:
-            await self._before_manual_compact(task_id, session, len(messages), local=True)
+            await self._before_compact(task_id, session, len(messages), trigger='auto', local=True)
         return session, through, task['model_selection'], checkpoint
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
@@ -754,6 +755,7 @@ class RuntimeService:
                                                   tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals),
                                                   start_paused=start_paused, harness_replay=harness_replay,
                                                   work_rules=global_rules, rotation=rotation, fresh_context=fresh_context,
+                                                  context_quotes=context_quotes,
                                                   existing_material_only=fresh_context and not references,
                                                   project_rules=project_rules,
                                                   scheduled_due=scheduled_due, project_access=project_access,
@@ -2861,7 +2863,8 @@ class RuntimeService:
             fragments.update(self.runtime.output_continuation_fragments(session['id'], target_call_id=call))
         return task, session['id'], {Message('assistant', text, 'output_limit_reply') for text in fragments}
 
-    async def compact(self, task_id):
+    async def compact(self, task_id, *, manual=True):
+        trigger = 'manual' if manual else 'auto'
         task, session_id, fixed = self._compactable_task(task_id)
         current, _ = self.runtime.model_messages(session_id)
         messages, through = self.runtime.model_messages(session_id, from_transcript=True)
@@ -2877,28 +2880,40 @@ class RuntimeService:
             )
         except ContextLimit:
             compacted, detail = compact_messages(messages, budget, max_bytes=context_bytes, fixed_messages=fixed)
+        # 第二次压缩回退到完整窗口时，不能把已裁掉的旧回复重新塞回仍可用的视图。
+        if current != messages and fixed.issubset(current):
+            def size(view):
+                return sum(len(m.content) for m in view), sum(len(m.content.encode()) for m in view)
+            chars, used = size(current)
+            new_chars, new_used = size(compacted)
+            if (chars <= budget and (context_bytes is None or used <= context_bytes)
+                    and (new_chars > chars or new_used > used)):
+                compacted, detail = current, None
         changed = compacted != current
         result = {'changed': changed, 'chars_before': sum(len(message.content) for message in current),
                   'chars_after': sum(len(message.content) for message in compacted),
                   'tool_results_compacted': detail['tool_results_compacted'] if changed and detail else 0}
         if changed:
-            await self._before_manual_compact(task_id, session_id, len(messages), local=True)
+            await self._before_compact(task_id, session_id, len(messages), trigger=trigger, local=True)
             self._compactable_task(task_id)
             if (self.runtime.latest_session(task_id)['id'] != session_id
                     or self.runtime.model_messages(session_id) != (current, through)):
                 raise StateConflict('压缩期间对话已变化，请重试')
-            self.runtime.save_context_view(task_id, session_id, through, compacted, result)
+            self.runtime.save_context_view(task_id, session_id, through, compacted, result, manual=manual)
             await emit_compaction_hook(self.hooks, self.runtime, task_id, session_id, 'after_compact',
-                                       detail=result.copy(), trigger='manual', compact_summary=None, local=True)
+                                       detail=result.copy(), trigger=trigger, compact_summary=None, local=True)
         return result
 
-    async def _before_manual_compact(self, task_id, session_id, message_count, *, focus=None, **details):
+    async def _before_compact(self, task_id, session_id, message_count, *, focus=None, trigger='manual', **details):
         decision = await emit_compaction_hook(
             self.hooks, self.runtime, task_id, session_id, 'before_compact',
-            message_count=message_count, trigger='manual', focus=focus, custom_instructions=focus, **details,
+            message_count=message_count, trigger=trigger, focus=focus, custom_instructions=focus, **details,
         )
         if isinstance(decision, dict) and decision.get('decision') == 'block':
-            self.runtime.event(task_id, session_id, 'context_compaction_blocked', {'trigger': 'manual'})
+            if trigger == 'auto':
+                record_auto_compaction_block(self.runtime, task_id, session_id, decision)
+            else:
+                self.runtime.event(task_id, session_id, 'context_compaction_blocked', {'trigger': trigger})
             message = '压缩已由前置 Hook 阻止，继续使用原上下文'
             if reason := hook_block_reason(decision.get('reason')):
                 message += f'。{reason}'
@@ -2931,7 +2946,7 @@ class RuntimeService:
                 request = summary_request(original, base, budget, context_bytes, focus=focus, fixed_messages=fixed)
                 if request is None:
                     raise StateConflict('当前对话没有可摘要的内容或剩余上下文空间不足')
-                decision = await self._before_manual_compact(
+                decision = await self._before_compact(
                     task_id, session_id, len(original), focus=focus, turn=last_turn + 1,
                 )
                 summary_request_with_hook = (summary_request(original, base, budget, context_bytes, focus=focus,
