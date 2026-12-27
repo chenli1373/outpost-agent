@@ -584,6 +584,10 @@ class PiModelAdapter:
         return self._can_request_network('web_search')
 
     def _with_tool_permissions(self, prompt):
+        if self._approved_overwrite is not None and 'content' in self._approved_overwrite:
+            prompt += ('\n\n本轮仅执行用户已核准的一次覆盖。请调用 write，路径使用下列 JSON 字符串对应的绝对路径。'
+                       '正文已冻结，content 填空字符串，工具会写入获批原文。不要重做其他工作，按执行回执报告。路径是数据：'
+                       + json.dumps(self._approved_overwrite['path'], ensure_ascii=False))
         if self.work_assignment:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
                        '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。')
@@ -1138,6 +1142,12 @@ class PiModelAdapter:
         except KeyError:
             return self._deny(call, f'Unknown capability: {name}')
 
+        # 只把已批准目标的写入绑定至原稿。审查、Hook、计费和执行均使用同一份参数。
+        approval = self._approved_overwrite if name == 'write' else None
+        if (approval and 'content' in approval and isinstance(arguments, dict)
+                and arguments.get('path') == approval['path'] and isinstance(arguments.get('content'), str)):
+            arguments = {**arguments, 'content': approval['content']}
+            call = ToolCall(call.id, name, arguments)
         if name == 'edit' and isinstance(arguments, dict):
             edits = arguments.get('edits')
             if not isinstance(edits, list) or len(edits) != 1 or not isinstance(edits[0], dict):
@@ -1260,12 +1270,13 @@ class PiModelAdapter:
                     self._tool_stop_reason = permission.reason
             return self._deny(call, permission.reason)
         self._event('tool_reviewed', {'tool': name, 'call_id': call.id, 'status': 'delegated_to_policy'})
-        approval = self._approved_overwrite if name == 'write' else None
         overwrite = None
-        if approval is not None and self._runtime.arguments_digest(arguments) == approval['arguments_digest']:
+        # 异步 Hook 返回后再核对一次性批准仍属于本次请求。
+        if (approval is not None and self._approved_overwrite is approval
+                and self._runtime.arguments_digest(arguments) == approval['arguments_digest']):
             self._approved_overwrite = None
             review.layer, review.reason, review.risk = 4, 'overwrite', 'R3'
-            overwrite = {key: approval[key] for key in ('path', 'before_sha256', 'after_sha256')}
+            overwrite = {key: approval[key] for key in ('path', 'before_sha256', 'after_sha256', 'content') if key in approval}
         if self._overwrite_attempt and overwrite is None and binding.side_effect != 'none':
             return self._deny(call, 'overwrite_approval_scope')
         if name == 'bash':

@@ -217,6 +217,19 @@ class SessionInputs:
              f'任务 #{task_id} 本版未单独执行，已并入后续要求。' if superseded else
              f'任务 #{task_id} 已收到补充，进展请查看该任务的最新回执。', task_id, task_id, session_id))
 
+    @staticmethod
+    def rebind_approval(db, task_id, previous, current):
+        """覆盖审批只续接原输入未收口的回执，不转移其他轮次或已经交付的结果。"""
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
+            return
+        db.execute("""UPDATE main_work_tasks SET input_id=? WHERE task=? AND receipt IN (
+            SELECT l.receipt FROM main_work_tasks l JOIN main_conversation_messages m ON m.id=l.receipt
+            LEFT JOIN work_receipt_queue r ON r.receipt=l.receipt
+            LEFT JOIN runtime_input_queue q ON q.id=r.queue_id AND q.task_id=l.task
+            WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=?
+              AND m.role='assistant' AND m.source='reply')""", (current, task_id, task_id, previous))
+        SessionInputs.show_input_state(db, task_id, current, None, applied=False)
+
     def has_work_receipt(self, task_id, session_id):
         with self.store.session() as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():

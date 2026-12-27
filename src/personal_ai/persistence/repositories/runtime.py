@@ -249,6 +249,10 @@ class RuntimeStore:
                     tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id),
                     preview TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS runtime_pending_writes (
+                    tool_record_id INTEGER PRIMARY KEY REFERENCES runtime_tool_calls(id) ON DELETE CASCADE,
+                    content TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runtime_artifacts (
                     id INTEGER PRIMARY KEY,
                     task_id INTEGER NOT NULL REFERENCES runtime_tasks(id),
@@ -894,6 +898,14 @@ class RuntimeStore:
                 overwrite = json.loads(row['preview'])
                 overwrite = {key: overwrite[key] for key in ('path', 'before_sha256', 'after_sha256')}
                 overwrite['arguments_digest'] = row['arguments_digest']
+                draft = db.execute('SELECT content FROM runtime_pending_writes WHERE tool_record_id=?',
+                                   (overwrite_record_id,)).fetchone()
+                if draft is not None:
+                    args = {'path': overwrite['path'], 'content': draft[0]}
+                    if (self.arguments_digest(args) != overwrite['arguments_digest'] or
+                            sha256(draft[0].encode()).hexdigest() != overwrite['after_sha256']):
+                        raise StateConflict('覆盖草稿与审批记录不一致，请重新提交。')
+                    overwrite['content'] = draft[0]
             source = db.execute('''SELECT id,role,content,name,tool_call_id,attachments,input_text FROM runtime_messages
                                    WHERE session_id=? AND role IN ('system','user')
                                    AND name IS NOT 'output_continuation' ORDER BY id''',
@@ -916,6 +928,8 @@ class RuntimeStore:
                 (task_id, previous['id'], source[-1]['id'])).fetchone()
             detail = json.loads(prior['detail']) if prior else {}
             if detail.get('input_id') in copied:
+                if overwrite is not None:
+                    self.inputs.rebind_approval(db, task_id, detail['input_id'], copied[detail['input_id']])
                 detail.update(input_id=copied[detail['input_id']], retry_of=prior['id'], through_artifact=db.execute(
                     'SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0])
                 # 新尝试必须自行采用这一版，不能沿用旧 Worker 的执行确认。
@@ -933,6 +947,7 @@ class RuntimeStore:
             if record_retry is not None:
                 record_retry(task_id, attempt['id'], db=db)
             if overwrite is not None:
+                db.execute('DELETE FROM runtime_pending_writes WHERE tool_record_id=?', (overwrite_record_id,))
                 self._event(db, task_id, session_id, 'write_overwrite_approved', {'tool_record_id': overwrite_record_id})
                 return session_id, attempt['id'], permission, overwrite
             return session_id, attempt['id'], permission
@@ -2094,6 +2109,11 @@ class RuntimeStore:
             if status in ('dispatched', 'denied'):
                 self._approval_event(db, task_id, session_id, record_id, call.name, status, reason, now)
             self._save_edit_preview(db, record_id, edit_preview, edit_snapshot)
+            # 仅在等待覆盖决定时冻结受审正文，不把内容放入事件、工具参数摘要或预览 API。
+            if (call.name == 'write' and status == 'denied' and reason == 'overwrite_requires_explicit_authorization'
+                    and edit_preview and set(arguments) == {'path', 'content'} and isinstance(arguments['content'], str)
+                    and arguments['path'] == edit_preview['path'] and len(arguments['content'].encode()) <= 256 * 1024):
+                db.execute('INSERT INTO runtime_pending_writes VALUES (?,?)', (record_id, arguments['content']))
             if script_environment is not None:
                 db.execute('INSERT INTO runtime_script_environments VALUES (?,?)',
                            (record_id, json.dumps(script_environment, ensure_ascii=False, sort_keys=True)))
@@ -4425,6 +4445,7 @@ class RuntimeStore:
                 return False
             session = db.execute("""UPDATE runtime_tool_calls SET resolution='rejected' WHERE id=?
                                     RETURNING session_id""", (tool_record_id,)).fetchone()
+            db.execute('DELETE FROM runtime_pending_writes WHERE tool_record_id=?', (tool_record_id,))
             self._event(db, task_id, session['session_id'], 'write_overwrite_rejected', {'tool_record_id': tool_record_id})
             return True
 
@@ -4861,7 +4882,7 @@ class RuntimeStore:
         for key, selection, tables in (
             ('artifact_id', artifacts, ('runtime_artifact_notes', 'runtime_file_review_comparisons', 'runtime_file_reviews', 'runtime_file_snapshots',
                                         'runtime_reply_reviews', 'runtime_script_snapshots', 'runtime_edit_snapshots')),
-            ('tool_record_id', tools, ('runtime_edit_previews', 'runtime_read_evidence', 'runtime_script_inputs',
+            ('tool_record_id', tools, ('runtime_pending_writes', 'runtime_edit_previews', 'runtime_read_evidence', 'runtime_script_inputs',
                                       'runtime_script_workspaces', 'runtime_script_environments')),
             ('message_id', messages, ('runtime_hook_context_files',)),
             ('session_id', sessions, ('runtime_output_continuations', 'runtime_context_views')),

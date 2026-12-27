@@ -49,7 +49,9 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
       const scope = files.get(id);
       if (!scope) return write.execute(id, input, ...args);
       files.delete(id);
-      const approved = overwrites.delete(id);
+      const approved = overwrites.get(id);
+      overwrites.delete(id);
+      if (approved?.content !== undefined) input = { ...input, content: approved.content };
       return createWriteToolDefinition(process.cwd(), { operations: {
         async mkdir() {},
         async writeFile(_path, content) {

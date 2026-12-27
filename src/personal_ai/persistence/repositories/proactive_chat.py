@@ -1521,8 +1521,8 @@ class ProactiveChatRecords(WorkContext):
                     LEFT JOIN work_receipt_queue rq ON rq.receipt=l.receipt
                     LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id
                     WHERE l.task=? AND m.role='assistant' AND m.source='reply'
-                      AND (l.input_id=? OR q.runtime_message_id=?) ORDER BY l.receipt"""
-                args = (task_id, input_id, input_id)
+                      AND coalesce(l.input_id,q.runtime_message_id)=? ORDER BY l.receipt"""
+                args = (task_id, input_id)
             return [row['receipt'] for row in db.execute(query, args)]
 
     def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False, outcome=None):

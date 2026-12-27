@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { createWriteToolDefinition, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-export type ApprovedOverwrite = { path: string; before_sha256: string; after_sha256: string };
+export type ApprovedOverwrite = { path: string; before_sha256: string; after_sha256: string; content?: string };
 
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -52,7 +52,7 @@ export function registerCreateOnlyWrite(pi: ExtensionAPI, approvals = new Map<st
           },
         },
       });
-      return approved.execute(id, input, signal, onUpdate, ctx);
+      return approved.execute(id, { ...input, content: approval.content ?? input.content }, signal, onUpdate, ctx);
     },
   };
   if (register) pi.registerTool(definition);
