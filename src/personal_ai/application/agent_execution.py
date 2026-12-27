@@ -228,8 +228,15 @@ class AgentExecutionService:
                       authorize_in_transaction=None, validate_result=None,
                       save_result=None, save_cancelled=None, on_event=None, foreground=None, gateway=None) -> AgentResult:
         events = []
-        if request.profile.role == AgentRole.COMPANION and request.work_routing:
-            raise ValueError('Companion agent cannot dispatch work')
+        if request.profile.role == AgentRole.COMPANION:
+            if request.work_routing or request.client_controls or request.images or runner.session_cwd is not None:
+                raise ValueError('Companion agent cannot access work context or controls')
+            consent = request.network_consent
+            target = consent.public_request if consent and consent.owner == 'proactive' else None
+            allowed = (target['tool'],) if target and not request.automatic else ()
+            if request.profile.tools and (request.profile.tools != allowed or
+                                          request.profile.capabilities != ('network.read',)):
+                raise ValueError('Companion agent requires a matching public request')
         if request.profile.role == AgentRole.WORKER and request.context_budget is None:
             # Worker budgets are normally supplied by Runtime; make the invariant explicit.
             raise ValueError('Worker agent requires a Runtime context budget')
