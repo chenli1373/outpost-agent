@@ -1247,7 +1247,7 @@ class RuntimeStore:
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
                         existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None, fresh_context=False, validate_target=None,
-                        context_quotes=None, requires_file=False):
+                        context_quotes=None, requires_file=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1329,9 +1329,9 @@ class RuntimeStore:
             if answer:
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
-                requires_file = requires_file or db.execute("""SELECT json_extract(detail,'$.requires_file') FROM runtime_events
-                    WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1""",
-                    (task_id, session_id)).fetchone()[0]
+                # 未指定时继承原交付要求；明确取消文件交付不能被旧要求覆盖。
+                if requires_file is None:
+                    requires_file = self.latest_input_detail(session_id, db=db).get('requires_file', False)
             if web_declined or resume_stopped:
                 if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
                               (status='dispatched' OR (status='unknown' AND resolution IS NULL))""",

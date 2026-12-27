@@ -200,6 +200,16 @@ class WorkContext:
                 # 回答缺项时由原 Worker 保留问题和约束，不重新执行上一条的重建要求。
                 refs[0]['kind'] = '等待用户补充的任务引用'
                 return history[-1:], refs
+            # 只有本机单项续办可用的交付线索。混合产物、未完成或缺记录时不猜测。
+            if shared is None and len(numbers) == 1 and rows and db.execute("""
+                    SELECT 1 FROM runtime_tasks t WHERE t.id=? AND t.status='completed'
+                      AND t.session_deleted_at IS NULL AND t.session_archived=0
+                      AND EXISTS (SELECT 1 FROM runtime_artifacts a WHERE a.task_id=t.id
+                          AND a.kind='runtime_response' AND a.session_id=(SELECT id FROM runtime_sessions
+                              WHERE task_id=t.id AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1))
+                      AND NOT EXISTS (SELECT 1 FROM runtime_artifacts a WHERE a.task_id=t.id
+                          AND a.kind!='runtime_response')""", (rows[0]['task'],)).fetchone():
+                refs[0]['text'] += '（历史产物仅有聊天回复，未登记文件）'
             # 保留紧邻的普通讨论，支持“按刚才的说法修改 #...”而不带入其他任务回执。
             recent = history[-1:]
             if (len(history) >= 3 and history[-3]['role'] == 'user' and history[-2]['source'] == 'reply'

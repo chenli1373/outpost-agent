@@ -4102,7 +4102,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, batch_item=batch_item, directory_trust=trust, project_rules_choice='keep',
-                    requires_file=bool(route.get('requires_file')),
+                    requires_file=route.get('requires_file'),
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,
                     validate_target=validate_target,

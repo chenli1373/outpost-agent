@@ -634,7 +634,7 @@ class RuntimeService:
         return session, through, task['model_selection'], checkpoint
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
-                       batch_item=None, requires_file=False, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
+                       batch_item=None, requires_file=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, fresh_context=False, context_quotes=None, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
