@@ -3115,8 +3115,11 @@ class RuntimeStore:
                     AND m.role='assistant' AND m.id>? AND a.status='ready'
                 ORDER BY a.id DESC LIMIT 1""", (task_id, session_id, boundary, input_id)).fetchone()
             files = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.status,a.content_ref,
-                    f.path AS file_path FROM runtime_artifacts a
+                    f.path AS file_path, c.id AS verified_write FROM runtime_artifacts a
                 LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
+                LEFT JOIN runtime_tool_calls c ON c.id=f.tool_record_id AND c.task_id=a.task_id
+                    AND c.session_id=a.session_id AND c.status='ok' AND c.side_effect='filesystem'
+                    AND c.tool IN ('write','edit') AND a.content_ref='runtime-file-snapshot://' || c.id
                 WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file'
                     AND (a.id>? OR a.id IN (SELECT value FROM json_each(?)))
                     AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary, json.dumps(sorted(retained)))).fetchall()
@@ -4429,6 +4432,7 @@ class RuntimeStore:
                           ORDER BY s.attempt DESC, s.id DESC LIMIT 1
                       )
                 )
+                JOIN runtime_permissions grant_state ON grant_state.task_id=t.id AND grant_state.state!='revoked'
                 WHERE t.status='blocked' AND c.resolution IS NULL AND (
                     t.id=:task_id OR (:task_id IS NULL AND (t.mode='background' OR EXISTS (
                         SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
@@ -4755,7 +4759,7 @@ class RuntimeStore:
 
     def has_active_tasks(self):
         with self.store.session() as db:
-            # 已拒绝的覆盖提议保留 blocked 以便诊断或重试，用户已完成该提议的处理。
+            # 已拒绝或撤权的覆盖提议只保留历史记录，不阻塞后台维护。
             return db.execute("""
                 SELECT 1 FROM runtime_tasks AS t
                 WHERE t.status IN ('running', 'paused', 'awaiting_user')
@@ -4777,7 +4781,10 @@ class RuntimeStore:
                            SELECT latest.id FROM runtime_sessions AS latest
                            WHERE latest.task_id=t.id AND latest.role='executor'
                            ORDER BY latest.attempt DESC, latest.id DESC LIMIT 1
-                       ) AND a.reason='overwrite_requires_explicit_authorization' AND c.resolution='rejected'
+                       ) AND a.reason='overwrite_requires_explicit_authorization'
+                         AND (c.resolution IN ('rejected','revoked') OR EXISTS (
+                             SELECT 1 FROM runtime_permissions p WHERE p.task_id=t.id AND p.state='revoked'
+                         ))
                    ))
                 LIMIT 1
             """).fetchone() is not None
@@ -5151,6 +5158,15 @@ class RuntimeStore:
             ).rowcount
             if not changed:
                 raise KeyError(task_id)
+            if broker.state == 'revoked':
+                # 撤权与失效待审批草稿同一事务完成，保留原工具拒绝和预览记录。
+                db.execute("""UPDATE runtime_tool_calls SET resolution='revoked'
+                    WHERE task_id=? AND tool='write' AND status='denied' AND resolution IS NULL
+                      AND reason='overwrite_requires_explicit_authorization'
+                      AND session_id=(SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor'
+                                      ORDER BY attempt DESC,id DESC LIMIT 1)""", (task_id, task_id))
+                db.execute('''DELETE FROM runtime_pending_writes WHERE tool_record_id IN
+                    (SELECT id FROM runtime_tool_calls WHERE task_id=?)''', (task_id,))
             if event_type:
                 self._event(db, task_id, session_id, event_type, {
                     'capabilities': capabilities, 'expires_at': expires_at,

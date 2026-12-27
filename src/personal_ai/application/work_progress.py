@@ -98,6 +98,16 @@ def control_revision(action, row):
     return row['updated_at']
 
 
+def _current_blocker(db, task_id):
+    last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
+                      (task_id,)).fetchone()
+    reason = last[0] if last else None
+    if reason in {'overwrite_requires_explicit_authorization', 'permission_not_authorized'} and db.execute(
+            "SELECT 1 FROM runtime_permissions WHERE task_id=? AND state='revoked'", (task_id,)).fetchone():
+        return 'permission_revoked'
+    return reason
+
+
 def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
@@ -193,9 +203,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         with runtime.store.session() as db:
             rows = [t for t in rows if t['status'] != 'blocked' or runtime.blocked_retry_ready(t['id'], db=db)]
             if not rows and selected is not None:
-                last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
-                                  (selected,)).fetchone()
-                reason = work_failure_message(last[0]) if last else None
+                reason = work_failure_message(_current_blocker(db, selected))
                 retry_blocker = f'任务 #{selected} 仍受阻，未重试。' + (reason or '请查看原回执和待处理事项。')
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
@@ -229,9 +237,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 if dependency := runtime.dependencies.status(row['id'], db=db):
                     row.update(dependency)
                 row['task_scope'] = f"task:{row['id']}"
-                reason = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1', (row['id'],)).fetchone()
-                if reason and row['status'] in ATTENTION:
-                    row['blocker'] = row['blocker'] or reason[0]
+                if row['status'] in ATTENTION:
+                    reason = _current_blocker(db, row['id'])
+                    if not row['blocker'] or reason == 'permission_revoked':
+                        row['blocker'] = reason
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:

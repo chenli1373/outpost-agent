@@ -2055,7 +2055,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 'conflict': '保存冲突，请在原任务中核对版本',
                                 'failed': '保存失败，可在原任务中重试保存',
                                 'keep': '已保留磁盘版本',
-                            }.get(item['delivery_state'], '仅有草稿，尚未核实交付')
+                            }.get(item['delivery_state'], '工具已写入，尚未核实交付' if item.get('verified_write')
+                                  else '仅有草稿，尚未核实交付')
                             file_prefix = '上一版已生成 · ' if item.get('retained') else ''
                             lines.append(f"- {file_prefix}{item['name']} · {location}")
                         if len(files) > 5:

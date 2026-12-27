@@ -630,7 +630,16 @@ class PiModelAdapter:
         if self.work_routing:
             names.extend(name for name in self.proposals if name not in names)
         granted = '、'.join(names) if names else '无'
-        guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
+        guidance = f'当前任务已获能力授权的工具为 {granted}。'
+        if (self.work_assignment and not permission.unattended and permission.effective_state == 'declared'
+                and self._granted_tools is None):
+            guidance += ('需要尚未获准的操作时，只提议下一步必需的最小权限工具，由系统核对并发起首次授权。'
+                         '工具提议不代表已经执行，不能以聊天确认代替授权。目标不明确时先询问。')
+        else:
+            guidance += '请仅提议这些工具，每次执行仍需经过参数与权限审查。'
+        if self.work_assignment and 'write' in self._active_tools:
+            guidance += ('普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。'
+                         '有先后顺序的操作逐步执行，收到前一步成功回执后再提议下一步。')
         if self.work_assignment and capabilities and self._runtime is not None:
             scopes = []
             if 'write' in names and 'artifact.write' in capabilities and permission.write_roots:
