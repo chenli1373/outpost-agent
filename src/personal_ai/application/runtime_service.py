@@ -1462,8 +1462,9 @@ class RuntimeService:
                         adapter.review_local = partial(self.approval_reviewer.local, task_id, proposal)
                     adapter.search_sources = partial(self.approval_reviewer.search_sources, task_id, session_id)
             if isinstance(adapter, PiModelAdapter) and not replay and replay_files is None:
-                adapter.allow_replacement = (task['mode'] == 'interactive' and not (scheduled or overwrite or upload)
-                                             and self.runtime.inputs.has_work_receipt(task_id, session_id))
+                adapter.work_assignment = (task['mode'] == 'interactive' and not (scheduled or overwrite or upload)
+                                           and self.runtime.inputs.has_work_receipt(task_id, session_id))
+                adapter.allow_replacement = adapter.work_assignment
                 self._steering_adapters[task_id] = adapter
             result = await AgentExecutionService.run_session(
                 adapter, self.runtime, task_id, session_id, registry=management_registry,

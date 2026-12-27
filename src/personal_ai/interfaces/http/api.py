@@ -3990,7 +3990,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             elif action == 'current':
                 root = project.resolve('当前目录')
             elif action == 'project' and target and target in prompt:
-                root = project.resolve(target)
+                root = project.resolve(target, aliases=aliases)
             else:
                 raise StateConflict('无法从本轮消息核对工作目录，请明确指定。')
 
@@ -4014,6 +4014,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         JOIN main_conversation_messages m ON m.session_id=b.main_session_id
                         WHERE b.active=1 AND b.generation=? AND m.id=?""", (wechat_generation, receipt)).fetchone():
                     raise StateConflict('微信总会话共享已变更，未派发。')
+                if action == 'project' and target in aliases:
+                    # 目录信任检查与模型准备期间仍可改名；和任务、回执在同一事务中核对原绑定。
+                    if not db.execute('SELECT 1 FROM runtime_project_aliases WHERE name=? AND directory=?',
+                                      (target, aliases[target])).fetchone():
+                        raise StateConflict('目标目录绑定已变化，请重新核对。未执行。')
                 if action in {'reference', 'fork'}:
                     validate_target(db)
                 if selected is None or action in {'reference', 'fork'}:

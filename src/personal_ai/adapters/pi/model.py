@@ -106,6 +106,7 @@ class PiModelAdapter:
         self.supports_tools = supports_tools
         self.retry_transient = retry_transient
         self.work_routing = work_routing
+        self.work_assignment = False
         self.work_input_chars = 0
         self.client_controls = {key: CLIENT_CONTROLS[key] for key in client_controls}
         self.proposals = ('delegate_work', 'manage_work', 'compose_draft')
@@ -191,6 +192,7 @@ class PiModelAdapter:
             self._script_runtimes = None
             if self._script_environments is not None and self._script_environments.runtime is not runtime:
                 self._script_environments = None
+        self.work_assignment = False
         self._task_id = task_id
         self._session_id = session_id
         self._runtime = runtime
@@ -555,6 +557,11 @@ class PiModelAdapter:
         return self._can_request_network('web_search')
 
     def _with_tool_permissions(self, prompt):
+        if self.work_assignment:
+            prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
+                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
+                       '仅撰写或修改文字时，只返回用户要的正文，不附工具、权限或写回说明。'
+                       '如确需操作文件或外部服务，仍须遵守权限并按真实执行回执报告。')
         if self._permission is not None and not self._permission.unattended:
             prompt = QUESTION_GUIDE + prompt
         if not self._active_tools:
@@ -653,7 +660,7 @@ class PiModelAdapter:
         kwargs = {'on_dispatch': on_dispatch, 'on_event': self._on_pi_event}
         if images := _image_parts(messages):
             kwargs['images'] = images
-        plain = not self._active_tools and len(messages) == 1 and messages[0].role == 'user'
+        plain = not self.work_assignment and not self._active_tools and len(messages) == 1 and messages[0].role == 'user'
         prompt = messages[0].content if plain else self._with_tool_permissions(runtime_prompt(messages))
         # 无工具也需要 Pi 的上下文预检与审计。云文件使用专属扩展，不开放工具桥。
         server = None

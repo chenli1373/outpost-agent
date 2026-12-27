@@ -167,13 +167,15 @@ class ProjectWork:
             raise StateConflict('请只指定一个来源版本。')
         return versions.pop() if versions else None
 
-    def resolve(self, value: str) -> Path:
+    def resolve(self, value: str, *, aliases=None) -> Path:
         if value == '当前目录' and self.launch_directory is not None:
             return project_directory(self.launch_directory)
         requested = Path(value).expanduser()
         if requested.is_absolute():
             return project_directory(requested)
         alias = self.runtime.project_alias(value)
+        if aliases is not None and alias != aliases.get(value):
+            raise StateConflict('目标目录绑定已变化，请重新核对。未执行。')
         if alias is None:
             raise StateConflict('请使用已登记的短名、项目绝对路径或「当前目录」')
         return self._registered_root(alias)
