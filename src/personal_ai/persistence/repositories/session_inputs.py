@@ -19,12 +19,20 @@ class SessionInputs:
         ORDER BY m.id LIMIT 1), '已调整材料范围的任务') FROM runtime_events e
         WHERE e.task_id=t.id AND e.type='material_scope_reset' ORDER BY e.id DESC LIMIT 1), t.goal)"""
 
-    @staticmethod
-    def next_revision(db, task_id):
-        # 旧库按已记录输入留出序号，不反推旧结果、审批或执行状态。
-        return db.execute("""SELECT 1 + max(coalesce(t.input_revision,
-                (SELECT count(*) FROM runtime_events WHERE task_id=t.id AND type='user_message')),
-                coalesce((SELECT max(task_revision) FROM runtime_input_queue WHERE task_id=t.id),0))
+    # 旧库缺少当前版本时，升级校验和新输入都须避开已有输入、已登记的版本。
+    # 这个下界只用于防止重放，不反推旧结果或审批对应的版本。
+    REVISION_FLOOR_SQL = """coalesce(t.input_revision, (
+        SELECT max(count(*), coalesce(max(CASE WHEN json_valid(detail) THEN
+            CASE WHEN json_type(detail,'$.task_revision')='integer'
+                 THEN json_extract(detail,'$.task_revision') END END), 0))
+        FROM runtime_events WHERE task_id=t.id AND type='user_message'))"""
+
+    @classmethod
+    def next_revision(cls, db, task_id):
+        # 隔离的异常草稿原样保留，但文本、小数等不能参与 SQLite 的 max 或加法。
+        return db.execute(f"""SELECT 1 + max({cls.REVISION_FLOOR_SQL},
+                coalesce((SELECT max(task_revision) FROM runtime_input_queue
+                          WHERE task_id=t.id AND typeof(task_revision)='integer'),0))
                 FROM runtime_tasks t WHERE t.id=?""", (task_id,)).fetchone()[0]
 
     def __init__(self, store):
@@ -74,14 +82,14 @@ class SessionInputs:
 
             # 旧队列可以按接收顺序给末尾未编号的输入分配版本，但不能把早于已编号
             # 输入的空版本补成更大版本。顺序冲突时保留本任务的草稿，不重排或重放。
-            db.execute("""WITH ordered AS (
-                    SELECT q.task_id,q.task_revision AS revision,t.input_revision AS current_revision,
+            db.execute(f"""WITH ordered AS (
+                    SELECT q.task_id,q.task_revision AS revision,{self.REVISION_FLOOR_SQL} AS current_revision,
                         lag(q.task_revision,1,0) OVER (PARTITION BY q.task_id ORDER BY q.id) AS previous
                     FROM runtime_input_queue q JOIN runtime_tasks t ON t.id=q.task_id WHERE q.status='queued'
                 ) UPDATE runtime_input_queue SET status='draft'
                 WHERE status='queued' AND source='local' AND task_id IN (
                     SELECT task_id FROM ordered WHERE revision IS NOT NULL AND
-                        (typeof(revision)!='integer' OR revision<=coalesce(current_revision,0)
+                        (typeof(revision)!='integer' OR revision<=current_revision
                          OR previous IS NULL OR revision<=previous)
                 )""")
             for number, task in db.execute("""SELECT id,task_id FROM runtime_input_queue
