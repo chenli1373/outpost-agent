@@ -427,6 +427,10 @@ class CalendarTasks:
         mode = rule['schedule_mode']
         zone = _valid_timezone(rule['timezone'])
         spec = {'schedule_mode': mode, 'timezone': zone}
+        if (count := rule.get('repeat_count')) is not None:
+            if mode != 'interval' or type(count) is not int or not 1 <= count <= 9999:
+                raise StateConflict('请为间隔计划指定有效的执行次数。')
+            spec['repeat_count'] = count
         if rule.get('schedule_weekdays') is not None and rule.get('schedule_weekday') is not None:
             raise StateConflict('请只指定一组重复星期')
         if mode in {'daily', 'weekly', 'weekdays', 'monthly'}:
@@ -502,7 +506,12 @@ class CalendarTasks:
             anchor = spec.get('start_at', after)
             if anchor > after:
                 return anchor
-            return anchor + (math.floor((after - anchor) / repeat) + 1) * repeat if repeat else None
+            if not repeat:
+                return None
+            index = math.floor((after - anchor) / repeat) + 1
+            if index >= spec.get('repeat_count', math.inf):
+                return None
+            return anchor + index * repeat
         clock = spec.get('schedule_time') or '09:00'
         hour, minute = (int(part) for part in clock.split(':', 1))
         zone = ZoneInfo(spec.get('timezone') or DEFAULT_TIMEZONE)
@@ -551,6 +560,9 @@ class CalendarTasks:
                         newest, cursor = candidate, candidate
                 else:
                     newest = due + int((now - due) // repeat) * repeat if repeat else due
+                    # 离线合并也不能越过最后一期；授权截止时间仅限制执行，不能代替期次上限。
+                    if spec.get('repeat_count'):
+                        newest = min(newest, spec['start_at'] + (spec['repeat_count'] - 1) * repeat)
                     if repeat and newest >= spec['expires'] and due < spec['expires']:
                         newest = due + ((math.nextafter(spec['expires'], -math.inf) - due) // repeat) * repeat
                 if newest > due:
@@ -838,9 +850,10 @@ class CalendarTasks:
                         continue
                     # 服务重启或调度器短暂中断后恢复原 Runtime attempt，
                     # 不把“没有内存中的 asyncio job”误判成模型失败。
-                    if not expired and row['state'] == 'active' and hasattr(runtime, 'resume_persisted'):
+                    if not expired and row['state'] == 'active' and hasattr(runtime, 'resume_calendar'):
                         try:
-                            resumed = await runtime.resume_persisted(row['task_id'])
+                            validate_model(spec['model'])
+                            resumed = runtime.resume_calendar(row['task_id'], row['plan_id'], row['due'], row['attempt'])
                         except (StateConflict, KeyError, OSError, sqlite3.Error, ValueError):
                             resumed = False
                         if resumed:

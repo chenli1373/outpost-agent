@@ -44,7 +44,7 @@ from ...skills.artifact_rules import artifact_rules
 from ...skills.scheduled.declarations import declaration
 from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
-from ...application.schedule_dialogue import conversation_order, schedule_order
+from ...application.schedule_dialogue import calendar_order, conversation_order, schedule_order
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -783,6 +783,7 @@ class CalendarRule(BaseModel):
     schedule_day: int | None = Field(default=None, strict=True, ge=1, le=31)
     schedule_weekday: int | None = Field(default=None, strict=True, ge=0, le=6)
     timezone: str = Field(default='Asia/Shanghai', min_length=1, max_length=64, pattern=r'^[A-Za-z0-9._+/-]+$')
+    repeat_count: int | None = Field(default=None, strict=True, ge=1, le=9999)
     repeat_seconds: int | None = Field(default=None, strict=True, ge=60, le=31 * 86400)
     start_at: datetime | None = None
 
@@ -3574,6 +3575,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             values.setdefault('schedule_mode', 'interval' if old.get('repeat_seconds') else 'once')
             values.setdefault('start_at', original['due'])
             values['processor'] = old.get('sampling')
+            if old.get('repeat_count') and CalendarRule.model_fields.keys() & changes.keys():
+                raise StateConflict('有限次数计划不能重设周期，请取消后重新创建。')
             if 'schedule_mode' in changes and (changes['schedule_mode'] != values['schedule_mode'] or old.get('daily_available')):
                 for field in ('start_at', 'schedule_weekday', 'schedule_weekdays', 'schedule_day', 'schedule_time', 'repeat_seconds'):
                     values.pop(field, None)
@@ -3623,7 +3626,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def save_calendar(request, remote_owner=None, *, owner=None):
             local = require_calendar()
             excluded = {'creation_key', 'confirmed'}
-            excluded.update(k for k in ('wechat_generation', 'schedule_weekdays', 'schedule_day') if getattr(request,k) is None)
+            excluded.update(k for k in ('wechat_generation', 'schedule_weekdays', 'schedule_day', 'repeat_count') if getattr(request,k) is None)
             if not request.daily_available:
                 excluded.add('daily_available')
             if request.processor is None:
@@ -3658,6 +3661,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not request.title.strip() or not request.objective.strip():
                 raise HTTPException(422, '请填写任务名称和内容')
             if request.daily_available:
+                if request.repeat_count is not None:
+                    raise StateConflict('每日首次在线计划不支持指定次数。')
                 if original and CalendarRule.model_fields.keys() & changes.keys():
                     raise StateConflict('每日首次在线计划没有固定执行时刻')
                 midnight = datetime.now(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -3668,6 +3673,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 rule = dict(schedule_mode='interval', repeat_seconds=86400, timezone='Asia/Shanghai')
             else:
                 rule, due_at = local.prepare_rule(request.model_dump(), now)
+                if request.repeat_count:
+                    if not original and rule['start_at'] <= now:
+                        raise StateConflict('首次执行时间已过，请重新确认有限次数计划。')
+                    if rule['start_at'] + (request.repeat_count - 1) * rule['repeat_seconds'] >= expiry:
+                        raise StateConflict('授权有效期必须覆盖最后一期。')
                 if original and original['due'] is not None:
                     previous = dict(old, start_at=old.get('start_at', original['due']),
                                     timezone=old.get('timezone', 'Asia/Shanghai'),
@@ -6334,7 +6344,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 lines.append(f"#{p['id']} {p['spec']['title']} · {when}")
             return ('定时任务 · 北京时间\n' + '\n'.join(lines[:12]) if lines else '当前没有可查看的定时任务。'), None
         if action == 'create':
-            rule, due, kind, text = conversation_order(prompt, now)
+            rule, due, kind, text, window = calendar_order(prompt, now)
             choice = None
             if kind == 'task':
                 choice = (await schedule_suggestions(CalendarSelection(text=text)))['choice']
@@ -6345,7 +6355,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('请在电脑端核对资料采集权限。')
             request = CalendarRequest(**rule, title=text[:120], objective=text,
                 job_mode='reminder' if kind == 'reminder' else 'answer',
-                expires=due+timedelta(days=1 if rule['schedule_mode']=='once' else 90), window=3600,
+                expires=due+timedelta(days=1 if rule['schedule_mode']=='once' else 90), window=window,
                 model_calls=4, tool_calls=8 if network else 0, network=network, skill=choice and choice['skill'],
                 processor=choice and choice.get('processor'), source=source, source_auto=True,
                 wait_seconds=1200 if entry and entry.collector else 0, wechat_generation=generation,
@@ -6355,6 +6365,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 seconds = rule['repeat_seconds']
                 scale, unit = next((n, u) for n, u in ((3600, '小时'), (60, '分钟'), (1, '秒')) if seconds % n == 0)
                 rhythm = f'每隔 {seconds // scale} {unit}'
+                if request.repeat_count:
+                    if seconds * (request.repeat_count - 1) >= (request.expires - due).total_seconds():
+                        raise StateConflict('计划期次超过授权有效期，请减少次数。')
+                    rhythm += f'，共 {request.repeat_count} 次'
             elif mode == 'weekly':
                 days = rule.get('schedule_weekdays') or [rule['schedule_weekday']]
                 rhythm = '每周' + '、'.join('一二三四五六日'[i] for i in days)
@@ -6370,6 +6384,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if entry and entry.collector:
                 note += '，允许采集并在沙箱处理资料'
             note += '，微信接收提醒或结果摘要' if generation else '，结果保存在本机'
+            note += f'，延迟达到 {request.window // 60} 分钟则跳过'
             preview = f'{rhythm} · 首次 {due:%Y-%m-%d %H:%M:%S} 北京时间\n{text}\n{note}，授权至 {request.expires:%Y-%m-%d}。'
             return preview, {'action':action, 'data':request.model_dump(mode='json')}
         plan = next((p for p in plans if p['id']==control.get('reference')),None)

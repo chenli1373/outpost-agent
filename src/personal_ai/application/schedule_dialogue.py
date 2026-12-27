@@ -168,6 +168,21 @@ def repeated_order(text, now):
     return rule, datetime.fromtimestamp(due, SHANGHAI), 'reminder' if clock[5]=='提醒我' else 'task', clock[6].strip()
 
 
+def calendar_order(text, now):
+    """把明确的迟到限制交给调度器，而不是交给到期后的执行模型。"""
+    window = 3600
+    if match := re.fullmatch(
+        rf'(.+?)[，, ]+(?:如果)?(?:晚了?|迟到|延迟)(?:超过)?\s*({_NUMBER})\s*(分钟|小时)'
+        r'(?:就)?(?:跳过|不用提醒(?:我)?|别提醒(?:我)?|不用执行|不执行)(?:了)?[。！!]?\s*', text
+    ):
+        text = match[1]
+        window = _number(match[2]) * (60 if match[3] == '分钟' else 3600)
+        if not 60 <= window <= 7 * 86400:
+            raise ValueError('补跑窗口应为一分钟到七天。')
+    rule, due, kind, body = conversation_order(text, now)
+    return rule, due, kind, body, window
+
+
 def conversation_order(text, now):
     request = schedule_order(text)
     if not request:
@@ -181,6 +196,11 @@ def conversation_order(text, now):
             raise ValueError('重复周期至少为一分钟。')
         due, repeat, action, body = now + timedelta(seconds=amount), amount, match[3], match[4]
         interval_rule = True
+        count = None
+        if limit := re.fullmatch(rf'(.+?)[，, ]+(?:总共|一共|共|只)(?:执行|运行|提醒|做|发|写)?\s*({_NUMBER})\s*次', body):
+            body, count = limit[1], _number(limit[2])
+            if count < 1:
+                raise ValueError('执行次数至少为一次。')
     elif match := _RELATIVE.fullmatch(request):
         amount = _number(match[1]) * {'秒':1, '分钟':60, '小时':3600}[match[2]]
         due, repeat, action, body = now + timedelta(seconds=amount), None, match[3], match[4]
@@ -189,10 +209,12 @@ def conversation_order(text, now):
         action, body = match[5], match[6]
     else:
         raise ValueError(HELP)
-    if due <= now or (repeat in (86400, 604800) and due.second):
+    if due <= now or (not interval_rule and repeat in (86400, 604800) and due.second):
         raise ValueError('请指定未来时间，重复任务请精确到分钟。')
     if interval_rule:
         rule = {'schedule_mode':'interval', 'start_at':due.isoformat(), 'repeat_seconds':repeat}
+        if count is not None:
+            rule['repeat_count'] = count
     else:
         rule = _fixed_rule(due, repeat) if repeat else {'schedule_mode':'once', 'start_at':due.isoformat()}
     return rule, due, 'reminder' if action=='提醒我' else 'task', body.strip()

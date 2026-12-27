@@ -246,7 +246,7 @@ class RuntimeService:
             if calendar_permission is not None:
                 limits = ('只使用已获准的公开搜索及网页读取。以正文回答，勿尝试写入项目或发送消息。'
                           if 'network.read' in calendar_permission.capabilities else
-                          '只使用用户提供的任务描述。以正文回答，明确缺少哪些材料，勿尝试读取文件或发送消息。')
+                          '只使用用户提供的任务描述，勿尝试读取文件或发送消息。直接交付正文，遵守篇幅和格式要求。仅在缺少必需材料导致无法完成时说明缺项，不要列举可选材料。')
                 return (limits,), prompt, broker, None
             persona_prompt = self._persona_prompt
             if self._persona_store is not None:
@@ -970,6 +970,17 @@ class RuntimeService:
 
     async def resume_persisted(self, task_id, *, validate_model=None):
         self._require_non_calendar(task_id)
+        return self._resume_execution(task_id, validate_model=validate_model)
+
+    def resume_calendar(self, task_id, plan_id, due, attempt):
+        current = self._calendar_run(task_id)
+        if (not current or current['state'] != 'active' or current['status'] != 'running'
+                or (current['plan_id'], current['due'], current['attempt']) != (plan_id, due, attempt)
+                or datetime.now(timezone.utc).timestamp() >= current['deadline']):
+            return False
+        return self._resume_execution(task_id)
+
+    def _resume_execution(self, task_id, *, validate_model=None):
         if task_id in self._jobs:
             return False
         # 服务重启后，把未完成的业务步骤转成可解释的恢复点，避免继续执行时
@@ -1121,7 +1132,7 @@ class RuntimeService:
         with self.runtime.store.session() as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='calendar_runs'").fetchone() is None:
                 return None
-            return db.execute("""SELECT p.state, r.status,
+            return db.execute("""SELECT p.state, r.status, r.plan_id, r.due, r.attempt,
                 json_extract(r.spec,'$.job_mode') AS job_mode,
                 json_extract(r.spec,'$.source') AS source,
                 json_extract(r.spec,'$.objective') AS objective,
@@ -3065,6 +3076,11 @@ class RuntimeService:
             job = self._jobs.get(task_id)
             if job is not None and not job.cancelling():
                 self._suspending.add(task_id)
+        # 定时工作不属于项目会话；仅保留仍由调度器管理的在途期次。
+        for task_id, job in self._jobs.items():
+            if not job.cancelling() and (run := self._calendar_run(task_id)) is not None:
+                if run['status'] == 'running' and run['state'] == 'active':
+                    self._suspending.add(task_id)
         preserved = [job for task_id, job in self._jobs.items() if task_id in self._suspending]
         for job in preserved:
             if not job.cancelling():
