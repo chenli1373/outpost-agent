@@ -6,6 +6,17 @@ from ..persistence.repositories.project_watch import active_blocks
 from .runtime_service import RuntimeService
 
 
+def initial_authorization_hint(tool):
+    # 拒绝记录只保留参数摘要，不从用户描述推测实际路径或命令。
+    return {
+        'read': '读取文件需要首次授权，请核对允许读取的文件',
+        'write': '写入文件需要首次授权，请核对允许写入的目录',
+        'edit': '编辑文件需要首次授权，请核对允许修改的目录',
+        'bash': '执行命令需要首次授权，请核对执行范围',
+        'web_fetch': '读取网页需要首次授权，请核对联网范围',
+    }.get(tool, '工具等待首次授权')
+
+
 class TaskDecisions:
     def __init__(self, service):
         self.service = service
@@ -30,7 +41,7 @@ class TaskDecisions:
             for item in service.runtime.pending_initial_authorizations():
                 number = item['task_id']
                 result.append({**item, 'type': 'runtime_initial_authorization',
-                               'missing': '工具等待首次授权',
+                               'missing': initial_authorization_hint(item['tool']),
                                'action': f'打开 runtime-chat {number}，用 /authorize 指定权限范围'})
         for item in service.background_confirmations():
             number = item['task_id']

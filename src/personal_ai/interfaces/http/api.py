@@ -48,7 +48,7 @@ from ...application.schedule_dialogue import conversation_order, schedule_order
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
-from ...application.task_decisions import TaskDecisions
+from ...application.task_decisions import TaskDecisions, initial_authorization_hint
 from ...application.project_memory import ProjectMemory
 from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
@@ -1991,7 +1991,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     except WorkerError as error:
                         raise StateConflict('无法读取当前 Pi 模型的上下文窗口配置') from error
 
-                def format_work_receipt(snapshot, event):
+                def format_work_receipt(snapshot, event, db):
                     """Write a short, user-facing result receipt back to the originating main session.
 
                     The task session keeps the complete trace and final response. The main session only
@@ -2065,7 +2065,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         lines += ['', f"回复时请带上任务编号 #{snapshot['task_id']}。", snapshot['question']]
                     elif status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
-                        reason = work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。'
+                        pending = (runtime_store.pending_initial_authorizations(task_id=snapshot['task_id'], db=db)
+                                   if reason == 'permission_not_authorized' else [])
+                        reason = (initial_authorization_hint(pending[0]['tool']) + '。' if pending else
+                                  work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。')
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
@@ -2087,7 +2090,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 input_id=input_id, status=event['status'], db=db)
                             if snapshot is None:
                                 return
-                            text, notice = format_work_receipt(snapshot, event)
+                            text, notice = format_work_receipt(snapshot, event, db)
                             dependency = runtime_store.dependencies.status(task_id, db=db)
                             if dependency and dependency.get('input_artifact_refs'):
                                 versions = '、'.join(f"#{s['task_id']} 第 {s['version']} 版" for s in dependency['input_artifact_refs'])
