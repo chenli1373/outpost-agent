@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 
 from .conversation_hardening import ConversationLedger
+from .work_rules import project_directory
 from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
 
@@ -74,14 +75,22 @@ def _topic_candidates(text, rows, runtime):
     return matches or rows
 
 
-def workspace_rows(rows, workspace, runtime, current_directory, aliases):
-    # 只比较已登记的绑定，不探测模型提供的目录。绝对路径和短名的优先级与
+def workspace_rows(rows, workspace, runtime, current_directory, aliases, *, local_text=None):
+    # 只匹配可见任务。绝对路径和短名的优先级与
     # ProjectWork.resolve 一致，别名未命中可见工作时不能退回另一个目录的同名末段。
     path = Path(workspace)
     if workspace == '当前目录':
         directory = str(current_directory) if current_directory else None
     elif path.is_absolute():
         directory = str(path)
+        # 只为本机原文明示的绝对路径解析链接，不探测渠道或模型补出的路径。
+        # 已登记的路径保留历史查询能力；执行时仍由 ProjectWork 复核绑定和信任。
+        if (rows and local_text and workspace in local_text
+                and not any(row.get('directory') == directory for row in rows)):
+            try:
+                directory = str(project_directory(path))
+            except StateConflict:
+                return []
     else:
         name = workspace.rstrip(os.sep + (os.altsep or ''))
         alias = aliases.get if aliases is not None else runtime.project_alias
@@ -149,7 +158,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         if workspace not in text:
             rows = []
         else:
-            rows = workspace_rows(rows, workspace, runtime, current_directory, aliases)
+            rows = workspace_rows(rows, workspace, runtime, current_directory, aliases,
+                                  local_text=text if local_owner is not None else None)
     for row in rows:
         row.pop('directory', None)
     if route:

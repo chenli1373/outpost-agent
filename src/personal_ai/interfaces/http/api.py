@@ -3981,13 +3981,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             batch_item = route if 'kind' in route else None
             source = None
             workspace = (route.get('workspace') or '').strip()
+            local_text = prompt if wechat_generation is None else None
             if action in {'resume', 'reference', 'fork'}:
                 # 先在接收时可见的工作中求交集；编号不能覆盖目录限制，目录也不代替任务引用。
                 if workspace:
                     if workspace not in prompt:
                         raise StateConflict('无法从本项原文核对来源目录，未执行。')
                     original_tasks = workspace_rows(original_tasks, workspace, runtime_service.runtime,
-                                                    launch_directory, aliases)
+                                                    launch_directory, aliases, local_text=local_text)
                     if not original_tasks or (selected is not None and selected not in original_tasks):
                         raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                 if selected is None:
@@ -4041,7 +4042,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # 可能经过了上下文压缩或等待排队；提交事务中再次检查原任务与共享范围。
                 if workspace:
                     current_aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
-                    if not workspace_rows([selected], workspace, runtime_service.runtime, launch_directory, current_aliases):
+                    if not workspace_rows([selected], workspace, runtime_service.runtime, launch_directory,
+                                          current_aliases, local_text=local_text):
                         raise StateConflict('来源目录绑定已变化，请重新核对。未执行。')
                 if selected not in proactive.direct_work_candidates(receipt, connection=db):
                     raise StateConflict('目标任务已变化，请重新核对。')
@@ -4057,6 +4059,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         JOIN main_conversation_messages m ON m.session_id=b.main_session_id
                         WHERE b.active=1 AND b.generation=? AND m.id=?""", (wechat_generation, receipt)).fetchone():
                     raise StateConflict('微信总会话共享已变更，未派发。')
+                if action == 'project' and Path(target).is_absolute() and project.resolve(target) != root:
+                    raise StateConflict('目标目录绑定已变化，请重新核对。未执行。')
                 if action == 'project' and target in aliases:
                     # 目录信任检查与模型准备期间仍可改名；和任务、回执在同一事务中核对原绑定。
                     if not db.execute('SELECT 1 FROM runtime_project_aliases WHERE name=? AND directory=?',
