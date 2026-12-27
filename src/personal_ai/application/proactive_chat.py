@@ -329,6 +329,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 pending = any(item.get('kind') == '等待用户补充的任务引用' for item in work)
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
+                           '拆分多项工作时，每个新任务只能看到本项原文和共同前后缀。逐项检查：若本项目标或必要材料仅在另一项中出现，'
+                           '且不是依赖前项文字成果，缺信息的项必须标为 ambiguous，按协议填写必填字段，等待澄清。'
+                           '不要把另一项的内容放入 context_quotes 或发送不完整的委托。'
                            '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；引用或派生时用 source_file 指定输入文件。新建和续办（含 task_append）本次明确要求输出文件时设置 requires_file=true；引用文件后只写文字时省略 requires_file。'
                            '本轮目的是让已有任务改变交付内容或继续产出时，单项直接调用 delegate_work(action=resume)，'
                            '无论在做还是已完成。只说主题、没给编号也一样：target 逐字摘录本轮主题，不能从历史补编号，系统负责澄清。'
@@ -465,7 +468,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 raise StateConflict('本轮消息已变化，未派发。')
             try:
                 operations = ProjectWork.operations(dispatch['prompt'], route)
-                for operation in operations:
+                for position, operation in enumerate(operations, 1):
                     # 当前操作原文会直接交给 Worker，不把重复摘录当作历史来源；兄弟片段不可用。
                     current_input = ProjectWork.operation_input(operation)
                     quotes = [q for q in operation.pop('context_quotes', ()) if q not in current_input]
@@ -476,6 +479,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                    if row['source'] in ('reply', 'user') and not dependencies.get(row['id'])
                                    and (not operation.get('fresh_context') or row['role'] == 'user')]
                         if any(not any(q in text for text in visible) for q in quotes):
+                            if len(operations) > 1:
+                                raise StateConflict(f'第 {position} 项引用的内容无法核对。请在这一项写明所需内容，'
+                                                    '或把适用于所有任务的共同要求写在整段开头或结尾。')
                             raise StateConflict('无法从可见对话核对引用，请补充所需原文。')
             except StateConflict as error:
                 # 提案未完整覆盖用户原文，尚未提交任何操作。作为明确结果持久化，避免客户端误重发。

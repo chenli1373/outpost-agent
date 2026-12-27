@@ -46,6 +46,14 @@ class ProjectWork:
                 operation['shared_prefix'] = prefix
             if suffix:
                 operation['shared_suffix'] = suffix
+            # 校验用的资源名不是补充材料。不能把其他分项的路径或模型补写的名称交给执行者。
+            resources = operation.pop('resource_quotes', ())
+            if item.kind == 'new_task' and resources:
+                visible = (prefix, fragment, suffix)
+                if any(not any(resource in part for part in visible) for resource in resources):
+                    operation = dict(kind='ambiguous', action='ambiguous', fragment=fragment,
+                                     dependency_error=f'第 {len(result) + 1} 项缺少可独立核对的目标，尚未执行。'
+                                                      '请单独提交这一项并写明资源名称或完整路径。')
             result.append(operation)
         if suffix:
             if not rest.startswith(suffix):

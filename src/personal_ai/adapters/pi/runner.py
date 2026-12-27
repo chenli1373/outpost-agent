@@ -79,6 +79,7 @@ class InboxSelection(BaseModel):
 
 
 class WorkOperation(BaseModel):
+    resource_quotes: list[Annotated[str, Field(min_length=1, max_length=4096, pattern=r'\S')]] | None = Field(default=None, max_length=12)
     depends_on: list[Annotated[int, Field(strict=True, ge=1, le=12)]] | None = Field(default=None, min_length=1, max_length=11)
     model_config = ConfigDict(extra='forbid')
     kind: Literal['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous']
