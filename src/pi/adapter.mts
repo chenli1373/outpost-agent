@@ -143,7 +143,10 @@ try {
           process.exitCode = 1;
         } else {
           const text = await client.getLastAssistantText();
-          if (!text?.trim()) {
+          // 正常结束的输入预测允许没有建议；沿用预测接口的无建议标记，普通任务仍要求正文。
+          if (predictionMode && !text?.trim()) {
+            console.log(JSON.stringify({ text: '无法预测', ...usage.result() }));
+          } else if (!text?.trim()) {
             console.log(JSON.stringify({ error: 'worker_incomplete', ...usage.result() }));
             process.exitCode = 1;
           } else {
