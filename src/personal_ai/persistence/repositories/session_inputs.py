@@ -72,6 +72,18 @@ class SessionInputs:
                     invalid.append((row['id'],))
             db.executemany("UPDATE runtime_input_queue SET status='draft' WHERE id=? AND status='queued'", invalid)
 
+            # 旧队列可以按接收顺序给末尾未编号的输入分配版本，但不能把早于已编号
+            # 输入的空版本补成更大版本。顺序冲突时保留本任务的草稿，不重排或重放。
+            db.execute("""WITH ordered AS (
+                    SELECT q.task_id,q.task_revision AS revision,t.input_revision AS current_revision,
+                        lag(q.task_revision,1,0) OVER (PARTITION BY q.task_id ORDER BY q.id) AS previous
+                    FROM runtime_input_queue q JOIN runtime_tasks t ON t.id=q.task_id WHERE q.status='queued'
+                ) UPDATE runtime_input_queue SET status='draft'
+                WHERE status='queued' AND source='local' AND task_id IN (
+                    SELECT task_id FROM ordered WHERE revision IS NOT NULL AND
+                        (typeof(revision)!='integer' OR revision<=coalesce(current_revision,0)
+                         OR previous IS NULL OR revision<=previous)
+                )""")
             for number, task in db.execute("""SELECT id,task_id FROM runtime_input_queue
                     WHERE status='queued' AND task_revision IS NULL ORDER BY id""").fetchall():
                 db.execute('UPDATE runtime_input_queue SET task_revision=? WHERE id=?',

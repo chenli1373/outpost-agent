@@ -225,7 +225,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 shared=shared_tasks if shared_binding is not None else None)
         if focused is not None:
             history, work = focused
-            control += '任务引用只表示历史绑定，不证明当前状态。查询进度、结果、失败原因必须调用 manage_work。'
+            control += ('任务引用只表示历史绑定，不证明当前状态，也不代表用户要查询。按本轮最终目的选择操作：'
+                        '只查看进度、已有结果或失败原因用 manage_work。inspect 会结束本轮，不能用作执行前的检查。'
+                        '明确要求原任务继续产出或改变交付内容，单项直接用 delegate_work(action=resume)，'
+                        '无需先查状态或读取旧结果，原工作会话负责接续。仅解除暂停用 manage_work(operation=resume)。')
         elif history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
