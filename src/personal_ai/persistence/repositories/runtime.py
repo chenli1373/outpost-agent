@@ -1288,6 +1288,16 @@ class RuntimeStore:
                                     'unattended_permission_blocked', 'tool_budget_exhausted', 'tool_proposal_limit',
                                     'web_approval_not_granted',
                                 }))
+                    if task['status'] == 'blocked' and reason == 'permission_not_authorized':
+                        # 拒绝只结束当次授权请求。仅允许用户另发的无工具续办，不能用旧拒绝代替新决定。
+                        decision = db.execute('''SELECT c.resolution FROM runtime_tool_calls c
+                            WHERE c.task_id=? AND c.session_id=(SELECT id FROM runtime_sessions
+                                WHERE task_id=? AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1)
+                              AND c.status='denied' AND c.reason='permission_not_authorized'
+                            ORDER BY c.id DESC LIMIT 1''', (task_id, task_id)).fetchone()
+                        if not decision or decision['resolution'] != 'rejected':
+                            raise StateConflict('请先核对本次工具授权请求。拒绝后可仅用已有资料继续。')
+                        eligible = True
                     if not eligible:
                         raise StateConflict('当前任务无法直接用已有资料接续。请检查任务状态；需要重跑时可输入「继续」查看确认选项。')
                     if (db.execute("SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND status IN ('unknown','dispatched')",

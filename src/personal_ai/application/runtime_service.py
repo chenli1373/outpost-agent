@@ -651,8 +651,9 @@ class RuntimeService:
             if references or include_git or start_paused or project_rules_choice or directory_trust or scheduled_due or harness_replay:
                 raise StateConflict('使用已有资料的续接只使用当前会话记录。')
             self._require_discovery_authorization(task_id)
+            assignment = ProjectWork.assignment_prompt(prompt, batch_item) if batch_item else prompt
             session_id = self.runtime.append_followup(
-                task_id, prompt + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
+                task_id, assignment + '\n\n本轮只根据本会话已有消息和已返回的工具结果回答。缺少的资料请明确指出。',
                 input_text=prompt, images=images, max_turns=self.max_turns, existing_material_only=True,
                 record_input=record_input, work_progress_revision=work_progress_revision, validate_target=validate_target)
             if session_id is None:

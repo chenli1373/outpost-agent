@@ -4095,13 +4095,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             logger.warning('任务 #%s 未切换生成，保留排队输入', task_id)
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id'], **input_ref}
-                answering = (selected['status'] == 'blocked'
-                             and runtime_service.runtime.attempts(task_id)[-1]['reason'] == 'user_input_required')
-                if selected['status'] not in {'completed', 'context_limit'} and not answering:
+                blocked_reason = (runtime_service.runtime.attempts(task_id)[-1]['reason']
+                                  if selected['status'] == 'blocked' else None)
+                text_only = (blocked_reason == 'permission_not_authorized' and route.get('requires_file') is False
+                             and not route.get('fresh_context'))
+                if selected['status'] not in {'completed', 'context_limit'} and blocked_reason != 'user_input_required' and not text_only:
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
-                    task_id, prompt, batch_item=batch_item, directory_trust=trust, project_rules_choice='keep',
+                    task_id, prompt, batch_item=batch_item, existing_material_only=text_only,
+                    directory_trust=None if text_only else trust, project_rules_choice=None if text_only else 'keep',
                     requires_file=route.get('requires_file'),
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,
