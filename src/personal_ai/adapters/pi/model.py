@@ -386,6 +386,8 @@ class PiModelAdapter:
                 {'read', 'skill.load'} if self._permission.project_read_only else {'read', 'write', 'edit', 'skill.load'}))
             if self._permission.project_grant and 'bash' in active_tools and 'bash' not in granted_tools:
                 granted_tools += ('bash',)
+        if granted_tools and 'bash' in granted_tools and self._policy.project_command_unavailable:
+            granted_tools = tuple(name for name in granted_tools if name != 'bash')
         if self._session is not None and (active_tools, granted_tools) != (self._active_tools, self._granted_tools):
             await self.close()
         self._active_tools = active_tools
@@ -629,6 +631,8 @@ class PiModelAdapter:
             names.extend(name for name in self._granted_tools if name not in names and name in {'read', 'edit', 'write', 'bash'})
         if self.work_routing:
             names.extend(name for name in self.proposals if name not in names)
+        if 'bash' in names and self._policy is not None and self._policy.project_command_unavailable:
+            names.remove('bash')
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。'
         if (self.work_assignment and not permission.unattended and permission.effective_state == 'declared'
@@ -668,8 +672,9 @@ class PiModelAdapter:
                          '没有工具截断标记时勿猜测字节上限导致截断。未检索到只说明本轮未查到，不可断言不存在。网页标记截断本身不构成继续读取的理由。遇到失败且已有证据足够时，'
                          '直接用已有资料回答，并明确未核实的细节。')
         if ('bash' in names and self._policy is not None and self._policy.docker_sandbox is not None
-                and not permission.skill_scripts and not permission.project_grant):
-            guidance += (' 获准的 pwd 和 printf 在断网任务沙箱的 /work 中执行，无法据此定位宿主项目目录。'
+                and self._policy.allowed_commands and not permission.skill_scripts and not permission.project_grant):
+            commands = '、'.join(sorted(self._policy.allowed_commands))
+            guidance += (f' 获准的 {commands} 在断网任务沙箱的 /work 中执行，无法据此定位宿主项目目录。'
                          '沙箱按需启动，无需发送探测命令。')
         if permission.project_grant and 'bash' in names:
             guidance += (' 用户要求检查项目代码时，可用 bash 运行 node --check src/main.js 或 '
@@ -1300,6 +1305,10 @@ class PiModelAdapter:
         if not permission.allowed:
             if (not self._permission.unattended and self._permission.effective_state == 'declared'
                     and name in {'read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'}):
+                if (name == 'bash' and permission.reason == 'permission_not_authorized'
+                        and self._policy.project_command_unavailable):
+                    self._tool_stop_reason = 'command_not_authorized'
+                    return self._deny(call, self._tool_stop_reason)
                 if (self.review_local and self._permission.project_grant and name == 'bash'
                         and permission.reason == 'permission_not_authorized'):
                     self._unsupported_project_command = True

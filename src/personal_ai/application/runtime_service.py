@@ -47,6 +47,7 @@ from ..runtime.script_environment import RuntimeScriptEnvironments
 from ..runtime.skill_invocation import invocation_path
 from ..skills.package import MAX_FILE_BYTES
 from ..policy.approvals import validate_resolution
+from ..policy.tool_review import PROJECT_COMMAND_RESTRICTION
 from ..policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, PermissionBroker, protected_project_path
 from .project_git import project_git_evidence
 from .project_followup import ProjectFollowup
@@ -1996,6 +1997,8 @@ class RuntimeService:
                                  write_roots=write_roots, renew=renew, skill_scripts=skill_scripts):
             return False
         if bound := self.runtime.project_directory(task_id):
+            if 'shell.command' in proposed.capabilities and not proposed.skill_scripts:
+                raise ValueError(PROJECT_COMMAND_RESTRICTION)
             if 'document.read' in capabilities and not (proposed.read_files or proposed.read_roots):
                 raise ValueError('项目读取授权须指定文件或引用的子目录')
             state = Path(self.runtime.store.path).resolve().parent

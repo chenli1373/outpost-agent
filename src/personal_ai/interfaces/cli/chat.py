@@ -28,7 +28,7 @@ from ...capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ...capabilities.registry import PI_TOOL_BINDINGS
 from ...domain.questions import model_question
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
-from ...policy.tool_review import RUNTIME_SHELL_COMMANDS
+from ...policy.tool_review import PROJECT_COMMAND_RESTRICTION, RUNTIME_SHELL_COMMANDS
 from . import http_error_detail
 from ...domain.client_controls import RSI_CHANGE, RSI_READ
 from ...rsi.queries import approval_query, change_request, long_term_feedback, timing_query
@@ -1349,7 +1349,9 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
         if binding is None or (not script_request and bool(raw_path.strip()) != (tool not in {'bash', 'web_fetch', 'web_search'})):
             print(_COMMANDS['/authorize'])
             return
-        if not office and call_api(path)['permission']['state'] != 'declared':
+        task_status = call_api(path)
+        project = bool(task_status.get('project_directory'))
+        if not office and task_status['permission']['state'] != 'declared':
             print('当前任务已处理首次授权。用 /permissions 查看授权状态。')
             return
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).replace(microsecond=0)
@@ -1364,13 +1366,18 @@ def _runtime_chat_impl(call_api, task_id=None, *, project_key=None, model_alias=
                 print('请逐项指定最多 32 个文件，含空格的路径用引号包住。')
                 return
             body.update(office=True, skill_scripts=True)
-            scope = '固定办公 Skill 的断网脚本及基础命令。产物另存，脚本输出和授权文件内容可能进入当前模型上下文。'
+            scope = '固定办公 Skill 的断网脚本' + ('。' if project else '及基础命令。')
+            scope += '产物另存，脚本输出和授权文件内容可能进入当前模型上下文。'
             if files:
                 body['capabilities'].append('document.read')
                 body['read_files'] = list(dict.fromkeys(map(str, files)))
                 scope += '\n只读材料\n' + '\n'.join(body['read_files'])
         elif tool == 'bash':
-            scope = '工作区内通过策略审查的命令（' + '、'.join(sorted(RUNTIME_SHELL_COMMANDS)) + '）'
+            if project and not script_request:
+                print(PROJECT_COMMAND_RESTRICTION)
+                return
+            scope = '项目任务不开放通用命令' if project else (
+                '工作区内通过策略审查的命令（' + '、'.join(sorted(RUNTIME_SHELL_COMMANDS)) + '）')
             if script_request:
                 body['skill_scripts'] = True
                 scope += '；当前固定 Skill 的隔离脚本，只使用获准材料和独立临时输出目录，不开放宿主网络或原件写入'

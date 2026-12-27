@@ -16,6 +16,7 @@ from .permissions import ToolDecision
 
 
 RUNTIME_SHELL_COMMANDS = frozenset({'pwd', 'printf'})
+PROJECT_COMMAND_RESTRICTION = '项目任务不支持通用命令授权；固定脚本和项目检查需要单独核对范围。'
 
 
 def _planned_diff(before, after, *, fromfile='before'):
@@ -200,6 +201,12 @@ class PolicyReview:
                  or self._under(path, self.outside_workspace_read_exclusions))):
             return ToolDecision(False, 'protected_read_path')
         return ToolDecision(True)
+
+    @property
+    def project_command_unavailable(self):
+        # 普通项目任务不开放通用命令；固定脚本和项目检查由各自的授权链审查。
+        return (self.project_delivery_root is not None and not self.allowed_commands
+                and not self.project_checks and self.skill_root is None)
 
     @property
     def office_skill(self):
