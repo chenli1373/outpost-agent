@@ -2,13 +2,13 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
-import fcntl
 import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from uuid import uuid4
 
+from ..file_lock import acquire_lock
 from ..persistence.database import StateConflict
 from .github import NAME, repository_name
 from .loader import SkillFormatError
@@ -55,7 +55,7 @@ class InstallDirectory:
         if lock.is_symlink():
             raise StateConflict('Skill 安装锁不可为符号链接')
         with lock.open('a') as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            acquire_lock(stream)
             yield
 
     def _repo(self, source):

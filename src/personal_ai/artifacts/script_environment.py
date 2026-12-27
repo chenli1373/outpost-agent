@@ -1,7 +1,6 @@
 """保存脚本实际可见的运行时副本；不授予挂载或执行权限。"""
 
 from dataclasses import dataclass
-import fcntl
 from hashlib import sha256
 import json
 import os
@@ -9,6 +8,8 @@ from pathlib import Path
 import shutil
 import stat
 from tempfile import TemporaryDirectory
+
+from ..file_lock import acquire_lock
 
 
 class ScriptEnvironmentError(ValueError):
@@ -152,12 +153,12 @@ class ScriptEnvironmentCache:
         try:
             with (self.root / '.capture.lock').open('a') as lock:
                 if cancelled is None:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    acquire_lock(lock)
                 else:
                     while True:
                         _check_cancelled(cancelled)
                         try:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            acquire_lock(lock, blocking=False)
                             break
                         except BlockingIOError:
                             cancelled.wait(0.05)

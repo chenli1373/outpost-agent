@@ -7,9 +7,7 @@ import re
 import select
 import subprocess
 import sys
-import termios
 import tempfile
-import tty
 from contextlib import contextmanager
 from datetime import datetime
 from itertools import islice, zip_longest
@@ -532,7 +530,7 @@ class Composer:
 
     @property
     def available(self):
-        return sys.stdin.isatty() and sys.stdout.isatty()
+        return os.name == 'posix' and sys.stdin.isatty() and sys.stdout.isatty()
 
     @property
     def text(self):
@@ -673,6 +671,8 @@ class Composer:
             yield
             return
         fd = sys.stdin.fileno()
+        import termios
+        import tty
         saved = termios.tcgetattr(fd)
         enhanced = self.status is not None and os.environ.get('TERM') != 'dumb'
         tty.setcbreak(fd, termios.TCSANOW)

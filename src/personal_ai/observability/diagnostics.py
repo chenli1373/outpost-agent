@@ -2,7 +2,6 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import shutil
 import sqlite3
 import stat
 
+from ..file_lock import acquire_lock
 from ..adapters.pi.runner import PI_AUTH_ERROR, PI_SETTINGS_ERROR, PI_THINKING_CHANGED, ROOT
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ..persistence.database import StateConflict
@@ -253,7 +253,7 @@ def backup(state, destination):
     regular(lock)
     with lock.open('rb') as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_lock(stream, blocking=False)
         except BlockingIOError as error:
             raise StateConflict('Stop the service before making an offline backup') from error
         with _backup_attempt(state, destination):
@@ -278,7 +278,7 @@ def clear_runtime_history_index(state, *, observation_scope=None, project_digest
     regular(lock)
     with lock.open('rb') as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_lock(stream, blocking=False)
         except BlockingIOError as error:
             raise StateConflict('Stop the service before clearing the Runtime history index') from error
         runtime = RuntimeStore(Store(state / DATABASE))
@@ -687,7 +687,7 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storag
         regular(lock)
         with lock.open('rb') as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                acquire_lock(stream, shared=True, blocking=False)
                 checks['service_lock'] = 'free'
             except BlockingIOError:
                 checks['service_lock'] = 'held'

@@ -1,4 +1,5 @@
 from ...personalization.privacy import contains_credential
+from ...file_lock import acquire_lock
 from ...application.background import execute_ticket, extract_observation_skill, propose_persona_change, learn_from_ticket
 import asyncio
 from copy import copy
