@@ -1142,7 +1142,7 @@ class RuntimeStore:
                         AND instr(coalesce(input_text,content),?)>0""", (old, quote)).fetchone():
                     raise StateConflict('无法从目标任务的用户原文核对保留材料，请在本轮重新提供。')
         boundary = Message('system', '这是同一任务的重新计算。仅依据本轮要求、允许的材料和适用规则，'
-                           '缺少依据时请用户补充，不猜测旧结论。', 'worker_boundary')
+                           '不猜测旧结论。若缺少关键信息而无法交付，只用单独一行“请确认：问题？”向用户提问，等待答复。', 'worker_boundary')
         return old, through, task['model_selection'], [boundary]
 
     def _rotate_worker(self, db, task_id, session, rotation, now):

@@ -39,7 +39,7 @@ function requestRevision(text: string) {
 export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'compose_draft', label: '在会话中起草', exposure: 'model-only', defaultActive: true,
-    description: '仅首次起草新文稿时，提交完整正文作为回复。只在本会话保留版本，不写文件、不交办任务。已有稿件的版本操作不调用。普通问答、讨论写法或要求创建文件不调用。',
+    description: '仅首次起草新文稿时，提交完整正文作为回复。只在本会话保留版本，不写文件、不交办任务。为已有任务补充信息或继续撰写必须用 delegate_work(action=resume)，不在此起草。已有稿件的版本操作不调用。普通问答、讨论写法或要求创建文件不调用。',
     parameters: {type: 'object', properties: {text: {type: 'string', minLength: 1, maxLength: 100000}},
                  additionalProperties: false, required: ['text']},
     async execute(_id, {text}) {
