@@ -2824,7 +2824,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 route, eligible = control.refine_workspace(origin, request.prompt, route, tasks, visible)
                 tasks = [task for task in tasks if task['id'] in eligible]
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
-                                           suggestion=suggestion, route=route, current_directory=launch_directory, aliases=aliases)
+                                           suggestion=suggestion, route=route, current_directory=launch_directory, aliases=aliases,
+                                           shared_topics=topics)
             if proactive is not None:
                 if result['candidates']:
                     for task in result['candidates']:

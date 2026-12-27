@@ -1532,7 +1532,8 @@ class PiModelAdapter:
             self._tool_stop_reason = 'docker_sandbox_timeout'
             self._event('docker_sandbox_timeout', {'tool_call_id': call_id})
             return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
-        except (OSError, SandboxError) as error:
+        except (OSError, ValueError, SandboxError) as error:
+            # 参数校验失败也必须停在沙箱边界，不能冒泡成未分类 WorkerError。
             self._tool_stop_reason = 'docker_sandbox_failed'
             self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
             message = 'Docker 任务沙箱无法执行，请检查本机沙箱配置'
