@@ -154,8 +154,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         scope = route.scope
         # 编号来自本项原文，不让模型漏填或只返回首项时把查询扩大到整个工作区。
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
-        topics = route.topics if not numbers and intent in {'inspect', 'summarize'} else None
-        if numbers:
+        topics = route.topics if intent in {'inspect', 'summarize'} else None
+        if numbers and not topics:
             rows = [t for t in rows if str(t['id']) in numbers]
             if intent in {'inspect', 'summarize'}:
                 target = ''
@@ -207,9 +207,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             rows = [t for t in rows if datetime.fromisoformat(t['updated_at']).astimezone().date() == day]
         # Locate the referent before state filtering: never substitute another actionable task.
         if topics:
-            selected = set()
+            # 编号只能来自本项原文；从主题匹配文本中移除编号，避免按数字误查标题。
+            selected = {t['id'] for t in rows if str(t['id']) in numbers}
+            named_text = re.sub(r'(?:任务\s*)?[#＃][1-9][0-9]*', ' ', text).casefold()
             for topic in dict.fromkeys(t.strip().casefold() for t in topics):
-                matches = _topic_rows(rows, topic, text, shared_topics, query=True) if topic in text.casefold() else []
+                if re.fullmatch(r'(?:任务\s*)?[#＃][1-9][0-9]*', topic):
+                    continue
+                matches = _topic_rows(rows, topic, text, shared_topics, query=True) if topic in named_text else []
                 if not matches:
                     missing_topics += 1
                 selected.update(t['id'] for t in (matches if scope == 'all' else matches[:1]))
@@ -257,7 +261,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 retry_blocker = f'任务 #{selected} 仍受阻，未重试。' + (reason or '请查看原回执和待处理事项。')
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
-    rows = rows[:8]
+    mixed_limit = count > 8 and topics and numbers
+    if mixed_limit:
+        # 先为点名的编号预留展示位置，其余位置按最近更新选取。
+        keep = {t['id'] for t in sorted(rows, key=lambda t: str(t['id']) not in numbers)[:8]}
+        rows = [t for t in rows if t['id'] in keep]
+    else:
+        rows = rows[:8]
     # 先选择最近的候选，再在同一会话中按派发顺序展示，不改变控制和焦点语义。
     if route and numbers and intent in {'inspect', 'summarize'} and all(t.get('dispatch_sequence') for t in rows):
         rows.sort(key=lambda item: item['dispatch_sequence'])
@@ -340,8 +350,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         messages[intent] = retry_blocker
     elif intent == 'retry' and rows:
         messages[intent] = '将按原要求重新执行一次，保留上次记录和结果。'
+    if count > 8:
+        messages[intent] += ' 这里只列出 8 项，优先列出点名的编号。' if mixed_limit else ' 这里只列出最近 8 项。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
-                message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
+                message=messages[intent],
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'approve'))
 
 
