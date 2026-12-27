@@ -89,6 +89,15 @@ def workspace_rows(rows, workspace, runtime, current_directory, aliases):
     return [row for row in rows if directory and row.get('directory') == directory]
 
 
+def control_revision(action, row):
+    if action in DISPLAY_POLICIES:
+        return f"{row['updated_at']}:{row['work_display']}"
+    if action == 'deny_tool':
+        request = row.get('authorization_request')
+        return f"{row['updated_at']}:{row['session_id']}:{request['id']}" if request else None
+    return row['updated_at']
+
+
 def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
@@ -170,12 +179,12 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     if intent == 'deny_tool':
         rows = [t for t in rows if t.get('authorization_request')]
         for row in rows:
-            row['control_revision'] = f"{row['updated_at']}:{row['session_id']}:{row['authorization_request']['id']}"
+            row['control_revision'] = control_revision(intent, row)
     if intent in DISPLAY_POLICIES:
         rows = [t for t in rows if t['mode'] == 'interactive']
         for row in rows:
             # 展示偏好不改变执行时间，单用 updated_at 无法识别另一入口的展示变更。
-            row['control_revision'] = f"{row['updated_at']}:{row['work_display']}"
+            row['control_revision'] = control_revision(intent, row)
     if intent in ACTIONS and (states := ACTIONS[intent][1]):
         rows = [t for t in rows if t['status'] in states]
     with_results = sum(t["has_artifacts"] for t in rows)
@@ -270,7 +279,8 @@ class WorkConfirmation:
         """目录澄清仅收窄紧邻的同类预览，不拿模型从历史带出的编号授权。"""
         if (route.operation not in ACTIONS or not route.workspace or route.workspace.strip() not in text
                 or re.search(r'[#＃][0-9]', text) or route.scope not in (None, 'all')
-                or route.target.strip() in text):
+                or (route.target.strip() and route.target.strip() != route.workspace.strip()
+                    and route.target.strip() in text)):
             return route, visible
         with self.ledger.store.session() as db:
             previous = db.execute("""SELECT id,source FROM main_conversation_messages
@@ -287,7 +297,8 @@ class WorkConfirmation:
         # 当前可见性、原候选版本、用户明示的目录必须同时成立。保留目录内全部
         # 候选，仍由常规预览生成新回执，绝不在澄清时消费或执行旧操作。
         eligible = {row['id'] for row in rows if row['id'] in visible
-                    and proposal['tasks'].get(str(row['id'])) == row['updated_at']}
+                    and str(row['id']) in proposal['tasks']
+                    and proposal['tasks'][str(row['id'])] == control_revision(route.operation, row)}
         return route.model_copy(update={'target': ''}), eligible
 
     def claim(self, action, task, message_id, *, prompt=None, revision=None):

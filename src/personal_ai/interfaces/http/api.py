@@ -2777,7 +2777,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
             return work_sessions(db, owner=owner), order, aliases
 
-        def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None):
+        def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None, refinement=None):
             if snapshot is None:
                 with runtime_service.runtime.store.session() as db:
                     snapshot = progress_snapshot(db)
@@ -2804,6 +2804,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 task['needs_decision'] = decisions.get(task['id'], [])
                 if suggestion == 'deny_tool' and (item := initial.get(task['id'])):
                     task['authorization_request'] = {'tool': item['tool'], 'id': item['tool_record_id']}
+            if refinement:
+                # 首次授权的版本包含具体工具请求，需在合并待办后才能与上次预览比较。
+                control, origin = refinement
+                route, eligible = control.refine_workspace(origin, request.prompt, route, tasks, visible)
+                tasks = [task for task in tasks if task['id'] in eligible]
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
                                            suggestion=suggestion, route=route, current_directory=launch_directory, aliases=aliases)
             if proactive is not None:
@@ -6641,13 +6646,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('控制要求过长，请缩短后单独提交。')
                     if wechat_generation is not None:
                         validate_share()
-                    visible = visible_at_input
+                    refinement = None
                     if fragment == request.prompt and route.operation in WORK_PROGRESS_ACTIONS:
                         channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
-                        route, visible = WorkConfirmation(store, channel, bound_owner).refine_workspace(
-                            origin, fragment, route, snapshot[0], visible)
+                        refinement = WorkConfirmation(store, channel, bound_owner), origin
                     plan = work_progress_plan(WorkProgressDialogue(prompt=fragment), route.operation,
-                                              visible, route, snapshot=snapshot)
+                                              visible_at_input, route, snapshot=snapshot, refinement=refinement)
                     live = {row['id']: row for row in work_sessions()}
                     for candidate in plan['candidates']:
                         number = candidate['id']
