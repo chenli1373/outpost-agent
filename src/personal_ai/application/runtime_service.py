@@ -773,7 +773,7 @@ class RuntimeService:
             if task_id in self._jobs or self.is_compacting(task_id):
                 continue
             if item['task_status'] != 'completed' or item['session_archived']:
-                inputs.hold(task_id)
+                inputs.hold(task_id, expected_head=item['id'])
                 continue
 
             def accept(db, task, session, message):
@@ -787,7 +787,7 @@ class RuntimeService:
             except (StateConflict, KeyError, ValueError):
                 handle = None
             if handle is None:
-                inputs.hold(task_id)
+                inputs.hold(task_id, expected_head=item['id'])
 
     async def dispatch_project_schedules(self, now, *, validate_model, grace_seconds=60):
         await ProjectFollowup(self).dispatch(now, validate_model=validate_model, grace_seconds=grace_seconds)

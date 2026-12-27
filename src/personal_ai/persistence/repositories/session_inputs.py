@@ -220,8 +220,15 @@ class SessionInputs:
                 AND NOT EXISTS (SELECT 1 FROM runtime_input_queue p WHERE p.task_id=q.task_id
                     AND p.status='queued' AND p.id<q.id) ORDER BY q.id""").fetchall()
 
-    def hold(self, task_id, *, db=None):
+    def hold(self, task_id, *, db=None, expected_head=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
+            if expected_head is not None:
+                # 调度等待期间队首可能已撤回或被另一轮接收。旧失败不能搁置新队首。
+                if not db.in_transaction:
+                    db.execute('BEGIN IMMEDIATE')
+                head = self.first(db, task_id)
+                if not head or head['id'] != expected_head:
+                    return
             changed = db.execute("""UPDATE runtime_input_queue SET status='draft'
                 WHERE task_id=? AND status='queued' AND source='local'""", (task_id,)).rowcount
             if changed:
