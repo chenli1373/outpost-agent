@@ -68,7 +68,7 @@ def _topic_candidates(text, rows, runtime):
     return matches or rows
 
 
-def _workspace_rows(rows, workspace, runtime, current_directory, aliases):
+def workspace_rows(rows, workspace, runtime, current_directory, aliases):
     # 只比较已登记的绑定，不探测模型提供的目录。绝对路径和短名的优先级与
     # ProjectWork.resolve 一致，别名未命中可见工作时不能退回另一个目录的同名末段。
     path = Path(workspace)
@@ -85,7 +85,7 @@ def _workspace_rows(rows, workspace, runtime, current_directory, aliases):
         if directory is None:
             if len(path.parts) != 1 or name != path.name or name == '..':
                 return []
-            return [row for row in rows if row.get('project_label') == name]
+            return [row for row in rows if (row.get('project_label') or Path(row.get('directory') or '').name) == name]
     return [row for row in rows if directory and row.get('directory') == directory]
 
 
@@ -99,7 +99,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         if workspace not in text:
             rows = []
         else:
-            rows = _workspace_rows(rows, workspace, runtime, current_directory, aliases)
+            rows = workspace_rows(rows, workspace, runtime, current_directory, aliases)
     for row in rows:
         row.pop('directory', None)
     if route:

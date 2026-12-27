@@ -6,7 +6,7 @@ const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'cli
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
 
 const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
-  description: '仅查询或控制指定工作区时填写。逐字摘录工作区简称、绝对路径或“当前目录”，不得把目录当成任务名。' };
+  description: '查询、控制、续办、引用或派生已有任务时，用户限定了来源目录就必须填写，即使同时给了任务编号。逐字摘录目录简称、绝对路径或“当前目录”，不含“目录下”等连接词；不用于指定新任务的目录。' };
 
 const workFields = {
   replace_current: { type: 'boolean', description: '仅 resume 或 task_append。用户明确改掉当前正在做的要求、不要原版本时填 true；要求等原结果再继续、追加另一份内容、意思不明确时填 false。不得与 fresh_context 同用。' },
@@ -58,6 +58,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
         ...workFields,
+        workspace: workspaceSelector,
         shared_prefix: { type: 'string', maxLength: 4096, description: '仅 batch：原文开头的共同引导语（包括冒号前的交办说明）和明确适用于所有独立项的共同约束，逐字引用。没有则省略。' },
         shared_suffix: { type: 'string', maxLength: 4096, description: '仅 batch：原文末尾明确适用于所有独立项的共同约束，逐字引用。不要漏掉或只给最后一项。没有则省略。' },
         operations: {

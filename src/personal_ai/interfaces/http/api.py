@@ -88,7 +88,7 @@ from ...application.work_dreams import consolidate
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, work_failure_message, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import model_question
@@ -3928,7 +3928,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 return runtime_service.project_rule_preview(Path(bound), task_id=task_id)
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
-        async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary,
+        async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
                                     wechat_generation=None, choice=None, selected=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
@@ -3937,7 +3937,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             action, target = route['action'], route.get('target', '').strip()
             batch_item = route if 'kind' in route else None
             source = None
+            workspace = (route.get('workspace') or '').strip()
             if action in {'resume', 'reference', 'fork'}:
+                # 先在接收时可见的工作中求交集；编号不能覆盖目录限制，目录也不代替任务引用。
+                if workspace:
+                    if workspace not in prompt:
+                        raise StateConflict('无法从本项原文核对来源目录，未执行。')
+                    original_tasks = workspace_rows(original_tasks, workspace, runtime_service.runtime,
+                                                    launch_directory, aliases)
+                    if not original_tasks or (selected is not None and selected not in original_tasks):
+                        raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                 if selected is None:
                     selected = project.continuation(route['fragment'], target, original_tasks)
                 live = {row['id']: row for row in proactive.direct_work_candidates(receipt)}
@@ -3964,6 +3973,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     selected = current
                 if selected is None:
                     options = project.choice_candidates(route['fragment'], target, candidates)
+                    if not options and workspace:
+                        raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                     if not options:
                         raise StateConflict('没有可核对的来源，请检查原任务编号和名称。未执行。')
                     lines = [f"#{row['id']} · {row['title'].splitlines()[0][:60]} · {Path(row['directory']).name}"
@@ -3985,6 +3996,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
             def validate_target(db):
                 # 可能经过了上下文压缩或等待排队；提交事务中再次检查原任务与共享范围。
+                if workspace:
+                    current_aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
+                    if not workspace_rows([selected], workspace, runtime_service.runtime, launch_directory, current_aliases):
+                        raise StateConflict('来源目录绑定已变化，请重新核对。未执行。')
                 if selected not in proactive.direct_work_candidates(receipt, connection=db):
                     raise StateConflict('目标任务已变化，请重新核对。')
                 if wechat_generation is not None and selected['id'] not in clawbot.connector.shared_task_ids(db, wechat_generation):
@@ -6520,7 +6535,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proposal, selected, boundary = pending.resolve(number)
                     result = await start_direct_work(ProjectWork.operation_input(proposal), proposal,
                         receipt=receipt, entry='wechat' if wechat_generation is not None else request.entry,
-                        request_id=operation, original_tasks=[selected], artifact_boundary=boundary,
+                        request_id=operation, original_tasks=[selected], artifact_boundary=boundary, aliases=snapshot[2],
                         wechat_generation=wechat_generation, choice=pending, selected=selected)
                     text = result.get('message') or f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。'
                 except (StateConflict, HTTPException) as error:
@@ -6689,7 +6704,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             else:
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
-                                    original_tasks=original_tasks, artifact_boundary=artifact_boundary,
+                                    original_tasks=original_tasks, artifact_boundary=artifact_boundary, aliases=snapshot[2],
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     wechat_generation=wechat_generation)
                         except (StateConflict, HTTPException) as error:
