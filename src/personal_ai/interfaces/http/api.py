@@ -248,6 +248,8 @@ class WeChatMemorySharing(BaseModel):
 
 
 class MainConversationMemorySharing(BaseModel):
+    selected_only: bool = Field(default=False, strict=True)
+    companion_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(default_factory=list, max_length=100)
     enabled: bool = Field(strict=True)
     expected_identity: str | None = None
 
@@ -5952,7 +5954,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return memory_maintenance.inspect(memory)
 
     @app.get('/main-conversation/memories/profile')
-    async def current_memory_profile(view: Literal['local', 'model', 'wechat'] = 'local'):
+    async def current_memory_profile(view: Literal['local', 'model', 'wechat', 'companion'] = 'local'):
         from ...personalization.profile import profile_items
 
         if view == 'wechat':
@@ -5964,13 +5966,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'items': profile_items(rows), 'sharing': policy['mode'] != 'off', 'model': policy['model']}
         selection = daily_model_choice() if model_catalog is not None else native_selection()
         identity = main_conversation_memory_identity(selection)
+        if view == 'companion':
+            shared = {row['id'] for row in memory.companion_context(identity)}
+            return {'items': [dict(id=r['id'], text=r['value'], shared=r['id'] in shared)
+                              for r in memory.chat_preferences()], 'memory_identity': identity}
         if view == 'model':
             rows = memory.main_context(identity)
+            if rows and 'kind' not in rows[0]:
+                return {'items': [dict(id=r['id'], text=r['value'], group='已选聊天偏好', scope='global',
+                                       subject=None, source='用户选择', default_id=None, expires_at=None) for r in rows],
+                        'sharing': True, 'model': selected_model_id(selection)}
         else:
             rows = memory.active_for('global')
             rows.extend(row for row in memory.active_for('channel:wechat') if row['scope'] == 'channel:wechat')
         return {**({'last_check': memory_maintenance.receipt(memory)} if view == 'local' else {}),
-                'items': profile_items(rows), 'sharing': memory.sharing('main-conversation', identity),
+                'items': profile_items(rows), 'sharing': memory.chat_policy(identity)['enabled'],
                 'model': selected_model_id(selection)}
 
     @app.get('/main-conversation/memories/wechat')
@@ -6014,11 +6024,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('聊天模型已变化，请重新确认共享范围。')
         if policy.enabled and runner is None:
             raise StateConflict('尚未配置聊天模型')
-        memory.set_sharing('main-conversation', memory_identity, policy.enabled)
+        if policy.companion_ids and not policy.expected_identity:
+            raise StateConflict('请先核对接收共享偏好的模型。')
+        memory.set_sharing('main-conversation', memory_identity, policy.enabled,
+                           companion_ids=policy.companion_ids, selected_only=policy.selected_only)
         # 共享变更使在途旧生成失效，即使立即重新开启也不复用旧响应。
         proactive.invalidate_generation()
         cancel_proactive_chat()
-        return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity}
+        return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity,
+                'selected_only': policy.selected_only, 'companion_ids': policy.companion_ids}
 
     @app.get('/main-conversation')
     async def main_conversation_history(limit: int | None = Query(default=None, ge=1, le=100),
@@ -6037,7 +6051,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'messages': rows, 'history_has_more': has_more, 'status': proactive.get(),
                 'session_title': proactive.current_session_title() if session_id is None else None,
                 'session_model': selection,
-                'memory_sharing': {'enabled': memory.sharing('main-conversation', memory_identity),
+                'memory_sharing': {**memory.chat_policy(memory_identity),
                                    'model': identity, 'memory_identity': memory_identity}}
 
     async def switch_main_conversation(action, session_id=None):

@@ -135,7 +135,10 @@ def main(argv=None):
     share_memory = sub.add_parser('share-memory')
     share_memory.add_argument('setting', choices=('on', 'off'))
     daily_memory = sub.add_parser('main-conversation-memory', help='授权当前聊天模型使用全局个人记忆，默认关闭')
-    daily_memory.add_argument('setting', choices=('on', 'off'))
+    daily_memory.add_argument('setting', choices=('on', 'off', 'preferences', 'selected'),
+                              help='preferences 查看可共享偏好和模型标识；selected 两个角色仅共享所选版本；on 授权总会话使用全部全局个人记忆；off 全部撤回')
+    daily_memory.add_argument('--companion-id', type=int, action='append', help='主动聊天允许的偏好版本编号，可重复指定')
+    daily_memory.add_argument('--expected-identity', help='已核对的聊天模型标识，向主动聊天共享时必填')
     sub.add_parser('wiki').add_argument('query', nargs='?', default='')
     evaluate = sub.add_parser('evaluate')
     evaluate.add_argument('--cases', required=True, type=Path)
@@ -1224,8 +1227,17 @@ def main(argv=None):
         case 'rollback-skill':
             method, path = 'POST', f'/skills/{parse.quote(args.version, safe="")}/rollback'
         case 'main-conversation-memory':
-            method, path = 'PUT', '/main-conversation/memories/sharing'
-            body = {'enabled': args.setting == 'on'}
+            if args.setting == 'selected' and not args.companion_id:
+                parser.error('selected 需要指定 --companion-id。')
+            if args.companion_id and (args.setting not in ('on', 'selected') or not args.expected_identity):
+                parser.error('请先用 preferences 核对模型和偏好，再用 --expected-identity 指定接收模型。')
+            if args.setting == 'preferences':
+                path = '/main-conversation/memories/profile?view=companion'
+            else:
+                method, path = 'PUT', '/main-conversation/memories/sharing'
+                body = {'enabled': args.setting != 'off', 'selected_only': args.setting == 'selected',
+                        'expected_identity': args.expected_identity,
+                        'companion_ids': args.companion_id or []}
         case 'share-memory':
             method, path = 'PUT', '/memories/sharing'
             body = {'enabled': args.setting == 'on'}

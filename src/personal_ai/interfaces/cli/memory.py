@@ -920,13 +920,32 @@ def manage_personal_memory(action, call, choose, display, project_key=None, *, a
         body = {'enabled': operation == 'enable'}
         if body['enabled']:
             policy = call('/main-conversation?limit=1')['memory_sharing']
-            if policy['enabled']:
-                display('当前聊天模型已可使用个人记忆。')
+            profile = call('/main-conversation/memories/profile?view=companion')
+            if profile['memory_identity'] != policy['memory_identity']:
+                display('聊天模型已变化，请重新核对。')
                 return True
-            if choose(f"允许 {policy['model']} 在日常和主动聊天时读取个人记忆吗？".translate(TERMINAL_CONTROLS),
-                      ['允许共享已确认和今后新增的全局偏好与反馈', '暂不共享'], selected=1) != 0:
-                display('未开启共享。')
+            items = profile['items']
+            mode = choose(f"允许 {policy['model']} 使用哪些个人记忆？".translate(TERMINAL_CONTROLS),
+                          ['总会话和主动聊天都只用所选版本', '总会话使用当前和今后全局偏好与反馈，主动聊天仅用所选版本',
+                           '取消本次修改'], selected=2)
+            if mode not in (0, 1):
+                display('共享设置没有变化。')
                 return True
+            body['selected_only'] = mode == 0
+            selected = {item['id'] for item in items if item['shared']}
+            while items:
+                labels = [('✓ ' if item['id'] in selected else '  ') + item['text'] for item in items]
+                index = choose('主动聊天只共享勾选的当前版本。选择条目切换，全部取消可撤回。',
+                               ['确认保存', '取消本次修改', *labels], selected=1)
+                if index is None or index == 1:
+                    display('共享设置没有变化。')
+                    return True
+                if index == 0:
+                    break
+                selected.symmetric_difference_update({items[index-2]['id']})
+            if not selected and mode == 0:
+                body = {'enabled': False}
+            body['companion_ids'] = sorted(selected)
             body['expected_identity'] = policy['memory_identity']
         result = call('/main-conversation/memories/sharing', method='PUT', body=body)
         display('已开启个人记忆共享。可以随时说“关闭记忆共享”。' if result['sharing'] else '已关闭记忆共享。本机记忆仍保留。')

@@ -280,17 +280,17 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                         + json.dumps({'指定版本': base['version'], '原稿': base['content']}, ensure_ascii=False))
             history = [row for row in history if row['id'] != draft_base]
             work = [item for item in work if item.get('id') != draft_base]
-        def read_memories():
-            if shared_binding is not None:
-                return memory.shared_context(memory_model, shared_binding(), session_id)
-            return memory.companion_context(memory_model) if proactive_session else memory.main_context(memory_model)
+        chat_revision = None
 
         available, memories, diagnostics = [], [], {}
         reasons = {}
         if memory is not None:
             try:
                 query = previous['content'] if previous and source == 'reply' else ''
-                available = read_memories()
+                if shared_binding is not None:
+                    available = memory.shared_context(memory_model, shared_binding(), session_id)
+                else:
+                    chat_revision, available = memory.chat_snapshot(memory_model, companion=proactive_session)
                 candidates = available
                 if source == 'proactive' and available:
                     recent = records.last_proactive_interests()
@@ -424,6 +424,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             work_sources = records.history_work_sources(included_replies)
         work_ids = {task for mid in included_replies for task in (work_sources.get(mid) or ())}
 
+        def validate_chat_memory(db=None):
+            revision, rows = memory.chat_snapshot(memory_model, companion=proactive_session, db=db)
+            required = history_ids | {row['id'] for row in memories}
+            if not revision or revision != chat_revision or not required <= {row['id'] for row in rows}:
+                raise StateConflict('聊天的共享偏好已变化，请重新发送。')
+
+        check_memory = validate_chat_memory if shared_binding is None and (memories or history_ids) else None
+
         def authorize():
             if shared_binding is not None:
                 binding = shared_binding()
@@ -435,10 +443,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if validate_model is not None:
                 validate_model()
             records.validate(generation, has_runnable_work=bool(busy()))
-            if memories or history_ids:
-                if shared_binding is None and not memory.sharing('main-conversation', memory_model):
-                    raise StateConflict('主会话个人记忆共享已撤回或模型已变化')
-                current = {row['id']: row for row in read_memories()}
+            if check_memory:
+                check_memory()
+            elif memories or history_ids:
+                current = {row['id']: row for row in memory.shared_context(memory_model, shared_binding(), session_id)}
                 if not history_ids.issubset(current):
                     raise StateConflict('历史回复关联的个人记忆已变化，请重新发送。')
                 if any(row['id'] not in current or current[row['id']]['value'] != row['value'] for row in memories):
@@ -544,7 +552,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if all(work_sources.get(mid, set()) is not None for mid in included_replies):
                 diagnostics['history_work_ids'] = sorted(work_ids)
         direct_work = bool(delegation_routes is not None and work_request)
-        message_id = records.complete(generation, text,
+        message_id = records.complete(generation, text, check_memory=check_memory,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
             work_request=work_request, new_draft=new_draft, direct_work=direct_work)
         if network and network.proposal and not network.executed:

@@ -22,6 +22,20 @@ def _single_preference(text, *, practice=False):
     return None
 
 
+def chat_preference(text):
+    """只投影可单独确认的聊天字段，不把任意记忆正文当作偏好。"""
+    pair = _single_preference(text)
+    if pair and pair[0] in {'称呼', '交流语言', '对话语言', '回复语言', '沟通语言', '默认语言'}:
+        slot, value = pair
+    elif match := re.fullmatch(r'我(?:喜欢|偏爱|的兴趣是|的爱好是)(.{1,24})', text):
+        slot, value = '兴趣', match[1]
+    else:
+        return None
+    if not re.fullmatch(r'[一-鿿a-zA-Z0-9·-]{1,24}', value):
+        return None
+    return slot, value
+
+
 def preference_slot(text):
     pair = _single_preference(text)
     return pair[0] if pair else None

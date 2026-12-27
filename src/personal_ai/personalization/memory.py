@@ -2,11 +2,12 @@ import json
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
+from secrets import token_hex
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
-from ..domain.preference import overridden_id, overrides, preference_slot
+from ..domain.preference import chat_preference, overridden_id, overrides, preference_slot
 from ..persistence.database import StateConflict, Store
 from ..persistence.memory_schema import initialize_memory_schema
 from .privacy import ensure_memory_safe
@@ -125,9 +126,27 @@ class Memory:
     def project_sharing_prefix(source):
         return 'memory_sharing:project:' + sha256(str(source).encode()).hexdigest() + ':'
 
-    def set_sharing(self, source, model, enabled):
+    def set_sharing(self, source, model, enabled, *, companion_ids=(), selected_only=False):
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
             key = 'memory_sharing:' + str(source)
+            if source == 'main-conversation':
+                # 版本编号不可复用。更正、新增、重新开启均不能继承旧的共享范围。
+                ids = set(companion_ids)
+                if selected_only and not ids:
+                    raise StateConflict('请至少选择一条共享偏好。')
+                if ids and (not enabled or not ids <= {r['id'] for r in self.chat_preferences(db=db)}):
+                    raise StateConflict('共享偏好已变化或不适用于主动聊天，请重新核对。')
+                db.execute("DELETE FROM settings WHERE key='companion_preference_grant'")
+                revision = token_hex(16)
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('chat_grant_revision',?)", (revision,))
+                if ids:
+                    grant = dict(model=model, ids=sorted(ids), revision=revision, selected_only=selected_only)
+                    db.execute("INSERT INTO settings VALUES ('companion_preference_grant',?)", (json.dumps(grant),))
+                # 限定版本的授权不能产生全局共享开关，旧客户端也应默认不可读。
+                if selected_only:
+                    db.execute('DELETE FROM settings WHERE key=?', (key,))
+                    return
             if enabled:
                 db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (key, model))
             else:
@@ -416,10 +435,11 @@ class Memory:
                     for row in db.execute("""SELECT id,scope,status,kind,expires_at FROM memories
                         WHERE scope IN ('global',?) ORDER BY id""", (scope,))]
 
-    def active_for(self, project_scope: str, now: datetime | None = None, *, include_global=True):
+    def active_for(self, project_scope: str, now: datetime | None = None, *, include_global=True, db=None):
         now = int((now or datetime.now(timezone.utc)).timestamp())
-        with self.store.session() as db:
-            db.execute('BEGIN')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
             # A project-specific value wins over the same global key.
             if include_global and project_scope != 'global':
                 rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
@@ -446,18 +466,59 @@ class Memory:
             return [row for row in current.values() if not (local_slots and row['scope'] == 'global'
                     and row['key'].startswith('natural_') and preference_slot(row['value']) in local_slots)]
 
-    def shared_preference_context(self, model, *, consumer='main'):
-        """返回经明确共享的用户偏好；不代表消费者可以读取对方会话。"""
-        if consumer not in {'main', 'companion'} or not self.sharing('main-conversation', model):
-            return []
-        return [row for row in self.active_for('global')
-                if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
+    def chat_preferences(self, *, db=None, allowed=None):
+        items = []
+        for row in self.active_for('global', db=db):
+            if allowed is not None and row['id'] not in allowed:
+                continue
+            if (row['kind'] != 'user' or row['source_ticket'] is not None or row['source_batch'] is not None
+                    or not row['key'].startswith('natural_')):
+                continue
+            if pair := chat_preference(row['value']):
+                slot, value = pair
+                items.append(dict(id=row['id'], scope='global', key=slot, value=f'{slot}：{value}'))
+        return items
 
     def main_context(self, model):
-        return self.shared_preference_context(model, consumer='main')
+        return self.chat_snapshot(model, companion=False)[1]
 
     def companion_context(self, model):
-        return self.shared_preference_context(model, consumer='companion')
+        return self.chat_snapshot(model, companion=True)[1]
+
+    @staticmethod
+    def _chat_policy(db, model):
+        settings = dict(db.execute("""SELECT key,value FROM settings WHERE key IN
+            ('memory_sharing:main-conversation','companion_preference_grant','chat_grant_revision')"""))
+        broad = bool(model) and settings.get('memory_sharing:main-conversation') == model
+        revision = settings.get('chat_grant_revision', 'legacy') if broad else None
+        if 'companion_preference_grant' not in settings:
+            return broad, revision, set()
+        try:
+            grant = json.loads(settings['companion_preference_grant'])
+            if (model and grant['model'] == model and isinstance(grant['selected_only'], bool)
+                    and grant['selected_only'] != broad
+                    and grant['revision'] == settings['chat_grant_revision'] and grant['revision']
+                    and isinstance(grant['ids'], list) and all(type(n) is int for n in grant['ids'])):
+                return broad, grant['revision'], set(grant['ids'])
+        except (TypeError, KeyError, ValueError):
+            pass
+        return broad, revision, set()
+
+    def chat_policy(self, model):
+        with self.store.session() as db:
+            broad, _, ids = self._chat_policy(db, model)
+            return dict(enabled=broad or bool(ids), selected_only=not broad and bool(ids))
+
+    def chat_snapshot(self, model, *, companion, db=None):
+        """同一快照读取授权版本和偏好，旧的全局授权仅适用于 Main。"""
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
+            broad, revision, ids = self._chat_policy(db, model)
+            if broad and not companion:
+                return revision, [r for r in self.active_for('global', db=db)
+                                  if canonical_memory_kind(r['kind']) in {'user', 'feedback'}]
+            return revision, self.chat_preferences(db=db, allowed=ids) if ids else []
 
     def shared_context(self, model, binding, session_id):
         if (not session_id or not binding or not binding['active'] or binding['main_session_id'] != session_id

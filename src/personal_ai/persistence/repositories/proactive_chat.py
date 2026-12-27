@@ -640,7 +640,9 @@ class ProactiveChatRecords(WorkContext):
                 p.parent_session_id, p.status, p.handoff_summary, p.created_at
                 FROM proactive_chat_state s LEFT JOIN proactive_chat_sessions p
                   ON p.session_id=s.proactive_session_id WHERE s.id=1''').fetchone()
-            return dict(row) | {'unread': bool(row['unread']), 'current': current is not None}
+            # 旧缓存没有记忆依赖信息，不直接复用；只从可核对的上一段聊天重建。
+            summary = self._proactive_handoff_summary(db, row['parent_session_id']) if row['parent_session_id'] else ''
+            return dict(row) | {'unread': bool(row['unread']), 'current': current is not None, 'handoff_summary': summary}
 
     def work_threads(self):
         with self.store.session() as db:
@@ -724,8 +726,16 @@ class ProactiveChatRecords(WorkContext):
 
     @staticmethod
     def _proactive_handoff_summary(db, session_id):
-        rows = db.execute('''SELECT role,content FROM main_conversation_messages
-            WHERE session_id=? ORDER BY id DESC LIMIT 12''', (session_id,)).fetchall()
+        # 摘要不携带记忆授权。只纳入用户原话和可证明未使用记忆的助手回复。
+        rows = db.execute('''SELECT m.role,m.content FROM (
+                SELECT id,role,source,content FROM main_conversation_messages
+                WHERE session_id=? ORDER BY id DESC LIMIT 12) m
+            LEFT JOIN main_conversation_memory_recall r ON r.message=m.id
+            WHERE EXISTS(SELECT 1 FROM proactive_chat_sessions WHERE session_id=? AND status='superseded')
+              AND ((m.role='user' AND m.source='user') OR
+                   (m.role='assistant' AND m.source IN ('reply','proactive') AND r.memory_ids='[]'
+                    AND json_valid(r.diagnostics) AND json_extract(r.diagnostics,'$.history_memory_ids') IS NULL))
+            ORDER BY m.id DESC''', (session_id, session_id)).fetchall()
         rows = list(reversed(rows))
         if not rows:
             return ''
@@ -742,12 +752,12 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             parent = self._proactive_session(db)
-            summary = self._proactive_handoff_summary(db, parent) if parent else ''
             now = self.clock().isoformat()
             child = db.execute('INSERT INTO main_conversation_sessions DEFAULT VALUES RETURNING id').fetchone()[0]
             if parent:
                 self._ensure_proactive_meta(db, parent)
                 db.execute("UPDATE proactive_chat_sessions SET status='superseded',archived_at=? WHERE session_id=?", (now, parent))
+            summary = self._proactive_handoff_summary(db, parent) if parent else ''
             self._ensure_proactive_meta(db, child, parent_session_id=parent, summary=summary, created_at=now)
             db.execute('''UPDATE proactive_chat_state SET proactive_session_id=?,proactive_read_through=0,
                 generation_status='idle',activity_revision=activity_revision+1,updated_at=? WHERE id=1''', (child, now))
@@ -1048,7 +1058,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
         return message
 
-    def complete(self, generation, text, *, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1060,6 +1070,8 @@ class ProactiveChatRecords(WorkContext):
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
+            if check_memory is not None:
+                check_memory(db)
             if work_request is not None:
                 # 工作请求已由入口层直接提交 Runtime，不生成用户交接草稿。
                 text = '正在创建工作任务…'
