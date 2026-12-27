@@ -112,6 +112,8 @@ class ModelTurnRunner:
                     turn = replace(turn, stop_reason='user_input_required')
                 elif self.runtime.missing_file_delivery(task_id, session_id):
                     turn = replace(turn, stop_reason='file_delivery_missing')
+                elif denial := self.runtime.rejected_work_reason(task_id, session_id, model_call_id):
+                    turn = replace(turn, stop_reason=denial)
                 else:
                     final_text = turn.text
         usage = {'tokens': turn.tokens, 'tokens_partial': turn.tokens_partial, 'token_usage': turn.token_usage}

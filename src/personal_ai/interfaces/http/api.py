@@ -4107,8 +4107,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id'], **input_ref}
                 blocked_reason = (runtime_service.runtime.attempts(task_id)[-1]['reason']
                                   if selected['status'] == 'blocked' else None)
-                text_only = (blocked_reason == 'permission_not_authorized' and route.get('requires_file') is False
-                             and not route.get('fresh_context'))
+                text_only = (blocked_reason in {'permission_not_authorized', 'command_not_authorized', 'tool_requests_denied'}
+                             and route.get('requires_file') is False and not route.get('fresh_context'))
                 if selected['status'] not in {'completed', 'context_limit'} and blocked_reason != 'user_input_required' and not text_only:
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
                 require_task_model(task_id)

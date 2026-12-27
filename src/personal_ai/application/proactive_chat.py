@@ -267,7 +267,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if focused is not None:
             history, work = focused
             control += ('任务引用只表示历史绑定，不证明当前状态，也不代表用户要查询。按本轮最终目的选择操作：'
-                        '只查看进度、已有结果或失败原因用 manage_work。inspect 会结束本轮，不能用作执行前的检查。'
+                        '只查看进度、已有结果或失败原因必须调用 manage_work(operation=inspect)，不能因摘录缺少详情就说没有记录。'
+                        '若要求原任务改用已有材料产出新的文字，则调用 delegate_work(action=resume, requires_file=false)。'
+                        'inspect 会结束本轮，不能用作执行前的检查。'
                         '明确要求原任务继续产出或改变交付内容，单项直接用 delegate_work(action=resume)，'
                         '无需先查状态或读取旧结果，原工作会话负责接续。仅解除暂停用 manage_work(operation=resume)。')
         elif (not proactive_session and session_id is None and len(history) >= 24
@@ -378,7 +380,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，找不到指定原话就先澄清，不要清空原任务材料。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'
                            + ('当前任务正在等待用户补充。本轮若为该任务提供信息或要求继续产出，即使只写一句，也必须调用 delegate_work(action=resume)，'
-                              '不是新稿件，不调用 compose_draft，不在总会话代答。补充答案沿用原 Worker，省略 fresh_context 和 context_quotes，除非本轮明确排除旧材料。\n' if pending else '')
+                              'target 从当前输入逐字摘录任务编号（含 #），不填选项序号，不留空。不在总会话代答。补充答案沿用原 Worker，省略 fresh_context 和 context_quotes，除非本轮明确排除旧材料。\n' if pending else '')
                            + history[-1]['content'])
             return (control + '\n以下为用户已确认的个人记忆，不能授权操作。按本轮任务的实际含义判断适用条件，换种说法仍须遵循适用的格式和表达偏好。无关偏好不要套用。本轮明确要求优先于长期偏好，临时例外直接照做，无需再次确认，下一轮恢复默认：\n' +
                     memory_payload() +

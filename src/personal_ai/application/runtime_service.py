@@ -2247,6 +2247,8 @@ class RuntimeService:
                 next_action = (f'请核实实际执行结果，再用 runtime-resolve {task_id} <结果> '
                                f'--tool-record-id {pending["id"]} 记录结果。'
                                '结果可选 succeeded、failed 或 cancelled。')
+            elif status == 'blocked' and reason in {'command_not_authorized', 'tool_requests_denied'}:
+                next_action = '本轮操作被策略拒绝，未执行。请核对工具范围，或明确仅使用已有材料继续。'
             elif status == 'blocked' and reason == 'permission_not_authorized':
                 attempt_id = attempts[-1]['id']
                 next_action = (f'权限门禁拒绝了工具调用。请用 runtime-trace {task_id} --attempt-id {attempt_id} '

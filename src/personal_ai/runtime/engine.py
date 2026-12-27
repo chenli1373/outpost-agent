@@ -275,6 +275,7 @@ class AgentLoop:
                           'project_trust_revoked': 'blocked', 'tool_proposal_limit': 'blocked',
                           'tool_policy_unavailable': 'blocked', 'tool_policy_timeout': 'blocked',
                           'tool_budget_exhausted': 'blocked', 'tool_batch_hook_blocked': 'blocked',
+                          'command_not_authorized': 'blocked', 'tool_requests_denied': 'blocked',
                           'permission_not_authorized': 'blocked', 'unattended_permission_blocked': 'blocked',
                           'web_approval_not_granted': 'blocked', 'file_delivery_missing': 'blocked',
                           'overwrite_requires_explicit_authorization': 'blocked'}.get(reason, 'failed')

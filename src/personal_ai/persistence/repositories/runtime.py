@@ -1293,7 +1293,7 @@ class RuntimeStore:
                                 or (task['status'] == 'failed' and reason in TRANSIENT_PROVIDER_ERRORS)
                                 or (task['status'] == 'blocked' and reason in {
                                     'unattended_permission_blocked', 'tool_budget_exhausted', 'tool_proposal_limit',
-                                    'web_approval_not_granted',
+                                    'web_approval_not_granted', 'command_not_authorized', 'tool_requests_denied',
                                 }))
                     if task['status'] == 'blocked' and reason == 'permission_not_authorized':
                         # 拒绝只结束当次授权请求。仅允许用户另发的无工具续办，不能用旧拒绝代替新决定。
@@ -1781,6 +1781,19 @@ class RuntimeStore:
                 WHERE c.task_id=? AND c.session_id=? AND c.status='ok' AND c.side_effect!='none'
                   AND a.kind='runtime_file' AND a.status='ready' AND c.id IN (SELECT value FROM json_each(?))""",
                 (task_id, session_id, json.dumps(effects)))}
+
+    def rejected_work_reason(self, task_id, session_id, model_call_id):
+        """只核对本轮已交办工作。旧轮拒绝不影响续办，允许工具纠错后交付。"""
+        with self.store.session() as db:
+            row = db.execute("""SELECT min(reason) AS reason, count(DISTINCT reason) AS reasons
+                FROM runtime_tool_calls WHERE task_id=? AND session_id=? AND model_call_id=?
+                HAVING count(*)>0 AND count(*)=sum(status='denied')""",
+                (task_id, session_id, model_call_id)).fetchone()
+        if row is None or not self.inputs.has_work_receipt(task_id, session_id):
+            return None
+        if row['reasons'] == 1 and row['reason'] == 'command_not_authorized':
+            return row['reason']
+        return 'tool_requests_denied'
 
     def missing_file_delivery(self, task_id, session_id):
         """文件交付必须有本轮的就绪快照，文字回复或上轮文件不能代替。"""
