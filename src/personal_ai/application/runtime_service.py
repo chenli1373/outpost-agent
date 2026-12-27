@@ -1169,7 +1169,7 @@ class RuntimeService:
                 broker = self._restore_project_permission(self.runtime.permission_broker(parent), parent)
                 self._require_resume_permission(parent, broker)
             task = self.runtime.task(task_id)
-            self.runtime.dependencies.pin(task_id, session_id, input_id,
+            self.runtime.dependencies.pin(task_id, session_id, input_id, render_assignment=ProjectWork.assignment_prompt,
                                           context_bytes=runtime_context_bytes(task['model_selection']))
         finally:
             self._waiting_dependencies.discard(task_id)
@@ -1308,6 +1308,7 @@ class RuntimeService:
             await resume_event.wait()
             try:
                 await self._prepare_dependencies(task_id, session_id, input_detail.get('input_id'), resume_event)
+                input_detail = self.runtime.latest_input_detail(session_id)
             except StateConflict:
                 reason = 'dependency_unavailable'
                 self.runtime.finish(task_id, session_id, 'blocked', reason=reason)

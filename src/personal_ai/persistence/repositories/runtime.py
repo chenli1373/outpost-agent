@@ -1295,7 +1295,7 @@ class RuntimeStore:
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             if answer:
-                self.inputs.close_question(db, task_id, session_id)
+                self.inputs.close_previous_receipt(db, task_id, session_id)
             # 回执绑定不等于领取队首。只有实际消费了原队首才能提交本轮，包括轮换后的续接。
             if head:
                 self.inputs.verify_consumed(db, head, session_id, message_id)
@@ -1678,8 +1678,8 @@ class RuntimeStore:
                     AND a.id>json_extract(latest.detail,'$.through_artifact'))""",
                 (task_id, session_id, task_id, session_id)).fetchone())
 
-    def latest_input_detail(self, session_id):
-        with self.store.session() as db:
+    def latest_input_detail(self, session_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             row = db.execute("""SELECT detail FROM runtime_events WHERE session_id=? AND type='user_message'
                 ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()
         return json.loads(row['detail']) if row else {}
@@ -1699,6 +1699,29 @@ class RuntimeStore:
 
     def global_rules_updated(self, session_id):
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
+
+    def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment):
+        """首轮尚未调用模型，按队首顺序追加要求，不产生虚假的完成轮次。"""
+        original = self.latest_input_detail(session_id, db=db)
+        if original.get('input_id') != input_id:
+            raise StateConflict('工作会话输入已变化。')
+        while head := self.inputs.first(db, task_id):
+            if head['source'] != 'local':  # 渠道占位不能在这里领取，也不能跳过。
+                break
+            item = self.inputs.batch_item(head['id'], task_id, db=db)
+            prompt = render_assignment(head['prompt'], item) if item else head['prompt']
+            prompt = '执行前的补充要求，与此前冲突处以本次为准，其余要求保留。\n' + prompt
+            message = self._append_message(db, session_id, Message('user', prompt), _now(), input_text=head['prompt'])
+            self.inputs.accept(db, task_id, session_id, 'local', head['request_id'], runtime_message_id=message)
+            self.inputs.close_previous_receipt(db, task_id, session_id, superseded=True)
+            self._event(db, task_id, session_id, 'input_superseded', {
+                'input_id': input_id, 'replacement_input_id': message, 'replacement_revision': head['task_revision']})
+            self._input_event(db, task_id, session_id, message, prompt, (), followup=True,
+                              revision=head['task_revision'], requires_file=original.get('requires_file'),
+                              existing_material_only=original.get('existing_material_only'),
+                              round_model_ceiling=original.get('round_model_ceiling'))
+            input_id = message
+        return input_id
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
                      round_model_ceiling=None, existing_material_only=False, requires_file=False, revision=None):

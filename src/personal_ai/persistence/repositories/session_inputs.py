@@ -202,8 +202,8 @@ class SessionInputs:
             return row['prompt']
 
     @staticmethod
-    def close_question(db, task_id, session_id):
-        """新输入已绑定；只收口上一轮提问，不让恢复流程再次把它列为待办。"""
+    def close_previous_receipt(db, task_id, session_id, *, superseded=False):
+        """新输入已绑定；只收口上一轮提问或未执行的要求，不让恢复流程再次把它列为待办。"""
         db.execute("""UPDATE main_conversation_messages SET source='work_receipt',content=?
             WHERE role='assistant' AND source='reply' AND id IN (
                 SELECT l.receipt FROM main_work_tasks l
@@ -212,7 +212,8 @@ class SessionInputs:
                 WHERE l.task=? AND coalesce(l.input_id,q.runtime_message_id)=(
                     SELECT json_extract(detail,'$.input_id') FROM runtime_events
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1))""",
-            (f'任务 #{task_id} 已收到补充，进展请查看该任务的最新回执。', task_id, task_id, session_id))
+            (f'任务 #{task_id} 本版未单独执行，已并入后续要求。' if superseded else
+             f'任务 #{task_id} 已收到补充，进展请查看该任务的最新回执。', task_id, task_id, session_id))
 
     def has_work_receipt(self, task_id, session_id):
         with self.store.session() as db:
@@ -226,9 +227,9 @@ class SessionInputs:
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1)
                 LIMIT 1""", (task_id, task_id, session_id)).fetchone())
 
-    def batch_item(self, queue_id, task_id):
+    def batch_item(self, queue_id, task_id, *, db=None):
         """排队续办按原回执取已接收的分工，不使用当前焦点或重新拆分。"""
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
                 return None
             row = db.execute("""SELECT o.proposal FROM work_receipt_queue q
