@@ -123,8 +123,12 @@ def work_preview_text(plan, channel, *, receipt=None):
         prefix = f'第 {sequence} 项 · ' if sequence is not None else ''
         lines.append(f"{prefix}#{row['id']} · {title} · {state}")
         if (channel != 'wechat' and plan['intent'] in {'inspect', 'summarize'} and str(row['id']) in requested
-                and row['status'] == 'completed' and row.get('result_summary')):
-            lines.append('最新回复摘录：' + row['result_summary'])
+                and row['status'] == 'completed'):
+            if reason := row.get('excerpt_restriction'):
+                label = '已撤销' if reason == 'revoked' else '已过期'
+                lines.append(f'任务授权{label}，这里不展示回复摘录。请在本机打开原任务查看。')
+            elif row.get('result_summary'):
+                lines.append('最新回复摘录：' + row['result_summary'])
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':

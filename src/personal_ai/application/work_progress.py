@@ -277,14 +277,18 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 if boundary:
                     row['worker_transition'] = boundary[0]
                 if row['status'] == 'completed':
+                    access = runtime.permission_broker(row['id'], db=db).effective_state
+                    if access not in {'declared', 'authorized'}:
+                        if local_owner is not None and row.get('latest_version') and access in {'revoked', 'expired'}:
+                            row['excerpt_restriction'] = access
+                        continue
                     # 只展示当前 Worker 登记的最后一份回复，不把中断片段或旧稿当成最新成果。
                     answer = db.execute("""SELECT substr(m.content,1,241),a.status,a.version
                         FROM runtime_artifacts a JOIN runtime_messages m ON m.session_id=a.session_id
                           AND a.content_ref='runtime-message://' || m.id AND m.role='assistant'
                         WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_response'
                         ORDER BY a.id DESC LIMIT 1""", (row['id'], row['session_id'])).fetchone()
-                    if (answer and answer[1] in {'ready', 'accepted'} and answer[2] == row.get('latest_version')
-                            and runtime.permission_broker(row['id'], db=db).effective_state in {'declared', 'authorized'}):
+                    if answer and answer[1] in {'ready', 'accepted'} and answer[2] == row.get('latest_version'):
                         row['result_summary'] = answer[0][:240] + ('…' if len(answer[0]) > 240 else '')
     messages = {'create': '确认后将按这段要求新建工作。', 'approve': '请核对具体操作和影响，再决定是否允许。',
                 'inspect': f'找到 {count} 项工作。', 'summarize': f'已完成 {count} 项，其中 {with_results} 项有产物。'}
