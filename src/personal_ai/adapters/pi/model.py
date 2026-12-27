@@ -944,7 +944,8 @@ class PiModelAdapter:
                         if components is not None:
                             view['components'] = components
                         # Pi 在一次 Runtime turn 内也可能向供应商连续发起请求。
-                        if self._tool_stop_reason in {'docker_sandbox_failed', 'docker_sandbox_timeout', 'project_check_failed'}:
+                        # 工具层已作出终止决定时，不再允许模型改用其他工具或消耗下一次请求。
+                        if self._tool_stop_reason:
                             result = {'allowed': False, 'reason': self._tool_stop_reason}
                         if result['allowed'] and self.dispatch_permission_blocker:
                             if reason := self.dispatch_permission_blocker():
