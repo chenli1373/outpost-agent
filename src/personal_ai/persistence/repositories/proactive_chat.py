@@ -1435,7 +1435,7 @@ class ProactiveChatRecords(WorkContext):
                      WHERE d.owner=? AND d.task=t.id LIMIT 1) AS dispatch_sequence,
                     (SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='user_message') AS input_event_id,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
-                    coalesce(t.session_name, substr(t.goal,1,4097)) AS title,
+                    coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL},1,4097)) AS title,
                     (SELECT version FROM runtime_artifacts WHERE task_id=t.id AND kind='runtime_response'
                      ORDER BY id DESC LIMIT 1) AS latest_version,
                     (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'

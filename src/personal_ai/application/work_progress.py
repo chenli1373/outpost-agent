@@ -195,6 +195,11 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:
+                boundary = db.execute('''SELECT type FROM runtime_events WHERE task_id=? AND session_id=?
+                    AND type IN ('worker_rotated','material_scope_reset') ORDER BY id DESC LIMIT 1''',
+                    (row['id'], row.get('session_id'))).fetchone()
+                if boundary:
+                    row['worker_transition'] = boundary[0]
                 if row['status'] == 'completed':
                     answer = db.execute('''SELECT substr(content,1,240) FROM runtime_messages WHERE session_id=?
                         AND role='assistant' AND content<>'' ORDER BY id DESC LIMIT 1''', (row['session_id'],)).fetchone()

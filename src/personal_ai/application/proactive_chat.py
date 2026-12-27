@@ -97,6 +97,10 @@ def work_preview_text(plan, channel, *, receipt=None):
                 if result:
                     state += f'，上次结果按第 {result} 版生成'
         if plan['intent'] in {'inspect', 'summarize'}:
+            if row.get('worker_transition') == 'material_scope_reset':
+                state += ' · 已按新材料范围重建工作会话'
+            elif row.get('worker_transition') == 'worker_rotated':
+                state += ' · 工作会话已续接'
             if version := row.get('latest_version'):
                 state += f' · 最新回复第 {version} 版'
             if channel != 'wechat':

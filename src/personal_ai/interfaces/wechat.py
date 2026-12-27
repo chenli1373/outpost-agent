@@ -21,6 +21,7 @@ from ..application.desktop_documents import snapshot
 from ..capabilities.network import web_display_url
 from ..persistence.database import StateConflict
 from ..persistence.repositories.project_watch import current_plan
+from ..persistence.repositories.session_inputs import SessionInputs
 
 
 from ..application.conversation_hardening import ExecutionAdmission
@@ -682,8 +683,8 @@ class WeChatConnector:
             return None
         number, topic = match.groups()
         db.create_function('wechat_title', 2, _session_title)
-        candidates = db.execute('''SELECT DISTINCT i.selection,i.task_id,
-                COALESCE(t.session_name,wechat_title(t.goal,80)) AS title
+        candidates = db.execute(f'''SELECT DISTINCT i.selection,i.task_id,
+                COALESCE(t.session_name,wechat_title({SessionInputs.TITLE_GOAL_SQL},80)) AS title
             FROM wechat_private_inputs i JOIN runtime_tasks t ON t.id=i.task_id
             JOIN wechat_web_approvals a ON a.input_id=i.id
             JOIN wechat_private_sessions w ON w.generation=i.generation AND w.selection=i.selection AND w.task_id=i.task_id
@@ -737,8 +738,8 @@ class WeChatConnector:
 
     def _sessions(self, db, generation):
         db.create_function('wechat_title', 2, _session_title)
-        sessions = [dict(row) for row in db.execute('''SELECT w.selection,w.task_id,
-                CASE WHEN w.selection='main' THEN '微信主会话' ELSE COALESCE(t.session_name,wechat_title(t.goal,70)) END AS title,
+        sessions = [dict(row) for row in db.execute(f'''SELECT w.selection,w.task_id,
+                CASE WHEN w.selection='main' THEN '微信主会话' ELSE COALESCE(t.session_name,wechat_title({SessionInputs.TITLE_GOAL_SQL},70)) END AS title,
                 s.id AS session_id,p.directory AS project
             FROM wechat_private_sessions w JOIN runtime_tasks t ON t.id=w.task_id
             LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
@@ -891,7 +892,6 @@ class WeChatConnector:
         command = normalize('NFKC', text).rstrip('。.!！？?').strip()
         if item['selection'] != 'proactive' and command == '/work':
             from ..application.proactive_chat import work_preview_text
-            from ..persistence.repositories.session_inputs import SessionInputs
             visible = [r for r in self._sessions(db, item['generation']) if r['task_id']][-12:]
             tasks = []
             for row in visible:
@@ -1805,9 +1805,9 @@ class WeChatConnector:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             db.create_function('wechat_title', 2, _session_title)
-            row = db.execute('''SELECT i.*,b.chat_id,'queue' AS delivery_kind,
+            row = db.execute(f'''SELECT i.*,b.chat_id,'queue' AS delivery_kind,
                 CASE WHEN i.selection='main' THEN '总会话'
-                    ELSE COALESCE(t.session_name,wechat_title(t.goal,70),'当前会话') END AS title
+                    ELSE COALESCE(t.session_name,wechat_title({SessionInputs.TITLE_GOAL_SQL},70),'当前会话') END AS title
                 FROM wechat_private_inputs i JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1
                 LEFT JOIN wechat_private_sessions s ON s.generation=i.generation AND s.selection=i.selection
                 LEFT JOIN runtime_tasks t ON t.id=COALESCE(i.task_id,s.task_id)
@@ -1821,8 +1821,8 @@ class WeChatConnector:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             db.create_function('wechat_title', 2, _session_title)
-            row = db.execute('''SELECT i.*, b.chat_id, 'reply' AS delivery_kind,
-                COALESCE(t.session_name,wechat_title(t.goal,70)) AS title, m.content AS reply,
+            row = db.execute(f'''SELECT i.*, b.chat_id, 'reply' AS delivery_kind,
+                COALESCE(t.session_name,wechat_title({SessionInputs.TITLE_GOAL_SQL},70)) AS title, m.content AS reply,
                 a.id AS delivery_artifact, a.task_id AS delivery_task, a.version AS delivery_version,
                 json_extract(f.detail,'$.status') AS finish_status
                 FROM wechat_private_inputs i JOIN wechat_private_binding b ON b.generation=i.generation AND b.active=1

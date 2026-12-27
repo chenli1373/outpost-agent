@@ -209,6 +209,7 @@ class RuntimeStore:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS runtime_material_scope ON runtime_events(task_id,id) WHERE type='material_scope_reset';
                 CREATE INDEX IF NOT EXISTS runtime_progress_focus ON runtime_events(task_id,id) WHERE type='work_progress_focus';
                 CREATE TABLE IF NOT EXISTS runtime_model_calls (
                     id INTEGER PRIMARY KEY,
@@ -1325,8 +1326,8 @@ class RuntimeStore:
 
     def project_sessions(self, directory, *, progress_only=False):
         with self.store.session() as db:
-            rows = db.execute('''SELECT t.id AS task_id, s.id AS session_id, t.status, t.updated_at,
-                coalesce(t.session_name, substr(t.goal, 1, 100)) AS title
+            rows = db.execute(f'''SELECT t.id AS task_id, s.id AS session_id, t.status, t.updated_at,
+                coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL}, 1, 100)) AS title
                 FROM runtime_project_sessions AS p JOIN runtime_tasks AS t ON t.id=p.task_id
                 JOIN runtime_sessions AS s ON s.id=(SELECT id FROM runtime_sessions
                     WHERE task_id=t.id AND role='executor' ORDER BY attempt DESC,id DESC LIMIT 1)
@@ -1337,8 +1338,8 @@ class RuntimeStore:
 
     def project_briefings(self):
         with self.store.session() as db:
-            rows = db.execute('''SELECT t.id AS task_id, a.session_id, a.id AS artifact_id, p.directory,
-                coalesce(t.session_name, substr(t.goal, 1, 100)) AS title, substr(m.content, 1, 240) AS summary
+            rows = db.execute(f'''SELECT t.id AS task_id, a.session_id, a.id AS artifact_id, p.directory,
+                coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL}, 1, 100)) AS title, substr(m.content, 1, 240) AS summary
                 FROM runtime_artifacts a JOIN runtime_project_sessions p ON p.task_id=a.task_id
                 JOIN runtime_tasks t ON t.id=a.task_id
                 JOIN runtime_messages m ON a.content_ref='runtime-message://' || m.id
@@ -4687,9 +4688,9 @@ class RuntimeStore:
         project_filter = json.dumps(project_digests) if project_digests is not None else None
         worktree_filter = json.dumps(worktree_digests) if worktree_digests else None
         with self.store.session() as db:
-            rows = db.execute('''
+            rows = db.execute(f'''
                 SELECT s.id AS session_id, t.id AS task_id, t.status, t.work_display,
-                       coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+                       coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL}, 1, 100)) AS title,
                        p.directory AS directory, t.updated_at,
                        EXISTS (SELECT 1 FROM runtime_events e
                                WHERE e.task_id=t.id AND e.type='chat_detached') AS chat_detached
@@ -4701,7 +4702,7 @@ class RuntimeStore:
                   OR t.project_digest IN (SELECT value FROM json_each(?))
                   OR json_extract(t.worktree_location, '$.root_digest') IN (SELECT value FROM json_each(?)))
                   AND (? IS NULL OR t.session_name=?)
-                  AND (? IS NULL OR instr(lower(coalesce(t.session_name, substr(t.goal, 1, 100))), lower(?)) > 0)
+                  AND (? IS NULL OR instr(lower(coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL}, 1, 100))), lower(?)) > 0)
                   AND (? IS NULL OR json_extract(t.worktree_location, '$.branch_digest')=?)
                 ORDER BY t.updated_at DESC, t.id DESC LIMIT ?
             ''', (archived, project_filter, worktree_filter, project_filter, worktree_filter,
@@ -4727,8 +4728,8 @@ class RuntimeStore:
             }
             for task_id in recovery_ids:
                 pending.setdefault(str(task_id), 'recover')
-            return [dict(row) for row in db.execute('''
-                SELECT t.id, t.status, coalesce(t.session_name, substr(t.goal, 1, 100)) AS title,
+            return [dict(row) for row in db.execute(f'''
+                SELECT t.id, t.status, coalesce(t.session_name, substr({SessionInputs.TITLE_GOAL_SQL}, 1, 100)) AS title,
                        coalesce(p.value, CASE WHEN t.status='completed' AND EXISTS (
                            SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='chat_detached'
                                AND json_extract(e.detail, '$.fork')=1

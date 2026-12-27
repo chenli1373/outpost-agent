@@ -2695,7 +2695,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
                     (SELECT state FROM runtime_permissions WHERE task_id=t.id) AS permission_state,
-                    coalesce(t.session_name,substr(t.goal,1,100)) AS title,p.directory,
+                    coalesce(t.session_name,substr({SessionInputs.TITLE_GOAL_SQL},1,100)) AS title,p.directory,
                     (SELECT json_extract(detail,'$.label') FROM runtime_events WHERE type='work_progress_project'
                      AND task_id=t.id ORDER BY id DESC LIMIT 1) AS work_progress_project,
                     (SELECT d.dispatch_sequence FROM work_dispatch_sequences d

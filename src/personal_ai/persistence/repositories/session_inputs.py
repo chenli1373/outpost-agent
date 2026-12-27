@@ -12,6 +12,13 @@ class SessionInputs:
     DESIRED_SQL = """coalesce((SELECT max(q.task_revision) FROM runtime_input_queue q
                       WHERE q.task_id=t.id AND q.status='queued' AND q.source='local'), t.input_revision)"""
 
+    # 原始 goal 留作历史证据。重建后只取最近一次重建的用户原文，不取拼接过的
+    # content（其中可能有摘录、目录和授权说明），也不回退到已排除的旧目标。
+    TITLE_GOAL_SQL = """coalesce((SELECT coalesce((SELECT nullif(trim(m.input_text),'')
+        FROM runtime_messages m WHERE m.session_id=e.session_id AND m.role='user'
+        ORDER BY m.id LIMIT 1), '已调整材料范围的任务') FROM runtime_events e
+        WHERE e.task_id=t.id AND e.type='material_scope_reset' ORDER BY e.id DESC LIMIT 1), t.goal)"""
+
     @staticmethod
     def next_revision(db, task_id):
         # 旧库按已记录输入留出序号，不反推旧结果、审批或执行状态。
