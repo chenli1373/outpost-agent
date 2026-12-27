@@ -1700,13 +1700,33 @@ class RuntimeStore:
     def global_rules_updated(self, session_id):
         return bool(self.latest_input_detail(session_id).get('global_rules_updated'))
 
+    def prepare_waiting_input(self, task_id, session_id, detail, render_assignment):
+        """领取执行槽后、构建模型上下文前，重验仍未执行的当前输入。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not self.inputs.first(db, task_id):
+                return detail
+            current = self._current_executor(db, task_id, session_id)
+            if not current or current['task_status'] != 'running':
+                raise StaleModelResult('执行会话已变化。')
+            # 恢复在途调用时不能改写已发送的要求。
+            if db.execute("""SELECT 1 FROM runtime_model_calls WHERE session_id=? AND input_event_id IS (
+                    SELECT max(id) FROM runtime_events WHERE session_id=? AND type='user_message')""",
+                    (session_id, session_id)).fetchone():
+                return detail
+            original = detail.get('input_id')
+            if original and self.prepare_queued_edits(db, task_id, session_id, original, render_assignment) != original:
+                self._show_execution_state(db, task_id, session_id, paused=False, waiting=None, acquired=True)
+                return self.latest_input_detail(session_id, db=db)
+            return detail
+
     def prepare_queued_edits(self, db, task_id, session_id, input_id, render_assignment):
-        """首轮尚未调用模型，按队首顺序追加要求，不产生虚假的完成轮次。"""
+        """本轮尚未调用模型，按队首顺序追加要求，不产生虚假的完成轮次。"""
         original = self.latest_input_detail(session_id, db=db)
         if original.get('input_id') != input_id:
             raise StateConflict('工作会话输入已变化。')
         while head := self.inputs.first(db, task_id):
-            if head['source'] != 'local':  # 渠道占位不能在这里领取，也不能跳过。
+            if not self.inputs.is_work_edit(db, head, input_id):
                 break
             item = self.inputs.batch_item(head['id'], task_id, db=db)
             prompt = render_assignment(head['prompt'], item) if item else head['prompt']

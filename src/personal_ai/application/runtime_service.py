@@ -1244,6 +1244,7 @@ class RuntimeService:
         async def acquire_slot():
             nonlocal exclusive, initial_wait
             queued, initial_wait = initial_wait, None
+            waited = False
 
             def waiting(reason):
                 nonlocal queued
@@ -1260,10 +1261,11 @@ class RuntimeService:
                     await self._slots.acquire()
                 try:
                     if queued:
+                        waited = True
                         self.runtime.execution_queue_state(task_id, session_id)
                         queued = None
                     if resume_event.is_set() and (exclusive or not requires_exclusive_turn(permission)):
-                        return
+                        return waited
                 except BaseException:
                     release_slot()
                     raise
@@ -1271,8 +1273,12 @@ class RuntimeService:
 
         @asynccontextmanager
         async def start_slot():
-            await acquire_slot()
+            nonlocal input_detail
+            waited = await acquire_slot()
             try:
+                if waited and not (overwrite or upload or scheduled):
+                    input_detail = self.runtime.prepare_waiting_input(
+                        task_id, session_id, input_detail, ProjectWork.assignment_prompt)
                 self.runtime.event(task_id, session_id, 'task_started', {})
                 yield
             finally:

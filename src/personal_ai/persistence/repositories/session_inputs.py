@@ -227,6 +227,22 @@ class SessionInputs:
                     WHERE task_id=? AND session_id=? AND type='user_message' ORDER BY id DESC LIMIT 1)
                 LIMIT 1""", (task_id, task_id, session_id)).fetchone())
 
+    @staticmethod
+    def is_work_edit(db, head, input_id):
+        """只合并同一总会话交办的修改；渠道占位和显式下一轮输入都不能越过。"""
+        if head['source'] != 'local' or not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
+            return False
+        return bool(db.execute("""SELECT 1 FROM work_receipt_queue q
+            JOIN main_work_tasks n ON n.receipt=q.receipt AND n.task=? AND n.input_id IS NULL
+            JOIN main_conversation_messages m ON m.id=n.receipt AND m.source='reply'
+            JOIN main_conversation_messages p ON p.session_id=m.session_id AND p.source='reply'
+            JOIN main_work_tasks a ON a.receipt=p.id AND a.task=n.task
+            LEFT JOIN work_receipt_queue r ON r.receipt=a.receipt
+            LEFT JOIN runtime_input_queue i ON i.id=r.queue_id AND i.task_id=a.task
+            WHERE q.queue_id=? AND coalesce(a.input_id,i.runtime_message_id)=? LIMIT 1""",
+            (head['task_id'], head['id'], input_id)).fetchone())
+
     def batch_item(self, queue_id, task_id, *, db=None):
         """排队续办按原回执取已接收的分工，不使用当前焦点或重新拆分。"""
         with (self.store.session() if db is None else nullcontext(db)) as db:
