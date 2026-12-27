@@ -24,7 +24,7 @@ function coversInput(input: string, items: {fragment: string}[], prefix = '', su
   function take(value: string, leading = false) {
     const part = value.trim();
     if (!part || !rest.startsWith(part)) return false;
-    rest = rest.slice(part.length).replace(leading ? /^[ ，,；;。\t\r\n：:]+/u : /^[ ，,；;。\t\r\n]+/u, '');
+    rest = rest.slice(part.length).replace(leading ? /^[ ，,、；;。\t\r\n：:]+/u : /^[ ，,、；;。\t\r\n]+/u, '');
     return true;
   }
   return (!prefix.trim() || take(prefix, true)) && items.every(item => take(item.fragment))

@@ -25,7 +25,7 @@ class ProjectWork:
         rest = prompt.strip()
         prefix = (route.shared_prefix or '').strip()
         suffix = (route.shared_suffix or '').strip()
-        separators = ' ，,；;。\t\r\n'
+        separators = ' ，,、；;。\t\r\n'
         if prefix:
             if not rest.startswith(prefix):
                 raise StateConflict('无法核对开头的共同要求，请分开提交。')
