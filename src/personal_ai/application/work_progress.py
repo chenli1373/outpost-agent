@@ -112,7 +112,7 @@ def _current_blocker(db, task_id):
 
 
 def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None,
-            shared_topics=None):
+            shared_topics=None, local_owner=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
@@ -267,6 +267,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:
+                if local_owner is not None:
+                    drafts = runtime.inputs.draft_summary(db, row['id'], local_owner)
+                    if drafts:
+                        row['draft_summary'] = drafts
                 boundary = db.execute('''SELECT type FROM runtime_events WHERE task_id=? AND session_id=?
                     AND type IN ('worker_rotated','material_scope_reset') ORDER BY id DESC LIMIT 1''',
                     (row['id'], row.get('session_id'))).fetchone()

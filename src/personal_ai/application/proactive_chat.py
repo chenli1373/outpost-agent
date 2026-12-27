@@ -112,6 +112,9 @@ def work_preview_text(plan, channel, *, receipt=None):
             elif 'desired_revision' in row and row['desired_revision'] is None:
                 state += ' · 要求版本未知'
             if channel != 'wechat':
+                if drafts := row.get('draft_summary'):
+                    state += (f" · 另有 {drafts['count']} 条补充要求保留为草稿，未生效"
+                              f"（最近回执 #{drafts['latest_receipt']}），如仍需要请核对后重新提交")
                 for delivery in row.get('deliveries', ()):
                     state += f" · 产物 #{delivery['artifact_id']}（第 {delivery['version']} 版）{delivery['channel']}：{delivery['status']}"
         if row.get('archive_warning'):

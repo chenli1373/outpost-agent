@@ -2791,7 +2791,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     topics[task] = tuple(part for part in (prefix, suffix) if isinstance(part, str) and part)
             return work_sessions(db, owner=owner), order, aliases, topics
 
-        def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None, refinement=None):
+        def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None, refinement=None, local_owner=None):
             if snapshot is None:
                 with runtime_service.runtime.store.session() as db:
                     snapshot = progress_snapshot(db)
@@ -2825,7 +2825,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 tasks = [task for task in tasks if task['id'] in eligible]
             result = work_progress_preview(request.prompt.strip(), tasks, runtime_service.runtime,
                                            suggestion=suggestion, route=route, current_directory=launch_directory, aliases=aliases,
-                                           shared_topics=topics)
+                                           shared_topics=topics, local_owner=local_owner)
             if proactive is not None:
                 if result['candidates']:
                     for task in result['candidates']:
@@ -6678,7 +6678,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         channel = f'wechat:{wechat_generation}' if wechat_generation is not None else 'local'
                         refinement = WorkConfirmation(store, channel, bound_owner), origin
                     plan = work_progress_plan(WorkProgressDialogue(prompt=fragment), route.operation,
-                                              visible_at_input, route, snapshot=snapshot, refinement=refinement)
+                                              visible_at_input, route, snapshot=snapshot, refinement=refinement,
+                                              local_owner=bound_owner if wechat_generation is None else None)
                     live = {row['id']: row for row in work_sessions()}
                     for candidate in plan['candidates']:
                         number = candidate['id']

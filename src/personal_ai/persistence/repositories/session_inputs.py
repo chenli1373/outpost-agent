@@ -193,6 +193,21 @@ class SessionInputs:
         with self.store.session() as db:
             return self.first(db, task_id) is not None
 
+    @staticmethod
+    def draft_summary(db, task_id, owner):
+        # 只报告本机会话可核对的唯一回执。旧队列可能错绑，不能借任务编号披露草稿正文。
+        count, receipt = db.execute("""SELECT count(*), max(m.id) FROM runtime_input_queue q
+            JOIN runtime_sessions s ON s.id=q.session_id AND s.task_id=q.task_id AND s.role='executor'
+            JOIN work_receipt_queue r ON r.queue_id=q.id
+            JOIN main_work_tasks l ON l.receipt=r.receipt AND l.task=q.task_id AND l.input_id IS NULL
+            JOIN main_conversation_messages m ON m.id=r.receipt AND m.session_id=?
+            WHERE q.task_id=? AND q.source='local' AND q.status='draft' AND q.runtime_message_id IS NULL
+              AND m.source='reply' AND m.role='assistant'
+              AND NOT EXISTS (SELECT 1 FROM work_receipt_queue x WHERE x.queue_id=q.id AND x.receipt!=r.receipt)
+              AND NOT EXISTS (SELECT 1 FROM main_work_changes c WHERE c.owner=m.session_id AND c.message=m.id)""",
+            (owner, task_id)).fetchone()
+        return {'count': count, 'latest_receipt': receipt} if count else None
+
     def pending(self, task_id):
         with self.store.session() as db:
             return [dict(row) for row in db.execute("""SELECT id,source,status,prompt FROM runtime_input_queue
