@@ -130,6 +130,15 @@ let decision = '';
 let version = 2;
 let opened = '';
 let busy = false;
+// Main, Worker workspace, and Companion have independent foreground lifecycles.
+// `busy` remains the render-facing value for the currently visible space; the
+// scoped map prevents a hidden Main request from disabling Companion input.
+const busyScopes = {daily:false, work:false, proactive:false};
+function busyFor(scope=area) { return Boolean(busyScopes[scope]); }
+function setBusy(scope, value) {
+  busyScopes[scope] = Boolean(value);
+  busy = busyFor(area);
+}
 let model = '';
 let returnTo = null;
 let livePendingCount = 0;
@@ -488,10 +497,11 @@ function setArea(next) {
   if (modelSaving) return;
   jumpLatest.hidden = true;
   if (live) {
-    if (busy || attachmentBusy) return;
+    if (attachmentBusy || (busy && next !== 'proactive')) return;
     if (next === 'proactive') {
       if (proactiveCurrent) { current.draft = editor.value; current.scroll = feed.scrollTop; }
       area = 'proactive';
+      busy = busyFor(area);
       if (proactiveCurrent) { current = proactiveCurrent; editor.value = current.draft || ''; }
       drawer(false); show(''); navigate(); render();
       if (proactiveCurrent) feed.scrollTop = current.scroll || feed.scrollHeight;
@@ -507,6 +517,7 @@ function setArea(next) {
       if (area === 'proactive') proactiveCurrent = current;
       current = next === 'work' ? hub : dailySession;
       area = next;
+      busy = busyFor(area);
       editor.value = current.draft || '';
       attachments = current.attachments || [];
       $('#notice').textContent = '';
@@ -1040,7 +1051,7 @@ async function loadProactiveSessions(selectId=null, activate=false) {
   } finally { proactiveLoading = false; }
 }
 async function switchProactiveSession(sessionId, focus=true) {
-  if (!live || modelSaving || busy || attachmentBusy || !sessionId) return;
+  if (!live || modelSaving || busyFor('proactive') || attachmentBusy || !sessionId) return;
   const session = proactiveSessions.find(item => String(item.id) === String(sessionId));
   if (!session) return;
   try {
@@ -1064,7 +1075,7 @@ async function switchProactiveSession(sessionId, focus=true) {
   } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
 }
 async function createProactiveChat() {
-  if (!live || modelSaving || busy) return;
+  if (!live || modelSaving || busyFor('proactive')) return;
   try {
     const response = await fetch('/proactive-create', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:'{}'});
     if (!response.ok) throw Error();
@@ -2780,8 +2791,9 @@ async function stopCurrentChat() {
   }
 }
 async function sync(text, target, sentImages=[], requestId=null) {
-  if (busy) return;
-  busy = true;
+  const scope = area;
+  if (busyFor(scope)) return;
+  setBusy(scope, true);
   activeRequestId = text ? requestId : null;
   stopLiveTracePolling();
   if (activeRequestId) {
@@ -2874,7 +2886,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     }
     requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
   } finally {
-    busy = false;
+    setBusy(scope, false);
     stopLiveTracePolling();
     activeRequestId = null;
     $('#stopButton').hidden = true;
@@ -2952,9 +2964,9 @@ function hubChoices(content, plan) {
   if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
 }
 async function runHub(plan, row, action=plan.intent) {
-  if (busy || plan.closed || area !== 'work') return;
+  if (busyFor('work') || plan.closed || area !== 'work') return;
   plan.closed = true;
-  busy = editor.readOnly = true;
+  setBusy('work', true); editor.readOnly = true;
   renderAttachments(); render();
   try {
     const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:hub.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:hub.threadId});
@@ -2962,7 +2974,7 @@ async function runHub(plan, row, action=plan.intent) {
   } catch (error) {
     hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
   } finally {
-    busy = editor.readOnly = false;
+    setBusy('work', false); editor.readOnly = false;
     renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
   }
 }
@@ -2980,8 +2992,8 @@ function showQueue() {
   }
 }
 async function submitWorkProgressDialogue(text, queued=false) {
-  if (busy || current !== hub) return;
-  busy = acceptingQueue = true;
+  if (busyFor('work') || current !== hub) return;
+  setBusy('work', true); acceptingQueue = true;
   if (!queued && editor.value.trim() === text.trim()) editor.value = '';
   const previous = hub.messages.at(-1)?.inline;
   hub.messages.push({role:'user',content:text});
@@ -3000,7 +3012,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
     advance = !plan.requires_confirmation || directCreate;
     $('#notice').textContent = '';
     if (directCreate) {
-      busy = false;
+      setBusy('work', false);
       await runHub(plan);
     }
     await refreshNavigationSummary();
@@ -3012,7 +3024,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
     $('#notice').textContent = error.message + ' 原要求已保留。';
   } finally {
     const follow = feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
-    busy = acceptingQueue = false;
+    setBusy('work', false); acceptingQueue = false;
     renderAttachments(); render();
     jumpLatest.hidden = follow;
     if (follow) feed.scrollTop = feed.scrollHeight;
@@ -3025,7 +3037,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
   }
 }
 async function submitMaterialTask(text, sentImages) {
-  busy = true;
+  setBusy('work', true);
   editor.readOnly = $('#sendButton').disabled = true;
   $('#notice').textContent = '正在提交材料任务…';
   try {
@@ -3050,13 +3062,13 @@ async function submitMaterialTask(text, sentImages) {
     $('#notice').textContent = error.message || '材料任务提交失败，附件已保留。';
     renderAttachments();
   } finally {
-    busy = editor.readOnly = false;
+    setBusy('work', false); editor.readOnly = false;
     renderAttachments(); render();
   }
 }
 async function sendProactive(text) {
-  if (!live || !proactiveCurrent || busy) return;
-  busy = true; editor.readOnly = true; $('#sendButton').disabled = true;
+  if (!live || !proactiveCurrent || busyFor('proactive')) return;
+  setBusy('proactive', true); editor.readOnly = true; $('#sendButton').disabled = true;
   const prompt = text || '继续聊聊';
   const session = proactiveCurrent;
   session.messages.push({role:'user', content:prompt, pending:true});
@@ -3072,7 +3084,7 @@ async function sendProactive(text) {
     session.messages = session.messages.filter(item => !item.pending);
     editor.value = prompt;
     $('#notice').textContent = '消息暂时未确认送达，草稿已保留。';
-  } finally { busy = false; editor.readOnly = false; $('#sendButton').disabled = false; render(); editor.focus(); }
+  } finally { setBusy('proactive', false); editor.readOnly = false; $('#sendButton').disabled = false; render(); editor.focus(); }
 }
 function send() {
   if (modelSaving) return;
