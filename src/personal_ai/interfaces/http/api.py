@@ -2694,7 +2694,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if connection is None:
                 with runtime_service.runtime.store.session() as db:
                     return work_sessions(db, owner=owner)
-            rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.work_display,t.execution_priority,t.updated_at,t.created_at,t.project_digest AS project_id,
+            rows = connection.execute(f"""SELECT t.id,t.status,t.mode,t.agent_role,t.work_display,t.execution_priority,t.updated_at,t.created_at,t.project_digest AS project_id,
                     {SessionInputs.DESIRED_SQL} AS desired_revision,t.input_revision,t.applied_revision,t.result_revision,
                     t.previous_task_id,t.skill_version,t.model_call_limit,t.tool_call_limit,t.tool_calls,
                     json_extract(t.model_selection,'$.model') AS model,
