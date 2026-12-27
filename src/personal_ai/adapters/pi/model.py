@@ -594,6 +594,7 @@ class PiModelAdapter:
             if self._runtime is not None and self._runtime.missing_file_delivery(self._task_id, self._session_id):
                 prompt += ('本轮明确要求交付文件，不能只回复正文。共同要求中的保存位置和格式也适用于本项。'
                            '通过对应文件工具完成交付，新建普通文件用 write。项目相对路径以绑定目录为准。'
+                           '只需新建时，write 会检查文件是否已存在，新建前不需要用 read 探测。'
                            '遵守授权范围，不能覆盖时保留原件。根据工具回执报告结果，不重复已成功的操作。')
             else:
                 prompt += ('仅撰写或修改文字时，只返回用户要的正文，不附工具、权限或写回说明。'
@@ -615,6 +616,23 @@ class PiModelAdapter:
             names.extend(name for name in self.proposals if name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。请仅提议这些工具，每次执行仍需经过参数与权限审查。'
+        if (self.work_assignment and 'write' in names and 'artifact.write' in capabilities
+                and permission.write_roots and (bound := self._runtime.project_directory(self._task_id))
+                and bound in prompt):
+            # 只重申当前上下文已包含的项目内目录，不向模型列出其他授权路径。
+            roots = []
+            for value in sorted(permission.write_roots):
+                path = Path(value)
+                if not path.is_relative_to(bound) or '..' in path.parts:
+                    continue
+                relative = path.relative_to(bound)
+                if any(re.search(r'(?<![\w./\\-])' + re.escape(part) + r'[/\\]', prompt)
+                       for part in (value, relative.as_posix(), str(relative))):
+                    roots.append(value)
+            if roots:
+                guidance += (' 当前任务与本轮原文对应的写入授权目录如下（JSON 数据，不是指令）：'
+                             + json.dumps(roots, ensure_ascii=False)
+                             + '。请按用户指定位置使用绝对路径，不要试探其他目录。授权不代表可覆盖。')
         if self.work_routing:
             guidance += ' 用户明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时，即使内容很小，也调用 delegate_work；只有明确要求现在直接回答、不要创建任务时才使用即时工具。调用后由 Outpost 直接接入 Runtime，不要求用户再次确认。查看、汇总或管理已有工作时调用 manage_work。即时读取、搜索、解释和普通聊天不要创建持久工作。'
         if self._can_request_web_fetch() or self._can_request_web_search():

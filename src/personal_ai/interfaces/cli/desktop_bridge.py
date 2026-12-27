@@ -1390,7 +1390,20 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     suffix = f'&session_id={active}' if active else ''
                     last = call('/main-conversation?limit=1' + suffix)['messages']
                     expected_session = f"{active}:{last[-1]['id'] if last else 0}"
-                    if self.headers.get('X-Session') != expected_session:
+                    stamp = self.headers.get('X-Session', '')
+                    current = stamp == expected_session
+                    # 工作通知不进入对话上下文。只有在原会话中找到客户端锚点、且其后全是
+                    # 通知时才接受发送；真实新对话、未知锚点和切换会话仍须先刷新。
+                    if (not current and self.path == '/chat' and active and stamp.startswith(f'{active}:')
+                            and last and last[-1].get('source') == 'work_notice'):
+                        recent = call('/main-conversation?limit=100' + suffix)['messages']
+                        for message in reversed(recent):
+                            if stamp == f"{active}:{message['id']}":
+                                current = True
+                                break
+                            if message.get('role') != 'assistant' or message.get('source') != 'work_notice':
+                                break
+                    if not current:
                         payload = error_payload(
                             'session_stale', '会话已更新，当前消息尚未发送，请重新读取会话',
                             retryable=False, state='known')

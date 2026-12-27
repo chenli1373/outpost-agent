@@ -187,9 +187,16 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             row['control_revision'] = control_revision(intent, row)
     if intent in ACTIONS and (states := ACTIONS[intent][1]):
         rows = [t for t in rows if t['status'] in states]
+    retry_blocker = None
     if intent == 'retry' and any(t['status'] == 'blocked' for t in rows):
+        selected = rows[0]['id'] if len(rows) == 1 else None
         with runtime.store.session() as db:
             rows = [t for t in rows if t['status'] != 'blocked' or runtime.blocked_retry_ready(t['id'], db=db)]
+            if not rows and selected is not None:
+                last = db.execute('SELECT reason FROM runtime_attempts WHERE task_id=? ORDER BY number DESC LIMIT 1',
+                                  (selected,)).fetchone()
+                reason = work_failure_message(last[0]) if last else None
+                retry_blocker = f'任务 #{selected} 仍受阻，未重试。' + (reason or '请查看原回执和待处理事项。')
     with_results = sum(t["has_artifacts"] for t in rows)
     count = len(rows)
     rows = rows[:8]
@@ -256,7 +263,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                             '没有找到匹配的待授权工具请求，未改变任何权限。')
     if intent == 'update' and rows:
         messages[intent] = '请选择要补充的工作。沿用原有权限，新增材料或外发需要另行核对。'
-    if intent == 'retry' and rows:
+    if retry_blocker:
+        messages[intent] = retry_blocker
+    elif intent == 'retry' and rows:
         messages[intent] = '将按原要求重新执行一次，保留上次记录和结果。'
     return dict(space='work', session_role='work_progress', intent=intent, prompt=text, candidates=rows,
                 message=messages[intent] + (' 这里只列出最近 8 项。' if count > 8 else ''),
