@@ -1037,15 +1037,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     wake = asyncio.Event()
     auxiliary = ExecutionSlots()
     main_reply_lock = asyncio.Lock()
+    # 主会话与主动聊天是两个独立的前台空间；Worker 不占用这两把锁。
+    companion_reply_lock = asyncio.Lock()
     prediction_lock = asyncio.Lock()
     pending_replies = 0
 
+    def foreground_busy():
+        return main_reply_lock.locked() or companion_reply_lock.locked()
+
     @asynccontextmanager
-    async def foreground_reply():
+    async def foreground_reply(*, proactive=False):
         nonlocal pending_replies
         pending_replies += 1
+        lock = companion_reply_lock if proactive else main_reply_lock
         try:
-            async with main_reply_lock:
+            async with lock:
                 yield
         finally:
             pending_replies -= 1
@@ -1839,7 +1845,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 (job, path) for path in workflows if path in eligible_scopes and workflows[path].spec.revision
                                 and (job := auto_revisions.claim(str(path), model_id))), None)):
                             extraction_job = asyncio.create_task(run_exclusive(execute_workflow_revision, *pending_revision))
-                        elif not evaluation_scheduled and not main_reply_lock.locked() and (package_job := package_candidates.claim_execution()):
+                        elif not evaluation_scheduled and not foreground_busy() and (package_job := package_candidates.claim_execution()):
                             extraction_job = asyncio.create_task(run_exclusive(execute_installed_revision, package_job))
                         elif not evaluation_scheduled and isinstance(runtime_service, RuntimeService):
                             scopes = [path for path in sources.values() if path not in failed_scans
@@ -1890,7 +1896,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     dream_job = None
                 if dream_job and dream_busy():
                     cancel_dream()
-                if runner and not dream_job and not pending and proactive and not main_reply_lock.locked():
+                if runner and not dream_job and not pending and proactive and not foreground_busy():
                     batch = work_dreams.next_batch(proactive)
                     if batch and not dream_busy():
                         dream_job = asyncio.create_task(consolidate(proactive, batch, resolve_daily_model, dream_busy, context_budget))
@@ -5775,7 +5781,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/model-connections/{connection_id}/models/{model_name}/activate')
     async def activate_model_connection(connection_id: str, model_name: str):
-        if main_reply_lock.locked():
+        if foreground_busy():
             raise StateConflict('请等待当前回复完成')
         async with main_reply_lock:
             try:
@@ -5797,9 +5803,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/conversation-models/{space}/{number}')
     async def choose_chat_model(space: Literal['main', 'work', 'proactive'], number: int, request: ChatModelChoice):
-        if main_reply_lock.locked():
+        lock = companion_reply_lock if space == 'proactive' else main_reply_lock
+        if lock.locked():
             raise StateConflict('请等待当前回复完成')
-        async with main_reply_lock:
+        async with lock:
             options = conversation_models(space, number)
             item = next((m for m in options['models'] if m['alias'] == request.alias and m['available']), None)
             if not item or request.level is not None and request.level not in item['levels']:
@@ -5834,7 +5841,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             dream_job.cancel()
 
     def dream_busy():
-        return bool(main_reply_lock.locked() or chat_job or experience_busy() or discovery.pending()
+        return bool(foreground_busy() or chat_job or experience_busy() or discovery.pending()
                     or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_active_tasks()))
 
     def resolve_daily_model():
@@ -6263,9 +6270,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/conversations/{space}/{number}/manage')
     async def manage_conversation(space: Literal['work', 'proactive'], number: int, request: ConversationAction):
-        if main_reply_lock.locked():
+        lock = companion_reply_lock if space == 'proactive' else main_reply_lock
+        if lock.locked():
             raise StateConflict('请等待当前回复完成')
-        async with main_reply_lock:
+        async with lock:
             if request.action == 'rename' and not (request.title or '').strip():
                 raise StateConflict('请输入会话名称')
             proactive.manage_conversation(space, number, request.action, (request.title or '').strip())
@@ -6278,7 +6286,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/proactive-chat/sessions')
     async def create_proactive_chat_session():
-        async with main_reply_lock:
+        async with companion_reply_lock:
             cancel_proactive_chat()
             session = proactive.create_proactive_session()
         return session | {'current': True, 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
@@ -6299,7 +6307,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.delete('/proactive-chat/session/{session_id}')
     async def remove_proactive_session(session_id: int):
-        async with main_reply_lock:
+        async with companion_reply_lock:
             proactive.delete_proactive_session(session_id)
             cancel_proactive_chat()
         return {'deleted': True}
@@ -6567,7 +6575,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if wechat_generation is not None:
                 original_tasks = [row for row in original_tasks if row['id'] in visible_at_input]
 
-        async with foreground_reply():
+        is_proactive_request = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
+        async with foreground_reply(proactive=is_proactive_request):
             if bound_owner is not None and session_id is None and proactive.active_session_id() != bound_owner:
                 raise StateConflict('排队时总会话已切换，请在原会话重新发送。')
             cancel_dream()

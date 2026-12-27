@@ -872,7 +872,9 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
-            if row['generation_status'] == 'generating':
+            # 自动主动消息仍保持单实例；用户前台回复按会话独立运行，
+            # 不能因为 Main 或 Companion 另一侧正在生成而被拒绝。
+            if row['generation_status'] == 'generating' and source != 'reply':
                 return None
             count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
             sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
@@ -902,10 +904,11 @@ class ProactiveChatRecords(WorkContext):
                 source,status,activity_at,started_at,activity_revision,proactive_session_id)
                 VALUES (?,'generating',?,?,?,?) RETURNING id''',
                 (source, row['activity_at'], now.isoformat(), row['activity_revision'], target_session)).fetchone()[0]
-            db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
-                generated_count=?,sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
-                       (now.date().isoformat(), count + int(source == 'proactive'), sent, now.isoformat(),
-                        self._due(now, row=row, consumed=sent + int(source == 'proactive')), now.isoformat()))
+            if source == 'proactive':
+                db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
+                    generated_count=?,sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
+                           (now.date().isoformat(), count + 1, sent, now.isoformat(),
+                            self._due(now, row=row, consumed=sent + 1), now.isoformat()))
             return generation
 
     def validate(self, generation, *, has_runnable_work=False):
@@ -914,7 +917,7 @@ class ProactiveChatRecords(WorkContext):
             state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             if row is None or row['status'] != 'generating':
                 raise StateConflict('聊天生成已终止')
-            if (state['activity_revision'] != row['activity_revision']
+            if ((row['source'] != 'reply' and state['activity_revision'] != row['activity_revision'])
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or has_runnable_work
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
@@ -1052,7 +1055,8 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM main_conversation_generations WHERE id=?', (generation,)).fetchone()
             state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
-            if (row is None or row['status'] != 'generating' or state['activity_revision'] != row['activity_revision']
+            if (row is None or row['status'] != 'generating'
+                    or (row['source'] != 'reply' and state['activity_revision'] != row['activity_revision'])
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
@@ -1100,12 +1104,13 @@ class ProactiveChatRecords(WorkContext):
                         if proactive else state['next_due_at'])
             sleep_sent = state['sleep_sent_count'] if same_day else 0
             sleep_sent += int(proactive and not self._window(state, completed_at)[0])
-            db.execute('''UPDATE proactive_chat_state SET generation_status='idle',daily_date=?,generated_count=?,sent_count=?,sleep_sent_count=?,
-                next_due_at=?, unanswered_count=unanswered_count+?,
-                paused=CASE WHEN unanswered_count+?>=max_unanswered THEN 1 ELSE paused END,
-                pause_reason=CASE WHEN unanswered_count+?>=max_unanswered THEN 'unanswered' ELSE pause_reason END,
-                updated_at=? WHERE id=1''', (completed_at.date().isoformat(), generated, sent + int(proactive),
-                                           sleep_sent, next_due, int(proactive), int(proactive), int(proactive), now))
+            if proactive:
+                db.execute('''UPDATE proactive_chat_state SET generation_status='idle',daily_date=?,generated_count=?,sent_count=?,sleep_sent_count=?,
+                    next_due_at=?, unanswered_count=unanswered_count+?,
+                    paused=CASE WHEN unanswered_count+?>=max_unanswered THEN 1 ELSE paused END,
+                    pause_reason=CASE WHEN unanswered_count+?>=max_unanswered THEN 'unanswered' ELSE pause_reason END,
+                    updated_at=? WHERE id=1''', (completed_at.date().isoformat(), generated, sent + 1,
+                                               sleep_sent, next_due, 1, 1, 1, now))
             return message_id
 
     def fail(self, generation, reason, *, release_unstarted=False, db=None):
@@ -1116,7 +1121,8 @@ class ProactiveChatRecords(WorkContext):
             row = connection.execute("""UPDATE main_conversation_generations SET status=?,error=?
                 WHERE id=? AND status='generating' RETURNING id,source,started_at""", (status, reason, generation)).fetchone()
             if row is not None:
-                connection.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
+                if row['source'] == 'proactive':
+                    connection.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
                 if release_unstarted:
                     self._release_unstarted(connection, row)
 
