@@ -614,7 +614,7 @@ class RuntimeStore:
             if response and response['path'] and (not name or Path(response['path']).name == name):
                 content = response['content'] or ''
                 digest = sha256(content.encode('utf-8')).hexdigest()
-                if response['published_sha256'] and digest != response['published_sha256']:
+                if digest != response['published_sha256']:
                     raise StateConflict('来源文件快照校验失败。')
                 state = archive_states(db, [task_id]).get((task_id, result))
                 if not state or state[0] not in {'saved', 'separate'}:

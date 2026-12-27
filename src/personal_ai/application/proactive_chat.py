@@ -312,7 +312,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 prior = history[:-1]
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
-                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；明确要交付文件时设置 requires_file=true。'
+                           '新工作引用前文时，用 context_quotes 逐条摘录必要原文，Worker 看不到总会话；引用或派生时用 source_file 指定输入文件。只有用户明确要求输出文件时才设置 requires_file=true；引用文件后只写文字时省略 requires_file。'
                            '修改已有任务时调用 delegate_work 续办。排除旧依据时必须设置 fresh_context=true，'
                            '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，不改写本轮原文。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'

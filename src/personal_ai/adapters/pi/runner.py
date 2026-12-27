@@ -99,7 +99,7 @@ class WorkOperation(BaseModel):
             raise ValueError('只有查询和控制可以按工作区筛选')
         if self.context_quotes and not self.fresh_context and self.kind not in {'new_task'}:
             raise ValueError('只有新工作或重建时可摘录材料')
-        if self.requires_file and self.kind not in {'new_task'}:
+        if self.requires_file and self.kind not in {'new_task', 'reference', 'fork'}:
             raise ValueError('仅新建工作可指定文件交付')
         if self.fresh_context and self.kind not in {'task_append'}:
             raise ValueError('干净重建只适用于已有任务的续办')
@@ -149,7 +149,7 @@ class WorkRoute(BaseModel):
             raise ValueError('只有查询和控制可以按工作区筛选')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
             raise ValueError('只有新工作或重建时可摘录材料')
-        if self.requires_file and self.action not in {'current', 'project'}:
+        if self.requires_file and self.action not in {'current', 'project', 'reference', 'fork'}:
             raise ValueError('仅新建工作可指定文件交付')
         if self.fresh_context and self.action != 'resume':
             raise ValueError('干净重建只适用于已有任务的续办')
