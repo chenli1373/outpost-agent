@@ -182,7 +182,9 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
         runtime_upgrade = upgrade_runtime and any(
             table in tables and not columns.issubset(row[1] for row in original.execute(f'PRAGMA table_info({table})'))
             for table, columns in required_columns.items())
-        if dispatch_tables <= tables and not runtime_upgrade:
+        chat_upgrade = 'main_conversation_generations' in tables and not any(
+            row[1] == 'main_session_id' for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
+        if dispatch_tables <= tables and not runtime_upgrade and not chat_upgrade:
             return None
         # SQLite backup 包括已提交的 WAL，不复制运行锁或外部配置。
         with NamedTemporaryFile(dir=path.parent, prefix='before-dispatch-', suffix='.sqlite3', delete=False) as f:
@@ -195,7 +197,8 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
             for table in tables.intersection(dispatch_tables | {'main_work_tasks', 'runtime_tasks', 'runtime_sessions',
                                               'runtime_messages', 'runtime_events', 'runtime_model_calls',
                                               'runtime_attempts', 'runtime_input_queue', 'runtime_artifacts',
-                                              'runtime_delivery_attempts', 'main_conversation_messages'}):
+                                              'runtime_delivery_attempts', 'main_conversation_messages',
+                                              'main_conversation_generations', 'main_conversation_tool_events'}):
                 count = f'SELECT count(*) FROM {table}'
                 if original.execute(count).fetchone() != check.execute(count).fetchone():
                     raise StateConflict('备份期间工作记录已变化，未升级。')

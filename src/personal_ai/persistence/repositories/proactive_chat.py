@@ -156,6 +156,16 @@ class ProactiveChatRecords(WorkContext):
                     session_id = self._active_session(db)
                     db.execute('''UPDATE main_conversation_messages SET session_id=? WHERE id>(
                         SELECT hidden_through_message_id FROM proactive_chat_state WHERE id=1)''', (session_id,))
+            if 'main_session_id' not in generation_columns:
+                # 旧回合只能从已提交的回复确认归属，错误或删除后的孤立记录不归入当前会话。
+                db.execute('ALTER TABLE main_conversation_generations ADD COLUMN main_session_id INTEGER')
+                db.execute("""UPDATE main_conversation_generations AS g SET main_session_id=(
+                    SELECT m.session_id FROM main_conversation_messages m
+                    JOIN main_conversation_sessions s ON s.id=m.session_id
+                    WHERE m.id=g.message_id AND m.role='assistant' AND s.work_thread=0
+                    AND s.id NOT IN (SELECT session_id FROM proactive_chat_sessions))
+                    WHERE g.source='reply' AND g.proactive_session_id IS NULL""")
+            db.execute('CREATE INDEX IF NOT EXISTS conversation_generation_owner ON main_conversation_generations(main_session_id,id)')
             # 只在升级时划定历史边界，避免以后新增的偏好让无关旧对话突然不可用。
             if not db.execute("SELECT 1 FROM settings WHERE key='legacy_recall_through'").fetchone():
                 through = 0
@@ -376,19 +386,20 @@ class ProactiveChatRecords(WorkContext):
 
 
     def tool_events(self, generation_id=None, *, limit=100):
-        query = """SELECT generation_id,tool,phase,status,detail,created_at
-                   FROM main_conversation_tool_events"""
+        query = """SELECT e.generation_id,e.tool,e.phase,e.status,e.detail,e.created_at
+                   FROM main_conversation_tool_events e JOIN main_conversation_generations g ON g.id=e.generation_id
+                   WHERE g.main_session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)"""
         args = []
         if generation_id is not None:
-            query += ' WHERE generation_id=?'
+            query += ' AND e.generation_id=?'
             args.append(generation_id)
-        query += ' ORDER BY id DESC LIMIT ?'
+        query += ' ORDER BY e.id DESC LIMIT ?'
         args.append(max(1, min(int(limit), 500)))
         with self.store.session() as db:
             rows = db.execute(query, args).fetchall()
         return [dict(row) | {'detail': json.loads(row['detail'])} for row in rows]
 
-    def get(self):
+    def get(self, *, main=False, session_id=None):
         with self.store.session() as db:
             db.execute('BEGIN')
             state = dict(db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone())
@@ -398,7 +409,10 @@ class ProactiveChatRecords(WorkContext):
             state['cost'] = {'status': 'unknown', 'amount': None}
             rows = [dict(row) for row in db.execute("SELECT * FROM model_calls WHERE kind='main_conversation' ORDER BY id")]
             state['usage'] = self.store.call_usage(rows)
-            state['generations'] = [dict(row) for row in db.execute('SELECT * FROM main_conversation_generations ORDER BY id DESC LIMIT 32')]
+            owner = (session_id or state['session_id']) if main else state['proactive_session_id']
+            column = 'main_session_id' if main else 'proactive_session_id'
+            state['generations'] = [dict(row) for row in db.execute(
+                f'SELECT * FROM main_conversation_generations WHERE {column}=? ORDER BY id DESC LIMIT 32', (owner,))]
             return state
 
     @staticmethod
@@ -594,11 +608,13 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             return self._active_session(db)
 
-    def require_main_session(self, session_id, *, db=None, allow_work=False):
+    def require_main_session(self, session_id, *, db=None, allow_work=False, allow_archived=False):
         with (self.store.session() if db is None else nullcontext(db)) as connection:
-            if connection.execute('''SELECT 1 FROM main_conversation_sessions WHERE id=? AND archived=0
+            if connection.execute('''SELECT 1 FROM main_conversation_sessions WHERE id=? AND (archived=0 OR ?)
                 AND (work_thread=0 OR ?) AND id NOT IN (SELECT session_id FROM proactive_chat_sessions)''',
-                                  (session_id, allow_work)).fetchone() is None:
+                                  (session_id, allow_archived, allow_work)).fetchone() is None:
+                if allow_archived:
+                    raise StateConflict('总会话不存在，请刷新列表')
                 raise StateConflict('共享的总会话已归档或删除，请在电脑端重新共享')
 
     @staticmethod
@@ -670,9 +686,7 @@ class ProactiveChatRecords(WorkContext):
     def manage_main_session(self, number, action, title=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('''SELECT archived,work_thread FROM main_conversation_sessions WHERE id=?''', (number,)).fetchone()
-            if row is None or row['work_thread']:
-                raise StateConflict('总会话不存在，请刷新列表')
+            self.require_main_session(number, db=db, allow_archived=True)
             if action == 'rename':
                 if not title or not str(title).strip():
                     raise StateConflict('会话名称不能为空')
@@ -773,10 +787,7 @@ class ProactiveChatRecords(WorkContext):
         return dict(row)
 
     def proactive_history(self, session_id):
-        with self.store.session() as db:
-            if not db.execute('SELECT 1 FROM proactive_chat_sessions WHERE session_id=?', (session_id,)).fetchone():
-                raise KeyError(session_id)
-            return self.messages(session_id=session_id)
+        return self.messages(session_id=session_id, proactive_session=True)
 
     def require_proactive_session(self, session_id, *, writable=False):
         with self.store.session() as db:
@@ -877,7 +888,7 @@ class ProactiveChatRecords(WorkContext):
         count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
         return self._ready(row, now, count)
 
-    def reserve(self, *, now=None, has_runnable_work=False, source='proactive', proactive_session=False):
+    def reserve(self, *, now=None, has_runnable_work=False, source='proactive', proactive_session=False, session_id=None):
         now = now or self.clock()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -909,11 +920,19 @@ class ProactiveChatRecords(WorkContext):
                                (self._due(now, row=row, consumed=sent + int(source == 'proactive')), now.isoformat()))
             if has_runnable_work:
                 return None
-            target_session = self._proactive_session(db) if proactive_session else None
+            companion = proactive_session or source == 'proactive'
+            target_session = main_session = None
+            if companion:
+                target_session = self._proactive_session(db)
+                if session_id is not None or target_session is None:
+                    raise StateConflict('主动聊天已变化，请刷新后重试')
+            else:
+                main_session = session_id or row['session_id']
+                self.require_main_session(main_session, db=db)
             generation = db.execute('''INSERT INTO main_conversation_generations(
-                source,status,activity_at,started_at,activity_revision,proactive_session_id)
-                VALUES (?,'generating',?,?,?,?) RETURNING id''',
-                (source, row['activity_at'], now.isoformat(), row['activity_revision'], target_session)).fetchone()[0]
+                source,status,activity_at,started_at,activity_revision,proactive_session_id,main_session_id)
+                VALUES (?,'generating',?,?,?,?,?) RETURNING id''',
+                (source, row['activity_at'], now.isoformat(), row['activity_revision'], target_session, main_session)).fetchone()[0]
             if source == 'proactive':
                 db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
                     generated_count=?,sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
@@ -1039,25 +1058,6 @@ class ProactiveChatRecords(WorkContext):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
-    def transfer_topic(self, generation, message, *, session_id=None):
-        # 只移动本轮用户消息。主动历史、模型的私聊回复与记忆不进入主会话。
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
-            owner = session_id or self._active_session(db)
-            self.require_main_session(owner, db=db)
-            changed = db.execute("""UPDATE main_conversation_generations SET status='completed',message_id=?
-                WHERE id=? AND status='generating' AND source='reply' AND activity_revision=(
-                    SELECT activity_revision FROM proactive_chat_state WHERE id=1)""", (message, generation))
-            if not changed.rowcount or not db.execute("""UPDATE main_conversation_messages SET session_id=?
-                    WHERE id=? AND role='user' AND session_id=? AND id=(
-                    SELECT last_message_id FROM proactive_chat_state WHERE id=1)""",
-                    (owner, message, self._proactive_session(db))).rowcount:
-                raise StateConflict('话题已变化，请查看最新消息。')
-            db.execute('INSERT INTO main_work_index VALUES (?,?)', (message, classify('user',
-                db.execute('SELECT content FROM main_conversation_messages WHERE id=?', (message,)).fetchone()[0])))
-            db.execute("UPDATE proactive_chat_state SET generation_status='idle' WHERE id=1")
-        return message
-
     def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False):
         completed_at = self.clock()
         now = completed_at.isoformat()
@@ -1070,6 +1070,13 @@ class ProactiveChatRecords(WorkContext):
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
+            companion = proactive_session or row['source'] == 'proactive'
+            if companion:
+                if (session_id is not None or row['proactive_session_id'] is None or work_request is not None
+                        or draft_base or new_draft or direct_work):
+                    raise StateConflict('主动聊天回复与原会话不匹配')
+            elif not row['main_session_id'] or row['main_session_id'] != (session_id or state['session_id']):
+                raise StateConflict('总会话回复与原会话不匹配')
             if check_memory is not None:
                 check_memory(db)
             if work_request is not None:
@@ -1607,11 +1614,12 @@ class ProactiveChatRecords(WorkContext):
         """
         with self.store.session() as db:
             if proactive_session:
-                session_id = self._proactive_session(db) or 0
-            elif session_id is not None and db.execute('SELECT 1 FROM proactive_chat_sessions WHERE session_id=?', (session_id,)).fetchone():
-                pass
-            elif session_id is not None and session_id == self._proactive_session(db):
-                raise KeyError(session_id)
+                if session_id is None:
+                    session_id = self._proactive_session(db) or 0
+                elif not db.execute('SELECT 1 FROM proactive_chat_sessions WHERE session_id=?', (session_id,)).fetchone():
+                    raise KeyError(session_id)
+            elif session_id:
+                self.require_main_session(session_id, db=db, allow_work=True, allow_archived=True)
             content = ('coalesce((SELECT content FROM local_reply_receipts WHERE message=main_conversation_messages.id),content)'
                        if display else 'content')
             visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages

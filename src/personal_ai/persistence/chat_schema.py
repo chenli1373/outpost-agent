@@ -6,8 +6,9 @@ import sqlite3
 from .database import StateConflict
 
 
-_KEY = 'main_conversation_schema_v4'
-_PREVIOUS = ('main_conversation_schema_v1', 'main_conversation_schema_v2', 'main_conversation_schema_v3')
+_VERSION = 5
+_KEY = f'main_conversation_schema_v{_VERSION}'
+_PREVIOUS = tuple(f'main_conversation_schema_v{i}' for i in range(1, _VERSION))
 _V3_SESSION_SUFFIX = ', custom_title TEXT, work_thread INTEGER NOT NULL DEFAULT 0, thinking_level TEXT)'
 
 
@@ -41,7 +42,7 @@ def chat_version(db):
         receipt = json.loads(rows[0][1])
     except (TypeError, ValueError):
         receipt = None
-    version = int(rows[0][0][-1])
+    version = int(rows[0][0].rsplit('_v', 1)[1])
     if isinstance(receipt, dict) and receipt.get('result') in ('adopted', 'applied'):
         checksum = receipt.get('checksum')
         if checksum and (checksum == _digest(db) or
@@ -116,7 +117,8 @@ def _migrate_legacy_names(db):
 def begin_upgrade(db, script):
     db.execute('BEGIN IMMEDIATE')
     _migrate_legacy_names(db)
-    if (db.execute('SELECT 1 FROM settings WHERE key IN (?,?,?,?)', (_KEY, *_PREVIOUS)).fetchone()
+    placeholders = ','.join('?' for _ in range(_VERSION))
+    if (db.execute(f'SELECT 1 FROM settings WHERE key IN ({placeholders})', (_KEY, *_PREVIOUS)).fetchone()
             and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_conversation_memory_recall'").fetchone()):
         # Only the derived recall ledger can be rebuilt. Check the original digest
         # before committing the repair and hide old replies with unknown provenance.
@@ -126,12 +128,12 @@ def begin_upgrade(db, script):
         db.execute("""INSERT OR REPLACE INTO settings(key,value)
             SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM main_conversation_messages""")
     version = chat_version(db)
-    if version == 4:
+    if version == _VERSION:
         return None
     if version:
         # The original schema was verified above. Replace its receipt in the same transaction.
         db.execute('DELETE FROM settings WHERE key=?', (_PREVIOUS[version - 1],))
-        if version == 3:
+        if version in (3, 4):
             return 'adopted'
     db.execute('DROP TABLE IF EXISTS main_shared_questions')
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='main_conversation_messages'").fetchone()
@@ -153,6 +155,7 @@ def finish_upgrade(db, result):
         chat_version(db)
         return
     for table, names in {
+        'main_conversation_generations': 'id source status message_id main_session_id proactive_session_id',
         'main_conversation_messages': 'id role source content created_at session_id image_count',
         'main_conversation_memory_recall': 'message available selected memory_ids estimated_tokens diagnostics',
         'main_conversation_sessions': 'id archived model_selection custom_title work_thread thinking_level',

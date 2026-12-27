@@ -158,7 +158,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
     observe_tick = observe_tick or records.observe_tick
     if source == 'proactive':
         observe_tick()
-    generation = records.reserve(has_runnable_work=bool(busy()), source=source, proactive_session=proactive_session)
+    generation = records.reserve(has_runnable_work=bool(busy()), source=source,
+                                 proactive_session=proactive_session, session_id=session_id)
     if generation is None:
         return None
     try:

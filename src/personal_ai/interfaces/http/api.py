@@ -6047,6 +6047,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def main_conversation_history(limit: int | None = Query(default=None, ge=1, le=100),
                                  before_id: int | None = Query(default=None, gt=0, le=2**63 - 1),
                                  session_id: int | None = Query(default=None, gt=0, le=2**63 - 1)):
+        if session_id is not None:
+            proactive.require_main_session(session_id, allow_archived=True)
         saved = proactive.session_model(session_id)
         selection = (saved or model_catalog.selection(model_catalog.default)
                      if model_catalog is not None else native_selection())
@@ -6057,7 +6059,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         has_more = limit is not None and len(rows) > limit
         if has_more:
             rows = rows[-limit:]
-        return {'messages': rows, 'history_has_more': has_more, 'status': proactive.get(),
+        return {'messages': rows, 'history_has_more': has_more,
+                'status': proactive.get(main=True, session_id=session_id),
                 'session_title': proactive.current_session_title() if session_id is None else None,
                 'session_model': selection,
                 'memory_sharing': {**memory.chat_policy(memory_identity),
