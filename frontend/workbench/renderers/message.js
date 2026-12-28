@@ -116,13 +116,17 @@ function readReply(node,text) {
       }
       dataChart(node,headers,rows);continue;
     }
-    const bullet=line.match(/^\s*([-*+]|\d+\.)\s+(.+)/);
+    const bullet=line.match(/^\s*([-*+]|\d{1,9}\.)\s+(.+)/);
     if(bullet){
       const kind=bullet[1].endsWith('.')?'ol':'ul';
-      if(group?.localName!==kind)group=element(node,kind);
+      if(group?.localName!==kind) {
+        group=element(node,kind);
+        if(kind==='ol')group.start=Number(bullet[1].slice(0,-1));
+      }
       inlineText(element(group,'li'),bullet[2]);continue;
     }
-    group=null;if(!line.trim())continue;
+    if(!line.trim())continue;
+    group=null;
     const title=line.match(/^(#{1,6})\s+(.+)/);
     if(title)inlineText(element(node,title[1].length>2?'h3':'h2'),title[2]);
     else if(/^>\s?/.test(line))inlineText(element(node,'blockquote'),line.replace(/^>\s?/,''));
