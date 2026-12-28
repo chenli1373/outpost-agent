@@ -4040,6 +4040,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 settings['delegated'] = True
             if profile and profile.get('node_image'):
                 settings['project_checks'] = True
+            if profile and profile.get('desktop_mode'):
+                settings['desktop_mode'] = profile['desktop_mode']
+                if settings['desktop_mode'] == 'auto' and not settings.get('delegated'):
+                    settings['desktop_mode'] = 'ask'
+                    settings['review_expired'] = True
             if project_path:
                 settings.update(runtime_service.directory_trust(project_work().resolve(project_path)))
             return settings
@@ -4053,9 +4058,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '无法启用智能审批，请核对办公镜像和已安装的办公 Skill。') from error
 
         @app.get('/runtime/smart-trust')
-        def preview_smart_trust():
-            from ...policy.smart import smart_profile
+        def preview_smart_trust(desktop_mode: Literal['auto', 'full'] | None = None):
+            from ...policy.smart import desktop_profile, smart_profile
             try:
+                if desktop_mode:
+                    return desktop_profile(sandbox, desktop_mode)
                 return smart_profile(sandbox, skill_library)
             except (ValueError, OSError) as error:
                 raise HTTPException(422, '请核对沙箱镜像与办公包。') from error
@@ -4063,16 +4070,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.put('/runtime/project-permissions')
         async def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
                                        fingerprint: str | None = None, project_checks: bool = False,
-                                       delegated: bool = False):
+                                       delegated: bool = False, desktop_mode: Literal['auto', 'full'] | None = None):
+            if desktop_mode and (not managed_runtime or mode != 'smart' or not project_checks
+                                 or delegated != (desktop_mode == 'auto')):
+                raise HTTPException(422, '请重新核对工作权限和审批范围。')
             if delegated and (not managed_runtime or mode != 'smart' or not project_checks):
                 raise HTTPException(422, '替我审批需要确认项目检查范围。')
             if delegated and not os.environ.get('DEEPSEEK_API_KEY', '').strip():
                 raise HTTPException(409, '请先配置 DeepSeek 网页服务，或使用 /permissions smart 仅开启本地规则。')
             profile = None
             if mode == 'smart':
-                profile = preview_smart_trust() if project_checks else preview_office_trust()
+                profile = preview_smart_trust(desktop_mode) if project_checks else preview_office_trust()
                 if profile['fingerprint'] != fingerprint:
-                    raise HTTPException(409, '办公环境未确认或已经变化，请重新核对。')
+                    raise HTTPException(409, '授权范围或运行环境已变化，请重新核对。')
             updated = runtime_service.runtime.project_permission_mode(mode, profile=profile)
             if managed_runtime:
                 revision = runtime_service.approval_reviewer.configure(delegated, delegated=delegated)
@@ -4223,6 +4233,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if not access['trusted'] and (wechat_generation is not None or root != Path(launch_directory).resolve()):
                 raise StateConflict('请先在本机核对并授权目标目录，尚未派发。')
             trust = 'saved' if access['trusted'] else None
+            # Only the original local instruction may enter an independent review, never a
+            # worker transcript, quoted material or a model-generated assignment prompt.
+            desktop_review = None
+            if entry == 'desktop' and wechat_generation is None:
+                desktop_review = runtime_service.desktop_review(prompt)
             if selected and action in {'reference', 'fork'}:
                 require_task_model(selected['id'])
                 source_file = route.get('source_file')
@@ -4264,6 +4279,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, batch_item=batch_item, existing_material_only=text_only,
+                    desktop_review=None if text_only else desktop_review,
                     directory_trust=None if text_only else trust, project_rules_choice=None if text_only else 'keep',
                     smart_project=managed_runtime and trust == 'saved' and not text_only and wechat_generation is None,
                     requires_file=route.get('requires_file'),
@@ -4291,7 +4307,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
-                                               batch_item=batch_item, pinned=pinned, entry=entry,
+                                               batch_item=batch_item, pinned=pinned, entry=entry, desktop_review=desktop_review,
                                                context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')))
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result['status'], 'reused': False, 'queued': False, **input_ref,
@@ -4333,7 +4349,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
         async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=None,
-                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False):
+                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False, desktop_review=None):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4506,7 +4522,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise StateConflict('当前服务暂时无法关联工作，请刷新会话。')
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
-                submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source,
+                submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source, desktop_review=desktop_review,
                                      batch_item=batch_item, pinned=pinned, context_quotes=context_quotes, requires_file=requires_file)
                 if work_source and require_task_model(work_source['task_id']) != selection:
                     raise StateConflict('来源任务和当前模型配置不同，请先核对资料共享范围。')

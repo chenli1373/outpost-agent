@@ -2283,11 +2283,15 @@ class RuntimeStore:
     def _capture_permission(self, db, task_id, active):
         # 本轮目录信任只存在内存中。保留数据库中的撤销、过期和范围约束，不恢复旧轮次授权。
         broker = self.permission_broker(task_id, db=db)
-        if not active or not active.project_access or broker.effective_state in ('expired', 'revoked'):
+        if not active or broker.effective_state in ('expired', 'revoked'):
+            return broker
+        delivery = Path(self.store.path).resolve().parent / 'runtime-workspace' / 'project-delivery' / str(task_id)
+        if active.delivery_access and active.project_delivery == delivery and broker.effective_state == 'declared':
+            return replace(broker, project_delivery=delivery, delivery_access=active.delivery_access)
+        if not active.project_access:
             return broker
         row = db.execute("""SELECT directory,identity,read_only FROM runtime_project_round_access
             JOIN runtime_project_sessions USING(task_id) WHERE task_id=?""", (task_id,)).fetchone()
-        delivery = Path(self.store.path).resolve().parent / 'runtime-workspace' / 'project-delivery' / str(task_id)
         if (not row or Path(row['directory']) != active.project_root or row['identity'] != active.project_identity
                 or active.project_delivery != delivery):
             return broker

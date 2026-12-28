@@ -43,6 +43,7 @@ class PermissionBroker:
     project_identity: str | None = field(default=None, compare=False)
     project_access: Callable[[], bool] | None = field(default=None, compare=False)
     project_delivery: Path | None = field(default=None, compare=False)
+    delivery_access: Callable[[], bool] | None = field(default=None, compare=False)
     unattended: bool = field(default=False, compare=False)
     project_read_only: bool = field(default=False, compare=False)
     project_grant: 'ProjectGrant | None' = field(default=None, compare=False)
@@ -143,6 +144,16 @@ class PermissionBroker:
                     or not self.project_access() or not self.project_grant.active()):
                 return ToolDecision(False, 'project_check_grant_inactive')
             return ToolDecision(True)
+        if (self.delivery_access and self.project_delivery and self.effective_state == 'declared'
+                and not self.unattended and not self.project_read_only
+                and binding.capability in {'document.read', 'artifact.write', 'artifact.edit'}):
+            try:
+                path = Path(call.arguments['path'])
+                if (path.is_absolute() and path.is_relative_to(self.project_delivery) and path.resolve() == path
+                        and not protected_project_path(path) and self.delivery_access()):
+                    return ToolDecision(True)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                return ToolDecision(False, 'project_path_unresolvable')
         if self.project_root is not None:
             capability = binding.capability
             file_capability = capability in {'document.read', 'artifact.write', 'artifact.edit'}

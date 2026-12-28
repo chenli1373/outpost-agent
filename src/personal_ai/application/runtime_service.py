@@ -185,7 +185,7 @@ class RuntimeService:
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
                      admission: ExecutionAdmission | None = None,
                      watch_baseline=False, upload=None, delegated=False, work_source=None, batch_item=None, pinned=False,
-                     context_quotes=None, requires_file=False):
+                     context_quotes=None, requires_file=False, desktop_review=None):
         self._validate_execution_admission(admission, operation='submit')
         if upload:
             upload.check(references, prompt)
@@ -442,6 +442,7 @@ class RuntimeService:
             broker = self._approve_office(task_id, session_id, broker, skill['digest'], reference_entries)
         self._schedule(task_id, session_id, permission=self._project_permission(
             broker, task_id, bound_root, project_access,
+            desktop_review=desktop_review, session_id=session_id,
             checks=smart_project and mode == 'interactive' and not skill_scope and not start_paused),
                        paused=start_paused, ordered_input=ordered_input, upload=upload)
         return RuntimeHandle(task_id, session_id, global_rules_updated=self.runtime.global_rules_updated(session_id),
@@ -451,7 +452,7 @@ class RuntimeService:
         from ..policy.smart import OfficeGrant
 
         trust = self.runtime.office_trust()
-        if not trust:
+        if not trust or trust.get('desktop_mode'):
             return broker
         paths = [Path(path) for path, _ in references]
         sandbox = self.policy_factory().docker_sandbox
@@ -539,22 +540,51 @@ class RuntimeService:
             return None
         return (*access, scheduled or self.runtime.project_permission_mode() == 'unattended', scheduled)
 
-    def _project_permission(self, broker, task_id, root, access, *, checks=False):
-        if not access:
-            return broker
-        bound = self._bind_project_permission(broker, task_id, root, *access)
-        if not checks or not bound or bound.project_read_only or bound.unattended or not access[1]:
+    def desktop_review(self, instruction):
+        """Freeze the approval choice before preparing a local Main → Worker turn."""
+        profile = self.runtime.office_trust()
+        if not profile or not profile.get('desktop_mode'):
+            return None
+        reviewer = self.approval_reviewer
+        if profile['desktop_mode'] == 'auto' and not (reviewer and reviewer.delegated):
+            return None  # independent review is never silently renewed on restart
+        return profile['revision'], reviewer.revision if reviewer else None, instruction
+
+    def _project_permission(self, broker, task_id, root, access, *, checks=False, desktop_review=None, session_id=None):
+        bound = self._bind_project_permission(broker, task_id, root, *access) if access else broker
+        if not bound or bound.project_read_only or bound.unattended or not (desktop_review or checks):
             return bound
         profile = self.runtime.office_trust()
-        if profile and profile.get('node_image'):
+        if not profile:
+            return bound
+        mode = profile.get('desktop_mode')
+        deadline = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+        def active():
+            current = self.runtime.office_trust()
+            return bool(current and current['revision'] == profile['revision'] and
+                        (mode != 'auto' or self.approval_reviewer and self.approval_reviewer.delegated
+                         and self.approval_reviewer.revision == desktop_review[1]))
+
+        if mode:
+            if (not desktop_review or desktop_review[0] != profile['revision'] or not session_id
+                    or not root or bound.effective_state != 'declared'):
+                return bound
+            reviewer = self.approval_reviewer
+            if mode == 'auto':
+                if not reviewer or not reviewer.delegated or reviewer.revision != desktop_review[1]:
+                    return bound
+                if access and access[1]:
+                    reviewer.bind_instruction(task_id, session_id, desktop_review[2])
+            self.runtime.event(task_id, session_id, 'desktop_permission_bound', {
+                'mode': mode, 'trusted_project': bool(access and access[1]), 'expires_at': deadline.isoformat()})
+            if not access:
+                # Deliverables are task-owned. Never turn this grant into project directory trust.
+                return replace(bound, project_delivery=self._project_delivery_directory(task_id),
+                               delivery_access=lambda: datetime.now(timezone.utc) < deadline and active())
+        if checks and access and access[1] and profile.get('node_image'):
             from ..policy.project_checks import ProjectGrant
-
-            def active():
-                current = self.runtime.office_trust()
-                return bool(current and current['revision'] == profile['revision'])
-
-            bound.project_grant = ProjectGrant(active, datetime.now(timezone.utc) + timedelta(minutes=30),
-                                               profile['node_image'], profile.get('image'))
+            bound.project_grant = ProjectGrant(active, deadline, profile['node_image'], profile.get('image'))
         return bound
 
     def _bind_project_permission(self, broker, task_id, root, identity, token, unattended, read_only, *, restoring=False):
@@ -637,7 +667,7 @@ class RuntimeService:
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
                        batch_item=None, requires_file=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, fresh_context=False, context_quotes=None, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
-                       admission: ExecutionAdmission | None = None):
+                       admission: ExecutionAdmission | None = None, desktop_review=None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
         if upload:
             upload.check(references, prompt)
@@ -769,6 +799,7 @@ class RuntimeService:
             return None
         self._schedule(task_id, session_id, permission=self._project_permission(
             watch_permission or permission, task_id, bound_root, project_access,
+            desktop_review=desktop_review, session_id=session_id,
             checks=smart_project and not start_paused and scheduled_due is None and not harness_replay
             and not self.runtime.task(task_id)['skill_scope']), paused=start_paused, ordered_input=ordered_input, upload=upload)
         return RuntimeHandle(task_id, session_id, source_session_id=rotation[0] if rotation else None,

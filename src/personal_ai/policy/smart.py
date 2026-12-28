@@ -95,3 +95,14 @@ def smart_profile(sandbox, skill_library=None):
             except ValueError:
                 pass
     return profile | {'fingerprint': sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()}
+
+
+def desktop_profile(sandbox, mode):
+    """Bind confirmation to one approval strategy and available offline check images."""
+    if mode not in {'auto', 'full'}:
+        raise ValueError('未知工作权限')
+    profile = {'desktop_mode': mode, 'node_image': None, 'image': None, 'packages': {}}
+    if sandbox:
+        checks = smart_profile(sandbox)
+        profile.update(node_image=checks['node_image'], image=checks['image'])
+    return profile | {'fingerprint': sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()}

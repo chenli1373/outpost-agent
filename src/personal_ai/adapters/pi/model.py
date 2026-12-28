@@ -642,8 +642,13 @@ class PiModelAdapter:
             names.extend(name for name in self.proposals if name not in names)
         if 'bash' in names and self._policy is not None and self._policy.project_command_unavailable:
             names.remove('bash')
+        delivery = permission.delivery_access and permission.delivery_access()
+        if delivery:
+            names.extend(name for name in ('read', 'write', 'edit') if name in self._active_tools and name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。'
+        if delivery:
+            guidance += f'文件授权仅限本任务产物目录 {permission.project_delivery}，不包含项目原件。'
         if (self.work_assignment and not permission.unattended and permission.effective_state == 'declared'
                 and self._granted_tools is None):
             guidance += ('需要尚未获准的操作时，只提议下一步必需的最小权限工具，由系统核对并发起首次授权。'
@@ -1268,7 +1273,7 @@ class PiModelAdapter:
             if denial is not None:
                 return self._deny(call, denial)
         scoped_target = None
-        if name in {'read', 'edit', 'write'} and self._permission.project_access is not None:
+        if name in {'read', 'edit', 'write'} and (self._permission.project_access or self._permission.delivery_access):
             try:
                 scoped_target = path.resolve()
             except (OSError, RuntimeError, ValueError):
@@ -1393,7 +1398,8 @@ class PiModelAdapter:
             root = next((root for root in (self._permission.project_delivery, self._permission.project_root)
                          if root is not None and target.is_relative_to(root)), None)
             if root is not None:
-                if not self._permission.project_access() or root.resolve() != root:
+                access = self._permission.project_access or self._permission.delivery_access
+                if not access() or root.resolve() != root:
                     return self._deny(call, 'project_trust_revoked')
                 identity = root.stat()
                 expected = self._permission.project_identity if root == self._permission.project_root else f'{identity.st_dev}:{identity.st_ino}'

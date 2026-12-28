@@ -124,14 +124,17 @@ class ApprovalReviewer:
                 or request.directory_trust != 'saved' or request.start_paused or request.include_git
                 or request.references or request.images):
             return
-        tool, target = 'web_fetch', candidate_link(request.prompt)
+        self.bind_instruction(handle.task_id, handle.session_id, request.prompt)
+
+    def bind_instruction(self, task_id, session_id, prompt):
+        tool, target = 'web_fetch', candidate_link(prompt)
         if not target and self.search:
-            tool, target = 'web_search', candidate_query(request.prompt)
-        topic = research_topic(request.prompt) if self.delegated else None
+            tool, target = 'web_search', candidate_query(prompt)
+        topic = research_topic(prompt) if self.delegated else None
         if topic:
             tool, target = 'web_search', topic
         if target or self.delegated:
-            self.pending[handle.task_id] = Proposal(self.revision, handle.session_id, request.prompt,
+            self.pending[task_id] = Proposal(self.revision, session_id, prompt,
                                                     tool if target else 'local', target or '', monotonic() + 1800, research=bool(topic))
 
     def valid(self, task_id, proposal):
