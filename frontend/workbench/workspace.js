@@ -2552,7 +2552,14 @@ function previewTextObjectUrl(value) {
   return URL.createObjectURL(new Blob([value], {type: 'text/html;charset=utf-8'}));
 }
 
-async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
+function previewFrameReady(frame,signal) {
+  return new Promise(resolve=>{
+    frame.onload=()=>resolve(!signal.aborted);
+    frame.onerror=()=>resolve(false);
+    signal.addEventListener('abort',()=>resolve(false),{once:true});
+  });
+}
+async function previewWorkspaceFile(path, name, preview, {readOnly=false,heading=null}={}) {
   // Reopening a path must recheck the file and its permissions, not reuse old bytes.
   preview.readController?.abort();
   const controller = new AbortController();
@@ -2570,11 +2577,12 @@ async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
     if (data.preview_type === 'pdf' && data.content_base64) {
       const frame = element(preview, 'iframe', '', 'file-preview-pdf');
       const objectUrl = previewBase64ObjectUrl(data.content_base64, data.mime_type || 'application/pdf');
+      const loaded=previewFrameReady(frame,controller.signal);
       frame.src = objectUrl;
       preview.dataset.previewObjectUrl = objectUrl;
       frame.title = data.name || name;
       frame.name = 'outpost-preview-pdf';
-      return;
+      return loaded;
     }
     if (data.preview_type === 'image' && data.content_base64) {
       const image = element(preview, 'img', '', 'file-preview-image');
@@ -2582,7 +2590,7 @@ async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
       image.src = objectUrl;
       preview.dataset.previewObjectUrl = objectUrl;
       image.alt = data.name || name;
-      return;
+      await image.decode();return !controller.signal.aborted;
     }
     // HTML must be rendered in an isolated document, never injected into the
     // workbench DOM.  The empty sandbox blocks scripts, forms, popups and
@@ -2604,9 +2612,10 @@ async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
         rendered = `<!doctype html><html><head>${csp}</head><body>${source}</body></html>`;
       }
       const objectUrl = previewTextObjectUrl(rendered);
+      const loaded=previewFrameReady(frame,controller.signal);
       frame.src = objectUrl;
       preview.dataset.previewObjectUrl = objectUrl;
-      return;
+      return loaded;
     }
     if (data.preview_type === 'binary') {
       element(preview,'strong',data.name||name);
@@ -2619,10 +2628,12 @@ async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
     if(data.editable&&!readOnly)button(bar,'编辑原件',()=>{
       preview.replaceChildren();renderTextDocument(preview,data,name,path);
     });
+    if(readOnly)copyText(bar,data.content||'','复制正文');
     copyText(bar,path,'复制路径');
     const body=element(preview,'div','','file-rendered-document message-text');
-    if(/\.(md|markdown)$/i.test(data.name||name))readReply(body,data.content);
+    if(/\.(md|markdown)$/i.test(data.name||name))readReply(body,heading?issueBody(data.content,heading):data.content);
     else codeBlock(body,data.content||'',(data.name||name).split('.').pop());
+    return Boolean(data.content?.trim());
   } catch {
     if (controller.signal.aborted) return;
     preview.replaceChildren();
@@ -2734,10 +2745,10 @@ function bindPaneResizers() {
 }
 
 function show(name,focus=true) {
-  panel.saveView?.();
   if (name === '定时任务') { openSchedulePage(focus); return; }
   if (name === '设置' && desktop) { openSettingsPage(focus); return; }
   if (pageOverlay && !pageOverlay.hidden) closeWorkspacePage();
+  panel.saveView?.();
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   const wasOpen = Boolean(opened);
@@ -4278,6 +4289,7 @@ async function scheduleSettings(plan=null) {
 }
 
 function setWorkspacePage(name) {
+  if(pageOverlay.leaveReader){panel.inert=false;pageOverlay.leaveReader();}
   drawer(false);
   pageOverlay.hidden=!name;
   pageOverlay.dataset.page=name;
@@ -4299,7 +4311,7 @@ function openSettingsPage(focus) {
   settingsPage(page);
   if(focus)header.focus({preventScroll:true});
 }
-async function openSchedulePage(focus=true) {
+async function openSchedulePage(focus=true,planId=null) {
   setWorkspacePage('定时任务');
   const loading = element(pageOverlay, 'p', '正在读取定时任务…', 'schedule-summary');
   loading.setAttribute('role', 'status');
@@ -4308,7 +4320,11 @@ async function openSchedulePage(focus=true) {
     if (!loading.isConnected) return;
     pageOverlay.replaceChildren();
     renderSchedulePage(pageOverlay, plans);
-    if (focus) pageOverlay.querySelector('.schedule-page-header')?.focus({preventScroll:true});
+    const target=planId&&pageOverlay.querySelector(`[data-schedule-id="${planId}"]`);
+    if(target){
+      const group=target.closest('details');if(group)group.open=true;
+      target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:'center'});
+    }else if (focus) pageOverlay.querySelector('.schedule-page-header')?.focus({preventScroll:true});
   } catch (error) {
     if (!loading.isConnected) return;
     pageOverlay.replaceChildren();
@@ -4329,15 +4345,16 @@ function scheduleCreatePrompt() {
 function scheduleTitle(plan) { return plan.spec?.title || plan.spec?.text || '未命名定时任务'; }
 const runLabels = {...states, partial:'部分完成', reminded:'已提醒', missed:'已错过'};
 const deliveryLabels = {pending:'待发送',sending:'发送中',sent:'已发送',failed:'发送失败',unknown:'发送结果未知，请先核对微信',revoked:'授权已失效'};
-function openReport(path,title) {
+function openReport(path,plan_id,due) {
   if (area === 'proactive') setArea('daily');
   if (area === 'proactive') return;
   workTab='定时';
   show('工作环境');
-  panel.openDocument('artifacts/'+path, title + '.' + path.split('.').pop());
+  if(panel.openIssue)panel.openIssue(plan_id,due,path);
+  else panel.openDocument?.('artifacts/'+path,path.split('/').pop());
 }
 function renderScheduleCard(parent, plan, history) {
-  const row = element(parent,'article','','schedule-card');
+  const row = element(parent,'article','','schedule-card');row.dataset.scheduleId=plan.id;
   const main = element(row,'div','','schedule-row-main');
   element(main,'strong',scheduleTitle(plan));
   element(main,'span',scheduleFrequency(plan)+' · Outpost'+(plan.spec.wechat_generation ? '、微信' : ''),'schedule-frequency');
@@ -4356,7 +4373,7 @@ function renderScheduleCard(parent, plan, history) {
       try {
         const data = await readSchedules('/history?plan_id='+plan.id);
         const result = data.runs.find(r=>r.due === latest.due)?.documents.markdown;
-        if (result && item.isConnected) openReport(result,scheduleTitle(plan)); else history(plan.id);
+        if (result && item.isConnected) openReport(result,plan.id,latest.due); else history(plan.id);
       } catch { item.textContent='暂时无法读取，重试'; }
     });
   }
@@ -4438,7 +4455,7 @@ function renderScheduleHistory(parent, plans, selected) {
           try { await writeSchedule(`/${run.plan_id}/retry`,{confirmed:true,due:run.due}); load(); }
           catch(error){item.disabled=false;item.textContent=error.message;}
         });
-        for (const [type,path] of Object.entries(run.documents)) button(actions,type==='markdown'?'查看报告':type.toUpperCase(),()=>openReport(path,run.title));
+        for (const [type,path] of Object.entries(run.documents)) button(actions,type==='markdown'?'查看报告':type.toUpperCase(),()=>openReport(path,run.plan_id,run.due));
         if (run.task_id && run.session_id) button(actions,'打开执行会话',()=>{closeWorkspacePage();openTask({id:run.task_id,title:run.title});});
       }
       if (data.more) button(rows,'加载更多',e=>{e.currentTarget.remove();load(data.runs.at(-1));});
@@ -4783,6 +4800,7 @@ if (live) {
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); if (!window.webkit?.messageHandlers?.loadSession) await reconcileThreads(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
+  if(desktop)setInterval(refreshLibraryBadge, 45000);
   setInterval(loadWechatSessionSnapshot, 12000);
   setInterval(pollConversation, 1500);
   setInterval(pollProactiveSession, 1500);
