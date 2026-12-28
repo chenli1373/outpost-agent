@@ -21,6 +21,8 @@ function updateWorkSpace() {
   if(!desktop) return;
   const changed=workStore.select(area,current.id);
   if(changed) {
+    document.body.dataset.space=area;
+    if(area==='daily')workTab=current.workView?.tab||'动态';
     for(const draft of editDrafts.values())draft.open=false;
     $('#usageBox').hidden=true;
     $('#workIsland').replaceChildren();
@@ -43,7 +45,7 @@ function statusPreferences(host) {
   element(box,'strong',area==='proactive'?'聊天状态栏':'总会话状态栏');
   const choices=element(box,'div','','button-row');
   const save=()=>{
-    try {localStorage.setItem('outpost.status',JSON.stringify(barPreferences));}catch{}
+    saveDesktop();
     for(const choice of choices.children)choice.setAttribute('aria-pressed',String(choice.value===barPreferences[area]));
     sessionStatusBar();
   };
@@ -62,8 +64,8 @@ function sessionStatusBar() {
   bar.dataset.density=barPreferences[area]||'standard';
   document.body.classList.toggle('hide-task-metrics',!barPreferences.metrics);
   const usage=workStore.usage, start=workStore.turns.get(area);
-  const failure=area==='daily'&&['offline','stale'].includes(connectionState);
-  const state=failure?'连接待恢复':busy?`${area==='daily'&&!activeRequestId?'读取会话':'处理中'} · ${workDuration((performance.now()-start)/1000)}`:'就绪';
+  const failure=area==='daily'&&(['offline','stale'].includes(connectionState)||!!workStore.error);
+  const state=failure?(workStore.error?'工作状态待核对':'连接待恢复'):busy?`${area==='daily'&&!activeRequestId?'读取会话':'处理中'} · ${workDuration((performance.now()-start)/1000)}`:'就绪';
   bar.hidden=bar.dataset.density==='errors'&&!failure;
   bar.dataset.tone=failure?'warn':busy?'active':'ok';
   const lastTime=usage?.latest?.elapsed_call_seconds;
@@ -82,12 +84,12 @@ function sessionStatusBar() {
   if(usage?.latest?.elapsed_call_seconds!=null)element(box,'small',`上轮调用耗时 ${workDuration(usage.latest.elapsed_call_seconds)}`);
   element(box,'p','上下文占用暂无可靠快照，不用累计 Token 推算。');
 }
+function restoreBarPreferences(saved) {
+  if(!saved)return;
+  for(const scope of ['daily','proactive'])if(['standard','compact','errors'].includes(saved[scope]))barPreferences[scope]=saved[scope];
+  barPreferences.metrics=saved.metrics!==false;
+}
 function initWorkUI() {
-  try {
-    const saved=JSON.parse(localStorage.getItem('outpost.status')||'{}');
-    for(const scope of ['daily','proactive'])if(['standard','compact','errors'].includes(saved[scope]))barPreferences[scope]=saved[scope];
-    barPreferences.metrics=saved.metrics!==false;
-  }catch{}
   const box=$('#usageBox');
   document.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&!box.hidden){e.stopImmediatePropagation();box.hidden=true;$('#usageButton').focus();}
@@ -97,7 +99,7 @@ function initWorkUI() {
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('#sessionBar,#usageBox'))box.hidden=true;});
   setInterval(()=>{
     if(document.hidden)return;
-    if(busy)sessionStatusBar();
+    if(busy && box.hidden)sessionStatusBar();
     if(!workStore.error)thread.querySelectorAll('.group-stats').forEach(paintGroup);
     for(const node of document.querySelectorAll('[data-work-clock]')) {
       const task=workStore.tasks.get(Number(node.dataset.workClock));
@@ -110,6 +112,13 @@ function initWorkUI() {
 function workMessage(host,message) {
   if(!desktop || area!=='daily' || message.blocks_version!==1 || message.session_id!==current.id)return false;
   const block=message.blocks?.[0];
+  if(block?.type==='task_lookup'&&Array.isArray(block.items)&&block.items.length) {
+    const group=element(host,'section','','lookup-results');group.items=block.items;
+    paintLookup(group);
+    const original=element(host,'details','','lookup-source');element(original,'summary','查看原始查询记录');
+    readReply(element(original,'div','','message-text'),message.content);
+    return true;
+  }
   if(block?.type==='task_choice') {
     const card=element(host,'section','','work-card');
     element(card,'strong','要继续哪项工作？');
@@ -136,7 +145,25 @@ function workMessage(host,message) {
   paintTaskCard(card);
   return true;
 }
+function paintLookup(group) {
+  const mark=JSON.stringify([workStore.ready,workStore.error,...group.items.map(i=>workStore.tasks.get(i.task_id)?.revision)]);
+  if(group.dataset.mark===mark)return;
+  group.dataset.mark=mark;group.replaceChildren();
+  for(const item of group.items) {
+    const task=workStore.tasks.get(item.task_id);
+    const row=element(group,'div','','lookup-result');
+    if(!task||task.restricted||workStore.error) {
+      element(row,'strong',workStore.error?'工作状态待核对':!workStore.ready?'正在核对工作…':task?.permission_state==='expired'?'授权已到期，无法查看成果':'原工作暂不可用');continue;
+    }
+    const changed=item.revision!==task.result_revision;
+    element(row,'strong',`${task.title} · ${states[item.status]||'状态待核对'}`);
+    if(changed)button(row,'结果有更新，查看要求历史',()=>workDetail(task,'history'));
+    else for(const asset of task.artifacts)button(row,`${asset.name||'查看回复'}　↗`,()=>workArtifact(task,asset),'work-output');
+    button(row,'查看当前进度',()=>workDetail(task));
+  }
+}
 function updateTaskCards() {
+  for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
   taskGroups();
   for(const notice of workStore.notices?.items||[]) {
@@ -164,10 +191,11 @@ function paintTaskCard(card) {
   } else card.replaceChildren();
   card.dataset.mark=mark;
   if(!task||task.restricted){
-    element(card,'strong',workStore.ready?'原工作暂不可用':ref.title||'正在读取工作');
+    element(card,'strong',task?.permission_state==='expired'?'授权已到期，无法查看成果':workStore.ready?'原工作暂不可用':ref.title||'正在读取工作');
     if(workStore.error) button(card,'重新连接',()=>workStore.refresh());
     return;
   }
+  if(workStore.error){element(card,'strong','工作状态待核对');button(card,'重新连接',()=>workStore.refresh());return;}
   if(task.latest_receipt!==message.id) {
     card.classList.add('previous');
     button(card,`${task.title} · 第 ${ref.revision} 版要求`,()=>workDetail(task,'history'));
@@ -178,7 +206,7 @@ function paintTaskCard(card) {
   const title=element(card,'div','','work-heading');
   const phase=task.timing?.phase;
   const pending=task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
-  const label=workStore.error?'连接中断':pending?'要求待采用':task.initial_authorization?'等你授权':(phaseNames[phase]||states[task.status]||'待核对');
+  const label=workStore.error?'连接中断':pending?'要求待采用':task.authorization_rejected?'已拒绝授权':task.initial_authorization?'等你授权':(phaseNames[phase]||states[task.status]||'待核对');
   card.dataset.tone=task.initial_authorization||task.status==='blocked'||workStore.error?'warn':pending||task.status==='running'?'active':task.status==='completed'?'ok':'quiet';
   element(title,'strong',task.title||ref.title||'工作任务');
   element(title,'span',label,'work-chip');

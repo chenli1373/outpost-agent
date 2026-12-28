@@ -512,7 +512,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
-                            r'|/runtime/work-notices(?:\?before=[1-9][0-9]{0,18})?', self.path):
+                            r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?', self.path):
                 return self.workbench_data()
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-tree':
@@ -623,7 +623,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             if re.fullmatch(r'/main-conversation/[1-9][0-9]{0,18}/(?:work-snapshot|tasks/[1-9][0-9]{0,18}/'
-                            r'(?:requirements|choice|initial-authorization))|/runtime/work-notices/read', self.path):
+                            r'(?:requirements|choice|initial-authorization))|/runtime/work-notices/(?:read|preferences)', self.path):
                 return self.workbench_data(write=True)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',

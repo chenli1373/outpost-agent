@@ -10,7 +10,7 @@ import gi
 
 gi.require_version('Gtk', '3.0')
 gi.require_version('WebKit2', '4.0')
-from gi.repository import Gio, GLib, Gtk, WebKit2
+from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
 
 
 def save(path, data):
@@ -207,19 +207,29 @@ def main():
     window.connect('configure-event', configure)
     app.connect('activate', lambda *_: window.present())
     action('daily', '主会话', lambda: evaluate("setArea('daily')"), '<Primary>1')
-    action('work', '工作任务', lambda: evaluate("setArea('work')"), '<Primary>2')
+    action('companion', '主动聊天', lambda: evaluate("setArea('proactive')"), '<Primary>2')
     for value, label in [('system', '跟随系统'), ('light', '浅色'), ('dark', '深色')]:
         item = Gio.SimpleAction.new('theme-' + value, None)
         item.connect('activate', lambda *_, mode=value: evaluate(f"$('#theme').value='{mode}'; theme(); saveDesktop();"))
         app.add_action(item)
         menu.append('外观 · ' + label, 'app.theme-' + value)
-    task = Gio.SimpleAction.new('task', GLib.VariantType.new('s'))
+    task = Gio.SimpleAction.new_stateful('task', GLib.VariantType.new('s'), GLib.Variant('b', False))
+
+    def visibility(*_):
+        surface = window.get_window()
+        visible = window.get_visible() and surface is not None and not surface.get_state() & Gdk.WindowState.ICONIFIED
+        task.set_state(GLib.Variant('b', visible))
+
+    window.connect('map', visibility)
+    window.connect('hide', visibility)
+    window.connect('window-state-event', visibility)
 
     def show_task(_, number):
         window.present()
         value = number.get_string()
-        if value.isascii() and value.isdigit():
-            evaluate(f"pollActivity().then(()=>{{const row=lastActivityTasks.find(t=>String(t.id)==='{value}'); if(row) openTask(row);}})")
+        parts = value.split(':')
+        if len(parts) <= 2 and all(v.isascii() and v.isdigit() and 0 < len(v) <= 16 for v in parts):
+            evaluate('openDesktopWork(' + json.dumps(value) + ')')
 
     task.connect('activate', show_task)
     app.add_action(task)
