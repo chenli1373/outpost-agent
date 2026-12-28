@@ -130,6 +130,7 @@
     .main-content { flex: 1; overflow: auto; padding: 8px 30px 24px; }
     .conversation { max-width: 760px; margin: 0 auto; }
     .message { display: flex; gap: 12px; margin: 22px 0; }
+    .message:nth-last-child(n+61) { content-visibility: auto; contain-intrinsic-block-size: auto 120px; }
     .avatar { flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--surface-soft); color: var(--muted); }
     .message.assistant .avatar { background: var(--blue-soft); color: var(--blue); }
     .message-body { min-width: 0; flex: 1; }
@@ -1925,7 +1926,7 @@
     background: transparent;
   }
   [data-desktop="true"] .environment-document-split .file-preview-host {
-    align-items: flex-start;
+    align-items: stretch;
     overflow: auto;
   }
   [data-desktop="true"] .environment-document-split .file-preview-host > .environment-empty {
@@ -1970,6 +1971,7 @@
   }
 }
 </style>
+<link rel="stylesheet" href="components/work.css">
 </head>
 <body data-layout="c">
 <a class="skip-link" href="#mainContent">跳到主要内容</a>
@@ -1994,6 +1996,7 @@
       <header class="main-header"><button id="menu" class="panel-toggle-button nav-toggle-button" aria-controls="mainContent" aria-expanded="true" aria-label="收起导航栏" title="收起导航栏"><span class="nav-toggle-icon" aria-hidden="true"></span></button><div class="main-heading"><div id="context" class="eyebrow"></div><h1></h1><div class="desktop-meta" aria-live="polite"><span id="desktopBinding" class="desktop-meta-binding"></span><span id="desktopState">准备就绪</span><span class="desktop-meta-next" id="desktopNext"></span></div></div><button id="panelButton" class="panel-toggle-button" aria-controls="details" aria-expanded="false" aria-label="打开工作环境" title="打开工作环境"><span class="panel-toggle-icon" aria-hidden="true"></span></button></header>
       <div class="main-content"><div class="conversation"></div></div>
       <button id="jumpLatest" class="jump-latest" type="button" hidden>↓ 有新消息</button>
+      <div id="workIsland"></div>
       <div class="composer">
         <div id="outbox" aria-live="polite"></div>
         <div id="recovery" aria-live="polite"></div>
@@ -2004,6 +2007,8 @@
         <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
         <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><button type="button" class="quiet-button" id="modelPicker" aria-expanded="false" aria-controls="modelMenu" hidden>选择模型</button><div id="modelMenu" hidden role="group" aria-label="选择模型与思考强度"></div><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
+      <section id="usageBox" hidden></section>
+      <div id="sessionBar" hidden><span id="sessionPulse"></span><button id="usageButton" class="quiet-button"></button><button class="quiet-button" id="contextButton" title="查看上下文与用量">◯ 上下文</button></div>
     </main>
     <div id="inspectorResizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作环境宽度" tabindex="0"></div>
     <aside class="inspector" id="details" aria-label="工作环境" hidden></aside>
@@ -2013,5 +2018,9 @@
 <dialog aria-label="快速查找"><button class="quiet-button" id="close" style="float:right">关闭</button><h2>快速查找</h2>
 <input autofocus type="search" placeholder="搜索会话或操作" aria-label="搜索会话或操作" role="combobox" aria-expanded="true" aria-controls="options" autocomplete="off">
 <div id="options" role="listbox" aria-label="搜索结果"></div></dialog>
+<script src="state/work.js"></script>
+<script src="components/work.js"></script>
+<script src="panels/work.js"></script>
+<script src="renderers/message.js"></script>
 <script src="workspace.js"></script>
 </body></html>
