@@ -67,3 +67,11 @@
 #contextButton::before{content:'';display:inline-block;width:13px;height:13px;border-radius:50%;margin-right:5px;vertical-align:-2px;background:conic-gradient(var(--blue) var(--used,0%),var(--edge) 0);-webkit-mask:radial-gradient(circle,transparent 42%,black 46%);mask:radial-gradient(circle,transparent 42%,black 46%)}
 #usageBox{overflow-wrap:anywhere}
 #usageBox small{line-height:1.55}
+.context-heading,#usageBox .context-meta{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.context-heading strong+strong{color:var(--blue);font-size:18px}
+.context-track{height:6px;margin:8px 0;background:var(--edge);border-radius:8px;overflow:hidden}
+.context-track div{height:100%;background:var(--blue);border-radius:inherit}
+.context-parts summary{cursor:pointer;padding:9px 0;font-weight:550}
+.context-parts summary span{float:right;color:var(--muted);font-weight:400}
+.context-parts .usage-line{color:var(--muted);padding:5px 0}
+#usageBox .context-meta{margin:8px 0 0}
