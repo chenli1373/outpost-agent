@@ -55,7 +55,7 @@ from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
 from ...application.work_rules import project_work_prompt, revision
 from ...application.project_followup import ProjectFollowup
-from ...persistence.repositories import project_watch
+from ...persistence.repositories import project_watch, work_notices, work_snapshot
 from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
@@ -248,6 +248,18 @@ class WeChatMemorySharing(BaseModel):
     mode: Literal['channel', 'combined', 'off']
     expected_identity: str | None = None
     epoch: str | None = None
+
+
+class WorkSnapshotRequest(BaseModel, extra='forbid'):
+    known: dict[Annotated[str, Field(pattern=r'^[1-9][0-9]{0,18}$')],
+                Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(default_factory=dict, max_length=4096)
+
+
+class NoticeRead(BaseModel, extra='forbid'):
+    session_id: int = Field(strict=True, gt=0, lt=2**63)
+    through: int = Field(strict=True, gt=0, lt=2**63)
+    action: Literal['read', 'read_through', 'opened']
+    artifact_id: int | None = Field(default=None, strict=True, gt=0, lt=2**63)
 
 
 class MainConversationMemorySharing(BaseModel):
@@ -2126,7 +2138,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                     text += '\n\n依赖旧版的任务 ' + '、'.join(f'#{n}' for n in affected) + ' 可能过期，未自动重做。'
                             proactive.deliver_work_result(db, task_id, input_id, text, notice,
                                 provisional=event['status'] in {'blocked', 'awaiting_user', 'output_limit'},
-                                outcome=snapshot['outcome'])
+                                outcome=snapshot['outcome'], artifact=(snapshot['result'] or {}).get('id'))
                             return snapshot
                     except Exception:
                         logger.exception('failed to deliver Runtime result to main conversation', extra={'task_id': task_id})
@@ -2158,7 +2170,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 idempotency_key=f'desktop:{task["id"]}:{outcome_id}',
                                 status='sending')
                         try:
-                            desktop_notifications.finished(event)
+                            job = desktop_notifications.finished(event)
                         except Exception as error:
                             if delivery:
                                 runtime_store.finish_delivery(delivery['id'], 'unknown',
@@ -2166,7 +2178,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             raise
                         else:
                             if delivery:
-                                runtime_store.finish_delivery(delivery['id'], 'sent')
+                                # 提交异步发送不等于已提醒；进程失败和退出取消保留真实状态。
+                                def delivered(result):
+                                    if result.cancelled():
+                                        status = 'unknown'
+                                    else:
+                                        status = 'sent' if not result.exception() and result.result() else 'failed'
+                                    try:
+                                        runtime_store.finish_delivery(delivery['id'], status)
+                                    except (KeyError, StateConflict):
+                                        logger.info('桌面通知记录已移除或状态已变更，忽略迟到回执')
+
+                                if job is not None:
+                                    job.add_done_callback(delivered)
+                                else:
+                                    runtime_store.finish_delivery(delivery['id'], 'unknown')
 
                 def check_runtime_dependencies(item, *, task_id=None, selected_model=None):
                     required = set(item['dependencies']['capabilities'])
@@ -2741,6 +2767,29 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             attention.update(item['task_id'] for item in pending)
             return {'total': len(tasks), 'running': sum(item['status'] in {'running', 'pending'} for item in tasks),
                     'pending_approval': len(approvals), 'needs_attention': len(attention - approvals)}
+
+        @app.post('/main-conversation/{session_id}/work-snapshot')
+        def main_work_snapshot(session_id: int, request: WorkSnapshotRequest):
+            with store.session() as db:
+                db.execute('BEGIN')
+                proactive.require_main_session(session_id, db=db)
+                return work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime)
+
+        @app.get('/runtime/work-notices')
+        def work_notice_page(before: int | None = Query(None, gt=0, lt=2**63), limit: int = Query(40, ge=1, le=100)):
+            with store.session() as db:
+                db.execute('BEGIN')
+                return work_notices.page(db, before=before, limit=limit)
+
+        @app.post('/runtime/work-notices/read')
+        def mark_work_notices(request: NoticeRead):
+            if (request.action == 'opened') != (request.artifact_id is not None):
+                raise HTTPException(422, '打开成果需指定对应的产物。')
+            with store.session() as db:
+                db.execute('BEGIN IMMEDIATE')
+                work_notices.mark(db, request.session_id, request.through,
+                                  single=request.action != 'read_through', artifact=request.artifact_id)
+                return work_notices.page(db)
 
         @app.get('/runtime/work-progress')
         def work_progress(collapsed: bool | None = None):

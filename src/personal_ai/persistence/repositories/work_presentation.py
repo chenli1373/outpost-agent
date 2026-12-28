@@ -16,6 +16,8 @@ def attach_receipts(db, messages):
                coalesce((SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='material_scope_reset'),0) AS boundary
         FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
         JOIN main_work_tasks l ON l.receipt=m.id JOIN runtime_tasks t ON t.id=l.task
+        JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
+            (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
         LEFT JOIN work_receipt_queue rq ON rq.receipt=m.id
         LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id AND q.task_id=t.id AND q.source='local'
         LEFT JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='accepted'
@@ -118,6 +120,8 @@ def attach_choices(db, messages):
         JOIN json_each(c.candidates,'$.items.tasks') item
         JOIN runtime_tasks t ON t.id=item.key AND t.session_deleted_at IS NULL AND NOT t.session_archived
         JOIN runtime_project_sessions p ON p.task_id=t.id
+        JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
+            (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
         WHERE EXISTS (SELECT 1 FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
                       WHERE l.task=t.id AND r.session_id=m.session_id)
         AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset')

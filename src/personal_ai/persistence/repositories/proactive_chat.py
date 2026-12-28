@@ -12,7 +12,7 @@ from ...config import settings
 
 from ..database import StateConflict
 from .. import chat_schema
-from . import work_dreams, work_items, work_outputs
+from . import work_dreams, work_items, work_outputs, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
 from .work_presentation import attach_choices, attach_receipts
@@ -190,6 +190,7 @@ class ProactiveChatRecords(WorkContext):
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
             chat_schema.finish_upgrade(db, upgrade)
+            work_notices.install(db)
             db.execute("""CREATE TABLE IF NOT EXISTS work_receipt_queue (
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                 queue_id INTEGER NOT NULL REFERENCES runtime_input_queue(id) ON DELETE CASCADE
@@ -1560,9 +1561,9 @@ class ProactiveChatRecords(WorkContext):
                 args = (task_id, input_id)
             return [row['receipt'] for row in db.execute(query, args)]
 
-    def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False, outcome=None):
+    def deliver_work_result(self, db, task_id, input_id, text, notice, *, provisional=False, outcome=None, artifact=None):
         """原位更新每个派发槽位，同一输入在每个原会话只追加一次状态通知。"""
-        owners = set()
+        owners = {}
         for receipt in self.work_receipt_messages(task_id, input_id=input_id, db=db):
             if provisional:
                 # 等待审批或补授权时保留输入绑定；重启重放相同状态不重复通知。
@@ -1589,9 +1590,10 @@ class ProactiveChatRecords(WorkContext):
                     JOIN main_conversation_sessions s ON s.id=m.session_id
                     WHERE m.id=? AND s.archived=0""", (receipt,)).fetchone()
                 if owner:
-                    owners.add(owner['id'])
-        for owner in sorted(owners):
-            self._append_message(db, 'assistant', 'work_notice', notice, self.clock().isoformat(), session_id=owner)
+                    owners.setdefault(owner['id'], receipt)
+        for owner, receipt in sorted(owners.items()):
+            message = self._append_message(db, 'assistant', 'work_notice', notice, self.clock().isoformat(), session_id=owner)
+            work_notices.record(db, message, receipt, task_id, outcome, artifact)
 
     def record_calendar_notice(self, db, owner, text):
         # 与期次结果同事务，未绑定、已归档的会话不转发给当前会话。通知不进入模型上下文。

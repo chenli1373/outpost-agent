@@ -2,7 +2,7 @@ import asyncio
 import json
 from uuid import uuid4
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -919,7 +919,8 @@ class RuntimeService:
                 self.runtime.complete_task_step(task_id, 'execute', attempt_id=attempt_id)
                 self.runtime.start_task_step(task_id, 'persist', attempt_id=attempt_id)
                 self.runtime.complete_task_step(task_id, 'persist', attempt_id=attempt_id)
-                deliveries = self.runtime.delivery_summary(task_id)
+                # 桌面提示有独立的发送状态，不能让通知窗口的驻留时间阻塞成果交付。
+                deliveries = [item for item in self.runtime.delivery_summary(task_id) if item['channel'] != 'desktop']
                 if any(item['status'] in {'pending', 'sending'} for item in deliveries):
                     self.runtime.start_task_step(task_id, 'deliver', attempt_id=attempt_id)
                 elif any(item['status'] == 'unknown' for item in deliveries):
@@ -1862,13 +1863,26 @@ class RuntimeService:
                 policy.protected_roots += (path.parent,)
         return policy
 
+    @contextmanager
+    def _approval_wait(self, task_id):
+        session_id = self._sessions.get(task_id)
+        if session_id is None:
+            yield
+            return
+        self.runtime.event(task_id, session_id, 'approval_wait_started', {})
+        try:
+            yield
+        finally:
+            self.runtime.event(task_id, session_id, 'approval_wait_finished', {})
+
     async def request_local_once(self, task_id, title):
         if task_id in self._local_approvals:
             return False
         future = asyncio.get_running_loop().create_future()
         self._local_approvals[task_id] = {'id': uuid4().hex, 'title': title}, future
         try:
-            return await asyncio.wait_for(future, 100)
+            with self._approval_wait(task_id):
+                return await asyncio.wait_for(future, 100)
         except TimeoutError:
             return False
         finally:
@@ -1911,8 +1925,9 @@ class RuntimeService:
         self._web_approvals[task_id] = request, decision
         try:
             # Leave time for the tool to run before the Pi bridge's own deadline.
-            async with asyncio.timeout_at(deadline):
-                return await asyncio.shield(decision)
+            with self._approval_wait(task_id):
+                async with asyncio.timeout_at(deadline):
+                    return await asyncio.shield(decision)
         except TimeoutError:
             return False
         finally:

@@ -1,5 +1,8 @@
 """从调用记录投影用量。Trace 只提供时间，不将其计作额外调用。"""
-from datetime import datetime
+from datetime import datetime, timezone
+import json
+
+from ...domain.execution_timeline import EVENTS, timeline
 
 from ..database import Store
 
@@ -46,7 +49,7 @@ def conversation_usage(db, owner, *, main, now):
 
 def task_usage(db, task_id):
     """一次物理调用只出现一次，压缩与审批独列，不从任务总量倒推本轮。"""
-    task = db.execute('''SELECT input_revision FROM runtime_tasks WHERE id=?
+    task = db.execute('''SELECT input_revision,status FROM runtime_tasks WHERE id=?
         AND session_deleted_at IS NULL AND session_archived=0''', (task_id,)).fetchone()
     if not task:
         raise KeyError(task_id)
@@ -68,7 +71,10 @@ def task_usage(db, task_id):
          WHERE kind='dispatch' AND receipt=c.id) AS started_at
         FROM model_calls c WHERE kind='approval_review' AND owner=? ORDER BY id''', (task_id,))]
     revision = task['input_revision']
-    return dict(version=1, task_id=task_id, revision=revision, total=summarize(calls),
+    events = db.execute('''SELECT type,created_at,json_extract(detail,'$.status') AS status FROM runtime_events
+        WHERE task_id=? AND type IN (SELECT value FROM json_each(?)) ORDER BY id''', (task_id, json.dumps(EVENTS)))
+    timing = timeline(events, task['status'], datetime.now(timezone.utc))
+    return dict(version=1, task_id=task_id, revision=revision, total=summarize(calls), timeline=timing,
                 current=summarize([r for r in calls if revision and r['revision'] == revision]),
                 summaries=summarize([r for r in calls if r['role'] == 'summary']), approvals=summarize(reviews),
                 calls=[{k:v for k,v in row.items() if k != 'token_usage'} for row in calls + reviews])

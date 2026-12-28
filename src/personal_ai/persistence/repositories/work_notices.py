@@ -1,0 +1,78 @@
+"""给已提交的 work_notice 增加定位和阅读状态；不复制正文、产物或权限。"""
+from ..database import StateConflict
+
+
+def install(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS work_notice_state (
+        message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+        receipt INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
+        task INTEGER NOT NULL, outcome INTEGER NOT NULL, artifact INTEGER,
+        read_at TEXT, opened_at TEXT, UNIQUE(receipt,outcome)
+    )''')
+    db.execute('CREATE INDEX IF NOT EXISTS work_notice_task ON work_notice_state(task,outcome)')
+
+
+def record(db, message, receipt, task, outcome, artifact):
+    # 只有正式的终态事件才提供可跳转通知，旧纯文字保持原样。
+    if outcome is not None:
+        db.execute('''INSERT INTO work_notice_state(message,receipt,task,outcome,artifact)
+            SELECT ?,?,?,e.id,? FROM runtime_events e WHERE e.id=? AND e.task_id=? AND e.type='session_finished' ''',
+            (message, receipt, task, artifact, outcome, task))
+
+
+_VISIBLE = '''FROM work_notice_state n JOIN main_conversation_messages m ON m.id=n.message
+    JOIN main_conversation_sessions s ON s.id=m.session_id AND s.archived=0 AND s.work_thread=0
+    JOIN main_conversation_messages r ON r.id=n.receipt AND r.session_id=s.id
+    JOIN main_work_tasks l ON l.receipt=n.receipt AND l.task=n.task
+    JOIN runtime_events e ON e.id=n.outcome AND e.task_id=n.task AND e.type='session_finished'
+    JOIN runtime_tasks t ON t.id=n.task AND t.session_deleted_at IS NULL AND t.session_archived=0
+'''
+_FILTER = '''    WHERE m.source='work_notice' AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions WHERE session_id=s.id)'''
+_DETAILS = '''    LEFT JOIN runtime_permissions p ON p.task_id=t.id
+    LEFT JOIN runtime_artifacts a ON a.task_id=t.id AND a.id=n.artifact AND a.status IN ('ready','accepted')
+    LEFT JOIN runtime_delivery_attempts d ON d.task_id=t.id AND d.artifact_id=n.artifact
+        AND d.channel='desktop' AND d.idempotency_key='desktop:'||t.id||':'||e.id
+    LEFT JOIN work_dispatch_sequences seq ON seq.owner=s.id AND seq.task=t.id
+    LEFT JOIN work_dispatch_operations o ON o.receipt=seq.first_receipt AND o.status='accepted' AND json_valid(o.proposal)
+'''
+
+_ACCESS = '''(p.state='declared' OR (p.state='authorized' AND
+    julianday(p.expires_at)>julianday('now')))
+    AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=t.id AND x.type='material_scope_reset' AND x.id>e.id)'''
+
+
+def page(db, *, before=None, limit=40):
+    counts = {row[0]:row[1] for row in db.execute('SELECT s.id,count(*) '+_VISIBLE+_FILTER+
+        ' AND n.read_at IS NULL GROUP BY s.id')}
+    rows = db.execute('''SELECT n.message AS id, s.id AS session_id, n.receipt, n.task AS task_id,
+        n.outcome, m.created_at,n.read_at,n.opened_at,d.status AS desktop_delivery,
+        json_extract(e.detail,'$.status') AS status, '''+_ACCESS+''' AS accessible,
+        a.id AS artifact_id,a.version,t.session_name, json_extract(o.proposal,'$.display_title') AS short_title
+        '''+_VISIBLE+_DETAILS+_FILTER+''' AND n.message<? ORDER BY n.message DESC LIMIT ?''', (before or 2**63-1,limit+1)).fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = dict(row)
+        short_title = item.pop('short_title')
+        title = item.pop('session_name') or short_title
+        if item['accessible']:
+            item['title'] = title
+        else:
+            item.update(title=None, artifact_id=None, version=None)
+        items.append(item)
+    return dict(items=items, unread=sum(counts.values()), by_session=counts,
+                next_before=items[-1]['id'] if len(rows)>limit else None)
+
+
+def mark(db, owner, through, *, single, artifact=None):
+    # 只更新本次看到的水位以内；新到达的消息不能被旧“全部已读”吞掉。
+    condition = ' AND s.id=? AND n.message' + ('=?' if single else '<=?')
+    params = [owner, through]
+    if artifact is not None:
+        condition += ' AND a.id=? AND '+_ACCESS
+        params.append(artifact)
+    rows = db.execute('SELECT n.message '+_VISIBLE+_DETAILS+_FILTER+condition, params).fetchall()
+    if not any(row[0] == through for row in rows):
+        raise StateConflict('通知或成果已变化，请刷新后重试。')
+    db.executemany('''UPDATE work_notice_state SET read_at=coalesce(read_at,CURRENT_TIMESTAMP),
+        opened_at=CASE WHEN ? THEN coalesce(opened_at,CURRENT_TIMESTAMP) ELSE opened_at END
+        WHERE message=?''', [(artifact is not None,row[0]) for row in rows])

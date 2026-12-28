@@ -42,7 +42,7 @@ class DesktopNotifications:
         if not self.available or status not in _TITLES:
             return
         command = 'runtime-chat' if status in {'awaiting_user', 'write_approval', 'initial_authorization'} else 'runtime-show'
-        self._queue(self._send(event['task_id'], _TITLES[status], command))
+        return self._queue(self._send(event['task_id'], _TITLES[status], command))
 
     def scheduled(self, plan_id, title, on_result):
         if not self.available:
