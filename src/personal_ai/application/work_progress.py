@@ -11,6 +11,8 @@ from .conversation_hardening import ConversationLedger
 from .work_rules import project_directory
 from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
+from ..persistence.repositories.work_identity import linked_receipts
+from ..persistence.repositories.work_snapshot import revision_artifacts
 
 
 def work_failure_message(reason):
@@ -352,6 +354,11 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                         if local_owner is not None and row.get('latest_version') and access in {'revoked', 'expired'}:
                             row['excerpt_restriction'] = access
                         continue
+                    if (local_owner is not None and intent == 'inspect' and row.get('result_revision')
+                            and linked_receipts(db, local_owner, row['id'])):
+                        artifacts = revision_artifacts(db, row['id'], row['result_revision'])
+                        row['result_files'] = [' '.join(item['name'].splitlines()) for item in artifacts
+                                               if item.get('name')][:5]
                     # 只展示当前 Worker 登记的最后一份回复，不把中断片段或旧稿当成最新成果。
                     answer = db.execute("""SELECT substr(m.content,1,241),a.status,a.version
                         FROM runtime_artifacts a JOIN runtime_messages m ON m.session_id=a.session_id

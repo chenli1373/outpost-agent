@@ -44,11 +44,47 @@ function requestRevision(text: string) {
   return {content: [{type: 'text' as const, text}], details: {revisionRequested: true}, terminate: false};
 }
 
+type ProposedCall = {name: string; arguments: unknown};
+
+// A terminal proposal and live tools cannot share a batch. Reject before *any* tool runs.
+// A single, unchanged proposal may be resubmitted once through the normal Pi loop.
+export function proposalBatchGuard() {
+  let retry: ProposedCall | undefined;
+  let rejected = false;
+  return (calls: ProposedCall[]) => {
+    if (rejected) return 'reject';
+    if (retry) {
+      rejected = calls.length !== 1 || calls[0].name !== retry.name || !isDeepStrictEqual(calls[0].arguments, retry.arguments);
+      retry = undefined;
+      return rejected ? 'reject' : 'allow';
+    }
+    if (calls.length < 2) return 'allow';
+    const terminal = calls.filter(call => proposalTools.includes(call.name));
+    if (!terminal.length) return 'allow';
+    if (terminal.length === 1) {
+      retry = {name: terminal[0].name, arguments: structuredClone(terminal[0].arguments)};
+      return 'retry';
+    }
+    rejected = true;
+    return 'reject';
+  };
+}
+
 export default function registerWorkRouting(pi: ExtensionAPI) {
   // 仅首个纯文本回合可纠正一次。即时工具执行后不重放，后续调用仍走 Pi 的预算和审批。
   let first = true;
+  const guard = proposalBatchGuard();
+  let batch: ReturnType<typeof guard> = 'allow';
+  pi.on('tool_call', () => {
+    if (batch === 'allow') return;
+    return {block: true, terminate: batch === 'reject', reason: batch === 'retry'
+      ? '整批均未执行。请单独调用上次的提案工具，名称和参数原样保留，不要调用其他工具。'
+      : '工作提案不唯一或已改变，未执行。'};
+  });
   pi.on('message_end', ({message}) => {
-    if (!first || message.role !== 'assistant') return;
+    if (message.role !== 'assistant') return;
+    batch = guard(message.content.filter(part => part.type === 'toolCall'));
+    if (!first) return;
     first = false;
     if (message.stopReason !== 'stop' || message.content.some(part => part.type === 'toolCall')) return;
     const text = message.content.filter(part => part.type === 'text').map(part => part.text).join('');
@@ -180,7 +216,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'manage_work',
     label: '查看或管理工作',
-    description: '只用于已有工作的查询、展示和执行控制。要求改动内容或交付形式时不要调用本工具定位，直接用 delegate_work(action=resume)。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。调整已有任务的调度顺序、加急、降低或恢复普通优先级，分别用 priority_high（优先办理）、priority_low（可以晚点做）、priority_normal（恢复普通）。不改变内容，不是置顶或暂停。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。单项点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。一次查询多个不同主题，或同时查编号和另一项工作，必须用 topics 分别列出编号和主题，target 留空；刚才或最近的多项工作用 scope=latest，分别取各主题最新一项。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
+    description: '只用于已有工作的查询、展示和执行控制。查找已交付的文件、查看最后成果只单独调用 inspect，由系统核对交付版本，不要通过 bash 或 read 猜测路径。要求改动内容或交付形式时不要调用本工具定位，直接用 delegate_work(action=resume)。查进度、状态、依赖或多个任务的情况用 inspect；只汇总已完成成果时用 summarize。调整已有任务的调度顺序、加急、降低或恢复普通优先级，分别用 priority_high（优先办理）、priority_low（可以晚点做）、priority_normal（恢复普通）。不改变内容，不是置顶或暂停。固定展示用 pin，展开或取消固定用 expand，收起已完成工作用 collapse。展示操作不会续办、暂停或归档任务。明确拒绝某项工具首次授权用 deny_tool，不取消任务；询问待授权事项用 inspect。恢复暂停任务用 operation=resume；用户明确要求重试、按原要求重做或重新执行时用 operation=retry，包括已完成或已取消的任务。两者不追加新输入。变更要求时改用 delegate_work 的 resume。它不会直接执行暂停、继续、重试、取消、补充或切换；Outpost 会先定位工作并要求用户确认。普通聊天和新建持久工作不要调用。单项点名或给出编号时，target 必须逐字保留本轮名称或编号，同名也不留空、不猜编号。一次查询多个不同主题，或同时查编号和另一项工作，必须用 topics 分别列出编号和主题，target 留空；刚才或最近的多项工作用 scope=latest，分别取各主题最新一项。多个候选只调用一次。与其他工作混合时改用一次 delegate_work 的 batch。',
     parameters: {
       type: 'object',
       properties: {

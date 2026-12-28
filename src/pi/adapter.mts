@@ -1,4 +1,4 @@
-import { proposalTools, textualProposal } from './work-routing.mts';
+import { proposalBatchGuard, proposalTools, textualProposal } from './work-routing.mts';
 import { RpcClient } from '@earendil-works/pi-coding-agent';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -119,7 +119,12 @@ try {
           && (message.details as {revisionRequested?: boolean} | undefined)?.revisionRequested === true);
         const proposals = messages.filter(message => message.role === 'toolResult'
           && proposalTools.includes(message.toolName) && !message.isError && !feedback.includes(message));
-        const route = proposals.length === 1 && last?.role === 'toolResult' && proposals[0] === last
+        const guard = proposalBatchGuard();
+        let batch: ReturnType<typeof guard> = 'allow';
+        for (const message of messages) {
+          if (workRouting && message.role === 'assistant') batch = guard(message.content.filter(part => part.type === 'toolCall'));
+        }
+        const route = batch === 'allow' && proposals.length === 1 && last?.role === 'toolResult' && proposals[0] === last
           && (!feedback.length || last.toolName === 'delegate_work')
           && beforeTool?.role === 'assistant' && beforeTool.content.filter(part => part.type === 'toolCall').length === 1
           ? last.details : undefined;
@@ -131,7 +136,7 @@ try {
           console.log(JSON.stringify({ text, delegation: route, ...usage.result() }));
         } else if (feedback.length && !failure) {
           console.log(JSON.stringify({ text: '本次未派发任务。请核对各项要求和引用材料后再提交。', ...usage.result() }));
-        } else if (proposals.length && !failure) {
+        } else if ((proposals.length || batch !== 'allow') && !failure) {
           console.log(JSON.stringify({ text: '本轮提案与其他调用没有形成唯一的提交记录，未执行提案。请单独发送要办理的要求。', ...usage.result() }));
         } else if (failure) {
           console.log(JSON.stringify({ error: failure, ...usage.result() }));

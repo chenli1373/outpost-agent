@@ -42,7 +42,7 @@ def _index(db, owner):
         ORDER BY t.updated_at DESC,t.id DESC''', (owner, owner))
 
 
-def _artifacts(db, task, revision):
+def revision_artifacts(db, task, revision):
     # 文件快照沿工具调用回溯输入；不要按文件名或任务最新版本猜测归属。
     rows = db.execute('''SELECT a.id,a.kind,a.version,a.status,a.created_at,f.path,
             json_extract(e.detail,'$.task_revision') AS revision
@@ -93,7 +93,7 @@ def _card(db, row):
     item['usage'] = usage['total']
     if clock := usage['timeline']:
         item['timing'] = {key:value for key,value in clock.items() if key != 'segments'}
-    item['artifacts'] = _artifacts(db, task, row['result_revision']) if row['result_revision'] else []
+    item['artifacts'] = revision_artifacts(db, task, row['result_revision']) if row['result_revision'] else []
     return item
 
 

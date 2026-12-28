@@ -1,5 +1,7 @@
 """总会话内的工作焦点。状态按接续线保存，原消息归属随消息冻结。"""
+import json
 import re
+from typing import NamedTuple
 
 from ...domain.work_dialogue import title_key
 from ..database import StateConflict
@@ -34,16 +36,106 @@ CREATE INDEX IF NOT EXISTS main_work_member_lookup ON main_work_members(number,m
 '''
 STATES = {'hold': '搁置', 'wait': '等待条件', 'review': '等待验收', 'finish': '已完成',
           'cancel_item': '已取消', 'focus': '当前', 'start': '当前', 'undo_finish': '当前'}
-CLOSED = ('已完成', '已取消')
+CLOSED = ('已完成', '已取消', '已结束', '已归档')
 ACTIONS = {*STATES, 'overview', 'archives', 'inspect_item'}
 
 
+def execution_states(db, owner):
+    """按真实受理关系读取执行状态；历史交接没有本会话回执，不跟随实时变化。"""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
+        return {}
+    rows = db.execute("""SELECT DISTINCT i.number,t.id,t.status,t.session_archived,
+            EXISTS(SELECT 1 FROM runtime_input_queue q WHERE q.task_id=t.id AND q.status='queued') AS pending
+        FROM main_work_items i JOIN work_identities k ON k.origin=i.origin AND k.number=i.number AND k.automatic=1
+        JOIN main_work_members w ON w.number=i.number
+        JOIN main_conversation_messages m ON m.session_id=i.owner AND m.id=w.message
+        JOIN main_work_tasks l ON l.receipt=m.id
+        JOIN runtime_tasks t ON t.id=l.task AND t.mode='interactive' AND t.session_deleted_at IS NULL
+        WHERE i.owner=? AND i.state='进行中'""", (owner,))
+    states = {}
+    for row in rows:
+        state = row['status']
+        if row['session_archived']:
+            state = 'archived'
+        elif state == 'completed' and row['pending']:
+            state = 'queued'
+        states.setdefault(row['number'], {})[row['id']] = state
+    return states
+
+
+_ENDED = {'completed': '已完成', 'cancelled': '已取消', 'archived': '已归档'}
+
+
+def execution_state(tasks):
+    """这里的完成只表示执行结束，用户验收仍取决于独立的验收记录。"""
+    states = set(tasks.values())
+    live = states.difference(_ENDED)
+    if not live:
+        return _ENDED[next(iter(states))] if len(states) == 1 else '已结束'
+    if 'running' in live:
+        return '进行中'
+    if 'queued' in live:
+        return '已排队'
+    if live == {'paused'}:
+        return '已暂停'
+    if live == {'awaiting_user'}:
+        return '等待条件'
+    return '受阻' if live == {'blocked'} else '需要处理'
+
+
 def listing(db, owner, *, archived=False, limit=-1, explicit_only=False):
-    return [dict(row) for row in db.execute('''SELECT number,title,state,note FROM main_work_items
-        WHERE owner=? AND (state IN ('已完成','已取消'))=?
-        AND (NOT ? OR state='当前' OR NOT EXISTS (SELECT 1 FROM work_identities k
+    if limit == 0:
+        return []
+    states = {} if explicit_only else execution_states(db, owner)
+    items = []
+    for row in db.execute('''SELECT number,title,state,note FROM main_work_items
+        WHERE owner=? AND (NOT ? OR state='当前' OR NOT EXISTS (SELECT 1 FROM work_identities k
             WHERE k.origin=main_work_items.origin AND k.number=main_work_items.number AND k.automatic=1))
-        ORDER BY state='当前' DESC,revision DESC LIMIT ?''', (owner, archived, explicit_only, limit))]
+        ORDER BY state='当前' DESC,revision DESC''', (owner, explicit_only)):
+        item = dict(row)
+        if tasks := states.get(row['number']):
+            item['state'] = execution_state(tasks)
+        if (item['state'] in CLOSED) == archived:
+            items.append(item)
+            if len(items) == limit:
+                break
+    return items
+
+
+class InactiveContext(NamedTuple):
+    numbers: frozenset[int] = frozenset()
+    messages: frozenset[int] = frozenset()
+
+
+def inactive_context(db, owner, *, named_task=None):
+    """只过滤默认会话上下文。主动查阅原文、明确指定任务、固定资料不受此处裁剪。"""
+    inactive = {row[0] for row in db.execute('SELECT number,state FROM main_work_items WHERE owner=?', (owner,))
+                if row[1] in CLOSED or row[1] in ('搁置', '已暂停')}
+    finished = set()
+    for number, tasks in execution_states(db, owner).items():
+        quiet = {task for task, state in tasks.items() if state in _ENDED or state == 'paused'}
+        if quiet == tasks.keys() and named_task not in tasks:
+            inactive.add(number)
+        else:
+            # 同一项目还有未完成任务时，保留共同讨论和依赖，仅移除已结束分项的指令和回执。
+            finished.update(quiet - {named_task})
+    messages = set()
+    if finished:
+        for row in db.execute('''SELECT o.origin,o.receipt FROM main_work_tasks l
+            JOIN work_dispatch_operations o ON o.receipt=l.receipt
+            JOIN main_conversation_messages m ON m.id=l.receipt
+            WHERE m.session_id=? AND l.task IN (SELECT value FROM json_each(?))''',
+            (owner, json.dumps(sorted(finished)))):
+            messages.update(row)
+    return InactiveContext(frozenset(inactive), frozenset(messages))
+
+
+def freeze(db, source, owner):
+    states = execution_states(db, source)
+    db.execute('''INSERT INTO main_work_items SELECT ?,number,title,state,note,revision,origin
+        FROM main_work_items WHERE owner=?''', (owner, source))
+    db.executemany('UPDATE main_work_items SET state=? WHERE owner=? AND number=?',
+                   [(execution_state(tasks), owner, number) for number, tasks in states.items()])
 
 
 def focus(db, owner):
@@ -79,6 +171,8 @@ def update(db, owner, action, text='', number=None):
         if len(candidates) != 1:
             raise StateConflict('请指定一项工作。可以说“查看工作清单”或“查看归档”，再用名称或编号选择。')
         item = candidates[0]
+        if tasks := execution_states(db, owner).get(item['number']):
+            item = dict(item, state=execution_state(tasks))
         if action == 'inspect_item':
             return item
         if item['state'] in CLOSED and action not in ('focus', 'undo_finish'):

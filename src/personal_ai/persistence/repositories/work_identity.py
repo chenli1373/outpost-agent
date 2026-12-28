@@ -53,7 +53,11 @@ def _by_evidence(db, owner, before, quotes):
         found.update(row[0] for row in rows)
         if len(found) > 1:
             return None
-    return next(iter(found), None)
+    number = next(iter(found), None)
+    if number is not None and number in work_items.inactive_context(db, owner).numbers:
+        # 引用旧要求并不等于续办。显式关联同一任务时由 bind 优先使用原身份。
+        return None
+    return number
 
 
 def _attach(db, owner, number, messages):

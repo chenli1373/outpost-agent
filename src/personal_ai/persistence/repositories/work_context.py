@@ -82,14 +82,14 @@ class WorkContext:
         return db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
 
     @staticmethod
-    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None, recall=False, focused=False):
+    def _entries(db, owner, *, before=None, after=0, query='', exact=None, search=False, item_number=None, summary=None, recall=False, focused=False, inactive=None):
         if not owner:
             return []
         if item_number is None and not exact and not search:
             item_number = work_items.focus(db, owner)
         rows = db.execute('''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
-            SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question
+            SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question,w.number
             FROM scope JOIN main_conversation_messages m ON m.session_id=scope.origin AND m.id<=scope.through
             LEFT JOIN main_work_segments seg ON seg.message=m.id
             LEFT JOIN main_work_members w ON w.message=m.id
@@ -106,6 +106,8 @@ class WorkContext:
         terms = _terms(query[:200])
         keywords = anchors(query) if not search and not exact else ()
         for row in rows:
+            if inactive and (row['number'] in inactive.numbers or row['id'] in inactive.messages):
+                continue
             text = row['replacement'] or row['content']
             original = text
             text, relevance = excerpt(text, keywords)
@@ -271,22 +273,27 @@ class WorkContext:
 
     def conversation_context(self, history, *, identity=None, byte_limit=24000, hints=None):
         with self.store.session() as db:
+            db.execute('BEGIN')
             owner = self._current(db)
             changes = dict(db.execute('SELECT message,replacement FROM main_work_changes WHERE owner=?', (owner,)))
             current = work_items.focus(db, owner)
+            inactive = work_items.InactiveContext() if current else work_items.inactive_context(
+                db, owner, named_task=(hints or {}).get('named_work'))
             # 自动关联只提供接续索引，不等于用户手动切换焦点。保留正常对话的连续性。
             members = dict(db.execute('''SELECT w.message,w.number FROM main_work_members w
                 JOIN main_conversation_messages m ON m.id=w.message
                 LEFT JOIN main_work_items wi ON wi.owner=m.session_id AND wi.number=w.number
                 LEFT JOIN work_identities k ON k.origin=wi.origin AND k.number=w.number
-                WHERE w.message BETWEEN ? AND ? AND (?!=0 OR coalesce(k.automatic,0)=0)''',
-                (history[0]['id'], history[-1]['id'], current)))
+                WHERE w.message BETWEEN ? AND ? AND (?!=0 OR coalesce(k.automatic,0)=0
+                    OR w.number IN (SELECT value FROM json_each(?)))''',
+                (history[0]['id'], history[-1]['id'], current, json.dumps(sorted(inactive.numbers)))))
             segments = dict(db.execute('SELECT message,start FROM main_work_segments WHERE message BETWEEN ? AND ?',
                                        (history[0]['id'], history[-1]['id'])))
             history = [dict(row, content=row['content'][segments[row['id']]:]) if row['id'] in segments else row
                        for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
-                      for row in history if members.get(row['id'], 0) == current and changes.get(row['id'], True)]
+                      for row in history if members.get(row['id'], 0) == current and row['id'] not in inactive.messages
+                      and changes.get(row['id'], True)]
             if recent:
                 if hints is not None and pressure(recent, lambda text: classify('user', text) == '用户变更', byte_limit):
                     hints['long_work'] = (owner, current)
@@ -303,7 +310,7 @@ class WorkContext:
             summary = WorkSummary() if current or len(history) >= 16 else None
             focused = bool((hints or {}).get('dispatch', {}).get('focused_topic'))
             earlier = self._entries(db, owner, before=history[0]['id'], after=through,
-                                    query=history[-1]['content'], summary=summary, focused=focused)
+                                    query=history[-1]['content'], summary=summary, focused=focused, inactive=inactive)
             if snapshot:
                 # 空闲摘要没有保留全部细节，明确的编号或短语按原工作范围回查。
                 if anchors(history[-1]['content']):
@@ -613,8 +620,7 @@ class WorkContext:
                     raise StateConflict('原会话已更新，请重新选择。')
                 owner = db.execute('''INSERT INTO main_conversation_sessions(model_selection)
                     SELECT model_selection FROM main_conversation_sessions WHERE id=? RETURNING id''', (source,)).fetchone()[0]
-                db.execute('''INSERT INTO main_work_items SELECT ?,number,title,state,note,revision,origin
-                    FROM main_work_items WHERE owner=?''', (owner, source))
+                work_items.freeze(db, source, owner)
                 db.execute('INSERT INTO main_work_standalone SELECT ?,number FROM main_work_standalone WHERE owner=?',
                            (owner, source))
                 db.execute('INSERT INTO main_work_refs SELECT ?,number,message FROM main_work_refs WHERE owner=?',
