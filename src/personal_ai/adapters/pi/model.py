@@ -618,7 +618,8 @@ class PiModelAdapter:
                        + json.dumps(self._approved_overwrite['path'], ensure_ascii=False))
         if self.work_assignment:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
-                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。')
+                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
+                       '只有缺少会影响交付的关键信息时才提问，尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
             if self._runtime is not None and self._runtime.missing_file_delivery(self._task_id, self._session_id):
                 prompt += ('本轮明确要求交付文件，不能只回复正文。共同要求中的保存位置和格式也适用于本项。'
                            '通过对应文件工具完成交付，新建普通文件用 write。项目相对路径以绑定目录为准。'

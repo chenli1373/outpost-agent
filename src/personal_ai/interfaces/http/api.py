@@ -4303,11 +4303,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return {'task_id': task_id, 'session_id': runtime_service.runtime.latest_session(task_id)['id'],
                             'status': 'queued', 'reused': True, 'queued': True, 'queue_id': queued['id'], **input_ref}
                 blocked_reason = (runtime_service.runtime.attempts(task_id)[-1]['reason']
-                                  if selected['status'] == 'blocked' else None)
-                text_only = (blocked_reason in {'permission_not_authorized', 'command_not_authorized', 'tool_requests_denied'}
+                                  if selected['status'] in {'blocked', 'failed'} else None)
+                text_only = (selected['status'] == 'blocked'
+                             and blocked_reason in {'permission_not_authorized', 'command_not_authorized', 'tool_requests_denied'}
                              and route.get('requires_file') is False and not route.get('fresh_context'))
-                if selected['status'] not in {'completed', 'context_limit'} and blocked_reason != 'user_input_required' and not text_only:
-                    return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办，请先处理其待办。'}
+                resumable = selected['status'] in {'completed', 'context_limit'} or (
+                    selected['status'] == 'blocked' and blocked_reason in {'user_input_required', 'file_delivery_missing'}
+                    and not route.get('fresh_context'))
+                if not resumable and not text_only:
+                    reason = work_failure_message(blocked_reason) or '请打开任务详情，核对状态和待处理事项。'
+                    return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办。{reason}'}
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
                     task_id, prompt, batch_item=batch_item, existing_material_only=text_only,
@@ -7010,6 +7015,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
+                if bound_owner is not None and request.entry == 'desktop' and wechat_generation is None:
+                    hints['named_work'] = ProjectWork.named_work(content, original_tasks)
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
                         raise StateConflict('控制要求过长，请缩短后单独提交。')

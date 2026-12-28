@@ -219,6 +219,7 @@ def linked_receipts(db, owner, task):
         JOIN main_conversation_messages m ON m.id=l.receipt
         JOIN main_conversation_sessions s ON s.id=m.session_id AND s.work_thread=0 AND s.archived=0
         JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='accepted'
+        JOIN main_conversation_messages u ON u.id=o.origin AND u.session_id=m.session_id AND u.role='user'
         JOIN conversation_decisions c ON c.request_id=o.request_id AND c.entry='desktop'
         JOIN main_work_members w ON w.message=l.receipt AND w.number=?
         JOIN main_work_items i ON i.owner=s.id AND i.number=w.number AND i.origin=?
@@ -227,3 +228,46 @@ def linked_receipts(db, owner, task):
           AND NOT EXISTS (SELECT 1 FROM main_work_changes x WHERE x.owner=s.id AND x.message IN (o.origin,o.receipt))''',
         (link['number'], link['origin'], task)).fetchall()
     return [row['receipt'] for row in rows] if any(row['session_id'] == owner for row in rows) else []
+
+
+def requirement_context(db, owner, task):
+    """已参与者点名原任务时，按执行版本补齐跨会话原文，不引用模型摘要或工具输出。"""
+    receipts = linked_receipts(db, owner, task)
+    if not receipts:
+        return None
+    rows = db.execute('''WITH versions AS (
+        SELECT json_extract(detail,'$.input_id') AS input_id,
+               json_extract(detail,'$.task_revision') AS revision
+        FROM runtime_events WHERE task_id=? AND type='user_message')
+        SELECT o.receipt, o.proposal, u.content, u.session_id,
+               coalesce(v.revision,q.task_revision) AS revision,
+               CASE WHEN q.status='queued' THEN '已排队'
+                    WHEN EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='input_superseded'
+                        AND json_extract(e.detail,'$.input_id')=v.input_id) THEN '已被替代'
+                    WHEN EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='task_revision_applied'
+                        AND json_extract(e.detail,'$.input_id')=v.input_id) THEN '已采用' ELSE '已接收' END AS state
+        FROM main_work_tasks l JOIN runtime_tasks t ON t.id=l.task
+        JOIN work_dispatch_operations o ON o.receipt=l.receipt
+        JOIN main_conversation_messages u ON u.id=o.origin AND u.role='user'
+        LEFT JOIN work_receipt_queue r ON r.receipt=l.receipt
+        LEFT JOIN runtime_input_queue q ON q.id=r.queue_id AND q.task_id=l.task AND q.source='local'
+        LEFT JOIN versions v ON v.input_id=coalesce(l.input_id,q.runtime_message_id)
+        WHERE l.task=? AND l.receipt IN (SELECT value FROM json_each(?))
+          AND (v.revision IS NOT NULL OR q.status='queued')
+        ORDER BY revision DESC LIMIT 5''', (task, task, json.dumps(receipts))).fetchall()
+    if not any(row['session_id'] != owner for row in rows):
+        return None
+    changes = []
+    remaining = 3600
+    for row in rows:
+        proposal = json.loads(row['proposal'])
+        parts = [proposal[key] for key in ('shared_prefix', 'fragment', 'shared_suffix') if proposal.get(key)]
+        if not parts or any(part not in row['content'] for part in parts):
+            break
+        text = '\n'.join(parts)
+        remaining -= len(text.encode())
+        if remaining < 0 or contains_credential(text):
+            break
+        changes.append({'回执': row['receipt'], '要求版本': row['revision'], '接收状态': row['state'], '原文': text})
+    if changes:
+        return {'任务': task, '要求变更': changes[::-1], '早期要求已省略': changes[-1]['要求版本'] != 1}

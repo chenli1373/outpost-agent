@@ -1468,6 +1468,15 @@ class ProactiveChatRecords(WorkContext):
                            AND source='reply' AND role='assistant'""",
                            (f'回执 #{receipt} 已处理。{message}', receipt, confirmation['session_id']))
 
+    def named_work_context(self, origin, task, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as conn:
+            if db is None:
+                conn.execute('BEGIN')
+            row = conn.execute("""SELECT session_id FROM main_conversation_messages
+                WHERE id=? AND role='user' AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""",
+                (origin,)).fetchone()
+            return work_identity.requirement_context(conn, row[0], task) if row else None
+
     def direct_work_candidates(self, receipt, *, connection=None):
         """从受理入口重算候选，不使用模型提供的会话或权限范围。"""
         if connection is None:

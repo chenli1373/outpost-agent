@@ -1352,7 +1352,7 @@ class RuntimeStore:
                         (session_id,)).fetchone())
                 eligible = eligible or resume_stopped
             answer = reason == 'user_input_required' and resume_stopped
-            if answer:
+            if answer or (resume_stopped and reason == 'file_delivery_missing'):
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
                 # 未指定时继承原交付要求；明确取消文件交付不能被旧要求覆盖。

@@ -107,6 +107,17 @@ class ProjectWork:
                 + json.dumps(parts, ensure_ascii=False))
 
     @staticmethod
+    def named_work(prompt, candidates):
+        """只为本轮明确点名的唯一工作补充版本资料，不决定执行目标。"""
+        numbers = set(re.findall(r'[#＃]([1-9][0-9]{0,17})(?![0-9])', prompt))
+        if numbers:
+            return None  # 显式编号沿用独立的最小引用上下文
+        named = [row for row in candidates if len(row['title'].strip()) >= 3 and row['title'] in prompt]
+        if len(named) == 1 and named[0].get('work_id'):
+            return named[0]['id']
+        return None
+
+    @staticmethod
     def continuation(prompt, target, candidates):
         """续办必须有用户本轮给出的唯一任务引用，目录和更新时间不是引用。"""
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
