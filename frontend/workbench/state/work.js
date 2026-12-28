@@ -1,0 +1,87 @@
+'use strict';
+// One in-flight snapshot per visible owner. Fingerprints are equality keys, not version numbers.
+class WorkStore {
+  constructor(request, changed) {
+    this.request=request;
+    this.changed=changed;
+    this.tasks=new Map();
+    this.turns=new Map();
+    this.epoch=0;
+  }
+  select(space,id) {
+    const key=`${space}:${id}`;
+    if(this.key===key) return false;
+    this.controller?.abort();
+    this.controller=new AbortController();
+    this.epoch++;
+    this.key=key; this.space=space; this.owner=id;
+    this.tasks.clear(); this.order=[]; this.notices=null; this.usage=null;
+    this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
+    this.ready=false;
+    if(id) {this.refresh(); this.readUsage();}
+    return true;
+  }
+  async readUsage() {
+    if(!this.owner) return;
+    const epoch=this.epoch, seq=++this.usageSeq;
+    const path=this.space==='daily'?'main-conversation':'proactive-chat/session';
+    try {
+      const data=await this.request(`/${path}/${this.owner}/usage`,null,this.controller.signal);
+      if(epoch!==this.epoch || seq!==this.usageSeq || data.session_id!==this.owner) return;
+      this.usage=data;
+    } catch {
+      if(epoch!==this.epoch || seq!==this.usageSeq) return;
+      this.usage=null;
+    }
+    this.changed('usage');
+  }
+  async refresh() {
+    if(this.space!=='daily'||!this.owner) return;
+    if(this.loading) {this.again=true;return;}
+    const epoch=this.epoch;
+    this.loading=true;
+    try {
+      const known=Object.fromEntries(this.order.slice(0,4096).map(id=>[id,this.tasks.get(id).revision]));
+      const data=await this.request(`/main-conversation/${this.owner}/work-snapshot`,{known},this.controller.signal);
+      if(epoch!==this.epoch) return;
+      if(data.version!==1 || data.session_id!==this.owner) throw Error('任务归属待核对');
+      const next=new Map(this.tasks), visible=new Set(data.order);
+      for(const row of data.changed) next.set(row.id,{...row,received:performance.now()});
+      for(const id of next.keys()) if(!visible.has(id)) next.delete(id);
+      if(data.order.some(id=>!next.has(id))) {this.tasks.clear();this.order=[];throw Error('正在重新核对任务');}
+      const dirty=!this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
+        JSON.stringify(data.notices)!==JSON.stringify(this.notices);
+      this.tasks=next; this.order=data.order; this.notices=data.notices;
+      this.error=null; this.ready=true;
+      if(dirty) this.changed('tasks');
+    } catch(error) {
+      if(epoch!==this.epoch) return;
+      this.error=error.message||'工作状态暂不可用';
+      this.changed('offline');
+    } finally {
+      if(epoch===this.epoch) {
+        this.loading=false;
+        if(this.again) {this.again=false;void this.refresh();}
+      }
+    }
+  }
+}
+function workDuration(value) {
+  if(!Number.isFinite(value)) return '未记录';
+  const seconds=Math.max(0,Math.floor(value));
+  return seconds<60 ? `${seconds} 秒` : seconds<3600 ? `${Math.floor(seconds/60)} 分 ${seconds%60} 秒` : `${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds/60)%60} 分`;
+}
+function workTokens(usage) {
+  const n=usage?.reported_tokens;
+  return n==null ? (usage?.token_status==='pending'?'统计中':'未上报') : `${n.toLocaleString()} Token${usage.tokens==null?'（部分）':''}`;
+}
+const phaseNames={queued:'排队',executing:'执行',approval:'等授权',waiting:'等处理',paused:'暂停',dependency:'等前置',idle:'间隔',unknown:'未标记'};
+function workClock(task) {
+  const clock=task.timing;
+  if(!clock) return '';
+  const phase=clock.phase==='finished'?'executing':clock.phase;
+  const seconds=clock.seconds[phase];
+  if(seconds==null) return '';
+  const delta=clock.phase==='finished'?0:(performance.now()-task.received)/1000;
+  return `${phaseNames[phase]} ${workDuration(seconds+delta)}`;
+}

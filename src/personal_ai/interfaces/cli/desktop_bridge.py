@@ -481,11 +481,39 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             self.end_headers()
             self.wfile.write(content)
 
+        def workbench_data(self, *, write=False):
+            # 精确白名单之外仍由原入口处理；不把任意路径或文件系统暴露给页面。
+            if self.headers.get('Host') != host or (write and self.headers.get('Origin') != 'http://' + host):
+                return self.send_error(403)
+            try:
+                body = None
+                if write:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 1024 * 1024:
+                        return self.send_error(413)
+                    body = json.loads(self.rfile.read(size))
+                    if not isinstance(body, dict):
+                        return self.send_error(400)
+                data = call(self.path, 'POST' if write else 'GET', body)
+                return self.reply(json.dumps(data, ensure_ascii=False).encode())
+            except HTTPError as error:
+                return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
+            except (OSError, ValueError, TypeError):
+                return self.reply(b'{}', status=502)
+
         def do_GET(self):
             if self.headers.get('Host') != host:
                 return self.send_error(403)
+            if self.path in {'/state/work.js', '/components/work.js', '/panels/work.js',
+                              '/renderers/message.js', '/components/work.css'}:
+                mime = 'text/css' if self.path.endswith('.css') else 'text/javascript'
+                return self.reply((directory / self.path[1:]).read_bytes(), mime)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
+                            r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
+                            r'|/runtime/work-notices(?:\?before=[1-9][0-9]{0,18})?', self.path):
+                return self.workbench_data()
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-tree':
                 try:
@@ -594,6 +622,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         def do_POST(self):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if re.fullmatch(r'/main-conversation/[1-9][0-9]{0,18}/(?:work-snapshot|tasks/[1-9][0-9]{0,18}/'
+                            r'(?:requirements|choice|initial-authorization))|/runtime/work-notices/read', self.path):
+                return self.workbench_data(write=True)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
@@ -981,6 +1012,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     request['request_id'] = request_id
                 result = call('/main-conversation', 'POST', request) if request else call('/main-conversation')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
+                             **{k: m[k] for k in ('blocks_version', 'blocks', 'session_id', 'source', 'created_at') if k in m},
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
                 rows = call('/runtime/sessions?picker=true&include_main_conversation=true')
