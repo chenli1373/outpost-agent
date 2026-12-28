@@ -108,6 +108,8 @@ def snapshot(db, owner, known, runtime):
         if known.get(str(row['id'])) == revision:
             continue
         item = _card(db, row)
+        if item.get('timing', {}).get('phase') == 'queued':
+            item['wait_reason'] = runtime.execution_wait_reason(row['id'], db=db)
         if row['status'] == 'blocked' and row['permission_state'] == 'declared':
             item['initial_authorization'] = runtime.initial_authorization_binding(db, owner, row['id'])
         if deps and not item.get('restricted'):
