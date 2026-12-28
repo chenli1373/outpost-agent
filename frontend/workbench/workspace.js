@@ -1385,7 +1385,7 @@ function openModelMenu(data,session,space) {
 }
 function placeComposerMenu(anchor,menu) {
   const rect=anchor.getBoundingClientRect();
-  const top=Math.max(104,anchor.closest('.composer').getBoundingClientRect().top);
+  const top=rect.top;
   menu.style.left=`${Math.max(8,Math.min(innerWidth-316,rect.left))}px`;
   menu.style.bottom=`${innerHeight-top+6}px`;
   menu.style.maxHeight=`${top-16}px`;
