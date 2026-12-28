@@ -1311,23 +1311,42 @@ class ProactiveChatRecords(WorkContext):
                 (SELECT max(created_at) FROM main_conversation_messages WHERE session_id=s.id) AS updated_at,
                 coalesce(s.custom_title,
                          (SELECT substr(content,1,80) FROM main_conversation_messages
-                          WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1),
+                          WHERE session_id=s.id AND role='user' AND content!='' ORDER BY id LIMIT 1),
                          (SELECT substr(content,1,80) FROM main_conversation_messages
-                          WHERE session_id=s.id ORDER BY id LIMIT 1)) AS title
+                          WHERE session_id=s.id AND content!='' ORDER BY id LIMIT 1), '总会话') AS title
                 FROM main_conversation_sessions s
                 WHERE s.archived=? AND s.work_thread=0 AND s.id NOT IN (SELECT session_id FROM proactive_chat_sessions)
                   AND EXISTS (SELECT 1 FROM main_conversation_messages WHERE session_id=s.id)
                 ORDER BY updated_at DESC,s.id DESC""", (archived,))]
 
-    def current_session_title(self):
+    def current_session_title(self, *, session_id=None, through=None):
         with self.store.session() as db:
+            owner = session_id or self._current(db)
+            if not owner:
+                return None
+            # 两次索引查找，避免每轮按角色排序整段长对话。
             row = db.execute("""SELECT coalesce(
                 (SELECT substr(content,1,80) FROM main_conversation_messages
-                 WHERE main_conversation_messages.session_id=s.session_id AND role='user' ORDER BY id LIMIT 1),
+                 WHERE session_id=:owner AND id<=:last AND role='user' AND content!='' ORDER BY id LIMIT 1),
                 (SELECT substr(content,1,80) FROM main_conversation_messages
-                 WHERE main_conversation_messages.session_id=s.session_id ORDER BY id LIMIT 1))
-                FROM proactive_chat_state s WHERE s.id=1""").fetchone()
-            return row[0] if row else None
+                 WHERE session_id=:owner AND id<=:last AND content!='' ORDER BY id LIMIT 1),
+                (SELECT '总会话' FROM main_conversation_messages WHERE session_id=:owner LIMIT 1))""",
+                {'owner': owner, 'last': through or 2**63-1}).fetchone()
+            return row[0]
+
+    def replay_chat(self, response, owner, *, companion=False, structured=False):
+        if 'history_window' not in response:
+            return response
+        result = dict(response)
+        first, last, count = result.pop('history_window')
+        rows = self.messages(session_id=owner, proactive_session=companion, display=True,
+                             structured=structured, limit=count, before_id=last + 1)
+        if len(rows) != count or rows[0]['id'] != first or rows[-1]['id'] != last:
+            raise StateConflict('这条请求已完成，原会话记录已变化，不能重复执行。')
+        result['messages'] = rows
+        if 'session_title' in result:
+            result['session_title'] = '主动聊天' if companion else self.current_session_title(session_id=owner, through=last)
+        return result
 
     def handoff_link(self, reply=None):
         with self.store.session() as db:

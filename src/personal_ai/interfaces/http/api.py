@@ -7193,8 +7193,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                               'controls': request.client_controls, 'shown_materials': request.shown_materials, 'model': request.model_alias},
         )
         ledger = ConversationLedger(store)
+        local = envelope.local_chat
         state, cached = ledger.begin(envelope)
         if state == 'completed':
+            if local:
+                return proactive.replay_chat(cached, target.conversation_id, companion=is_proactive,
+                                             structured=entry == 'desktop')
             return cached
         trace_store = TraceStore(store)
         trace = trace_store.start(envelope.request_id, entry, session_id=proactive_session_id or bound_owner)
@@ -7237,10 +7241,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                       decision={
                           'protocol_version': 'conversation-1.5',
                           'target': target.dump(),
-                          'final_reply': next((row.get('content') for row in reversed(result.get('messages', ()))
+                          'message_id': result.get('message_id'),
+                          'final_reply': None if local else next((row.get('content') for row in reversed(result.get('messages', ()))
                                                if row.get('role') == 'assistant'), None),
                           'user_correction': None,
-                      }, response=result)
+                      }, response=ledger.chat_receipt(result) if local else result)
         return result
 
     PREDICTION_PROMPT = (

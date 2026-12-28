@@ -191,6 +191,10 @@ class ConversationRequest:
                                    for item in self.visible_tasks]
         return result
 
+    @property
+    def local_chat(self):
+        return self.entry in ('desktop', 'cli') and self.target.conversation_id is not None
+
     def audit_dump(self) -> dict[str, Any]:
         """Return replay evidence without persisting attachment contents."""
         materials = []
@@ -294,6 +298,65 @@ class ConversationLedger:
     def __init__(self, store):
         self.store = store
 
+    @staticmethod
+    def chat_receipt(response):
+        """对话正文只保留在原会话。重试按原消息窗口读取，不能缓存一份可绕开删除的历史。"""
+        if not isinstance(response, dict) or response.get('recovered') or not response.get('messages'):
+            return response
+        receipt = dict(response)
+        messages = receipt.pop('messages')
+        receipt['history_window'] = [messages[0]['id'], messages[-1]['id'], len(messages)]
+        if 'session_title' in receipt:
+            receipt['session_title'] = None
+        route = receipt.get('delegation')
+        if isinstance(route, dict) and str(route.get('target', '')).startswith('memory.'):
+            receipt.pop('delegation')
+        return receipt
+
+    @classmethod
+    def _minimize_chat(cls, record):
+        response = record.get('response')
+        target = record.get('target')
+        if (record.get('entry') not in ('desktop', 'cli') or not isinstance(response, dict)
+                or response.get('session_kind') not in ('main_conversation', 'proactive_message')
+                or not isinstance(target, dict) or not target.get('conversation_id')):
+            return False
+        request = record.get('request')
+        if isinstance(request, dict):
+            request.pop('user_current_text', None)
+            request.pop('transcription', None)
+        decision = record.get('decision')
+        if isinstance(decision, dict):
+            decision.pop('final_reply', None)
+        record['response'] = cls.chat_receipt(response)
+        return True
+
+    @classmethod
+    def compact_page(cls, db, cursor, *, limit=24):
+        """旧账本从最近一页开始，按字节和行数让路，不碰 Runtime 受理与外部渠道。"""
+        before = int(cursor) if cursor and cursor.isdecimal() and len(cursor) <= 19 else 2**63-1
+        rows = db.execute("""SELECT rowid,entry,target_json,request_json,decision_json,response_json
+            FROM conversation_decisions NOT INDEXED WHERE rowid<? AND entry IN ('desktop','cli')
+            AND status='completed' ORDER BY rowid DESC LIMIT ?""", (min(before, 2**63-1), limit))
+        size = 0
+        fields = ('request', 'decision', 'response')
+        for count, row in enumerate(rows, 1):
+            size += len(row['response_json'] or '')
+            try:
+                record = {key: json.loads(row[key+'_json'] or 'null') for key in ('target', *fields)}
+                record['entry'] = row['entry']
+                if cls._minimize_chat(record):
+                    values = [json.dumps(record[key], ensure_ascii=False) if record[key] is not None else None
+                              for key in fields]
+                    db.execute('''UPDATE conversation_decisions SET request_json=?,decision_json=?,response_json=?
+                        WHERE rowid=?''', (*values, row['rowid']))
+            except (ValueError, KeyError, TypeError):
+                # 格式未知时不重写既有证据，也不影响其他记录。
+                pass
+            if count == limit or size >= 512_000:
+                return row['rowid']
+        return 0
+
     def begin(self, request: ConversationRequest):
         key = request.request_id
         with self.store.session() as db:
@@ -304,18 +367,24 @@ class ConversationLedger:
                 if row['input_digest'] != request.digest:
                     raise StateConflict('请求编号已用于另一条消息，请重新发送。')
                 if row['status'] == 'completed' and row['response_json']:
-                    return 'completed', json.loads(row['response_json'])
+                    response = json.loads(row['response_json'])
+                    return 'completed', self.chat_receipt(response) if request.local_chat else response
                 if row['status'] in {'pending', 'running'}:
                     raise StateConflict('这条消息正在处理中，请勿重复提交。')
                 if row['status'] in {'failed', 'cancelled'}:
                     # A failed request may be retried only by sending a new id.
                     raise StateConflict('这条消息此前处理失败，请重新发送。')
+            audit = request.audit_dump()
+            if request.local_chat:
+                # 幂等校验已有 input_digest。原话和转录不是额外审计副本的授权。
+                audit.pop('user_current_text', None)
+                audit.pop('transcription', None)
             db.execute('''INSERT INTO conversation_decisions
                 (request_id,input_digest,target_json,entry,status,idempotency_key,request_json,created_at)
                 VALUES (?,?,?,?,?,?,?,CURRENT_TIMESTAMP)''',
                        (key, request.digest, json.dumps(request.target.dump(), ensure_ascii=False),
                         request.entry, 'running', key,
-                        json.dumps(request.audit_dump(), ensure_ascii=False)))
+                        json.dumps(audit, ensure_ascii=False)))
             return 'new', None
 
     def admit(self, request_id: str, *, operation: str, task_id: int | None = None, entry: str = 'http') -> ExecutionAdmission:
@@ -338,6 +407,7 @@ class ConversationLedger:
                 except (TypeError, ValueError):
                     result[field.removesuffix('_json')] = None
             result.pop(field, None)
+        self._minimize_chat(result)
         return result
 
     def finish(self, request_id: str, *, status: str, decision: Mapping[str, Any] | None = None,
