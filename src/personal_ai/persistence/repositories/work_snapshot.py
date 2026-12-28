@@ -44,7 +44,7 @@ def _index(db, owner):
 
 def _artifacts(db, task, revision):
     # 文件快照沿工具调用回溯输入；不要按文件名或任务最新版本猜测归属。
-    rows = db.execute('''SELECT a.id,a.kind,a.version,a.status,f.path,
+    rows = db.execute('''SELECT a.id,a.kind,a.version,a.status,a.created_at,f.path,
             json_extract(e.detail,'$.task_revision') AS revision
         FROM runtime_artifacts a
         LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
