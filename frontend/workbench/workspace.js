@@ -156,8 +156,6 @@ let busy = false;
 // `busy` remains the render-facing value for the currently visible space; the
 // scoped map prevents a hidden Main request from disabling Companion input.
 const busyScopes = {daily:false, work:false, proactive:false};
-const requestEpochs = {daily:0, work:0, proactive:0};
-const sessionStamps = new Map();
 function busyFor(scope=area) { return Boolean(busyScopes[scope]); }
 function setBusy(scope, value) {
   busyScopes[scope] = Boolean(value);
@@ -173,13 +171,13 @@ let wechatSessionSnapshot = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = 'daily';
+const emptyChat = {title:'主动聊天', messages:[]};
+let chatSelection = 0, proactiveNavigationEpoch = 0, chatRevision = 0;
+let dailyTrace = null;
 theme();
 let proactiveSessions = [];
 let proactiveCurrent = null;
-const emptyChat = {title:'主动聊天',messages:[]};
-let chatSelection = 0;
 let proactiveLoading = false;
-let proactiveNavigationEpoch = 0;
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
 let lastActivityTasks = [];
@@ -223,10 +221,10 @@ function updateDesktopChrome() {
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
-  if (connectionState === 'offline') {
+  if (area !== 'proactive' && connectionState === 'offline') {
     state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; if (next) next.textContent = '重新连接后继续'; return;
   }
-  if (connectionState === 'stale') {
+  if (area !== 'proactive' && connectionState === 'stale') {
     state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; if (next) next.textContent = '先重新读取'; return;
   }
   if (busy) {
@@ -255,11 +253,14 @@ function renderAttachments() {
     remove.setAttribute('aria-label', `删除${label}`);
     remove.title = `删除${label}`;
   });
-  $('#sendButton').disabled = current === emptyChat || !stamp || (busy && !acceptingQueue) || attachmentBusy > 0;
-  $('#sendButton').textContent = acceptingQueue ? '排队' : '发送';
+  $('#attachImage').hidden = area === 'proactive';
+  const queue = area === 'work' && acceptingQueue;
+  $('#sendButton').disabled = (area === 'proactive' ? current === emptyChat : !stamp) || (busy && !queue) || attachmentBusy > 0;
+  $('#sendButton').textContent = queue ? '排队' : '发送';
 
 }
 async function addImage(file) {
+  if (area === 'proactive') { $('#notice').textContent = '主动聊天不发送工作材料。'; return; }
   if (!file?.type?.startsWith('image/')) { $('#notice').textContent = '这里只能添加 PNG、JPEG、WebP 或 BMP 图片。'; return; }
   if (file.size > 10 * 1024 * 1024) { $('#notice').textContent = '图片不能超过 10 MB。'; return; }
   attachmentBusy++;
@@ -278,6 +279,7 @@ async function addImage(file) {
   finally { attachmentBusy--; renderAttachments(); }
 }
 async function addFile(file) {
+  if (area === 'proactive') { $('#notice').textContent = '主动聊天不发送工作材料。'; return; }
   if (file?.type?.startsWith('image/')) return addImage(file);
   if (!file) return;
   if (file.size > 64 * 1024 * 1024) { $('#notice').textContent = '材料不能超过 64 MB。'; return; }
@@ -376,7 +378,7 @@ function setConnectionState(state) {
   connectionState = state;
   const retry = $('#connectionRetry');
   if (retry) {
-    retry.hidden = state !== 'offline' && state !== 'stale';
+    retry.hidden = area === 'proactive' || (state !== 'offline' && state !== 'stale');
     retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
   }
   updateDesktopChrome();
@@ -398,6 +400,7 @@ function renderLiveTrace(trace, done=false) {
   const host = $('#runStatus');
   if (!host) return;
   host.replaceChildren();
+  if (area !== 'daily') { host.hidden = true; return; }
   if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) {
     host.hidden = !busy;
     if (busy) {
@@ -424,7 +427,10 @@ async function pollLiveTrace(requestId) {
     if (!response.ok) return;
     const rows = await response.json();
     const trace = Array.isArray(rows) ? rows[0] : null;
-    if (trace) renderLiveTrace(trace);
+    if (trace && requestId === activeRequestId) {
+      dailyTrace = trace;
+      if (area === 'daily') renderLiveTrace(trace);
+    }
   } catch {}
 }
 function clearRecovery(message='') {
@@ -437,7 +443,7 @@ function renderRecovery() {
   const recovery = $('#recovery');
   if (!recovery) return;
   recovery.replaceChildren();
-  if (!retryRequest) return;
+  if (area !== 'daily' || !retryRequest) return;
   const unknown = retryRequest.state === 'unknown';
   const card = element(recovery, 'section', '', `recovery-card ${unknown ? 'unknown' : 'failed'}`);
   element(card, 'strong', unknown ? '消息状态待核实' : '消息发送失败');
@@ -500,7 +506,7 @@ function drawer(show) {
     drawerReturnFocus = null;
   }
 }
-$('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
+$('#connectionRetry').onclick = () => { if (area !== 'daily') setArea('daily'); sync(); };
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
@@ -520,50 +526,34 @@ function navigationLabel(kind) {
   if (summary.needs_attention) parts.push(`${summary.needs_attention} 个待处理`);
   return parts.join(' · ') || '暂无待处理事项';
 }
+function displaySession(next, session) {
+  rememberVisibleSession();
+  clearPrediction();
+  proactiveNavigationEpoch++;
+  area = next;
+  current = session;
+  if (session.proactive) proactiveCurrent = session;
+  $('#connectionRetry').hidden = next === 'proactive' || !['offline','stale'].includes(connectionState);
+  busy = busyFor();
+  editor.value = session.draft || '';
+  editor.readOnly = session === emptyChat || (busy && (next === 'proactive' || (next === 'daily' ? !activeRequestId : !acceptingQueue)));
+  attachments = session.attachments || [];
+  $('#notice').textContent = session.notice || '';
+  $('#stopButton').hidden = next !== 'daily' || !activeRequestId;
+  renderLiveTrace(dailyTrace, !activeRequestId);
+  renderRecovery(); showQueue(); renderAttachments();
+  drawer(false); show(''); render();
+  feed.scrollTop = session.scroll ?? feed.scrollHeight;
+  editor.focus();
+}
 function setArea(next) {
-  if (modelSaving) return;
+  if (modelSaving || attachmentBusy) return;
   jumpLatest.hidden = true;
   if (live) {
-    if (next !== area) proactiveNavigationEpoch++;
-    // Switching spaces is navigation, not cancellation. Each space owns its
-    // request lifecycle, so a running Main/Companion request must not block the
-    // other conversation or leak its input state into it.
-    if (attachmentBusy) return;
-    stopLiveTracePolling();
-    activeRequestId = null;
-    if (next === 'proactive') {
-      rememberVisibleSession();
-      area = 'proactive';
-      busy = busyFor(area);
-      current = proactiveCurrent || emptyChat;
-      editor.value = current.draft || '';
-      attachments = current.attachments || [];
-      editor.readOnly = busyFor('proactive');
-      $('#notice').textContent = '';
-      renderLiveTrace(null, true);
-      renderAttachments(); drawer(false); show(''); render();
-      if (proactiveCurrent) feed.scrollTop = current.scroll ?? feed.scrollHeight;
-      else loadProactiveSessions(null, true);
-      editor.focus();
-      return;
-    }
-    if (next !== area) {
-      current.scroll = feed.scrollTop;
-      current.draft = editor.value;
-      current.attachments = attachments;
-      if (area === 'daily') dailySession = current;
-      if (area === 'proactive' && current.proactive) proactiveCurrent = current;
-      current = next === 'work' ? hub : dailySession;
-      area = next;
-      busy = busyFor(area);
-      editor.value = current.draft || '';
-      attachments = current.attachments || [];
-      editor.readOnly = busyFor(area);
-      $('#notice').textContent = '';
-      renderAttachments(); render();
-      feed.scrollTop = current.scroll ?? feed.scrollHeight;
-    }
-    drawer(false); show(''); updateDesktopChrome(); return;
+    if (next !== area) displaySession(next, next === 'proactive' ? proactiveCurrent || emptyChat : next === 'work' ? hub : dailySession);
+    else { drawer(false); show(''); updateDesktopChrome(); }
+    if (next === 'proactive' && !proactiveCurrent) loadProactiveSessions(null, true);
+    return;
   }
   area = next;
   const available = sessions.filter(session => next === 'daily' ? !session.work : session.work);
@@ -692,7 +682,7 @@ async function reconcileThreads() {
   } catch { $('#notice').textContent='无法核对工作会话，已保留本机记录。'; }
 }
 async function sessionAction(session, kind, isProactive=false) {
-  if (!live || modelSaving || busy || session.saving) return;
+  if (!live || modelSaving || busyFor(isProactive ? 'proactive' : 'work') || session.saving) return;
   closeSessionMenus();
   let title;
   if (kind==='rename') {
@@ -956,7 +946,7 @@ function navigate() {
   if (proactiveUnread) element(chatHeading.heading, 'span', '新', 'badge');
   if (proactiveCurrent) {
     const active = scheduleOverlay.hidden && area === 'proactive';
-    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => switchProactiveSession(proactiveCurrent.id), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
+    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => setArea('proactive'), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
   }
   const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
   historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
@@ -1007,7 +997,7 @@ function rememberVisibleSession() {
   if (area === 'work') hub = current;
 }
 async function mainSessionAction(session, kind) {
-  if (!live || modelSaving || busy || session.saving) return;
+  if (!live || modelSaving || busyFor('daily') || session.saving) return;
   closeSessionMenus();
   let title;
   if (kind === 'rename') {
@@ -1040,37 +1030,15 @@ async function mainSessionAction(session, kind) {
 }
 async function switchMainSession(sessionId) {
   if (!live || modelSaving || attachmentBusy || sessionId == null) return;
-  rememberVisibleSession();
-  if (area !== 'daily') {
-    area = 'daily';
-    current = dailySession;
-    editor.value = current?.draft || '';
-    attachments = current?.attachments || [];
-    renderAttachments();
-  }
-  if (String(current?.id) === String(sessionId)) {
-    drawer(false); navigate(); render(); editor.focus();
-    return;
-  }
-  await sync(null, String(sessionId));
-  editor.focus();
+  if (area !== 'daily') setArea('daily');
+  if (!busyFor('daily') && String(current.id) !== String(sessionId)) await sync(null, String(sessionId));
+  if (area === 'daily') editor.focus();
 }
 async function createMainSession() {
-  if (!live || modelSaving || busy || attachmentBusy) return;
-  rememberVisibleSession();
-  if (area !== 'daily') {
-    area = 'daily';
-    current = dailySession;
-    editor.value = current?.draft || '';
-    attachments = current?.attachments || [];
-    renderAttachments();
-  }
+  if (!live || modelSaving || busyFor('daily') || attachmentBusy) return;
+  if (area !== 'daily') setArea('daily');
   await sync(null, 'new');
-  editor.value = '';
-  attachments = [];
-  renderAttachments();
-  $('#notice').textContent = '已新建总会话。工作任务请继续在总会话中下达。';
-  navigate(); render(); editor.focus();
+  if (area === 'daily' && stamp) editor.focus();
 }
 async function loadProactiveSessions(selectId=null, activate=false) {
   if (!live || proactiveLoading) return;
@@ -1081,12 +1049,14 @@ async function loadProactiveSessions(selectId=null, activate=false) {
     const response = await fetch('/proactive-sessions', {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
-    if (navigationEpoch !== proactiveNavigationEpoch) return;
+    if (navigationEpoch !== proactiveNavigationEpoch && current !== emptyChat) return;
     for (const key of archivedSessions.keys()) if (key.startsWith('proactive:')) archivedSessions.delete(key);
     for (const item of data.sessions || []) if (item.archived) archivedSessions.set(`proactive:${item.id}`,{...item,proactive:true});
-    proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item => ({...item, work:false, proactive:true, messages:[]}));
+    const previous = new Map(proactiveSessions.map(item => [item.id,item]));
+    proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item =>
+      Object.assign(previous.get(item.id) || {messages:[]}, item, {work:false, proactive:true}));
     const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
-    if (selected && (current === emptyChat || (origin === current && (area === 'proactive' || activate)))) await switchProactiveSession(selected, activate);
+    if (selected && !busyFor('proactive') && (current === emptyChat || (origin === current && (area === 'proactive' || activate)))) await switchProactiveSession(selected, activate);
     else { navigate(); render(); }
   } catch {
     $('#notice').textContent = '主动聊天列表暂时无法读取，稍后可以重试。';
@@ -1102,21 +1072,9 @@ async function switchProactiveSession(sessionId, focus=true) {
     if (!response.ok) throw Error();
     const data = await response.json();
     if (selection !== chatSelection || current !== origin || busyFor('proactive') || attachmentBusy) return;
-    rememberVisibleSession();
     session.messages = data.messages || [];
     session.title = data.session?.title || session.title || '聊天 Session';
-    proactiveCurrent = session;
-    if (area !== 'proactive') {
-      renderLiveTrace(null, true);
-      area = 'proactive';
-      opened = '';
-    }
-    current = proactiveCurrent;
-    editor.value = current.draft || '';
-    attachments = [];
-    renderAttachments(); navigate(); render();
-    feed.scrollTop = current.scroll || feed.scrollHeight;
-    if (focus) editor.focus();
+    displaySession('proactive', session);
   } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
 }
 async function createProactiveChat() {
@@ -2800,6 +2758,7 @@ let stamp = '';
 const drafts = new Map();
 const proactiveDrafts = new Map();
 const sendingProactive = new Set();
+const dailyPositions = new Map();
 // Only persist display text. Never replay a pending operation or reattach a file.
 let desktopReady = false, saveTimer;
 function saveDesktop(immediate=false) {
@@ -2912,7 +2871,11 @@ async function forkAndSend(messageId, prompt) {
     if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '会话分支创建失败');
     const data = await response.json();
     await sync();
-    editor.value = data.prompt || prompt;
+    if (!stamp) return;
+    dailySession.draft = data.prompt || prompt;
+    dailySession.attachments = [];
+    if (area !== 'daily') { saveDesktop(true); return; }
+    editor.value = dailySession.draft;
     attachments = [];
     renderAttachments();
     $('#notice').textContent = '已从这里创建新会话，确认后重新发送。';
@@ -2922,7 +2885,8 @@ async function forkAndSend(messageId, prompt) {
   }
 }
 async function stopCurrentChat() {
-  if (!busyFor('daily') || area !== 'daily' || !activeRequestId) return;
+  if (!busy || area !== 'daily' || !activeRequestId) return;
+  const request = activeRequestId;
   const stop = $('#stopButton');
   stop.disabled = true;
   $('#notice').textContent = '正在中断…';
@@ -2930,41 +2894,41 @@ async function stopCurrentChat() {
     const response = await fetch('/chat/stop', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({request_id:activeRequestId})});
     if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '中断状态暂时无法确认');
   } catch (error) {
-    $('#notice').textContent = error.message || '中断状态暂时无法确认';
+    if (request !== activeRequestId) return;
+    if (area === 'daily') $('#notice').textContent = error.message || '中断状态暂时无法确认';
     stop.disabled = false;
   }
 }
 async function sync(text, target, sentImages=[], requestId=null) {
   const scope = 'daily';
-  if (busyFor(scope) && text) return;
-  const epoch = ++requestEpochs[scope];
-  const requestSessionId = target != null ? String(target) : String(current?.id ?? '');
-  const requestStamp = stamp;
-  const initialRead = !text && !requestStamp;
-  const isVisible = () => area === scope && requestEpochs[scope] === epoch &&
-    (initialRead || String(current?.id ?? '') === requestSessionId);
+  if (busyFor(scope)) return;
+  const origin = dailySession;
+  dailyTrace = null;
   setBusy(scope, true);
-  if (text && isVisible()) {
-    activeRequestId = requestId;
+  activeRequestId = text ? requestId : null;
+  stopLiveTracePolling();
+  if (activeRequestId) {
+    $('#stopButton').disabled = false;
     renderLiveTrace(null);
-    pollLiveTrace(requestId);
-    liveTraceTimer = setInterval(() => pollLiveTrace(requestId), 700);
-  } else if (isVisible()) {
+    pollLiveTrace(activeRequestId);
+    liveTraceTimer = setInterval(() => pollLiveTrace(activeRequestId), 700);
+  } else {
     renderLiveTrace(null);
   }
-  if (isVisible()) $('#stopButton').hidden = !text;
-  if (!requestStamp && isVisible()) setConnectionState('connecting');
+  $('#stopButton').hidden = !(area === 'daily' && text);
+  if (!stamp) setConnectionState('connecting');
   let stale = false;
-  if (isVisible()) {
+  origin.notice = text ? '等待回复…' : '正在读取会话…';
+  if (area === scope) {
     $('#sendButton').disabled = true;
-    if (target) editor.readOnly = true;
-    $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
+    if (target || !text) editor.readOnly = true;
+    $('#notice').textContent = origin.notice;
   }
   try {
     const response = await fetch(target ? '/switch' : '/chat', {
       method:target || text ? 'POST' : 'GET',
       signal:text ? undefined : AbortSignal.timeout(15000),
-      headers:{...historyHeaders,'X-Preview':key,'X-Session':requestStamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
+      headers:{...historyHeaders,'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
       body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
     stale = response.status === 409;
@@ -2974,25 +2938,12 @@ async function sync(text, target, sentImages=[], requestId=null) {
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
     }
     const data = await response.json();
-    const previous = current;
-    const oldSessions = new Map(sessions.map(session => [String(session.id), session]));
-    sessions.length = 0;
-    for (const item of (data.sessions || [])) {
-      const old = oldSessions.get(String(item.id));
-      sessions.push({...item, work:false, messages:old?.messages || []});
+    if (text && (data.owner !== origin.id || !data.messages.some(m=>m.id===data.reply && m.role==='assistant'))) throw Error();
+    if (area === scope) rememberVisibleSession();
+    if (origin.id !== data.owner && (origin.id || target)) {
+      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments});
+      dailyPositions.set(origin.id,origin.scroll);
     }
-    let owner = sessions.find(item => String(item.id) === String(data.owner));
-    if (!owner) {
-      owner = oldSessions.get(String(data.owner)) || {id:data.owner,title:'主会话',messages:[]};
-      sessions.unshift(owner);
-    }
-    if (String(previous?.id ?? '') === String(data.owner) && previous !== owner) {
-      owner.messages = previous.messages || owner.messages;
-      owner.historyHasMore = previous.historyHasMore;
-    }
-    applyConversationPage(owner, data);
-    const responseStamp = `${owner.id}:${data.messages?.at(-1)?.id || 0}`;
-    sessionStamps.set(String(owner.id), responseStamp);
     if (text && sentImages.length) {
       const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
       if (latestUser) {
@@ -3000,72 +2951,74 @@ async function sync(text, target, sentImages=[], requestId=null) {
         latestUser.reference_count = sentImages.filter(item => item.kind === 'file').length || undefined;
       }
     }
-    const shouldRender = isVisible() || (!text && area === scope && String(current?.id ?? '') === String(owner.id));
-    if (shouldRender) {
+    const saved = drafts.get(data.owner);
+    const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
+      draft:saved?.text, attachments:saved?.attachments, scroll:dailyPositions.get(data.owner)};
+    sessions.length = 0;
+    for (const item of data.sessions) sessions.push(Object.assign(item.id === owner.id ? owner : {},item,{work:false}));
+    if (!sessions.includes(owner)) sessions.unshift(owner);
+    applyConversationPage(owner, data);
+    dailySession = owner;
+    stamp = `${owner.id}:${data.messages.at(-1)?.id || 0}`;
+    owner.notice = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+    if (area === scope) {
       current = owner;
-      dailySession = owner;
-      stamp = responseStamp;
+      if (origin !== owner) {
+        editor.value = owner.draft || '';
+        attachments = owner.attachments || [];
+      }
       drawer(false);
-      model = data.model || model;
-    }
+      $('#notice').textContent = owner.notice;
+    } else if (text) owner.scroll = null;
+    model = data.model || model;
+    retryRequest = null;
+    drafts.delete(owner.id);
+    saveDesktop(true);
+    setConnectionState('connected');
+    void refreshNavigationSummary();
     if (data.trace_id) {
       try {
-        const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {signal:AbortSignal.timeout(5000),headers:{'X-Preview':key,'X-Session':requestStamp}, cache:'no-store'});
+        const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store',signal:AbortSignal.timeout(5000)});
         if (traceResponse.ok) {
-          const trace = await traceResponse.json();
-          const latest = [...owner.messages].reverse().find(message => message.role === 'assistant');
-          if (latest) latest.trace = trace;
-          if (shouldRender && isVisible()) renderLiveTrace(trace, true);
+          dailyTrace = await traceResponse.json();
+          const reply = owner.messages.find(message => message.id === data.reply);
+          if (reply) reply.trace = dailyTrace;
         }
       } catch {}
     }
-    if (text && !data.messages?.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
-    if (shouldRender && isVisible()) {
-      if (text) {
-        // The editor now belongs to the visible session. Hidden responses never
-        // overwrite its draft or recovery state.
-        rememberVisibleSession();
-        drafts.delete(owner.id);
-        saveDesktop(true);
-      }
-      setConnectionState('connected');
-      retryRequest = null;
-      renderRecovery();
-      $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
-      void refreshNavigationSummary();
-    }
   } catch (error) {
-    if (isVisible()) {
-      stamp = '';
-      if (text) {
-        if (current.messages.at(-1)?.pending) current.messages.pop();
-        editor.value = [text,editor.value].filter(Boolean).join('\n');
-        retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
-        attachments = [...sentImages.map(item => ({...item})), ...attachments];
-        rememberVisibleSession();
-        saveDesktop(true);
-        renderAttachments();
+    stamp = '';
+    if (text) {
+      if (area === scope) rememberVisibleSession();
+      if (origin.messages.at(-1)?.pending) origin.messages.pop();
+      origin.draft = [text,origin.draft].filter(Boolean).join('\n');
+      retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
+      origin.attachments = [...sentImages, ...(origin.attachments || [])];
+      if (area === scope) {
+        editor.value = origin.draft;
+        attachments = origin.attachments;
       }
-      requireRefresh(stale, stale ? '会话状态待核对。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
+      saveDesktop(true);
     }
+    origin.notice = stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
+    setConnectionState(stale ? 'stale' : 'offline');
+    if (area === scope) $('#notice').textContent = origin.notice;
   } finally {
     setBusy(scope, false);
-    if (activeRequestId === requestId) {
-      stopLiveTracePolling();
-      activeRequestId = null;
-    }
-    if (isVisible()) {
+    stopLiveTracePolling();
+    activeRequestId = null;
+    if (area === scope) {
       $('#stopButton').hidden = true;
-      if (!current.messages.some(message => message.trace)) renderLiveTrace(null, true);
+      renderLiveTrace(dailyTrace, true);
       editor.readOnly = false;
-      renderAttachments();
-      render();
+      renderRecovery(); renderAttachments();
       const follow = target || pinnedBottom === feed.scrollTop || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+      render();
+      if (target) show('');
+      else if (opened) show(opened,false);
       jumpLatest.hidden = Boolean(follow);
-      if (follow) {
-        if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
-        else scrollToLatest();
-      }
+      if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
+      else if (follow) scrollToLatest();
     }
   }
 }
@@ -3128,24 +3081,31 @@ function hubChoices(content, plan) {
   if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
 }
 async function runHub(plan, row, action=plan.intent) {
-  if (busyFor('work') || plan.closed || area !== 'work') return;
-  plan.closed = true;
+  if (busyFor('work') || plan.closed || current !== hub) return;
   setBusy('work', true); editor.readOnly = true;
   renderAttachments(); render();
+  try { await executeHubPlan(hub, plan, row, action); }
+  finally {
+    setBusy('work', false);
+    if (current === hub) { editor.readOnly = false; renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; }
+    else { hub.scroll = null; saveDesktop(true); }
+    pollActivity();
+  }
+}
+async function executeHubPlan(owner, plan, row, action=plan.intent) {
+  plan.closed = true;
   try {
-    const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:hub.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:hub.threadId});
-    hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
+    const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:owner.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:owner.threadId});
+    owner.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
   } catch (error) {
-    hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
-  } finally {
-    setBusy('work', false); editor.readOnly = false;
-    renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
+    owner.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
   }
 }
 const outbox = [];
 let acceptingQueue = false;
 function showQueue() {
   const list = $('#outbox'); list.replaceChildren();
+  if (area !== 'work') return;
   for (const [i,text] of outbox.entries()) {
     const row = element(list,'div');
     element(row,'span',`待发送 ${i+1} · ${text}`);
@@ -3174,21 +3134,29 @@ async function submitWorkProgressDialogue(text, queued=false) {
     hub.messages.push({role:'assistant',content:plan.message,plan,inline});
     const directCreate = plan.requires_confirmation && ['create','route'].includes(plan.intent);
     advance = !plan.requires_confirmation || directCreate;
-    $('#notice').textContent = '';
-    if (directCreate) {
-      setBusy('work', false);
-      await runHub(plan);
-    }
+    if (current === hub) $('#notice').textContent = '';
+    if (directCreate) await executeHubPlan(hub, plan);
     await refreshNavigationSummary();
   } catch (error) {
     if (hub.messages.at(-1)?.role==='user') {
       hub.messages.pop();
-      editor.value = [text,editor.value].filter(Boolean).join('\n');
+      hub.draft = [text,current === hub ? editor.value : hub.draft].filter(Boolean).join('\n');
+      if (current === hub) editor.value = hub.draft;
     }
-    $('#notice').textContent = error.message + ' 原要求已保留。';
+    hub.notice = error.message + ' 原要求已保留。';
+    if (current === hub) $('#notice').textContent = hub.notice;
   } finally {
     const follow = feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     setBusy('work', false); acceptingQueue = false;
+    if (current !== hub) {
+      hub.scroll = null;
+      if (outbox.length) {
+        hub.draft = [...outbox.splice(0),hub.draft].filter(Boolean).join('\n');
+        hub.notice = '后续消息已退回输入框，请核对后发送。';
+      }
+      saveDesktop(true);
+      return;
+    }
     renderAttachments(); render();
     jumpLatest.hidden = follow;
     if (follow) feed.scrollTop = feed.scrollHeight;
@@ -3201,6 +3169,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
   }
 }
 async function submitMaterialTask(text, sentImages) {
+  const owner = current;
   setBusy('work', true);
   editor.readOnly = $('#sendButton').disabled = true;
   $('#notice').textContent = '正在提交材料任务…';
@@ -3213,31 +3182,39 @@ async function submitMaterialTask(text, sentImages) {
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
     }
     const task = await response.json();
-    editor.value = '';
-    current.messages.push({role:'user', content:text});
-    current.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
-    touchSession(current);
-    $('#notice').textContent = '已交给后台，可以继续聊天。';
+    owner.draft = '';
+    owner.messages.push({role:'user', content:text});
+    owner.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
+    touchSession(owner);
+    owner.notice = '已交给后台，可以继续聊天。';
+    if (current === owner) editor.value = '';
     await pollActivity();
-    show('工作总览', false);
-    detail({id:task.id,title:text.slice(0,100)});
+    if (current === owner) {
+      show('工作总览', false);
+      detail({id:task.id,title:text.slice(0,100)});
+    }
   } catch (error) {
-    attachments = [...sentImages, ...attachments];
-    $('#notice').textContent = error.message || '材料任务提交失败，附件已保留。';
-    renderAttachments();
+    owner.attachments = [...sentImages, ...(current === owner ? attachments : owner.attachments || [])];
+    if (current === owner) attachments = owner.attachments;
+    owner.notice = error.message || '材料任务提交失败，附件已保留。';
   } finally {
-    setBusy('work', false); editor.readOnly = false;
-    renderAttachments(); render();
+    setBusy('work', false);
+    if (current === owner) {
+      editor.readOnly = false;
+      $('#notice').textContent = owner.notice;
+      renderAttachments(); render();
+    } else { owner.scroll = null; saveDesktop(true); }
   }
 }
 async function sendProactive(text) {
   if (!live || !proactiveCurrent || current !== proactiveCurrent || busyFor('proactive')) return;
   const session = proactiveCurrent;
-  const epoch = ++requestEpochs.proactive;
+  const epoch = ++chatRevision;
   const requestStamp = stamp;
-  const isVisible = () => area === 'proactive' && current === session && requestEpochs.proactive === epoch;
+  const isVisible = () => area === 'proactive' && current === session && chatRevision === epoch;
   setBusy('proactive', true);
   const prompt = text || '继续聊聊';
+  session.draft = session.notice = '';
   session.messages.push({role:'user', content:prompt, pending:true});
   if (isVisible()) {
     editor.readOnly = true;
@@ -3252,9 +3229,11 @@ async function sendProactive(text) {
     const data = await response.json();
     session.messages = data.messages || session.messages.filter(item => !item.pending);
     session.unread = false;
+    if (!isVisible()) session.scroll = null;
     if (isVisible()) $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
   } catch {
     session.messages = session.messages.filter(item => !item.pending);
+    session.notice = '消息暂时未确认送达，草稿已保留。';
     if (isVisible()) {
       editor.value = [prompt, editor.value].filter(Boolean).join('\n');
       $('#notice').textContent = '消息暂时未确认送达，草稿已保留。';
@@ -3275,7 +3254,7 @@ function send() {
   if (modelSaving) return;
   clearPrediction();
   const text = editor.value.trim();
-  if (acceptingQueue && text && !attachments.length) {
+  if (area === 'work' && acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;
   }
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
@@ -3483,12 +3462,12 @@ function activityFingerprintOf(data) {
 }
 async function pollProactiveSession() {
   if (!live || busy || area !== 'proactive' || !proactiveCurrent) return;
-  const session = proactiveCurrent;
+  const session = proactiveCurrent, revision = chatRevision;
   try {
     const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
     if (!response.ok) return;
     const data = await response.json();
-    if (area !== 'proactive' || busy || session !== current) return;
+    if (area !== 'proactive' || current !== session || revision !== chatRevision || busy) return;
     const incoming = data.messages || [];
     const previous = session.messages.at(-1)?.id;
     const latest = incoming.at(-1)?.id;
@@ -3549,10 +3528,10 @@ async function pollActivity() {
     } catch { /* 主动消息状态失败时保留上一次可信状态 */ }
     const fingerprint = activityFingerprintOf(data);
     const pending = data.pending?.length || 0;
-    if (activityFingerprint !== null && fingerprint !== activityFingerprint) {
+    if (area !== 'proactive' && activityFingerprint !== null && fingerprint !== activityFingerprint) {
       $('#notice').textContent = pending ? `有新的后台变化，其中 ${pending} 项需要你处理。` : '后台有新的状态变化，打开「当前工作」查看。';
     }
-    if (completed.length && !busy) {
+    if (area !== 'proactive' && completed.length && !busy) {
       const notice = $('#notice');
       notice.textContent = `${completed.length} 项工作已完成。`;
       button(notice,'查看结果',()=>{ setArea('work'); if (area==='work') openTask(completed[0]); });
@@ -3568,7 +3547,7 @@ async function pollActivity() {
       const check = await fetch('/chat',{headers:{...historyHeaders,'X-Preview':key},signal:AbortSignal.timeout(5000)});
       if (check.ok || check.status === 409) return;
     } catch { /* 两个独立读取均失败 */ }
-    if (!busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
+    if (area === 'daily' && !busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
   }
 }
 async function readSchedules(path='') {
