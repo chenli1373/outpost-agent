@@ -37,15 +37,37 @@ function usageRow(host,label,usage) {
   element(row,'strong',workTokens(usage));
   if(usage)element(row,'small',`${usage.attempted_dispatches} 次调用`);
 }
+const barPreferences={daily:'standard',proactive:'compact',metrics:true};
+function statusPreferences(host) {
+  const box=element(host,'section','','detail-card');
+  element(box,'strong',area==='proactive'?'聊天状态栏':'总会话状态栏');
+  const choices=element(box,'div','','button-row');
+  const save=()=>{
+    try {localStorage.setItem('outpost.status',JSON.stringify(barPreferences));}catch{}
+    for(const choice of choices.children)choice.setAttribute('aria-pressed',String(choice.value===barPreferences[area]));
+    sessionStatusBar();
+  };
+  for(const [key,text] of Object.entries({standard:'标准',compact:'精简',errors:'仅异常'})) {
+    const choice=button(choices,text,()=>{barPreferences[area]=key;save();});
+    choice.value=key;choice.setAttribute('aria-pressed',String(key===barPreferences[area]));
+  }
+  if(area==='daily') {
+    const label=element(box,'label');const input=element(label,'input');input.type='checkbox';input.checked=barPreferences.metrics;
+    input.onchange=()=>{barPreferences.metrics=input.checked;save();};label.append(' 显示任务卡指标');
+  }
+}
 function sessionStatusBar() {
   const bar=$('#sessionBar');
   if(!bar || !desktop) return;
-  bar.hidden=false;
+  bar.dataset.density=barPreferences[area]||'standard';
+  document.body.classList.toggle('hide-task-metrics',!barPreferences.metrics);
   const usage=workStore.usage, start=workStore.turns.get(area);
   const failure=area==='daily'&&['offline','stale'].includes(connectionState);
   const state=failure?'连接待恢复':busy?`${area==='daily'&&!activeRequestId?'读取会话':'处理中'} · ${workDuration((performance.now()-start)/1000)}`:'就绪';
+  bar.hidden=bar.dataset.density==='errors'&&!failure;
   bar.dataset.tone=failure?'warn':busy?'active':'ok';
-  $('#sessionPulse').textContent=state;
+  const lastTime=usage?.latest?.elapsed_call_seconds;
+  $('#sessionPulse').textContent=state+(bar.dataset.density==='standard'&&!busy&&!failure&&lastTime!=null?` · 上轮调用 ${workDuration(lastTime)}`:'');
   $('#usageButton').textContent=`上轮 ${workTokens(usage?.latest)}`;
   const box=$('#usageBox');
   if(box.hidden)return;
@@ -61,13 +83,22 @@ function sessionStatusBar() {
   element(box,'p','上下文占用暂无可靠快照，不用累计 Token 推算。');
 }
 function initWorkUI() {
+  try {
+    const saved=JSON.parse(localStorage.getItem('outpost.status')||'{}');
+    for(const scope of ['daily','proactive'])if(['standard','compact','errors'].includes(saved[scope]))barPreferences[scope]=saved[scope];
+    barPreferences.metrics=saved.metrics!==false;
+  }catch{}
   const box=$('#usageBox');
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&!box.hidden){e.stopImmediatePropagation();box.hidden=true;$('#usageButton').focus();}
+  },true);
   const toggle=()=>{box.hidden=!box.hidden;sessionStatusBar();if(!box.hidden)workStore.readUsage();};
   $('#usageButton').onclick=toggle;$('#contextButton').onclick=toggle;
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('#sessionBar,#usageBox'))box.hidden=true;});
   setInterval(()=>{
     if(document.hidden)return;
     if(busy)sessionStatusBar();
+    if(!workStore.error)thread.querySelectorAll('.group-stats').forEach(paintGroup);
     for(const node of document.querySelectorAll('[data-work-clock]')) {
       const task=workStore.tasks.get(Number(node.dataset.workClock));
       if(task && !workStore.error && task.timing?.phase!=='finished')node.textContent=workClock(task);
@@ -107,6 +138,7 @@ function workMessage(host,message) {
 }
 function updateTaskCards() {
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
+  taskGroups();
   for(const notice of workStore.notices?.items||[]) {
     if(notice.session_id!==current.id)continue;
     const article=messageNodes.get(notice.id)?.article;
@@ -116,7 +148,7 @@ function updateTaskCards() {
     if(!available) {
       article.replaceChildren();
       const task=workStore.tasks.get(notice.task_id);
-      if(task&&!task.restricted)button(article,`${notice.title||task.title} · ${states[notice.status]||'进展更新'}　›`,()=>workDetail(task,'history'),'work-output');
+      if(task&&!task.restricted)button(article,`${notice.title||task.title} · ${states[notice.status]||'进展更新'}　›`,()=>openNotice(notice),'work-output');
       else element(article,'small','工作状态已变更');
     }
   }
@@ -126,7 +158,11 @@ function paintTaskCard(card) {
   const task=workStore.tasks.get(ref.task_id);
   const mark=[task?.revision,workStore.ready,workStore.error].join(':');
   if(card.dataset.mark===mark)return;
-  card.dataset.mark=mark;card.replaceChildren();
+  const editing=card.querySelector('.requirement-edit');
+  if(editing && task&&!task.restricted && task.latest_receipt===message.id) {
+    for(const child of [...card.children])if(child!==editing)child.remove();
+  } else card.replaceChildren();
+  card.dataset.mark=mark;
   if(!task||task.restricted){
     element(card,'strong',workStore.ready?'原工作暂不可用':ref.title||'正在读取工作');
     if(workStore.error) button(card,'重新连接',()=>workStore.refresh());
@@ -148,12 +184,17 @@ function paintTaskCard(card) {
   element(title,'span',label,'work-chip');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
-  if(active)element(card,'p',active.title);
+  if(active && task.status==='running')element(card,'p',active.title);
+  if(task.depends_on?.length) {
+    const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
+    if(sources.length)element(card,'small',`前置工作：${sources.join('、')}`);
+  }
   if(steps.length>1) {
     const rail=element(card,'div','','stage-rail');rail.title=`完成 ${done} / ${steps.length} 步`;
     for(const s of steps){const dot=element(rail,'span');dot.dataset.stage=s.status;dot.title=s.title;}
   }
   const status=element(card,'div','','work-meta');
+  if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
   if(task.applied_revision)element(status,'span',`已采用第 ${task.applied_revision} 版`);
   if(pending)element(status,'span',`第 ${task.desired_revision} 版尚未生效`);
   const metrics=button(card,'',()=>workDetail(task,'usage'),'work-metrics');
@@ -171,11 +212,11 @@ function paintTaskCard(card) {
   button(actions,'要求历史',()=>workDetail(task,'history'));
   button(actions,'详情',()=>workDetail(task));
   const draft=editDrafts.get(`${current.id}:${task.id}`);
-  if(draft?.open)card.append(draft.node);
+  if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
 async function requirementEditor(card,task) {
   const key=`${current.id}:${task.id}`, prior=editDrafts.get(key);
-  if(prior?.open){prior.node.querySelector('textarea')?.focus();return;}
+  if(prior?.open&&prior.node.isConnected){prior.node.querySelector('textarea')?.focus();return;}
   const node=element(card,'section','','requirement-edit');
   const draft={node,open:true};editDrafts.set(key,draft);
   const url=`${workURL(task.id)}/requirements`,epoch=workStore.epoch;
@@ -196,12 +237,16 @@ async function requirementEditor(card,task) {
     const input=element(node,'textarea');input.rows=4;input.setAttribute('aria-label','任务要求');
     const impact=element(node,'small');
     const values=prior?.values||{replace:latest.text,append:''};draft.values=values;
+    if(prior?.mode)mode.value=prior.mode;
+    if(prior?.base && prior.base!==data.edit_base.revision)element(node,'small','要求已有更新，请对照上方记录核实草稿。');
+    draft.base=data.edit_base.revision;
     const select=()=>{
-      input.value=values[mode.value];input.placeholder='填写新增要求';
+      draft.mode=mode.value;input.value=values[mode.value];input.placeholder='填写新增要求';
       impact.textContent=(mode.value==='replace'?'冲突处以本次为准，其余保留。':'在本轮完成后追加处理。')+' 已发出的操作不会撤销。材料范围变更请在总会话另行确认。';
     };
     input.oninput=()=>{values[mode.value]=input.value;draft.request=null;};
     mode.onchange=()=>{draft.request=null;select();};select();input.focus();
+    requestAnimationFrame(()=>node.scrollIntoView({block:'nearest'}));
     const feedback=element(node,'small');
     const submit=button(node,'提交修改',async()=>{
       if(!input.value.trim()||epoch!==workStore.epoch)return;
@@ -211,7 +256,7 @@ async function requirementEditor(card,task) {
       try {
         const response=await desktopRequest(url,{request_id:draft.request,base:data.edit_base,mode:mode.value,prompt:input.value});
         if(response.work_task?.started===false)throw Error(response.work_task.message);
-        close();editDrafts.delete(key);
+        close();if(editDrafts.get(key)===draft)editDrafts.delete(key);
         if(epoch!==workStore.epoch)return;
         element(card,'small',response.work_task?.queued?'已排队，尚未生效':'已接收，等待确认采用');
         workStore.refresh();pollConversation();
@@ -221,4 +266,33 @@ async function requirementEditor(card,task) {
       }
     },'primary');
   } catch(e){hint.textContent=e.message||'暂时无法读取要求';}
+}
+// Group by the persisted user message, never by title, directory or arrival order.
+function taskGroups() {
+  const groups=new Map();
+  for(const node of thread.querySelectorAll('.work-card[data-task]')) {
+    const task=workStore.tasks.get(Number(node.dataset.task));
+    const origin=node.receipt.blocks[0].origin;
+    if(!origin||!task||task.restricted||node.receipt.id!==task.latest_receipt)continue;
+    if(!groups.has(origin))groups.set(origin,[]);
+    groups.get(origin).push({task,node});
+  }
+  const used=new Set();
+  for(const rows of groups.values()) {
+    if(rows.length<2)continue;
+    const first=rows[0].node;
+    let summary=first.parentElement.querySelector('.group-stats');
+    if(!summary){summary=document.createElement('div');summary.className='group-stats';first.before(summary);}
+    summary.tasks=rows.map(r=>r.task);paintGroup(summary);used.add(summary);
+    for(const {node} of rows) {const article=node.closest('article');article.classList.add('group-member');used.add(article);}
+  }
+  for(const node of thread.querySelectorAll('.group-stats,.group-member')) {
+    if(!used.has(node)){if(node.matches('article'))node.classList.remove('group-member');else node.remove();}
+  }
+}
+function paintGroup(node) {
+  const totals=workTotals(node.tasks);
+  const time=Number.isFinite(totals.elapsed)?` · 历时 ${workDuration(totals.elapsed)}`:'';
+  const label=`共同交办　${totals.completed} / ${totals.count} 项完成${time} · ${workTokens(totals)}`;
+  if(node.textContent!==label)node.textContent=label;
 }

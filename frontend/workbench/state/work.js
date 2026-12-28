@@ -18,7 +18,7 @@ class WorkStore {
     this.tasks.clear(); this.order=[]; this.notices=null; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
     this.ready=false;
-    if(id) {this.refresh(); this.readUsage();}
+    if(id) {this.initial=this.refresh(); this.readUsage();}
     return true;
   }
   async readUsage() {
@@ -84,4 +84,14 @@ function workClock(task) {
   if(seconds==null) return '';
   const delta=clock.phase==='finished'?0:(performance.now()-task.received)/1000;
   return `${phaseNames[phase]} ${workDuration(seconds+delta)}`;
+}
+function workTotals(rows,now=performance.now()) {
+  const unique=[...new Map(rows.map(t=>[t.id,t])).values()];
+  const starts=unique.map(t=>Date.parse(t.created_at));
+  const ends=unique.map((t,i)=>starts[i]+1000*t.timing?.elapsed_seconds+(t.timing?.phase==='finished'?0:now-t.received));
+  const known=unique.filter(t=>t.usage?.reported_tokens!=null);
+  const reported=known.length?known.reduce((sum,t)=>sum+t.usage.reported_tokens,0):null;
+  return {elapsed:(Math.max(...ends)-Math.min(...starts))/1000,reported_tokens:reported,
+    tokens:unique.every(t=>t.usage?.tokens!=null)?reported:null,
+    completed:unique.filter(t=>t.status==='completed').length,count:unique.length};
 }

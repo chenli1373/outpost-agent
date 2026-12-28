@@ -890,6 +890,7 @@ function mainSessionRow(parent, session, action, active=false) {
   const title = element(item, 'div', '', 'project-row-title');
   element(title, 'strong', label);
   element(title, 'time', sessionTime(session));
+  if(desktop && area==='daily'){const badge=element(title,'small','','badge');badge.dataset.unreadSession=session.id;updateUnread(badge);}
   item.title = accessible;
   item.onclick = event => { if (!event.target.closest('.session-more, .session-actions-menu')) { closeSessionMenus(); action(); } };
   item.onkeydown = event => {
@@ -1139,13 +1140,6 @@ function approval(parent) {
   element(card,'small','本任务允许重复解析这份文件，任务结束后失效。');
 }
 // Treat the reply as text throughout. Never load media or execute markup from the model.
-function inlineText(parent, text) {
-  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g)) {
-    if (part.startsWith('**') && part.endsWith('**') && part.length>4) element(parent,'strong',part.slice(2,-2));
-    else if (part.startsWith('`') && part.endsWith('`') && part.length>2) element(parent,'code',part.slice(1,-1));
-    else parent.append(part);
-  }
-}
 function copyText(parent, text, label) {
   const copy = button(parent,label,async()=>{
     try {
@@ -2049,11 +2043,6 @@ async function loadScheduleArtifacts(section, openPreview) {
   }
 }
 
-function safeMarkdownHref(value) {
-  const href = String(value || '').trim();
-  if (!href || /^(?:javascript|vbscript|data):/i.test(href)) return '';
-  return href;
-}
 function appendMarkdownInline(parent, value) {
   const pattern = /(!?\[[^\]]+\]\([^\)]+\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\*[^*]+\*|_[^_]+_)/g;
   let cursor = 0;
@@ -2063,12 +2052,8 @@ function appendMarkdownInline(parent, value) {
     const link = token.match(/^(!?)\[([^\]]+)\]\((\S+?)(?:\s+["']([^"']*)["'])?\)$/);
     if (link) {
       const href = safeMarkdownHref(link[3]);
-      if (link[1]) {
-        const image = element(parent, 'img', '', 'markdown-image');
-        image.alt = link[2]; image.src = href || 'about:blank';
-        image.dataset.markdownSrc = href; image.dataset.markdownAlt = link[2];
-        if (link[4]) image.title = link[4];
-      } else {
+      if(!href||link[1]){parent.append(document.createTextNode(token));cursor=match.index+token.length;continue;}
+      {
         const anchor = element(parent, 'a', link[2], 'markdown-link');
         anchor.href = href || '#'; anchor.dataset.markdownHref = href;
         anchor.target = '_blank'; anchor.rel = 'noopener noreferrer';
@@ -2482,6 +2467,7 @@ function show(name,focus=true) {
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   const wasOpen = Boolean(opened);
   opened = name;
+  if(desktop)requestAnimationFrame(refreshIsland);
   const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
   if (panelCloseTimer) { clearTimeout(panelCloseTimer); panelCloseTimer = null; }
   if (!name) {
@@ -2556,7 +2542,7 @@ function show(name,focus=true) {
     element(panel,'p',model || '模型信息待核实');
     element(panel,'p',`会话记录 ${current.messages.length} 条`);
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
-    button(panel,'重新核对会话记录',()=>sync()).disabled = busy;
+    button(panel,'重新核对会话记录',()=>area==='proactive'?switchProactiveSession(current.id):sync()).disabled = busy;
   } else if (live) {
     if (name==='已归档') archivePage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
   } else if (name === '待我处理') {
@@ -2618,7 +2604,7 @@ function layout(mode) {
   }
   show(mode==='a' ? pagesForArea()[0] : '');
 }
-const actions = () => [...pages.map(name=>[pageTitle(name),()=>{ const next = desktop || dailyPages.includes(name) ? 'daily' : 'work'; setArea(next); if (area === next) show(name); }]),
+const actions = () => area==='proactive' ? proactiveSessions.map(s=>[s.title||'主动聊天',()=>switchProactiveSession(s.id)]) : [...pages.map(name=>[pageTitle(name),()=>{ const next = desktop || dailyPages.includes(name) ? 'daily' : 'work'; setArea(next); if (area === next) show(name); }]),
   ...sessions.map(session=>[session.title,()=>switchSession(session)]),
   ...(area==='proactive'?[]:desktop?[...workStore.tasks.values()].filter(t=>!t.restricted):lastActivityTasks).map(task=>[`任务 · ${task.title}`,()=>openTask(task)]),
   ['微信连接',()=>show('微信连接')]];
@@ -2779,7 +2765,7 @@ feed.addEventListener('scroll', () => {
 }, {passive:true});
 if (desktop && 'ResizeObserver' in window) {
   const conversationObserver = new ResizeObserver(() => {
-    if (area !== 'daily' || !stamp || !current.messages.length) return;
+    if (!['daily','proactive'].includes(area) || !stamp || !current.messages.length) return;
     trackConversationPosition();
     if (pinnedBottom !== null && feed.scrollHeight - feed.clientHeight - feed.scrollTop > 1) scrollToLatest();
   });
@@ -3180,7 +3166,7 @@ async function sendProactive(text) {
     $('#sendButton').disabled = true;
     editor.value = '';
     render();
-    feed.scrollTop = feed.scrollHeight;
+    scrollToLatest();
   }
   try {
     const response = await fetch(`/proactive-session/${session.id}/send`, {method:'POST', headers:{'X-Preview':key,'X-Session':requestStamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
@@ -3202,10 +3188,12 @@ async function sendProactive(text) {
   } finally {
     setBusy('proactive', false);
     if (isVisible()) {
+      const follow=feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
       editor.readOnly = false;
       renderAttachments();
       render();
-      editor.focus();
+      if(follow)scrollToLatest();else jumpLatest.hidden=false;
+      if(!document.querySelector('dialog[open]')&&[editor,document.body].includes(document.activeElement))editor.focus({preventScroll:true});
     }
   }
 }
@@ -3467,10 +3455,11 @@ async function pollConversation() {
 }
 
 async function pollActivity() {
-  if (!live || busy || !stamp) return;
+  if (area==='proactive'||!live || busy || !stamp) return;
   const previousStamp = stamp;
   try {
     const data = await readActivity('');
+    if(area==='proactive'||previousStamp!==stamp)return;
     const completed = (data.tasks || []).filter(item=>item.status==='completed' && lastActivityTasks.some(old=>old.id===item.id && old.status!=='completed'));
     lastActivityTasks = data.tasks || [];
     const sandbox=panel.querySelector('.environment-header-status');
@@ -4877,6 +4866,7 @@ function consoleSettings(parent) {
   }
 }
 async function settingsPage() {
+  if(desktop)statusPreferences(panel);
   consoleSettings(panel);
   button(panel,'已归档会话',()=>show('已归档'),'secondary');
   const box=element(panel,'section'); element(box,'p','正在读取设置…');
