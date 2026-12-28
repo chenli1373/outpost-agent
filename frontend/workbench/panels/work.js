@@ -37,21 +37,116 @@ async function locateReceipt(task,receipt=task.latest_receipt) {
 function openWorkTab(tab){
   workTab=tab;show('工作环境',false);
 }
-async function memoryBoard(host,query=''){
-  host.replaceChildren();
-  element(host,'p','正在读取记忆…');
-  try{
-    const {items}=await workspaceTree('knowledge');
+async function memoryBoard(host,state={filter:'首页',query:'',page:0}) {
+  host.replaceChildren();element(host,'p','正在读取记忆…');
+  try {
+    const {items}=await desktopRequest('/memory-profile',null,AbortSignal.timeout(15000));
     if(!host.isConnected)return;
     host.replaceChildren();
-    const tab={view:host,name:'记忆',query,records:items.flatMap(group=>group.records.map(item=>({...item,group:group.name})))};
-    if(!tab.records.length){
-      stateCard(host,'还没有已确认的记忆','确认保存后，你的偏好、个人信息和项目记忆会出现在这里。','刷新',()=>memoryBoard(host));return;
-    }
-    renderMemoryTab(tab,()=>memoryBoard(host,tab.query));
-  }catch{
-    host.replaceChildren();stateCard(host,'记忆暂时无法读取','','重试',()=>memoryBoard(host),'error');
+    if(!items.length){stateCard(host,'还没有记忆','确认保存后，你的偏好和个人信息会出现在这里。','刷新',()=>memoryBoard(host));return;}
+    profileView(host,items,state);
+  } catch {
+    host.replaceChildren();stateCard(host,'记忆暂时无法读取','','重试',()=>memoryBoard(host,state),'error');
   }
+}
+function profileView(host,items,state) {
+  const active=item=>item.state==='已确认'&&item.group!=='临时要求';
+  const groups=['关于你','沟通偏好','工作习惯','兴趣与生活','项目记忆','参考信息'];
+  const filters=new Map([['全部',()=>true],['待核对',item=>item.conflict],
+    ...groups.map(group=>[group,item=>active(item)&&item.group===group]),
+    ['临时要求',item=>item.group==='临时要求'],
+    ...['已暂停','已过期','临时覆盖中'].map(status=>[status,item=>item.state===status])]);
+  const bar=element(host,'div','','profile-bar');
+  const search=element(bar,'input');search.type='search';search.placeholder='搜索记忆';search.value=state.query;
+  search.setAttribute('aria-label','搜索记忆');
+  const body=element(host,'div','','profile-body');
+  const refresh=()=>memoryBoard(host,state);
+  const go=(filter,page=0)=>{Object.assign(state,{filter,page,query:''});search.value='';draw();host.scrollTop=0;};
+  const link=(box,label,meta,action)=>{
+    const line=button(box,'',action,'profile-link');element(line,'span',label);element(line,'small',meta);element(line,'span','›');
+  };
+  function home() {
+    const confirmed=items.filter(active);
+    const fields=confirmed.filter(i=>i.field&&!i.conflict&&i.scope==='global'&&!i.expires_at).slice(0,4);
+    const heading=element(body,'div','','profile-bar');element(heading,'strong','个人档案');
+    button(heading,`管理全部 · ${items.length}`,()=>go('全部'),'result-link');
+    for(const item of fields)link(body,item.field[0],item.field[1],()=>inspect(item));
+    const sections=element(body,'div','','profile-groups');
+    for(const [name,test] of filters){
+      if(name==='全部')continue;
+      const count=items.filter(test).length;
+      if(count)link(sections,name,`${count} 条`,()=>go(name));
+    }
+    const recent=confirmed.filter(i=>!fields.includes(i)).slice(0,3);
+    if(recent.length)element(body,'h3','最近更新');
+    for(const item of recent)link(body,item.text,shortTime(item.created_at),()=>inspect(item));
+    if(!recent.length&&fields.length)element(body,'small',`最近更新　${shortTime(fields[0].created_at)}`);
+    button(body,'刷新',refresh,'result-link');
+  }
+  function inspect(item) {
+    const pos=host.scrollTop;
+    bar.hidden=true;body.replaceChildren();host.scrollTop=0;
+    button(body,'‹ 返回',()=>{bar.hidden=false;draw();host.scrollTop=pos;},'result-link');
+    element(body,'h3',item.group);element(body,'p',item.text);
+    const source={user:'用户记录',ticket:'任务反馈',observation:'观察后确认'}[item.source];
+    for(const [name,value] of [['状态',item.state],['范围',item.scope_label],['来源',item.history.length?'用户修改':source],
+        ['记录时间',shortTime(item.created_at)],['有效期',memoryExpiry(item.expires_at)]]){
+      const row=element(body,'div','','profile-bar');element(row,'small',name);element(row,'span',value||'未记录');
+    }
+    if(item.history.length){
+      const history=element(body,'details');element(history,'summary',`修改历史 · ${item.history.length}`);
+      for(const old of item.history){element(history,'small',shortTime(old.created_at));element(history,'p',old.text);}
+    }
+    const actions=element(body,'div','','button-row');
+    const submit=(op,text)=>memoryAction(item.id,op,actions,{key:item.key,scope:item.scope,kind:item.kind,expires_at:item.expires_at,text},refresh);
+    if(item.status==='confirmed'){
+      button(actions,'修改',()=>{
+        actions.replaceChildren();const input=element(actions,'textarea');input.value=item.text;input.maxLength=2000;input.rows=4;
+        input.setAttribute('aria-label','修改记忆内容');input.focus();
+        button(actions,'保存',()=>input.value.trim()&&submit('correct',input.value.trim()),'primary');
+        button(actions,'取消',()=>inspect(item));
+      });
+      button(actions,'暂停使用',()=>{if(confirm('暂停后将不再使用这条记忆。继续吗？'))submit('disable');});
+    }
+    button(actions,'删除',()=>submit('delete'));
+  }
+  function draw() {
+    body.replaceChildren();const q=state.query.trim().toLocaleLowerCase();
+    if(!q&&state.filter==='首页'){home();return;}
+    const name=state.filter==='首页'?'全部':state.filter;
+    const rows=items.filter(filters.get(name)).filter(i=>[i.text,i.group,i.scope_label,i.field?.[0]].join(' ').toLocaleLowerCase().includes(q));
+    const head=element(body,'div','','profile-bar');button(head,'‹ 档案',()=>go('首页'),'result-link');
+    element(head,'strong',`${name} · ${rows.length}`);
+    const size=12,last=Math.max(0,Math.ceil(rows.length/size)-1);state.page=Math.min(state.page,last);
+    const selected=new Set();const batch=element(body,'div','','button-row');
+    const controls=[];
+    async function apply(operation){
+      const targets=[...selected];
+      if(!confirm(`确定${operation==='delete'?'删除':'暂停使用'}选中的 ${targets.length} 条记忆？`))return;
+      host.inert=true;let done=0;
+      try {
+        for(const id of targets){await desktopRequest('/memory/action',{id,operation});done++;}
+      }catch{alert(`已完成 ${done} 条，其余状态请重新核对。`);}
+      finally{host.inert=false;if(host.isConnected)refresh();}
+    }
+    const pause=button(batch,'暂停',()=>apply('disable')),remove=button(batch,'删除',()=>apply('delete'));
+    const update=()=>{batch.hidden=!selected.size;pause.disabled=controls.some(([i,c])=>c.checked&&i.status!=='confirmed');remove.textContent=`删除 (${selected.size})`;};
+    for(const item of rows.slice(state.page*size,(state.page+1)*size)){
+      const row=element(body,'div','','profile-record');
+      const check=element(row,'input');check.type='checkbox';check.setAttribute('aria-label',`选择：${item.text}`);controls.push([item,check]);
+      check.onchange=()=>{if(check.checked)selected.add(item.id);else selected.delete(item.id);update();};
+      const open=button(row,'',()=>inspect(item),'profile-open');element(open,'span',item.text);
+      element(open,'small',[item.scope_label,item.group,item.conflict?'待核对':item.state].join(' · '));
+    }
+    update();
+    if(!rows.length)element(body,'p','没有符合条件的记忆');
+    if(last){
+      const pager=element(body,'div','','profile-bar');const page=n=>{state.page=n;draw();host.scrollTop=0;};
+      button(pager,'上一页',()=>page(state.page-1)).disabled=!state.page;
+      element(pager,'small',`${state.page+1} / ${last+1}`);button(pager,'下一页',()=>page(state.page+1)).disabled=state.page===last;
+    }
+  }
+  search.oninput=()=>{state.query=search.value;state.page=0;draw();};draw();
 }
 function workPanel(parent) {
   parent.dataset.environmentArea='work';
@@ -143,9 +238,8 @@ function refreshWorkPanel() {
   if(detail) {
     const task=store.tasks.get(Number(detail.dataset.detail));
     if(!task || task.restricted) {show('工作环境',false);return;}
-    if(task.revision!==detail.dataset.revision && !detail.querySelector('.requirement-edit')) {
-      const pos=panel.scrollTop;
-      workDetail(task,detail.dataset.tab).then(()=>{if(panel.querySelector('[data-detail]')?.dataset.detail===String(task.id))panel.scrollTop=pos;});
+    if(String(task.revision)!==detail.dataset.revision && !detail.querySelector('.requirement-edit,.work-decision:focus-within')) {
+      workDetail(task,'overview',detail);
     }
   }
   if(!host)return;
@@ -299,13 +393,13 @@ function boardTask(host,row,tuck,time) {
   const done=task.status==='completed'&&!canTuck;
   const reply=done&&artifacts.length===1&&artifacts[0].kind==='runtime_response'&&artifacts[0].revision===task.desired_revision?artifacts[0]:null;
   const details=()=>workDetail(task,task.initial_authorization?'approval':'overview');
-  const open=button(entry,'',reply?()=>workArtifact(task,reply):details,'work-option board-row');
+  const open=button(entry,'',details,'work-option board-row');
   const tone={'等你处理':'warn','异常':'error','进行中':'active','排队中':'queued'}[group];
   const label=tucked?'已收起':activity.label||states[task.status]||'待核对';
   const icon=navIcon(open,done?boardIcons.completed:boardIcons[group]||boardIcons.other);
   icon.dataset.tone=done?'ok':tone||'quiet';
   open.dataset.boardKey=`task-${task.id}`;open.title=task.title;
-  if(done)open.setAttribute('aria-label',`${task.title}，已完成，${reply?'查看回复':'查看详情'}`);
+  if(done)open.setAttribute('aria-label',`${task.title}，已完成，查看详情`);
   const body=element(open,'span','','task-copy');
   element(body,'strong',task.title);
   const step=group==='进行中'&&task.steps?.find(s=>s.status==='running');
@@ -316,12 +410,7 @@ function boardTask(host,row,tuck,time) {
   if(time==null&&task.timing)stamp.dataset.workClock=task.id;
   if(done&&time&&Number.isFinite(task.timing?.elapsed_seconds))element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
   if(done&&task.result_revision>1)element(meta,'span',`第 ${task.result_revision} 版`);
-  if(reply){
-    open.title=`查看回复：${task.title}`;
-    const more=button(entry,'⋯',details,'quiet-button task-more');
-    more.title='任务详情';more.setAttribute('aria-label',`任务详情：${task.title}`);
-    return;
-  }
+  if(reply)return;
   const line=element(entry,'div','','task-links');
   for(const asset of artifacts)boardAsset(line,task,asset);
   if(canTuck) {
@@ -361,9 +450,9 @@ function boardUtilities(host) {
   sandbox.ontoggle=()=>{if(sandbox.open&&!badge.classList.contains('error'))inspect();};
   inspect();
 }
-function workPage(title) {
+function workPage(title,back=null) {
   show('工作环境',false);panel.replaceChildren();
-  const head=element(panel,'header');button(head,'‹ 工作台',()=>show('工作环境',false));button(head,'关闭',()=>show(''));
+  const head=element(panel,'header');button(head,back?'‹ 任务详情':workTab==='通知'?'‹ 通知':'‹ 任务与成果',back||(()=>show('工作环境',false)));button(head,'关闭',()=>show(''));
   element(panel,'h3',title);
   panel.scrollTop=0;refreshIsland();
   return element(panel,'section','','work-view');
@@ -394,13 +483,101 @@ function initialDecision(host,task) {
   if(writing||reading)button(actions,'允许并继续',()=>decide(reading?'allow_read_file_10m':'allow_delivery_10m'),'primary');
   button(actions,'拒绝',()=>decide('reject'),'secondary');
 }
-async function workDetail(task,tab='overview') {
-  const host=workPage(task.title);
-  Object.assign(host.dataset,{detail:task.id,revision:task.revision,tab});
-  const actions=element(host,'div','','button-row');
-  button(actions,'定位原卡',()=>locateReceipt(task));
-  button(actions,'概览',()=>workDetail(task));button(actions,'要求',()=>workDetail(task,'history'));
-  button(actions,'用量',()=>workDetail(task,'usage'));button(actions,'执行记录',()=>detail(task));
+function workDetail(task,tab='overview',previous=null) {
+  const pos=previous?.scrollTop||0;
+  const expanded=new Set(Array.from(previous?.querySelectorAll('details[open]')||[],n=>n.dataset.section));
+  const host=previous||workPage(task.title);
+  if(previous){host.replaceChildren();host.previousElementSibling.textContent=task.title;}
+  Object.assign(host.dataset,{detail:task.id,revision:task.revision});
+  const activity=workActivity(task),live=['进行中','排队中'].includes(activity.group);
+  const completed=task.status==='completed'&&!task.initial_authorization;
+  const meta=element(host,'div','','work-meta task-summary');
+  meta.dataset.tone=completed?'ok':live?'active':'warn';
+  element(meta,'span',activity.label||states[task.status]||'待核对','work-chip');
+  element(meta,'time',shortTime(task.updated_at));
+  if(task.timing?.phase==='finished')element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
+  else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
+  if(task.desired_revision>1)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
+  if(activity.reason)element(host,'p',activity.reason);
+  initialDecision(host,task);
+  if(!task.initial_authorization){
+    if(activity.group==='异常'||task.status==='paused')button(host,'查看执行记录与可用操作',()=>detail(task),'result-link');
+    else if(activity.group==='等你处理')button(host,'查看待办',()=>show('待我处理'),'result-link');
+  }
+  function section(id,label,render,opened=false) {
+    const fold=element(host,'details','','task-section');fold.dataset.section=id;
+    element(fold,'summary',label);
+    const content=element(fold,'div');
+    const load=()=>{if(fold.open&&!content.hasChildNodes())render(content);};
+    fold.ontoggle=load;
+    fold.open=previous?expanded.has(id):opened||tab===id;
+    load();
+    if(tab===id)requestAnimationFrame(()=>{if(host.isConnected)fold.scrollIntoView({block:'nearest'});});
+  }
+  const steps=task.steps||[];
+  const progress=()=>{
+    if(!steps.length)return;
+    const done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
+    section('steps',`执行过程　${done} / ${steps.length}`,box=>{
+      for(const step of steps){
+        const finished=['completed','succeeded'].includes(step.status);
+        const label=finished?'已完成':step.status==='running'?(activity.label||'待核对'):step.status==='pending'?'等待中':states[step.status]||'待核对';
+        const row=element(box,'div','','step-line');element(row,'span',step.title);element(row,'small',finished?'✓ 已完成':label);
+        if(finished)row.dataset.tone='ok';
+      }
+    },live);
+  };
+  if(live)progress();
+  if(task.artifacts.length){
+    const results=element(host,'section','','task-results');
+    element(results,'strong',completed?'交付成果':'已有成果');
+    for(const asset of task.artifacts.filter(a=>a.kind!=='runtime_response'))boardAsset(results,task,asset);
+    for(const asset of task.artifacts.filter(a=>a.kind==='runtime_response')){
+      const old=asset.revision!==task.desired_revision;
+      if(!old)replyExcerpt(element(results,'div','','message-text'),task,asset);
+      button(results,old?`旧版回复 · 第 ${asset.revision} 版 ↗`:'查看完整回复 ↗',()=>workArtifact(task,asset),'result-link');
+    }
+  } else if(completed)element(host,'p','没有可预览的交付记录。');
+  section('history','任务要求与修改历史',box=>loadWorkDetailSection(box,task,'history'));
+  if(task.depends_on?.length)section('sources','前置任务',box=>{
+    for(const id of task.depends_on){
+      const source=workStore.tasks.get(id);
+      if(source&&!source.restricted)button(box,source.title,()=>workDetail(source),'result-link');
+      else element(box,'small','前置任务不可查看');
+    }
+  });
+  if(!live)progress();
+  section('usage',`时间与用量　${workTokens(task.usage)}`,box=>loadWorkDetailSection(box,task,'usage'));
+  section('technical','技术记录',box=>{
+    if(task.tool_calls)element(box,'small',`工具调用 ${task.tool_calls} 次`);
+    button(box,'执行记录与交付操作',()=>detail(task),'result-link');
+  });
+  const footer=previous?host.nextElementSibling:element(panel,'div','','task-footer');footer.replaceChildren();
+  if(!task.initial_authorization&&['running','completed'].includes(task.status))button(footer,'补充要求',()=>requirementEditor(host,task),'primary');
+  if(task.latest_receipt)button(footer,'回到对话',()=>locateReceipt(task));
+  host.scrollTop=pos;
+}
+function taskExcerpt(content){
+  const lines=content.slice(0,1600).replaceAll('\r\n','\n').split('\n',12);
+  const table=lines.findIndex((_,i)=>markdownTableAt(lines,i));
+  if(table>=0)return lines.slice(table,table+5).join('\n');
+  const list=lines.findIndex(line=>/^\s*(?:[-*+] |\d+[.)、]\s*)/.test(line));
+  if(list>=0)return lines.slice(list,list+4).join('\n').slice(0,220);
+  const text=lines.join('\n').trim().replace(/^(?:#{1,6}\s+[^\n]+|\*\*[^\n]+\*\*)\s*\n+/, '').trim();
+  const paragraphs=(text||lines[0]).split(/\n\s*\n/);
+  return paragraphs.slice(0,paragraphs[0].length<28&&!/[。！？.!?]$/.test(paragraphs[0])?2:1).join('\n\n').slice(0,130);
+}
+async function replyExcerpt(box,task,asset){
+  try {
+    const {content}=await readActivity(`/${task.id}/${asset.id}`);
+    if(!box.isConnected)return;
+    if(typeof content!=='string')throw Error();
+    const excerpt=taskExcerpt(content);
+    readReply(box,excerpt);
+    if(excerpt.length<content.length)element(box,'small','仅显示原文节选');
+  }catch{box.textContent='暂时无法读取回复节选';}
+}
+async function loadWorkDetailSection(host,task,tab) {
   try {
     if(tab==='usage') {
       const data=await desktopRequest(`/runtime/tasks/${task.id}/usage`);
@@ -429,17 +606,6 @@ async function workDetail(task,tab='overview') {
           if(before && before.artifact_id!==asset.artifact_id)button(block,`与第 ${before.revision} 版对比`,()=>compareOutputs(task,before,asset));
         }
       }
-    } else {
-      initialDecision(host,task);
-      const activity=workActivity(task);
-      element(host,'p',activity.reason||activity.label||states[task.status]||'状态待核对');
-      if(task.summary)element(host,'p',task.summary);
-      for(const step of task.steps)element(host,'p',`${step.title} · ${step.status==='running'&&activity.group!=='进行中'?(activity.label||'待核对'):states[step.status]||'待核对'}`);
-      for(const asset of task.artifacts)button(host,asset.name||'查看回复',()=>workArtifact(task,asset),'work-output');
-      if(['running','completed'].includes(task.status))button(host,'补充要求',()=>requirementEditor(host,task),'secondary');
-      if(task.authorization_rejected||['failed','interrupted','paused','iteration_limit'].includes(task.status))
-        button(host,'查看执行记录与可用操作',()=>detail(task));
-      else if(task.status==='blocked'&&!task.initial_authorization)button(host,'查看待办',()=>show('待我处理'));
     }
   } catch(e){element(host,'p',e.message||'读取失败，请重试。');}
 }
@@ -456,7 +622,13 @@ async function compareOutputs(task,before,after) {
   } catch {element(host,'p','无法读取两份原始回复，暂不能对比。');}
 }
 async function workArtifact(task,asset,notice=null) {
-  const host=workPage(asset.name||task.title);
+  const origin=panel.querySelector('[data-detail]');
+  const back=origin?.dataset.detail===String(task.id)?()=>{
+    const latest=workStore.tasks.get(task.id);
+    if(latest&&!latest.restricted)workDetail(latest,origin.querySelector('[data-section=history][open]')?'history':'overview');
+    else show('工作环境',false);
+  }:null;
+  const host=workPage(asset.name||task.title,back);
   host.dataset.previewTask=task.id;
   const id=asset.artifact_id||asset.id;
   element(host,'small',`只读快照 · 第 ${asset.revision||task.result_revision} 版要求 · 成果 v${asset.version}`);
@@ -470,7 +642,9 @@ async function workArtifact(task,asset,notice=null) {
     } else content=(await readActivity(`/${task.id}/${id}`)).content;
     if(!host.isConnected)return;
     if(typeof content!=='string')throw Error('原始内容不可用');
-    readReply(element(host,'div','','message-text'),content);copyText(host,content,'复制正文');
+    if(asset.kind==='runtime_file'&&!/\.(md|markdown)$/i.test(asset.name||''))element(host,'pre',content,'file-original');
+    else readReply(element(host,'div','','message-text'),content);
+    copyText(host,content,'复制正文');
     if(notice)markNotice(notice,'opened');
     if(notice)button(host,'定位原卡',()=>locateReceipt(task,notice.receipt));
     button(host,'交付与另存为',()=>detail(task),'secondary');
