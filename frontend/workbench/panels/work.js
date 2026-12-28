@@ -67,7 +67,7 @@ function refreshWorkPanel() {
     else noticeList(host,store.notices);
     return;
   }
-  if(!host.board)host.board=createWorkBoard(host,workTab);
+  if(!host.board){host.replaceChildren();host.board=createWorkBoard(host,workTab);}
   host.board(tasks);
 }
 function createWorkBoard(host,tab) {

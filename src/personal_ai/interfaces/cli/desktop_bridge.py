@@ -494,7 +494,21 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     body = json.loads(self.rfile.read(size))
                     if not isinstance(body, dict):
                         return self.send_error(400)
-                data = call(self.path, 'POST' if write else 'GET', body)
+                if write and self.path == '/runtime/project-permissions':
+                    from urllib.parse import urlencode
+                    mode = body.get('mode')
+                    if mode == 'ask' and set(body) == {'mode'}:
+                        query = {'mode': 'interactive'}
+                    elif (mode in ('auto', 'full') and set(body) == {'mode', 'fingerprint'}
+                          and isinstance(body['fingerprint'], str) and re.fullmatch('[0-9a-f]{64}', body['fingerprint'])):
+                        query = {'mode': 'smart', 'project_checks': True, 'desktop_mode': mode,
+                                 'delegated': mode == 'auto', 'fingerprint': body['fingerprint']}
+                    else:
+                        return self.send_error(400)
+                    call(self.path + '?' + urlencode(query), 'PUT')
+                    data = call(self.path)
+                else:
+                    data = call(self.path, 'POST' if write else 'GET', body)
                 return self.reply(json.dumps(data, ensure_ascii=False).encode())
             except HTTPError as error:
                 return self.reply(json.dumps({'error': self.upstream_error(error)}).encode(), status=error.code)
@@ -512,6 +526,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
+                            r'|/runtime/(?:project-permissions|smart-trust\?desktop_mode=(?:auto|full))'
                             r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?', self.path):
                 return self.workbench_data()
             workspace = urlsplit(self.path)
@@ -623,7 +638,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
             if re.fullmatch(r'/main-conversation/[1-9][0-9]{0,18}/(?:work-snapshot|tasks/[1-9][0-9]{0,18}/'
-                            r'(?:requirements|choice|initial-authorization))|/runtime/work-notices/(?:read|preferences)', self.path):
+                            r'(?:requirements|choice|initial-authorization))|/runtime/project-permissions|/runtime/work-notices/(?:read|preferences)', self.path):
                 return self.workbench_data(write=True)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',

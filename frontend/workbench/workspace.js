@@ -1200,6 +1200,7 @@ function showModelLabel(data) {
 }
 async function refreshPicker(open=false) {
   if (!live) return;
+  syncPermissionPicker();
   const session=current,space=area;
   const readonly=space==='proactive' && (!session.proactive || session.status==='superseded');
   if (session!==modelTarget && !modelMenu.hidden) closeModelMenu();
@@ -1278,37 +1279,173 @@ function openModelMenu(data,session,space) {
       option.setAttribute('aria-pressed',String(value===(data.level || selected.level)));
     }
   }
-  const rect=picker.getBoundingClientRect();
-  const top=Math.max(104,picker.closest('.composer').getBoundingClientRect().top);
-  modelMenu.style.left=`${Math.max(8,Math.min(innerWidth-316,rect.left))}px`;
-  modelMenu.style.bottom=`${innerHeight-top+6}px`;
-  modelMenu.style.maxHeight=`${top-16}px`;
-  modelMenu.hidden=false;
-  picker.setAttribute('aria-expanded','true');
+  placeComposerMenu(picker,modelMenu);
   (list.querySelector('[aria-checked=true]:enabled') || list.querySelector(':enabled'))?.focus();
 }
-document.body.append(modelMenu);
-function closeModelMenu() {
-  modelMenu.hidden=true;
-  picker.setAttribute('aria-expanded','false');
+function placeComposerMenu(anchor,menu) {
+  const rect=anchor.getBoundingClientRect();
+  const top=Math.max(104,anchor.closest('.composer').getBoundingClientRect().top);
+  menu.style.left=`${Math.max(8,Math.min(innerWidth-316,rect.left))}px`;
+  menu.style.bottom=`${innerHeight-top+6}px`;
+  menu.style.maxHeight=`${top-16}px`;
+  menu.hidden=false;
+  anchor.setAttribute('aria-expanded','true');
 }
+function bindComposerMenu(anchor,menu) {
+  document.body.append(menu);
+  const close=()=>{
+    menu.hidden=true;
+    anchor.setAttribute('aria-expanded','false');
+  };
+  const dismiss=event=>{
+    if (!menu.hidden && !menu.contains(event.target) && !anchor.contains(event.target)) close();
+  };
+  document.addEventListener('pointerdown',dismiss);
+  document.addEventListener('focusin',dismiss);
+  window.addEventListener('resize',close);
+  menu.onkeydown=event=>{
+    if (event.key==='Escape') { event.stopPropagation(); close(); anchor.focus(); }
+    if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const items=[...menu.querySelectorAll('button:enabled')];
+    items[(items.indexOf(document.activeElement)+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus();
+  };
+  return close;
+}
+const closeModelMenu=bindComposerMenu(picker,modelMenu);
 picker.onclick=()=>{
   if (!modelMenu.hidden) closeModelMenu();
   else if (!busy && !modelSaving) refreshPicker(true);
 };
-function dismissModelMenu(event) {
-  if (!modelMenu.hidden && !modelMenu.contains(event.target) && !picker.contains(event.target)) closeModelMenu();
-}
-document.addEventListener('pointerdown',dismissModelMenu);
-document.addEventListener('focusin',dismissModelMenu);
-window.addEventListener('resize',closeModelMenu);
-modelMenu.onkeydown=event=>{
-  if (event.key==='Escape') { event.stopPropagation(); closeModelMenu(); picker.focus(); }
-  if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
-  event.preventDefault();
-  const items=[...modelMenu.querySelectorAll('button:enabled')];
-  items[(items.indexOf(document.activeElement)+(event.key==='ArrowUp'?-1:1)+items.length)%items.length]?.focus();
+const permissionPicker=$('#permissionPicker'),permissionMenu=$('#permissionMenu');
+const closePermissions=bindComposerMenu(permissionPicker,permissionMenu);
+const permissionPath='/runtime/project-permissions';
+const permissionModes={
+  ask:['询问我','需要新增权限时，先征求你的同意。'],
+  auto:['替我审批','仅本次服务。自动处理产物，已信任项目可由模型代审，计入用量。'],
+  full:['完全访问','重启后保留。直接处理产物和已授权项目，不再逐次代审。']
 };
+function permissionChoice(data) {
+  const mode=data.desktop_mode || (data.mode==='interactive'?'ask':null);
+  if(mode && Object.hasOwn(permissionModes,mode))return {mode,label:permissionModes[mode][0]};
+  // Earlier CLI policies are not a grant for either desktop automation mode.
+  const legacy={smart:data.delegated?'命令行代审':data.project_checks?'智能审批':'办公审批',unattended:'无人值守'};
+  if(!Object.hasOwn(legacy,data.mode))throw Error('无法识别当前权限');
+  return {mode:null,label:legacy[data.mode]};
+}
+const permissionFeedback=element(document.body,'div','','permission-feedback');
+permissionFeedback.hidden=true;
+permissionFeedback.setAttribute('role','status');
+let permissionSession,permissionRead=0,permissionSaving=false,feedbackTimer;
+function hidePermissionFeedback() {
+  clearTimeout(feedbackTimer);
+  permissionFeedback.hidden=true;
+}
+function showPermissionFeedback(label,restore) {
+  hidePermissionFeedback();
+  permissionFeedback.replaceChildren();
+  element(permissionFeedback,'span',`已切换为${label}`);
+  if(restore)button(permissionFeedback,'恢复询问我',()=>savePermission({mode:'ask'}));
+  const rect=permissionPicker.getBoundingClientRect();
+  permissionFeedback.style.left=`${Math.max(8,Math.min(innerWidth-284,rect.left))}px`;
+  permissionFeedback.style.bottom=`${innerHeight-permissionPicker.closest('.composer').getBoundingClientRect().top+6}px`;
+  permissionFeedback.hidden=false;
+  feedbackTimer=setTimeout(hidePermissionFeedback,restore?6500:2400);
+}
+window.addEventListener('resize',hidePermissionFeedback);
+function syncPermissionPicker(force=false) {
+  permissionPicker.hidden=!desktop || area!=='daily' || !stamp;
+  const session=permissionPicker.hidden ? null : current;
+  if (!force && session===permissionSession) return;
+  permissionSession=session;
+  hidePermissionFeedback();
+  closePermissions();
+  if (session && !permissionSaving) readPermissions();
+}
+function displayPermission(mode,label) {
+  permissionPicker.dataset.mode=mode||'legacy';
+  permissionPicker.textContent=label;
+  permissionPicker.title=`全局工作权限：${label}`;
+  permissionPicker.setAttribute('aria-label',`选择工作权限，当前为${label}`);
+}
+async function readPermissions(open=false) {
+  const read=++permissionRead;
+  try {
+    const data=await desktopRequest(permissionPath,undefined,AbortSignal.timeout(10000));
+    if (read!==permissionRead) return;
+    const {mode,label}=permissionChoice(data);
+    displayPermission(mode,label);
+    if (open && !permissionMenu.hidden) showPermissionModes(mode,data);
+  } catch {
+    if (read!==permissionRead) return;
+    permissionPicker.textContent='核对权限';
+    permissionPicker.title='未能读取权限，点击重试';
+    permissionPicker.setAttribute('aria-label',permissionPicker.title);
+    closePermissions();
+  }
+}
+function showPermissionModes(selected,data) {
+  permissionMenu.replaceChildren();
+  element(permissionMenu,'strong','工作权限 · 所有总会话');
+  if (!selected) element(permissionMenu,'small',`当前沿用旧设置：${permissionPicker.textContent}。选择后替换。`);
+  if (data.review_expired) element(permissionMenu,'small','本次服务的代审未开启，已恢复询问。');
+  const details=element(permissionMenu,'details');
+  element(details,'summary','权限范围与模型用量');
+  element(details,'p','自动处理仅限本任务的产物目录，每轮 30 分钟。不会新增目录信任、开放任意命令或批准覆盖原件。切换会替换共享服务的项目审批设置并重置独立审批，不影响主动聊天。');
+  element(details,'p','替我审批：始终信任的项目可复核局部编辑、单测及公开网页请求。最多 3 次模型审批。发送短指令及相对文件名、改动长度、依赖名或网址、搜索词，不附文件正文。明确指定的公开搜索词可交给 DeepSeek。');
+  for (const [mode,[label,summary]] of Object.entries(permissionModes)) {
+    const active=selected===mode;
+    const payload={mode};
+    const choice=button(permissionMenu,'',()=>active?closePermissions():savePermission(payload),'model-choice');
+    choice.setAttribute('aria-pressed',String(active));
+    choice.dataset.mode=mode;
+    element(choice,'span',active?'✓':'');element(choice,'span',label);
+    const description=element(choice,'small',summary);
+    if (!active && mode!=='ask') {
+      choice.disabled=true;
+      desktopRequest(`/runtime/smart-trust?desktop_mode=${mode}`,undefined,AbortSignal.timeout(10000)).then(profile=>{
+        if (!choice.isConnected || permissionMenu.hidden) return;
+        if (profile.desktop_mode!==mode || !/^[a-f0-9]{64}$/.test(profile.fingerprint)) throw Error('权限范围未核实。');
+        payload.fingerprint=profile.fingerprint;
+        if (profile.node_image && !details.querySelector('.check-images')) {
+          const images=[profile.node_image,profile.image].filter(Boolean).map(image=>image.slice(0,19));
+          element(details,'p',`始终信任的项目可在断网沙箱运行选定代码和测试，输出会返回模型。镜像：${images.join('、')}`,'check-images');
+        }
+        choice.disabled=false;
+      }).catch(()=>{description.textContent='暂时无法核对权限，请重新打开。';});
+    }
+  }
+  permissionMenu.append(details);
+  (permissionMenu.querySelector('[aria-pressed=true]') || permissionMenu.querySelector('button'))?.focus({preventScroll:true});
+}
+async function savePermission(payload) {
+  if (permissionSaving || permissionPicker.hidden || (permissionMenu.hidden && payload.mode!=='ask')) return;
+  hidePermissionFeedback();
+  permissionSaving=true;permissionPicker.disabled=true;closePermissions();
+  ++permissionRead;
+  permissionPicker.textContent='核对权限…';
+  try {
+    const data=await desktopRequest(permissionPath,payload,AbortSignal.timeout(15000));
+    const {mode,label}=permissionChoice(data);
+    if (mode!==payload.mode) throw Error('权限设置已变化，请重新核对。');
+    displayPermission(mode,label);
+    if (!permissionPicker.hidden) showPermissionFeedback(label,mode!=='ask');
+  } catch (error) {
+    if (!permissionPicker.hidden) $('#notice').textContent=error.message || '切换未确认，请核对权限。';
+    if (!permissionPicker.hidden) readPermissions();
+  } finally {
+    permissionSaving=false;permissionPicker.disabled=false;
+  }
+}
+permissionPicker.onclick=()=>{
+  hidePermissionFeedback();
+  if (!permissionMenu.hidden) return closePermissions();
+  permissionMenu.replaceChildren();
+  element(permissionMenu,'strong','正在核对权限…');
+  placeComposerMenu(permissionPicker,permissionMenu);
+  readPermissions(true);
+};
+window.addEventListener('focus',()=>{if (desktop && permissionMenu.hidden) syncPermissionPicker(true);});
 function render() {
   updateWorkSpace();
   if (area === 'proactive') clearPrediction();
@@ -2698,6 +2835,7 @@ document.onkeydown = event=>{
   if (event.isComposing || event.keyCode===229) return;
   const key = event.key;
   if(key==='Escape'&&!$('#usageBox').hidden){$('#usageBox').hidden=true;return;}
+  if (key==='Escape' && (!permissionMenu.hidden || !modelMenu.hidden)) {closePermissions();closeModelMenu();return;}
   if (key === 'Escape' && document.querySelector('.session-actions-menu[open]')) {
     closeSessionMenus();
     event.preventDefault();

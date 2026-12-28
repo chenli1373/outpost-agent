@@ -1326,16 +1326,26 @@
 .console-line { display:flex; align-items:baseline; justify-content:space-between; gap:12px; padding:7px 0; overflow-wrap:anywhere; }
 .console-line small { color:var(--muted); font-size:12px; text-align:right; }
 #sendButton { flex:none; margin-inline-start:auto; }
-#modelPicker { min-width:0; padding:5px 8px; color:var(--muted); border-radius:7px; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:min(300px,calc(100% - 116px)); }
-#modelPicker:hover:not(:disabled), #modelPicker[aria-expanded=true] { background:var(--surface-soft); color:var(--text); }
-#modelPicker:disabled { opacity:.8; }
-#modelPicker:not(:disabled)::after { content:''; display:inline-block; width:5px; height:5px; margin:0 3px 3px 8px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
-#modelMenu { position:fixed; z-index:1100; inset:auto; margin:0; width:min(308px,calc(100vw - 16px)); background:var(--surface-solid,var(--surface)); color:var(--text); border:1px solid var(--line); border-radius:14px; box-shadow:0 10px 36px #0003; padding:7px; overflow:auto; }
-#modelMenu strong, #modelMenu>small { display:block; padding:7px 10px; font-size:12px; color:var(--muted); }
-#modelMenu>small { border-top:1px solid var(--line); margin-top:5px; overflow-wrap:anywhere; }
-#modelMenu .model-choice { display:flex; align-items:center; gap:6px; padding:8px 10px; width:100%; background:transparent; color:var(--text); font-size:14px; border-radius:8px; text-align:left; overflow-wrap:anywhere; }
-#modelMenu .model-choice span:first-child { flex:0 0 16px; color:var(--blue); }
-#modelMenu .model-choice:hover:not(:disabled), #modelMenu .model-choice:focus-visible, #modelMenu .model-choice[aria-pressed=true] { background:var(--blue-soft); }
+:is(#modelPicker,#permissionPicker) { min-width:0; padding:5px 8px; color:var(--muted); border-radius:7px; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:min(300px,calc(100% - 116px)); }
+:is(#modelPicker,#permissionPicker):hover:not(:disabled), :is(#modelPicker,#permissionPicker)[aria-expanded=true] { background:var(--surface-soft); color:var(--text); }
+:is(#modelPicker,#permissionPicker):disabled { opacity:.8; }
+:is(#modelPicker,#permissionPicker):not(:disabled)::after { content:''; display:inline-block; width:5px; height:5px; margin:0 3px 3px 8px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
+:is(#modelMenu,#permissionMenu) { position:fixed; z-index:1100; inset:auto; margin:0; width:min(308px,calc(100vw - 16px)); background:var(--surface-solid,var(--surface)); color:var(--text); border:1px solid var(--line); border-radius:14px; box-shadow:0 10px 36px #0003; padding:7px; overflow:auto; }
+:is(#modelMenu,#permissionMenu) strong, :is(#modelMenu,#permissionMenu)>small { display:block; padding:7px 10px; font-size:12px; color:var(--muted); }
+:is(#modelMenu,#permissionMenu)>small { border-top:1px solid var(--line); margin-top:5px; overflow-wrap:anywhere; }
+:is(#modelMenu,#permissionMenu) .model-choice { display:flex; align-items:center; gap:6px; padding:8px 10px; width:100%; background:transparent; color:var(--text); font-size:14px; border-radius:8px; text-align:left; overflow-wrap:anywhere; }
+:is(#modelMenu,#permissionMenu) .model-choice span:first-child { flex:0 0 16px; color:var(--blue); }
+:is(#modelMenu,#permissionMenu) .model-choice:hover:not(:disabled), :is(#modelMenu,#permissionMenu) .model-choice:focus-visible, :is(#modelMenu,#permissionMenu) .model-choice[aria-pressed=true] { background:var(--blue-soft); }
+#permissionPicker { flex:none; }
+#permissionMenu .model-choice { display:grid; grid-template-columns:16px 1fr; gap:3px 6px; }
+#permissionMenu .model-choice small { grid-column:2; color:var(--muted); line-height:1.5; }
+#permissionMenu p { margin:6px 10px 12px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; white-space:pre-line; }
+#permissionMenu details { margin:5px 8px; border-top:1px solid var(--line); font-size:12px; color:var(--muted); }
+#permissionMenu summary { padding:9px 2px 3px; cursor:pointer; }
+#permissionMenu p { margin:8px 2px; }
+#permissionMenu [data-mode=full] span:nth-child(2), #permissionPicker[data-mode=full] { color:var(--warning,var(--text)); font-weight:600; }
+.permission-feedback { position:fixed; z-index:1099; display:flex; align-items:center; gap:10px; padding:8px 14px; max-width:calc(100vw - 16px); border:1px solid var(--line); border-radius:12px; background:var(--surface-solid,var(--surface)); box-shadow:0 6px 24px #0002; font-size:13px; color:var(--text); }
+.permission-feedback button { color:var(--blue); font-size:13px; padding:4px; }
 .model-levels { display:flex; gap:3px; }
 .model-levels button { justify-content:center; }
 
@@ -2005,7 +2015,7 @@
         <div id="attachmentTray" class="attachment-tray" aria-label="待发送图片"></div>
         <div id="prediction" class="composer-prediction" hidden aria-live="polite" aria-label="输入预测"></div><textarea rows="2" aria-label="输入问题或任务" placeholder="想聊点什么？"></textarea>
         <input id="imagePicker" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt,.md">
-        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><button type="button" class="quiet-button" id="modelPicker" aria-expanded="false" aria-controls="modelMenu" hidden>选择模型</button><div id="modelMenu" hidden role="group" aria-label="选择模型与思考强度"></div><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
+        <div class="composer-footer"><button class="quiet-button attach-button" id="attachImage" type="button" aria-label="添加材料" title="添加图片或文件">＋</button><button type="button" class="quiet-button" id="modelPicker" aria-expanded="false" aria-controls="modelMenu" hidden>选择模型</button><button type="button" class="quiet-button" id="permissionPicker" aria-expanded="false" aria-controls="permissionMenu" hidden>工作权限</button><div id="permissionMenu" hidden role="group" aria-label="工作权限"></div><div id="modelMenu" hidden role="group" aria-label="选择模型与思考强度"></div><span id="hint"></span><span class="spacer"></span><span class="wide">Shift + Enter 换行</span><button class="quiet-button stop-button" id="stopButton" type="button" hidden>停止</button><button class="send-button" id="sendButton">发送</button></div>
       </div>
       <div id="sessionBar" hidden><section id="usageBox" hidden></section><span id="sessionPulse"></span><button id="usageButton" class="quiet-button"></button><button class="quiet-button" id="contextButton" title="查看上下文与用量">◯ 上下文</button></div>
     </main>
