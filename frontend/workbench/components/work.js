@@ -261,15 +261,16 @@ function paintTaskCard(card) {
   }
   card.classList.remove('previous');
   const title=element(card,'div','','work-heading');
-  const phase=task.timing?.phase;
-  const pending=task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
-  const label=workStore.error?'连接中断':pending?'要求待采用':task.authorization_rejected?'已拒绝授权':task.initial_authorization?'等你授权':(phaseNames[phase]||states[task.status]||'待核对');
+  const activity=workActivity(task);
+  const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
+  const label=workStore.error?'连接中断':pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
   card.dataset.tone=task.initial_authorization||task.status==='blocked'||workStore.error?'warn':pending||task.status==='running'?'active':task.status==='completed'?'ok':'quiet';
   element(title,'strong',task.title||ref.title||'工作任务');
   element(title,'span',label,'work-chip');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
-  if(active && task.status==='running')element(card,'p',active.title);
+  if(activity.reason)element(card,'p',activity.reason);
+  else if(active && activity.group==='进行中')element(card,'p',active.title);
   if(task.depends_on?.length) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
     if(sources.length)element(card,'small',`前置工作：${sources.join('、')}`);

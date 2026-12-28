@@ -110,13 +110,25 @@ function contextSnapshot(usage,catalog) {
   const measurable=Number.isSafeInteger(used)&&used>=0&&Number.isSafeInteger(capacity)&&capacity>0&&used<=capacity;
   return {...view,percent:measurable?Math.round(1000*used/capacity)/10:null};
 }
+// The runtime keeps a live task running while it waits for an execution slot.
+const workPhases={
+  queued:['排队中','排队中'],dependency:['排队中','等待前置工作'],approval:['等你处理','等待授权'],
+  waiting:['等你处理','等待处理'],paused:['等你处理','已暂停'],blocked:['等你处理','需要处理'],
+  awaiting_user:['等你处理','等待确认'],failed:['异常','执行失败'],interrupted:['异常','执行中断'],
+  iteration_limit:['异常','已达到执行上限'],running:['进行中','正在处理'],executing:['进行中','执行中'],
+  pending:['排队中','排队中'],scheduled:['排队中','等待计划时间'],
+  rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权']
+};
+function workActivity(task) {
+  const phase=task.timing?.phase;
+  const key=task.initial_authorization?'authorization':task.authorization_rejected?'rejected':
+    task.status==='running'&&workPhases[phase]?phase:task.status;
+  const [group,label]=workPhases[key]||['最近更新',null];
+  const reason=key==='queued'?task.wait_reason||'等待开始执行':key==='dependency'?'等待前置工作交付':null;
+  return {group,label,reason};
+}
 function workGroups(tasks) {
   const buckets=new Map(['等你处理','异常','进行中','排队中','最近更新'].map(label=>[label,[]]));
-  const labels={blocked:'等你处理',paused:'等你处理',awaiting_user:'等你处理',failed:'异常',interrupted:'异常',
-    iteration_limit:'异常',running:'进行中',pending:'排队中',scheduled:'排队中'};
-  for(const task of tasks) {
-    const group=task.initial_authorization?'等你处理':task.authorization_rejected?'异常':labels[task.status]||'最近更新';
-    buckets.get(group).push(task);
-  }
+  for(const task of tasks)buckets.get(workActivity(task).group).push(task);
   return buckets;
 }

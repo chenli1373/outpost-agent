@@ -3,12 +3,16 @@ let workTab='动态';
 function refreshIsland() {
   const island=$('#workIsland');island.replaceChildren();
   if(area!=='daily')return;
-  const running=workStore.order.map(id=>workStore.tasks.get(id)).filter(t=>t&&!t.restricted&&t.status==='running');
+  const groups=workGroups(workStore.order.map(id=>workStore.tasks.get(id)).filter(t=>t&&!t.restricted));
+  const running=groups.get('进行中'),queued=groups.get('排队中');
   const unread=workStore.notices?.unread||0;
   const latest=workStore.notices?.items.find(i=>i.id===workStore.highlight);
   const visible=opened && panel.querySelector('.work-list')?workTab:null;
   if(workStore.error){button(island,'重新核对工作',()=>workStore.refresh());return;}
-  if(running.length && visible!=='动态')button(island,`${running.length} 项进行中 · ${running[0].title}`,()=>{workTab='动态';show('工作环境');});
+  if((running.length||queued.length) && visible!=='动态') {
+    const summary=[running.length&&`${running.length} 项进行中`,queued.length&&`${queued.length} 项排队中`].filter(Boolean);
+    button(island,`${summary.join(' · ')} · ${(running[0]||queued[0]).title}`,()=>{workTab='动态';show('工作环境');});
+  }
   if(!running.length&&latest&&visible!=='通知'&&!workStore.error&&feed.scrollHeight-feed.scrollTop-feed.clientHeight>60)button(island,`已完成 · ${latest.title||'查看结果'}`,()=>openNotice(latest));
   if(unread && visible!=='通知')button(island,`${unread} 条新进展`,()=>{workTab='通知';show('工作环境');});
   for(const badge of document.querySelectorAll('[data-unread-session]'))updateUnread(badge);
@@ -91,7 +95,8 @@ function refreshWorkPanel() {
       for(const task of rows.slice(offset,offset+(offset?20:label==='等你处理'?3:7))) {
         const row=button(section,'',()=>workDetail(task,task.initial_authorization?'approval':'overview'),'work-option');
         element(row,'strong',task.title);
-        element(row,'small',`${task.authorization_rejected?'已拒绝授权 · 未重试':task.initial_authorization?'需要文件或工具授权':states[task.status]||'待核对'} · ${shortTime(task.updated_at)}`);
+        const activity=workActivity(task);
+        element(row,'small',`${activity.reason||activity.label||states[task.status]||'待核对'} · ${shortTime(task.updated_at)}`);
       }
       if(section.querySelectorAll('.work-option').length<rows.length)button(section,'显示更多',more,'quiet-button work-more');
     };more();
@@ -183,9 +188,10 @@ async function workDetail(task,tab='overview') {
       }
     } else {
       initialDecision(host,task);
-      element(host,'p',task.authorization_rejected?'已拒绝本次授权，任务受阻，未自动重试。':states[task.status]||'状态待核对');
+      const activity=workActivity(task);
+      element(host,'p',activity.reason||activity.label||states[task.status]||'状态待核对');
       if(task.summary)element(host,'p',task.summary);
-      for(const step of task.steps)element(host,'p',`${step.title} · ${task.status==='blocked'&&step.status==='running'?'受阻':states[step.status]||'待核对'}`);
+      for(const step of task.steps)element(host,'p',`${step.title} · ${step.status==='running'&&activity.group!=='进行中'?(activity.label||'待核对'):states[step.status]||'待核对'}`);
       for(const asset of task.artifacts)button(host,asset.name||'查看回复',()=>workArtifact(task,asset),'work-output');
       if(['running','completed'].includes(task.status))button(host,'补充要求',()=>requirementEditor(host,task),'secondary');
       if(task.authorization_rejected||['failed','interrupted','paused','iteration_limit'].includes(task.status))
