@@ -41,7 +41,7 @@ function usageRow(host,label,usage) {
   if(usage)element(row,'small',`${usage.attempted_dispatches} 次调用`);
 }
 const barFields={time:'耗时',tokens:'Token',context:'上下文'};
-const barPreferences={daily:'standard',proactive:'compact',metrics:true,time:true,tokens:true,context:true};
+const barPreferences={daily:'standard',proactive:'compact',reduceMotion:false,metrics:true,time:true,tokens:true,context:true};
 function contextDetails(box,view) {
   const heading=element(box,'div','','context-heading');
   element(heading,'strong','上轮上下文');
@@ -71,7 +71,14 @@ function contextDetails(box,view) {
   element(meta,'span',view.model.split('/').at(-1)).title=view.model;
   element(meta,'span',shortTime(view.observed_at));
 }
+function setReducedMotion(enabled) {
+  barPreferences.reduceMotion=enabled;
+  document.body.toggleAttribute('data-reduce-motion',enabled);
+}
 function statusPreferences(host) {
+  const motion=element(host,'label','','motion-option');
+  const toggle=element(motion,'input');toggle.type='checkbox';toggle.checked=barPreferences.reduceMotion;
+  toggle.onchange=()=>{setReducedMotion(toggle.checked);saveDesktop();};motion.append(' 减少动态效果');
   const box=element(host,'section','','detail-card');
   element(box,'strong',area==='proactive'?'聊天状态栏':'总会话状态栏');
   const choices=element(box,'div','','button-row');
@@ -139,6 +146,7 @@ function sessionStatusBar() {
 }
 function restoreBarPreferences(saved) {
   if(!saved)return;
+  setReducedMotion(saved.reduceMotion===true);
   for(const scope of ['daily','proactive'])if(['standard','compact','errors'].includes(saved[scope]))barPreferences[scope]=saved[scope];
   for(const field of ['metrics',...Object.keys(barFields)])barPreferences[field]=saved[field]!==false;
 }
@@ -286,6 +294,7 @@ function paintTaskCard(card) {
   if(editing && task&&!task.restricted && task.latest_receipt===message.id) {
     for(const child of [...card.children])if(child!==editing)child.remove();
   } else card.replaceChildren();
+  card.classList.remove('settled');
   card.dataset.mark=mark;
   renderReceiptReplies(card,task);
   if(!task||task.restricted){
@@ -305,6 +314,8 @@ function paintTaskCard(card) {
   const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
   const label=workStore.error?'连接中断':pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
   card.dataset.tone=task.initial_authorization||task.status==='blocked'||workStore.error?'warn':pending||task.status==='running'?'active':task.status==='completed'?'ok':'quiet';
+  const settled=task.status==='completed'&&!pending&&!task.initial_authorization;
+  card.classList.toggle('settled',settled);
   element(title,'strong',task.title||ref.title||'工作任务');
   element(title,'span',label,'work-chip');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
@@ -315,19 +326,19 @@ function paintTaskCard(card) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
     if(sources.length)element(card,'small',`前置工作：${sources.join('、')}`);
   }
-  if(steps.length>1) {
+  if(steps.length>1&&!settled) {
     const rail=element(card,'div','','stage-rail');rail.title=`完成 ${done} / ${steps.length} 步`;
     for(const s of steps){const dot=element(rail,'span');dot.dataset.stage=s.status;dot.title=s.title;}
   }
   const status=element(card,'div','','work-meta');
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
-  if(task.applied_revision)element(status,'span',`已采用第 ${task.applied_revision} 版`);
+  if(task.applied_revision&&task.desired_revision>1)element(status,'span',`已采用第 ${task.applied_revision} 版`);
   if(pending)element(status,'span',`第 ${task.desired_revision} 版尚未生效`);
   const metrics=button(card,'',()=>workDetail(task,'usage'),'work-metrics');
   if(task.timing)element(metrics,'span',workClock(task)).dataset.workClock=task.id;
   element(metrics,'span',workTokens(task.usage));
   if(task.tool_calls)element(metrics,'span',`工具 ${task.tool_calls} 次`);
-  element(metrics,'span','›');
+  metrics.title='查看耗时与用量明细';
   for(const asset of task.artifacts||[]) {
     if(asset.kind==='runtime_response'&&asset.revision===ref.revision)continue;
     const older=asset.revision!==task.desired_revision;
@@ -336,7 +347,7 @@ function paintTaskCard(card) {
   const actions=element(card,'div','','button-row');
   if(task.initial_authorization)button(actions,'核对授权',()=>workDetail(task,'approval'),'primary');
   if(['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'secondary');
-  button(actions,'要求历史',()=>workDetail(task,'history'));
+  if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'));
   button(actions,'详情',()=>workDetail(task));
   const draft=editDrafts.get(`${current.id}:${task.id}`);
   if(draft?.open && !draft.node.isConnected)card.append(draft.node);
@@ -349,7 +360,8 @@ async function requirementEditor(card,task) {
   const url=`${workURL(task.id)}/requirements`,epoch=workStore.epoch;
   const hint=element(node,'small','正在核对当前要求…');
   const close=()=>{draft.open=false;node.remove();};
-  button(node,'收起',close);
+  const toolbar=element(node,'div','','requirement-toolbar');
+  const collapse=button(toolbar,'收起',close);
   try {
     const data=await desktopRequest(url,null,AbortSignal.timeout(10000));
     if(epoch!==workStore.epoch || !draft.open){close();return;}
@@ -359,21 +371,29 @@ async function requirementEditor(card,task) {
     hint.textContent=`原始要求 · ${data.requirements[0].text}`;
     if(applied.length>1)for(const item of applied.slice(1))element(node,'small',`第 ${item.revision} 版 · ${item.text}`);
     if(latest.revision!==data.edit_base.revision)element(node,'small',`已收到第 ${data.edit_base.revision} 版，仍在等待采用。`);
-    const mode=element(node,'select');mode.setAttribute('aria-label','修改方式');
-    for(const [key,name] of [['replace','替换当前要求'],['append','追加要求']])element(mode,'option',name).value=key;
+    const mode=element(toolbar,'fieldset','','requirement-mode');
+    mode.setAttribute('aria-label','修改方式');toolbar.append(collapse);
+    const group=crypto.randomUUID();
+    draft.mode=prior?.mode||'replace';
+    for(const [key,name] of [['replace','替换当前要求'],['append','追加要求']]) {
+      const label=element(mode,'label');
+      const choice=element(label,'input');choice.type='radio';choice.name=group;choice.value=key;
+      choice.checked=key===draft.mode;
+      element(label,'span',name);
+    }
     const input=element(node,'textarea');input.rows=4;input.setAttribute('aria-label','任务要求');
     const impact=element(node,'small');
     const values=prior?.values||{replace:latest.text,append:''};draft.values=values;
-    if(prior?.mode)mode.value=prior.mode;
     if(prior?.base && prior.base!==data.edit_base.revision)element(node,'small','要求已有更新，请对照上方记录核实草稿。');
     draft.base=data.edit_base.revision;
     const select=()=>{
-      draft.mode=mode.value;input.value=values[mode.value];input.placeholder='填写新增要求';
-      impact.textContent=(mode.value==='replace'?'冲突处以本次为准，其余保留。':'在本轮完成后追加处理。')+' 已发出的操作不会撤销。材料范围变更请在总会话另行确认。';
+      input.value=values[draft.mode];input.placeholder=draft.mode==='replace'?'填写修改后的要求':'填写新增要求';
+      impact.textContent=(draft.mode==='replace'?'冲突处以本次为准，其余保留。':'在本轮完成后追加处理。')+' 已发出的操作不会撤销。材料范围变更请在总会话另行确认。';
     };
-    input.oninput=()=>{values[mode.value]=input.value;draft.request=null;};
-    mode.onchange=()=>{draft.request=null;select();};select();input.focus();
-    requestAnimationFrame(()=>node.scrollIntoView({block:'nearest'}));
+    input.oninput=()=>{values[draft.mode]=input.value;draft.request=null;};
+    mode.onchange=event=>{draft.mode=event.target.value;draft.request=null;select();};
+    node.insertBefore(toolbar,input);select();
+    requestAnimationFrame(()=>revealInlineEditor(node,input));
     const feedback=element(node,'small');
     const submit=button(node,'提交修改',async()=>{
       if(!input.value.trim()||epoch!==workStore.epoch)return;
@@ -381,7 +401,7 @@ async function requirementEditor(card,task) {
       input.disabled=mode.disabled=submit.disabled=true;
       feedback.textContent='正在提交，等待核对…';
       try {
-        const response=await desktopRequest(url,{request_id:draft.request,base:data.edit_base,mode:mode.value,prompt:input.value});
+        const response=await desktopRequest(url,{request_id:draft.request,base:data.edit_base,mode:draft.mode,prompt:input.value});
         if(response.work_task?.started===false)throw Error(response.work_task.message);
         close();if(editDrafts.get(key)===draft)editDrafts.delete(key);
         if(epoch!==workStore.epoch)return;

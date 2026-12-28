@@ -18,7 +18,7 @@ const thread = $('.conversation');
 const mainConversationLabel = '主会话';
 const workProgressLabel = '工作进展';
 const panel = $('#details');
-const scheduleOverlay = $('#scheduleOverlay');
+const pageOverlay = $('#pageOverlay');
 const workspace = $('.workspace');
 const sidebarResizer = $('#sidebarResizer');
 const inspectorResizer = $('#inspectorResizer');
@@ -206,8 +206,8 @@ function updateDesktopChrome() {
   const detail = $('#workspaceContextDetail');
   context.textContent = area === 'work' ? '工作任务' : area === 'proactive' ? '主动聊天' : '总会话';
   detail.textContent = area === 'work' ? navigationLabel('work_tasks') : area === 'proactive' ? '独立上下文' : '';
-  if (!scheduleOverlay.hidden) {
-    context.textContent = '定时任务';
+  if (!pageOverlay.hidden) {
+    context.textContent = pageOverlay.dataset.page;
     detail.textContent = '';
   }
   detail.hidden = !detail.textContent;
@@ -315,6 +315,100 @@ editor.addEventListener('drop', handleImageDrop);
 $('#attachImage').onclick = () => imagePicker.click();
 imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
 
+// Local navigation commands never enter the conversation. Skill selections do:
+// the alias stays visible and the selected version travels with the normal Main request.
+const suggestions=element(editor.closest('.composer'),'div','','composer-options');
+suggestions.id='composerOptions';suggestions.hidden=true;suggestions.setAttribute('role','listbox');
+editor.setAttribute('aria-controls',suggestions.id);editor.setAttribute('aria-autocomplete','list');
+const skillDrafts=new Map();
+let optionIndex=0, optionRequest=0, skillLookup;
+function closeSuggestions(){
+  optionRequest++;suggestions.hidden=true;suggestions.replaceChildren();
+  editor.removeAttribute('aria-activedescendant');
+}
+function commandItems(){
+  const common=[['search','搜索会话',openSearch],['settings','设置',()=>show('设置')]];
+  if(area!=='daily')return common;
+  return [
+    ['tasks','任务与成果',()=>openWorkTab('动态')],['notices','任务通知',()=>openWorkTab('通知')],
+    ['schedule','管理定时任务',()=>show('定时任务')],['reports','定时成果',()=>openWorkTab('定时')],
+    ['memory','记忆与偏好',()=>openWorkTab('记忆')],['inbox','收件箱',()=>show('收件箱')],
+    ['skills','引用 Skill',()=>{editor.value='$';editor.focus();editor.dispatchEvent(new Event('input'));}],...common
+  ];
+}
+function composerToken(){
+  if(!desktop||editor.readOnly||editor.selectionStart!==editor.selectionEnd)return;
+  const before=editor.value.slice(0,editor.selectionStart);
+  if(/^\/[\p{L}-]*$/u.test(before)&&before===editor.value)return before;
+  if(area==='daily')return before.match(/(?:^|[\s\p{Script=Han}])(\$[^\s$]*)$/u)?.[1];
+}
+function highlightOption(i){
+  const items=suggestions.querySelectorAll('button');if(!items.length)return;
+  optionIndex=(i+items.length)%items.length;
+  items.forEach((item,n)=>item.setAttribute('aria-selected',String(n===optionIndex)));
+  editor.setAttribute('aria-activedescendant',items[optionIndex].id);
+  items[optionIndex].scrollIntoView({block:'nearest'});
+}
+async function suggest(){
+  closeSuggestions();const token=composerToken();
+  if(!token||document.activeElement!==editor)return;
+  clearPrediction();
+  const revision=optionRequest,owner=current.id,skill=token.startsWith('$'),end=editor.selectionStart;
+  const query=token.slice(1).toLowerCase();
+  suggestions.hidden=false;
+  const title=element(suggestions,'small',skill?'正在读取可用 Skill…':'快捷命令');
+  let choices;
+  if(skill){
+    try{
+      skillLookup??=desktopRequest('/console/skills',null,AbortSignal.timeout(10000)).finally(()=>skillLookup=null);
+      const rows=await skillLookup;
+      if(revision!==optionRequest||owner!==current.id||area!=='daily')return;
+      title.textContent='引用 Skill · 在当前目录新建任务';
+      choices=rows.filter(row=>row.scope==='installed'&&row.version&&!/\s/.test(row.name)).map(row=>[
+        row.name,row.bound?'项目绑定':'已安装',()=>{
+          const rest=(editor.value.slice(0,end-token.length)+editor.value.slice(end)).trimStart();
+          const prefix=`$${row.name} `;
+          editor.value=prefix+rest;editor.selectionStart=editor.selectionEnd=editor.value.length;
+          skillDrafts.set(owner,row);editor.dispatchEvent(new Event('input'));
+        }
+      ]);
+    }catch{title.textContent='Skill 列表暂时不可用，请重新输入 $';return;}
+  }else choices=commandItems();
+  const matches=choices.filter(([name,label])=>`${name} ${label}`.toLowerCase().includes(query));
+  if(!matches.length){title.textContent=skill?'没有匹配的可调用 Skill':'没有匹配的命令';return;}
+  matches.forEach(([name,label,run],i)=>{
+    const item=button(suggestions,'',()=>{
+      if(revision!==optionRequest||owner!==current.id||token!==composerToken())return;
+      closeSuggestions();
+      if(!skill){editor.value='';editor.dispatchEvent(new Event('input'));saveDesktop(true);}
+      run();
+    });
+    item.id=`composerOption${i}`;item.tabIndex=-1;item.setAttribute('role','option');
+    element(item,'strong',token[0]+name);element(item,'span',label);
+  });
+  highlightOption(0);
+}
+suggestions.onmousedown=e=>e.preventDefault();
+editor.addEventListener('blur',closeSuggestions);
+editor.addEventListener('click',suggest);
+editor.addEventListener('compositionend',suggest);
+editor.addEventListener('input',event=>{
+  const row=area==='daily'&&skillDrafts.get(current.id);
+  if(row&&editor.value.split(/\s/,1)[0]!==`$${row.name}`)skillDrafts.delete(current.id);
+  if(!event.isComposing)suggest();else closeSuggestions();
+});
+function navigateSuggestions(event){
+  if(suggestions.hidden||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey)return false;
+  const key=event.key;
+  if(key==='Escape')closeSuggestions();
+  else if(key==='ArrowDown'||key==='ArrowUp')highlightOption(optionIndex+(key==='ArrowDown'?1:-1));
+  else if(key==='Enter'||key==='Tab'){
+    const item=suggestions.querySelector('[aria-selected=true]');
+    if(!item&&key==='Tab'){closeSuggestions();return false;}
+    if(!event.repeat)item?.click();
+  }else{if(['ArrowLeft','ArrowRight','Home','End'].includes(key))closeSuggestions();return false;}
+  event.preventDefault();return true;
+}
 function predictionAllowed() {
   return live && (area === 'daily' || area === 'work') && !busy && !attachmentBusy && !editor.readOnly;
 }
@@ -339,7 +433,7 @@ function acceptPrediction() {
 }
 function schedulePrediction() {
   clearPrediction();
-  if (!predictionAllowed()) return;
+  if (!predictionAllowed()||composerToken()||(area==='daily'&&skillDrafts.has(current.id))) return;
   const draft = editor.value.trim();
   if (!draft) return;
   const revision = predictionRevision;
@@ -529,6 +623,7 @@ function navigationLabel(kind) {
   return parts.join(' · ') || '暂无待处理事项';
 }
 function displaySession(next, session) {
+  closeSuggestions();
   if(desktop && area==='daily')current.workbenchOpen=opened==='工作环境';
   rememberVisibleSession();
   clearPrediction();
@@ -547,11 +642,13 @@ function displaySession(next, session) {
   renderRecovery(); showQueue(); renderAttachments();
   drawer(false);show('',false);render();
   if(desktop && next==='daily' && session.workbenchOpen)show('工作环境',false);
-  feed.scrollTop = session.scroll ?? feed.scrollHeight;
+  if(next==='daily'&&session.reading)restoreReading(session.reading);
+  else feed.scrollTop = session.scroll ?? feed.scrollHeight;
   editor.focus();
 }
 function setArea(next) {
   if (modelSaving || attachmentBusy) return;
+  if(!pageOverlay.hidden&&next===area){closeWorkspacePage();return;}
   jumpLatest.hidden = true;
   if (live) {
     if (next !== area) displaySession(next, next === 'proactive' ? proactiveCurrent || emptyChat : next === 'work' ? hub : dailySession);
@@ -926,7 +1023,7 @@ function navigate() {
   const main = element(conversations, 'section', '', 'nav-primary-group nav-main-group');
   conversationHeading(main, '总会话', 'M4 5.5h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H8l-3 2.5V13H4a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2ZM9 3.5h10a2 2 0 0 1 2 2v5', () => setArea('daily'), '新建总会话').add.onclick = () => createMainSession();
   if (dailySession) {
-    mainSessionRow(main, dailySession, () => setArea('daily'), scheduleOverlay.hidden && area === 'daily');
+    mainSessionRow(main, dailySession, () => setArea('daily'), pageOverlay.hidden && area === 'daily');
   }
   const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
   historyDisclosure(main, '历史会话', mainHistory, (parent, session) => {
@@ -938,7 +1035,7 @@ function navigate() {
   chatHeading.add.onclick = () => createProactiveChat();
   if (proactiveUnread) element(chatHeading.heading, 'span', '新', 'badge');
   if (proactiveCurrent) {
-    const active = scheduleOverlay.hidden && area === 'proactive';
+    const active = pageOverlay.hidden && area === 'proactive';
     sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => setArea('proactive'), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
   }
   const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
@@ -960,7 +1057,7 @@ function navigate() {
   };
   for (const [name, detail, kind] of tools) {
     const item = button(lowFrequency, pageTitle(name), () => show(name), 'side-item');
-    if ((scheduleOverlay.hidden ? opened : '定时任务') === name) item.classList.add('active');
+    if ((pageOverlay.hidden ? opened : pageOverlay.dataset.page) === name) item.classList.add('active');
     item.insertAdjacentHTML('afterbegin', `<svg class="nav-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="${toolIcons[name]}"/></svg>`);
     item.setAttribute('aria-label', [name, detail].filter(Boolean).join('，'));
     if (kind === 'wechat') {
@@ -983,7 +1080,10 @@ function rememberVisibleSession() {
   current.draft = editor.value;
   current.scroll = feed.scrollTop;
   current.attachments = attachments;
-  if (area === 'daily') dailySession = current;
+  if (area === 'daily') {
+    dailySession = current;
+    current.reading = readingPosition();
+  }
   if (area === 'proactive' && current.proactive) proactiveCurrent = current;
   if (area === 'work') hub = current;
 }
@@ -1010,6 +1110,7 @@ async function mainSessionAction(session, kind) {
     } else {
       const index = sessions.indexOf(session);
       if (index >= 0) sessions.splice(index, 1);
+      dailyPositions.delete(session.id);
       if (kind === 'archive') archivedSessions.set(`main:${session.id}`, {...session, main:true, archived:true});
       await sync();
     }
@@ -1179,7 +1280,7 @@ function setPanelToggle(opened, label='工作环境') {
   toggle.title = action;
 }
 function panelMotionDuration() {
-  return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
+  return barPreferences.reduceMotion || matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 240;
 }
 const picker = $('#modelPicker');
 const modelMenu = $('#modelMenu');
@@ -1712,12 +1813,14 @@ function renderWorkspaceEnvironment(parent) {
   directorySearch.placeholder = '搜索文件和文件夹';
   directorySearch.setAttribute('aria-label', '搜索工作目录');
   const tree = element(directoryPane, 'div', '', 'file-tree');
-  const scheduleSection = element(directoryPane, 'section', '', 'schedule-artifacts-section');
-  const scheduleHeading = element(scheduleSection, 'div', '', 'file-pane-heading schedule-artifacts-heading');
-  element(scheduleHeading, 'strong', '定时任务产物', 'file-pane-title');
-  const scheduleRefresh = button(scheduleHeading, '↻', () => loadScheduleArtifacts(scheduleSection, openPreview), 'icon-button workspace-action schedule-artifacts-refresh');
-  scheduleRefresh.setAttribute('aria-label', '刷新定时任务产物');
-  scheduleRefresh.title = '刷新定时任务产物';
+  const scheduleSection=desktop?null:element(directoryPane,'section','','schedule-artifacts-section');
+  if(scheduleSection) {
+    const scheduleHeading = element(scheduleSection, 'div', '', 'file-pane-heading schedule-artifacts-heading');
+    element(scheduleHeading, 'strong', '定时任务产物', 'file-pane-title');
+    const scheduleRefresh = button(scheduleHeading, '↻', () => loadScheduleArtifacts(scheduleSection, openPreview), 'icon-button workspace-action schedule-artifacts-refresh');
+    scheduleRefresh.setAttribute('aria-label', '刷新定时任务产物');
+    scheduleRefresh.title = '刷新定时任务产物';
+  }
   const documentResizer = element(documentSplit, 'div', '', 'inner-pane-resizer');
   documentResizer.setAttribute('role', 'separator');
   documentResizer.setAttribute('aria-orientation', 'vertical');
@@ -2166,23 +2269,25 @@ function renderScheduleArtifactTree(section, groups, openPreview) {
   }
 }
 
-async function loadScheduleArtifacts(section, openPreview) {
-  if (!section) return;
+async function loadScheduleArtifacts(section, openPreview, renderResults=renderScheduleArtifactTree) {
+  if (!section||section.loading) return;
+  section.loading=true;
   section.querySelector('[data-error=\"true\"]')?.remove();
   const current = section.querySelector('.schedule-artifacts-tree');
   if (!current) element(section, 'p', '正在读取…', 'schedule-artifacts-loading');
   try {
-    const response = await fetch('/schedule-artifacts', {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch('/schedule-artifacts', {headers:{'X-Preview':key},cache:'no-store',signal:AbortSignal.timeout(15000)});
     if (!response.ok) throw Error('定时任务产物暂时无法读取');
     const data = await response.json();
     section.querySelector('.schedule-artifacts-loading')?.remove();
-    renderScheduleArtifactTree(section, Array.isArray(data.groups) ? data.groups : [], openPreview);
+    if(!Array.isArray(data.groups))throw Error('定时成果格式异常');
+    if(section.isConnected)renderResults(section,data.groups,openPreview);
   } catch (error) {
     section.querySelector('.schedule-artifacts-loading')?.remove();
     section.querySelector('.schedule-artifacts-tree')?.remove();
     const empty = element(section, 'p', error.message || '定时任务产物暂时无法读取', 'schedule-artifacts-empty');
     empty.dataset.error = 'true';
-  }
+  } finally {section.loading=false;}
 }
 
 function appendMarkdownInline(parent, value) {
@@ -2447,7 +2552,7 @@ function previewTextObjectUrl(value) {
   return URL.createObjectURL(new Blob([value], {type: 'text/html;charset=utf-8'}));
 }
 
-async function previewWorkspaceFile(path, name, preview) {
+async function previewWorkspaceFile(path, name, preview, {readOnly=false}={}) {
   // Reopening a path must recheck the file and its permissions, not reuse old bytes.
   preview.readController?.abort();
   const controller = new AbortController();
@@ -2511,7 +2616,7 @@ async function previewWorkspaceFile(path, name, preview) {
     }
     const bar=element(preview,'div','','document-status-bar');
     element(bar,'span','只读预览','file-editor-status');
-    if(data.editable)button(bar,'编辑原件',()=>{
+    if(data.editable&&!readOnly)button(bar,'编辑原件',()=>{
       preview.replaceChildren();renderTextDocument(preview,data,name,path);
     });
     copyText(bar,path,'复制路径');
@@ -2631,7 +2736,8 @@ function bindPaneResizers() {
 function show(name,focus=true) {
   panel.saveView?.();
   if (name === '定时任务') { openSchedulePage(focus); return; }
-  if (scheduleOverlay && !scheduleOverlay.hidden) closeSchedulePage();
+  if (name === '设置' && desktop) { openSettingsPage(focus); return; }
+  if (pageOverlay && !pageOverlay.hidden) closeWorkspacePage();
   drawer(false);
   if (opened) current.positions = {...current.positions,[opened]:panel.scrollTop};
   const wasOpen = Boolean(opened);
@@ -2684,7 +2790,11 @@ function show(name,focus=true) {
     element(status, 'span', '', 'environment-status-dot');
     element(status, 'span', runtimeState);
     if (!activeChat) status.remove();
-  } else element(heading,'h2',pageTitle(name));
+  } else {
+    if(desktop&&area==='daily'&&['待我处理','活动','产物','对话详情','收件箱'].includes(name))
+      button(heading,'‹ 任务与成果',()=>openWorkTab('动态'),'result-link');
+    element(heading,'h2',pageTitle(name));
+  }
   // Qube-style chrome: collapse is always the first control in the workspace header.
   const close = button(header, '', ()=>show(''), 'panel-toggle-button panel-close-button');
   close.setAttribute('aria-label', name === '工作环境' ? `收起${environmentLabel}` : '关闭详情');
@@ -2714,7 +2824,7 @@ function show(name,focus=true) {
     element(panel,'p',document.documentElement.dataset.mode === 'daily' ? '正在使用本机日常记录。' : '本轮开发记录与日常记录分开保存。');
     button(panel,'重新核对会话记录',()=>area==='proactive'?switchProactiveSession(current.id):sync()).disabled = busy;
   } else if (live) {
-    if (name==='已归档') archivePage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(); else if (name==='收件箱') inboxPage(); else activity(name);
+    if (name==='已归档') archivePage(); else if (name==='微信连接') wechatPage(); else if (name==='长期记忆') memoryPage(); else if (name==='设置') settingsPage(panel); else if (name==='收件箱') inboxPage(); else activity(name);
   } else if (name === '待我处理') {
     approval(panel);
   } else if (name === '产物') {
@@ -2834,6 +2944,7 @@ document.addEventListener('click', event => {
 document.onkeydown = event=>{
   if (event.isComposing || event.keyCode===229) return;
   const key = event.key;
+  if(event.target===editor&&navigateSuggestions(event))return;
   if(key==='Escape'&&!$('#usageBox').hidden){$('#usageBox').hidden=true;return;}
   if (key==='Escape' && (!permissionMenu.hidden || !modelMenu.hidden)) {closePermissions();closeModelMenu();return;}
   if (key === 'Escape' && document.querySelector('.session-actions-menu[open]')) {
@@ -2866,11 +2977,12 @@ document.onkeydown = event=>{
   } else if (key === 'ArrowLeft' && event.target === editor && !event.altKey && !event.ctrlKey && !event.metaKey && editor.selectionStart === 0 && editor.selectionEnd === 0) {
     event.preventDefault();
     revealNavigation();
-  } else if (((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='k') || (key==='/' && !editor.value && event.target===editor)) {
+  } else if (((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='k') || (!desktop && key==='/' && !editor.value && event.target===editor)) {
     event.preventDefault();openSearch();
   } else if (key==='Escape') {
     if (document.body.classList.contains('drawer')) {drawer(false);$('#menu').focus()}
-    else if (opened) show('');
+    else if (!pageOverlay.hidden && !pageOverlay.querySelector('dialog[open]')) closeWorkspacePage();
+    else if (opened && pageOverlay.hidden) show('');
   } else if (event.target===editor && key==='Enter' && !event.shiftKey && !event.repeat) {
     event.preventDefault();send();
   }
@@ -2892,13 +3004,20 @@ function saveDesktop(immediate=false) {
   const threads = workThreads.map(t=>({id:t.id, threadId:t.threadId, needsHistory:t.needsHistory, title:t.title,
     draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
-  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,barPreferences,layoutPreferences,
+  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,barPreferences,layoutPreferences,tuckedTasks:Object.fromEntries(tuckedTasks),
+    skillDrafts:[...skillDrafts].filter(([id,row])=>daily.get(id)?.startsWith(`$${row.name} `)),
     selected:hub.id, mainId:dailySession?.id, opened, threads,main:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
 }
 function restoreDesktop(saved) {
   if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
   if (desktopReady) return;
   if (saved?.schema === 1 && saved.threads?.length) {
+    for(const [key,revision] of Object.entries(saved.tuckedTasks||{})) {
+      if(/^\d+:\d+$/.test(key)&&typeof revision==='string')tuckedTasks.set(key,revision);
+    }
+    for(const [id,row] of saved.skillDrafts||[]){
+      if(typeof row?.name==='string'&&typeof row.version==='string'&&sessions.some(s=>s.id===id))skillDrafts.set(id,row);
+    }
     restoreBarPreferences(saved.barPreferences);
     if(saved.layoutPreferences?.userSized) {
       for(const field of ['sidebarRatio','inspectorRatio','documentsRatio']) {
@@ -2931,10 +3050,68 @@ function restoreDesktop(saved) {
 }
 // WebKit can finish wrapping text after the first scroll, or as the inspector opens.
 // Keep the last bottom position only until the reader has moved away from it.
+// A pixel offset cannot survive history pagination, lazy replies or line wrapping.
+// Keep only a message cursor, never another session's rendered content.
+let readingAnchor=null, restoringHistory=null;
+function readingPosition() {
+  if(area!=='daily'||current.id!==renderedOwner||feed.scrollHeight-feed.clientHeight-feed.scrollTop<2)return null;
+  const top=feed.getBoundingClientRect().top;
+  const messages=current.messages;
+  // Skip hidden receipts; avoid measuring every article on each scroll event.
+  let low=0,high=messages.length,visible=null;
+  while(low<high) {
+    const middle=(low+high)>>>1;
+    let i=middle,rect;
+    while(i<high) {
+      rect=messageNodes.get(messages[i].id)?.article.getBoundingClientRect();
+      if(rect?.height)break;
+      i++;
+    }
+    if(i===high){high=middle;continue;}
+    if(rect.bottom<=top){low=i+1;continue;}
+    visible={owner:current.id,id:messages[i].id,offset:rect.top-top,depth:messages.length-i};
+    high=middle;
+  }
+  return visible;
+}
+function alignReading(anchor) {
+  if(!anchor||area!=='daily'||anchor.owner!==current.id||anchor.owner!==renderedOwner)return false;
+  const article=messageNodes.get(anchor.id)?.article;
+  if(!article||article.hidden)return false;
+  const delta=article.getBoundingClientRect().top-feed.getBoundingClientRect().top-anchor.offset;
+  if(Math.abs(delta)>1)feed.scrollTop+=delta;
+  pinnedBottom=null;
+  readingAnchor=anchor;
+  return true;
+}
+function historyLimit(position) {
+  return String(Math.min(100,Math.max(20,(position?.depth||0)+10)));
+}
+async function restoreReading(anchor) {
+  const session=current;
+  restoringHistory=anchor;
+  try {
+    while(restoringHistory===anchor&&current===session&&area==='daily'&&session.id===anchor.owner) {
+      if(alignReading(anchor))return;
+      if(!session.historyHasMore||session.messages[0]?.id<=anchor.id||!await loadOlderConversationMessages(100))break;
+    }
+    if(restoringHistory===anchor&&current===session&&area==='daily')scrollToLatest();
+  } finally {if(restoringHistory===anchor)restoringHistory=null;}
+}
+for(const type of ['wheel','pointerdown','touchstart','keydown'])feed.addEventListener(type,()=>{restoringHistory=null;},{passive:true});
 let pinnedBottom = null;
 function scrollToLatest() {
+  readingAnchor=restoringHistory=null;
   feed.scrollTop = feed.scrollHeight;
   pinnedBottom = feed.scrollTop;
+}
+// An explicit inline edit takes precedence over following the latest reply.
+function revealInlineEditor(node,input) {
+  if(!node.isConnected)return;
+  if(feed.contains(node))pinnedBottom=readingAnchor=restoringHistory=null;
+  input.focus({preventScroll:true});
+  node.scrollIntoView({block:'nearest'});
+  if(feed.contains(node))readingAnchor=readingPosition();
 }
 function trackConversationPosition() {
   const atLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 2;
@@ -2943,18 +3120,22 @@ function trackConversationPosition() {
 }
 feed.addEventListener('scroll', () => {
   trackConversationPosition();
-  if (feed.scrollTop < 180) loadOlderConversationMessages();
+  if(!restoringHistory) {
+    readingAnchor=pinnedBottom===null?readingPosition():null;
+    if (feed.scrollTop < 180) loadOlderConversationMessages();
+  }
 }, {passive:true});
 if (desktop && 'ResizeObserver' in window) {
   const conversationObserver = new ResizeObserver(() => {
     if (!['daily','proactive'].includes(area) || !stamp || !current.messages.length) return;
+    if(alignReading(readingAnchor))return;
     trackConversationPosition();
     if (pinnedBottom !== null && feed.scrollHeight - feed.clientHeight - feed.scrollTop > 1) scrollToLatest();
   });
   conversationObserver.observe(feed);
   conversationObserver.observe(thread);
 }
-async function loadOlderConversationMessages() {
+async function loadOlderConversationMessages(limit=20) {
   const session = current;
   if (!live || !stamp || area !== 'daily' || busy || session.loading || !session.historyHasMore) return;
   const oldest = session.messages[0]?.id;
@@ -2962,18 +3143,18 @@ async function loadOlderConversationMessages() {
   session.loading = true;
   try {
     const response = await fetch(`/chat?before_id=${oldest}`, {
-      headers:{...historyHeaders,'X-Preview':key,'X-Session':stamp}, cache:'no-store', signal:AbortSignal.timeout(10000)
+      headers:{'X-History-Limit':String(limit),'X-Preview':key,'X-Session':stamp}, cache:'no-store', signal:AbortSignal.timeout(10000)
     });
     if (!response.ok) throw Error();
     const data = await response.json();
     if (current !== session || area !== 'daily' || busy || data.owner !== session.id || session.messages[0]?.id !== oldest) return;
     session.historyHasMore = Boolean(data.history_has_more);
-    if (!data.messages.length) return;
-    const anchor = thread.firstElementChild;
-    const top = anchor.getBoundingClientRect().top;
+    if (!data.messages.length||data.messages[0].id>=oldest) return;
+    const anchor = readingPosition();
     session.messages.unshift(...data.messages);
     render();
-    feed.scrollTop += thread.firstElementChild === anchor ? 0 : messageNodes.get(oldest).article.getBoundingClientRect().top - top;
+    alignReading(anchor);
+    return true;
   } catch {
     if (current === session) $('#notice').textContent = '历史记录读取失败，请重新向上滚动。';
   } finally { session.loading = false; }
@@ -3026,7 +3207,7 @@ async function stopCurrentChat() {
     stop.disabled = false;
   }
 }
-async function sync(text, target, sentImages=[], requestId=null) {
+async function sync(text, target, sentImages=[], requestId=null, skillVersion=null) {
   const scope = 'daily';
   if (busyFor(scope)) return;
   const origin = dailySession;
@@ -3055,8 +3236,8 @@ async function sync(text, target, sentImages=[], requestId=null) {
     const response = await fetch(target ? '/switch' : '/chat', {
       method:target || text ? 'POST' : 'GET',
       signal:text ? undefined : AbortSignal.timeout(15000),
-      headers:{...historyHeaders,'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
-      body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
+      headers:{...(target?{'X-History-Limit':historyLimit(dailyPositions.get(Number(target)))}:historyHeaders),'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
+      body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, ...(skillVersion?{skill_version:skillVersion}:{}), images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
     stale = response.status === 409;
     if (!response.ok) {
@@ -3068,8 +3249,9 @@ async function sync(text, target, sentImages=[], requestId=null) {
     if (text && (data.owner !== origin.id || !data.messages.some(m=>m.id===data.reply && m.role==='assistant'))) throw Error();
     if (area === scope) rememberVisibleSession();
     if (origin.id !== data.owner && (origin.id || target)) {
-      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments, files:origin.files,workView:origin.workView});
-      dailyPositions.set(origin.id,origin.scroll);
+      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments, files:origin.files,workView:origin.workView,workbenchOpen:area===scope?opened==='工作环境':origin.workbenchOpen});
+      if(origin.reading&&data.sessions.some(s=>s.id===origin.id))dailyPositions.set(origin.id,origin.reading);
+      else dailyPositions.delete(origin.id);
     }
     if (text && sentImages.length) {
       const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
@@ -3080,7 +3262,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     }
     const saved = drafts.get(data.owner);
     const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
-      draft:saved?.text, attachments:saved?.attachments, files:saved?.files,workView:saved?.workView, scroll:dailyPositions.get(data.owner)};
+      draft:saved?.text, attachments:saved?.attachments, files:saved?.files,workView:saved?.workView, workbenchOpen:saved?.workbenchOpen, reading:dailyPositions.get(data.owner)};
     sessions.length = 0;
     for (const item of data.sessions) sessions.push(Object.assign(item.id === owner.id ? owner : {},item,{work:false}));
     if (!sessions.includes(owner)) sessions.unshift(owner);
@@ -3141,10 +3323,10 @@ async function sync(text, target, sentImages=[], requestId=null) {
       renderRecovery(); renderAttachments();
       const follow = target || pinnedBottom === feed.scrollTop || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
       render();
-      if (target) show('');
+      if (target) show(current.workbenchOpen?'工作环境':'',false);
       else if (opened && opened!=='工作环境') show(opened,false);
       jumpLatest.hidden = Boolean(follow);
-      if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
+      if (target && current!==origin && current.reading) void restoreReading(current.reading);
       else if (follow) scrollToLatest();
     }
   }
@@ -3383,6 +3565,15 @@ function send() {
   if (modelSaving) return;
   clearPrediction();
   const text = editor.value.trim();
+  const skill=area==='daily'&&skillDrafts.get(current.id);
+  const selected=skill&&text.split(/\s/,1)[0]===`$${skill.name}`;
+  if(selected&&(attachments.length||!/^\S+\s+\S/.test(text))){
+    $('#notice').textContent='请填写任务说明，引用 Skill 时暂不支持附件。';return;
+  }
+  if(desktop&&/^\/[a-z]+$/i.test(text)){
+    const command=commandItems().find(([name])=>`/${name}`===text);
+    if(command){editor.value='';editor.dispatchEvent(new Event('input'));command[2]();return;}
+  }
   if (area === 'work' && acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;
   }
@@ -3414,7 +3605,8 @@ function send() {
   jumpLatest.hidden = true;
   editor.focus();
   if (live) {
-    sync(text || '请看看这些图片。', null, sentImages, requestId);
+    closeSuggestions();skillDrafts.delete(current.id);
+    sync(text || '请看看这些图片。', null, sentImages, requestId,selected?skill.version:null);
   }
 }
 $('#sendButton').onclick = send;
@@ -3723,13 +3915,15 @@ function schedulePlanNext(plan) {
   return `下次执行：${scheduleDate(plan.due, zone).replace('T',' ')} · ${zone === 'Asia/Shanghai' ? '北京时间' : zone}`;
 }
 async function dismissSchedule(plan) {
+  const origin=pageOverlay.firstElementChild;
   try {
     const response = await fetch(`/schedules/${plan.id}/hide`, {method:'POST', headers:{'X-Preview':key, 'Content-Type':'application/json'}, body:JSON.stringify({confirmed:true}), cache:'no-store'});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw Error(data.error || '归档失败');
-    show('定时任务');
+    if(origin?.isConnected)show('定时任务');
   } catch (error) {
-    element(scheduleOverlay,'p',error.message || '归档失败，请稍后重试。','schedule-history-error');
+    if(!origin?.isConnected)return;
+    element(pageOverlay,'p',error.message || '归档失败，请稍后重试。','schedule-history-error');
   }
 }
 function scheduleDate(seconds, timeZone) {
@@ -3758,7 +3952,7 @@ async function scheduleSettings(plan=null) {
     try { return scheduleDate(Date.now()/1000,tz).slice(0,10); }
     catch { return ''; }
   }
-  const page = element(scheduleOverlay, 'dialog', '', 'schedule-editor');
+  const page = element(pageOverlay, 'dialog', '', 'schedule-editor');
   page.onkeydown = event => event.stopPropagation();
   page.setAttribute('aria-label',plan ? '编辑任务' : '新建任务');
   page.onclose = () => page.remove();
@@ -4083,38 +4277,47 @@ async function scheduleSettings(plan=null) {
   validate();
 }
 
-function closeSchedulePage() {
-  if (!scheduleOverlay) return;
-  scheduleOverlay.hidden = true;
-  scheduleOverlay.setAttribute('aria-hidden', 'true');
-  scheduleOverlay.replaceChildren();
-  navigate();
+function setWorkspacePage(name) {
+  drawer(false);
+  pageOverlay.hidden=!name;
+  pageOverlay.dataset.page=name;
+  pageOverlay.setAttribute('aria-hidden',String(!name));
+  pageOverlay.setAttribute('aria-label',name);
+  pageOverlay.replaceChildren();pageOverlay.scrollTop=0;
+  for(const node of [$('#mainContent'),$('#inspectorResizer'),panel])node.inert=Boolean(name);
+  navigate();updateDesktopChrome();
+}
+function closeWorkspacePage() {
+  setWorkspacePage('');
+  editor.focus({preventScroll:true});
+}
+function openSettingsPage(focus) {
+  setWorkspacePage('设置');
+  const page=element(pageOverlay,'div','','schedule-page settings-page');
+  const header=element(page,'header','','schedule-page-header');header.tabIndex=-1;
+  element(header,'h3','设置');button(header,'返回对话',closeWorkspacePage);
+  settingsPage(page);
+  if(focus)header.focus({preventScroll:true});
 }
 async function openSchedulePage(focus=true) {
-  if (!scheduleOverlay) return;
-  if (opened) show('');
-  drawer(false);
-  scheduleOverlay.hidden = false;
-  navigate();
-  scheduleOverlay.setAttribute('aria-hidden', 'false');
-  scheduleOverlay.replaceChildren();
-  const loading = element(scheduleOverlay, 'p', '正在读取定时任务…', 'schedule-summary');
+  setWorkspacePage('定时任务');
+  const loading = element(pageOverlay, 'p', '正在读取定时任务…', 'schedule-summary');
   loading.setAttribute('role', 'status');
   try {
     const plans = await readSchedules();
-    if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
-    scheduleOverlay.replaceChildren();
-    renderSchedulePage(scheduleOverlay, plans);
-    if (focus) scheduleOverlay.querySelector('.schedule-page-header')?.focus({preventScroll:true});
+    if (!loading.isConnected) return;
+    pageOverlay.replaceChildren();
+    renderSchedulePage(pageOverlay, plans);
+    if (focus) pageOverlay.querySelector('.schedule-page-header')?.focus({preventScroll:true});
   } catch (error) {
-    if (!scheduleOverlay.isConnected || scheduleOverlay.hidden) return;
-    scheduleOverlay.replaceChildren();
-    const page = element(scheduleOverlay, 'div', '', 'schedule-page');
+    if (!loading.isConnected) return;
+    pageOverlay.replaceChildren();
+    const page = element(pageOverlay, 'div', '', 'schedule-page');
     const header = element(page, 'div', '', 'schedule-page-header');
     const copy = element(header, 'div');
     element(copy, 'h3', '定时任务');
     element(copy, 'p', '暂时无法读取定时任务。');
-    button(header, '关闭', closeSchedulePage, 'quiet-button');
+    button(header, '关闭', closeWorkspacePage, 'quiet-button');
     const errorBox = element(page, 'div', '', 'schedule-history-error');
     element(errorBox, 'div', error.message || '定时任务读取失败。');
     button(errorBox, '重试', () => openSchedulePage(focus), 'quiet-button');
@@ -4128,8 +4331,8 @@ const runLabels = {...states, partial:'部分完成', reminded:'已提醒', miss
 const deliveryLabels = {pending:'待发送',sending:'发送中',sent:'已发送',failed:'发送失败',unknown:'发送结果未知，请先核对微信',revoked:'授权已失效'};
 function openReport(path,title) {
   if (area === 'proactive') setArea('daily');
-  workTab='文件';
   if (area === 'proactive') return;
+  workTab='定时';
   show('工作环境');
   panel.openDocument('artifacts/'+path, title + '.' + path.split('.').pop());
 }
@@ -4236,7 +4439,7 @@ function renderScheduleHistory(parent, plans, selected) {
           catch(error){item.disabled=false;item.textContent=error.message;}
         });
         for (const [type,path] of Object.entries(run.documents)) button(actions,type==='markdown'?'查看报告':type.toUpperCase(),()=>openReport(path,run.title));
-        if (run.task_id && run.session_id) button(actions,'打开执行会话',()=>{closeSchedulePage();openTask({id:run.task_id,title:run.title});});
+        if (run.task_id && run.session_id) button(actions,'打开执行会话',()=>{closeWorkspacePage();openTask({id:run.task_id,title:run.title});});
       }
       if (data.more) button(rows,'加载更多',e=>{e.currentTarget.remove();load(data.runs.at(-1));});
     } catch(error) { info.textContent=error.message;button(info,'重试',()=>{info.remove();load(cursor);}); }
@@ -4250,7 +4453,7 @@ function renderSchedulePage(list, plans) {
   header.tabIndex=-1;
   element(header,'h3','定时任务');
   const actions = element(header,'div','','schedule-tools');
-  button(actions,'返回对话',closeSchedulePage);
+  button(actions,'返回对话',closeWorkspacePage);
   button(actions,'＋ 新建',scheduleCreatePrompt,'primary schedule-create');
   const tabs = element(page,'div','','schedule-tabs');
   const tasksTab = button(tabs,'任务列表',()=>openSchedulePage(),'schedule-tab');
@@ -4279,6 +4482,7 @@ async function scheduleAction(plan, action) {
   if (action === 'run' && !window.confirm(`立即运行“${title}”？将沿用原授权与额度，不改变下次执行时间。`)) return;
   if (action === 'cancel' && !window.confirm(`将取消“${title}”的未来调度，历史执行记录会保留。\n\n确认取消吗？`)) return;
   if (action !== 'cancel' && action !== 'run' && !window.confirm(`${label}“${title}”？`)) return;
+  const origin=pageOverlay.firstElementChild;
   try {
     const response = await fetch(`/schedules/${plan.id}/${action}`, {
       method: 'POST', headers: {'X-Preview': key, 'Content-Type': 'application/json'},
@@ -4288,9 +4492,10 @@ async function scheduleAction(plan, action) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw Error(data.error || `${label}失败`);
     $('#notice').textContent = action === 'run' ? `已提交运行：${title}` : `${label}成功：${title}`;
-    show('定时任务');
+    if(origin?.isConnected)show('定时任务');
   } catch (error) {
-    element(scheduleOverlay.querySelector('.schedule-page-header') || scheduleOverlay,'span',error.message || `${label}失败，请稍后重试。`,'schedule-history-error');
+    if(!origin?.isConnected)return;
+    element(pageOverlay.querySelector('.schedule-page-header') || pageOverlay,'span',error.message || `${label}失败，请稍后重试。`,'schedule-history-error');
   }
 }
 async function activity(name) {
@@ -4688,28 +4893,31 @@ function renderMemoryTab(tab, refresh) {
     const query = tab.query.trim().toLocaleLowerCase();
     const matches = tab.records.filter(item => item.text.toLocaleLowerCase().includes(query));
     summary.textContent = query ? `找到 ${matches.length} 条` : `已记住 ${matches.length} 条`;
+    let groupName;
     for (const item of matches) {
+      if(item.group&&groupName!==item.group){groupName=item.group;element(list,'h3',groupName);}
       const row = element(list, 'article', '', 'memory-line');
       element(row, 'div', item.text, 'memory-text');
       const expiry = item.expires_at ? ` · 有效至 ${memoryExpiry(item.expires_at)}` : '';
       element(row, 'small', [item.scope_label, shortTime(item.updated_at || item.created_at)].filter(Boolean).join(' · ') + expiry);
       const actions = element(row, 'div', '', 'memory-options');
-      actions.popover = 'auto';
-      const more = button(row, '', () => {
-        actions.togglePopover();
-        if (!actions.matches(':popover-open')) return;
-        const rect = more.getBoundingClientRect();
-        actions.style.left = `${Math.max(4, rect.right - actions.offsetWidth)}px`;
-        actions.style.top = `${rect.bottom + actions.offsetHeight > innerHeight ? rect.top - actions.offsetHeight : rect.bottom}px`;
-        actions.querySelector('button').focus();
-      }, 'memory-more');
-      more.innerHTML = moreIcon;
-      more.setAttribute('aria-label', '记忆操作');
-      more.setAttribute('aria-expanded', 'false');
-      actions.ontoggle = () => more.setAttribute('aria-expanded', String(actions.matches(':popover-open')));
+      const toggle=open=>{
+        actions.hidden=!open;more.setAttribute('aria-expanded',String(open));
+        if(!open)return;
+        const rect=more.getBoundingClientRect();
+        const bounds=view.getBoundingClientRect();
+        const above=rect.bottom+actions.offsetHeight>Math.min(innerHeight,bounds.bottom)&&rect.top-bounds.top>actions.offsetHeight;
+        actions.style.top=`${more.offsetTop+(above?-actions.offsetHeight:more.offsetHeight)}px`;
+        actions.querySelector('button').focus({preventScroll:true});
+      };
+      const more=button(row,'',()=>toggle(actions.hidden),'memory-more');
+      more.innerHTML=moreIcon;more.setAttribute('aria-label','记忆操作');toggle(false);
+      more.onmousedown=actions.onmousedown=e=>e.preventDefault();
+      actions.onfocusout=e=>{if(!actions.contains(e.relatedTarget))toggle(false);};
+      actions.onkeydown=e=>{if(e.key==='Escape'){e.stopPropagation();toggle(false);more.focus();}};
       const detail = element(row, 'div', '', 'memory-detail');
       const option = (name, run) => button(actions, name, () => {
-        actions.hidePopover();
+        toggle(false);more.focus({preventScroll:true});
         detail.replaceChildren();
         run();
       });
@@ -4947,12 +5155,29 @@ async function wechatPage(existingBox = null) {
   }
 }
 function inboxPage() {
-  const box = element(panel, 'section');
-  element(box, 'p', '收件箱用于查看从微信或桌面端提交、等待处理的材料。', 'inspector-intro');
-  const card = element(box, 'section', '', 'detail-card');
-  element(card, 'strong', '待处理材料');
-  element(card, 'p', live ? '正在读取当前授权范围…' : '开发预览中暂无待处理材料。');
-  if (!live) element(card, 'small', '真实运行时只显示后端确认可读的文件，不会伪造目录内容。');
+  const box=element(panel,'section','','inbox-materials');
+  async function browse(path='inbox'){
+    box.replaceChildren();element(box,'p','正在读取材料…');
+    try{
+      const {items}=await workspaceTree(path);
+      if(!box.isConnected)return;
+      box.replaceChildren();
+      if(path!=='inbox')button(box,'‹ 上一级',()=>browse(path.slice(0,path.lastIndexOf('/'))),'result-link');
+      if(!items.length)element(box,'p','这里还没有材料。');
+      for(const item of items)button(box,item.name,()=>{
+        if(item.kind==='directory')return browse(item.path);
+        box.replaceChildren();button(box,'‹ 返回材料列表',()=>{panel.saveView?.();browse(path);},'result-link');
+        const view=element(box,'div','','file-preview-tab-view');
+        previewWorkspaceFile(item.path,item.name,view,{readOnly:true});
+        panel.saveView=()=>{
+          view.readController?.abort();
+          if(view.dataset.previewObjectUrl)URL.revokeObjectURL(view.dataset.previewObjectUrl);
+          panel.saveView=null;
+        };
+      },'library-file');
+    }catch{box.replaceChildren();stateCard(box,'收件箱暂时无法读取','','重试',()=>browse(path),'error');}
+  }
+  browse();
 }
 const consoleSections = {system:'系统状态',recovery:'中断与恢复',budget:'模型与额度',connections:'外部连接',skills:'能力与版本',quality:'质量与反馈'};
 function consoleLine(host,label,value) {
@@ -5046,19 +5271,26 @@ function consoleSettings(parent) {
     section.ontoggle=()=>{ if (section.open) consoleSection(host,key); };
   }
 }
-async function settingsPage() {
-  if(desktop)statusPreferences(panel);
-  if(desktop&&area==='daily')notificationPreferences(panel);
-  consoleSettings(panel);
-  button(panel,'已归档会话',()=>show('已归档'),'secondary');
-  const box=element(panel,'section'); element(box,'p','正在读取设置…');
-  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
+async function settingsPage(host) {
+  const layout=desktop?element(host,'div','','settings-columns'):host;
+  const general=desktop?element(layout,'section'):host;
+  const reminders=desktop?element(layout,'section'):host;
+  if(desktop){
+    element(general,'h4','显示与交互');statusPreferences(general);
+    element(general,'h4','系统与数据');
+    element(reminders,'h4','消息与提醒');
+    if(area==='daily')notificationPreferences(reminders);
+  }
+  consoleSettings(general);
+  button(general,'已归档会话',()=>show('已归档'),'secondary');
+  const box=element(reminders,'section');element(box,'p','正在读取设置…');
+  try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); if(!box.isConnected)return; proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动消息只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
     const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
     element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
     const actions=element(status,'div','','button-row');
-    button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(state.enabled?'off':'on'),'secondary');
-    button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(state.paused?'resume':'pause'),'quiet-button');
+    button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(box,state.enabled?'off':'on'),'secondary');
+    button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(box,state.paused?'resume':'pause'),'quiet-button');
     const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
     element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
     element(schedule,'small',state.paused ? '暂停期间不会自动检查或发送提醒' : state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
@@ -5073,7 +5305,7 @@ async function settingsPage() {
     stateCard(box,'暂时无法读取设置','提醒状态还没有被核实，稍后可以重新读取。','重新读取',()=>show('设置'),'error');
   }
 }
-async function settingsAction(operation) {
-  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); show('设置'); }
-  catch {$('#notice').textContent='设置状态待核实，请重新打开设置。'}
+async function settingsAction(box,operation) {
+  try { const r=await fetch('/settings/action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({operation})}); if(!r.ok) throw Error(); if(box.isConnected)show('设置'); }
+  catch {if(box.isConnected)element(box,'p','设置状态待核实，请重新打开设置。','schedule-history-error');}
 }

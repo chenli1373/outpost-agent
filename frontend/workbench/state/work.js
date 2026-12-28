@@ -133,42 +133,54 @@ function workGroups(tasks) {
   return buckets;
 }
 
-// A single task may deliver a reply and several files. Filter the assets, not
-// just the parent: a file-only view must never open the accompanying reply.
-function resultGroups(tasks,kind='全部',query='') {
-  const needle=query.trim().toLowerCase();
-  const groups=[];
-  for(const task of tasks) {
-    if(task.restricted)continue;
-    const assets=(task.artifacts||[]).filter(asset=>{
-      const type=asset.kind==='runtime_response'?'回复':'文件';
-      return (kind==='全部'||type===kind)&&[task.title,task.project,asset.name].join(' ').toLowerCase().includes(needle);
-    });
-    if(!assets.length)continue;
-    const created=Math.max(...assets.map(a=>Date.parse(a.created_at)||0));
-    assets.sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
-    groups.push({task,assets,created});
-  }
-  return groups.sort((a,b)=>b.created-a.created);
+// Keep each task as the navigation unit, even when matching a single file.
+const tuckedTasks=new Map();
+function boardRows(tasks,owner) {
+  return tasks.filter(task=>!task.restricted).map(task=>{
+    const activity=workActivity(task);
+    const group=activity.group==='最近更新'?'已结束':activity.group;
+    const canTuck=['等你处理','异常'].includes(group);
+    const key=`${owner}:${task.id}`;
+    const tucked=canTuck&&Boolean(task.revision)&&tuckedTasks.get(key)===task.revision;
+    const artifacts=[...(task.artifacts||[])].sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
+    return {task,activity,group,artifacts,key,canTuck,tucked};
+  });
 }
-
-function noticeGroups(items,filter,now=new Date()) {
+function visibleBoardRows(rows,filter,query) {
+  const needle=query.trim().toLowerCase();
+  return rows.filter(({group,artifacts,tucked,task,canTuck})=>{
+    const names=filter==='有回复'?[]:artifacts.map(a=>a.name);
+    if(needle&&![task.title,task.project,task.summary,...names].join(' ').toLowerCase().includes(needle))return false;
+    if(filter==='概览')return Boolean(needle)||!canTuck;
+    if(filter==='全部')return true;
+    if(filter==='已收起')return tucked;
+    if(tucked)return false;
+    if(filter==='有文件')return artifacts.some(a=>a.kind!=='runtime_response');
+    if(filter==='有回复')return artifacts.some(a=>a.kind==='runtime_response');
+    return group===filter;
+  });
+}
+function datedGroups(items,timestamp,now=new Date()) {
   const yesterday=new Date(now.getFullYear(),now.getMonth(),now.getDate()-1);
   const groups=new Map();
   for(const item of items) {
-    const {group}=workActivity(item);
-    const attention=['等你处理','异常'].includes(group);
-    if((filter==='未读'&&item.read_at)||(filter==='需关注'&&!attention))continue;
-    const date=new Date(timestampValue(item.created_at));
+    const date=new Date(timestampValue(timestamp(item)));
     const valid=Number.isFinite(date.getTime());
     const day=!valid?'时间待核实':date.toDateString()===now.toDateString()?'今天':
       date.toDateString()===yesterday.toDateString()?'昨天':date.toLocaleDateString('zh-CN',{dateStyle:'long'});
     const time=valid?date.toTimeString().slice(0,5):'';
-    const tone=attention?'warn':['completed','succeeded'].includes(item.status)?'ok':'queued';
     if(!groups.has(day))groups.set(day,[]);
-    groups.get(day).push({item,time,tone});
+    groups.get(day).push({item,time});
   }
   return groups;
+}
+function noticeGroups(items,filter,now) {
+  const visible=items.filter(item=>{
+    if(filter==='未读')return !item.read_at;
+    if(filter==='需关注')return ['等你处理','异常'].includes(workActivity(item).group);
+    return true;
+  });
+  return datedGroups(visible,item=>item.created_at,now);
 }
 function receiptReplies(task,message) {
   const ref=message.blocks[0];
