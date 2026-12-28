@@ -1512,9 +1512,11 @@
     grid-template-columns: var(--sidebar-track) 6px minmax(0, 1fr) 0 0;
   }
   [data-desktop="true"] .workspace.expanded .inspector {
+    /* The docked fifth column is zero-width in overlay mode. */
+    grid-column: auto;
     position: absolute;
     inset: 0 0 0 auto;
-    width: min(30vw, calc(100% - var(--sidebar-track) - 24px));
+    width: min(max(360px, 30vw), calc(100% - var(--sidebar-track) - 24px));
     z-index: 4;
     box-shadow: -12px 0 32px color-mix(in srgb, #000 12%, transparent);
   }
