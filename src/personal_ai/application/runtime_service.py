@@ -21,7 +21,7 @@ from .calendar_tasks import ScheduledNetworkGateway
 from ..adapters.pi.model import PiModelAdapter
 from ..policy.approval_flow import decision as approval_decision
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
-from ..capabilities.registry import ToolRegistry
+from ..capabilities.registry import PROJECT_CHECK_TOOL, ToolRegistry
 from ..artifacts.delivery import DeliveryConflict, delivery_identity, delivery_text, delivery_title, merge_delivery, require_delivery_version
 from ..artifacts.exports import _write_atomic, export_runtime_artifact
 from ..agents.executor import (INLINE_SKILL_INSTRUCTIONS, SKILL_INVOCATION_SEPARATOR,
@@ -1401,6 +1401,10 @@ class RuntimeService:
                 management_registry = ToolRegistry(()) if scheduled is not None else ToolRegistry()
                 management_registry.register(DEEPSEEK_SEARCH_TOOL)
                 management_registry.register(WEB_FETCH_TOOL)
+            if (permission and permission.project_grant and policy and policy.project_checks
+                    and not existing_material_only and not replay and replay_files is None and scheduled is None):
+                management_registry = management_registry or ToolRegistry()
+                management_registry.register(PROJECT_CHECK_TOOL)
             if self.skill_management is not None and not existing_material_only:
                 requests = self.skill_management.requests(task_id)
                 installer = task['skill_scope'] == 'installed' and self.skill_management.is_installer(task['skill_version'])

@@ -1802,8 +1802,15 @@ class RuntimeStore:
                 SELECT detail FROM runtime_events WHERE task_id=? AND session_id=? AND type='user_message'
                 ORDER BY id DESC LIMIT 1)
                 SELECT 1 FROM latest WHERE json_extract(detail,'$.requires_file')=1 AND NOT EXISTS (
-                    SELECT 1 FROM runtime_artifacts a JOIN runtime_file_snapshots f ON f.artifact_id=a.id
-                    WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.status='ready'
+                    SELECT 1 FROM runtime_artifacts a
+                    WHERE a.task_id=? AND a.session_id=? AND a.status='ready'
+                    AND ((a.kind='runtime_file' AND EXISTS (
+                            SELECT 1 FROM runtime_file_snapshots f WHERE f.artifact_id=a.id))
+                        OR (a.kind='runtime_script_bundle' AND EXISTS (
+                            SELECT 1 FROM runtime_script_snapshots s JOIN runtime_tool_calls c ON c.id=s.tool_record_id
+                            WHERE s.artifact_id=a.id AND c.task_id=a.task_id AND c.session_id=a.session_id
+                            AND c.status='ok' AND a.content_ref='runtime-script-snapshot://' || c.id
+                            AND json_array_length(s.manifest)>0 AND length(s.content)>0)))
                     AND a.id>json_extract(latest.detail,'$.through_artifact'))""",
                 (task_id, session_id, task_id, session_id)).fetchone())
 
@@ -2368,12 +2375,17 @@ class RuntimeStore:
                 else:
                     self._event(db, call['task_id'], call['session_id'], 'artifact_capture_failed', {
                         'tool_record_id': tool_call_id, 'reason': 'file_evidence_expected_hash_missing'})
-            if (status == 'ok' and previous['status'] == 'dispatched' and call['tool'] == 'bash'
+            if (status == 'ok' and previous['status'] == 'dispatched' and call['tool'] in {'bash', 'project_check'}
                     and script_output_root is not None):
                 from ...artifacts.script_outputs import capture_script_outputs
 
                 permission = self.permission_broker(call['task_id'], db=db)
-                if call['task_id'] in self.office_grants:
+                if call['tool'] == 'project_check':
+                    approved = (project_permission and project_permission.project_grant
+                                and project_permission.project_grant.active() and project_permission.project_access()
+                                and project_permission.effective_state in {'declared', 'authorized'}
+                                and permission.effective_state in {'declared', 'authorized'})
+                elif call['task_id'] in self.office_grants:
                     approved = (permission.state == 'authorized'
                                 and self.office_grant_valid(call['task_id'], call['session_id'], db=db))
                 else:
@@ -3164,7 +3176,9 @@ class RuntimeStore:
                 LEFT JOIN runtime_tool_calls c ON c.id=f.tool_record_id AND c.task_id=a.task_id
                     AND c.session_id=a.session_id AND c.status='ok' AND c.side_effect='filesystem'
                     AND c.tool IN ('write','edit') AND a.content_ref='runtime-file-snapshot://' || c.id
-                WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file'
+                LEFT JOIN runtime_script_snapshots s ON s.artifact_id=a.id
+                WHERE a.task_id=? AND a.session_id=? AND (a.kind='runtime_file' OR
+                    (a.kind='runtime_script_bundle' AND a.content_ref='runtime-script-snapshot://' || s.tool_record_id))
                     AND (a.id>? OR a.id IN (SELECT value FROM json_each(?)))
                     AND a.status='ready' ORDER BY a.id""", (task_id, session_id, boundary, json.dumps(sorted(retained)))).fetchall()
             # 文件和回复分别核对。工作副本不是交付地址，同一路径仅展示本轮最终版本。
@@ -3180,7 +3194,8 @@ class RuntimeStore:
             deliveries = {}
             for row in files:
                 state, _ = states.get((task_id, row['id']), ('generated', None))
-                name = Path(row['file_path']).name if row['file_path'] else f"产物 #{row['id']}"
+                display = row['file_path'] or archived.get(row['id'])
+                name = Path(display).name if display else f"产物 #{row['id']}"
                 deliveries[row['file_path'] or row['id']] = dict(row) | {
                     'name': name, 'delivery_state': state,
                     **({'retained': True} if row['id'] in retained else {}),
@@ -4219,7 +4234,7 @@ class RuntimeStore:
                 if len(decisions) < 10:
                     decisions.append(item | {'time': row['created_at'], 'tool': row['tool'], 'status': row['status']})
         usage = {tool: self.store.call_usage([call for call in calls if call['stage'] == tool])
-                 for tool in ('web_fetch', 'web_search', 'edit', 'bash')}
+                 for tool in ('web_fetch', 'web_search', 'edit', 'bash', 'project_check')}
         return {'history': history, 'usage': usage, 'counts': counts, 'decisions': decisions}
 
     def script_input_snapshot(self, task_id, tool_record_id):

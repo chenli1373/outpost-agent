@@ -4125,6 +4125,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 handle = await runtime_service.followup(
                     task_id, prompt, batch_item=batch_item, existing_material_only=text_only,
                     directory_trust=None if text_only else trust, project_rules_choice=None if text_only else 'keep',
+                    smart_project=managed_runtime and trust == 'saved' and not text_only and wechat_generation is None,
                     requires_file=route.get('requires_file'),
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,

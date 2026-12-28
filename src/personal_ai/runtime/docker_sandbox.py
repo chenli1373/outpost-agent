@@ -104,7 +104,7 @@ class DockerSandbox:
         return SandboxResult(code, output.decode('utf-8', errors='replace'), truncated)
 
     @asynccontextmanager
-    async def phase(self, directory: Path, *, authorize, office=False, project_check=False):
+    async def phase(self, directory: Path, *, authorize, office=False, project_check=False, writable_files=()):
         """挂载 Runtime 已隔离的 inputs、work、outputs 三个同级目录。"""
         if os.getuid() == 0:
             raise SandboxError('任务沙箱需要以普通系统用户运行 Outpost')
@@ -120,6 +120,16 @@ class DockerSandbox:
                 raise SandboxError(f'沙箱目录 {name} 无法安全挂载')
             mode = ',readonly' if name == 'inputs' else ''
             mounts.extend(('--mount', f'type=bind,source={path},target=/{name}{mode}'))
+        # 只把已核对的临时普通文件叠挂到只读输入树，绝不挂载项目原件或可写目录。
+        if writable_files:
+            mounts.extend(('--ulimit', 'fsize=1048576:1048576'))
+        for relative in writable_files:
+            source = directory / 'work' / relative
+            if (not project_check or Path(relative).is_absolute() or '..' in Path(relative).parts
+                    or not re.fullmatch(r'[\w][\w. /-]{0,238}', relative)
+                    or source.resolve(strict=True) != source or not source.is_file() or source.stat().st_nlink != 1):
+                raise SandboxError('沙箱可写副本无效')
+            mounts.extend(('--mount', f'type=bind,source={source},target=/inputs/{relative}'))
         image = self.office_image if office else self.image
         if not image:
             raise SandboxError('未配置办公镜像，请先运行 docker-deploy.sh')

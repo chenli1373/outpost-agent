@@ -8,6 +8,7 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
     required = {
         'read': {'path': str},
         'bash': {'command': str},
+        'project_check': {'runner': str, 'entry': str},
         'edit': {'path': str, 'old_text': str, 'new_text': str},
         'write': {'path': str, 'content': str},
     }.get(binding.pi_name)
@@ -20,13 +21,18 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
     optional = {
         'read': {'offset': int, 'limit': int},
         'bash': {'cwd': str, 'timeout': int},
+        'project_check': {'inputs': list, 'writes': list, 'timeout': int},
         'edit': {'overwrite': bool},
         'write': {'overwrite': bool},
     }[binding.pi_name]
     for name, expected in optional.items():
         if name in arguments and not isinstance(arguments[name], expected):
             return f'{name}_has_invalid_type'
-    if binding.pi_name == 'bash' and 'timeout' in arguments:
+    if binding.pi_name == 'project_check':
+        from ..policy.project_checks import ProjectCheck
+        if ProjectCheck.from_plan(arguments) is None:
+            return 'project_check_plan_invalid'
+    if binding.pi_name in {'bash', 'project_check'} and 'timeout' in arguments:
         timeout = arguments['timeout']
         if type(timeout) is not int or timeout <= 0:
             return 'timeout_must_be_positive_integer'

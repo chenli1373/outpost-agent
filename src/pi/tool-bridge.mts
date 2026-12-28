@@ -298,6 +298,34 @@ export default function (pi: ExtensionAPI) {
       kind: 'pi_sandbox_command', token: contextToken, tool_call_id: id,
     }, signal, false, 135000));
   }
+  const approvedProjectChecks = new Set<string>();
+  if (process.env.PERSONAL_AI_REPLAY_SHELL !== '1' && process.env.PERSONAL_AI_TOOL_NAMES?.split(',').includes('project_check')) {
+    pi.registerTool({
+      name: 'project_check', label: '运行项目检查',
+      description: '在项目断网沙箱运行固定检查。仅复制入口和依赖，变更的数据副本自动打包为 ZIP 交付。不执行任意 Shell。',
+      parameters: { type: 'object', properties: {
+        runner: { type: 'string', enum: ['node_check', 'node_test', 'python_compile', 'python_unittest'] },
+        entry: { type: 'string', description: '项目相对路径，例如 tests/basic.test.mjs' },
+        inputs: { type: 'array', items: { type: 'string' }, maxItems: 32 },
+        writes: { type: 'array', description: '测试可读写的已有数据文件副本（json、txt、out、log），不重复填入 inputs。不填交付路径。', items: { type: 'string' }, maxItems: 32 },
+        timeout: { type: 'integer', minimum: 1, maximum: 120 },
+      }, required: ['runner', 'entry'], additionalProperties: false },
+      exposure: 'model-only',
+      async execute(toolCallId, _args, signal) {
+        if (!approvedProjectChecks.delete(toolCallId)) {
+          return { content: [{ type: 'text', text: '缺少本次项目检查的执行审查记录' }], details: undefined, isError: true };
+        }
+        try {
+          const result = await askPython({ kind: 'pi_sandbox_command', token: contextToken, tool_call_id: toolCallId },
+            signal, false, 185000);
+          return { content: [{ type: 'text', text: result.text ?? result.reason ?? '项目检查没有返回内容' }],
+            details: undefined, isError: !result.allowed || result.status !== 'ok', terminate: false };
+        } catch {
+          return { content: [{ type: 'text', text: '项目检查沙箱连接已中断' }], details: undefined, isError: true, terminate: true };
+        }
+      },
+    });
+  }
   const approvedWrites = new Map<string, ApprovedOverwrite>();
   const replayWrites = new Map<string, { logical: string; physical: string }>();
   const projectFiles = new Map<string, ProjectFile>();
@@ -328,7 +356,8 @@ export default function (pi: ExtensionAPI) {
     const args = event.toolName === 'bash' ? { ...input, cwd: ctx.cwd } : input;
     let review: Review;
     try {
-      review = await askPython({ tool: event.toolName, tool_call_id: event.toolCallId, arguments: args });
+      review = await askPython({ tool: event.toolName, tool_call_id: event.toolCallId, arguments: args },
+        undefined, false, event.toolName === 'project_check' ? 165000 : policyTimeoutMs);
     } catch (error) {
       const reason = error instanceof Error && error.message === 'tool_policy_timeout'
         ? 'tool_policy_timeout' : 'tool_policy_unavailable';
@@ -356,6 +385,9 @@ export default function (pi: ExtensionAPI) {
     }
     if (event.toolName === 'bash' && process.env.PERSONAL_AI_REPLAY_SHELL !== '1') {
       approvedShell.set(event.toolCallId, review.docker_sandbox ? 'docker' : review.shell_argv);
+    }
+    if (event.toolName === 'project_check' && process.env.PERSONAL_AI_REPLAY_SHELL !== '1' && review.docker_sandbox) {
+      approvedProjectChecks.add(event.toolCallId);
     }
     if (review.project_file) projectFiles.set(event.toolCallId, review.project_file);
     if (event.toolName === 'write' && review.overwrite) approvedWrites.set(event.toolCallId, review.overwrite);

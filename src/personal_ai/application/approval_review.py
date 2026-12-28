@@ -242,7 +242,8 @@ class ApprovalReviewer:
         else:
             check = policy.project_check
             info = {'断网单测': check.files[0], '依赖文件': check.files[1:]}
-            title = '断网运行 ' + call.arguments['command']
+            info['可写副本'] = check.writable_files
+            title = f'断网运行 {check.runner}：{check.entry}，依赖：{check.files[1:]}，可写副本：{check.writable_files}'
             role = '断网单元测试。仅当用户要求测试或修复且测试目标和依赖合理时批准。禁止执行或不相关时拒绝。'
         key = (call.name, name if call.name == 'edit' else check.files[0])
         if key in proposal.declined_local:

@@ -134,6 +134,15 @@ class PermissionBroker:
         return True
 
     def review(self, call: ToolCall, binding: PiToolBinding, *, replay_output=False) -> ToolDecision:
+        if binding.pi_name == 'project_check':
+            from .project_checks import ProjectCheck
+            if not ProjectCheck.from_plan(call.arguments):
+                return ToolDecision(False, 'project_check_plan_invalid')
+            if (not self.project_root or not self.project_grant or self.unattended or self.project_read_only
+                    or self.effective_state not in {'declared', 'authorized'} or not self.project_access
+                    or not self.project_access() or not self.project_grant.active()):
+                return ToolDecision(False, 'project_check_grant_inactive')
+            return ToolDecision(True)
         if self.project_root is not None:
             capability = binding.capability
             file_capability = capability in {'document.read', 'artifact.write', 'artifact.edit'}

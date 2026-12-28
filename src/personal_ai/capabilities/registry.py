@@ -19,6 +19,8 @@ class PiToolBinding:
     description: str = ''
 
 
+PROJECT_CHECK_TOOL = PiToolBinding('project_check', 'project.check', 'analyze', 'process', 'policy_required')
+
 PI_TOOL_BINDINGS = (
     PiToolBinding('read', 'document.read', 'read', 'none', 'automatic_if_authorized'),
     PiToolBinding('bash', 'shell.command', 'analyze', 'process', 'policy_required'),

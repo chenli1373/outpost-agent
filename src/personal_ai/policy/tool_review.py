@@ -123,6 +123,7 @@ class PolicyReview:
         check = {
             'read': self._read,
             'bash': self._bash,
+            'project_check': self._project_check,
             'edit': self._edit,
             'write': self._write,
         }.get(binding.pi_name)
@@ -212,6 +213,18 @@ class PolicyReview:
     def office_skill(self):
         return self.skill_root is not None and self.skill_root / 'outpost-office-v1' in self.skill_read_paths
 
+    def _project_check(self, arguments):
+        from .project_checks import ProjectCheck
+        if not self.project_checks:
+            return ToolDecision(False, 'project_checks_not_authorized')
+        check = ProjectCheck.from_plan(arguments)
+        if check is None:
+            return ToolDecision(False, 'project_check_plan_invalid')
+        timeout = arguments.get('timeout', 30)
+        if self.docker_sandbox is None or not isinstance(timeout, int) or not 0 < timeout <= 120:
+            return ToolDecision(False, 'project_check_requires_bounded_sandbox')
+        return ToolDecision(True, project_check=check)
+
     def _bash(self, arguments):
         command = arguments.get('command')
         if not isinstance(command, str) or not command.strip():
@@ -281,6 +294,8 @@ class PolicyReview:
             return ToolDecision(False, 'protected_path')
         if self._other_task_delivery(path) or self._under(path, self.protected_roots + self.read_only_roots + self.private_roots):
             return ToolDecision(False, 'protected_path')
+        if path.suffix.lower() in {'.zip', '.gz', '.tgz', '.tar', '.bz2', '.xz', '.7z', '.rar'}:
+            return ToolDecision(False, 'text_tool_cannot_create_archive')
         return ToolDecision(True)
 
     def _edit(self, arguments, *, replay_before=None):

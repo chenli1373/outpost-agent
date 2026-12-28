@@ -18,7 +18,7 @@ class Review:
         self.layer = 2
         self.reason = 'authorized_scope'
         self.risk = {'read': 'R1', 'skill': 'R1', 'write': 'R1', 'edit': 'R2',
-                     'bash': 'R2', 'web_fetch': 'R2', 'web_search': 'R2'}.get(tool, 'unknown')
+                     'bash': 'R2', 'project_check': 'R2', 'web_fetch': 'R2', 'web_search': 'R2'}.get(tool, 'unknown')
 
     def details(self, status, reason):
         if reason == 'overwrite_requires_explicit_authorization':
