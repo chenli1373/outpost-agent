@@ -1217,6 +1217,7 @@ async function refreshPicker(open=false) {
     const data=await desktopRequest(modelPath(session,space));
     if (session!==current || seq!==modelRequest || area!==space) return;
     session.catalog=data;
+    if(desktop)sessionStatusBar();
     showModelLabel(data);
     if (open && !picker.disabled) openModelMenu(data,session,space);
   } catch {
@@ -1239,6 +1240,7 @@ async function changeModel(item,level,session,space) {
       stamp=`${session.id}:0`;
     }
     session.catalog=data;
+    if(desktop)sessionStatusBar();
     $('#notice').textContent=`当前会话已切换至 ${data.name}。`;
   } catch(error) { $('#notice').textContent=error.message || '切换未确认，请重试。'; }
   finally {

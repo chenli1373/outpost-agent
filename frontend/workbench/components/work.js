@@ -39,7 +39,24 @@ function usageRow(host,label,usage) {
   element(row,'strong',workTokens(usage));
   if(usage)element(row,'small',`${usage.attempted_dispatches} 次调用`);
 }
-const barPreferences={daily:'standard',proactive:'compact',metrics:true};
+const barFields={time:'耗时',tokens:'Token',context:'上下文'};
+const barPreferences={daily:'standard',proactive:'compact',metrics:true,time:true,tokens:true,context:true};
+function contextDetails(box,view) {
+  element(box,'strong','上轮请求 · 上下文快照');
+  if(!view){element(box,'p','当前模型暂无可核实的快照。');return;}
+  element(box,'small',`${view.model} · ${shortTime(view.observed_at)}`);
+  if(view.percent!=null) {
+    element(box,'p',`输入含缓存 ${view.input_tokens.toLocaleString()} / ${view.capacity.toLocaleString()} Token · ${view.percent}%`);
+    element(box,'small',`当时剩余 ${(view.capacity-view.input_tokens).toLocaleString()} Token，含输出预留。`);
+  } else element(box,'small',`窗口 ${view.capacity.toLocaleString()} Token · 单次输入未单独上报`);
+  element(box,'p',`请求大小 ${view.utf8_bytes.toLocaleString()} 字节`);
+  const labels={system_bytes:'系统指令',user_bytes:'用户消息及装入的上下文',assistant_text_bytes:'助手消息',assistant_thinking_bytes:'思考',assistant_tool_calls_bytes:'工具调用',tool_result_bytes:'工具结果',other_bytes:'其他',framing_bytes:'结构'};
+  for(const [key,label] of Object.entries(labels)) {
+    const size=view.components?.[key];
+    if(size)element(box,'small',`${label} · ${size.toLocaleString()} 字节`);
+  }
+  element(box,'small','仅代表上次装配，不是会话累计用量。');
+}
 function statusPreferences(host) {
   const box=element(host,'section','','detail-card');
   element(box,'strong',area==='proactive'?'聊天状态栏':'总会话状态栏');
@@ -52,6 +69,11 @@ function statusPreferences(host) {
   for(const [key,text] of Object.entries({standard:'标准',compact:'精简',errors:'仅异常'})) {
     const choice=button(choices,text,()=>{barPreferences[area]=key;save();});
     choice.value=key;choice.setAttribute('aria-pressed',String(key===barPreferences[area]));
+  }
+  const fields=element(box,'div','','button-row');
+  for(const [key,text] of Object.entries(barFields)) {
+    const label=element(fields,'label'),input=element(label,'input');input.type='checkbox';input.checked=barPreferences[key];
+    input.onchange=()=>{barPreferences[key]=input.checked;save();};label.append(' '+text);
   }
   if(area==='daily') {
     const label=element(box,'label');const input=element(label,'input');input.type='checkbox';input.checked=barPreferences.metrics;
@@ -69,11 +91,17 @@ function sessionStatusBar() {
   bar.hidden=bar.dataset.density==='errors'&&!failure;
   bar.dataset.tone=failure?'warn':busy?'active':'ok';
   const lastTime=usage?.latest?.elapsed_call_seconds;
-  $('#sessionPulse').textContent=state+(bar.dataset.density==='standard'&&!busy&&!failure&&lastTime!=null?` · 上轮调用 ${workDuration(lastTime)}`:'');
+  $('#sessionPulse').textContent=state+(barPreferences.time&&bar.dataset.density==='standard'&&!busy&&!failure&&lastTime!=null?` · 上轮调用 ${workDuration(lastTime)}`:'');
   $('#usageButton').textContent=`上轮 ${workTokens(usage?.latest)}`;
+  const view=contextSnapshot(usage,current.catalog);
+  const gauge=$('#contextButton');
+  gauge.hidden=!barPreferences.context;$('#usageButton').hidden=!barPreferences.tokens;
+  gauge.textContent=view?.percent!=null?`上轮上下文 ${view.percent}%`:'上下文';
+  gauge.style.setProperty('--used',`${view?.percent??0}%`);
   const box=$('#usageBox');
   if(box.hidden)return;
   box.replaceChildren();
+  if(box.dataset.mode==='contextButton'){contextDetails(box,view);return;}
   element(box,'strong',area==='proactive'?'主动聊天 · 用量':'总会话 · 前台用量');
   usageRow(box,'上轮',usage?.latest);usageRow(box,'本会话',usage?.session);usageRow(box,'本会话今日',usage?.today);
   const breakdown=usage?.latest?.token_breakdown;
@@ -82,19 +110,31 @@ function sessionStatusBar() {
     if(item?.tokens!=null)element(box,'small',`${label} ${item.tokens.toLocaleString()}${item.status==='partial'?'（部分）':''}`);
   }
   if(usage?.latest?.elapsed_call_seconds!=null)element(box,'small',`上轮调用耗时 ${workDuration(usage.latest.elapsed_call_seconds)}`);
-  element(box,'p','上下文占用暂无可靠快照，不用累计 Token 推算。');
+  const global=usage?.global_today;
+  if(area==='daily'&&global) {
+    usageRow(box,'今日全局',global.total);
+    for(const [role,title] of Object.entries({main:'总会话',worker:'后台工作',companion:'主动聊天',system:'系统服务'})) {
+      const record=global.roles[role];
+      if(record?.attempted_dispatches)usageRow(box,title,record);
+    }
+  }
 }
 function restoreBarPreferences(saved) {
   if(!saved)return;
   for(const scope of ['daily','proactive'])if(['standard','compact','errors'].includes(saved[scope]))barPreferences[scope]=saved[scope];
-  barPreferences.metrics=saved.metrics!==false;
+  for(const field of ['metrics',...Object.keys(barFields)])barPreferences[field]=saved[field]!==false;
 }
 function initWorkUI() {
   const box=$('#usageBox');
   document.addEventListener('keydown',e=>{
-    if(e.key==='Escape'&&!box.hidden){e.stopImmediatePropagation();box.hidden=true;$('#usageButton').focus();}
+    if(e.key==='Escape'&&!box.hidden){e.stopImmediatePropagation();box.hidden=true;document.getElementById(box.dataset.mode)?.focus();}
   },true);
-  const toggle=()=>{box.hidden=!box.hidden;sessionStatusBar();if(!box.hidden)workStore.readUsage();};
+  const toggle=e=>{
+    const mode=e.currentTarget.id;
+    box.hidden=!box.hidden&&box.dataset.mode===mode;box.dataset.mode=mode;
+    sessionStatusBar();box.scrollTop=0;
+    if(!box.hidden)workStore.readUsage();
+  };
   $('#usageButton').onclick=toggle;$('#contextButton').onclick=toggle;
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('#sessionBar,#usageBox'))box.hidden=true;});
   setInterval(()=>{

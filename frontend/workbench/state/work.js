@@ -102,3 +102,21 @@ function workTotals(rows,now=performance.now()) {
     tokens:unique.every(t=>t.usage?.tokens!=null)?reported:null,
     completed:unique.filter(t=>t.status==='completed').length,count:unique.length};
 }
+
+function contextSnapshot(usage,catalog) {
+  const view=usage?.context_view, name=catalog?.name;
+  if(!view||!name||!(view.model===name||view.model?.endsWith('/'+name)))return null;
+  const used=view.input_tokens, capacity=view.capacity;
+  const measurable=Number.isSafeInteger(used)&&used>=0&&Number.isSafeInteger(capacity)&&capacity>0&&used<=capacity;
+  return {...view,percent:measurable?Math.round(1000*used/capacity)/10:null};
+}
+function workGroups(tasks) {
+  const buckets=new Map(['等你处理','异常','进行中','排队中','最近更新'].map(label=>[label,[]]));
+  const labels={blocked:'等你处理',paused:'等你处理',awaiting_user:'等你处理',failed:'异常',interrupted:'异常',
+    iteration_limit:'异常',running:'进行中',pending:'排队中',scheduled:'排队中'};
+  for(const task of tasks) {
+    const group=task.initial_authorization?'等你处理':task.authorization_rejected?'异常':labels[task.status]||'最近更新';
+    buckets.get(group).push(task);
+  }
+  return buckets;
+}
