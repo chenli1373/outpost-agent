@@ -42,7 +42,6 @@ function refreshWorkPanel() {
   if(area!=='daily')return;
   const store=workStore, host=panel.querySelector('.work-list');
   const tasks=store.order.map(id=>store.tasks.get(id)).filter(t=>t&&!t.restricted);
-  const running=tasks.filter(t=>t.status==='running');
   refreshIsland();
   const preview=panel.querySelector('[data-preview-task]');
   if(store.error&&opened&&(preview||panel.querySelector('[data-detail]'))){show('工作环境',false);return;}
@@ -81,10 +80,7 @@ function refreshWorkPanel() {
     filter.value=previous?.value||current.workView?.query||'';filter.oninput=()=>{current.workView={...current.workView,query:filter.value};draw();};draw();if(focused)filter.focus({preventScroll:true});
     button(host,'全部交付记录',()=>show('产物'));return;
   }
-  const waiting=tasks.filter(t=>t.initial_authorization||['blocked','awaiting_user','paused'].includes(t.status));
-  const rest=tasks.filter(t=>!waiting.includes(t)&&t.status!=='running');
-  const errors=rest.filter(t=>['failed','interrupted'].includes(t.status));
-  const groups=[['等你处理',waiting],['异常',errors],['进行中',running],['最近更新',rest.filter(t=>!errors.includes(t))]];
+  const groups=workGroups(tasks);
   for(const [label,rows] of groups) {
     if(!rows.length)continue;
     const section=element(host,'section');
@@ -107,7 +103,15 @@ function refreshWorkPanel() {
   const sandbox=element(host,'details');element(sandbox,'summary','运行环境');
   const badge=element(sandbox,'div','','environment-header-status');
   element(badge,'span','核对中');
-  sandbox.ontoggle=()=>{if(sandbox.open)updateSandbox(badge);};
+  const inspect=async()=>{
+    await updateSandbox(badge);
+    if(badge.isConnected&&badge.classList.contains('error')) {
+      sandbox.open=true;host.prepend(sandbox);
+      if(!sandbox.querySelector('p'))element(sandbox,'p','沙箱不可用，依赖沙箱的工具可能无法执行。');
+    }
+  };
+  sandbox.ontoggle=()=>{if(sandbox.open&&!badge.classList.contains('error'))inspect();};
+  inspect();
 }
 function workPage(title) {
   show('工作环境',false);panel.replaceChildren();
@@ -184,7 +188,9 @@ async function workDetail(task,tab='overview') {
       for(const step of task.steps)element(host,'p',`${step.title} · ${task.status==='blocked'&&step.status==='running'?'受阻':states[step.status]||'待核对'}`);
       for(const asset of task.artifacts)button(host,asset.name||'查看回复',()=>workArtifact(task,asset),'work-output');
       if(['running','completed'].includes(task.status))button(host,'补充要求',()=>requirementEditor(host,task),'secondary');
-      if(task.status==='blocked'&&!task.initial_authorization)button(host,'查看待办',()=>show('待我处理'));
+      if(task.authorization_rejected||['failed','interrupted','paused','iteration_limit'].includes(task.status))
+        button(host,'查看执行记录与可用操作',()=>detail(task));
+      else if(task.status==='blocked'&&!task.initial_authorization)button(host,'查看待办',()=>show('待我处理'));
     }
   } catch(e){element(host,'p',e.message||'读取失败，请重试。');}
 }
