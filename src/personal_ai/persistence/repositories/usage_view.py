@@ -31,6 +31,30 @@ def conversation_calls(db, owner, *, main):
         WHERE g.{column}=? AND g.{other} IS NULL ORDER BY c.id''', (owner,))]
 
 
+def daily_usage(db, day):
+    """跨空间只返回数字，不暴露其他会话、任务、模型或 Trace 标识。"""
+    sources = ["""SELECT CASE WHEN g.main_session_id IS NOT NULL THEN 'main'
+            WHEN g.proactive_session_id IS NOT NULL THEN 'companion' ELSE 'system' END AS role,
+            c.tokens,c.tokens_partial,c.stop_reason='pending' AS pending,
+            (SELECT min(o.created_at) FROM trace_operations o
+             WHERE o.kind='dispatch' AND o.receipt=c.id) AS started_at
+        FROM model_calls c LEFT JOIN main_conversation_generations g
+        ON c.kind='main_conversation' AND g.id=c.owner"""]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_model_calls'").fetchone():
+        sources.append("""SELECT CASE WHEN t.agent_role IN ('main','companion','worker')
+            AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                AND e.type='context_summary_started' AND json_extract(e.detail,'$.model_call_id')=c.id)
+            THEN t.agent_role ELSE 'system' END, c.tokens,c.tokens_partial,c.status='started',c.started_at
+            FROM runtime_model_calls c JOIN runtime_tasks t ON t.id=c.task_id""")
+    rows = db.execute(f"""SELECT role,tokens,tokens_partial,pending,NULL AS elapsed_seconds
+        FROM ({' UNION ALL '.join(sources)}) WHERE date(started_at,'localtime')=?""", (day.isoformat(),))
+    groups = {role: [] for role in ('main', 'worker', 'companion', 'system')}
+    for row in rows:
+        groups[row['role']].append(dict(row))
+    return dict(total=summarize([r for group in groups.values() for r in group]),
+                roles={role: summarize(group) for role, group in groups.items()})
+
+
 def conversation_usage(db, owner, *, main, now):
     calls = conversation_calls(db, owner, main=main)
     today = now.astimezone().date()
@@ -40,7 +64,14 @@ def conversation_usage(db, owner, *, main, now):
         WHERE main_session_id IS ? AND proactive_session_id IS ? ORDER BY id DESC LIMIT 1''',
         (owner if main else None, None if main else owner)).fetchone()
     turn = [row for row in calls if latest and row['generation_id'] == latest['id']]
-    return dict(version=1, session_id=owner, role='main' if main else 'companion',
+    view = None
+    if turn:
+        snapshot = db.execute("""SELECT context_view FROM model_calls WHERE kind='main_conversation'
+            AND owner=? ORDER BY id DESC LIMIT 1""", (latest['id'],)).fetchone()
+        if snapshot and snapshot['context_view']:
+            view = dict(json.loads(snapshot['context_view']), model=turn[-1]['model'])
+    return dict(version=1, context_view=view, **({'global_today': daily_usage(db, today)} if main else {}),
+                session_id=owner, role='main' if main else 'companion',
                 as_of=now.isoformat(), session=summarize(calls), today=summarize(dated),
                 undated_calls=sum(not r['started_at'] for r in calls),
                 latest=dict(latest) | summarize(turn) if latest else None,

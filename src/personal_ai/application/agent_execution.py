@@ -91,6 +91,26 @@ class AgentResult:
     tokens: int | None = None
     tokens_partial: bool = False
     token_usage: TokenUsage | None = None
+    context_view: dict | None = None
+
+
+def _context_snapshot(runtime, task, call, budget, usage):
+    """只保留实际装配的计量；多次供应商请求的汇总不能作为最后一次输入。"""
+    view = runtime.latest_pi_context_view(task, call['id'])
+    if not view or view.get('blocked_reason'):
+        return None
+    with runtime.store.session() as db:
+        count = db.execute("""SELECT count(*) FROM runtime_events
+            WHERE task_id=? AND type='pi_context_view'""", (task,)).fetchone()[0]
+    fields = ('input', 'cache_read', 'cache_write')
+    used = None
+    if count == 1 and usage and not call.get('tokens_partial') and all(
+            getattr(usage, key) is not None and key not in usage.partial_fields for key in fields):
+        used = sum(getattr(usage, key) for key in fields)
+    sizes = {k: v for k, v in (view.get('components') or {}).items()
+             if k.endswith('_bytes') and type(v) is int and v >= 0}
+    return dict(observed_at=view['observed_at'], capacity=budget.context_window,
+                input_tokens=used, utf8_bytes=view['utf8_bytes'], components=sizes)
 
 
 async def agent_budget(runner: PiRunner, constraint: ContextBudget | None = None) -> ContextBudget:
@@ -209,6 +229,11 @@ class AgentExecutionService:
             if result.status != 'completed' or not result.text:
                 reason = {'model_timeout': 'timeout', 'model_worker_failed': 'failed'}.get(result.reason, result.reason)
                 raise WorkerError('模型回合未完成', reason=reason or result.status, **stats)
+            if request.kind == 'main_conversation' and call:
+                try:
+                    stats['context_view'] = _context_snapshot(runtime, task, call, budget, stats['token_usage'])
+                except Exception:
+                    logger.exception('failed to project conversation context metrics')
             return AgentResult(text=result.text, delegation=adapter.last_delegation, **stats)
         finally:
             try:
@@ -242,7 +267,7 @@ class AgentExecutionService:
             raise ValueError('Worker agent requires a Runtime context budget')
         call_id = started = None
         reason, tokens, tokens_partial = 'failed', None, False
-        token_usage = None
+        token_usage = context_view = None
 
         def dispatch():
             nonlocal call_id, started
@@ -285,6 +310,7 @@ class AgentExecutionService:
                 with TemporaryDirectory(prefix='outpost-turn-') as directory:
                     runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
                     result = await self._turn(request, runner, dispatch, foreground, gateway, observe, runtime, events)
+                    context_view = result.context_view
             else:
                 raise TypeError('AgentExecutionService requires a native PiRunner or isolated replay')
             if call_id is None:
@@ -307,6 +333,9 @@ class AgentExecutionService:
         finally:
             if call_id is not None:
                 def persist(db):
+                    if context_view and reason == 'completed':
+                        db.execute('UPDATE model_calls SET context_view=? WHERE id=?',
+                                   (json.dumps(context_view), call_id))
                     db.executemany("""INSERT INTO agent_tool_audit
                         (model_call_id,call_id,tool,status,reason,arguments_digest,evidence)
                         VALUES (:model_call_id,:call_id,:tool,:status,:reason,:arguments_digest,:evidence)""",

@@ -376,7 +376,7 @@ class Store:
             if 'stage' not in {row['name'] for row in db.execute('PRAGMA table_info(model_calls)')}:
                 db.execute('ALTER TABLE model_calls ADD COLUMN stage TEXT')
             call_columns = {row['name'] for row in db.execute('PRAGMA table_info(model_calls)')}
-            for column, definition in (('budget_owner', 'INTEGER'), ('budget_bucket', 'TEXT'), ('tokens_partial', 'INTEGER NOT NULL DEFAULT 0'), ('token_usage', 'TEXT')):
+            for column, definition in (('budget_owner', 'INTEGER'), ('budget_bucket', 'TEXT'), ('tokens_partial', 'INTEGER NOT NULL DEFAULT 0'), ('token_usage', 'TEXT'), ('context_view', 'TEXT')):
                 if column not in call_columns:
                     db.execute(f'ALTER TABLE model_calls ADD COLUMN {column} {definition}')
             db.execute('CREATE INDEX IF NOT EXISTS model_call_budget ON model_calls(kind,budget_owner,budget_bucket)')
