@@ -6,6 +6,12 @@ from ..database import StateConflict
 from .session_inputs import SessionInputs
 
 
+# t 为当前任务，o 为同一来源会话中、材料范围有效的首次派发。
+WORK_TITLE_SQL = f"""coalesce(nullif(trim(t.session_name),''),
+    nullif(trim(json_extract(o.proposal,'$.display_title')),''),
+    substr({SessionInputs.TITLE_GOAL_SQL},1,100))"""
+
+
 def attach_receipts(db, messages):
     ids = {m['id']: m for m in messages if m['role'] == 'assistant' and m['source'] in ('reply', 'work_receipt')}
     if not ids or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():

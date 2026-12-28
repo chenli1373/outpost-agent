@@ -7,6 +7,7 @@ from pathlib import Path
 from . import work_notices
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
+from .work_presentation import WORK_TITLE_SQL
 
 
 def _index(db, owner):
@@ -17,8 +18,7 @@ def _index(db, owner):
         SELECT t.id,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
             {SessionInputs.DESIRED_SQL} AS desired_revision,t.execution_priority,t.work_display,
             owned.latest_receipt,d.first_receipt,d.origin, p.directory,
-            coalesce(t.session_name, json_extract(o.proposal,'$.display_title'),
-                     substr({SessionInputs.TITLE_GOAL_SQL},1,100)) AS title,
+            {WORK_TITLE_SQL} AS title,
             json_extract(o.proposal,'$.goal_summary') AS summary,
             (SELECT max(id) FROM runtime_events WHERE task_id=t.id) AS event_id,
             (SELECT max(updated_at) FROM runtime_task_steps WHERE task_id=t.id) AS step_at,

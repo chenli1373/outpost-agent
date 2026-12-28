@@ -1,5 +1,6 @@
 """给已提交的 work_notice 增加定位和阅读状态；不复制正文、产物或权限。"""
 from ..database import StateConflict
+from .work_presentation import WORK_TITLE_SQL
 
 
 def delivery_mode(db):
@@ -46,6 +47,7 @@ _DETAILS = '''    LEFT JOIN runtime_permissions p ON p.task_id=t.id
         AND d.channel='desktop' AND d.idempotency_key='desktop:'||t.id||':'||e.id
     LEFT JOIN work_dispatch_sequences seq ON seq.owner=s.id AND seq.task=t.id
     LEFT JOIN work_dispatch_operations o ON o.receipt=seq.first_receipt AND o.status='accepted' AND json_valid(o.proposal)
+        AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=t.id AND x.type='material_scope_reset')
 '''
 
 _ACCESS = '''(p.state='declared' OR (p.state='authorized' AND
@@ -58,17 +60,13 @@ def page(db, *, before=None, limit=40):
         ' AND n.read_at IS NULL GROUP BY s.id')}
     rows = db.execute('''SELECT n.message AS id, s.id AS session_id, n.receipt, n.task AS task_id,
         n.outcome, m.created_at,n.read_at,n.opened_at,d.status AS desktop_delivery,
-        json_extract(e.detail,'$.status') AS status, '''+_ACCESS+''' AS accessible,
-        a.id AS artifact_id,a.version,t.session_name, json_extract(o.proposal,'$.display_title') AS short_title
+        json_extract(e.detail,'$.status') AS status, '''+_ACCESS+f''' AS accessible,
+        a.id AS artifact_id,a.version,{WORK_TITLE_SQL} AS title
         '''+_VISIBLE+_DETAILS+_FILTER+''' AND n.message<? ORDER BY n.message DESC LIMIT ?''', (before or 2**63-1,limit+1)).fetchall()
     items = []
     for row in rows[:limit]:
         item = dict(row)
-        short_title = item.pop('short_title')
-        title = item.pop('session_name') or short_title
-        if item['accessible']:
-            item['title'] = title
-        else:
+        if not item['accessible']:
             item.update(title=None, artifact_id=None, version=None)
         items.append(item)
     return dict(items=items, unread=sum(counts.values()), by_session=counts,
