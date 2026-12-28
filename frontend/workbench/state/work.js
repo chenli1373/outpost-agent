@@ -151,3 +151,29 @@ function resultGroups(tasks,kind='全部',query='') {
   }
   return groups.sort((a,b)=>b.created-a.created);
 }
+
+function noticeGroups(items,filter,now=new Date()) {
+  const yesterday=new Date(now.getFullYear(),now.getMonth(),now.getDate()-1);
+  const groups=new Map();
+  for(const item of items) {
+    const {group}=workActivity(item);
+    const attention=['等你处理','异常'].includes(group);
+    if((filter==='未读'&&item.read_at)||(filter==='需关注'&&!attention))continue;
+    const date=new Date(timestampValue(item.created_at));
+    const valid=Number.isFinite(date.getTime());
+    const day=!valid?'时间待核实':date.toDateString()===now.toDateString()?'今天':
+      date.toDateString()===yesterday.toDateString()?'昨天':date.toLocaleDateString('zh-CN',{dateStyle:'long'});
+    const time=valid?date.toTimeString().slice(0,5):'';
+    const tone=attention?'warn':['completed','succeeded'].includes(item.status)?'ok':'queued';
+    if(!groups.has(day))groups.set(day,[]);
+    groups.get(day).push({item,time,tone});
+  }
+  return groups;
+}
+function receiptReplies(task,message) {
+  const ref=message.blocks[0];
+  if(!task||task.restricted||ref.task_id!==task.id)return [];
+  if(task.latest_receipt!==message.id)return message.blocks.slice(1).filter(a=>
+    a.type==='artifact'&&a.task_id===task.id&&a.revision===ref.revision&&a.artifact_id);
+  return task.artifacts.filter(a=>a.kind==='runtime_response'&&a.revision===ref.revision);
+}

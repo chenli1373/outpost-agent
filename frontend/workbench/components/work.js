@@ -21,6 +21,7 @@ function updateWorkSpace() {
   if(!desktop) return;
   const changed=workStore.select(area,current.id);
   if(changed) {
+    replyObserver?.disconnect();
     document.body.dataset.space=area;
     if(area==='daily')workTab=current.workView?.tab||'动态';
     for(const draft of editDrafts.values())draft.open=false;
@@ -219,9 +220,48 @@ function paintLookup(group) {
     button(row,'查看当前进度',()=>workDetail(task));
   }
 }
+let replyObserver;
+function observeReplies() {
+  replyObserver??=new IntersectionObserver(entries=>{
+    for(const {target,isIntersecting} of entries) {
+      if(!isIntersecting||!target.isConnected||!target.pending)continue;
+      replyObserver.unobserve(target);
+      target.pending();
+    }
+  },{root:feed,rootMargin:'320px 0px'});
+  replyObserver.disconnect();
+  for(const node of thread.querySelectorAll('.work-reply'))if(node.pending)replyObserver.observe(node);
+}
+function renderReceiptReplies(card,task) {
+  const host=card.parentElement;
+  for(const node of host.querySelectorAll('.work-reply'))node.remove();
+  if(workStore.error)return;
+  const epoch=workStore.epoch;
+  for(const asset of receiptReplies(task,card.receipt)) {
+    const node=element(host,'div','','work-reply');
+    const load=async()=>{
+      node.pending=null;node.replaceChildren();element(node,'small','正在读取回复…');
+      const valid=()=>node.isConnected&&epoch===workStore.epoch&&!workStore.error;
+      try {
+        const {content}=await readActivity(`/${task.id}/${asset.artifact_id||asset.id}`);
+        if(!valid())return;
+        if(typeof content!=='string'||!content.trim())throw Error();
+        node.replaceChildren();
+        readReply(element(node,'div','','message-text'),content);
+        copyText(element(node,'div','','message-actions'),content,'复制回复');
+      } catch {
+        if(!valid())return;
+        node.replaceChildren();
+        button(node,'回复暂不可用，点击重试',load);
+      }
+    };
+    node.pending=load;
+  }
+}
 function updateTaskCards() {
   for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
+  observeReplies();
   taskGroups();
   for(const notice of workStore.notices?.items||[]) {
     if(notice.session_id!==current.id)continue;
@@ -238,7 +278,7 @@ function updateTaskCards() {
   }
 }
 function paintTaskCard(card) {
-  const message=card.receipt,[ref,...assets]=message.blocks;
+  const message=card.receipt,[ref]=message.blocks;
   const task=workStore.tasks.get(ref.task_id);
   const mark=[task?.revision,workStore.ready,workStore.error].join(':');
   if(card.dataset.mark===mark)return;
@@ -247,6 +287,7 @@ function paintTaskCard(card) {
     for(const child of [...card.children])if(child!==editing)child.remove();
   } else card.replaceChildren();
   card.dataset.mark=mark;
+  renderReceiptReplies(card,task);
   if(!task||task.restricted){
     element(card,'strong',task?.permission_state==='expired'?'授权已到期，无法查看成果':workStore.ready?'原工作暂不可用':ref.title||'正在读取工作');
     if(workStore.error) button(card,'重新连接',()=>workStore.refresh());
@@ -256,7 +297,6 @@ function paintTaskCard(card) {
   if(task.latest_receipt!==message.id) {
     card.classList.add('previous');
     button(card,`${task.title} · 第 ${ref.revision} 版要求`,()=>workDetail(task,'history'));
-    for(const asset of assets)button(card,'查看当时成果',()=>workArtifact(task,asset));
     return;
   }
   card.classList.remove('previous');
@@ -289,6 +329,7 @@ function paintTaskCard(card) {
   if(task.tool_calls)element(metrics,'span',`工具 ${task.tool_calls} 次`);
   element(metrics,'span','›');
   for(const asset of task.artifacts||[]) {
+    if(asset.kind==='runtime_response'&&asset.revision===ref.revision)continue;
     const older=asset.revision!==task.desired_revision;
     button(card,`${older?'旧结果 · ':''}${asset.name||'查看回复'}　·　第 ${asset.revision} 版要求　↗`,()=>workArtifact(task,asset),'work-output');
   }
