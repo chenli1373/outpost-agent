@@ -15,6 +15,34 @@ logger = logging.getLogger(__name__)
 SECTIONS = ('目标', '约束', '已定事项', '用户报告的进度', '未解决', '下一步', '已撤销')
 
 
+def describe_status(records, model, identity):
+    """Render verified policy and coverage, not an inference from chat history."""
+    state = dreams.manage(records, 'dream_status', model, identity, None)
+    activity = state['activity']
+    if state['private'] or state['source_private']:
+        return '这段对话或接续来源已禁止学习，空闲整理不可用。'
+    if not state['enabled']:
+        detail = '仍有历史摘要。' if activity['summarized'] else '当前没有保存的后台工作摘要。'
+        return '这个会话的空闲整理未开启。' + detail
+    if not state['matches']:
+        return '模型已变化，空闲整理暂停，需重新确认授权。'
+    if not activity['works']:
+        return '空闲整理已开启，当前还没有关联的工作事项。'
+    lines = [f"空闲整理已开启。{activity['works']} 项工作中，{activity['summarized']} 项已有后台摘要。"]
+    budget = state['budget']
+    waiting = '等待空闲' if budget['used'] < (budget['limit'] or 0) else '等待自动调用额度'
+    labels = {'pending': waiting, 'requested': waiting, 'running': '正在整理', 'done': '已处理',
+              'suggestions': '有待核对建议', 'uncertain': '整理中断，等待核对', 'failed': '整理失败',
+              'sensitive': '已跳过敏感内容', 'oversize': '内容过长', 'paused': '已暂停',
+              'model_changed': '模型已变化'}
+    states = activity['states']
+    if not states or set(states) <= {'done'}:
+        lines.append('当前没有待整理的增量。')
+    else:
+        lines.append('；'.join(f"{labels.get(status, '状态待核对')} {count} 项" for status, count in states.items()) + '。')
+    return '\n'.join(lines)
+
+
 def fragments(job):
     parts = {}
     for message in job['messages']:

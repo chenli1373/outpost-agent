@@ -115,9 +115,19 @@ def inherit(db, owner, source):
         db.execute(f'INSERT INTO {table} SELECT ?,{fields} FROM {table} WHERE owner=?', (owner, source))
 
 
+def activity(db, owner):
+    """Count records for this owner only, independently of the twelve-row UI limit."""
+    works = db.execute('SELECT count(*) FROM main_work_items WHERE owner=?', (owner,)).fetchone()[0]
+    summarized = db.execute('SELECT count(DISTINCT number) FROM main_dream_versions WHERE owner=?',
+                            (owner,)).fetchone()[0]
+    states = dict(db.execute('SELECT status,count(*) FROM main_dream_queue WHERE owner=? GROUP BY status',
+                             (owner,)))
+    return dict(works=works, summarized=summarized, states=states)
+
+
 def manage(records, action, model, identity, confirmation, idle=300):
     with records.store.session() as db:
-        db.execute('BEGIN IMMEDIATE')
+        db.execute('BEGIN' if action == 'dream_status' else 'BEGIN IMMEDIATE')
         owner = records._current(db)
         token = sha256(f'{owner}:{identity}'.encode()).hexdigest()
         if action == 'dream_on':
@@ -138,7 +148,7 @@ def manage(records, action, model, identity, confirmation, idle=300):
         if action == 'dream_on' and excluded(db, owner):
             raise StateConflict('本段对话已禁止学习。请先说“恢复这段对话的学习”。')
         result = control(db, owner, work_items.focus(db, owner), action, identity, idle)
-        return dict(result, private=excluded(db, owner), source_private=source_private,
+        return dict(result, activity=activity(db, owner), private=excluded(db, owner), source_private=source_private,
                     model=model, confirmation=token, budget=records.store.daily_budget(db))
 
 

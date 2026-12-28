@@ -250,15 +250,18 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         controls = ()
         # 桌面总会话的自然语言也必须能进入定时任务协议；其他客户端控制仍由显式
         # client_controls 开关授予，避免普通聊天误触发本地状态操作。
-        schedule_controls_enabled = bool(hints and delegation_routes is not None and
+        client_controls_enabled = bool(hints and delegation_routes is not None and
                                         (hints.get('client_controls') or
                                          (hints.get('channel') == 'desktop' and not proactive_session)))
-        if schedule_controls_enabled:
+        if client_controls_enabled:
             schedules = tuple('schedule.' + name for name in SCHEDULE_ACTIONS if name not in {'budget','limit','recovery'})
             if hints.get('channel') == 'wechat':
                 controls = (*INBOX_CONTROLS, *WECHAT_READ, *schedules)
             elif hints.get('channel') == 'desktop':
                 controls = schedules
+                if not proactive_session and session_id is None and shared_binding is None:
+                    controls = (*controls, 'conversation.dream_status')
+                    control += '查询当前会话是否开启空闲整理、整理进度或是否已有工作摘要时，调用 conversation.dream_status 核实，不从历史消息猜测。该操作只读。'
             else:
                 controls = tuple(key for key in CLIENT_CONTROLS if key not in {'schedule.edit','schedule.skip','schedule.redo'})
             control += '明确要求定时执行或到时提醒时只调用 client_control 的 schedule.create，由调度器根据原文计算时间和生成确认，不查询系统时钟、不调用其他工具、不自行编写确认。管理已有计划使用相应 schedule 操作，不交办为普通后台工作。单期修改、跳过、重做与以后各期模板变更必须区分；范围不明确先询问。'
@@ -557,8 +560,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if route.target == 'memory.remember':
                 from .memory_dialogue import validate_memory_quote
                 validate_memory_quote(original, route.quote)
-            hints['client_control'] = route.model_dump(exclude_none=True)
-            text = '正在本机核对这项请求。'
+            if hints.get('channel') == 'desktop' and route.target == 'conversation.dream_status':
+                from .work_dreams import describe_status
+                text = describe_status(records, model, memory_model)
+            else:
+                hints['client_control'] = route.model_dump(exclude_none=True)
+                text = '正在本机核对这项请求。'
         if route and route.action == 'manage_work':
             if hints is not None and (preview := hints.get('preview_work')):
                 plan = hints['work_preview'] = preview(route)
