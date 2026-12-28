@@ -33,7 +33,10 @@ const askPython = (request: Record<string, unknown>, signal?: AbortSignal, mcp =
     socket.setEncoding('utf8');
     let buffer = '';
     let settled = false;
-    const deadline = setTimeout(() => finish(new Error('tool_policy_timeout')), timeoutMs);
+    let remaining = timeoutMs;
+    let started = performance.now();
+    let paused = false;
+    let deadline = setTimeout(() => finish(new Error('tool_policy_timeout')), timeoutMs);
     const finish = (error?: Error, value?: Review) => {
       if (settled) return;
       settled = true;
@@ -46,18 +49,31 @@ const askPython = (request: Record<string, unknown>, signal?: AbortSignal, mcp =
     socket.on('error', error => finish(error));
     socket.on('data', chunk => {
       buffer += chunk;
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      try {
-        const response = JSON.parse(buffer.slice(0, newline));
-        if (response.id !== id) return finish(new Error('tool policy response id mismatch'));
-        if (response.error) return finish(new Error(response.error));
-        if (!response.result || typeof response.result.allowed !== 'boolean') {
-          return finish(new Error('invalid tool policy response'));
+      while (!settled) {
+        const newline = buffer.indexOf('\n');
+        if (newline < 0) return;
+        try {
+          const response = JSON.parse(buffer.slice(0, newline));
+          buffer = buffer.slice(newline + 1);
+          if (response.id !== id) return finish(new Error('tool policy response id mismatch'));
+          if (response.error) return finish(new Error(response.error));
+          if (typeof response.paused === 'boolean') {
+            // 暂停只冻结原请求剩余时间；断线或心跳丢失仍然拒绝执行。
+            clearTimeout(deadline);
+            if (!paused) remaining -= performance.now() - started;
+            paused = response.paused;
+            started = performance.now();
+            deadline = setTimeout(() => finish(new Error('tool_policy_timeout')),
+              paused ? policyTimeoutMs : Math.max(1, remaining));
+            continue;
+          }
+          if (paused || !response.result || typeof response.result.allowed !== 'boolean') {
+            return finish(new Error('invalid tool policy response'));
+          }
+          finish(undefined, response.result);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
         }
-        finish(undefined, response.result);
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)));
       }
     });
     socket.on('end', () => finish(new Error('tool policy connection closed')));

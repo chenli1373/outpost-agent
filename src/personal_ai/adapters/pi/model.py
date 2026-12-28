@@ -42,7 +42,7 @@ from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
 from ...runtime.hooks import emit_compaction_hook, emit_observation, observe_tool_batch, record_auto_compaction_block
 from ...domain.client_controls import CLIENT_CONTROLS
-from .runner import PI_FRAME_LIMIT, ROOT, PiRunner, WorkerError
+from .runner import PI_FRAME_LIMIT, ROOT, PiRunner, TurnClock, WorkerError
 
 if TYPE_CHECKING:
     from ...policy import PermissionBroker, PolicyReview
@@ -179,6 +179,9 @@ class PiModelAdapter:
         self.search_sources = None
         self.review_local = None
         self.dispatch_permission_blocker = None
+        self.dispatch_barrier = None
+        self._bridge_requests = {}
+        self._clock = TurnClock()
         self.reserve_scheduled_request = None
         self.report_search = None
         self._report_search_lock = asyncio.Lock()
@@ -765,7 +768,8 @@ class PiModelAdapter:
                 kwargs['extra_env'] = self._bridge_environment(server.sockets[0].getsockname()[1])
             elif self.work_routing:
                 kwargs['extra_env'] = self._proposal_environment()
-            result = await self.runner.run(prompt, **kwargs)
+            with self._clock.bind():
+                result = await self.runner.run(prompt, **kwargs)
             self.last_delegation = result.delegation
             return result
         finally:
@@ -800,7 +804,8 @@ class PiModelAdapter:
         images = _image_parts(messages[-1:] if continuing else messages)
         if images:
             kwargs['images'] = images
-        result = await self._session.run(self._with_tool_permissions(prompt), **kwargs)
+        with self._clock.bind():
+            result = await self._session.run(self._with_tool_permissions(prompt), **kwargs)
         self.last_delegation = result.delegation
         return result
 
@@ -829,8 +834,13 @@ class PiModelAdapter:
             stages = sum(bool(self._tool_hooks.observers(name)) for name in ('before_compact', 'after_compact'))
             if stages:
                 env['PERSONAL_AI_COMPACTION_HOOK_TIMEOUT_MS'] = str(int(stages * runtime_hooks.COMPACTION_HOOK_TIMEOUT * 1000))
-        if self._granted_tools is not None:
-            granted = set(self._granted_tools)
+        visible = self._granted_tools
+        if visible is None and self._policy is not None and self._policy.project_command_unavailable:
+            # 首次授权前仍可提议文件工具，但不向模型展示本项目永远无法批准的通用命令。
+            # 保留桥接登记，越过可见列表的调用仍由原权限链拒绝并审计。
+            visible = tuple(name for name in self._active_tools if name != 'bash')
+        if visible is not None:
+            granted = set(visible)
             if self.work_routing:
                 granted.update(self.proposals)
             if self._can_request_web_fetch():
@@ -915,6 +925,30 @@ class PiModelAdapter:
                 return None
         return {'allowed': True}
 
+    async def _await_dispatch(self, reader):
+        if self.dispatch_barrier is None or reader is None:
+            return
+        pending = self.dispatch_barrier()
+        if pending is None:
+            return
+        writer, frame_id, generation = self._bridge_requests[reader]
+
+        def notify(paused):
+            writer.write((json.dumps({'id': frame_id, 'paused': paused}) + '\n').encode())
+
+        # 保持原请求，不重发已审查的工具，也不把用户暂停计作模型超时。
+        with self._clock.suspended():
+            while pending is not None:
+                notify(True)
+                await writer.drain()
+                done, _ = await asyncio.wait((pending,), timeout=1)
+                if reader.at_eof() or writer.is_closing() or self._replaced or generation != self._mcp_token:
+                    raise asyncio.CancelledError
+                if done:
+                    pending.result()
+                pending = self.dispatch_barrier()
+            notify(False)
+
     async def _handle_connection(self, reader, writer):
         generation = self._mcp_token
         try:
@@ -929,6 +963,8 @@ class PiModelAdapter:
                     if self._replaced or generation != self._mcp_token:
                         return
                     request = json.loads(line)
+                    self._bridge_requests[reader] = writer, request.get('id'), generation
+                    await self._await_dispatch(reader)
                     if request.get('kind') == 'pi_sandbox_command':
                         if request.get('token') != self._mcp_token:
                             return
@@ -1041,6 +1077,8 @@ class PiModelAdapter:
                             result = {'allowed': False, 'reason': self._tool_stop_reason}
                         checkpoint = (result['allowed'] and self.claim_replacement and request.get('completed_tool_ids')
                                       and await self._tool_checkpoint(request['completed_tool_ids']))
+                        if result['allowed']:
+                            await self._await_dispatch(reader)
                         if result['allowed'] and self.dispatch_permission_blocker:
                             if reason := self.dispatch_permission_blocker():
                                 self._tool_stop_reason = reason
@@ -1076,6 +1114,7 @@ class PiModelAdapter:
                 writer.write((json.dumps(response, ensure_ascii=False) + '\n').encode())
                 await writer.drain()
         finally:
+            self._bridge_requests.pop(reader, None)
             writer.close()
             await writer.wait_closed()
 
@@ -1273,6 +1312,7 @@ class PiModelAdapter:
             return self._deny(call, 'tool_replay_blocked')
         if self._tool_hooks is not None and 'before_tool_call' in self._tool_hooks.handlers:
             denial = await self._run_before_tool_hook(call, binding, reader)
+            await self._await_dispatch(reader)
             if denial is not None:
                 return self._deny(call, denial)
         scoped_target = None
@@ -1303,6 +1343,7 @@ class PiModelAdapter:
             connected, approved = await self._observe_while_connected(
                 reader, self.request_web_approval(web_urls, name, arguments.get('query'),
                                                   **({'need_content': True} if arguments.get('need_content') else {})))
+            await self._await_dispatch(reader)
             if review.recheck and not review.recheck():
                 review.layer, review.reason = 1, 'invalidated'
                 return self._deny(call, 'approval_invalidated')
@@ -1347,6 +1388,7 @@ class PiModelAdapter:
         verified_skill_resource = False
         if name == 'read' and not replay_output and self._policy.model_skill_resource is not None:
             verified_skill_resource = await self._policy.model_skill_resource(Path(arguments['path']))
+            await self._await_dispatch(reader)
             permission = self._permission.review(call, binding)
             if not permission.allowed:
                 return self._deny(call, permission.reason)
@@ -1382,6 +1424,7 @@ class PiModelAdapter:
             if reader is None:
                 return self._deny(call, 'approval_invalidated')
             connected, allowed = await self._observe_while_connected(reader, self.review_local(call, decision))
+            await self._await_dispatch(reader)
             if not connected or (review.recheck and not review.recheck()):
                 return self._deny(call, 'approval_invalidated')
             if not allowed:

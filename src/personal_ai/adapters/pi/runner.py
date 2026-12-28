@@ -1,5 +1,6 @@
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import copy
 import json
 import logging
@@ -262,9 +263,45 @@ def _output_limit(record):
                        token_usage=record.get('token_usage'), partial_text=partial)
 
 
-def _start_turn(deadline: asyncio.Timeout):
-    # 一次 Pi 调用可跨多个模型请求。只认原生回合边界，文本流和工具日志不延长请求。
-    deadline.reschedule(asyncio.get_running_loop().time() + PI_CALL_TIMEOUT)
+class TurnClock:
+    """只排除 Runtime 主动暂停的时间；流式输出和工具活动不延长时限。"""
+
+    def __init__(self):
+        self.deadline = None
+        self.remaining = None
+        self.waiters = 0
+
+    @contextmanager
+    def bind(self):
+        token = _clock.set(self)
+        try:
+            yield
+        finally:
+            self.deadline = None
+            _clock.reset(token)
+
+    @contextmanager
+    def suspended(self):
+        deadline = self.deadline
+        if not self.waiters and deadline is not None and not deadline.expired():
+            self.remaining = max(0, deadline.when() - asyncio.get_running_loop().time())
+            deadline.reschedule(None)
+        self.waiters += 1
+        try:
+            yield
+        finally:
+            self.waiters -= 1
+            if not self.waiters and deadline is not None and self.deadline is deadline and not deadline.expired():
+                deadline.reschedule(asyncio.get_running_loop().time() + self.remaining)
+
+    def start_turn(self):
+        if self.waiters:
+            self.remaining = PI_CALL_TIMEOUT
+        else:
+            self.deadline.reschedule(asyncio.get_running_loop().time() + PI_CALL_TIMEOUT)
+
+
+_clock = ContextVar('pi_turn_clock', default=None)
 
 
 class PiRunner:
@@ -424,7 +461,7 @@ class PiRunner:
                         record = {}
                     if record == {'model_turn_started': True}:
                         if not stopping and blocked is None and not deadline.expired():
-                            _start_turn(deadline)
+                            clock.start_turn()
                     elif 'event' in record:
                         if on_event is not None and not stopping and blocked is None:
                             try:
@@ -444,7 +481,8 @@ class PiRunner:
                 raise blocked
             return stdout
 
-        deadline = asyncio.timeout(PI_CALL_TIMEOUT)
+        clock = _clock.get() or TurnClock()
+        clock.deadline = deadline = asyncio.timeout(PI_CALL_TIMEOUT)
         exchange = asyncio.create_task(communicate())
         try:
             async with deadline:
@@ -532,7 +570,8 @@ class PiSession:
         await self._start()
         process = self.process
         try:
-            async with asyncio.timeout(PI_CALL_TIMEOUT) as deadline:
+            clock = _clock.get() or TurnClock()
+            async with asyncio.timeout(PI_CALL_TIMEOUT) as clock.deadline:
                 process.stdin.write(json.dumps({'prompt': prompt, **({'images': list(images)} if images else {})}).encode() + b'\n')
                 await process.stdin.drain()
                 while True:
@@ -541,7 +580,7 @@ class PiSession:
                         raise WorkerError('Pi session closed before completing the request')
                     record = json.loads(line)
                     if record == {'model_turn_started': True}:
-                        _start_turn(deadline)
+                        clock.start_turn()
                     elif record.get('ready_to_dispatch'):
                         if on_dispatch is not None:
                             on_dispatch()

@@ -1398,9 +1398,33 @@ class RuntimeService:
             finally:
                 release_slot()
 
+        # 同一轮 Pi 可并发提交多个工具。执行槽由整轮持有，不能由某个短连接独自释放或抢回。
+        pending_slot = None
+        owner = asyncio.current_task()
+
+        async def reacquire():
+            nonlocal turn_slot_held
+            await acquire_slot()
+            turn_slot_held = True
+
+        def dispatch_barrier():
+            nonlocal turn_slot_held, pending_slot
+            if owner.cancelling() or owner.done():
+                raise asyncio.CancelledError
+            if turn_slot_held:
+                if resume_event.is_set():
+                    return None
+                release_slot()
+                turn_slot_held = False
+                pending_slot = asyncio.create_task(reacquire())
+                self.runtime.event(task_id, session_id, "dispatch_paused", {})
+            if pending_slot is None:
+                raise StateConflict('当前模型回合已结束')
+            return pending_slot
+
         @asynccontextmanager
         async def turn_slot():
-            nonlocal turn_slot_held
+            nonlocal turn_slot_held, pending_slot
             await acquire_slot()
             turn_slot_held = True
             try:
@@ -1408,6 +1432,10 @@ class RuntimeService:
                     raise ModelDispatchBlocked(reason)
                 yield
             finally:
+                pending, pending_slot = pending_slot, None
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
                 if turn_slot_held:
                     release_slot()
                     turn_slot_held = False
@@ -1416,12 +1444,8 @@ class RuntimeService:
                 await resume_event.wait()
 
         async def before_script_dispatch():
-            nonlocal turn_slot_held
-            if not resume_event.is_set():
-                release_slot()
-                turn_slot_held = False
-                await acquire_slot()
-                turn_slot_held = True
+            while pending := dispatch_barrier():
+                await asyncio.shield(pending)
             self._require_discovery_authorization(task_id)
 
         try:
@@ -1529,6 +1553,7 @@ class RuntimeService:
                     return None
 
                 adapter.dispatch_permission_blocker = check_dispatch
+                adapter.dispatch_barrier = dispatch_barrier
             if scheduled is not None and isinstance(adapter, PiModelAdapter):
                 adapter.reserve_scheduled_request = reserve_continuation
                 adapter.report_search = report_search
