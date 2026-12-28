@@ -158,6 +158,10 @@ function workPanel(parent) {
   for(const [key,name] of Object.entries({动态:'任务与成果',定时:'定时成果',记忆:'记忆'})) {
     const item=button(tabs,name,()=>{workTab=key;show('工作环境',false);});
     item.setAttribute('aria-pressed',String(active===key));
+    if(key==='定时'){
+      item.dataset.libraryTab='';
+      if(active!==key)refreshLibraryBadge();
+    }
   }
   if(workTab==='定时'){
     scheduleLibrary(parent);refreshIsland();return;
@@ -168,65 +172,329 @@ function workPanel(parent) {
   element(parent,'section','','work-list');refreshWorkPanel();
 }
 // Scheduled deliveries come only from the occurrence ledger, not the workspace tree.
-function scheduleLibrary(parent) {
+const libraryQuery=payload=>desktopRequest('/runtime/schedules/library/query',payload);
+async function refreshLibraryBadge(){
+  const tab=panel.querySelector('[data-library-tab]');
+  if(!tab||document.hidden||area!=='daily'||tab.pending)return;
+  const revision=tab.revision;
+  tab.pending=true;
+  try{
+    const data=await libraryQuery({summary:true});
+    if(tab.isConnected&&revision===tab.revision){libraryBadge(tab,data.unread);tab.onSummary?.(data);}
+  }catch{/* Keep the last known count until the next refresh. */}
+  finally{tab.pending=false;}
+}
+function libraryBadge(tab,count){
+  tab.revision=(tab.revision||0)+1;
+  tab.textContent=count?`定时成果 ${count>99?'99+':count}`:'定时成果';
+  tab.setAttribute('aria-label',`定时成果，${count} 期未读`);
+}
+function issueBody(content,heading){
+  const first=(content||'').split('\n',1)[0];
+  const title=first.trim().replace(/^#{1,6}\s+/,'').replace(/^\*\*(.+)\*\*$/,'$1');
+  return title===heading?content.slice(first.length).trimStart():content;
+}
+function issueDay(seconds,month=false){
+  const date=new Date(seconds*1000),today=new Date();
+  if(!month){
+    if(date.toDateString()===today.toDateString())return '今天';
+    today.setDate(today.getDate()-1);
+    if(date.toDateString()===today.toDateString())return '昨天';
+  }
+  return date.toLocaleDateString('zh-CN',{year:'numeric',month:'long',day:month?undefined:'numeric'});
+}
+function issueStamp(issue){return issue.finished??issue.due;}
+function issueLabel(issue){return issue.title||issue.plan_title||issue.documents[0]?.name||'未命名定时成果';}
+function issueKey(issue){return `${issue.plan_id}:${issue.due}:${issue.attempt}`;}
+function scheduleLibrary(parent){
+  const tab=parent.querySelector('[data-library-tab]');
   const library=element(parent,'section','','schedule-library');
   const tools=element(library,'div','','library-tools');
+  const filters=element(library,'div','','library-filters');filters.hidden=true;
   const list=element(library,'div','','library-list');
+  const footer=element(library,'div','','library-footer');
   const reader=element(parent,'section','','schedule-reader');reader.hidden=true;
-  const head=element(reader,'div','','library-tools');
-  const preview=element(reader,'div','','file-preview-tab-view');
-  const dispose=()=>{
-    preview.readController?.abort();
-    if(preview.dataset.previewObjectUrl)URL.revokeObjectURL(preview.dataset.previewObjectUrl);
-    delete preview.dataset.previewObjectUrl;preview.replaceChildren();
+  const status=element(parent,'div','','library-note');status.setAttribute('role','status');
+  const alive=()=>library.isConnected&&parent.saveView===dispose;
+  let view='recent',plan=null,plans=[],counts=[],issues=[],cursor=null,version=0,reading=0,timer;
+  let selected=null,origin=null,position=0,preview=null,backToPlans=0,write=Promise.resolve();
+  const offsets=new Map();
+  const badge=count=>libraryBadge(tab,count);
+  const note=text=>{status.textContent=text;};
+  const updates=button(library,'有新成果，点击刷新',()=>load(),'result-link');updates.hidden=true;
+  tab.onSummary=data=>{
+    markAll.disabled=!data.unread;
+    const latest=new Map(counts.map(c=>[c.plan_id,c.latest]));
+    updates.hidden=!data.plans.some(p=>p.latest>(latest.get(p.plan_id)??-Infinity));
   };
-  let origin,position=0;
-  button(head,'‹ 定时成果',()=>{
-    dispose();reader.hidden=true;library.hidden=false;list.scrollTop=position;
-    if(origin?.isConnected)origin.focus({preventScroll:true});else refresh.focus();
-  },'result-link');
-  const title=element(head,'strong');
-  const open=(path,name,source)=>{
-    origin=source;position=list.scrollTop;
-    library.hidden=true;reader.hidden=false;title.textContent=name;title.title=name;
-    preview.scrollTop=0;previewWorkspaceFile(path,name,preview,{readOnly:true});
-    head.querySelector('button').focus({preventScroll:true});
+  const segments=element(tools,'div','','library-segments');
+  const recent=button(segments,'最近更新',()=>switchView('recent'));
+  const grouped=button(segments,'按计划',()=>switchView('plans'));
+  const back=button(tools,'‹ 按计划',()=>switchView('plans',null,backToPlans),'result-link');
+  const heading=element(tools,'strong');
+  const search=button(tools,'',()=>{
+    filters.hidden=!filters.hidden;search.setAttribute('aria-expanded',String(!filters.hidden));
+    if(!filters.hidden)query.focus();
+  });
+  search.setAttribute('aria-label','搜索和筛选');search.title='搜索和筛选';
+  const lens='M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6';
+  navIcon(search,lens);
+  const more=element(tools,'details','','library-more');
+  element(more,'summary','•••').setAttribute('aria-label','更多操作');
+  const menu=element(more,'div');
+  button(menu,'刷新',()=>{more.open=false;load();});
+  const markAll=button(menu,'全部标为已读',()=>{more.open=false;mark(null,'all');});
+  more.ontoggle=()=>{if(more.open)more.firstChild.focus();};
+  more.onfocusout=e=>{if(!more.contains(e.relatedTarget))more.open=false;};
+  more.onkeydown=e=>{if(more.open&&e.key==='Escape'){e.stopPropagation();more.open=false;more.firstChild.focus();}};
+  const field=element(filters,'div','','library-search');
+  navIcon(field,lens);
+  const query=element(field,'input');query.type='search';query.maxLength=160;query.setAttribute('aria-label','搜索定时成果');
+  const clear=button(field,'',()=>{query.value='';query.focus();load();},'library-clear');
+  clear.setAttribute('aria-label','清除关键词');navIcon(clear,'M6 6l12 12M18 6L6 18');
+  const scope=element(filters,'div','','library-scope');
+  let onlyUnread=false;
+  const unread=button(scope,'只看未读',()=>{onlyUnread=!onlyUnread;load();},'library-chip');
+  const refine=button(scope,'',()=>setAdvanced(advanced.hidden),'library-chip');
+  navIcon(refine,'M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0');
+  const refineTitle=element(refine,'span','筛选');
+  const resetFilters=button(scope,'重置',()=>{reset();load();query.focus();},'result-link');
+  const advanced=element(filters,'div','','library-advanced');
+  function setAdvanced(open){advanced.hidden=!open;refine.setAttribute('aria-expanded',String(open));}
+  setAdvanced(false);
+  const picker=element(advanced,'select');picker.setAttribute('aria-label','筛选计划');
+  const date=label=>{
+    const group=element(advanced,'label','','library-date');
+    const input=element(group,'input');input.type='date';input.setAttribute('aria-label',label);input.title=label;
+    element(group,'span',label);return input;
   };
-  parent.openDocument=open;
-  parent.saveView=()=>{dispose();parent.openDocument=parent.saveView=null;};
-  element(tools,'strong','按计划查看');
-  const load=()=>loadScheduleArtifacts(list,open,renderScheduleLibrary);
-  const refresh=button(tools,'刷新',load,'result-link');
-  button(tools,'管理计划',()=>show('定时任务'),'result-link');
-  load();
-}
-function renderScheduleLibrary(list,groups,open) {
-  const archive=document.createElement('div');archive.className='schedule-artifacts-tree';
-  if(!groups.length)element(archive,'p','还没有定时成果。计划生成文件后，会按期次保存在这里。','environment-empty');
-  for(const plan of groups){
-    const group=element(archive,'section','','library-plan');
-    element(group,'h3',plan.title);
-    const issue=(host,run)=>{
-      const row=element(host,'div','','library-issue');
-      const date=element(row,'time',scheduleArtifactTime(run.due));
-      if(run.due)date.title=new Date(Number(run.due)*1000).toLocaleString();
-      for(const doc of run.documents){
-        const item=button(row,'',()=>open(`artifacts/${doc.path}`,doc.name,item),'library-file');
-        navIcon(item,'M6 2h8l5 5v15H5V2zM14 2v6h5M9 12h6M9 16h6');
-        element(item,'span',doc.name);item.title=doc.name;
+  const from=date('开始日期'),to=date('结束日期');
+  function reset(){query.value=from.value=to.value=picker.value='';onlyUnread=false;setAdvanced(false);}
+  query.oninput=e=>{
+    clear.hidden=!query.value;clearTimeout(timer);
+    if(!e.isComposing)timer=setTimeout(()=>load(),220);
+  };
+  query.oncompositionend=()=>{clearTimeout(timer);timer=setTimeout(()=>load(),220);};
+  filters.onkeydown=e=>{
+    if(e.isComposing||e.key!=='Escape')return;
+    e.stopPropagation();e.preventDefault();
+    if(query.value)clear.click();
+    else if(!advanced.hidden){setAdvanced(false);refine.focus();}
+    else{search.click();search.focus();}
+  };
+  for(const input of [picker,from,to])input.onchange=()=>load();
+  const manage=button(footer,'管理定时任务',()=>openSchedulePage(true,plan?.id),'result-link');
+  const hint=element(footer,'span');
+  function switchView(next,target=null,scroll=0){
+    if(target)backToPlans=list.scrollTop;
+    view=next;plan=target;reset();filters.hidden=true;search.setAttribute('aria-expanded','false');load(false,scroll);
+  }
+  function criteria(){
+    const params={query:query.value.trim(),unread:onlyUnread};
+    if(plan||picker.value)params.plan_id=plan?.id||Number(picker.value);
+    if(from.value)params.start=new Date(from.value+'T00:00:00').getTime()/1000;
+    if(to.value){const end=new Date(to.value+'T00:00:00');end.setDate(end.getDate()+1);params.end=end.getTime()/1000;}
+    return params;
+  }
+  async function load(append=false,scroll=0){
+    clearTimeout(timer);const ticket=++version;
+    const byPlan=view==='plans';
+    segments.hidden=!!plan;heading.hidden=back.hidden=!plan;heading.textContent=plan?scheduleTitle(plan):'';
+    recent.setAttribute('aria-pressed',String(view==='recent'));grouped.setAttribute('aria-pressed',String(byPlan));
+    picker.hidden=!!plan||byPlan;refine.hidden=byPlan;clear.hidden=!query.value;
+    unread.setAttribute('aria-pressed',String(onlyUnread));
+    for(const input of [from,to])input.classList.toggle('empty',!input.value);
+    query.placeholder=byPlan?'搜索计划':'搜索计划、标题、文件名';
+    manage.textContent=plan?'查看计划设置 ›':'管理定时任务 ›';
+    const params=criteria();note('');
+    const n=Number(Boolean(picker.value))+Number(Boolean(from.value||to.value));
+    refineTitle.textContent=n?`筛选 · ${n}`:'筛选';
+    refine.classList.toggle('filtered',n>0);
+    resetFilters.hidden=!n&&!onlyUnread;
+    search.classList.toggle('filtered',Boolean(params.query||onlyUnread||n));
+    if(params.start>=params.end){setAdvanced(true);list.replaceChildren();note('开始日期不能晚于结束日期。');return;}
+    if(!append){issues=[];cursor=null;list.replaceChildren();hint.textContent='';}
+    const busy=element(list,'p','正在读取…','environment-empty');
+    try{
+      await write;
+      if(!alive()||ticket!==version)return;
+      const data=await libraryQuery(byPlan?{summary:true}:{...params,cursor});
+      if(!alive()||ticket!==version)return;
+      const known=new Set(plans.map(p=>p.id));
+      const reuse=!filters.hidden&&!byPlan&&data.plans.every(c=>known.has(c.plan_id));
+      const available=append||reuse?plans:await readSchedules();
+      if(!alive()||ticket!==version)return;
+      updates.hidden=true;counts=data.plans;
+      const delivered=new Set(counts.map(c=>c.plan_id));
+      plans=available.filter(p=>delivered.has(p.id));badge(data.unread);markAll.disabled=!data.unread;
+      if(!append){
+        const prior=picker.value;picker.replaceChildren(new Option('全部计划',''));
+        for(const p of plans)picker.add(new Option(scheduleTitle(p),p.id));picker.value=prior;
       }
-    };
-    const [latest,...older]=plan.runs;
-    if(latest)issue(group,latest);
-    if(older.length){
-      const more=element(group,'details');element(more,'summary',`往期成果 · ${older.length} 期`);
-      more.ontoggle=()=>{
-        if(!more.open)return;
-        more.ontoggle=null;for(const run of older)issue(more,run);
-      };
+      cursor=data.cursor;issues.push(...(data.issues||[]));draw(scroll);
+    }catch{
+      if(!alive()||ticket!==version)return;
+      busy.textContent='暂时无法读取定时成果。';button(busy,'重试',()=>{busy.remove();load(append,scroll);});
     }
   }
-  list.replaceChildren(archive);
+  function draw(scroll=0){
+    list.replaceChildren();
+    if(view==='plans'){
+      const byId=new Map(counts.map(c=>[c.plan_id,c]));
+      const visible=plans.filter(p=>scheduleTitle(p).toLowerCase().includes(query.value.trim().toLowerCase())&&(!onlyUnread||byId.get(p.id)?.unread));
+      visible.sort((a,b)=>(byId.get(b.id)?.latest||0)-(byId.get(a.id)?.latest||0));
+      for(const [label,items] of [['我的计划',visible.filter(p=>p.state==='active')],['已暂停和已取消',visible.filter(p=>p.state!=='active')]]){
+        if(!items.length)continue;
+        const section=element(list,label==='我的计划'?'section':'details','','library-group');
+        element(section,label==='我的计划'?'h4':'summary',label);
+        if(section.tagName==='DETAILS')section.open=Boolean(query.value||onlyUnread||!list.querySelector('section'));
+        for(const p of items){
+          const count=byId.get(p.id);
+          const row=button(section,'',()=>switchView('archive',p),'library-plan');
+          element(row,'strong',scheduleTitle(p));
+          element(row,'span',count?.unread?`${count.unread} 未读`:'›');
+          element(row,'small',`${scheduleFrequency(p)} · ${count?`${count.total} 期 · 最近 ${scheduleArtifactTime(count.latest)}`:'还没有成果'}`);
+        }
+      }
+    }else{
+      let group='';
+      for(const [index,issue] of issues.entries()){
+        const stamp=issueStamp(issue),date=issueDay(stamp,!!plan);
+        if(date!==group){element(list,'h4',date);group=date;}
+        const featured=index<(plan?1:2);
+        const row=button(list,'',()=>open(issue,row),`issue-row${featured?' featured':''}`);
+        row.dataset.issue=issueKey(issue);
+        const info=element(row,'span','','issue-info');
+        if(issue.unread)element(info,'span','未读','issue-unread');
+        if(issue.title&&!plan)element(info,'span',issue.plan_title);
+        element(info,'time',plan?scheduleArtifactTime(stamp):new Date(stamp*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}));
+        element(row,'strong',issueLabel(issue));
+        if(issue.excerpt)element(row,'span',issue.excerpt,'issue-excerpt');
+        const files=issue.documents.map(file=>file.name.split('.').pop().toUpperCase());
+        const meta=element(row,'span','','issue-info');
+        element(meta,'span',[issue.status==='partial'?'部分交付':'',files.slice(0,3).join(' · '),files.length>3?`共 ${files.length} 项`:'',issue.missing?'有文件不可用':''].filter(Boolean).join(' · '));
+        element(meta,'span','阅读 ›');
+      }
+      if(cursor)button(list,'加载更多',e=>{e.currentTarget.remove();load(true,list.scrollTop);},'result-link');
+    }
+    if(!list.childElementCount){
+      const filtered=query.value||from.value||to.value||picker.value;
+      const empty=onlyUnread?'没有未读成果。':'暂无定时成果。计划生成文件后，会按期次收录在这里。';
+      element(list,'p',filtered?'没有符合条件的成果。':empty,'environment-empty');
+    }
+    hint.textContent=plan?scheduleFrequency(plan):'';
+    list.scrollTop=scroll;
+  }
+  function mark(issue,action){
+    const body=issue?{action,plan_id:issue.plan_id,due:issue.due,attempt:issue.attempt}:{action};
+    write=write.then(async()=>{
+      const data=await desktopRequest('/runtime/schedules/library/read',body);
+      if(!alive())return;
+      badge(data.unread);markAll.disabled=!data.unread;
+      if(!issue){load();return;}
+      issue.unread=action==='unread';
+      for(const item of issues)if(issueKey(item)===issueKey(issue))item.unread=issue.unread;
+      if(selected&&issueKey(selected)===issueKey(issue)){
+        selected.unread=issue.unread;toggle.textContent=issue.unread?'标为已读':'标为未读';
+      }
+      if(!library.hidden){
+        if(onlyUnread)issues=issues.filter(x=>x.unread);
+        draw(list.scrollTop);
+      }
+    }).catch(()=>{if(alive())note('未能同步阅读状态，请刷新后重试。');});
+    return write;
+  }
+  const header=element(reader,'div','','library-tools');
+  const close=button(header,'‹ 返回',()=>{
+    if(pageOverlay.leaveReader)closeWorkspacePage();
+    remember();disposePreview();reading++;selected=null;reader.hidden=true;library.hidden=false;note('');
+    if(onlyUnread)issues=issues.filter(x=>x.unread);
+    draw(position);
+    const source=Array.from(list.querySelectorAll('[data-issue]')).find(row=>row.dataset.issue===origin);
+    (source||search).focus({preventScroll:true});
+  },'result-link');
+  const toggle=button(header,'',()=>mark(selected,selected.unread?'read':'unread'),'result-link');
+  const expand=button(header,'专注阅读',()=>{
+    if(pageOverlay.leaveReader){closeWorkspacePage();expand.focus();return;}
+    const scroll=progress();reader.remove();
+    setWorkspacePage('专注阅读');pageOverlay.append(reader);reader.classList.add('reading-wide');
+    expand.textContent='退出专注';expand.focus();restore(scroll);
+    pageOverlay.leaveReader=()=>{
+      const offset=progress();pageOverlay.leaveReader=null;
+      parent.insertBefore(reader,status);reader.classList.remove('reading-wide');expand.textContent='专注阅读';restore(offset);
+    };
+  },'result-link');
+  const body=element(reader,'div','','issue-body');
+  const paging=element(reader,'div','','library-footer');
+  const older=button(paging,'‹ 上一期',()=>navigateIssue(selected,'older'),'result-link');
+  const newer=button(paging,'下一期 ›',()=>navigateIssue(selected,'newer'),'result-link');
+  const progress=()=>body.scrollTop/Math.max(1,body.scrollHeight-body.clientHeight);
+  const restore=fraction=>{body.scrollTop=fraction*(body.scrollHeight-body.clientHeight);};
+  function remember(){if(selected&&preview?.dataset.loaded)offsets.set(preview.dataset.loaded,progress());}
+  function disposePreview(){
+    if(!preview)return;
+    preview.readController?.abort();
+    if(preview.dataset.previewObjectUrl)URL.revokeObjectURL(preview.dataset.previewObjectUrl);
+    preview=null;
+  }
+  function dispose(){
+    ++reading;++version;clearTimeout(timer);disposePreview();parent.openIssue=parent.saveView=null;
+  }
+  async function navigateIssue(issue,direction,path){
+    const token=++reading;
+    try{
+      const data=await libraryQuery({plan_id:issue.plan_id,due:issue.due,direction});
+      if(!alive()||token!==reading)return;
+      if(!data.issues.length){note('未找到这一期，请刷新后重试。');return;}
+      open(data.issues[0],null,path);
+    }catch{if(alive()&&token===reading)note('暂时无法读取这期成果。');}
+  }
+  parent.saveView=dispose;
+  parent.openIssue=(plan_id,due,path)=>navigateIssue({plan_id,due},'exact',path);
+  function open(issue,source,path){
+    if(source){position=list.scrollTop;origin=source.dataset.issue;}
+    remember();++reading;
+    disposePreview();selected=issue;note('');
+    library.hidden=true;reader.hidden=false;body.replaceChildren();close.focus({preventScroll:true});
+    older.disabled=!issue.older;newer.disabled=!issue.newer;
+    toggle.textContent=issue.unread?'标为已读':'标为未读';
+    const article=element(body,'article');
+    if(issue.title)element(article,'small',issue.plan_title);
+    element(article,'h2',issueLabel(issue));
+    element(article,'time',scheduleArtifactTime(issueStamp(issue))+(issue.status==='partial'?' · 部分交付':''));
+    preview=element(article,'div','','file-preview-tab-view');
+    const files=element(article,'section','','issue-files');
+    const docs=issue.documents;
+    let firstRead=true;
+    const loadFile=async doc=>{
+      remember();delete preview.dataset.loaded;
+      const token=++reading;
+      for(const item of files.querySelectorAll('button[data-kind]'))item.setAttribute('aria-pressed',String(item.dataset.kind===doc.kind));
+      body.scrollTop=0;
+      const ok=await previewWorkspaceFile('artifacts/'+doc.path,doc.name,preview,{readOnly:true,heading:issueLabel(issue)});
+      if(!alive()||token!==reading||!preview?.isConnected)return;
+      if(ok){
+        preview.dataset.loaded=issueKey(issue)+':'+doc.kind;
+        restore(offsets.get(preview.dataset.loaded)||0);
+        if(firstRead&&issue.unread)mark(issue,'read');
+        firstRead=false;
+      }else button(preview,'重新读取',()=>navigateIssue(issue,'exact',doc.path),'result-link');
+    };
+    if(docs.length){
+      element(files,'h4','本期文件');
+      for(const doc of docs){
+        const file=button(files,doc.name,()=>loadFile(doc),'issue-file');file.dataset.kind=doc.kind;
+      }
+      loadFile(docs.find(d=>d.path===path)||docs.find(d=>d.kind==='markdown')||docs[0]);
+    }
+    if(issue.missing){element(files,'p',`${issue.missing} 个文件已移动或暂不可用。`);button(files,'重试',()=>navigateIssue(issue,'exact'),'result-link');}
+    const record=element(article,'details','','issue-record');element(record,'summary','本期执行记录');
+    for(const [label,time] of [['计划时间',issue.due],['开始时间',issue.started],['完成时间',issue.finished]])if(time)element(record,'p',`${label}　${new Date(time*1000).toLocaleString('zh-CN')}`);
+    element(record,'p',runLabels[issue.status]||'状态待核对');
+    if(issue.reason)element(record,'p',scheduleReasonText(issue.reason));
+    button(record,'查看计划',()=>openSchedulePage(true,issue.plan_id),'result-link');
+  }
+  load();
 }
 function refreshWorkPanel() {
   if(area!=='daily')return;
