@@ -132,3 +132,22 @@ function workGroups(tasks) {
   for(const task of tasks)buckets.get(workActivity(task).group).push(task);
   return buckets;
 }
+
+// A single task may deliver a reply and several files. Filter the assets, not
+// just the parent: a file-only view must never open the accompanying reply.
+function resultGroups(tasks,kind='全部',query='') {
+  const needle=query.trim().toLowerCase();
+  const groups=[];
+  for(const task of tasks) {
+    if(task.restricted)continue;
+    const assets=(task.artifacts||[]).filter(asset=>{
+      const type=asset.kind==='runtime_response'?'回复':'文件';
+      return (kind==='全部'||type===kind)&&[task.title,task.project,asset.name].join(' ').toLowerCase().includes(needle);
+    });
+    if(!assets.length)continue;
+    const created=Math.max(...assets.map(a=>Date.parse(a.created_at)||0));
+    assets.sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
+    groups.push({task,assets,created});
+  }
+  return groups.sort((a,b)=>b.created-a.created);
+}

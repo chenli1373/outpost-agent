@@ -60,59 +60,142 @@ function refreshWorkPanel() {
     }
   }
   if(!host)return;
-  const previous=host.querySelector('.work-search');
-  const focused=previous===document.activeElement;
-  host.replaceChildren();
-  if(store.error){stateCard(host,'工作状态待核对',store.error,'重试',()=>store.refresh(),'error');return;}
-  if(!store.ready){element(host,'p','正在读取工作…');return;}
-  if(workTab==='通知'){noticeList(host,store.notices);return;}
-  if(workTab==='成果') {
-    const items=tasks.flatMap(t=>t.artifacts.map(a=>[t,a]));
-    if(!items.length)element(host,'p','本会话还没有成果。');
-    const filter=element(host,'input','','work-search');filter.type='search';filter.placeholder='搜索成果或来源任务';
-    const list=element(host,'div');
-    const draw=()=>{
-      list.replaceChildren();
-      const needle=filter.value.trim().toLowerCase();
-      const matched=items.filter(([t,a])=>[a.name,t.title,t.project].join(' ').toLowerCase().includes(needle));
-      if(!matched.length)element(list,'p','未找到匹配的成果。');
-      for(const [t,a] of matched.slice(0,40)) {
-      const row=button(list,'',()=>workArtifact(t,a),'work-option');
-      element(row,'strong',a.name||t.title);element(row,'small',`第 ${a.revision} 版要求 · ${shortTime(t.updated_at)}`);
-      }
-    };
-    filter.value=previous?.value||current.workView?.query||'';filter.oninput=()=>{current.workView={...current.workView,query:filter.value};draw();};draw();if(focused)filter.focus({preventScroll:true});
-    button(host,'全部交付记录',()=>show('产物'));return;
+  if(store.error||!store.ready||workTab==='通知') {
+    host.replaceChildren();host.board=null;
+    if(store.error)stateCard(host,'工作状态待核对',store.error,'重试',()=>store.refresh(),'error');
+    else if(!store.ready)element(host,'p','正在读取工作…');
+    else noticeList(host,store.notices);
+    return;
   }
-  const groups=workGroups(tasks);
+  if(!host.board)host.board=createWorkBoard(host,workTab);
+  host.board(tasks);
+}
+function createWorkBoard(host,tab) {
+  const results=tab==='成果';
+  const view=current.workView??={};
+  const state=view[tab]??={filter:results?'全部':'重点',query:'',limit:12,scroll:0,expanded:{}};
+  const controls=element(host,'div','','board-tools');
+  const caption=element(controls,'div','','board-caption');
+  element(caption,'strong',results?'本会话成果':'本会话动态');
+  const count=element(caption,'span');
+  const chips=element(controls,'div','','board-filters');
+  const filter=element(controls,'input','','work-search');filter.type='search';
+  filter.placeholder=results?'搜索文件名、任务或项目':'搜索任务或项目';
+  filter.setAttribute('aria-label',filter.placeholder);filter.value=state.query;
+  const list=element(host,'div','','board-content');
+  const footer=element(host,'div','','board-footer');
+  if(results)button(footer,'全部交付记录',()=>show('产物'));
+  else boardUtilities(footer);
+  let tasks=[];
+  const draw=()=>{
+    const selected=list.querySelector(':focus')?.dataset.boardKey;
+    list.replaceChildren();
+    for(const chip of chips.children)chip.setAttribute('aria-pressed',String(chip.value===state.filter));
+    if(results)resultBoard(list,tasks,state,count,draw);
+    else activityBoard(list,tasks,state,count,draw);
+    if(state.selected)list.querySelector(`[data-board-key="${state.selected}"]`)?.setAttribute('aria-current','true');
+    if(selected)list.querySelector(`[data-board-key="${selected}"]`)?.focus({preventScroll:true});
+    host.scrollTop=state.scroll;
+  };
+  const select=value=>{state.filter=value;state.limit=12;state.scroll=0;draw();};
+  for(const key of results?['全部','文件','回复']:['重点','等你处理','异常','全部']) {
+    const item=button(chips,key,()=>select(key),'board-filter');item.value=key;
+  }
+  filter.oninput=()=>{state.query=filter.value;select(state.filter);};
+  list.addEventListener('click',event=>{
+    const item=event.target.closest('[data-board-key]');
+    if(item){state.selected=item.dataset.boardKey;state.scroll=host.scrollTop;}
+  },true);
+  host.onscroll=()=>{if(host.isConnected&&host.board)state.scroll=host.scrollTop;};
+  return rows=>{tasks=rows;draw();};
+}
+function boardMore(host,state,total,draw) {
+  if(total<=state.limit)return;
+  button(host,`再看 ${Math.min(12,total-state.limit)} 项`,()=>{state.limit+=12;draw();},'quiet-button board-more');
+}
+function boardSection(host,title,total,tone) {
+  const section=element(host,'section','','board-section');section.dataset.tone=tone;
+  const heading=element(section,'h3',title);if(title!=='最近更新')element(heading,'span',String(total));
+  return section;
+}
+function activityBoard(host,tasks,state,count,draw) {
+  const needle=state.query.trim().toLowerCase();
+  const matches=tasks.filter(t=>[t.title,t.project,t.summary].join(' ').toLowerCase().includes(needle));
+  const groups=workGroups(matches),focus=state.filter==='重点'&&!needle;
+  const live=groups.get('进行中').length,queued=groups.get('排队中').length;
+  count.textContent=groups.has(state.filter)?`${groups.get(state.filter).length} 项${state.filter}`:needle?`匹配 ${matches.length} 项`:live||queued?`${live} 项进行中 · ${queued} 项排队`:'暂无执行中的工作';
+  const tones={'等你处理':'warn','异常':'error','进行中':'active','排队中':'queued','最近更新':'ok'};
+  let shown=0,total=0;
   for(const [label,rows] of groups) {
-    if(!rows.length)continue;
-    const section=element(host,'section');
-    element(section,'h3',`${label}　${rows.length}`);
-    const more=()=>{
-      section.querySelector('.work-more')?.remove();
-      const offset=section.querySelectorAll('.work-option').length;
-      for(const task of rows.slice(offset,offset+(offset?20:label==='等你处理'?3:7))) {
-        const row=button(section,'',()=>workDetail(task,task.initial_authorization?'approval':'overview'),'work-option');
-        element(row,'strong',task.title);
-        const activity=workActivity(task);
-        element(row,'small',`${activity.reason||activity.label||states[task.status]||'待核对'} · ${shortTime(task.updated_at)}`);
-      }
-      if(section.querySelectorAll('.work-option').length<rows.length)button(section,'显示更多',more,'quiet-button work-more');
-    };more();
+    if(!rows.length||!['全部','重点',label].includes(state.filter))continue;
+    total+=rows.length;
+    const size=focus?(state.expanded[label]||{'等你处理':2,'异常':1,'最近更新':4}[label]||5):state.limit-shown;
+    if(size<=0)continue;
+    const section=boardSection(host,label,rows.length,tones[label]);
+    for(const task of rows.slice(0,size)) {
+      shown++;
+      const row=button(section,'',()=>workDetail(task,task.initial_authorization?'approval':'overview'),'work-option board-row');
+      row.dataset.boardKey=`task-${task.id}`;row.title=task.title;
+      const info=element(row,'div');element(info,'strong',task.title);
+      const activity=workActivity(task),step=task.steps?.find(s=>s.status==='running');
+      const text=activity.reason||(label==='进行中'&&step?.title)||activity.label||states[task.status]||'待核对';
+      element(info,'small',`${text} · ${shortTime(task.updated_at)}`);
+      const action=task.initial_authorization?'核对授权':label==='异常'?'查看原因':'›';
+      element(row,'span',action,'board-action');
+    }
+    if(focus&&rows.length>size) {
+      button(section,`再看 ${Math.min(rows.length-size,8)} 项`,()=>{state.expanded[label]=size+8;draw();},'quiet-button board-more');
+    }
   }
-  if(!tasks.length)stateCard(host,'目前没有工作','在总会话交代一件事，进度和成果会出现在这里。');
+  if(!shown)stateCard(host,tasks.length?'没有匹配的工作':'目前没有工作',tasks.length?'换个关键词或筛选条件。':'在总会话交代一件事，进度和成果会出现在这里。');
+  if(!focus)boardMore(host,state,total,draw);
+}
+function resultBoard(host,tasks,state,count,draw) {
+  const groups=resultGroups(tasks,state.filter,state.query);
+  count.textContent=`${groups.length} 项工作 · ${groups.reduce((n,g)=>n+g.assets.length,0)} 份成果`;
+  if(!groups.length){element(host,'p',state.query||state.filter!=='全部'?'没有匹配的成果。':'本会话还没有成果。');return;}
+  for(const {task,assets,created} of groups.slice(0,state.limit)) {
+    const card=element(host,'section','','result-group');
+    const single=assets.length===1&&assets[0].kind==='runtime_response';
+    const head=button(card,'',()=>single?workArtifact(task,assets[0]):workDetail(task),'result-source');
+    head.dataset.boardKey=`task-${task.id}`;
+    head.title=`${single?'查看回复':'查看任务'}：${task.title}`;
+    if(single){head.dataset.tone='active';element(head,'span','回复','result-kind');}
+    element(head,'strong',task.title);element(head,'span',single?'↗':'›');
+    const meta=[created&&shortTime(created),task.result_revision>1&&`第 ${task.result_revision} 版要求`,task.result_revision!==task.desired_revision&&'旧版成果'];
+    const line=element(card,'small',meta.filter(Boolean).join(' · '));
+    if(single) {
+      card.classList.add('result-single');
+      const source=button(line,'来源任务',()=>workDetail(task),'result-link');
+      source.dataset.boardKey=`source-${task.id}`;
+      continue;
+    }
+    for(const asset of assets) {
+      const reply=asset.kind==='runtime_response';
+      const entry=button(card,'',()=>workArtifact(task,asset),'result-entry');
+      entry.dataset.boardKey=`asset-${asset.id}`;entry.dataset.tone=reply?'active':'ok';
+      element(entry,'span',reply?'回复':'文件','result-kind');
+      const typeNames={runtime_response:'查看正文',runtime_script_bundle:'脚本压缩包',runtime_edit_snapshot:'修改快照'};
+      element(entry,'span',asset.name||typeNames[asset.kind]||'查看交付记录');
+      element(entry,'span',asset.version>1?`v${asset.version}  ↗`:'↗');
+    }
+  }
+  boardMore(host,state,groups.length,draw);
+}
+function boardUtilities(host) {
   const actions=element(host,'div','','button-row');
   button(actions,'全部待办',()=>show('待我处理'));button(actions,'执行历史',()=>show('活动'));
   button(actions,'会话详情',()=>show('对话详情'));
-  const sandbox=element(host,'details');element(sandbox,'summary','运行环境');
-  const badge=element(sandbox,'div','','environment-header-status');
+  const sandbox=element(host,'details');const heading=element(sandbox,'summary','运行环境');
+  const badge=element(heading,'span','','environment-header-status');
   element(badge,'span','核对中');
+  const info=element(sandbox,'p');
   const inspect=async()=>{
     await updateSandbox(badge);
+    info.textContent=`沙箱状态：${badge.textContent}`;
     if(badge.isConnected&&badge.classList.contains('error')) {
-      sandbox.open=true;host.prepend(sandbox);
-      if(!sandbox.querySelector('p'))element(sandbox,'p','沙箱不可用，依赖沙箱的工具可能无法执行。');
+      sandbox.open=true;host.parentElement.prepend(sandbox);
+      info.textContent='沙箱不可用，依赖沙箱的工具可能无法执行。';
     }
   };
   sandbox.ontoggle=()=>{if(sandbox.open&&!badge.classList.contains('error'))inspect();};
@@ -216,7 +299,7 @@ async function workArtifact(task,asset,notice=null) {
   const host=workPage(asset.name||task.title);
   host.dataset.previewTask=task.id;
   const id=asset.artifact_id||asset.id;
-  element(host,'small',`第 ${asset.revision||task.result_revision} 版要求 · 成果 v${asset.version}`);
+  element(host,'small',`只读快照 · 第 ${asset.revision||task.result_revision} 版要求 · 成果 v${asset.version}`);
   try {
     if(asset.kind && !['runtime_file','runtime_response'].includes(asset.kind)){button(host,'在交付记录中查看',()=>detail(task));return;}
     let content;
