@@ -79,6 +79,7 @@ class AgentRequest:
     images: tuple[ImageAttachment, ...] = ()
     work_routing: bool = False
     work_input_chars: int = 0
+    work_discussion: bool = False
     client_controls: tuple[str, ...] = ()
 
 
@@ -195,7 +196,8 @@ class AgentExecutionService:
                 raise
 
         adapter = self.adapter(runner, registry=registry, supports_tools=bool(foreground),
-                                 work_routing=request.work_routing, client_controls=request.client_controls, authorize_dispatch=admit)
+                                 work_routing=request.work_routing, client_controls=request.client_controls,
+                                 work_discussion=request.work_discussion, authorize_dispatch=admit)
         adapter.work_input_chars = request.work_input_chars
         adapter.progress = on_event
         limit = 12 if foreground else 0
@@ -352,7 +354,7 @@ class AgentExecutionService:
 
 async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', model, stage, authorize,
                         dispatch_budget=None, automatic=False, save_result=None, save_cancelled=None, images=(),
-                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, work_input_chars=0, foreground=None, gateway=None, on_event=None, client_controls=(), context_budget=None, network_consent=None, profile=None):
+                        authorize_in_transaction=None, validate_result=None, delegation_routes=None, work_discussion=False, work_input_chars=0, foreground=None, gateway=None, on_event=None, client_controls=(), context_budget=None, network_consent=None, profile=None):
     """统一执行入口；业务层只拿正文，生命周期由 AgentExecutionService 管理。"""
     if profile is None:
         profile = (AgentProfile(
@@ -372,7 +374,7 @@ async def execute_agent(store, runner, prompt, *, kind, owner, attempt, arm='', 
         context_budget=context_budget, network_consent=network_consent,
         arm=arm, stage=stage, dispatch_budget=dispatch_budget, automatic=automatic,
         images=tuple(images), work_routing=delegation_routes is not None, client_controls=client_controls,
-        work_input_chars=work_input_chars,
+        work_input_chars=work_input_chars, work_discussion=work_discussion,
     )
     result = await AgentExecutionService(store).execute(
         request, runner, authorize=authorize, authorize_in_transaction=authorize_in_transaction,

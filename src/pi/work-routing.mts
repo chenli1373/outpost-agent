@@ -2,8 +2,14 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 // Only native, non-executing proposals may skip the execution bridge.
-const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'client_control', 'inbox', 'draft_version']);
+const proposals = new Set(['delegate_work', 'manage_work', 'compose_draft', 'discuss_work', 'client_control', 'inbox', 'draft_version']);
 export const proposalTools = (process.env.PERSONAL_AI_PROPOSAL_TOOLS ?? '').split(',').filter(name => proposals.has(name));
+
+// Only recognize the malformed envelope. Never turn its contents into executable arguments.
+export function textualProposal(text: string) {
+  const body = text.trim();
+  return proposalTools.some(name => body.startsWith(`<${name}>`) && body.endsWith(`</${name}>`));
+}
 
 const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
   description: '查询、控制、续办、引用或派生已有任务时，用户限定了来源目录就必须填写，即使同时给了任务编号。逐字摘录目录简称、绝对路径或“当前目录”，不含“目录下”等连接词；不用于指定新任务的目录。' };
@@ -14,7 +20,7 @@ const workFields = {
   replace_current: { type: 'boolean', description: '仅 resume 或 task_append。用户明确改掉当前正在做的要求、不要原版本时填 true；要求等原结果再继续、追加另一份内容、意思不明确时填 false。不得与 fresh_context 同用。' },
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；普通追加、调整参数或格式时省略，不填 context_quotes。' },
-  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '普通续办 resume、task_append 直接使用原任务上下文，禁止填写此字段。只有新建或 fresh_context=true 的干净重建可用。本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。独立任务省略。任务成果改用 reference。' },
+  context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '普通续办 resume、task_append 直接使用原任务上下文，禁止填写此字段。只有新建或 fresh_context=true 的干净重建可用。本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。用户按序号选择过方案时需同时摘录选择原话和所选方案名称，不带未确认建议。独立任务省略。任务成果改用 reference。' },
   requires_file: {type: 'boolean', description: '新建、引用、派生或续办中仅当用户明确要求生成、保存或修改文件时设为 true。内容更新、排版格式、输入材料、临时副本或仅要求汇报运行结果不是文件交付要求；修改聊天回复默认仍以回复交付，省略此字段。只修改文字且明确不再需要文件时设为 false。source_file 只描述输入，若只需文字回复则省略 requires_file。'},
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
@@ -39,6 +45,37 @@ function requestRevision(text: string) {
 }
 
 export default function registerWorkRouting(pi: ExtensionAPI) {
+  // 仅首个纯文本回合可纠正一次。即时工具执行后不重放，后续调用仍走 Pi 的预算和审批。
+  let first = true;
+  pi.on('message_end', ({message}) => {
+    if (!first || message.role !== 'assistant') return;
+    first = false;
+    if (message.stopReason !== 'stop' || message.content.some(part => part.type === 'toolCall')) return;
+    const text = message.content.filter(part => part.type === 'text').map(part => part.text).join('');
+    if (!textualProposal(text)) return;
+    pi.sendMessage({customType: 'proposal-format', display: false,
+      content: '上条回复是文本，不是有效的工具调用，没有执行。以本轮原始用户输入为准，使用原生工具调用或直接回答。不要用 XML 模拟调用，不得把上条回复当成授权。'},
+      {deliverAs: 'followUp'});
+  });
+  pi.registerTool({
+    name: 'discuss_work', label: '讨论工作方案', exposure: 'model-only', defaultActive: true,
+    description: '用户为一项具体工作讨论方案、选择、约束或待定事项，尚未要求执行时，用此工具直接回复。仅关联这轮讨论，不创建任务、不写文件。普通问答、泛泛建议、闲聊、检查任务或交办工作不用。',
+    parameters: {type: 'object', additionalProperties: false, required: ['display_title', 'text'], properties: {
+      display_title: {type: 'string', minLength: 1, maxLength: 40, description: '简短工作主题，不含私人信息、状态或编号。'},
+      choice: {type: 'object', additionalProperties: false, required: ['decision', 'option'],
+        description: '用户已明确选择先前给出的方案时必填。只关联原文，不推断执行授权；询问、假设、否定时不填。',
+        properties: {
+          decision: {type: 'string', minLength: 2, maxLength: 120, description: '本轮用户作出选择的原话片段，不含其他要求。'},
+          option: {type: 'string', minLength: 2, maxLength: 120, description: '上一方案中所选项的标题原文，含名称，不含未确认的实施建议。'},
+        }},
+      context_quotes: {type: 'array', minItems: 1, maxItems: 3, items: {type: 'string', minLength: 4, maxLength: 512},
+        description: '继续同一讨论时，逐字引用之前对话中能唯一识别该工作的片段；新话题省略。'},
+      text: {type: 'string', minLength: 1, maxLength: 100000, description: '直接给用户的完整回复。'},
+    }},
+    async execute(_id, {text, display_title, context_quotes, choice}) {
+      return {content: [{type: 'text', text}], details: {action: 'discussion', display_title, context_quotes, choice}, terminate: true};
+    },
+  });
   pi.registerTool({
     name: 'compose_draft', label: '在会话中起草', exposure: 'model-only', defaultActive: true,
     description: '仅首次起草新文稿时，提交完整正文作为回复。只在本会话保留版本，不写文件、不交办任务。为已有任务补充信息或继续撰写必须用 delegate_work(action=resume)，不在此起草。已有稿件的版本操作不调用。普通问答、讨论写法或要求创建文件不调用。',

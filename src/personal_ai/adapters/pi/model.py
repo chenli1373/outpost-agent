@@ -105,7 +105,7 @@ class PiModelAdapter:
 
     def __init__(self, runner: PiRunner, *, registry=None, reuse_session=False, authorize_dispatch=None,
                  on_tool_review=None, mcp_registry=None, supports_tools=True, retry_transient=False,
-                 tool_hook_timeout=5.0, work_routing=False, client_controls=()):
+                 tool_hook_timeout=5.0, work_routing=False, client_controls=(), work_discussion=False):
         self.runner = runner
         self.registry = registry or ToolRegistry()
         self.reuse_session = reuse_session
@@ -119,6 +119,8 @@ class PiModelAdapter:
         self.work_input_chars = 0
         self.client_controls = {key: CLIENT_CONTROLS[key] for key in client_controls}
         self.proposals = ('delegate_work', 'manage_work', 'compose_draft')
+        if work_routing and work_discussion:
+            self.proposals += ('discuss_work',)
         if any(name.startswith('inbox.') for name in self.client_controls):
             self.proposals += ('inbox',)
         if any(name.startswith('draft.') for name in self.client_controls):

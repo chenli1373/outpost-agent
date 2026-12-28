@@ -90,15 +90,16 @@ class WorkContext:
         rows = db.execute('''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
             SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question
-            FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+            FROM scope JOIN main_conversation_messages m ON m.session_id=scope.origin AND m.id<=scope.through
             LEFT JOIN main_work_segments seg ON seg.message=m.id
             LEFT JOIN main_work_members w ON w.message=m.id
+            LEFT JOIN work_identities k ON k.origin=m.session_id AND k.number=w.number
             LEFT JOIN main_work_index i ON i.message=m.id
             LEFT JOIN main_question_answers q ON q.answer=m.id
             LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
-            WHERE (? IS NULL OR coalesce(w.number,0)=?) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
+            WHERE (? IS NULL OR coalesce(w.number,0)=? OR (?=0 AND k.automatic=1)) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
               AND m.source NOT IN ('proactive','work_notice') AND (c.replacement IS NULL OR c.replacement!='')
-            ORDER BY m.id''', (owner, owner, owner, item_number, item_number, exact, exact, before or 2**63-1, after))
+            ORDER BY m.id''', (owner, owner, owner, item_number, item_number, item_number, exact, exact, before or 2**63-1, after))
         items = []
         questions = {}
         terms = _terms(query[:200])
@@ -272,8 +273,12 @@ class WorkContext:
             owner = self._current(db)
             changes = dict(db.execute('SELECT message,replacement FROM main_work_changes WHERE owner=?', (owner,)))
             current = work_items.focus(db, owner)
-            members = dict(db.execute('SELECT message,number FROM main_work_members WHERE message BETWEEN ? AND ?',
-                                      (history[0]['id'], history[-1]['id'])))
+            # 自动关联只提供接续索引，不等于用户手动切换焦点。保留正常对话的连续性。
+            members = dict(db.execute('''SELECT w.message,w.number FROM main_work_members w
+                JOIN main_conversation_messages m ON m.id=w.message
+                LEFT JOIN work_identities k ON k.origin=m.session_id AND k.number=w.number
+                WHERE w.message BETWEEN ? AND ? AND (?!=0 OR coalesce(k.automatic,0)=0)''',
+                (history[0]['id'], history[-1]['id'], current)))
             segments = dict(db.execute('SELECT message,start FROM main_work_segments WHERE message BETWEEN ? AND ?',
                                        (history[0]['id'], history[-1]['id'])))
             history = [dict(row, content=row['content'][segments[row['id']]:]) if row['id'] in segments else row
@@ -321,7 +326,7 @@ class WorkContext:
                     row['content'] = _task_info(db, row['id'], row['content'])
             if not focused:
                 earlier.extend(self._references(db, owner, current))
-                overview = work_items.listing(db, owner, limit=8)
+                overview = work_items.listing(db, owner, limit=8, explicit_only=True)
                 if overview:
                     earlier.append({'未完成工作': overview, '当前事项编号': current or None})
             return distinct_history(recent, earlier)

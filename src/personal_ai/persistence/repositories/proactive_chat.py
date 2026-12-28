@@ -12,7 +12,7 @@ from ...config import settings
 
 from ..database import StateConflict
 from .. import chat_schema
-from . import work_dreams, work_items, work_outputs, work_notices
+from . import work_dreams, work_identity, work_items, work_outputs, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
 from .work_presentation import attach_choices, attach_lookups, attach_receipts
@@ -250,6 +250,8 @@ class ProactiveChatRecords(WorkContext):
                 PRIMARY KEY(owner,number,version,evidence),
                 FOREIGN KEY(owner,number,version) REFERENCES main_dream_versions(owner,number,version) ON DELETE CASCADE
             )""")
+
+            work_identity.install(db)
 
     def record_lookup(self, message, generation, detail):
         with self.store.session() as db:
@@ -1079,7 +1081,7 @@ class ProactiveChatRecords(WorkContext):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
-    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1106,6 +1108,10 @@ class ProactiveChatRecords(WorkContext):
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive', session_id=session_id)
+            if discussion:
+                if companion or session_id is not None or work_request or new_draft or draft_base:
+                    raise StateConflict('只能关联本机总会话的讨论。')
+                work_identity.bind(db, row['main_session_id'], reply=message_id, **discussion)
             if work_request and work_request.get('request_id'):
                 origin = work_request['origin']
                 if not db.execute("""SELECT 1 FROM main_conversation_messages u
@@ -1516,6 +1522,7 @@ class ProactiveChatRecords(WorkContext):
                    (message_id,))
         db.execute('INSERT INTO main_work_tasks(receipt,task,input_id) VALUES (?,?,?)',
                    (message_id, task_id, input_id))
+        work_identity.accepted(db, message_id, task_id)
         operation = db.execute("""SELECT r.session_id,o.origin,r.created_at FROM work_dispatch_operations o
             JOIN main_conversation_messages r ON r.id=o.receipt
             JOIN main_conversation_messages u ON u.id=o.origin AND u.session_id=r.session_id AND u.role='user'

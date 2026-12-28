@@ -38,15 +38,22 @@ CLOSED = ('已完成', '已取消')
 ACTIONS = {*STATES, 'overview', 'archives', 'inspect_item'}
 
 
-def listing(db, owner, *, archived=False, limit=-1):
+def listing(db, owner, *, archived=False, limit=-1, explicit_only=False):
     return [dict(row) for row in db.execute('''SELECT number,title,state,note FROM main_work_items
         WHERE owner=? AND (state IN ('已完成','已取消'))=?
-        ORDER BY state='当前' DESC,revision DESC LIMIT ?''', (owner, archived, limit))]
+        AND (NOT ? OR state='当前' OR NOT EXISTS (SELECT 1 FROM work_identities k
+            WHERE k.origin=main_work_items.origin AND k.number=main_work_items.number AND k.automatic=1))
+        ORDER BY state='当前' DESC,revision DESC LIMIT ?''', (owner, archived, explicit_only, limit))]
 
 
 def focus(db, owner):
     row = db.execute("SELECT number FROM main_work_items WHERE owner=? AND state='当前'", (owner,)).fetchone()
     return row[0] if row else 0
+
+
+def next_number(db):
+    return db.execute('''SELECT 1+max(coalesce((SELECT max(number) FROM main_work_items),0),
+        coalesce((SELECT max(number) FROM main_work_members),0))''').fetchone()[0]
 
 
 def update(db, owner, action, text='', number=None):
@@ -58,9 +65,9 @@ def update(db, owner, action, text='', number=None):
         if db.execute('SELECT 1 FROM main_work_items WHERE owner=? AND title=?', (owner, title)).fetchone():
             raise StateConflict('已有同名工作。可以说“切回' + title + '”，或换个名字。')
         # 已删除来源留下的消息编号也不能分配给其他工作。
-        number = db.execute('''SELECT 1+max(coalesce((SELECT max(number) FROM main_work_items WHERE owner=?),0),
-            coalesce((SELECT max(number) FROM main_work_members),0))''', (owner,)).fetchone()[0]
+        number = next_number(db)
         db.execute("INSERT INTO main_work_items VALUES (?,?,?,'进行中','',0,?)", (owner, number, title, owner))
+        db.execute('INSERT INTO work_identities(origin,number,automatic) VALUES (?,?,0)', (owner, number))
     else:
         if action == 'undo_finish':
             candidates = listing(db, owner, archived=True, limit=1)

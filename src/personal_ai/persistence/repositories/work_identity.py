@@ -1,0 +1,163 @@
+"""本机总会话的工作身份。焦点与历史快照仍按会话管理，不从标题推断同一工作。"""
+import json
+
+from ...domain.work_dialogue import decision_evidence
+from ...personalization.privacy import contains_credential
+from . import work_dreams, work_items
+
+
+def install(db):
+    # origin + number 在显式交接时保持不变；不能把不同来源的旧同号工作合并。
+    db.execute('''CREATE TABLE IF NOT EXISTS work_identities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, origin INTEGER NOT NULL, number INTEGER NOT NULL,
+        automatic INTEGER NOT NULL CHECK(automatic IN (0,1)), revision INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(origin,number),
+        FOREIGN KEY(origin,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE)''')
+    db.execute('''INSERT INTO work_identities(origin,number,automatic)
+        SELECT owner,number,0 FROM main_work_items i WHERE owner=origin AND NOT EXISTS (
+            SELECT 1 FROM work_identities k WHERE k.origin=i.owner AND k.number=i.number)''')
+    # 只保存两个原文的位置，不再复制对话；移除任一来源即解除关联。
+    db.execute('''CREATE TABLE IF NOT EXISTS work_decision_sources (
+        decision INTEGER PRIMARY KEY REFERENCES main_work_members(message) ON DELETE CASCADE,
+        proposal INTEGER NOT NULL REFERENCES main_work_members(message) ON DELETE CASCADE,
+        decision_start INTEGER NOT NULL, decision_length INTEGER NOT NULL,
+        option_start INTEGER NOT NULL, option_length INTEGER NOT NULL, CHECK(proposal<decision))''')
+    db.execute('CREATE INDEX IF NOT EXISTS work_tasks_by_task ON main_work_tasks(task,receipt)')
+
+
+def _create(db, owner, title, *, discussion):
+    title = ' '.join(title.split())[:64]
+    if not title or contains_credential(title):
+        title = '未命名工作'
+    number = work_items.next_number(db)
+    state = '讨论中' if discussion else '进行中'
+    db.execute('''INSERT INTO main_work_items SELECT ?,?,?,?,'',coalesce(max(revision),0)+1,?
+        FROM main_work_items WHERE owner=?''', (owner, number, title, state, owner, owner))
+    db.execute('INSERT INTO work_identities(origin,number,automatic) VALUES (?,?,1)', (owner, number))
+    return number
+
+
+def _by_evidence(db, owner, before, quotes):
+    # 只接受同会话中未被更正的唯一原文归属。重复短语、多工作引用不自动合并。
+    found = set()
+    for quote in quotes:
+        if len(quote.strip()) < 4:
+            continue
+        rows = db.execute('''SELECT DISTINCT i.number FROM main_conversation_messages m
+            JOIN main_work_members w ON w.message=m.id
+            JOIN main_work_items i ON i.owner=m.session_id AND i.number=w.number
+            WHERE m.session_id=? AND m.id<? AND m.source IN ('user','reply') AND instr(m.content,?)>0
+            AND i.state IN ('讨论中','进行中','当前') AND NOT EXISTS (
+                SELECT 1 FROM main_work_changes c WHERE c.owner=m.session_id AND c.message=m.id)
+            LIMIT 2''', (owner, before, quote))
+        found.update(row[0] for row in rows)
+        if len(found) > 1:
+            return None
+    return next(iter(found), None)
+
+
+def _attach(db, owner, number, messages):
+    added = db.executemany('INSERT OR IGNORE INTO main_work_members(message,number) VALUES (?,?)',
+                           [(message, number) for message in messages]).rowcount
+    if added:
+        work_dreams.touch(db, owner, number)
+
+
+def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None):
+    if work_dreams.excluded(db, owner):
+        return
+    if not db.execute('''SELECT 1 FROM main_conversation_sessions s
+        JOIN main_conversation_messages u ON u.session_id=s.id AND u.role='user'
+        JOIN main_conversation_messages r ON r.session_id=s.id AND r.role='assistant'
+        WHERE s.id=? AND s.work_thread=0 AND s.archived=0 AND u.id=? AND r.id=? AND u.id<r.id
+        AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)''',
+        (owner, origin, reply)).fetchone():
+        return
+    # 显式焦点已在写消息时绑定；同一回执的重放不增加版本。
+    if db.execute('SELECT 1 FROM main_work_members WHERE message=?', (reply,)).fetchone():
+        if choice:
+            _connect_choice(db, owner, origin, **choice)
+        return
+    number = None
+    if task is not None:
+        previous = db.execute('''SELECT w.number FROM main_work_tasks l JOIN main_work_members w ON w.message=l.receipt
+            JOIN main_conversation_messages m ON m.id=l.receipt
+            JOIN main_work_items i ON i.owner=m.session_id AND i.number=w.number
+            WHERE l.task=? AND m.session_id=? ORDER BY l.receipt DESC LIMIT 1''', (task, owner)).fetchone()
+        number = previous[0] if previous else None
+    number = number or _by_evidence(db, owner, origin, quotes)
+    if number is None:
+        number = _create(db, owner, title, discussion=task is None)
+    else:
+        db.execute('''UPDATE work_identities SET revision=revision+1 WHERE number=? AND origin=(
+            SELECT origin FROM main_work_items WHERE owner=? AND number=?)''', (number, owner, number))
+        db.execute('''UPDATE main_work_items SET revision=(SELECT max(revision)+1 FROM main_work_items WHERE owner=?),
+            state=CASE WHEN ? AND state='讨论中' THEN '进行中' ELSE state END WHERE owner=? AND number=?''',
+                   (owner, task is not None, owner, number))
+    # 复合委托的整段原文不能归入其中一项。分项要求由已核验的 dispatch operation 提供。
+    _attach(db, owner, number, [reply] if batch else [origin, reply])
+    if choice:
+        _connect_choice(db, owner, origin, **choice)
+
+
+def accepted(db, receipt, task):
+    row = db.execute('''SELECT r.session_id,o.origin,o.proposal,
+        EXISTS(SELECT 1 FROM work_dispatch_operations b WHERE b.request_id=o.request_id AND b.position>1) AS batch
+        FROM work_dispatch_operations o JOIN conversation_decisions d USING(request_id)
+        JOIN main_conversation_messages r ON r.id=o.receipt
+        WHERE o.receipt=? AND o.status='accepted' AND d.entry IN ('desktop','cli')''', (receipt,)).fetchone()
+    if not row:
+        return
+    proposal = json.loads(row['proposal'])
+    title = proposal.get('title') or proposal.get('display_title') or proposal.get('goal_summary') or ''
+    bind(db, row['session_id'], row['origin'], receipt, title, proposal.get('context_quotes', ()),
+         task=task, batch=row['batch'])
+
+
+def _connect_choice(db, owner, origin, *, proposal, decision, option):
+    if not decision_evidence(decision) or contains_credential(option):
+        return
+    row = db.execute('''SELECT u.content, a.content FROM main_conversation_messages u
+        JOIN main_work_members w ON w.message=u.id
+        JOIN main_work_members v ON v.number=w.number AND v.message=?
+        JOIN main_conversation_messages a ON a.id=v.message AND a.session_id=u.session_id
+        WHERE u.id=? AND u.session_id=? AND u.source='user' AND a.source='reply' AND a.id<u.id
+        AND NOT EXISTS (SELECT 1 FROM main_work_changes WHERE owner=? AND message IN (u.id,a.id))''',
+        (proposal, origin, owner, owner)).fetchone()
+    if not row or row[0].count(decision) != 1 or row[1].count(option) != 1:
+        return
+    # 不允许从否定句中截取肯定的子串。
+    start = row[0].index(decision)
+    if start and row[0][start - 1] not in '，。；、,; \n':
+        return
+    db.execute('INSERT OR IGNORE INTO work_decision_sources VALUES (?,?,?,?,?,?)',
+               (origin, proposal, start, len(decision), row[1].index(option), len(option)))
+
+
+def selected_options(records, visible, quotes):
+    """只消解本次委托已引用的选择；上下文被裁剪、更正或撤回后不能借此读回。"""
+    with records.store.session() as db:
+        owner = records._current(db)
+        rows = db.execute('''SELECT d.*, m.content AS user_text, a.content AS assistant_text
+            FROM work_decision_sources d JOIN main_conversation_messages m ON m.id=d.decision
+            JOIN main_conversation_messages a ON a.id=d.proposal AND a.session_id=m.session_id
+            WHERE m.session_id=? AND d.decision IN (SELECT value FROM json_each(?))
+            AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions WHERE owner=m.session_id)
+            AND NOT EXISTS (SELECT 1 FROM main_work_changes WHERE owner=m.session_id
+                            AND message IN (d.decision,d.proposal)) ORDER BY d.decision DESC''',
+            (owner, json.dumps(list(visible))))
+        for row in rows:
+            if (visible.get(row['proposal']) != row['assistant_text']
+                    or visible.get(row['decision']) != row['user_text']):
+                continue
+            user = visible[row['decision']]
+            start = row['decision_start']
+            decision = user[start:start+row['decision_length']]
+            if not any(decision in quote and quote in user for quote in quotes):
+                continue
+            start = row['option_start']
+            option = visible[row['proposal']][start:start+row['option_length']]
+            if option and not any(option in q or q in option for q in quotes):
+                return [option]
+            break
+    return []

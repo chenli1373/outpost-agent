@@ -10,6 +10,7 @@ import re
 
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..persistence.repositories import work_dreams as dreams
+from ..domain.work_dialogue import decision_evidence
 
 logger = logging.getLogger(__name__)
 SECTIONS = ('目标', '约束', '已定事项', '用户报告的进度', '未解决', '下一步', '已撤销')
@@ -98,8 +99,7 @@ def validate(job, text):
         if len(row) == 3:
             source, role, proposal = parts[row[2]]
             if (role != 'assistant' or source >= number or len(proposal) > 240 or row[0] != '已定事项'
-                    or not re.search('选|定|按|用|同意|采纳|就这个', quote)
-                    or re.search('不要|不选|不同意|不采用|没选|[？?]', quote)):
+                    or not decision_evidence(quote)):
                 raise ValueError('无法核对方案来源')
             # 只选方案名，后面的实施建议并未逐项获得用户确认。
             title = re.split(r'[。；，]', proposal, maxsplit=1)[0]

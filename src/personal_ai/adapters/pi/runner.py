@@ -120,12 +120,19 @@ class WorkOperation(BaseModel):
         return self
 
 
+class DiscussionChoice(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    decision: str = Field(min_length=2, max_length=120, pattern=r'^[^\r\n]+$')
+    option: str = Field(min_length=2, max_length=120, pattern=r'^[^\r\n]+$')
+
+
 class WorkRoute(BaseModel):
+    choice: DiscussionChoice | None = None
     model_config = ConfigDict(extra='forbid')
     # One envelope is shared by the main session, CLI, desktop and WeChat.
     # `manage_work` uses the same envelope for read-only work navigation and
     # confirmation-gated task controls; it never executes the control itself.
-    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'batch', 'reference', 'fork']
+    action: Literal['current', 'project', 'resume', 'manage_work', 'client_control', 'draft', 'discussion', 'batch', 'reference', 'fork']
     shared_prefix: str | None = Field(default=None, max_length=4096)
     shared_suffix: str | None = Field(default=None, max_length=4096)
     operations: list[WorkOperation] | None = Field(default=None, min_length=2, max_length=12)
@@ -160,6 +167,12 @@ class WorkRoute(BaseModel):
             raise ValueError('多个主题只能用于只读查询，不能同时指定单个目标或焦点')
         if self.workspace and self.action not in {'manage_work', 'resume', 'reference', 'fork'}:
             raise ValueError('工作区筛选只适用于已有任务')
+        if self.action == 'discussion':
+            if not (self.display_title or '').strip() or self.model_fields_set - {'action', 'display_title', 'context_quotes', 'choice'}:
+                raise ValueError('讨论只能提供主题和引用，不能附带任务操作')
+            return self
+        if self.choice is not None:
+            raise ValueError('只有讨论可以标注已选方案')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
             raise ValueError('只有新工作或重建时可摘录材料')
         if self.requires_file and self.action not in {'resume', 'current', 'project', 'reference', 'fork'}:

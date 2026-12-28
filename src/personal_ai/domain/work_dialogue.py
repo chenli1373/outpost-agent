@@ -23,3 +23,9 @@ def answer_from_history(text):
     if re.search(r'文件|收件箱|附件|收到|发给|读取|重查|重算|重新|联网|搜索|检索|查一下|保存|写入|导出|上传|改成|修改|链接|https?://|@|[.][a-zA-Z]', text):
         return False
     return bool(re.search(r'(?<!不)(?<!不要)(?<!别)(?:只|仅)(?:需|要)?(?:回复|回答|说|告诉我|给我)(?:数字|结果|答案|结论|一句话|文字)', text))
+
+
+def decision_evidence(text):
+    """选择原话只证明方案偏好，不授予执行、共享或工具权限。"""
+    return bool(re.search('选|定|按|用|同意|采纳|就这个', text)
+                and not re.search('不要|不选|不同意|不采用|没选|不确定|假如|如果|要是|[？?]', text))

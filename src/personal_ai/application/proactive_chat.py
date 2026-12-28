@@ -20,6 +20,7 @@ from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE
 from ..persistence.database import DispatchBudgetReached, StateConflict
+from ..persistence.repositories import work_identity
 from ..runtime.context import ContextLimit
 from ..personalization.chat_recall import select_memories
 
@@ -247,6 +248,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                    '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。询问单项个人事实或习惯时，用一句话直接回答已知内容，不补充未问的细节、未记录的事项或存储情况。未列出不代表从未保存，也不能据此断言旧回复是猜测或错误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
                    + local_material_rule + '你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。'
                    + action_rule + '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
+        local_discussion = bool(delegation_routes is not None and not proactive_session and session_id is None
+                                and shared_binding is None and hints and hints.get('channel') in ('desktop', 'cli')
+                                and hints.get('dispatch') and previous and previous['role'] == 'user')
+        if local_discussion:
+            control += ('讨论具体项目的方案、取舍和后续要求但不执行时，使用 discuss_work 直接给出完整回复。'
+                        '这只是对话，不是派发。继续讨论时引用该主题先前的独特原话。普通问答和闲聊直接回答。')
         controls = ()
         # 桌面总会话的自然语言也必须能进入定时任务协议；其他客户端控制仍由显式
         # client_controls 开关授予，避免普通聊天误触发本地状态操作。
@@ -489,7 +496,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 attempt=1, model=model, stage='AgentLoop', authorize=authorize,
                 on_event=lambda event: records.record_tool_event(generation, event), automatic=source == 'proactive',
                 delegation_routes=delegation_routes, foreground=foreground, gateway=network_gateway if foreground else None,
-                client_controls=controls, profile=tool_profile,
+                client_controls=controls, profile=tool_profile, work_discussion=local_discussion,
                 work_input_chars=len(previous['content']) if foreground and delegation_routes is not None and previous else 0,
                 save_cancelled=lambda db: records.fail(generation, 'interrupted', db=db), images=attachments)
         except WorkerError as error:
@@ -520,6 +527,21 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if network and network.proposal and not network.executed:
             route = None
             text = network.preview()
+        evidence = {row['id']: row['content'] for row in history[:-1]
+                    if row['source'] in ('user', 'reply') and row['id'] not in dependencies}
+        discussion = None
+        if route and route.action == 'discussion':
+            if not local_discussion or previous['id'] != hints['dispatch']['origin']:
+                raise StateConflict('这轮讨论与原会话不匹配。')
+            quotes = [q for q in route.context_quotes or () if any(q in text for text in evidence.values())]
+            discussion = dict(origin=previous['id'], title=route.display_title, quotes=quotes)
+            if route.choice:
+                sources = [row['id'] for row in history[:-1] if row['role'] == 'assistant'
+                           and route.choice.option in evidence.get(row['id'], '')]
+                if len(sources) == 1:
+                    discussion['choice'] = dict(proposal=sources[0], **route.choice.model_dump())
+                    quotes.append(route.choice.option)
+            route = None
         new_draft = bool(route and route.action == 'draft')
         if new_draft:
             route = None
@@ -534,16 +556,18 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     current_input = ProjectWork.operation_input(operation)
                     quotes = [q for q in operation.pop('context_quotes', ()) if q not in current_input]
                     if quotes:
-                        operation['context_quotes'] = quotes
                         # 仅允许本轮实际可见的同会话对话，不从其他任务、记忆或工具记录拼接材料。
-                        visible = [row['content'] for row in history[:-1]
-                                   if row['source'] in ('reply', 'user') and not dependencies.get(row['id'])
+                        visible = [evidence[row['id']] for row in history[:-1] if row['id'] in evidence
                                    and (not operation.get('fresh_context') or row['role'] == 'user')]
                         if any(not any(q in text for text in visible) for q in quotes):
                             if len(operations) > 1:
                                 raise StateConflict(f'第 {position} 项引用的内容无法核对。请在这一项写明所需内容，'
                                                     '或把适用于所有任务的共同要求写在整段开头或结尾。')
                             raise StateConflict('无法从可见对话核对引用，请补充所需原文。')
+                        if (local_discussion and operation['action'] in ('current', 'project')
+                                and len(quotes) < 12 and len(operations) == 1):
+                            quotes.extend(work_identity.selected_options(records, evidence, quotes))
+                        operation['context_quotes'] = quotes
             except StateConflict as error:
                 # 提案未完整覆盖用户原文，尚未提交任何操作。作为明确结果持久化，避免客户端误重发。
                 route = work_request = None
@@ -581,7 +605,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         direct_work = bool(delegation_routes is not None and work_request)
         message_id = records.complete(generation, text, check_memory=check_memory,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,
-            work_request=work_request, new_draft=new_draft, direct_work=direct_work)
+            work_request=work_request, new_draft=new_draft, direct_work=direct_work, discussion=discussion)
         if network and network.proposal and not network.executed:
             network.offer(message_id)
         if network and network.receipt and previous:
