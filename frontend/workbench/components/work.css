@@ -51,3 +51,17 @@
 .detail-card .button-row button[aria-pressed=true]{color:var(--blue);background:var(--blue-soft)}
 .work-card:focus-visible,.work-option:focus-visible,#sessionBar button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 #usageBox{max-height:60vh;overflow:auto}
+.lookup-result{padding:10px 12px;border-left:3px solid var(--blue);background:var(--surface-solid);border-radius:8px;margin-bottom:6px;overflow-wrap:anywhere;}
+.lookup-result strong{display:block;font-size:var(--control)}
+.lookup-source summary{color:var(--muted);cursor:pointer;font-size:var(--caption)}
+[data-desktop=true] [data-space=proactive] .main{--workbench-content-width:min(88%,850px)}
+[data-desktop=true] [data-space=proactive] .message-text{line-height:1.85}
+[data-desktop=true] .main .jump-latest{position:static;align-self:center;min-height:26px;margin:2px auto;flex:none}
+[data-desktop=true] .main .jump-latest[hidden]{display:none}
+@media (max-width:900px){#sessionBar,#workIsland{gap:4px;width:94%}#sessionBar button{padding-inline:3px}.work-card{padding:10px}.work-heading{flex-wrap:wrap}}
+.table-editor{font-family:monospace;width:100%;resize:vertical;color:var(--text);background:var(--paper);border:1px solid var(--edge)}
+.markdown-document .table-scroll{overflow:auto;max-width:100%}
+.markdown-document .table-scroll :is(td,th){padding:6px;border:1px solid var(--edge);white-space:nowrap}
+.file-preview .document-status-bar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-height:max-content}
+.file-preview .document-status-bar button{font-size:var(--caption);padding:3px 6px;min-height:24px}
+.file-preview .message-text :is(th,td){white-space:nowrap}

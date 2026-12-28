@@ -80,6 +80,13 @@ function dataChart(host,headers,rows) {
   };
   select.onchange=plot;view.ontoggle=()=>{if(view.open)plot();};
 }
+function markdownTableAt(lines,i) {
+  const headers=markdownCells(lines[i]);
+  if(!headers.length)return null;
+  const separators=markdownCells(lines[i+1]);
+  if(headers.length!==separators.length||!separators.every(value=>/^:?-+:?$/.test(value)))return null;
+  return {headers,separators};
+}
 function readReply(node,text) {
   const lines=String(text??'').replaceAll('\r\n','\n').split('\n');let group;
   for(let i=0;i<lines.length;i++) {
@@ -89,8 +96,9 @@ function readReply(node,text) {
       while(i<lines.length&&!close.test(lines[i]))i++;
       codeBlock(node,lines.slice(start,i).join('\n'),fence[2]);continue;
     }
-    const headers=markdownCells(line),separators=headers.length?markdownCells(lines[i+1]):[];
-    if(headers.length && headers.length===separators.length && separators.every(value=>/^:?-+:?$/.test(value))) {
+    const spec=markdownTableAt(lines,i);
+    if(spec) {
+      const {headers,separators}=spec;
       group=null;i++;
       const viewport=element(node,'div','','table-scroll');viewport.tabIndex=0;
       const table=element(viewport,'table'),head=element(table,'thead'),body=element(table,'tbody'),rows=[];

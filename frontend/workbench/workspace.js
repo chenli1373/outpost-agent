@@ -42,7 +42,7 @@ const system = matchMedia('(prefers-color-scheme: dark)');
 let attachments = [];
 let drawerReturnFocus = null;
 let attachmentBusy = 0;
-const workspaceCache = {trees:new Map(), pendingTrees:new Map()};
+const workspaceCache = {pendingTrees:new Map()};
 let workspaceContractState = null;
 let panelCloseTimer = null;
 function theme() {
@@ -529,6 +529,7 @@ function navigationLabel(kind) {
   return parts.join(' · ') || '暂无待处理事项';
 }
 function displaySession(next, session) {
+  if(desktop && area==='daily')current.workbenchOpen=opened==='工作环境';
   rememberVisibleSession();
   clearPrediction();
   proactiveNavigationEpoch++;
@@ -544,7 +545,8 @@ function displaySession(next, session) {
   $('#stopButton').hidden = next !== 'daily' || !activeRequestId;
   renderLiveTrace(dailyTrace, !activeRequestId);
   renderRecovery(); showQueue(); renderAttachments();
-  drawer(false); show(''); render();
+  drawer(false);show('',false);render();
+  if(desktop && next==='daily' && session.workbenchOpen)show('工作环境',false);
   feed.scrollTop = session.scroll ?? feed.scrollHeight;
   editor.focus();
 }
@@ -1316,7 +1318,7 @@ function render() {
     editor.placeholder = area === 'proactive' ? '随便聊聊，不会读取工作内容' : (current === hub ? '描述要做的事情、查看进度，或继续一项工作' : '直接提问、讨论，或交代一件事情');
   }
   $('h1').title = $('h1').textContent = current.title;
-  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
+  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作台';
   setPanelToggle(!!opened, environmentLabel);
   $('#details').setAttribute('aria-label', environmentLabel);
   $('#context').hidden = desktop;
@@ -1526,7 +1528,6 @@ function renderWorkspaceEnvironment(parent) {
     ? (tree.dataset.selected || '') : (tree.dataset.selectedParent || '');
   const refreshWorkspace = () => {
     workspaceContractState = null;
-    workspaceCache.trees.clear();
     workspaceCache.pendingTrees.clear();
     show('工作环境', false);
   };
@@ -1591,6 +1592,7 @@ function renderWorkspaceEnvironment(parent) {
   previewTabs.setAttribute('aria-label', '已打开的文件');
   const previewHost = element(previewPane, 'div', '', 'file-preview-host');
   const files=current.files??={tabs:new Map(),active:''};
+  tree.saved=files.tree;
   const previewTabsState=files.tabs;
   let activePreviewPath=files.active;
 
@@ -1691,6 +1693,7 @@ function renderWorkspaceEnvironment(parent) {
   parent.saveView=()=>{
     const tab=previewTabsState.get(activePreviewPath);
     if(tab)tab.scrollTop=tab.view.scrollTop;
+    files.tree={selected:tree.dataset.selected,expanded:tree.dataset.expanded,query:directorySearch.value,scroll:tree.scrollTop};
     parent.saveView=null;parent.openDocument=null;
   };
   renderPreviewTabs();mountPreview(activePreviewPath);
@@ -1839,7 +1842,6 @@ async function workspaceContract() {
 
 async function workspaceTree(path='') {
   const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
-  if (workspaceCache.trees.has(normalized)) return workspaceCache.trees.get(normalized);
   if (workspaceCache.pendingTrees.has(normalized)) return workspaceCache.pendingTrees.get(normalized);
   const request = (async () => {
     let lastError;
@@ -1848,7 +1850,6 @@ async function workspaceTree(path='') {
         const response = await fetch(`/workspace-tree?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'});
         if (!response.ok) throw Error(`工作目录读取失败（${response.status}）`);
         const data = await response.json();
-        if (normalized !== 'knowledge') workspaceCache.trees.set(normalized, data);
         return data;
       } catch (error) {
         lastError = error;
@@ -1856,7 +1857,7 @@ async function workspaceTree(path='') {
       }
     }
     throw lastError || Error('工作目录读取失败');
-  })().finally(() => workspaceCache.pendingTrees.delete(normalized));
+  })().finally(() => {if(workspaceCache.pendingTrees.get(normalized)===request)workspaceCache.pendingTrees.delete(normalized);});
   workspaceCache.pendingTrees.set(normalized, request);
   return request;
 }
@@ -1883,16 +1884,6 @@ async function workspaceAction(payload) {
   }
   return data;
 }
-function preloadWorkspace() {
-  if (!live) return;
-  // 启动阶段只预取协议声明的真实入口，不在前端猜测目录名称。
-  workspaceContract().then(contract => {
-    const roots = contract.roots || [];
-    Promise.all(roots.filter(item => item.kind === 'directory' && item.path !== 'knowledge')
-      .map(item => workspaceTree(item.path).catch(() => null)));
-  }).catch(() => {});
-}
-
 async function loadEnvironmentData(tree, preview, directorySearch, directoryToggle, directoryTitle, setRootToggle, openPreview, scheduleSection) {
   let contract = null;
   try { contract = await workspaceContract(); } catch (error) {
@@ -1901,7 +1892,7 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
   const model = environmentTreeModel(contract?.roots || [], {}, contract?.display_name || '当前工作目录');
   model.loaded = Boolean(contract);
   tree.replaceChildren();
-  tree.dataset.selected = '';
+  tree.dataset.selected = tree.saved?.selected||'';
   // 工作目录默认展开；首次进入工作台就读取根目录，避免用户先点击再等待。
   let rootExpanded = true;
   let rootLoading = false;
@@ -1954,6 +1945,18 @@ async function loadEnvironmentData(tree, preview, directorySearch, directoryTogg
     render();
   });
   render();
+  if(tree.saved?.expanded) {
+    const expanded=[];
+    for(const path of JSON.parse(tree.saved.expanded).sort((a,b)=>a.length-b.length)) {
+      if(!tree.isConnected)return;
+      const node=path.split('/').reduce((n,part)=>n?.children.get(part),model);
+      if(!node||node.kind!=='directory')continue;
+      try {await fetchDirectory(node);expanded.push(path);} catch {node.loadError=true;}
+    }
+    tree.dataset.expanded=JSON.stringify(expanded);
+    if(tree.saved.query){directorySearch.value=tree.saved.query;directorySearch.classList.add('is-visible');tree.dataset.query=tree.saved.query.trim().toLocaleLowerCase();}
+    render();tree.scrollTop=tree.saved.scroll;
+  }
   loadScheduleArtifacts(scheduleSection, openPreview);
   // 根节点默认展开，并在工作台初始化时预取真实内容。
   if (!model.loaded && !rootLoading) {
@@ -2114,8 +2117,14 @@ function parseMarkdownBlocks(source) {
       }
       blocks.push({type:orderedList ? 'ol' : 'ul', items}); continue;
     }
+    const table=markdownTableAt(lines,index);
+    if(table) {
+      const start=index;index+=2;
+      while(index<lines.length&&markdownCells(lines[index]).length===table.headers.length)index++;
+      blocks.push({type:'table',value:lines.slice(start,index).join('\n')});continue;
+    }
     const paragraph = [line]; index++;
-    while (index < lines.length && lines[index].trim()
+    while (index < lines.length && lines[index].trim() && !markdownTableAt(lines,index)
       && !/^\s*(?:```|#{1,6}\s|>|[-*+]\s+|\d+[.)]\s+|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(lines[index])) paragraph.push(lines[index++]);
     blocks.push({type:'paragraph', lines:paragraph});
   }
@@ -2124,6 +2133,15 @@ function parseMarkdownBlocks(source) {
 function renderMarkdownEditable(parent, source) {
   const blocks = parseMarkdownBlocks(source);
   blocks.forEach(block => {
+    if(block.type==='table') {
+      const wrap=element(parent,'section','','markdown-editable-block');wrap.dataset.mdType='table';
+      const view=element(wrap,'div','','message-text');readReply(view,block.value);
+      const edit=element(wrap,'details');element(edit,'summary','编辑表格');
+      const raw=element(edit,'textarea','','table-editor');raw.value=block.value;raw.rows=5;raw.setAttribute('aria-label','Markdown 表格');
+      raw.oninput=()=>{view.replaceChildren();readReply(view,raw.value);};
+      view.oninput=e=>e.stopPropagation();
+      return;
+    }
     if (block.type === 'code') {
       const pre = element(parent, 'pre', '', 'markdown-code markdown-editable-block');
       pre.dataset.mdType = 'code'; pre.dataset.language = block.language;
@@ -2167,6 +2185,7 @@ function serializeMarkdownDocument(editor) {
   const lines = [];
   for (const node of [...editor.children]) {
     const type = node.dataset.mdType;
+    if(type==='table'){lines.push(node.querySelector('.table-editor').value);continue;}
     if (type === 'code') { lines.push(`\`\`\`${node.dataset.language || ''}`.trimEnd(), node.textContent || '', '\`\`\`'); continue; }
     if (type === 'hr') { lines.push('---'); continue; }
     if (type === 'ul' || type === 'ol') {
@@ -2263,7 +2282,7 @@ function renderTextDocument(preview, data, name, path) {
   const content = data.content || '';
   const markdown = data.preview_type === 'text' && /\.(?:md|markdown)$/i.test(data.name || name);
   const statusBar = element(preview, 'div', '', 'document-status-bar');
-  const status = element(statusBar, 'span', '已保存', 'file-editor-status');
+  const status = element(statusBar, 'span', '编辑原件 · 自动保存', 'file-editor-status');
   statusBar.setAttribute('aria-live', 'polite');
   let editor;
   if (markdown) {
@@ -2346,10 +2365,20 @@ async function previewWorkspaceFile(path, name, preview) {
       return;
     }
     if (data.preview_type === 'binary') {
-      element(preview, 'p', '该文件类型暂不支持直接编辑。', 'environment-empty');
+      element(preview,'strong',data.name||name);
+      element(preview,'p',`${data.mime_type||'二进制文件'} · 暂不支持直接预览。`,'environment-empty');
+      copyText(preview,path,'复制文件路径');
       return;
     }
-    renderTextDocument(preview, data, name, path);
+    const bar=element(preview,'div','','document-status-bar');
+    element(bar,'span','只读预览','file-editor-status');
+    if(data.editable)button(bar,'编辑原件',()=>{
+      preview.replaceChildren();renderTextDocument(preview,data,name,path);
+    });
+    copyText(bar,path,'复制路径');
+    const body=element(preview,'div','','file-rendered-document message-text');
+    if(/\.(md|markdown)$/i.test(data.name||name))readReply(body,data.content);
+    else codeBlock(body,data.content||'',(data.name||name).split('.').pop());
   } catch {
     if (controller.signal.aborted) return;
     preview.replaceChildren();
@@ -2359,7 +2388,8 @@ async function previewWorkspaceFile(path, name, preview) {
 }
 
 function saveLayoutPreferences() {
-  try { localStorage.setItem(layoutPreferenceKey, JSON.stringify(layoutPreferences)); } catch {}
+  if(desktop)saveDesktop();
+  else try { localStorage.setItem(layoutPreferenceKey, JSON.stringify(layoutPreferences)); } catch {}
 }
 function syncResponsiveLayout() {
   if (layoutPreferences.userSized) {
@@ -2468,7 +2498,8 @@ function show(name,focus=true) {
   const wasOpen = Boolean(opened);
   opened = name;
   if(desktop)requestAnimationFrame(refreshIsland);
-  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作环境';
+  if(desktop&&area==='daily'&&name==='工作环境')current.workView={...current.workView,tab:workTab};
+  const environmentLabel = area === 'proactive' ? '聊天环境' : '工作台';
   if (panelCloseTimer) { clearTimeout(panelCloseTimer); panelCloseTimer = null; }
   if (!name) {
     setPanelToggle(false, environmentLabel);
@@ -2517,8 +2548,8 @@ function show(name,focus=true) {
   } else element(heading,'h2',pageTitle(name));
   // Qube-style chrome: collapse is always the first control in the workspace header.
   const close = button(header, '', ()=>show(''), 'panel-toggle-button panel-close-button');
-  close.setAttribute('aria-label', name === '工作环境' ? '收起工作环境' : '关闭详情');
-  close.title = name === '工作环境' ? '收起工作环境' : '关闭详情';
+  close.setAttribute('aria-label', name === '工作环境' ? `收起${environmentLabel}` : '关闭详情');
+  close.title = name === '工作环境' ? `收起${environmentLabel}` : '关闭详情';
   const closeIcon = element(close, 'span', '', 'panel-toggle-icon');
   closeIcon.setAttribute('aria-hidden', 'true');
   close.setAttribute('aria-expanded', 'true');
@@ -2580,7 +2611,11 @@ function show(name,focus=true) {
 }
 $('#panelButton').onclick = ()=>show(opened ? '' : '工作环境');
 function openTask(task) {
-  if(desktop && area==='daily')return workStore.tasks.has(task.id)?workDetail(workStore.tasks.get(task.id)):detail(task);
+  if(desktop && area==='daily'){
+    const owned=workStore.tasks.get(task.id);
+    if(owned?.restricted){$('#notice').textContent='授权已失效，暂不可查看。';return;}
+    return owned?workDetail(owned):detail(task);
+  }
   if(desktop)return;
   if (live && area !== 'work') { setArea('work'); if (area !== 'work') return; }
   drawer(false);
@@ -2648,7 +2683,7 @@ function openSearch() {
 }
 $('#searchButton').onclick = openSearch;
 jumpLatest.onclick = () => {
-  feed.scrollTo({top: feed.scrollHeight, behavior: 'smooth'});
+  scrollToLatest();
   jumpLatest.hidden = true;
   editor.focus();
 };
@@ -2717,13 +2752,20 @@ function saveDesktop(immediate=false) {
   const threads = workThreads.map(t=>({id:t.id, threadId:t.threadId, needsHistory:t.needsHistory, title:t.title,
     draft:t===current ? editor.value : t.draft || '', scroll:t===current ? feed.scrollTop : t.scroll,
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
-  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,
+  window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,barPreferences,layoutPreferences,
     selected:hub.id, mainId:dailySession?.id, opened, threads,main:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
 }
 function restoreDesktop(saved) {
   if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
   if (desktopReady) return;
   if (saved?.schema === 1 && saved.threads?.length) {
+    restoreBarPreferences(saved.barPreferences);
+    if(saved.layoutPreferences?.userSized) {
+      for(const field of ['sidebarRatio','inspectorRatio','documentsRatio']) {
+        const n=saved.layoutPreferences[field];if(Number.isFinite(n)&&n>0&&n<1)layoutPreferences[field]=n;
+      }
+      layoutPreferences.userSized=true;
+    }
     workThreads.splice(0,workThreads.length,...saved.threads.map(t=>({...t,work:true})));
     hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
     // The active owner and timestamp come from the same server snapshot, not a stale saved selection.
@@ -2886,7 +2928,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     if (text && (data.owner !== origin.id || !data.messages.some(m=>m.id===data.reply && m.role==='assistant'))) throw Error();
     if (area === scope) rememberVisibleSession();
     if (origin.id !== data.owner && (origin.id || target)) {
-      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments});
+      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments, files:origin.files,workView:origin.workView});
       dailyPositions.set(origin.id,origin.scroll);
     }
     if (text && sentImages.length) {
@@ -2898,7 +2940,7 @@ async function sync(text, target, sentImages=[], requestId=null) {
     }
     const saved = drafts.get(data.owner);
     const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
-      draft:saved?.text, attachments:saved?.attachments, scroll:dailyPositions.get(data.owner)};
+      draft:saved?.text, attachments:saved?.attachments, files:saved?.files,workView:saved?.workView, scroll:dailyPositions.get(data.owner)};
     sessions.length = 0;
     for (const item of data.sessions) sessions.push(Object.assign(item.id === owner.id ? owner : {},item,{work:false}));
     if (!sessions.includes(owner)) sessions.unshift(owner);
@@ -4393,7 +4435,6 @@ async function detail(task) {
   update();
 }
 if (live) {
-  preloadWorkspace();
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); if (!window.webkit?.messageHandlers?.loadSession) await reconcileThreads(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
   setInterval(pollActivity, 12000);
@@ -4867,6 +4908,7 @@ function consoleSettings(parent) {
 }
 async function settingsPage() {
   if(desktop)statusPreferences(panel);
+  if(desktop&&area==='daily')notificationPreferences(panel);
   consoleSettings(panel);
   button(panel,'已归档会话',()=>show('已归档'),'secondary');
   const box=element(panel,'section'); element(box,'p','正在读取设置…');

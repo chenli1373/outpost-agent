@@ -5,8 +5,11 @@ function refreshIsland() {
   if(area!=='daily')return;
   const running=workStore.order.map(id=>workStore.tasks.get(id)).filter(t=>t&&!t.restricted&&t.status==='running');
   const unread=workStore.notices?.unread||0;
+  const latest=workStore.notices?.items.find(i=>i.id===workStore.highlight);
   const visible=opened && panel.querySelector('.work-list')?workTab:null;
-  if(running.length && visible!=='动态')button(island,workStore.error?'工作状态待核对':`${running.length} 项进行中 · ${running[0].title}`,()=>{workTab='动态';show('工作环境');});
+  if(workStore.error){button(island,'重新核对工作',()=>workStore.refresh());return;}
+  if(running.length && visible!=='动态')button(island,`${running.length} 项进行中 · ${running[0].title}`,()=>{workTab='动态';show('工作环境');});
+  if(!running.length&&latest&&visible!=='通知'&&!workStore.error&&feed.scrollHeight-feed.scrollTop-feed.clientHeight>60)button(island,`已完成 · ${latest.title||'查看结果'}`,()=>openNotice(latest));
   if(unread && visible!=='通知')button(island,`${unread} 条新进展`,()=>{workTab='通知';show('工作环境');});
   for(const badge of document.querySelectorAll('[data-unread-session]'))updateUnread(badge);
 }
@@ -42,6 +45,7 @@ function refreshWorkPanel() {
   const running=tasks.filter(t=>t.status==='running');
   refreshIsland();
   const preview=panel.querySelector('[data-preview-task]');
+  if(store.error&&opened&&(preview||panel.querySelector('[data-detail]'))){show('工作环境',false);return;}
   if(preview && (!store.tasks.has(Number(preview.dataset.previewTask))||store.tasks.get(Number(preview.dataset.previewTask)).restricted))show('工作环境',false);
   const detail=panel.querySelector('[data-detail]');
   if(detail) {
@@ -74,7 +78,7 @@ function refreshWorkPanel() {
       element(row,'strong',a.name||t.title);element(row,'small',`第 ${a.revision} 版要求 · ${shortTime(t.updated_at)}`);
       }
     };
-    filter.value=previous?.value||'';filter.oninput=draw;draw();if(focused)filter.focus({preventScroll:true});
+    filter.value=previous?.value||current.workView?.query||'';filter.oninput=()=>{current.workView={...current.workView,query:filter.value};draw();};draw();if(focused)filter.focus({preventScroll:true});
     button(host,'全部交付记录',()=>show('产物'));return;
   }
   const waiting=tasks.filter(t=>t.initial_authorization||['blocked','awaiting_user','paused'].includes(t.status));
@@ -91,7 +95,7 @@ function refreshWorkPanel() {
       for(const task of rows.slice(offset,offset+(offset?20:label==='等你处理'?3:7))) {
         const row=button(section,'',()=>workDetail(task,task.initial_authorization?'approval':'overview'),'work-option');
         element(row,'strong',task.title);
-        element(row,'small',`${task.initial_authorization?'需要文件或工具授权':states[task.status]||'待核对'} · ${shortTime(task.updated_at)}`);
+        element(row,'small',`${task.authorization_rejected?'已拒绝授权 · 未重试':task.initial_authorization?'需要文件或工具授权':states[task.status]||'待核对'} · ${shortTime(task.updated_at)}`);
       }
       if(section.querySelectorAll('.work-option').length<rows.length)button(section,'显示更多',more,'quiet-button work-more');
     };more();
@@ -175,9 +179,9 @@ async function workDetail(task,tab='overview') {
       }
     } else {
       initialDecision(host,task);
-      element(host,'p',states[task.status]||'状态待核对');
+      element(host,'p',task.authorization_rejected?'已拒绝本次授权，任务受阻，未自动重试。':states[task.status]||'状态待核对');
       if(task.summary)element(host,'p',task.summary);
-      for(const step of task.steps)element(host,'p',`${step.title} · ${states[step.status]||'待核对'}`);
+      for(const step of task.steps)element(host,'p',`${step.title} · ${task.status==='blocked'&&step.status==='running'?'受阻':states[step.status]||'待核对'}`);
       for(const asset of task.artifacts)button(host,asset.name||'查看回复',()=>workArtifact(task,asset),'work-output');
       if(['running','completed'].includes(task.status))button(host,'补充要求',()=>requirementEditor(host,task),'secondary');
       if(task.status==='blocked'&&!task.initial_authorization)button(host,'查看待办',()=>show('待我处理'));
@@ -213,6 +217,7 @@ async function workArtifact(task,asset,notice=null) {
     if(typeof content!=='string')throw Error('原始内容不可用');
     readReply(element(host,'div','','message-text'),content);copyText(host,content,'复制正文');
     if(notice)markNotice(notice,'opened');
+    if(notice)button(host,'定位原卡',()=>locateReceipt(task,notice.receipt));
     button(host,'交付与另存为',()=>detail(task),'secondary');
   } catch(e){element(host,'p',e.message||'无法查看该版本。');}
 }
@@ -250,6 +255,7 @@ function noticeList(host,page) {
   if(first)button(host,'本会话全部已读',()=>markNotice(first,'read_through'));
   for(const item of page.items) {
     const row=button(host,'',()=>openNotice(item),'work-option');
+    if(item.desktop_delivery==='sent')element(row,'small','已发送至系统通知');
     element(row,'strong',`${item.read_at?'':'● '}${item.title||'任务状态更新'}`);
     element(row,'small',`${item.session_id===current.id?'当前会话':'其他会话'} · ${states[item.status]||'状态更新'} · ${shortTime(item.created_at)} · ${item.opened_at?'已打开':item.read_at?'已读':'未读'}`);
   }
@@ -257,4 +263,46 @@ function noticeList(host,page) {
     const result=await desktopRequest(`/runtime/work-notices?before=${page.next_before}`);
     e.target.remove();noticeList(host,result);
   });
+}
+async function notificationPreferences(host) {
+  const box=element(host,'section','','detail-card');element(box,'strong','后台工作通知');
+  const choices=element(box,'div','','button-row'),hint=element(box,'small','正在核对…');
+  const path='/runtime/work-notices/preferences';
+  const load=async mode=>{
+    choices.inert=true;
+    try {
+      const data=await desktopRequest(path,mode?{mode}:null,AbortSignal.timeout(10000));
+      for(const choice of choices.children)choice.setAttribute('aria-pressed',String(choice.value===data.mode));
+      hint.textContent=!data.available?'当前运行环境未启用系统通知，仍可在应用内查看。':data.mode==='system'?'窗口隐藏或最小化时提醒，遵守系统免打扰。':'不弹出系统通知，仍可在工作台查看。';
+    } catch {hint.textContent='设置暂未核实，请重试。';}
+    finally {choices.inert=false;}
+  };
+  for(const [key,text] of Object.entries({system:'跟随系统',quiet:'免打扰',off:'关闭'}))button(choices,text,()=>load(key)).value=key;
+  await load();
+}
+async function openDesktopWork(value) {
+  const [id,outcome]=value.split(':').map(Number);
+  if(!Number.isSafeInteger(id)||id<1)return;
+  setArea('daily');
+  if(area!=='daily')return;
+  const epoch=workStore.epoch;
+  try {
+    if(outcome) {
+      let before;
+      do {
+        const page=await desktopRequest('/runtime/work-notices'+(before?`?before=${before}`:''),null,workStore.controller.signal);
+        if(epoch!==workStore.epoch)return;
+        const notice=page.items.find(i=>i.task_id===id&&i.outcome===outcome);
+        if(notice)return openNotice(notice);
+        if(before&&page.next_before>=before)break;
+        before=page.next_before;
+      }while(before);
+      throw Error();
+    }
+    await workStore.initial;
+    if(epoch!==workStore.epoch)return;
+    const task=workStore.tasks.get(id);
+    if(task&&!task.restricted)return workDetail(task);
+    show('待我处理');
+  } catch {if(epoch===workStore.epoch)$('#notice').textContent='原通知不可用，请在工作台核对最新状态。';}
 }

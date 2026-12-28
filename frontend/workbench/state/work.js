@@ -17,7 +17,7 @@ class WorkStore {
     this.key=key; this.space=space; this.owner=id;
     this.tasks.clear(); this.order=[]; this.notices=null; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
-    this.ready=false;
+    this.ready=false;this.highlight=null;
     if(id) {this.initial=this.refresh(); this.readUsage();}
     return true;
   }
@@ -41,7 +41,7 @@ class WorkStore {
     const epoch=this.epoch;
     this.loading=true;
     try {
-      const known=Object.fromEntries(this.order.slice(0,4096).map(id=>[id,this.tasks.get(id).revision]));
+      const known=this.error?{}:Object.fromEntries(this.order.slice(0,4096).map(id=>[id,this.tasks.get(id).revision]));
       const data=await this.request(`/main-conversation/${this.owner}/work-snapshot`,{known},this.controller.signal);
       if(epoch!==this.epoch) return;
       if(data.version!==1 || data.session_id!==this.owner) throw Error('任务归属待核对');
@@ -50,13 +50,20 @@ class WorkStore {
       for(const id of next.keys()) if(!visible.has(id)) next.delete(id);
       if(data.order.some(id=>!next.has(id))) {this.tasks.clear();this.order=[];throw Error('正在重新核对任务');}
       const dirty=!this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
+        data.order.some((id,i)=>this.order[i]!==id) ||
         JSON.stringify(data.notices)!==JSON.stringify(this.notices);
+      if(this.ready) {
+        const watermark=this.notices?.items?.[0]?.id||0;
+        const latest=data.notices?.items?.find(i=>i.session_id===this.owner&&i.status==='completed'&&!i.read_at&&i.accessible);
+        this.highlight=latest&&(latest.id>watermark||latest.id===this.highlight)?latest.id:null;
+      }
+      if(this.error)this.readUsage();
       this.tasks=next; this.order=data.order; this.notices=data.notices;
       this.error=null; this.ready=true;
       if(dirty) this.changed('tasks');
     } catch(error) {
       if(epoch!==this.epoch) return;
-      this.error=error.message||'工作状态暂不可用';
+      this.error=error.name==='AbortError'?'读取工作超时，连接恢复后会自动核对。':'暂时无法读取工作状态，稍后自动重试。';
       this.changed('offline');
     } finally {
       if(epoch===this.epoch) {
