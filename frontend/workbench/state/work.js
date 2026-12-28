@@ -80,7 +80,7 @@ function workDuration(value) {
 }
 function workTokens(usage) {
   const n=usage?.reported_tokens;
-  return n==null ? (usage?.token_status==='pending'?'统计中':'未上报') : `${n.toLocaleString()} Token${usage.tokens==null?'（部分）':''}`;
+  return n==null ? (usage?.token_status==='pending'?'统计中':'未上报') : `${n.toLocaleString('zh-CN')} Token${usage.tokens==null?'（部分）':''}`;
 }
 const phaseNames={queued:'排队',executing:'执行',approval:'等授权',waiting:'等处理',paused:'暂停',dependency:'等前置',idle:'间隔',unknown:'未标记'};
 function workClock(task) {

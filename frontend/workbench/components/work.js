@@ -240,6 +240,14 @@ function observeReplies() {
   replyObserver.disconnect();
   for(const node of thread.querySelectorAll('.work-reply'))if(node.pending)replyObserver.observe(node);
 }
+// Keep the focused receipt in place as earlier replies grow above it.
+function paintReply(node,render) {
+  const anchor=document.activeElement?.closest('.work-card[data-task]');
+  const track=anchor&&thread.contains(anchor)&&(node.compareDocumentPosition(anchor)&Node.DOCUMENT_POSITION_FOLLOWING);
+  const top=track&&anchor.getBoundingClientRect().top;
+  node.replaceChildren();render();
+  if(track)feed.scrollTop+=anchor.getBoundingClientRect().top-top;
+}
 function renderReceiptReplies(card,task) {
   const host=card.parentElement;
   for(const node of host.querySelectorAll('.work-reply'))node.remove();
@@ -248,19 +256,19 @@ function renderReceiptReplies(card,task) {
   for(const asset of receiptReplies(task,card.receipt)) {
     const node=element(host,'div','','work-reply');
     const load=async()=>{
-      node.pending=null;node.replaceChildren();element(node,'small','正在读取回复…');
+      node.pending=null;paintReply(node,()=>element(node,'small','正在读取回复…'));
       const valid=()=>node.isConnected&&epoch===workStore.epoch&&!workStore.error;
       try {
         const {content}=await readActivity(`/${task.id}/${asset.artifact_id||asset.id}`);
         if(!valid())return;
         if(typeof content!=='string'||!content.trim())throw Error();
-        node.replaceChildren();
-        readReply(element(node,'div','','message-text'),content);
-        copyText(element(node,'div','','message-actions'),content,'复制回复');
+        paintReply(node,()=>{
+          readReply(element(node,'div','','message-text'),content);
+          copyText(element(node,'div','','message-actions'),content,'复制回复');
+        });
       } catch {
         if(!valid())return;
-        node.replaceChildren();
-        button(node,'回复暂不可用，点击重试',load);
+        paintReply(node,()=>button(node,'回复暂不可用，点击重试',load));
       }
     };
     node.pending=load;
@@ -285,6 +293,40 @@ function updateTaskCards() {
     }
   }
 }
+const deliveryTypes=new Map([
+  ['md markdown','MD','Markdown 文档'],['txt','TXT','文本文档'],['pdf','PDF','PDF 文档','red'],
+  ['doc docx','DOC','Word 文档'],['xls xlsx','XLS','Excel 工作簿','green'],['csv','CSV','CSV 表格','green'],
+  ['ppt pptx','PPT','演示文稿','red'],['jpg jpeg png gif webp','IMG','图片'],['zip','ZIP','压缩包'],
+  ['py js ts css html json sql sh','</>','代码文件']
+].flatMap(([extensions,...info])=>extensions.split(' ').map(ext=>[ext,info])));
+function deliveryInfo(asset) {
+  const ext=asset.name?.match(/\.([^.]+)$/)?.[1].toLowerCase();
+  const kinds={runtime_response:['TXT','回复快照'],runtime_script_bundle:['ZIP','脚本压缩包'],runtime_edit_snapshot:['DIFF','修改快照']};
+  const [icon,type,color]=kinds[asset.kind]||deliveryTypes.get(ext)||['FILE','文件'];
+  return {icon,type,color,name:asset.name||type,preview:asset.kind==='runtime_response'||
+    (asset.kind==='runtime_file'&&!['PDF','DOC','XLS','PPT','IMG','ZIP'].includes(icon))};
+}
+function receiptDeliveries(card,task,assets) {
+  const list=element(card,'div','','receipt-files');
+  for(const [index,asset] of assets.entries()) {
+    const {icon,type,color,name,preview}=deliveryInfo(asset);
+    const row=button(list,'',()=>preview?workArtifact(task,asset):detail(task),'receipt-file');
+    row.hidden=index>=3;
+    const mark=element(row,'span','','receipt-document');mark.setAttribute('aria-hidden','true');
+    if(color)mark.dataset.color=color;
+    element(mark,'span',icon);
+    const copy=element(row,'span','','receipt-name');element(copy,'strong',name);
+    const version=asset.revision!==task.desired_revision?`旧结果 · 第 ${asset.revision} 版要求`:asset.version>1?`v${asset.version}`:'';
+    element(copy,'span',[type,version].filter(Boolean).join(' · '));
+    element(row,'span',preview?'预览':'交付记录','receipt-link');
+  }
+  if(assets.length>3){
+    const more=button(list,`查看全部 ${assets.length} 项成果`,()=>{
+      for(const row of list.children)row.hidden=false;
+      more.remove();list.children[3].focus();
+    },'receipt-link');
+  }
+}
 function paintTaskCard(card) {
   const message=card.receipt,[ref]=message.blocks;
   const task=workStore.tasks.get(ref.task_id);
@@ -294,7 +336,9 @@ function paintTaskCard(card) {
   if(editing && task&&!task.restricted && task.latest_receipt===message.id) {
     for(const child of [...card.children])if(child!==editing)child.remove();
   } else card.replaceChildren();
-  card.classList.remove('settled');
+  const wasLive=card.dataset.phase==='live';
+  card.classList.remove('settled','previous','just-delivered');
+  delete card.dataset.phase;delete card.dataset.tone;card.removeAttribute('aria-label');
   card.dataset.mark=mark;
   renderReceiptReplies(card,task);
   if(!task||task.restricted){
@@ -308,16 +352,23 @@ function paintTaskCard(card) {
     button(card,`${task.title} · 第 ${ref.revision} 版要求`,()=>workDetail(task,'history'));
     return;
   }
-  card.classList.remove('previous');
-  const title=element(card,'div','','work-heading');
   const activity=workActivity(task);
   const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
-  const label=workStore.error?'连接中断':pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
-  card.dataset.tone=task.initial_authorization||task.status==='blocked'||workStore.error?'warn':pending||task.status==='running'?'active':task.status==='completed'?'ok':'quiet';
   const settled=task.status==='completed'&&!pending&&!task.initial_authorization;
-  card.classList.toggle('settled',settled);
-  element(title,'strong',task.title||ref.title||'工作任务');
-  element(title,'span',label,'work-chip');
+  const label=pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
+  const name=task.title||ref.title||'工作任务';
+  const assets=(task.artifacts||[]).filter(a=>a.kind!=='runtime_response'||a.revision!==ref.revision);
+  const single=settled&&assets.length===1&&assets[0].kind==='runtime_file'&&assets[0].revision===task.desired_revision&&assets[0].name;
+  card.dataset.tone=settled?'ok':({'等你处理':'warn','异常':'error','进行中':'active','排队中':'active'})[activity.group]||'quiet';
+  card.dataset.phase=settled?'done':task.status==='running'?'live':'other';
+  card.classList.toggle('settled',settled);card.classList.toggle('just-delivered',wasLive&&settled);
+  card.setAttribute('aria-label',`${name}，${label}`);
+  const heading=element(card,'div','','work-heading');
+  const badge=element(heading,'span','','receipt-status');
+  const icon=element(badge,'span',settled?'✓':card.dataset.tone==='error'?'!':'','receipt-symbol');
+  icon.setAttribute('aria-hidden','true');element(badge,'span',label);
+  const details=button(heading,'任务详情',()=>workDetail(task),'receipt-details');details.title=name;
+  if(!single)element(card,'strong',name,'receipt-title');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
   if(activity.reason)element(card,'p',activity.reason);
@@ -334,21 +385,17 @@ function paintTaskCard(card) {
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
   if(task.applied_revision&&task.desired_revision>1)element(status,'span',`已采用第 ${task.applied_revision} 版`);
   if(pending)element(status,'span',`第 ${task.desired_revision} 版尚未生效`);
-  const metrics=button(card,'',()=>workDetail(task,'usage'),'work-metrics');
+  if(task.initial_authorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
+  if(assets.length)receiptDeliveries(card,task,assets);
+  const footer=element(card,'div','','receipt-footer');
+  const metrics=button(footer,'',()=>workDetail(task,'usage'),'work-metrics');
   if(task.timing)element(metrics,'span',workClock(task)).dataset.workClock=task.id;
   element(metrics,'span',workTokens(task.usage));
-  if(task.tool_calls)element(metrics,'span',`工具 ${task.tool_calls} 次`);
+  if(task.tool_calls)element(metrics,'span',`${task.tool_calls} 次工具调用`);
   metrics.title='查看耗时与用量明细';
-  for(const asset of task.artifacts||[]) {
-    if(asset.kind==='runtime_response'&&asset.revision===ref.revision)continue;
-    const older=asset.revision!==task.desired_revision;
-    button(card,`${older?'旧结果 · ':''}${asset.name||'查看回复'}　·　第 ${asset.revision} 版要求　↗`,()=>workArtifact(task,asset),'work-output');
-  }
-  const actions=element(card,'div','','button-row');
-  if(task.initial_authorization)button(actions,'核对授权',()=>workDetail(task,'approval'),'primary');
-  if(['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'secondary');
-  if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'));
-  button(actions,'详情',()=>workDetail(task));
+  const actions=element(footer,'div','','button-row');
+  if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'),'receipt-details');
+  if(!task.initial_authorization&&['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
   const draft=editDrafts.get(`${current.id}:${task.id}`);
   if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
