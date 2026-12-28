@@ -145,6 +145,19 @@ def _topic_rows(rows, target, text, shared_topics, *, query=False):
     return exact
 
 
+# 只读查询允许一组编号共用“号任务”后缀。“第 N 项”是展示顺序，不是任务 ID。
+_QUERY_TASK_GROUP = re.compile(
+    r'第\s*[1-9][0-9]{0,18}(?:\s*(?:号\s*)?[、,，和与及]\s*(?:第\s*)?[1-9][0-9]{0,18})*\s*号\s*(?:任务|工作)'
+)
+
+
+def _query_references(text):
+    def expand(match):
+        return ' '.join('#' + value for value in re.findall(r'[0-9]+', match[0]))
+
+    return _QUERY_TASK_GROUP.sub(expand, text)
+
+
 def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=None, aliases=None,
             shared_topics=None, local_owner=None):
     """Only resolve a model-supplied selector against the authorized task snapshot."""
@@ -166,8 +179,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         target = route.target.strip()
         scope = route.scope
         # 编号来自本项原文，不让模型漏填或只返回首项时把查询扩大到整个工作区。
-        numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', text))
-        topics = route.topics if intent in {'inspect', 'summarize'} else None
+        query = intent in {'inspect', 'summarize'}
+        references = _query_references(text) if query else text
+        numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', references))
+        topics = route.topics if query else None
         if numbers and not topics:
             rows = [t for t in rows if str(t['id']) in numbers]
             if intent in {'inspect', 'summarize'}:
@@ -222,9 +237,9 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         if topics:
             # 编号只能来自本项原文；从主题匹配文本中移除编号，避免按数字误查标题。
             selected = {t['id'] for t in rows if str(t['id']) in numbers}
-            named_text = re.sub(r'(?:任务\s*)?[#＃][1-9][0-9]*', ' ', text).casefold()
+            named_text = re.sub(r'(?:任务\s*)?[#＃][1-9][0-9]*', ' ', references).casefold()
             for topic in dict.fromkeys(t.strip().casefold() for t in topics):
-                if re.fullmatch(r'(?:任务\s*)?[#＃][1-9][0-9]*', topic):
+                if topic in numbers or re.fullmatch(r'(?:任务\s*)?[#＃][1-9][0-9]*', topic):
                     continue
                 matches = _topic_rows(rows, topic, text, shared_topics, query=True) if topic in named_text else []
                 if not matches:
