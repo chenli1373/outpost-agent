@@ -306,15 +306,18 @@ function deliveryInfo(asset) {
   return {icon,type,color,name:asset.name||type,preview:asset.kind==='runtime_response'||
     (asset.kind==='runtime_file'&&!['PDF','DOC','XLS','PPT','IMG','ZIP'].includes(icon))};
 }
+function deliveryIcon(row,icon,color) {
+  const mark=element(row,'span','','receipt-document');mark.setAttribute('aria-hidden','true');
+  if(color)mark.dataset.color=color;
+  element(mark,'span',icon);
+}
 function receiptDeliveries(card,task,assets) {
   const list=element(card,'div','','receipt-files');
   for(const [index,asset] of assets.entries()) {
     const {icon,type,color,name,preview}=deliveryInfo(asset);
     const row=button(list,'',()=>preview?workArtifact(task,asset):detail(task),'receipt-file');
     row.hidden=index>=3;
-    const mark=element(row,'span','','receipt-document');mark.setAttribute('aria-hidden','true');
-    if(color)mark.dataset.color=color;
-    element(mark,'span',icon);
+    deliveryIcon(row,icon,color);
     const copy=element(row,'span','','receipt-name');element(copy,'strong',name);
     const version=asset.revision!==task.desired_revision?`旧结果 · 第 ${asset.revision} 版要求`:asset.version>1?`v${asset.version}`:'';
     element(copy,'span',[type,version].filter(Boolean).join(' · '));
