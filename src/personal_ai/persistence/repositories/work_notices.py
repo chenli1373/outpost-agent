@@ -2,7 +2,19 @@
 from ..database import StateConflict
 
 
+def delivery_mode(db):
+    row = db.execute('SELECT mode FROM work_notification_preferences WHERE id=1').fetchone()
+    return row[0] if row else 'system'
+
+
+def set_delivery_mode(db, mode):
+    db.execute("""INSERT INTO work_notification_preferences(id,mode) VALUES(1,?)
+        ON CONFLICT(id) DO UPDATE SET mode=excluded.mode""", (mode,))
+
+
 def install(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS work_notification_preferences (
+        id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL CHECK(mode IN ('system','quiet','off')))""")
     db.execute('''CREATE TABLE IF NOT EXISTS work_notice_state (
         message INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
         receipt INTEGER NOT NULL REFERENCES main_conversation_messages(id) ON DELETE CASCADE,

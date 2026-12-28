@@ -399,8 +399,13 @@ class WorkConfirmation:
 
     def offer(self, plan, message_id, *, db=None):
         rows = {str(row['id']): row.get('control_revision', row['updated_at']) for row in plan['candidates']}
+        candidates = {'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']}
+        if self.owner == 'local' and plan['intent'] in {'inspect', 'summarize'}:
+            # 查询只固定原始顺序和结果版本，不保存正文，也不作为任何操作凭据。
+            candidates['views'] = [dict(task_id=r['id'], revision=r.get('result_revision'), status=r['status'])
+                                   for r in plan['candidates']]
         self.ledger.record_pending(context_id=f'{self.key}:{message_id}', owner=self.owner, conversation_id=self.session_id,
-            kind='approval', candidates={'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']},
+            kind='approval', candidates=candidates,
             prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id), db=db)
 
     def refine_workspace(self, origin, text, route, rows, visible):

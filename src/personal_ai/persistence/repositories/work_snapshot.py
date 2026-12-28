@@ -80,6 +80,12 @@ def _card(db, row):
         WHERE task_id=? AND attempt_id=? AND status!='superseded' ORDER BY step_order,id''',
         (task, row['attempt_id'])).fetchall()
     item['steps'] = [dict(step) for step in steps]
+    if row['status'] == 'blocked':
+        item['authorization_rejected'] = bool(db.execute('''SELECT 1 FROM runtime_events e
+            JOIN runtime_sessions s ON s.id=e.session_id AND s.task_id=e.task_id
+            WHERE e.task_id=? AND s.attempt_id=? AND e.type='initial_authorization_rejected'
+            AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=e.task_id AND type='user_message')
+            LIMIT 1''', (task,row['attempt_id'])).fetchone())
     tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
         AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
     item['tool_calls'] = tools['calls']

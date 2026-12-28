@@ -1,6 +1,7 @@
 """Run with Ubuntu's system Python to access the desktop session through GIO."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -91,18 +92,54 @@ def show_corner_card(title, body, open_item, timeout):
     return True
 
 
+def desktop_target(state):
+    """Use the registered GTK action of this installation, never a URL from disk."""
+    from gi.repository import Gio, GLib
+    try:
+        identity = (Path(state) / 'desktop-url').read_text().strip()
+        if not re.fullmatch(r'org[.]outpost[.][a-zA-Z0-9_.]+', identity) or not Gio.Application.id_is_valid(identity):
+            return None
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        path = '/' + identity.replace('.', '/')
+
+        def call(method, args):
+            return bus.call_sync(identity, path, 'org.gtk.Actions', method, args, None,
+                                 Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+
+        signature = call('Describe', GLib.Variant('(s)', ('task',))).unpack()[0]
+        if signature[1] != 's':
+            return None
+
+        def activate(value):
+            call('Activate', GLib.Variant('(sava{sv})', ('task', [GLib.Variant('s', value)], {})))
+
+        return bool(signature[2] and signature[2][0]), activate
+    except (OSError, ValueError, GLib.Error):
+        return None
+
+
 def main():
     from gi.repository import Gio, GLib
 
-    title, number, python, state, port, command = sys.argv[1:]
+    title, number, python, state, port, command, *args = sys.argv[1:]
+    target = desktop_target(state) if command in ('runtime-show','runtime-chat') else None
+    if target and target[0]:
+        raise SystemExit(3)
+    settings = Gio.SettingsSchemaSource.get_default().lookup('org.gnome.desktop.notifications', True)
+    if settings and not Gio.Settings.new_full(settings, None, None).get_boolean('show-banners'):
+        raise SystemExit(3)
     item = '建议' if command == 'discovery-show' else '会话' if command == 'main-conversation' else '任务'
     if command == 'schedule-notice':
         item = '计划'
     terminal = None if command == 'schedule-notice' else shutil.which('gnome-terminal')
     proactive = command == 'proactive-chat-open'
-    detail = '' if proactive else f'{item} #{number}'
+    detail = '打开 Outpost 查看进展' if target else '' if proactive else f'{item} #{number}'
 
     def open_item():
+        if target:
+            outcome = args[0] if args else '0'
+            target[1](f'{number}:{outcome}' if outcome != '0' else number)
+            return
         arguments = ['runtime-chat', '--workspace-chat', '--resume', f'proactive-chat:{number}'] if proactive else [command, number]
         subprocess.Popen([
             terminal, '--', 'bash', '-c', '"$@"\nread -r -p "按回车关闭"', 'personal-ai',
@@ -110,7 +147,7 @@ def main():
             python, '-m', 'personal_ai', '--state', state, '--port', port, *arguments,
         ])
 
-    if os.getenv('XDG_SESSION_TYPE') == 'x11' and os.getenv('DISPLAY'):
+    if not target and os.getenv('XDG_SESSION_TYPE') == 'x11' and os.getenv('DISPLAY'):
         try:
             if show_corner_card(title, detail, open_item if terminal else None,
                                 6 if title == '任务已完成' else 10):
@@ -125,7 +162,7 @@ def main():
     )
     loop = GLib.MainLoop()
     capabilities = proxy.call_sync('GetCapabilities', None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
-    actions = ['default', f'查看{item}'] if terminal and 'actions' in capabilities else []
+    actions = ['default', f'查看{item}'] if (target or terminal) and 'actions' in capabilities else []
     withdraw = False
 
     def close_from_worker():
@@ -145,7 +182,7 @@ def main():
     proxy.connect('g-signal', on_signal)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, close_from_worker)
     notification_id = proxy.call_sync(
-        'Notify', GLib.Variant('(susssasa{sv}i)', ('Personal AI', 0, '', title, detail, actions, {}, 120000)),
+        'Notify', GLib.Variant('(susssasa{sv}i)', ('Outpost', 0, '', title, detail, actions, {}, 8000 if target else 120000)),
         Gio.DBusCallFlags.NONE, 3000, None,
     ).unpack()[0]
     GLib.timeout_add_seconds(120, close_from_worker)

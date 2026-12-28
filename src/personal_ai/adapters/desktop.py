@@ -42,7 +42,7 @@ class DesktopNotifications:
         if not self.available or status not in _TITLES:
             return
         command = 'runtime-chat' if status in {'awaiting_user', 'write_approval', 'initial_authorization'} else 'runtime-show'
-        return self._queue(self._send(event['task_id'], _TITLES[status], command))
+        return self._queue(self._send(event['task_id'], _TITLES[status], command, outcome=event.get('outcome')))
 
     def scheduled(self, plan_id, title, on_result):
         if not self.available:
@@ -86,11 +86,11 @@ class DesktopNotifications:
         if not job.cancelled() and (error := job.exception()) is not None:
             logger.warning('桌面通知后台任务失败 (%s)', type(error).__name__)
 
-    async def _send(self, number, title, command):
+    async def _send(self, number, title, command, *, outcome=None):
         process = None
         startup = asyncio.create_task(asyncio.create_subprocess_exec(
             '/usr/bin/python3', str(Path(__file__).with_name('desktop_worker.py')), title, str(number),
-            sys.executable, str(self.state), str(self.port), command,
+            sys.executable, str(self.state), str(self.port), command, str(outcome or 0),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         ))
         try:
@@ -100,7 +100,10 @@ class DesktopNotifications:
                 # 先取得已在启动的进程句柄，再由 finally 终止并回收。
                 process = await startup
                 raise
-            if await process.wait():
+            code = await process.wait()
+            if code == 3:
+                return None  # 前台或系统免打扰，不能记为已送达。
+            if code:
                 logger.warning('%s #%s 的桌面通知发送失败', command, number)
                 return False
             return True

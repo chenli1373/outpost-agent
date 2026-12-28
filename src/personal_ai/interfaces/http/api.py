@@ -255,6 +255,10 @@ class WorkSnapshotRequest(BaseModel, extra='forbid'):
                 Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(default_factory=dict, max_length=4096)
 
 
+class WorkNotificationPreference(BaseModel, extra='forbid'):
+    mode: Literal['system', 'quiet', 'off']
+
+
 class NoticeRead(BaseModel, extra='forbid'):
     session_id: int = Field(strict=True, gt=0, lt=2**63)
     through: int = Field(strict=True, gt=0, lt=2**63)
@@ -1072,6 +1076,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     )
     allowed_trace_entries = frozenset({'desktop', 'cli', 'wechat', 'wechat_text', 'scheduler', 'connector'})
 
+    def work_banners_enabled():
+        if not desktop_notifications or not desktop_notifications.available:
+            return False
+        with store.session() as db:
+            return work_notices.delivery_mode(db) == 'system'
+
     def ingress_entry(value):
         value = (value or 'desktop').strip().lower()
         return value if value in allowed_trace_entries else 'desktop'
@@ -1821,7 +1831,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 job, extraction_job = extraction_job, None
                 if not job.cancelled() and (error := job.exception()) is not None:
                     logger.error('Background extraction or classification stopped unexpectedly: %s', type(error).__name__)
-            if desktop_notifications is not None and desktop_notifications.available and isinstance(runtime_service, RuntimeService):
+            if isinstance(runtime_service, RuntimeService) and work_banners_enabled():
                 for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
                     desktop_notifications.finished(reminder)
                 if not any(expires > monotonic() for expires in foreground_chat_clients.values()):
@@ -2186,7 +2196,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 def remind_runtime_outcome(event):
                     snapshot = deliver_work_receipt(event)
-                    if not desktop_notifications or not desktop_notifications.available:
+                    if not work_banners_enabled():
                         return
                     task = runtime_store.task(event['task_id'])
                     pending = {'awaiting_user': runtime_store.background_confirmations,
@@ -2211,7 +2221,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 idempotency_key=f'desktop:{task["id"]}:{outcome_id}',
                                 status='sending')
                         try:
-                            job = desktop_notifications.finished(event)
+                            job = desktop_notifications.finished(dict(event, outcome=outcome_id))
                         except Exception as error:
                             if delivery:
                                 runtime_store.finish_delivery(delivery['id'], 'unknown',
@@ -2224,7 +2234,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                     if result.cancelled():
                                         status = 'unknown'
                                     else:
-                                        status = 'sent' if not result.exception() and result.result() else 'failed'
+                                        delivered_ok = False if result.exception() else result.result()
+                                        status = 'not_delivered' if delivered_ok is None else 'sent' if delivered_ok else 'failed'
                                     try:
                                         runtime_store.finish_delivery(delivery['id'], status)
                                     except (KeyError, StateConflict):
@@ -2815,6 +2826,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 db.execute('BEGIN')
                 proactive.require_main_session(session_id, db=db)
                 return work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime)
+
+        @app.get('/runtime/work-notices/preferences')
+        def notification_preferences():
+            with store.session() as db:
+                return dict(mode=work_notices.delivery_mode(db),
+                            available=bool(desktop_notifications and desktop_notifications.available))
+
+        @app.post('/runtime/work-notices/preferences')
+        def update_notification_preferences(request: WorkNotificationPreference):
+            with store.session() as db:
+                work_notices.set_delivery_mode(db, request.mode)
+            return notification_preferences()
 
         @app.get('/runtime/work-notices')
         def work_notice_page(before: int | None = Query(None, gt=0, lt=2**63), limit: int = Query(40, ge=1, le=100)):

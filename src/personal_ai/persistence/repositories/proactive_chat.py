@@ -15,7 +15,7 @@ from .. import chat_schema
 from . import work_dreams, work_items, work_outputs, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
-from .work_presentation import attach_choices, attach_receipts
+from .work_presentation import attach_choices, attach_lookups, attach_receipts
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -1661,4 +1661,5 @@ class ProactiveChatRecords(WorkContext):
             if structured and display and not proactive_session:
                 attach_receipts(db, rows)
                 attach_choices(db, rows)
+                attach_lookups(db, rows)
             return rows

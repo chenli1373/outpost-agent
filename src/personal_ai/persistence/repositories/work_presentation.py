@@ -164,3 +164,30 @@ def attach_choices(db, messages):
                            blocks=[dict(type='task_choice', receipt=row['id'], expires_at=row['expires_at'], items=[])])
         message['blocks'][0]['items'].append(dict(task_id=row['task_id'], title=row['title'],
             project=Path(row['directory']).name, status=row['status'], updated_at=row['updated_at']))
+
+
+def attach_lookups(db, messages):
+    """只为本地查询回执展示当时的结果。操作预览、旧文本与已变更材料不推测关联。"""
+    pending = {m['id']: m for m in messages if m['source'] == 'reply' and 'blocks' not in m}
+    if not pending or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
+        return
+    rows = db.execute("""SELECT m.id,m.session_id,item.value
+        FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
+        JOIN conversation_pending_context c ON c.context_id='work:local:'||m.session_id||':'||m.id
+          AND c.owner='local' AND c.conversation_id=m.session_id AND c.expected_revision=cast(m.id AS TEXT)
+        JOIN json_each(c.candidates,'$.items.views') item
+        JOIN runtime_tasks t ON t.id=json_extract(item.value,'$.task_id')
+        WHERE m.role='assistant' AND c.kind='approval' AND json_valid(c.candidates)
+          AND json_extract(c.candidates,'$.items.action') IN ('inspect','summarize')
+          AND t.session_deleted_at IS NULL AND NOT t.session_archived
+          AND EXISTS (SELECT 1 FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
+                      WHERE r.session_id=m.session_id AND l.task=t.id AND r.id<m.id)
+          AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset'
+                          AND julianday(e.created_at)>=julianday(m.created_at))
+        ORDER BY m.id,item.key""", (json.dumps(list(pending)),))
+    for row in rows:
+        message = pending[row['id']]
+        if 'blocks' not in message:
+            message.update(blocks_version=1, space='main', session_id=row['session_id'],
+                           blocks=[dict(type='task_lookup', items=[])])
+        message['blocks'][0]['items'].append(json.loads(row['value']))

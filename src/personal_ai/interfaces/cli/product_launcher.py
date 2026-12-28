@@ -94,8 +94,6 @@ def main(root, argv=()):
             port = listener.getsockname()[1]
             options = ['--state', str(state), '--port', str(port)]
             service_flags = ['--persona-file', str(root / 'persona.json')]
-            if args.desktop:
-                service_flags.extend(('--desktop-ui-url-file', str(state / 'desktop-url')))
             model_config = root / 'models.json'
             if model_config.exists() or model_config.is_symlink():
                 service_flags.extend(('--model-config', str(model_config)))
