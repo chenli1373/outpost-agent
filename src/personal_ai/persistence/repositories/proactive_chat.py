@@ -206,6 +206,7 @@ class ProactiveChatRecords(WorkContext):
                 position INTEGER NOT NULL, proposal TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'proposed', UNIQUE(request_id,position)
             )""")
+            db.execute('CREATE INDEX IF NOT EXISTS work_dispatch_by_origin ON work_dispatch_operations(origin)')
             # 每个总会话为一次真正受理的新派发分配稳定序号。它独立于 task_id、消息 id 和批次 position，
             # 续办/重做沿用原任务序号，重启或剩余任务变化都不会重新编号。
             db.execute("""CREATE TABLE IF NOT EXISTS work_dispatch_sequences (
@@ -1467,6 +1468,15 @@ class ProactiveChatRecords(WorkContext):
                 db.execute("""UPDATE main_conversation_messages SET content=? WHERE id=? AND session_id=?
                            AND source='reply' AND role='assistant'""",
                            (f'回执 #{receipt} 已处理。{message}', receipt, confirmation['session_id']))
+
+    def standing_work_context(self, origin, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as conn:
+            if db is None:
+                conn.execute('BEGIN')
+            row = conn.execute("""SELECT session_id,content FROM main_conversation_messages
+                WHERE id=? AND role='user' AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""",
+                (origin,)).fetchone()
+            return work_identity.standing_context(conn, row[0], origin, row[1]) if row else []
 
     def named_work_context(self, origin, task, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as conn:

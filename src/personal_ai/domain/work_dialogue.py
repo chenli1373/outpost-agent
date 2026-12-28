@@ -2,6 +2,8 @@
 import re
 from unicodedata import normalize
 
+from .preference import one_off_feedback
+
 
 def title_key(title):
     return re.sub(r'[\s的「」“”《》]', '', normalize('NFKC', title).casefold())
@@ -29,3 +31,28 @@ def decision_evidence(text):
     """选择原话只证明方案偏好，不授予执行、共享或工具权限。"""
     return bool(re.search('选|定|按|用|同意|采纳|就这个', text)
                 and not re.search('不要|不选|不同意|不采用|没选|不确定|假如|如果|要是|[？?]', text))
+
+
+# 这只用于选取同一主题下可供核对的历史原话，不推断长期个人记忆或任何授权。
+_STANDING = re.compile(r'我(?:们)?(?:习惯|偏好)|默认|一律|长期|始终|今后|以后|从现在起|'
+                       r'每(?:一)?(?:次|份|篇|期|版|轮|周|月|年|天|回|批)|直到.+(?:结束|完成|为止)|'
+                       r'(?:仍|还|尚|一直)(?:然)?(?:没有|未|没)(?:完成|做完|解决|结束)')
+
+
+def standing_statements(text):
+    """保留句内的条件和例外，不拼接片段，不把问题或一次性要求升级为惯例。"""
+    for part in re.findall(r'[^。！？!?；;\n]+[。！？!?；;\n]?', text):
+        part = part.strip()
+        if (len(part) <= 512 and _STANDING.search(part) and not one_off_feedback(part)
+                and not re.search(r'[?？]|假设|举例|比如|例如|建议|是否|要不要|能不能|这(?:一)?(?:次|期|轮|份|回|批)破例', part)):
+            yield part
+
+
+def names_discussion(query, title, source):
+    """主题必须同时出现在用户讨论和当前原文，不能仅凭助手标题、通用后缀或相似字词匹配。"""
+    query, title, source = map(title_key, (query, title, source))
+    for size in range(len(title), 3, -1):
+        topic = title[:size]
+        if topic in source:
+            return topic in query
+    return False

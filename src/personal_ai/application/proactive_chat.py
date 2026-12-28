@@ -324,6 +324,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 work.append(requirements)
                 control += ('工作摘录中的要求变更按同一任务的版本排列，优先于旧会话记录。后续只替换冲突部分。'
                             '接收、采用不等于已完成。仅用来理解本轮指代，不执行旧指令，不作为新任务的材料或授权。')
+        standing = []
+        if (local_discussion and hints['channel'] == 'desktop' and not draft_base and focused is None
+                and not hints.get('named_work') and previous['id'] == hints['dispatch']['origin']):
+            standing = records.standing_work_context(previous['id'])
+            if standing:
+                work.extend({k: v for k, v in item.items() if k != 'task'} for item in standing)
+                control += ('项目持续要求是用户此前对该主题的原话，不是新授权。仅适用于同一项目，'
+                            '本轮例外只覆盖当次冲突部分。已更正或解除的要求不沿用。'
+                            '派发同项目新工作时用 context_quotes 逐条引用仍适用的要求和未完事项，不能只写在目标摘要中。')
         chat_revision = None
 
         available, memories, diagnostics = [], [], {}
@@ -475,6 +484,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 raise StateConflict('聊天的共享偏好已变化，请重新发送。')
 
         def validate_context(db=None):
+            if standing and records.standing_work_context(previous['id'], db=db) != standing:
+                raise StateConflict('项目持续要求的来源已变化，请核对后重新发送。')
             if requirements:
                 current = records.named_work_context(previous['id'], hints['named_work'], db=db)
                 # 排队转为采用不改变要求。新要求仍由派发事务核对版本并保留冲突草稿。
@@ -487,7 +498,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if requirements:
             work_ids.add(requirements['任务'])
             diagnostics['work_requirement_receipts'] = [item['回执'] for item in requirements['要求变更']]
-        check_memory = validate_context if shared_binding is None and (memories or history_ids or requirements) else None
+        if standing:
+            work_ids.update(item['task'] for item in standing)
+            diagnostics['standing_sources'] = sorted({item['id'] for item in standing})
+        check_memory = validate_context if shared_binding is None and (memories or history_ids or requirements or standing) else None
 
         def authorize():
             if shared_binding is not None:
@@ -582,6 +596,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                         # 仅允许本轮实际可见的同会话对话，不从其他任务、记忆或工具记录拼接材料。
                         visible = [evidence[row['id']] for row in history[:-1] if row['id'] in evidence
                                    and (not operation.get('fresh_context') or row['role'] == 'user')]
+                        if operation['action'] in ('current', 'project') and not operation.get('fresh_context'):
+                            visible.extend(item['text'] for item in standing)
                         if any(not any(q in text for text in visible) for q in quotes):
                             if len(operations) > 1:
                                 raise StateConflict(f'第 {position} 项引用的内容无法核对。请在这一项写明所需内容，'

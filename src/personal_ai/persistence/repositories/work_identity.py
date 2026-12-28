@@ -1,7 +1,7 @@
 """本机总会话的工作身份。焦点与历史快照仍按会话管理，不从标题推断同一工作。"""
 import json
 
-from ...domain.work_dialogue import decision_evidence
+from ...domain.work_dialogue import decision_evidence, names_discussion, standing_statements
 from ...personalization.privacy import contains_credential
 from . import work_dreams, work_items
 
@@ -232,6 +232,38 @@ def linked_receipts(db, owner, task):
           AND NOT EXISTS (SELECT 1 FROM main_work_changes x WHERE x.owner=s.id AND x.message IN (o.origin,o.receipt))''',
         (link['number'], link['origin'], task)).fetchall()
     return [row['receipt'] for row in rows] if any(row['session_id'] == owner for row in rows) else []
+
+
+def standing_context(db, owner, origin, query):
+    """交付结束不等于项目约束结束。只回查本会话明确点名的原始讨论，不引入旧委托和成果。"""
+    if not query or work_items.focus(db, owner) or work_dreams.excluded(db, owner):
+        return []
+    candidates = db.execute("""SELECT i.number,i.title,m.id,m.content FROM main_work_items i
+        JOIN work_identities k ON k.origin=i.owner AND k.number=i.number AND k.automatic=1
+        JOIN main_work_members w ON w.number=i.number
+        JOIN main_conversation_messages m ON m.session_id=i.owner AND m.id=w.message
+        WHERE i.owner=? AND i.origin=i.owner AND i.state='进行中' AND m.id<? AND m.source='user'
+          AND m.role='user' AND NOT EXISTS (SELECT 1 FROM main_work_changes c WHERE c.owner=i.owner AND c.message=m.id)
+          AND NOT EXISTS (SELECT 1 FROM work_dispatch_operations o WHERE o.origin=m.id)
+          AND NOT EXISTS (SELECT 1 FROM main_work_segments s WHERE s.message=m.id)
+        ORDER BY m.id DESC""", (owner, origin))
+    matches = {}
+    for row in candidates:
+        if (not contains_credential(row['content']) and names_discussion(query, row['title'], row['content'])
+                and (parts := list(standing_statements(row['content'])))):
+            matches.setdefault(row['number'], []).append((row['id'], parts))
+    if len(matches) != 1:
+        return []
+    number, entries = next(iter(matches.items()))
+    tasks = work_items.execution_states(db, owner).get(number, {})
+    if not tasks or work_items.execution_state(tasks) != '已完成':
+        return []
+    task = max(tasks)
+    if not linked_receipts(db, owner, task):
+        return []
+    items = [dict(kind='项目持续要求', id=message, task=task, text=part)
+             for message, parts in reversed(entries) for part in parts]
+    return items if len(items) <= 8 and sum(len(item['text']) for item in items) <= 1600 else []
 
 
 def requirement_context(db, owner, task):
