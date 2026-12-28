@@ -144,6 +144,8 @@ def work_preview_text(plan, channel, *, receipt=None):
             lines.append(f"{prefix}#{row['id']} · {title} · {state}")
         if channel == 'desktop' and plan['intent'] == 'inspect' and row.get('result_files'):
             lines.append('本版文件：' + '、'.join(row['result_files']))
+        if channel == 'desktop' and plan['intent'] == 'inspect' and row.get('result_evidence'):
+            lines.append(row['result_evidence'])
         if (channel != 'wechat' and plan['intent'] in {'inspect', 'summarize'} and str(row['id']) in requested
                 and row['status'] == 'completed'):
             if reason := row.get('excerpt_restriction'):

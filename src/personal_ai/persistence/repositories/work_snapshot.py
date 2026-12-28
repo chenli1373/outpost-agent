@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import work_notices
+from . import deliveries, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
 from .work_presentation import WORK_TITLE_SQL
@@ -66,6 +66,30 @@ def revision_artifacts(db, task, revision):
             item['name'] = Path(path).name
         results.setdefault(path or row['id'], item)
     return list(results.values())
+
+
+def result_evidence(db, task, artifacts):
+    """仅在已核实的当前要求版本内区分归档和正式验收。"""
+    if not artifacts:
+        return ''
+    notes = []
+    files = [a['id'] for a in artifacts if a.get('name')]
+    if files:
+        states = deliveries.archive_states(db, [task])
+        saved = sum(states.get((task, key), (None,))[0] in ('saved', 'separate') for key in files)
+        notes.append('文件已归档' if saved == len(files) else f'已核实归档 {saved}/{len(files)} 份文件')
+    accepted = {row[0] for row in db.execute("""SELECT a.id FROM runtime_events e JOIN runtime_artifacts a
+        ON a.id=json_extract(e.detail,'$.artifact_id') AND a.task_id=e.task_id AND a.session_id=e.session_id
+        WHERE e.task_id=? AND e.type='artifact_accepted'""", (task,))}
+    # 同一要求可能重跑过，旧回复通过不代表新回复已验收。
+    response = next((a['id'] for a in artifacts if a['kind']=='runtime_response'), None)
+    if response in accepted:
+        notes.append('本版回复有正式验收记录')
+    if count := len(accepted.intersection(files)):
+        notes.append(f'{count} 份文件有正式验收记录')
+    if response not in accepted and not accepted.intersection(files):
+        notes.append('未查到本版正式验收记录')
+    return ' · '.join(notes)
 
 
 def _card(db, row):

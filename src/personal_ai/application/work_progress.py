@@ -12,7 +12,7 @@ from .work_rules import project_directory
 from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
 from ..persistence.repositories.work_identity import linked_receipts
-from ..persistence.repositories.work_snapshot import revision_artifacts
+from ..persistence.repositories.work_snapshot import revision_artifacts, result_evidence
 
 
 def work_failure_message(reason):
@@ -137,6 +137,21 @@ def _abbreviated_topic(term, title):
     return False
 
 
+_ORDINAL = re.compile(r'第[一二三四五六七八九十百零〇0-9]+[期版卷章节轮批次集册季篇]')
+
+
+def _ordinal_alias(term):
+    # 只读查询允许完整序号前置或后置，不丢弃序号，也不任意交换词序。
+    matches = list(_ORDINAL.finditer(term))
+    if len(matches) != 1:
+        return None
+    marker = matches[0]
+    before, after = term[:marker.start()], term[marker.end():]
+    if (before and after) or len(before or after) < 2:
+        return None
+    return after + marker.group() + before
+
+
 def _topic_rows(rows, target, text, shared_topics, *, query=False):
     term = target.casefold()
     # 模型概括不参与控制目标选择，查询时保留同名候选。
@@ -148,6 +163,10 @@ def _topic_rows(rows, target, text, shared_topics, *, query=False):
     if not exact and shared_topics and len(target) >= 2 and term in text.casefold():
         exact = [t for t in rows if any(term in part.casefold() for part in shared_topics.get(t['id'], ()))]
     if not exact and query and len(term) >= 4 and term in text.casefold():
+        if alias := _ordinal_alias(term):
+            moved = [row for row in rows if any(alias in (row.get(k) or '').partition('\n')[0].casefold() for k in fields)]
+            if moved:
+                return moved
         return [t for t in rows if _abbreviated_topic(term, t['title'])]
     return exact
 
@@ -357,6 +376,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                     if (local_owner is not None and intent == 'inspect' and row.get('result_revision')
                             and linked_receipts(db, local_owner, row['id'])):
                         artifacts = revision_artifacts(db, row['id'], row['result_revision'])
+                        row['result_evidence'] = result_evidence(db, row['id'], artifacts)
                         row['result_files'] = [' '.join(item['name'].splitlines()) for item in artifacts
                                                if item.get('name')][:5]
                     # 只展示当前 Worker 登记的最后一份回复，不把中断片段或旧稿当成最新成果。
