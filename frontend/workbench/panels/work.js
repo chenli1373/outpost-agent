@@ -60,15 +60,14 @@ function refreshWorkPanel() {
     }
   }
   if(!host)return;
-  if(store.error||!store.ready||workTab==='通知') {
+  if(store.error||!store.ready) {
     host.replaceChildren();host.board=null;
     if(store.error)stateCard(host,'工作状态待核对',store.error,'重试',()=>store.refresh(),'error');
     else if(!store.ready)element(host,'p','正在读取工作…');
-    else noticeList(host,store.notices);
     return;
   }
-  if(!host.board){host.replaceChildren();host.board=createWorkBoard(host,workTab);}
-  host.board(tasks);
+  if(!host.board){host.replaceChildren();host.board=workTab==='通知'?createNoticeBoard(host):createWorkBoard(host,workTab);}
+  host.board(workTab==='通知'?store.notices:tasks);
 }
 function createWorkBoard(host,tab) {
   const results=tab==='成果';
@@ -344,20 +343,76 @@ async function openNotice(item) {
     else {markNotice(item);workDetail(task,'history');}
   } catch {if(epoch===workStore.epoch)$('#notice').textContent='暂时无法打开原通知，请重试。';}
 }
-function noticeList(host,page) {
-  if(!page?.items.length){element(host,'p','还没有新通知');return;}
-  const first=page.items.find(n=>n.session_id===current.id);
-  if(first)button(host,'本会话全部已读',()=>markNotice(first,'read_through'));
-  for(const item of page.items) {
-    const row=button(host,'',()=>openNotice(item),'work-option');
-    if(item.desktop_delivery==='sent')element(row,'small','已发送至系统通知');
-    element(row,'strong',`${item.read_at?'':'● '}${item.title||'任务状态更新'}`);
-    element(row,'small',`${item.session_id===current.id?'当前会话':'其他会话'} · ${states[item.status]||'状态更新'} · ${shortTime(item.created_at)} · ${item.opened_at?'已打开':item.read_at?'已读':'未读'}`);
+function createNoticeBoard(host) {
+  const view=current.workView??={};
+  const state=view['通知']??={filter:'全部',scroll:0,cursors:[]};
+  const controls=element(host,'div','','board-tools');
+  const caption=element(controls,'div','','board-caption');
+  const chips=element(controls,'div','','board-filters');
+  const list=element(host,'div','','board-content');
+  let page,request=0;
+  function draw() {
+    const focused=list.querySelector(':focus')?.dataset.notice;
+    list.replaceChildren();
+    for(const chip of chips.children)chip.setAttribute('aria-pressed',String(chip.value===state.filter));
+    if(state.cursors.length)button(list,'‹ 较新通知',()=>navigate(null),'result-link');
+    const groups=noticeGroups(page.items,state.filter);
+    if(!groups.size)element(list,'p',page.next_before||state.cursors.length?'本页没有符合条件的通知':
+      ({全部:'还没有通知',未读:'通知都已读完',需关注:'暂无需要关注的通知'})[state.filter]);
+    for(const [day,rows] of groups) {
+      const section=boardSection(list,day,rows.length,'active');
+      for(const row of rows)noticeEntry(section,row);
+    }
+    if(page.next_before)button(list,'更早的通知 ›',()=>navigate(page.next_before),'quiet-button board-more');
+    if(focused)list.querySelector(`[data-notice="${focused}"]`)?.focus({preventScroll:true});
+    host.scrollTop=state.scroll;
   }
-  if(page.next_before)button(host,'更早的通知',async e=>{
-    const result=await desktopRequest(`/runtime/work-notices?before=${page.next_before}`);
-    e.target.remove();noticeList(host,result);
-  });
+  async function load(cursors) {
+    const seq=++request,epoch=workStore.epoch;
+    const valid=()=>host.isConnected&&host.board&&request===seq&&epoch===workStore.epoch;
+    page=null;list.replaceChildren();element(list,'p','正在读取通知…');
+    try {
+      const before=cursors.at(-1);
+      const data=before?await workStore.request(`/runtime/work-notices?before=${before}`,null,workStore.controller.signal):workStore.notices;
+      if(!valid())return;
+      state.cursors=cursors;page=data;draw();
+    } catch {
+      if(!valid())return;
+      list.replaceChildren();stateCard(list,'通知暂不可用','请稍后重试','重试',()=>load(cursors),'error');
+      button(list,'返回最新通知',()=>load([]));
+    }
+  }
+  function navigate(before) {
+    state.scroll=0;
+    load(before?[...state.cursors,before]:state.cursors.slice(0,-1));
+  }
+  for(const key of ['全部','未读','需关注']) {
+    const chip=button(chips,key,()=>{state.filter=key;state.scroll=0;load([]);},'board-filter');chip.value=key;
+  }
+  host.onscroll=()=>{if(page&&host.isConnected&&host.board)state.scroll=host.scrollTop;};
+  return latest=>{
+    caption.replaceChildren();
+    element(caption,'strong',latest.unread?`全部会话 · ${latest.unread} 条未读`:'全部会话 · 已读完');
+    const first=latest.items.find(n=>n.session_id===current.id);
+    if(first&&latest.by_session[current.id])button(caption,'本会话全部标已读',()=>markNotice(first,'read_through'),'result-link');
+    load(state.cursors);
+  };
+}
+function noticeEntry(host,{item,time,tone}) {
+  const row=element(host,'div','','notice-entry');
+  const open=button(row,'',()=>openNotice(item),'notice-open');open.dataset.notice=item.id;
+  const title=item.accessible?item.title||'任务状态更新':'原工作不可访问';
+  element(open,'strong',title).title=title;
+  element(open,'time',time);
+  const meta=element(open,'span','','notice-meta');
+  element(meta,'span',states[item.status]||'状态更新','result-kind').dataset.tone=tone;
+  if(item.session_id!==current.id)element(meta,'span','其他会话');
+  if(item.opened_at)element(meta,'span','已打开成果');
+  if(item.desktop_delivery==='sent')element(meta,'span','已发系统通知');
+  if(!item.read_at) {
+    row.classList.add('unread');open.setAttribute('aria-label',`未读，${open.textContent}`);
+    button(row,'标为已读',()=>markNotice(item),'result-link');
+  }
 }
 async function notificationPreferences(host) {
   const box=element(host,'section','','detail-card');element(box,'strong','后台工作通知');
