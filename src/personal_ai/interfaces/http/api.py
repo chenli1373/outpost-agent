@@ -698,6 +698,7 @@ class RequirementEdit(BaseModel):
 
 
 class MainConversationPrompt(RuntimePrompt):
+    skill_version: str | None = Field(default=None, max_length=256, pattern=r'\S')
     history_limit: int | None = Field(default=None, ge=1, le=100, strict=True)
     model_config = {'extra': 'forbid'}
     draft_base: int | None = Field(default=None, gt=0, le=2**63-1, strict=True)
@@ -4110,7 +4111,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
         async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
-                                    wechat_generation=None, choice=None, selected=None, edit=None):
+                                    wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -4294,6 +4295,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         'source_session_id': handle.source_session_id}
 
             directory = str(root)
+            if skill_version:
+                # Only a client selection can supply a version, never a model-generated route.
+                alias, prompt = prompt.split(maxsplit=1)
+                choices = await list_runtime_skills(project_key=directory, task_id=None)
+                if not any(row.get('scope') == 'installed' and row.get('alias') == alias[1:]
+                           and row.get('version') == skill_version for row in choices):
+                    raise StateConflict('所选 Skill 已变更或在当前目录不可用，请重新选择。')
             title = (route.get('title') or '').strip()
             try:
                 # prompt 已经按本项拆分，只包含共用要求和当前片段，不含兄弟任务。
@@ -4304,6 +4312,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 name = None
             request = RuntimeTaskRequest(
                 request_id=request_id, prompt=prompt, goal=prompt, session_name=name, mode='interactive', project_path=directory,
+                skill_scope='installed' if skill_version else None, skill_version=skill_version,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
@@ -6827,24 +6836,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             interrupt_automatic_chat()
             if card and proactive.active_session_id() != bound_owner:
                 raise StateConflict('请在原总会话核对任务。')
-            if card and 'base' in card:
-                edit = card
-                # 卡片已经明确目标和动作。使用同一 Main 请求账本与派发回执，不让模型再次猜目标。
-                task_id = edit['task_id']
-                selected = next((r for r in original_tasks if r['id'] == task_id), None)
-                if selected is None:
-                    raise StateConflict('请在原总会话核对任务。')
-                with store.session() as db:
-                    validate_edit(db, bound_owner, task_id, edit['base'])
-                proposal = dict(action='resume', fragment=request.prompt, edit_mode=edit['mode'],
-                                replace_current=edit['mode'] == 'replace')
+            if request.skill_version or (card and 'base' in card):
+                # Explicit user actions share the same Main admission, receipt and worker dispatch.
+                edit = selected = None
+                if request.skill_version:
+                    if (not managed_runtime or not bound_owner or is_proactive or wechat_generation is not None
+                            or request.entry != 'desktop' or card or request.draft_base or request.images
+                            or not re.fullmatch(r'\$\S+\s+\S.*', request.prompt, re.S)):
+                        raise StateConflict('请在总会话选择一个 Skill 并填写任务说明，不要附加图片。')
+                    proposal = dict(action='current', fragment=request.prompt)
+                else:
+                    edit = card
+                    task_id = edit['task_id']
+                    selected = next((r for r in original_tasks if r['id'] == task_id), None)
+                    if selected is None:
+                        raise StateConflict('请在原总会话核对任务。')
+                    with store.session() as db:
+                        validate_edit(db, bound_owner, task_id, edit['base'])
+                    proposal = dict(action='resume', fragment=request.prompt, edit_mode=edit['mode'],
+                                    replace_current=edit['mode'] == 'replace')
                 reply = proactive.record_control_history(request.prompt, '已接收，正在核对要求。', session_id=bound_owner,
                     dispatch=dict(request_id=request_id, proposal=proposal))
                 receipt = reply['reply_message_id']
                 operation = f'dispatch:{receipt}'
                 try:
                     result = await start_direct_work(request.prompt, proposal, receipt=receipt, entry=request.entry,
-                        request_id=operation, original_tasks=[selected], selected=selected, edit=edit,
+                        request_id=operation, original_tasks=[selected] if selected else [], selected=selected, edit=edit,
+                        skill_version=request.skill_version,
                         artifact_boundary=artifact_boundary, aliases=snapshot[2])
                 except (StateConflict, HTTPException) as error:
                     result = dict(started=False, message=str(error.detail if isinstance(error, HTTPException) else error))
@@ -6853,7 +6871,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proactive.resolve_dispatch(receipt, 'rejected', result['message'])
                 item = dict(result, receipt=receipt, operation_id=operation, origin=reply['user_message_id'], position=1)
                 return dict(message_id=receipt, conversation_space='main', session_kind='main_conversation',
-                            work_task=item, work_operations=[item])
+                            work_task=item, work_operations=[item], **(reply_history(bound_owner) if request.skill_version else {}))
             calendar_chat = (managed_runtime and not is_proactive and not request.images and not request.draft_base
                              and (wechat_generation is not None or request.entry == 'desktop'))
             choice_channel = f'wechat:{wechat_generation}' if wechat_generation is not None else request.entry
@@ -7130,6 +7148,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
             previous_context={**({'task_card': card} if card else {}),
+                              **({'skill_version': request.skill_version} if request.skill_version else {}),
                               'answer_to': request.answer_to, 'draft_base': request.draft_base,
                               'binding': wechat_generation,
                               'controls': request.client_controls, 'shown_materials': request.shown_materials, 'model': request.model_alias},

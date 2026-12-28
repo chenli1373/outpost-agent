@@ -1143,6 +1143,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     if not isinstance(payload, dict) or not str(payload.get('prompt', '')).strip():
                         return self.send_error(400)
                     self.chat({'prompt': str(payload['prompt']).strip(), 'images': payload.get('images', []),
+                               'skill_version': payload.get('skill_version') if self.path == '/chat' else None,
                                'thread_id': payload.get('thread_id'), 'references': payload.get('references', [])})
                 else:
                     prompt = raw.decode().strip()
@@ -1499,6 +1500,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         call('/main-conversation/session', 'PUT', change)
                         data = None
                 request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []), 'entry': 'desktop', 'client_controls': True,
+                            **({'skill_version': data['skill_version']} if data.get('skill_version') else {}),
                             **({'request_id': data['request_id']} if data.get('request_id') else {})}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
                 request_id = self.headers.get('X-Request-ID')
