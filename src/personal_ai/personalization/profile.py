@@ -30,13 +30,18 @@ _GROUPS = (
 )
 
 
+def profile_group(text):
+    category, subject = context_subject(text)
+    group = category or next((name for name, pattern in _GROUPS if re.search(pattern, text)), '其他已确认信息')
+    return group, subject
+
+
 def profile_items(rows):
     items = []
     for row in rows:
         if canonical_memory_kind(row['kind']) not in ('user', 'feedback'):
             continue
-        category, subject = context_subject(row['value'])
-        group = category or next((name for name, pattern in _GROUPS if re.search(pattern, row['value'])), '其他已确认信息')
+        group, subject = profile_group(row['value'])
         source = ('用户更正' if row['replaced_id'] else '观察后确认' if row['source_batch'] else
                   '工单反馈' if row['source_ticket'] else '用户直接记录')
         items.append(dict(id=row['id'], subject=subject, text=row['value'], group=group, source=source,

@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from threading import Lock
 
 from ...domain.preference import preference_slot
+from ...personalization.memory_profile import profile_records
 from ...domain.session import protected_project_path
 
 
@@ -454,13 +455,30 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             'status': '已授权' if available else '不可用'})
         return {'contract': 'workspace.v1', 'display_name': '工作目录', 'roots': entries}
 
+    def memory_scopes(project):
+        return [('scope=global', '全局'), ('current_scope=true', '当前工作区'),
+                ('project_key=' + quote(str(project), safe=''), '当前项目')]
+
+    def memory_profile(project):
+        records = []
+        now = datetime.now(timezone.utc).timestamp()
+        for query, label in memory_scopes(project):
+            result = call('/memories?' + query)
+            if not result.get('scope'):
+                raise ValueError('missing memory scope')
+            for row in profile_records(result['items'], result['scope'], now):
+                records.append({**memory_entry(row), 'scope_label': label,
+                                **{k: row[k] for k in ('group', 'state', 'field', 'conflict', 'source')},
+                                'history': [{'text': old['value'], 'created_at': memory_expiry(old['recorded_at'])}
+                                            for old in row['history']]})
+        return {'items': sorted(records, key=lambda row: row['id'], reverse=True)}
+
     def workspace_memories(project):
         # The runtime resolves scopes. Never enumerate the physical knowledge folder.
         groups = [('user', '关于我'), ('feedback', '偏好与习惯'), ('project', '项目记忆'), ('reference', '参考信息')]
         records = {kind: [] for kind, _ in groups}
         now = datetime.now(timezone.utc).timestamp()
-        for query, label in [('scope=global', '全局'), ('current_scope=true', '当前工作区'),
-                             ('project_key=' + quote(str(project), safe=''), '当前项目')]:
+        for query, label in memory_scopes(project):
             result = call('/memories?status=confirmed&' + query)
             for item in result['items']:
                 if item['scope'] != result['scope'] or item['status'] != 'confirmed':
@@ -825,6 +843,12 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-contract':
                 return self.reply(json.dumps(workspace_contract(), ensure_ascii=False).encode())
+            if workspace.path == '/memory-profile':
+                try:
+                    data = memory_profile(configured_roots['project'])
+                    return self.reply(json.dumps(data, ensure_ascii=False).encode())
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=503)
             if workspace.path == '/workspace-tree':
                 try:
                     path = parse_qs(workspace.query).get('path', [''])[0]
