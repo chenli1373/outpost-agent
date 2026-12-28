@@ -892,6 +892,28 @@ class CalendarChange(BaseModel):
     tool_calls: int | None = None
 
 
+class LibraryQuery(BaseModel):
+    model_config = {'extra': 'forbid', 'allow_inf_nan': False}
+    plan_id: int | None = Field(default=None, gt=0, le=2**63-1)
+    cursor: tuple[float, Annotated[int, Field(gt=0, le=2**63-1)], float] | None = None
+    start: float | None = None
+    end: float | None = None
+    unread: bool = False
+    query: str = Field(default='', max_length=160)
+    direction: Literal['older','newer','exact'] | None = None
+    due: float | None = None
+    limit: int = Field(default=24, ge=1, le=60)
+    summary: bool = False
+
+
+class LibraryMark(BaseModel):
+    model_config = {'extra': 'forbid', 'allow_inf_nan': False}
+    action: Literal['read','unread','all']
+    plan_id: int | None = Field(default=None, gt=0, le=2**63-1)
+    due: float | None = None
+    attempt: int | None = Field(default=None, ge=0, le=2**63-1)
+
+
 class CalendarRunNow(BaseModel):
     model_config = {'extra': 'forbid'}
     request_key: str = Field(min_length=20, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
@@ -3717,6 +3739,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if profile:
                     return binding | {'schedule': profile}
             return binding
+
+        @app.post('/runtime/schedules/library/query')
+        def calendar_library(request: LibraryQuery):
+            return require_calendar().library.page(**request.model_dump())
+
+        @app.post('/runtime/schedules/library/read')
+        def calendar_library_mark(request: LibraryMark):
+            return require_calendar().library.mark(**request.model_dump())
 
         @app.get('/runtime/schedules/history')
         def calendar_occurrences(plan_id: int | None = None, before: float | None = None, cursor_id: int | None = None,

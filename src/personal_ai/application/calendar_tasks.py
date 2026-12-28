@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .conversation_hardening import ExecutionAdmission
+from .schedule_library import ScheduleLibrary, documents
 from .scheduled_job import JobManifest, evaluate_answer, prepare_agent_prompt
 DEFAULT_TIMEZONE = 'Asia/Shanghai'
 SHANGHAI = ZoneInfo(DEFAULT_TIMEZONE)
@@ -114,6 +115,7 @@ class CalendarTasks:
         self.next_poll = {}
         self.store = store
         self.output_root = Path(output_root)
+        self.library = ScheduleLibrary(store, self.output_root)
         self.catalog = dict(SOURCES if catalog is None else catalog)
         self.sources = report_sources(Path(store.path).parent, self.catalog)
         with store.session() as db:
@@ -144,6 +146,7 @@ class CalendarTasks:
                     PRIMARY KEY (plan_id, due)
                 );
             ''')
+            self.library.install(db)
             if conversations is not None:
                 db.execute("""CREATE TABLE IF NOT EXISTS calendar_conversations (
                     plan_id INTEGER PRIMARY KEY REFERENCES calendar_plans(id) ON DELETE CASCADE,
@@ -248,15 +251,7 @@ class CalendarTasks:
         for row in rows[:limit]:
             run = dict(row)
             files = json.loads(run.pop('files') or '{}')
-            run['documents'] = {}
-            for kind, path in files.items():
-                try:
-                    root = self.output_root.resolve()
-                    target = Path(path).resolve(strict=True)
-                    if target.is_relative_to(root) and target.is_file():
-                        run['documents'][kind] = str(target.relative_to(root))
-                except (OSError, RuntimeError):
-                    continue
+            run['documents'] = documents(self.output_root, files)
             runs.append(run)
         return {'runs': runs, 'more': len(rows) > limit}
 
