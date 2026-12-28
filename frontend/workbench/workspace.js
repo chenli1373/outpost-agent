@@ -42,7 +42,7 @@ const system = matchMedia('(prefers-color-scheme: dark)');
 let attachments = [];
 let drawerReturnFocus = null;
 let attachmentBusy = 0;
-const workspaceCache = {trees:new Map(), files:new Map(), pendingTrees:new Map(), pendingFiles:new Map()};
+const workspaceCache = {trees:new Map(), pendingTrees:new Map()};
 let workspaceContractState = null;
 let panelCloseTimer = null;
 function theme() {
@@ -126,6 +126,28 @@ let hub = newThread();
 hub.title = workProgressLabel;
 let current = sessions.find(session => !session.work) || sessions[0];
 let dailySession = current;
+// Keep startup and every foreground refresh bounded; older messages load on demand
+// when the user scrolls to the top.
+const historyHeaders = {'X-History-Limit':'20'};
+function applyConversationPage(session, data) {
+  const rows = data.messages;
+  const prior = session.messages || [];
+  // Only retain a contiguous prefix. After a long disconnect reload gaps via the cursor.
+  const start = data.history_has_more && rows.length ? prior.findIndex(m => m.id === rows[0].id) : -1;
+  const next = start > 0 ? prior.slice(0, start) : [];
+  if (start <= 0) session.historyHasMore = Boolean(data.history_has_more);
+  for (const row of rows) {
+    const old = prior[next.length];
+    if (old && old.id === row.id && old.role === row.role && old.content === row.content && old.image_count === row.image_count) {
+      next.push(old);
+    } else next.push(row);
+  }
+  if (session.messages && next.length === prior.length && next.every((m,i)=>m === prior[i])) return false;
+  session.messages = next;
+  return true;
+}
+let renderedOwner;
+const messageNodes = new Map();
 let decision = '';
 let version = 2;
 let opened = '';
@@ -149,6 +171,9 @@ let wechatSessionSnapshot = null;
 let wechatBinding = null;
 let navigationSummary = {main_conversation:{unread:false,unread_count:0},proactive_messages:{unread:false,unread_count:0},work_tasks:{running:0,pending_approval:0,needs_attention:0,total:0}};
 let area = 'daily';
+const emptyChat = {title:'主动聊天', messages:[]};
+let chatSelection = 0, proactiveNavigationEpoch = 0, chatRevision = 0;
+let dailyTrace = null;
 theme();
 let proactiveSessions = [];
 let proactiveCurrent = null;
@@ -196,10 +221,10 @@ function updateDesktopChrome() {
   state.removeAttribute('data-tone');
   if (next) next.textContent = '';
   syncDesktopWindowState();
-  if (connectionState === 'offline') {
+  if (area !== 'proactive' && connectionState === 'offline') {
     state.textContent = '连接暂时中断'; state.dataset.tone = 'error'; if (next) next.textContent = '重新连接后继续'; return;
   }
-  if (connectionState === 'stale') {
+  if (area !== 'proactive' && connectionState === 'stale') {
     state.textContent = '状态待核对'; state.dataset.tone = 'waiting'; if (next) next.textContent = '先重新读取'; return;
   }
   if (busy) {
@@ -228,11 +253,14 @@ function renderAttachments() {
     remove.setAttribute('aria-label', `删除${label}`);
     remove.title = `删除${label}`;
   });
-  $('#sendButton').disabled = !stamp || (busy && !acceptingQueue) || attachmentBusy > 0;
-  $('#sendButton').textContent = acceptingQueue ? '排队' : '发送';
+  $('#attachImage').hidden = area === 'proactive';
+  const queue = area === 'work' && acceptingQueue;
+  $('#sendButton').disabled = (area === 'proactive' ? current === emptyChat : !stamp) || (busy && !queue) || attachmentBusy > 0;
+  $('#sendButton').textContent = queue ? '排队' : '发送';
 
 }
 async function addImage(file) {
+  if (area === 'proactive') { $('#notice').textContent = '主动聊天不发送工作材料。'; return; }
   if (!file?.type?.startsWith('image/')) { $('#notice').textContent = '这里只能添加 PNG、JPEG、WebP 或 BMP 图片。'; return; }
   if (file.size > 10 * 1024 * 1024) { $('#notice').textContent = '图片不能超过 10 MB。'; return; }
   attachmentBusy++;
@@ -251,6 +279,7 @@ async function addImage(file) {
   finally { attachmentBusy--; renderAttachments(); }
 }
 async function addFile(file) {
+  if (area === 'proactive') { $('#notice').textContent = '主动聊天不发送工作材料。'; return; }
   if (file?.type?.startsWith('image/')) return addImage(file);
   if (!file) return;
   if (file.size > 64 * 1024 * 1024) { $('#notice').textContent = '材料不能超过 64 MB。'; return; }
@@ -349,7 +378,7 @@ function setConnectionState(state) {
   connectionState = state;
   const retry = $('#connectionRetry');
   if (retry) {
-    retry.hidden = state !== 'offline' && state !== 'stale';
+    retry.hidden = area === 'proactive' || (state !== 'offline' && state !== 'stale');
     retry.textContent = state === 'stale' ? '重新读取' : '重新连接';
   }
   updateDesktopChrome();
@@ -371,6 +400,7 @@ function renderLiveTrace(trace, done=false) {
   const host = $('#runStatus');
   if (!host) return;
   host.replaceChildren();
+  if (area !== 'daily') { host.hidden = true; return; }
   if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) {
     host.hidden = !busy;
     if (busy) {
@@ -397,7 +427,10 @@ async function pollLiveTrace(requestId) {
     if (!response.ok) return;
     const rows = await response.json();
     const trace = Array.isArray(rows) ? rows[0] : null;
-    if (trace) renderLiveTrace(trace);
+    if (trace && requestId === activeRequestId) {
+      dailyTrace = trace;
+      if (area === 'daily') renderLiveTrace(trace);
+    }
   } catch {}
 }
 function clearRecovery(message='') {
@@ -410,7 +443,7 @@ function renderRecovery() {
   const recovery = $('#recovery');
   if (!recovery) return;
   recovery.replaceChildren();
-  if (!retryRequest) return;
+  if (area !== 'daily' || !retryRequest) return;
   const unknown = retryRequest.state === 'unknown';
   const card = element(recovery, 'section', '', `recovery-card ${unknown ? 'unknown' : 'failed'}`);
   element(card, 'strong', unknown ? '消息状态待核实' : '消息发送失败');
@@ -473,7 +506,7 @@ function drawer(show) {
     drawerReturnFocus = null;
   }
 }
-$('#connectionRetry').onclick = () => { if (area === 'work') setArea('daily'); sync(); };
+$('#connectionRetry').onclick = () => { if (area !== 'daily') setArea('daily'); sync(); };
 $('#menu').onclick = () => {
   if (live && matchMedia('(min-width:1021px)').matches) {
     const hidden = document.body.classList.toggle('hide-nav');
@@ -493,38 +526,34 @@ function navigationLabel(kind) {
   if (summary.needs_attention) parts.push(`${summary.needs_attention} 个待处理`);
   return parts.join(' · ') || '暂无待处理事项';
 }
+function displaySession(next, session) {
+  rememberVisibleSession();
+  clearPrediction();
+  proactiveNavigationEpoch++;
+  area = next;
+  current = session;
+  if (session.proactive) proactiveCurrent = session;
+  $('#connectionRetry').hidden = next === 'proactive' || !['offline','stale'].includes(connectionState);
+  busy = busyFor();
+  editor.value = session.draft || '';
+  editor.readOnly = session === emptyChat || (busy && (next === 'proactive' || (next === 'daily' ? !activeRequestId : !acceptingQueue)));
+  attachments = session.attachments || [];
+  $('#notice').textContent = session.notice || '';
+  $('#stopButton').hidden = next !== 'daily' || !activeRequestId;
+  renderLiveTrace(dailyTrace, !activeRequestId);
+  renderRecovery(); showQueue(); renderAttachments();
+  drawer(false); show(''); render();
+  feed.scrollTop = session.scroll ?? feed.scrollHeight;
+  editor.focus();
+}
 function setArea(next) {
-  if (modelSaving) return;
+  if (modelSaving || attachmentBusy) return;
   jumpLatest.hidden = true;
   if (live) {
-    if (attachmentBusy || (busy && next !== 'proactive')) return;
-    if (next === 'proactive') {
-      if (proactiveCurrent) { current.draft = editor.value; current.scroll = feed.scrollTop; }
-      area = 'proactive';
-      busy = busyFor(area);
-      if (proactiveCurrent) { current = proactiveCurrent; editor.value = current.draft || ''; }
-      drawer(false); show(''); navigate(); render();
-      if (proactiveCurrent) feed.scrollTop = current.scroll || feed.scrollHeight;
-      else loadProactiveSessions(null, true);
-      editor.focus();
-      return;
-    }
-    if (next !== area) {
-      current.scroll = feed.scrollTop;
-      current.draft = editor.value;
-      current.attachments = attachments;
-      if (area === 'daily') dailySession = current;
-      if (area === 'proactive') proactiveCurrent = current;
-      current = next === 'work' ? hub : dailySession;
-      area = next;
-      busy = busyFor(area);
-      editor.value = current.draft || '';
-      attachments = current.attachments || [];
-      $('#notice').textContent = '';
-      renderAttachments(); render();
-      feed.scrollTop = current.scroll ?? feed.scrollHeight;
-    }
-    drawer(false); show(''); updateDesktopChrome(); return;
+    if (next !== area) displaySession(next, next === 'proactive' ? proactiveCurrent || emptyChat : next === 'work' ? hub : dailySession);
+    else { drawer(false); show(''); updateDesktopChrome(); }
+    if (next === 'proactive' && !proactiveCurrent) loadProactiveSessions(null, true);
+    return;
   }
   area = next;
   const available = sessions.filter(session => next === 'daily' ? !session.work : session.work);
@@ -603,8 +632,8 @@ function closeSessionMenus(except=null) {
     }
   });
 }
-async function desktopRequest(path, payload) {
-  const response = await fetch(path, {method:payload ? 'POST' : 'GET', cache:'no-store',
+async function desktopRequest(path, payload, signal) {
+  const response = await fetch(path, {method:payload ? 'POST' : 'GET', cache:'no-store',signal,
     headers:{'X-Preview':key, 'X-Session':stamp, 'Content-Type':'application/json'},
     body:payload ? JSON.stringify(payload) : undefined});
   const data = await response.json();
@@ -625,7 +654,7 @@ async function ensureThread(thread) {
 const archivedSessions = new Map();
 async function reconcileThreads() {
   try {
-    const {sessions:rows} = await desktopRequest('/conversations/work');
+    const {sessions:rows} = await desktopRequest('/conversations/work', null, AbortSignal.timeout(10000));
     for (const key of archivedSessions.keys()) if (key.startsWith('work:')) archivedSessions.delete(key);
     const active = new Set(rows.filter(row=>!row.archived).map(row=>row.id));
     for (const item of [...workThreads]) {
@@ -653,7 +682,7 @@ async function reconcileThreads() {
   } catch { $('#notice').textContent='无法核对工作会话，已保留本机记录。'; }
 }
 async function sessionAction(session, kind, isProactive=false) {
-  if (!live || modelSaving || busy || session.saving) return;
+  if (!live || modelSaving || busyFor(isProactive ? 'proactive' : 'work') || session.saving) return;
   closeSessionMenus();
   let title;
   if (kind==='rename') {
@@ -917,7 +946,7 @@ function navigate() {
   if (proactiveUnread) element(chatHeading.heading, 'span', '新', 'badge');
   if (proactiveCurrent) {
     const active = scheduleOverlay.hidden && area === 'proactive';
-    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => switchProactiveSession(proactiveCurrent.id), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
+    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => setArea('proactive'), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
   }
   const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
   historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
@@ -964,11 +993,11 @@ function rememberVisibleSession() {
   current.scroll = feed.scrollTop;
   current.attachments = attachments;
   if (area === 'daily') dailySession = current;
-  if (area === 'proactive') proactiveCurrent = current;
+  if (area === 'proactive' && current.proactive) proactiveCurrent = current;
   if (area === 'work') hub = current;
 }
 async function mainSessionAction(session, kind) {
-  if (!live || modelSaving || busy || session.saving) return;
+  if (!live || modelSaving || busyFor('daily') || session.saving) return;
   closeSessionMenus();
   let title;
   if (kind === 'rename') {
@@ -1000,51 +1029,34 @@ async function mainSessionAction(session, kind) {
   } finally { session.saving = false; }
 }
 async function switchMainSession(sessionId) {
-  if (!live || modelSaving || busy || attachmentBusy || sessionId == null) return;
-  rememberVisibleSession();
-  if (area !== 'daily') {
-    area = 'daily';
-    current = dailySession;
-    editor.value = current?.draft || '';
-    attachments = current?.attachments || [];
-    renderAttachments();
-  }
-  if (String(current?.id) === String(sessionId)) {
-    drawer(false); navigate(); render(); editor.focus();
-    return;
-  }
-  await sync(null, String(sessionId));
-  editor.focus();
+  if (!live || modelSaving || attachmentBusy || sessionId == null) return;
+  if (area !== 'daily') setArea('daily');
+  if (!busyFor('daily') && String(current.id) !== String(sessionId)) await sync(null, String(sessionId));
+  if (area === 'daily') editor.focus();
 }
 async function createMainSession() {
-  if (!live || modelSaving || busy || attachmentBusy) return;
-  rememberVisibleSession();
-  if (area !== 'daily') {
-    area = 'daily';
-    current = dailySession;
-    editor.value = current?.draft || '';
-    attachments = current?.attachments || [];
-    renderAttachments();
-  }
+  if (!live || modelSaving || busyFor('daily') || attachmentBusy) return;
+  if (area !== 'daily') setArea('daily');
   await sync(null, 'new');
-  editor.value = '';
-  attachments = [];
-  renderAttachments();
-  $('#notice').textContent = '已新建总会话。工作任务请继续在总会话中下达。';
-  navigate(); render(); editor.focus();
+  if (area === 'daily' && stamp) editor.focus();
 }
 async function loadProactiveSessions(selectId=null, activate=false) {
   if (!live || proactiveLoading) return;
   proactiveLoading = true;
+  const origin = current;
+  const navigationEpoch = proactiveNavigationEpoch;
   try {
-    const response = await fetch('/proactive-sessions', {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch('/proactive-sessions', {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
+    if (navigationEpoch !== proactiveNavigationEpoch && current !== emptyChat) return;
     for (const key of archivedSessions.keys()) if (key.startsWith('proactive:')) archivedSessions.delete(key);
     for (const item of data.sessions || []) if (item.archived) archivedSessions.set(`proactive:${item.id}`,{...item,proactive:true});
-    proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item => ({...item, work:false, proactive:true, messages:[]}));
+    const previous = new Map(proactiveSessions.map(item => [item.id,item]));
+    proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item =>
+      Object.assign(previous.get(item.id) || {messages:[]}, item, {work:false, proactive:true}));
     const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
-    if (selected && (area === 'proactive' || activate)) await switchProactiveSession(selected, activate);
+    if (selected && !busyFor('proactive') && (current === emptyChat || (origin === current && (area === 'proactive' || activate)))) await switchProactiveSession(selected, activate);
     else { navigate(); render(); }
   } catch {
     $('#notice').textContent = '主动聊天列表暂时无法读取，稍后可以重试。';
@@ -1054,24 +1066,15 @@ async function switchProactiveSession(sessionId, focus=true) {
   if (!live || modelSaving || busyFor('proactive') || attachmentBusy || !sessionId) return;
   const session = proactiveSessions.find(item => String(item.id) === String(sessionId));
   if (!session) return;
+  const selection = ++chatSelection, origin = current;
   try {
-    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
     if (!response.ok) throw Error();
     const data = await response.json();
+    if (selection !== chatSelection || current !== origin || busyFor('proactive') || attachmentBusy) return;
     session.messages = data.messages || [];
     session.title = data.session?.title || session.title || '聊天 Session';
-    proactiveCurrent = session;
-    if (area !== 'proactive') {
-      if (current) { current.draft = editor.value; current.scroll = feed.scrollTop; }
-      area = 'proactive';
-      opened = '';
-    }
-    current = proactiveCurrent;
-    editor.value = current.draft || '';
-    attachments = [];
-    renderAttachments(); navigate(); render();
-    feed.scrollTop = current.scroll || feed.scrollHeight;
-    if (focus) editor.focus();
+    displaySession('proactive', session);
   } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
 }
 async function createProactiveChat() {
@@ -1086,7 +1089,7 @@ async function createProactiveChat() {
 }
 
 async function loadThreadHistory(session) {
-  const {messages}=await desktopRequest(`/conversations/work/${session.threadId}`);
+  const {messages}=await desktopRequest(`/conversations/work/${session.threadId}`, null, AbortSignal.timeout(10000));
   if (!session.messages.length) session.messages=messages;
   session.needsHistory=false;
 }
@@ -1115,7 +1118,7 @@ async function switchSession(session) {
   current.scroll = feed.scrollTop;
   current.draft = editor.value;
   if (live) {
-    if (!busy && stamp && current.id !== session.id) sync(null, session.id || 'new');
+    if (!busyFor('daily') && stamp && current.id !== session.id) sync(null, session.id || 'new');
     return;
   }
   current = session;
@@ -1366,6 +1369,7 @@ modelMenu.onkeydown=event=>{
 };
 function render() {
   if (area === 'proactive') clearPrediction();
+  if (live) editor.disabled = current === emptyChat;
   refreshPicker();
   if (opened === '工作环境' && panel.dataset.environmentArea !== (area === 'proactive' ? 'chat' : 'work')) show('工作环境', false);
   saveDesktop();
@@ -1378,13 +1382,22 @@ function render() {
   $('#details').setAttribute('aria-label', environmentLabel);
   $('#context').hidden = desktop;
   if (!desktop) $('#context').textContent = live ? (area === 'work' ? '工作 Session · 当前目录 · '+navigationLabel('work_tasks') : (area === 'proactive' ? '聊天 Session · 独立上下文' : '总会话 · 可以继续聊天')) : current === sessions[0] ? '研究项目 · '+(decision || '等待你的决定') : (current?.work ? '工作 Session · 当前目录' : '总会话');
-  thread.replaceChildren();
+  const owner = live && area === 'daily' ? current.id : null;
+  if (!owner || renderedOwner !== owner || !current.messages.length) {
+    thread.replaceChildren();
+    messageNodes.clear();
+    renderedOwner = owner;
+  } else thread.querySelector('#empty')?.remove();
+  let cursor = thread.firstElementChild;
+  let lastUser;
+  const retained = new Set();
   if (!current.messages.length && !busy) {
     const empty = element(thread,'div');
     empty.id = 'empty';
     element(empty,'span',area === 'proactive' ? '主动聊天' : (current === hub ? '工作进展' : '主会话'),'empty-kicker');
     element(empty,'h2',area === 'proactive' ? '想聊点什么？' : (current === hub ? '接下来处理什么？' : '有什么想聊的？'));
     element(empty,'p',area === 'proactive' ? '这是独立的聊天空间，不会读取工作目录或任务。' : (current === hub ? '直接交代一件工作，或先查看需要你决定的事项。' : live ? '可以直接提问，也可以交代一件事情。' : '输入一句话开始，也可以从左侧切换会话。'));
+    if (current === emptyChat) button(empty,'新建独立聊天',createProactiveChat,'secondary');
     if (current === hub) {
       const actions = element(empty, 'div', '', 'hub-shortcuts button-row');
       button(actions,'查看未完成的工作',()=>submitWorkProgressDialogue('现在有哪些工作？'),'secondary');
@@ -1392,9 +1405,26 @@ function render() {
       button(actions,'待我处理',()=>show('待我处理'));
     }
   }
-  for (const [messageIndex, message] of current.messages.entries()) {
+  for (const message of current.messages) {
     const user = message.role === 'user';
-    const article = element(thread,'article','',user ? 'message user' : 'message assistant');
+    const previousUser = lastUser;
+    if (user) lastUser = message;
+    const cached = owner && message.id && messageNodes.get(message.id);
+    if (cached && cached.message === message && cached.trace === message.trace && (user || cached.prompt === previousUser?.content)) {
+      retained.add(message.id);
+      if (cached.article !== cursor) thread.insertBefore(cached.article, cursor);
+      cursor = cached.article.nextElementSibling;
+      continue;
+    }
+    const article = document.createElement('article');
+    article.className = user ? 'message user' : 'message assistant';
+    if (cached?.article === cursor) cursor = cursor.nextElementSibling;
+    if (cached) cached.article.remove();
+    thread.insertBefore(article, cursor);
+    if (owner && message.id) {
+      retained.add(message.id);
+      messageNodes.set(message.id,{article,message,trace:message.trace,prompt:previousUser?.content});
+    }
     if (!user) element(article,'span','O','avatar');
     const content = element(article,'div','','message-body');
     if (user) {
@@ -1424,7 +1454,6 @@ function render() {
       const actions = element(content,'div','','message-actions');
       copyText(actions,message.content,'复制回复');
       if (live && area === 'daily' && message.id) {
-        const previousUser = [...current.messages.slice(0, messageIndex)].reverse().find(item => item.role === 'user');
         if (previousUser?.content) {
           const regenerate = button(actions,'重新生成',()=>forkAndSend(message.id, previousUser.content),'message-edit-button');
           regenerate.title = '保留当前会话，从这条回复前创建新会话并重新发送原问题';
@@ -1438,6 +1467,12 @@ function render() {
       approval(content);
     }
   }
+  while (cursor) {
+    const stale = cursor;
+    cursor = cursor.nextElementSibling;
+    stale.remove();
+  }
+  for (const id of messageNodes.keys()) if (!retained.has(id)) messageNodes.delete(id);
   $('#hint').textContent = live ? '' : '仅演示，不会外发';
   navigate();
 }
@@ -1447,7 +1482,7 @@ const sandboxStates = {
 };
 async function updateSandbox(status) {
   let data;
-  try { data = await desktopRequest('/console/sandbox'); } catch {}
+  try { data = await desktopRequest('/console/sandbox', null, AbortSignal.timeout(5000)); } catch {}
   if (!status.isConnected) return;
   const [label,tone]=sandboxStates[data?.status] || ['待核对','waiting'];
   status.lastChild.textContent=label;
@@ -1518,7 +1553,7 @@ function renderWorkspaceEnvironment(parent) {
 
   const identity = element(sessionCard, 'div', '', 'environment-session-identity');
   element(identity, 'strong', sessionLabel);
-  element(identity, 'span', `${messageCount} 条消息 · ${updatedLabel}`);
+  element(identity, 'span', `${session?.historyHasMore ? '已加载 ' : ''}${messageCount} 条消息 · ${updatedLabel}`);
 
   const status = element(sessionCard, 'div', '', 'environment-session-status');
   const taskLabel = activeChat ? '上下文' : '任务状态';
@@ -1549,9 +1584,7 @@ function renderWorkspaceEnvironment(parent) {
   const refreshWorkspace = () => {
     workspaceContractState = null;
     workspaceCache.trees.clear();
-    workspaceCache.files.clear();
     workspaceCache.pendingTrees.clear();
-    workspaceCache.pendingFiles.clear();
     show('工作环境', false);
   };
   const performWorkspaceAction = async (payload, successMessage) => {
@@ -1625,7 +1658,11 @@ function renderWorkspaceEnvironment(parent) {
       return;
     }
     previewHost.append(current.view);
-    requestAnimationFrame(() => { current.view.scrollTop = current.scrollTop || 0; });
+    if (!current.records && !current.view.unsaved) {
+      previewWorkspaceFile(path, current.name, current.view).then(() => {
+        if (current.view.parentNode === previewHost) current.view.scrollTop = current.scrollTop || 0;
+      });
+    } else current.view.scrollTop = current.scrollTop || 0;
   };
   const renderPreviewTabs = () => {
     previewTabs.replaceChildren();
@@ -1648,6 +1685,11 @@ function renderWorkspaceEnvironment(parent) {
         const paths = [...previewTabsState.keys()];
         const index = paths.indexOf(path);
         const closed = previewTabsState.get(path);
+        if (closed.view.unsaved) {
+          $('#notice').textContent = '文件尚未保存，请保存后再关闭。';
+          return;
+        }
+        closed.view.readController?.abort();
         if (closed?.view?.dataset.previewObjectUrl) {
           URL.revokeObjectURL(closed.view.dataset.previewObjectUrl);
           delete closed.view.dataset.previewObjectUrl;
@@ -1655,9 +1697,9 @@ function renderWorkspaceEnvironment(parent) {
         previewTabsState.delete(path);
         if (activePreviewPath === path) {
           activePreviewPath = paths[index + 1] || paths[index - 1] || '';
+          mountPreview(activePreviewPath);
         }
         renderPreviewTabs();
-        mountPreview(activePreviewPath);
       }, 'file-preview-tab-close');
       close.setAttribute('aria-label', `关闭 ${tab.name}`);
       close.title = `关闭 ${tab.name}`;
@@ -1694,7 +1736,7 @@ function renderWorkspaceEnvironment(parent) {
       if (item?.kind === 'memory') {
         tab.records = item.records;
         renderMemoryTab(tab, refreshMemories);
-      } else previewWorkspaceFile(key, tab.name, tab.view);
+      }
     }
     activePreviewPath = key;
     renderPreviewTabs();
@@ -1869,16 +1911,12 @@ async function workspaceTree(path='') {
   return request;
 }
 
-async function workspaceFile(path) {
-  const normalized = String(path || '').replaceAll('\\', '/').replace(/^\/+/, '');
-  if (workspaceCache.files.has(normalized)) return workspaceCache.files.get(normalized);
-  if (workspaceCache.pendingFiles.has(normalized)) return workspaceCache.pendingFiles.get(normalized);
-  const request = fetch(`/workspace-file?path=${encodeURIComponent(normalized)}`, {headers:{'X-Preview':key}, cache:'no-store'})
-    .then(response => { if (!response.ok) throw Error(); return response.json(); })
-    .then(data => { workspaceCache.files.set(normalized, data); return data; })
-    .finally(() => workspaceCache.pendingFiles.delete(normalized));
-  workspaceCache.pendingFiles.set(normalized, request);
-  return request;
+async function workspaceFile(path, signal) {
+  const response = await fetch(`/workspace-file?path=${encodeURIComponent(path)}`, {
+    headers:{'X-Preview':key}, cache:'no-store', signal
+  });
+  if (!response.ok) throw Error();
+  return response.json();
 }
 async function workspaceAction(payload) {
   const response = await fetch('/workspace-action', {
@@ -1902,7 +1940,6 @@ function preloadWorkspace() {
     const roots = contract.roots || [];
     Promise.all(roots.filter(item => item.kind === 'directory' && item.path !== 'knowledge')
       .map(item => workspaceTree(item.path).catch(() => null)));
-    if (roots.some(item => item.path === 'AGENTS.md')) workspaceFile('AGENTS.md').catch(() => null);
   }).catch(() => {});
 }
 
@@ -2249,23 +2286,30 @@ function createDocumentSaveController(preview, data, path, name, editor, initial
   let content = initialContent;
   let timer = null;
   let saving = false;
-  let dirty = false;
+  let editVersion = 0;
   const setStatus = (text, state='') => { status.textContent = text; status.dataset.state = state; };
   const saveNow = async () => {
-    if (saving || !dirty) return;
+    if (saving || !preview.unsaved) return;
+    const version = editVersion;
     saving = true; setStatus('正在保存…', 'saving');
     try {
       const next = editor.classList.contains('markdown-document') ? serializeMarkdownDocument(editor) : editor.value;
       const result = await workspaceAction({action:'save', path:data.path || path, content:next, revision:data.revision});
       content = next; data.content = next; data.revision = result.revision || data.revision;
-      dirty = false; workspaceCache.files.set(path, data); setStatus('已保存', 'saved'); $('#notice').textContent = '文件已保存。';
+      if (version !== editVersion) {
+        clearTimeout(timer);
+        timer = setTimeout(saveNow, 0);
+        return;
+      }
+      preview.unsaved = false;
+      setStatus('已保存', 'saved'); $('#notice').textContent = '文件已保存。';
     } catch (error) {
       setStatus(error.code === 'revision_conflict' ? '文件已被其他窗口修改' : '保存失败', 'error');
       $('#notice').textContent = error.message || '文件保存失败。';
     } finally { saving = false; }
   };
   const markDirty = () => {
-    dirty = true; setStatus('有未保存修改', 'dirty');
+    editVersion++; preview.unsaved = true; setStatus('有未保存修改', 'dirty');
     clearTimeout(timer); timer = setTimeout(saveNow, 850);
   };
   editor.addEventListener('input', markDirty);
@@ -2305,10 +2349,19 @@ function previewTextObjectUrl(value) {
 }
 
 async function previewWorkspaceFile(path, name, preview) {
+  // Reopening a path must recheck the file and its permissions, not reuse old bytes.
+  preview.readController?.abort();
+  const controller = new AbortController();
+  preview.readController = controller;
+  if (preview.dataset.previewObjectUrl) {
+    URL.revokeObjectURL(preview.dataset.previewObjectUrl);
+    delete preview.dataset.previewObjectUrl;
+  }
   preview.replaceChildren();
   element(preview, 'p', `正在读取 ${name}…`, 'environment-empty');
   try {
-    const data = await workspaceFile(path);
+    const data = await workspaceFile(path, controller.signal);
+    if (controller.signal.aborted) return;
     preview.replaceChildren();
     if (data.preview_type === 'pdf' && data.content_base64) {
       const frame = element(preview, 'iframe', '', 'file-preview-pdf');
@@ -2357,6 +2410,7 @@ async function previewWorkspaceFile(path, name, preview) {
     }
     renderTextDocument(preview, data, name, path);
   } catch {
+    if (controller.signal.aborted) return;
     preview.replaceChildren();
     element(preview, 'p', `无法打开 ${name}。`, 'environment-empty');
     element(preview, 'small', '文件可能已被移动、删除，或当前工作区授权已失效。', 'environment-empty');
@@ -2726,7 +2780,7 @@ function restoreDesktop(saved) {
   if (saved?.schema === 1 && saved.threads?.length) {
     workThreads.splice(0,workThreads.length,...saved.threads.map(t=>({...t,work:true})));
     hub = workThreads.find(t=>t.id===saved.selected) || workThreads[0];
-    dailySession = sessions.find(session => session.id === saved.mainId) || dailySession;
+    // The active owner and timestamp come from the same server snapshot, not a stale saved selection.
     current = saved.area === 'work' ? hub : dailySession;
     opened = saved.opened === '主动消息' ? '' : (saved.opened || '');
     for (const [id,text] of saved.main ?? saved.daily ?? []) if (sessions.some(s=>s.id===id)) drafts.set(id,{text});
@@ -2748,10 +2802,59 @@ function restoreDesktop(saved) {
   },{passive:true});
   window.addEventListener('pagehide',()=>saveDesktop(true));
 }
+// WebKit can finish wrapping text after the first scroll, or as the inspector opens.
+// Keep the last bottom position only until the reader has moved away from it.
+let pinnedBottom = null;
+function scrollToLatest() {
+  feed.scrollTop = feed.scrollHeight;
+  pinnedBottom = feed.scrollTop;
+}
+function trackConversationPosition() {
+  const atLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 2;
+  if (atLatest) pinnedBottom = feed.scrollTop;
+  else if (pinnedBottom !== null && Math.abs(feed.scrollTop - pinnedBottom) > 1) pinnedBottom = null;
+}
+feed.addEventListener('scroll', () => {
+  trackConversationPosition();
+  if (feed.scrollTop < 180) loadOlderConversationMessages();
+}, {passive:true});
+if (desktop && 'ResizeObserver' in window) {
+  const conversationObserver = new ResizeObserver(() => {
+    if (area !== 'daily' || !stamp || !current.messages.length) return;
+    trackConversationPosition();
+    if (pinnedBottom !== null && feed.scrollHeight - feed.clientHeight - feed.scrollTop > 1) scrollToLatest();
+  });
+  conversationObserver.observe(feed);
+  conversationObserver.observe(thread);
+}
+async function loadOlderConversationMessages() {
+  const session = current;
+  if (!live || !stamp || area !== 'daily' || busy || session.loading || !session.historyHasMore) return;
+  const oldest = session.messages[0]?.id;
+  if (!oldest) return;
+  session.loading = true;
+  try {
+    const response = await fetch(`/chat?before_id=${oldest}`, {
+      headers:{...historyHeaders,'X-Preview':key,'X-Session':stamp}, cache:'no-store', signal:AbortSignal.timeout(10000)
+    });
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (current !== session || area !== 'daily' || busy || data.owner !== session.id || session.messages[0]?.id !== oldest) return;
+    session.historyHasMore = Boolean(data.history_has_more);
+    if (!data.messages.length) return;
+    const anchor = thread.firstElementChild;
+    const top = anchor.getBoundingClientRect().top;
+    session.messages.unshift(...data.messages);
+    render();
+    feed.scrollTop += thread.firstElementChild === anchor ? 0 : messageNodes.get(oldest).article.getBoundingClientRect().top - top;
+  } catch {
+    if (current === session) $('#notice').textContent = '历史记录读取失败，请重新向上滚动。';
+  } finally { session.loading = false; }
+}
 async function refreshNavigationSummary() {
   if (!live || !stamp) return;
   try {
-    const response = await fetch('/navigation-summary', {headers:{'X-Preview':key,'X-Session':stamp}});
+    const response = await fetch('/navigation-summary', {signal:AbortSignal.timeout(5000), headers:{'X-Preview':key,'X-Session':stamp}});
     if (!response.ok) return;
     navigationSummary = await response.json();
     proactiveUnread = Boolean((navigationSummary.proactive_messages || navigationSummary.main_conversation)?.unread);
@@ -2759,7 +2862,7 @@ async function refreshNavigationSummary() {
   } catch {}
 }
 async function forkAndSend(messageId, prompt) {
-  if (!live || busy || area !== 'daily' || !messageId || !prompt) return;
+  if (!live || busyFor('daily') || area !== 'daily' || !messageId || !prompt) return;
   try {
     const response = await fetch('/conversation-fork', {
       method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
@@ -2768,7 +2871,11 @@ async function forkAndSend(messageId, prompt) {
     if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '会话分支创建失败');
     const data = await response.json();
     await sync();
-    editor.value = data.prompt || prompt;
+    if (!stamp) return;
+    dailySession.draft = data.prompt || prompt;
+    dailySession.attachments = [];
+    if (area !== 'daily') { saveDesktop(true); return; }
+    editor.value = dailySession.draft;
     attachments = [];
     renderAttachments();
     $('#notice').textContent = '已从这里创建新会话，确认后重新发送。';
@@ -2779,6 +2886,7 @@ async function forkAndSend(messageId, prompt) {
 }
 async function stopCurrentChat() {
   if (!busy || area !== 'daily' || !activeRequestId) return;
+  const request = activeRequestId;
   const stop = $('#stopButton');
   stop.disabled = true;
   $('#notice').textContent = '正在中断…';
@@ -2786,17 +2894,21 @@ async function stopCurrentChat() {
     const response = await fetch('/chat/stop', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({request_id:activeRequestId})});
     if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || '中断状态暂时无法确认');
   } catch (error) {
-    $('#notice').textContent = error.message || '中断状态暂时无法确认';
+    if (request !== activeRequestId) return;
+    if (area === 'daily') $('#notice').textContent = error.message || '中断状态暂时无法确认';
     stop.disabled = false;
   }
 }
 async function sync(text, target, sentImages=[], requestId=null) {
-  const scope = area;
+  const scope = 'daily';
   if (busyFor(scope)) return;
+  const origin = dailySession;
+  dailyTrace = null;
   setBusy(scope, true);
   activeRequestId = text ? requestId : null;
   stopLiveTracePolling();
   if (activeRequestId) {
+    $('#stopButton').disabled = false;
     renderLiveTrace(null);
     pollLiveTrace(activeRequestId);
     liveTraceTimer = setInterval(() => pollLiveTrace(activeRequestId), 700);
@@ -2806,13 +2918,17 @@ async function sync(text, target, sentImages=[], requestId=null) {
   $('#stopButton').hidden = !(area === 'daily' && text);
   if (!stamp) setConnectionState('connecting');
   let stale = false;
-  $('#sendButton').disabled = true;
-  if (target) editor.readOnly = true;
-  $('#notice').textContent = text ? '等待回复…' : '正在读取会话…';
+  origin.notice = text ? '等待回复…' : '正在读取会话…';
+  if (area === scope) {
+    $('#sendButton').disabled = true;
+    if (target || !text) editor.readOnly = true;
+    $('#notice').textContent = origin.notice;
+  }
   try {
     const response = await fetch(target ? '/switch' : '/chat', {
       method:target || text ? 'POST' : 'GET',
-      headers:{'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
+      signal:text ? undefined : AbortSignal.timeout(15000),
+      headers:{...historyHeaders,'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
       body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
     });
     stale = response.status === 409;
@@ -2822,14 +2938,11 @@ async function sync(text, target, sentImages=[], requestId=null) {
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
     }
     const data = await response.json();
-    const previous = current.id;
-    if (previous !== data.owner && (previous || target)) {
-      drafts.set(previous,{text:editor.value,attachments});
-      dailyPositions.set(previous,feed.scrollTop);
-      const saved = drafts.get(data.owner);
-      editor.value = saved?.text || '';
-      attachments = saved?.attachments || [];
-      renderAttachments();
+    if (text && (data.owner !== origin.id || !data.messages.some(m=>m.id===data.reply && m.role==='assistant'))) throw Error();
+    if (area === scope) rememberVisibleSession();
+    if (origin.id !== data.owner && (origin.id || target)) {
+      drafts.set(origin.id,{text:origin.draft, attachments:origin.attachments});
+      dailyPositions.set(origin.id,origin.scroll);
     }
     if (text && sentImages.length) {
       const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
@@ -2838,70 +2951,74 @@ async function sync(text, target, sentImages=[], requestId=null) {
         latestUser.reference_count = sentImages.filter(item => item.kind === 'file').length || undefined;
       }
     }
+    const saved = drafts.get(data.owner);
+    const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
+      draft:saved?.text, attachments:saved?.attachments, scroll:dailyPositions.get(data.owner)};
     sessions.length = 0;
-    sessions.push(...data.sessions.map(item=>({...item,work:false})));
-    current = sessions.find(item=>item.id===data.owner);
-    if (!current) {
-      current = {id:data.owner,title:'主会话'};
-      sessions.unshift(current);
-    }
-    current.messages = data.messages;
-    dailySession = current;
+    for (const item of data.sessions) sessions.push(Object.assign(item.id === owner.id ? owner : {},item,{work:false}));
+    if (!sessions.includes(owner)) sessions.unshift(owner);
+    applyConversationPage(owner, data);
+    dailySession = owner;
+    stamp = `${owner.id}:${data.messages.at(-1)?.id || 0}`;
+    owner.notice = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+    if (area === scope) {
+      current = owner;
+      if (origin !== owner) {
+        editor.value = owner.draft || '';
+        attachments = owner.attachments || [];
+      }
+      drawer(false);
+      $('#notice').textContent = owner.notice;
+    } else if (text) owner.scroll = null;
+    model = data.model || model;
+    retryRequest = null;
+    drafts.delete(owner.id);
+    saveDesktop(true);
+    setConnectionState('connected');
+    void refreshNavigationSummary();
     if (data.trace_id) {
       try {
-        const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store'});
+        const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store',signal:AbortSignal.timeout(5000)});
         if (traceResponse.ok) {
-          const trace = await traceResponse.json();
-          const latest = [...current.messages].reverse().find(message => message.role === 'assistant');
-          if (latest) latest.trace = trace;
-          renderLiveTrace(trace, true);
+          dailyTrace = await traceResponse.json();
+          const reply = owner.messages.find(message => message.id === data.reply);
+          if (reply) reply.trace = dailyTrace;
         }
       } catch {}
     }
-    stamp = `${current.id}:${data.messages.at(-1)?.id || 0}`;
-    drawer(false);
-    model = data.model || model;
-    if (text && !data.messages.some(m=>m.id===data.reply && m.role==='assistant')) throw Error();
-    if (text) {
-      // 请求发出后编辑器只属于下一条草稿，即使用户又输入了相同文字。
-      rememberVisibleSession();
-      drafts.delete(current.id);
-      saveDesktop(true);
-    }
-    setConnectionState('connected');
-    retryRequest = null;
-    renderRecovery();
-    $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
-    await refreshNavigationSummary();
   } catch (error) {
     stamp = '';
     if (text) {
-      if (current.messages.at(-1)?.pending) current.messages.pop();
-      editor.value = [text,editor.value].filter(Boolean).join('\n');
+      if (area === scope) rememberVisibleSession();
+      if (origin.messages.at(-1)?.pending) origin.messages.pop();
+      origin.draft = [text,origin.draft].filter(Boolean).join('\n');
       retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
-      attachments = [...sentImages.map(item => ({...item})), ...attachments];
-      rememberVisibleSession();
+      origin.attachments = [...sentImages, ...(origin.attachments || [])];
+      if (area === scope) {
+        editor.value = origin.draft;
+        attachments = origin.attachments;
+      }
       saveDesktop(true);
-      renderAttachments();
     }
-    requireRefresh(stale, stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。'));
+    origin.notice = stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
+    setConnectionState(stale ? 'stale' : 'offline');
+    if (area === scope) $('#notice').textContent = origin.notice;
   } finally {
     setBusy(scope, false);
     stopLiveTracePolling();
     activeRequestId = null;
-    $('#stopButton').hidden = true;
-    if (!current.messages.some(message => message.trace)) renderLiveTrace(null, true);
-    editor.readOnly = false;
-    $('#sendButton').disabled = !stamp;
-    const follow = target || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
-    render();
-    if (target) show('');
-    else if (opened) show(opened,false);
-    if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
-    jumpLatest.hidden = follow || target;
-    if (follow) {
-      if (text && thread.lastElementChild) feed.scrollTop += thread.lastElementChild.getBoundingClientRect().top-feed.getBoundingClientRect().top-16;
-      else feed.scrollTop = feed.scrollHeight;
+    if (area === scope) {
+      $('#stopButton').hidden = true;
+      renderLiveTrace(dailyTrace, true);
+      editor.readOnly = false;
+      renderRecovery(); renderAttachments();
+      const follow = target || pinnedBottom === feed.scrollTop || feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
+      render();
+      if (target) show('');
+      else if (opened) show(opened,false);
+      jumpLatest.hidden = Boolean(follow);
+      if (target && dailyPositions.has(current.id)) feed.scrollTop=dailyPositions.get(current.id);
+      else if (follow) scrollToLatest();
     }
   }
 }
@@ -2964,24 +3081,31 @@ function hubChoices(content, plan) {
   if (plan.intent === 'approve') button(content,'核对待处理事项',()=>show('待我处理'),'secondary');
 }
 async function runHub(plan, row, action=plan.intent) {
-  if (busyFor('work') || plan.closed || area !== 'work') return;
-  plan.closed = true;
+  if (busyFor('work') || plan.closed || current !== hub) return;
   setBusy('work', true); editor.readOnly = true;
   renderAttachments(); render();
+  try { await executeHubPlan(hub, plan, row, action); }
+  finally {
+    setBusy('work', false);
+    if (current === hub) { editor.readOnly = false; renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; }
+    else { hub.scroll = null; saveDesktop(true); }
+    pollActivity();
+  }
+}
+async function executeHubPlan(owner, plan, row, action=plan.intent) {
+  plan.closed = true;
   try {
-    const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:hub.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:hub.threadId});
-    hub.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
+    const result = row ? await hubRequest('/runtime/work-progress/confirm', {thread_id:owner.threadId,message_id:plan.message_id,prompt:action==='focus' ? `设为当前工作 #${row.id}` : plan.prompt, task_id:row.id, action, revision:row.updated_at, confirmed:true}) : await hubRequest('/task',{prompt:plan.prompt,thread_id:owner.threadId});
+    owner.messages.push({role:'assistant',content:row ? `${row.title} · ${result.message}` : `已创建工作 #${result.id}。可以随时问我进度。`});
   } catch (error) {
-    hub.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
-  } finally {
-    setBusy('work', false); editor.readOnly = false;
-    renderAttachments(); render(); feed.scrollTop = feed.scrollHeight; pollActivity();
+    owner.messages.push({role:'assistant',content:error.message.includes('工作状态') ? '这项工作已变化，请重新查看进度。原要求已保留在对话中。' : '操作结果待核实，请先查看当前工作，避免重复提交。'});
   }
 }
 const outbox = [];
 let acceptingQueue = false;
 function showQueue() {
   const list = $('#outbox'); list.replaceChildren();
+  if (area !== 'work') return;
   for (const [i,text] of outbox.entries()) {
     const row = element(list,'div');
     element(row,'span',`待发送 ${i+1} · ${text}`);
@@ -3010,21 +3134,29 @@ async function submitWorkProgressDialogue(text, queued=false) {
     hub.messages.push({role:'assistant',content:plan.message,plan,inline});
     const directCreate = plan.requires_confirmation && ['create','route'].includes(plan.intent);
     advance = !plan.requires_confirmation || directCreate;
-    $('#notice').textContent = '';
-    if (directCreate) {
-      setBusy('work', false);
-      await runHub(plan);
-    }
+    if (current === hub) $('#notice').textContent = '';
+    if (directCreate) await executeHubPlan(hub, plan);
     await refreshNavigationSummary();
   } catch (error) {
     if (hub.messages.at(-1)?.role==='user') {
       hub.messages.pop();
-      editor.value = [text,editor.value].filter(Boolean).join('\n');
+      hub.draft = [text,current === hub ? editor.value : hub.draft].filter(Boolean).join('\n');
+      if (current === hub) editor.value = hub.draft;
     }
-    $('#notice').textContent = error.message + ' 原要求已保留。';
+    hub.notice = error.message + ' 原要求已保留。';
+    if (current === hub) $('#notice').textContent = hub.notice;
   } finally {
     const follow = feed.scrollHeight-feed.scrollTop-feed.clientHeight<60;
     setBusy('work', false); acceptingQueue = false;
+    if (current !== hub) {
+      hub.scroll = null;
+      if (outbox.length) {
+        hub.draft = [...outbox.splice(0),hub.draft].filter(Boolean).join('\n');
+        hub.notice = '后续消息已退回输入框，请核对后发送。';
+      }
+      saveDesktop(true);
+      return;
+    }
     renderAttachments(); render();
     jumpLatest.hidden = follow;
     if (follow) feed.scrollTop = feed.scrollHeight;
@@ -3037,6 +3169,7 @@ async function submitWorkProgressDialogue(text, queued=false) {
   }
 }
 async function submitMaterialTask(text, sentImages) {
+  const owner = current;
   setBusy('work', true);
   editor.readOnly = $('#sendButton').disabled = true;
   $('#notice').textContent = '正在提交材料任务…';
@@ -3049,48 +3182,79 @@ async function submitMaterialTask(text, sentImages) {
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
     }
     const task = await response.json();
-    editor.value = '';
-    current.messages.push({role:'user', content:text});
-    current.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
-    touchSession(current);
-    $('#notice').textContent = '已交给后台，可以继续聊天。';
+    owner.draft = '';
+    owner.messages.push({role:'user', content:text});
+    owner.messages.push({role:'assistant', content:'材料已交给后台处理。处理过程和结果会显示在「当前工作」中。'});
+    touchSession(owner);
+    owner.notice = '已交给后台，可以继续聊天。';
+    if (current === owner) editor.value = '';
     await pollActivity();
-    show('工作总览', false);
-    detail({id:task.id,title:text.slice(0,100)});
+    if (current === owner) {
+      show('工作总览', false);
+      detail({id:task.id,title:text.slice(0,100)});
+    }
   } catch (error) {
-    attachments = [...sentImages, ...attachments];
-    $('#notice').textContent = error.message || '材料任务提交失败，附件已保留。';
-    renderAttachments();
+    owner.attachments = [...sentImages, ...(current === owner ? attachments : owner.attachments || [])];
+    if (current === owner) attachments = owner.attachments;
+    owner.notice = error.message || '材料任务提交失败，附件已保留。';
   } finally {
-    setBusy('work', false); editor.readOnly = false;
-    renderAttachments(); render();
+    setBusy('work', false);
+    if (current === owner) {
+      editor.readOnly = false;
+      $('#notice').textContent = owner.notice;
+      renderAttachments(); render();
+    } else { owner.scroll = null; saveDesktop(true); }
   }
 }
 async function sendProactive(text) {
-  if (!live || !proactiveCurrent || busyFor('proactive')) return;
-  setBusy('proactive', true); editor.readOnly = true; $('#sendButton').disabled = true;
-  const prompt = text || '继续聊聊';
+  if (!live || !proactiveCurrent || current !== proactiveCurrent || busyFor('proactive')) return;
   const session = proactiveCurrent;
+  const epoch = ++chatRevision;
+  const requestStamp = stamp;
+  const isVisible = () => area === 'proactive' && current === session && chatRevision === epoch;
+  setBusy('proactive', true);
+  const prompt = text || '继续聊聊';
+  session.draft = session.notice = '';
   session.messages.push({role:'user', content:prompt, pending:true});
-  editor.value = ''; render(); feed.scrollTop = feed.scrollHeight;
+  if (isVisible()) {
+    editor.readOnly = true;
+    $('#sendButton').disabled = true;
+    editor.value = '';
+    render();
+    feed.scrollTop = feed.scrollHeight;
+  }
   try {
-    const response = await fetch(`/proactive-session/${session.id}/send`, {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
+    const response = await fetch(`/proactive-session/${session.id}/send`, {method:'POST', headers:{'X-Preview':key,'X-Session':requestStamp,'Origin':location.origin,'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
     if (!response.ok) throw Error();
     const data = await response.json();
     session.messages = data.messages || session.messages.filter(item => !item.pending);
     session.unread = false;
-    $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
+    if (!isVisible()) session.scroll = null;
+    if (isVisible()) $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
   } catch {
     session.messages = session.messages.filter(item => !item.pending);
-    editor.value = prompt;
-    $('#notice').textContent = '消息暂时未确认送达，草稿已保留。';
-  } finally { setBusy('proactive', false); editor.readOnly = false; $('#sendButton').disabled = false; render(); editor.focus(); }
+    session.notice = '消息暂时未确认送达，草稿已保留。';
+    if (isVisible()) {
+      editor.value = [prompt, editor.value].filter(Boolean).join('\n');
+      $('#notice').textContent = '消息暂时未确认送达，草稿已保留。';
+    } else {
+      session.draft = [prompt, session.draft || ''].filter(Boolean).join('\n');
+    }
+  } finally {
+    setBusy('proactive', false);
+    if (isVisible()) {
+      editor.readOnly = false;
+      renderAttachments();
+      render();
+      editor.focus();
+    }
+  }
 }
 function send() {
   if (modelSaving) return;
   clearPrediction();
   const text = editor.value.trim();
-  if (acceptingQueue && text && !attachments.length) {
+  if (area === 'work' && acceptingQueue && text && !attachments.length) {
     outbox.push(text); editor.value=''; showQueue(); return;
   }
   if ((!text && !attachments.length) || busy || $('#sendButton').disabled || attachmentBusy) return;
@@ -3117,7 +3281,7 @@ function send() {
   }
   renderAttachments();
   render();
-  feed.scrollTop = feed.scrollHeight;
+  scrollToLatest();
   jumpLatest.hidden = true;
   editor.focus();
   if (live) {
@@ -3131,9 +3295,19 @@ setConnectionState(connectionState);
 render();
 bindPaneResizers();
 let responsiveResizeTimer;
+let responsiveResizeFrame = 0;
+let lastResponsiveSize = '';
 const observeWorkbenchResize = () => {
   clearTimeout(responsiveResizeTimer);
-  responsiveResizeTimer = setTimeout(syncResponsiveLayout, 80);
+  responsiveResizeTimer = setTimeout(() => {
+    cancelAnimationFrame(responsiveResizeFrame);
+    responsiveResizeFrame = requestAnimationFrame(() => {
+      const size = `${Math.round(workspace?.clientWidth || innerWidth)}x${Math.round(workspace?.clientHeight || innerHeight)}`;
+      if (size === lastResponsiveSize) return;
+      lastResponsiveSize = size;
+      syncResponsiveLayout();
+    });
+  }, 80);
 };
 window.addEventListener('resize', observeWorkbenchResize);
 if (desktop && 'ResizeObserver' in window && workspace) {
@@ -3275,7 +3449,7 @@ function goalCard(parent, task, action) {
   return item;
 }
 async function readActivity(path) {
-  const response = await fetch('/activity'+path,{headers:{'X-Preview':key}});
+  const response = await fetch('/activity'+path,{signal:AbortSignal.timeout(15000),headers:{'X-Preview':key}});
   if (!response.ok) throw Error();
   return response.json();
 }
@@ -3288,11 +3462,12 @@ function activityFingerprintOf(data) {
 }
 async function pollProactiveSession() {
   if (!live || busy || area !== 'proactive' || !proactiveCurrent) return;
-  const session = proactiveCurrent;
+  const session = proactiveCurrent, revision = chatRevision;
   try {
-    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, cache:'no-store'});
+    const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
     if (!response.ok) return;
     const data = await response.json();
+    if (area !== 'proactive' || current !== session || revision !== chatRevision || busy) return;
     const incoming = data.messages || [];
     const previous = session.messages.at(-1)?.id;
     const latest = incoming.at(-1)?.id;
@@ -3300,7 +3475,7 @@ async function pollProactiveSession() {
     const following = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
     session.messages = incoming;
     render();
-    if (following) feed.scrollTop = feed.scrollHeight;
+    if (following) scrollToLatest();
     $('#notice').textContent = '主动聊天有新的消息。';
   } catch { /* 主动聊天刷新失败不打断当前输入，下一轮继续读取 */ }
 }
@@ -3311,22 +3486,20 @@ async function pollConversation() {
   const previousStamp = stamp;
   try {
     const response = await fetch('/chat', {
-      headers:{'X-Preview':key,'X-Session':stamp},
+      signal:AbortSignal.timeout(10000), headers:{...historyHeaders,'X-History-Only':'1','X-Preview':key,'X-Session':stamp},
       cache:'no-store'
     });
     if (!response.ok) return;
     const data = await response.json();
     if (busy || area !== 'daily' || String(data.owner) !== String(current.id) || previousStamp !== stamp) return;
     const incoming = data.messages || [];
-    const previousLast = current.messages.at(-1);
     const incomingLast = incoming.at(-1);
-    if (!incomingLast || String(incomingLast.id) === String(previousLast?.id)) return;
+    if (!applyConversationPage(current,data)) return;
     const following = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
-    current.messages = incoming;
-    stamp = `${current.id}:${incomingLast.id}`;
+    stamp = `${current.id}:${incomingLast?.id || 0}`;
     render();
-    if (following) feed.scrollTop = feed.scrollHeight;
-    $('#notice').textContent = incomingLast.role === 'assistant' ? '收到新的回复。' : '收到新的消息。';
+    if (following) scrollToLatest();
+    $('#notice').textContent = incomingLast?.role === 'assistant' ? '收到新的回复。' : '收到新的消息。';
     await refreshNavigationSummary();
   } catch {
     // 主会话刷新是辅助链路，失败不打断输入；下一轮继续读取。
@@ -3355,10 +3528,10 @@ async function pollActivity() {
     } catch { /* 主动消息状态失败时保留上一次可信状态 */ }
     const fingerprint = activityFingerprintOf(data);
     const pending = data.pending?.length || 0;
-    if (activityFingerprint !== null && fingerprint !== activityFingerprint) {
+    if (area !== 'proactive' && activityFingerprint !== null && fingerprint !== activityFingerprint) {
       $('#notice').textContent = pending ? `有新的后台变化，其中 ${pending} 项需要你处理。` : '后台有新的状态变化，打开「当前工作」查看。';
     }
-    if (completed.length && !busy) {
+    if (area !== 'proactive' && completed.length && !busy) {
       const notice = $('#notice');
       notice.textContent = `${completed.length} 项工作已完成。`;
       button(notice,'查看结果',()=>{ setArea('work'); if (area==='work') openTask(completed[0]); });
@@ -3371,10 +3544,10 @@ async function pollActivity() {
   } catch {
     if (busy || previousStamp !== stamp) return;
     try {
-      const check = await fetch('/chat',{headers:{'X-Preview':key},signal:AbortSignal.timeout(5000)});
+      const check = await fetch('/chat',{headers:{...historyHeaders,'X-Preview':key},signal:AbortSignal.timeout(5000)});
       if (check.ok || check.status === 409) return;
     } catch { /* 两个独立读取均失败 */ }
-    if (!busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
+    if (area === 'daily' && !busy && previousStamp === stamp) requireRefresh(false,'暂时无法连接本机服务。可以继续写草稿，重新连接后再发送。');
   }
 }
 async function readSchedules(path='') {
