@@ -824,7 +824,7 @@ class ProactiveChatRecords(WorkContext):
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def record_control_history(self, prompt, result, *, session_id=None, proactive_session=False, now=None):
+    def record_control_history(self, prompt, result, *, session_id=None, proactive_session=False, now=None, dispatch=None):
         """将控制回执写入原会话，不为主动消息建立工作索引。"""
         now = now or self.clock()
         if isinstance(now, str):
@@ -847,7 +847,17 @@ class ProactiveChatRecords(WorkContext):
             destination = {'proactive_session': True} if proactive_session else {'session_id': owner}
             user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), **destination)
             reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
+            if dispatch is not None:
+                self.require_main_session(owner, db=db)
+                if proactive_session or owner != self._active_session(db):
+                    raise StateConflict('请在原总会话提交修改。')
+                self._register_dispatch(db, reply_id, user_id, dispatch['request_id'], 1, dispatch['proposal'])
             return {'user_message_id': user_id, 'reply_message_id': reply_id, 'session_id': owner}
+
+    @staticmethod
+    def _register_dispatch(db, receipt, origin, request_id, position, proposal):
+        db.execute("""INSERT INTO work_dispatch_operations(receipt,request_id,origin,position,proposal)
+            VALUES (?,?,?,?,?)""", (receipt, request_id, origin, position, json.dumps(proposal, ensure_ascii=False)))
 
     def record_reply_failure(self, result, *, session_id=None, proactive_session=False, now=None):
         """将本轮未生成回复的可见结果写回原会话，避免跨入口只看到用户消息。
@@ -1106,9 +1116,7 @@ class ProactiveChatRecords(WorkContext):
                 for position, proposal in enumerate(work_request['operations'], 1):
                     receipt = message_id if position == 1 else self._append_message(
                         db, 'assistant', source, text, now, session_id=session_id)
-                    db.execute("""INSERT INTO work_dispatch_operations(receipt,request_id,origin,position,proposal)
-                        VALUES (?,?,?,?,?)""", (receipt, work_request['request_id'], origin, position,
-                                                json.dumps(proposal, ensure_ascii=False)))
+                    self._register_dispatch(db, receipt, origin, work_request['request_id'], position, proposal)
             if recall is not None:
                 db.execute('''INSERT INTO main_conversation_memory_recall(message,available,selected,memory_ids,estimated_tokens,diagnostics)
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],

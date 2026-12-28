@@ -842,7 +842,7 @@ class RuntimeStore:
 
     def create_retry(self, task_id, *, require_authorized, overwrite_record_id=None, expected_attempt_id=None,
                      validate_retry=None, record_retry=None, tool_budget_caps=(None, None), preserve_initial_pause=False,
-                     trusted_project_write=False, work_progress_revision=None, calendar_retry=False):
+                     trusted_project_write=False, work_progress_revision=None, calendar_retry=False, initial_grant=None):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             if validate_retry is not None:
@@ -922,6 +922,15 @@ class RuntimeStore:
                                 (previous['id'],)).fetchall()
             if not any(row['role'] == 'user' for row in source):
                 return None
+            if initial_grant is not None:
+                if (permission.state != 'declared' or task['status'] != 'blocked' or overwrite is not None
+                        or self.store.active_multiturn_replay(db, task_id) or self.inputs.first(db, task_id)
+                        or db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND session_id=?
+                            AND side_effect IS NOT 'none' AND status NOT IN ('denied','proposed') LIMIT 1""",
+                            (task_id, previous['id'])).fetchone()):
+                    raise StateConflict('工作已变化或有已发出的操作，请核对后继续。')
+                permission = initial_grant
+                self.set_permission(task_id, permission, session_id=previous['id'], event_type='permission_authorized', db=db)
             if preserve_initial_pause:
                 first_user = next(i for i, row in enumerate(source) if row['role'] == 'user')
                 source = source[:first_user + 1]
@@ -938,7 +947,7 @@ class RuntimeStore:
                 (task_id, previous['id'], source[-1]['id'])).fetchone()
             detail = json.loads(prior['detail']) if prior else {}
             if detail.get('input_id') in copied:
-                if overwrite is not None:
+                if overwrite is not None or initial_grant is not None:
                     self.inputs.rebind_approval(db, task_id, detail['input_id'], copied[detail['input_id']])
                 detail.update(input_id=copied[detail['input_id']], retry_of=prior['id'], through_artifact=db.execute(
                     'SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0])
@@ -4459,10 +4468,32 @@ class RuntimeStore:
                 ORDER BY t.id
             """, {'task_id': task_id})]
 
-    def reject_initial_authorization(self, task_id, tool_record_id, *, session_id, updated_at):
+    def initial_authorization_binding(self, db, owner, task_id):
+        pending = self.pending_initial_authorizations(task_id=task_id, db=db)
+        if not pending:
+            return None
+        # 只允许原总会话对该次输入决定。不能用同一任务早期的回执替代最新输入。
+        row = db.execute("""SELECT c.session_id AS worker_id,s.attempt_id,t.updated_at,t.input_revision,l.receipt
+            FROM runtime_tool_calls c JOIN runtime_tasks t ON t.id=c.task_id
+            JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=t.id
+            JOIN main_work_tasks l ON l.task=t.id JOIN main_conversation_messages m ON m.id=l.receipt
+            LEFT JOIN work_receipt_queue r ON r.receipt=l.receipt
+            LEFT JOIN runtime_input_queue q ON q.id=r.queue_id AND q.task_id=t.id
+            WHERE c.id=? AND t.id=? AND m.session_id=? AND m.role='assistant' AND m.source='reply'
+              AND (c.model_call_id IS NULL OR EXISTS (SELECT 1 FROM runtime_model_calls mc
+                  WHERE mc.id=c.model_call_id AND mc.session_id=c.session_id AND mc.task_id=t.id AND mc.input_event_id=(
+                      SELECT max(id) FROM runtime_events WHERE task_id=t.id AND session_id=c.session_id AND type='user_message')))
+              AND coalesce(l.input_id,q.runtime_message_id)=(SELECT json_extract(detail,'$.input_id')
+                  FROM runtime_events WHERE task_id=t.id AND session_id=c.session_id AND type='user_message'
+                  ORDER BY id DESC LIMIT 1)""", (pending[0]['tool_record_id'], task_id, owner)).fetchone()
+        return dict(row, **pending[0]) if row else None
+
+    def reject_initial_authorization(self, task_id, tool_record_id, *, session_id, updated_at, validate=None):
         """拒绝当前被拦截的工具请求，不撤销已有权限，也不重试任务。"""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
+            if validate is not None:
+                validate(db=db)
             pending = self.pending_initial_authorizations(task_id=task_id, db=db)
             if not pending or pending[0]['tool_record_id'] != tool_record_id:
                 raise StateConflict('这次授权请求已变化或已处理。')

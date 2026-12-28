@@ -102,6 +102,8 @@ def snapshot(db, owner, known, runtime):
         if known.get(str(row['id'])) == revision:
             continue
         item = _card(db, row)
+        if row['status'] == 'blocked' and row['permission_state'] == 'declared':
+            item['initial_authorization'] = runtime.initial_authorization_binding(db, owner, row['id'])
         if deps and not item.get('restricted'):
             item['dependency_status'] = deps['dependency_status']
             item['depends_on'] = [r['task_id'] for r in deps['depends_on'] if r['task_id'] in visible]

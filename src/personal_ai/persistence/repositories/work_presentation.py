@@ -2,6 +2,9 @@
 import json
 from pathlib import Path
 
+from ..database import StateConflict
+from .session_inputs import SessionInputs
+
 
 def attach_receipts(db, messages):
     ids = {m['id']: m for m in messages if m['role'] == 'assistant' and m['source'] in ('reply', 'work_receipt')}
@@ -101,8 +104,36 @@ def requirement_history(db, owner, task_id):
         text = '\n'.join(proposal[k] for k in ('shared_prefix', 'fragment', 'shared_suffix') if proposal.get(k))
         history.append(dict(receipt=message['id'], revision=task['revision'], submitted_at=message['created_at'],
                             text=text, status=status, artifacts=results,
-                            replace_current=message['replacement'], **record))
-    return dict(version=1, session_id=owner, task_id=task_id, requirements=history)
+                            mode=proposal.get('edit_mode'), replace_current=message['replacement'], **record))
+    return dict(version=1, session_id=owner, task_id=task_id, requirements=history,
+                edit_base=edit_base(db, owner, task_id))
+
+
+def edit_base(db, owner, task_id):
+    # 只允许从当前可见的原回执修改；排队也会改变水位，不能仅校验已采用版本。
+    row = db.execute(f"""SELECT t.status, {SessionInputs.DESIRED_SQL} AS revision,
+            max(m.id) AS receipt, g.updated_at AS permission_at
+        FROM runtime_tasks t JOIN runtime_permissions g ON g.task_id=t.id
+        JOIN main_work_tasks l ON l.task=t.id JOIN main_conversation_messages m ON m.id=l.receipt
+        WHERE t.id=? AND m.session_id=? AND t.mode='interactive' AND t.status IN ('running','completed')
+          AND NOT t.session_archived AND t.session_deleted_at IS NULL
+          AND (g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
+          AND EXISTS (SELECT 1 FROM main_work_tasks a JOIN main_conversation_messages r ON r.id=a.receipt
+            LEFT JOIN work_receipt_queue w ON w.receipt=a.receipt
+            LEFT JOIN runtime_input_queue q ON q.id=w.queue_id AND q.task_id=t.id
+            WHERE a.task=t.id AND r.session_id=m.session_id AND coalesce(a.input_id,q.runtime_message_id)=(
+                SELECT json_extract(detail,'$.input_id') FROM runtime_events
+                WHERE task_id=t.id AND type='user_message' ORDER BY id DESC LIMIT 1))
+          AND NOT EXISTS (SELECT 1 FROM runtime_input_queue q WHERE q.task_id=t.id AND q.status='queued'
+            AND NOT EXISTS (SELECT 1 FROM work_receipt_queue w JOIN main_conversation_messages r ON r.id=w.receipt
+                WHERE w.queue_id=q.id AND r.session_id=m.session_id))
+        GROUP BY t.id""", (task_id, owner)).fetchone()
+    return dict(row) if row else None
+
+
+def validate_edit(db, owner, task_id, expected):
+    if edit_base(db, owner, task_id) != expected:
+        raise StateConflict('任务状态、权限或要求已变化，未提交。请刷新后核对修改。')
 
 
 def attach_choices(db, messages):

@@ -1061,7 +1061,7 @@ class RuntimeService:
         return RuntimeHandle(task_id, session, attempt)
 
     async def retry(self, task_id, *, overwrite_record_id=None, expected_attempt_id=None,
-                    validate_retry=None, record_retry=None, preserve_initial_pause=False, work_progress_revision=None):
+                    validate_retry=None, record_retry=None, preserve_initial_pause=False, work_progress_revision=None, initial_grant=None):
         self._require_non_calendar(task_id)
         if task_id in self._jobs or self.is_compacting(task_id):
             return None
@@ -1076,7 +1076,7 @@ class RuntimeService:
                                           trusted_project_write=trusted_write,
                                           overwrite_record_id=overwrite_record_id,
                                           expected_attempt_id=expected_attempt_id,
-                                          validate_retry=validate_retry, record_retry=record_retry,
+                                          validate_retry=validate_retry, record_retry=record_retry, initial_grant=initial_grant,
                                           preserve_initial_pause=preserve_initial_pause,
                                           tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals))
         if retry is None:
@@ -1975,6 +1975,23 @@ class RuntimeService:
 
     async def authorize(self, task_id, capabilities, *, expires_at, read_files=None, write_roots=None,
                         initial=False, renew=False, skill_scripts=None, office=False):
+        prepared = await self._prepare_authorization(task_id, capabilities, expires_at=expires_at,
+            read_files=read_files, write_roots=write_roots, initial=initial, renew=renew,
+            skill_scripts=skill_scripts, office=office)
+        if not prepared:
+            return False
+        broker, proposed, session_id = prepared
+        self.runtime.set_permission(task_id, proposed, session_id=session_id,
+                                    event_type='permission_renewed' if renew else 'permission_authorized')
+        # The running adapter keeps a reference to the original broker.
+        broker.read_roots = proposed.read_roots
+        broker.state, broker.capabilities, broker.expires_at, broker.read_files, broker.write_roots, broker.skill_scripts = (
+            proposed.state, proposed.capabilities, proposed.expires_at, proposed.read_files, proposed.write_roots, proposed.skill_scripts,
+        )
+        return True
+
+    async def _prepare_authorization(self, task_id, capabilities, *, expires_at, read_files=None, write_roots=None,
+                        initial=False, renew=False, skill_scripts=None, office=False):
         self._require_non_calendar(task_id)
         if capabilities:
             with self.runtime.store.session() as db:
@@ -2057,14 +2074,37 @@ class RuntimeService:
         if office:
             proposed.capabilities = proposed.capabilities | {'document.read'}
             proposed.read_files = proposed.read_files | frozenset(map(str, policy.skill_read_paths))
-        self.runtime.set_permission(task_id, proposed, session_id=session_id,
-                                    event_type='permission_renewed' if renew else 'permission_authorized')
-        # The running adapter keeps a reference to the original broker.
-        broker.read_roots = proposed.read_roots
-        broker.state, broker.capabilities, broker.expires_at, broker.read_files, broker.write_roots, broker.skill_scripts = (
-            proposed.state, proposed.capabilities, proposed.expires_at, proposed.read_files, proposed.write_roots, proposed.skill_scripts,
-        )
-        return True
+        return broker, proposed, session_id
+
+    async def authorize_and_retry(self, binding, *, validate, read_file=None):
+        """预检不授予权限；与原输入续接、新尝试在同一事务提交。"""
+        task_id = binding['task_id']
+        tool = binding['tool']
+        capability = {'write': 'artifact.write', 'edit': 'artifact.edit', 'read': 'document.read'}.get(tool)
+        if not capability or (tool == 'read') != bool(read_file):
+            raise StateConflict('请核对文件范围。命令和联网操作不能通过文件授权放行。')
+        scope = {}
+        if tool == 'read':
+            path = Path(read_file)
+            if not path.is_absolute() or path.resolve() != path or protected_project_path(path):
+                raise StateConflict('请选择明确的普通文件，不能授权受保护路径或重定向路径。')
+            scope['read_files'] = [str(path)]
+        else:
+            delivery = self._project_delivery_directory(task_id)
+            if delivery.resolve() != delivery or not delivery.is_dir():
+                raise StateConflict('任务产物目录不可用，请核对后继续。')
+            scope['write_roots'] = [str(delivery)]
+        prepared = await self._prepare_authorization(task_id, [capability], initial=True,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10), **scope)
+        if not prepared or prepared[2] != binding['worker_id']:
+            raise StateConflict('授权请求已变化。')
+        before, proposed, _ = prepared
+        def check(*, db):
+            validate(db=db)
+            if self.runtime.permission_broker(task_id, db=db) != before or proposed.effective_state != 'authorized':
+                raise StateConflict('权限已变化，请重新确认。')
+        return await self.retry(task_id, expected_attempt_id=binding['attempt_id'],
+                                validate_retry=check, initial_grant=proposed)
 
     async def revoke(self, task_id):
         if self.runtime.project_read_roots(task_id):

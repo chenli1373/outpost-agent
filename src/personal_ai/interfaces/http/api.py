@@ -99,7 +99,7 @@ from ...personalization.persona import PersonaChange, PersonaStore
 from ...application.execution_slots import ExecutionSlots
 from ...runtime import RuntimeService, RuntimeStore
 from ...persistence.repositories.session_inputs import SessionInputs
-from ...persistence.repositories.work_presentation import requirement_history
+from ...persistence.repositories.work_presentation import requirement_history, validate_edit
 from ...persistence.repositories.usage_view import task_usage
 from ...application.agent_execution import AgentExecutionService, agent_budget
 from ...runtime.hooks import RuntimeHooks
@@ -671,6 +671,28 @@ class ConversationPrediction(BaseModel):
     draft_revision: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
 
 
+class RequirementBase(BaseModel):
+    model_config = {'extra': 'forbid'}
+    status: Literal['running', 'completed']
+    revision: int = Field(gt=0, le=2**63-1, strict=True)
+    receipt: int = Field(gt=0, le=2**63-1, strict=True)
+    permission_at: str = Field(max_length=64)
+
+
+class TaskChoiceSubmission(BaseModel):
+    model_config = {'extra': 'forbid'}
+    request_id: str = Field(max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$')
+    receipt: int = Field(strict=True, gt=0, lt=2**63)
+
+
+class RequirementEdit(BaseModel):
+    model_config = {'extra': 'forbid'}
+    request_id: str = Field(max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$')
+    prompt: str = Field(min_length=1, max_length=100_000, pattern=r'\S')
+    mode: Literal['append', 'replace']
+    base: RequirementBase
+
+
 class MainConversationPrompt(RuntimePrompt):
     history_limit: int | None = Field(default=None, ge=1, le=100, strict=True)
     model_config = {'extra': 'forbid'}
@@ -987,6 +1009,25 @@ class RuntimeFork(RuntimeSessionName):
 class ProjectSkillBinding(BaseModel):
     project_key: str = Field(min_length=1, max_length=512, pattern=r'\S')
     skill_version: str = Field(min_length=1, max_length=256, pattern=r'\S')
+
+
+class InitialAuthorizationBinding(BaseModel):
+    model_config = {'extra': 'forbid', 'strict': True}
+    task_id: int = Field(gt=0, lt=2**63)
+    worker_id: int = Field(gt=0, lt=2**63)
+    attempt_id: int = Field(gt=0, lt=2**63)
+    receipt: int = Field(gt=0, lt=2**63)
+    input_revision: int = Field(gt=0, lt=2**63)
+    tool_record_id: int = Field(gt=0, lt=2**63)
+    tool: Literal['read', 'write', 'edit', 'web_fetch', 'bash']
+    updated_at: str = Field(max_length=64)
+
+
+class InitialFileDecision(BaseModel):
+    model_config = {'extra': 'forbid'}
+    binding: InitialAuthorizationBinding
+    action: Literal['reject', 'allow_delivery_10m', 'allow_read_file_10m']
+    read_file: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class RuntimeAuthorization(BaseModel):
@@ -4036,7 +4077,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
         async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
-                                    wechat_generation=None, choice=None, selected=None):
+                                    wechat_generation=None, choice=None, selected=None, edit=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -4062,7 +4103,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
                 if selected is not None and selected not in candidates:
                     current = live.get(selected['id'])
-                    if (action != 'resume' or choice is not None or current is None
+                    if (action != 'resume' or choice is not None or edit is not None or current is None
                             or current['directory'] != selected['directory']
                             or (wechat_generation is not None and not clawbot.connector.is_shared(selected['id']))):
                         raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
@@ -4112,11 +4153,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if not workspace_rows([selected], workspace, runtime_service.runtime, launch_directory,
                                           current_aliases, local_text=local_text):
                         raise StateConflict('来源目录绑定已变化，请重新核对。未执行。')
+                if edit is not None:
+                    owner = edit['owner']
+                    proactive.require_main_session(owner, db=db)
+                    if proactive._active_session(db) != owner:
+                        raise StateConflict('总会话已切换，未提交。')
+                    validate_edit(db, owner, selected['id'], edit['base'])
                 if selected not in proactive.direct_work_candidates(receipt, connection=db):
                     raise StateConflict('目标任务已变化，请重新核对。')
                 if wechat_generation is not None and selected['id'] not in clawbot.connector.shared_task_ids(db, wechat_generation):
                     raise StateConflict('原工作已不在共享范围内。')
                 if choice is not None:
+                    if choice.channel == 'desktop':
+                        proactive.require_main_session(choice.owner, db=db)
+                        if proactive._active_session(db) != choice.owner:
+                            raise StateConflict('请在原总会话重新核对。')
                     choice.consume(db, route, selected)
 
             pinned = bool(route.get('pinned'))
@@ -5513,6 +5564,36 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def cancel_runtime_task(task_id: int):
             return await lifecycle().cancel(task_id)
 
+        @app.post('/main-conversation/{session_id}/tasks/{task_id}/initial-authorization')
+        async def decide_initial_authorization(session_id: int, task_id: int, request: InitialFileDecision):
+            binding = request.binding
+            if task_id != binding.task_id or not 0 < session_id < 2**63:
+                raise StateConflict('工作与原授权请求不一致。')
+            runtime = runtime_service.runtime
+            def validate(*, db):
+                proactive.require_main_session(session_id, db=db)
+                if (proactive._active_session(db) != session_id or
+                        runtime.initial_authorization_binding(db, session_id, task_id) != binding.model_dump()):
+                    raise StateConflict('授权请求已变化或已处理，请刷新原任务。')
+            with store.session() as db:
+                db.execute('BEGIN')
+                validate(db=db)
+            if request.action == 'reject':
+                runtime.reject_initial_authorization(task_id, binding.tool_record_id,
+                    session_id=binding.worker_id, updated_at=binding.updated_at, validate=validate)
+                return dict(task_id=task_id, status='rejected')
+            if (request.action == 'allow_read_file_10m') != bool(request.read_file):
+                raise HTTPException(422, '授权类型与文件范围不一致。')
+            require_task_model(task_id)
+            try:
+                handle = await runtime_service.authorize_and_retry(binding.model_dump(), validate=validate,
+                                                                    read_file=request.read_file)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+            if handle is None:
+                raise StateConflict('当前无法继续执行，未授权。')
+            return dict(task_id=task_id, session_id=handle.session_id, status='running')
+
         @app.post('/runtime/tasks/{task_id}/authorize')
         async def authorize_runtime_task(task_id: int, request: RuntimeAuthorization):
             if any(capability.startswith('mcp:') and capability not in registered_mcp_tools
@@ -6119,6 +6200,24 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     def companion_usage(session_id: int):
         return proactive.session_usage(session_id, main=False)
 
+    @app.post('/main-conversation/{session_id}/tasks/{task_id}/choice')
+    async def choose_main_task(session_id: int, task_id: int, request: TaskChoiceSubmission):
+        if not managed_runtime or not (0 < session_id < 2**63 and 0 < task_id < 2**63):
+            raise StateConflict('无法定位原工作，请刷新。')
+        proactive.require_main_session(session_id)
+        card = dict(owner=session_id, task_id=task_id, receipt=request.receipt)
+        prompt = MainConversationPrompt(prompt='选择这项工作', request_id=request.request_id, entry='desktop', history_limit=20)
+        return await reply_main_conversation(prompt, session_id=session_id, card=card)
+
+    @app.post('/main-conversation/{session_id}/tasks/{task_id}/requirements')
+    async def edit_main_requirements(session_id: int, task_id: int, request: RequirementEdit):
+        if not managed_runtime or not (0 < session_id < 2**63 and 0 < task_id < 2**63):
+            raise StateConflict('无法定位原工作，请刷新。')
+        proactive.require_main_session(session_id)
+        edit = dict(owner=session_id, task_id=task_id, mode=request.mode, base=request.base.model_dump())
+        prompt = MainConversationPrompt(prompt=request.prompt, request_id=request.request_id, entry='desktop')
+        return await reply_main_conversation(prompt, session_id=session_id, card=edit)
+
     @app.get('/main-conversation/{session_id}/tasks/{task_id}/requirements')
     def main_task_requirements(session_id: int, task_id: int):
         with store.session() as db:
@@ -6638,7 +6737,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         label = {'time':'已更新时间','text':'已更新内容','run':'已提交运行','cancel':'已取消','resume':'已恢复','pause':'已暂停'}[action]
         return f'计划 #{number} {label}。'
 
-    async def _reply_main_conversation(request: MainConversationPrompt, *, bound_owner, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None):
+    async def _reply_main_conversation(request: MainConversationPrompt, *, bound_owner, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None, card=None):
         if request.references or request.reference_configuration is not None:
             raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
 
@@ -6687,11 +6786,41 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
             interrupt_automatic_chat()
+            if card and proactive.active_session_id() != bound_owner:
+                raise StateConflict('请在原总会话核对任务。')
+            if card and 'base' in card:
+                edit = card
+                # 卡片已经明确目标和动作。使用同一 Main 请求账本与派发回执，不让模型再次猜目标。
+                task_id = edit['task_id']
+                selected = next((r for r in original_tasks if r['id'] == task_id), None)
+                if selected is None:
+                    raise StateConflict('请在原总会话核对任务。')
+                with store.session() as db:
+                    validate_edit(db, bound_owner, task_id, edit['base'])
+                proposal = dict(action='resume', fragment=request.prompt, edit_mode=edit['mode'],
+                                replace_current=edit['mode'] == 'replace')
+                reply = proactive.record_control_history(request.prompt, '已接收，正在核对要求。', session_id=bound_owner,
+                    dispatch=dict(request_id=request_id, proposal=proposal))
+                receipt = reply['reply_message_id']
+                operation = f'dispatch:{receipt}'
+                try:
+                    result = await start_direct_work(request.prompt, proposal, receipt=receipt, entry=request.entry,
+                        request_id=operation, original_tasks=[selected], selected=selected, edit=edit,
+                        artifact_boundary=artifact_boundary, aliases=snapshot[2])
+                except (StateConflict, HTTPException) as error:
+                    result = dict(started=False, message=str(error.detail if isinstance(error, HTTPException) else error))
+                if result.get('started') is False:
+                    result['status'] = 'rejected'
+                    proactive.resolve_dispatch(receipt, 'rejected', result['message'])
+                item = dict(result, receipt=receipt, operation_id=operation, origin=reply['user_message_id'], position=1)
+                return dict(message_id=receipt, conversation_space='main', session_kind='main_conversation',
+                            work_task=item, work_operations=[item])
             calendar_chat = (managed_runtime and not is_proactive and not request.images and not request.draft_base
                              and (wechat_generation is not None or request.entry == 'desktop'))
             choice_channel = f'wechat:{wechat_generation}' if wechat_generation is not None else request.entry
             if (not is_proactive and managed_runtime and not request.images and not request.draft_base
-                    and (selection := WorkChoice.selection(proactive, bound_owner, request.prompt))):
+                    and (selection := ((card['receipt'], card['task_id']) if card else
+                                       WorkChoice.selection(proactive, bound_owner, request.prompt)))):
                 receipt, number = selection
                 pending = WorkChoice(proactive, choice_channel, bound_owner, receipt)
                 operation = f'dispatch:{receipt}'
@@ -6701,7 +6830,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         receipt=receipt, entry='wechat' if wechat_generation is not None else request.entry,
                         request_id=operation, original_tasks=[selected], artifact_boundary=boundary, aliases=snapshot[2],
                         wechat_generation=wechat_generation, choice=pending, selected=selected)
-                    text = result.get('message') or f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。'
+                    text = result.get('message') or ('已选择，要求已交给原任务。' if card else
+                        f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。')
                 except (StateConflict, HTTPException) as error:
                     text = str(error.detail if isinstance(error, HTTPException) else error)
                     result = dict(started=False, status='rejected', message=text)
@@ -6944,7 +7074,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def reply_main_conversation(request: MainConversationPrompt, *, proactive_session_id=None,
                                       wechat_generation=None, session_id=None,
-                                      request_id=None, conversation_hints=None):
+                                      request_id=None, conversation_hints=None, card=None):
         if contains_credential(request.prompt):
             raise StateConflict('消息可能含有凭据，未发送给模型。请移除凭据后再试。')
         request_id = request_id or request.request_id
@@ -6960,7 +7090,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         envelope = make_request(
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
-            previous_context={'answer_to': request.answer_to, 'draft_base': request.draft_base,
+            previous_context={**({'task_card': card} if card else {}),
+                              'answer_to': request.answer_to, 'draft_base': request.draft_base,
                               'binding': wechat_generation,
                               'controls': request.client_controls, 'shown_materials': request.shown_materials, 'model': request.model_alias},
         )
@@ -6979,7 +7110,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = await _reply_main_conversation(request, bound_owner=bound_owner, proactive_session_id=proactive_session_id,
                                                     wechat_generation=wechat_generation,
                                                     session_id=session_id, request_id=envelope.request_id,
-                                                    conversation_hints=conversation_hints)
+                                                    conversation_hints=conversation_hints, card=card)
         except asyncio.CancelledError:
             trace_store.finish_operation(conversation_operation, status='cancelled', summary='普通会话被用户中断', error_category='user_interrupt')
             ledger.finish(envelope.request_id, status='cancelled', decision={
