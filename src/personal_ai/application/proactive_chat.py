@@ -255,7 +255,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                 and hints.get('dispatch') and previous and previous['role'] == 'user')
         if local_discussion:
             control += ('讨论具体项目的方案、取舍和后续要求但不执行时，使用 discuss_work 直接给出完整回复。'
-                        '这只是对话，不是派发。继续讨论时引用该主题先前的独特原话。普通问答和闲聊直接回答。')
+                        '首次征集具体工作方案也是讨论，不要等用户做出选择才关联。使用用户原话中的主题作为标题。'
+                        '这只是对话，不是派发。继续讨论时引用该主题先前的独特原话，选项标题应包含原编号。普通问答和闲聊直接回答。')
         controls = ()
         # 桌面总会话的自然语言也必须能进入定时任务协议；其他客户端控制仍由显式
         # client_controls 开关授予，避免普通聊天误触发本地状态操作。
@@ -572,12 +573,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 raise StateConflict('这轮讨论与原会话不匹配。')
             quotes = [q for q in route.context_quotes or () if any(q in text for text in evidence.values())]
             discussion = dict(origin=previous['id'], title=route.display_title, quotes=quotes)
-            if route.choice:
-                sources = [row['id'] for row in history[:-1] if row['role'] == 'assistant'
-                           and route.choice.option in evidence.get(row['id'], '')]
-                if len(sources) == 1:
-                    discussion['choice'] = dict(proposal=sources[0], **route.choice.model_dump())
-                    quotes.append(route.choice.option)
+            choice = work_identity.discussion_choice(history, evidence, route.choice)
+            if choice:
+                discussion['choice'] = choice
+                quotes.append(choice['option'])
             route = None
         new_draft = bool(route and route.action == 'draft')
         if new_draft:

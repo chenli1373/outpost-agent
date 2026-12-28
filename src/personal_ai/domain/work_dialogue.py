@@ -33,6 +33,54 @@ def decision_evidence(text):
                 and not re.search('不要|不选|不同意|不采用|没选|不确定|假如|如果|要是|[？?]', text))
 
 
+_ORDINAL = r'(?:[一二三四五六七八九十]|[0-9]+|[A-Za-z])'
+_SELECTED = re.compile(rf'(?:方案|选项|第|选|用|按)\s*({_ORDINAL})(?![a-zA-Z0-9一二三四五六七八九十])')
+_OPTION = re.compile(rf'^[*# >-]*(?:(?:方案|选项|第)\s*)?({_ORDINAL})(?:[个种项])?(?=[\s、.．:：)）*]|$)')
+
+
+def _ordinal(value):
+    digits = '一二三四五六七八九十'
+    return str(digits.index(value) + 1) if value in digits else value.upper()
+
+
+def selected_title(decision, option):
+    """主会话派发及后台摘要用同一标准核对选项，只引用标题，不扩大同意范围。"""
+    if not decision_evidence(decision):
+        return None
+    title = re.split(r'[。；，｜|\n]', option, maxsplit=1)[0].strip()
+    choice = _OPTION.match(normalize('NFKC', title))
+    requested = {_ordinal(value) for value in _SELECTED.findall(normalize('NFKC', decision))}
+    if requested and (not choice or requested != {_ordinal(choice[1])}):
+        return None
+    label, separator, _ = title.partition('：')
+    if separator and not choice:
+        title = label.strip()
+    return title or None
+
+
+def numbered_choice(text, proposal):
+    """只消解紧邻回复中有唯一明确编号的选择，不据此判断意图或发起工作。"""
+    decision = re.split(r'[。，,；！\n]', text, 1)[0].strip()
+    if not re.fullmatch(rf'(?:我|那|还是|就|决定|确定|最终)*(?:选择?|用|按|采用)(?:方案|选项|第)?'
+                        rf'\s*{_ORDINAL}(?:个|项|种|套)?(?:方案)?(?:吧|了)?', decision):
+        return None
+    if '```' in proposal or '~~~' in proposal:
+        return None
+    options = {}
+    for line in proposal.splitlines():
+        label = _OPTION.match(normalize('NFKC', line))
+        if label:
+            index = _ordinal(label[1])
+            if index in options:
+                return None
+            options[index] = line.strip()
+    if len(options) < 2:
+        return None
+    titles = [title for option in options.values() if (title := selected_title(decision, option))]
+    if len(titles) == 1 and 2 <= len(titles[0]) <= 120:
+        return decision, titles[0]
+
+
 # 这只用于选取同一主题下可供核对的历史原话，不推断长期个人记忆或任何授权。
 _STANDING = re.compile(r'我(?:们)?(?:习惯|偏好)|默认|一律|长期|始终|今后|以后|从现在起|'
                        r'每(?:一)?(?:次|份|篇|期|版|轮|周|月|年|天|回|批)|直到.+(?:结束|完成|为止)|'

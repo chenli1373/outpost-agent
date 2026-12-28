@@ -1,7 +1,7 @@
 """本机总会话的工作身份。焦点与历史快照仍按会话管理，不从标题推断同一工作。"""
 import json
 
-from ...domain.work_dialogue import decision_evidence, names_discussion, standing_statements
+from ...domain.work_dialogue import names_discussion, numbered_choice, selected_title, standing_statements, title_key
 from ...personalization.privacy import contains_credential
 from . import work_dreams, work_items
 
@@ -67,6 +67,41 @@ def _attach(db, owner, number, messages):
         work_dreams.touch(db, owner, number)
 
 
+def discussion_choice(history, visible, offered):
+    """讨论工具已确认这轮是工作讨论。只在已发送且可作为依据的历史内定址。"""
+    if len(history) >= 3:
+        question, answer, current = history[-3:]
+        if (question['source'] == 'user' and answer['source'] == 'reply'
+                and question['id'] in visible and answer['id'] in visible):
+            pair = numbered_choice(current['content'], visible[answer['id']])
+            if pair and (not offered or offered.option in pair[1]):
+                return dict(proposal=answer['id'], decision=pair[0], option=pair[1],
+                            preceding=(question['id'], visible[question['id']], visible[answer['id']]))
+    if not offered or not selected_title(offered.decision, offered.option):
+        return None
+    sources = [row['id'] for row in history[:-1] if row['source'] == 'reply'
+               and offered.option in visible.get(row['id'], '')]
+    if len(sources) == 1:
+        return dict(proposal=sources[0], **offered.model_dump())
+
+
+def _previous_pair(db, owner, origin, title, choice):
+    """首次普通问答到下一轮才明确属于工作时，核对完整原文、主题及相邻关系。"""
+    question, prompt, answer = choice['preceding']
+    topic = title_key(title)
+    if len(topic) < 4 or topic not in title_key(prompt) or contains_credential(prompt) or contains_credential(answer):
+        return []
+    rows = db.execute("""SELECT m.id,m.source,m.content,
+        EXISTS (SELECT 1 FROM main_work_changes WHERE owner=m.session_id AND message=m.id)
+        OR EXISTS (SELECT 1 FROM main_work_members WHERE message=m.id)
+        OR EXISTS (SELECT 1 FROM work_dispatch_operations WHERE origin=m.id OR receipt=m.id)
+        FROM main_conversation_messages m WHERE m.session_id=? AND m.id>=? AND m.id<?
+        ORDER BY m.id LIMIT 3""", (owner, question, origin)).fetchall()
+    if list(map(tuple, rows)) != [(question, 'user', prompt, 0), (choice['proposal'], 'reply', answer, 0)]:
+        return []
+    return [question, choice['proposal']]
+
+
 def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None, link=None):
     if work_dreams.excluded(db, owner):
         return
@@ -77,6 +112,9 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
         AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)''',
         (owner, origin, reply)).fetchone():
         return
+    preceding = _previous_pair(db, owner, origin, title, choice) if choice and 'preceding' in choice else []
+    if choice:
+        choice = {key: value for key, value in choice.items() if key != 'preceding'}
     # 显式焦点已在写消息时绑定；同一回执的重放不增加版本。
     if db.execute('SELECT 1 FROM main_work_members WHERE message=?', (reply,)).fetchone():
         if choice:
@@ -95,7 +133,8 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
         db.execute('''INSERT OR IGNORE INTO main_work_items(owner,number,title,state,note,revision,origin)
             SELECT ?,number,title,'进行中','',0,origin FROM main_work_items WHERE owner=? AND number=?''',
             (owner, link['origin'], number))
-    number = number or _by_evidence(db, owner, origin, quotes)
+    if not preceding:
+        number = number or _by_evidence(db, owner, origin, quotes)
     if number is None:
         number = _create(db, owner, title, discussion=task is None)
     else:
@@ -105,7 +144,7 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
             state=CASE WHEN ? AND state='讨论中' THEN '进行中' ELSE state END WHERE owner=? AND number=?''',
                    (owner, task is not None, owner, number))
     # 复合委托的整段原文不能归入其中一项。分项要求由已核验的 dispatch operation 提供。
-    _attach(db, owner, number, [reply] if batch else [origin, reply])
+    _attach(db, owner, number, [reply] if batch else [*preceding, origin, reply])
     if choice:
         _connect_choice(db, owner, origin, **choice)
 
@@ -128,7 +167,7 @@ def accepted(db, receipt, task):
 
 
 def _connect_choice(db, owner, origin, *, proposal, decision, option):
-    if not decision_evidence(decision) or contains_credential(option):
+    if contains_credential(option) or not selected_title(decision, option):
         return
     row = db.execute('''SELECT u.content, a.content FROM main_conversation_messages u
         JOIN main_work_members w ON w.message=u.id
@@ -169,7 +208,7 @@ def selected_options(records, visible, quotes):
             if not any(decision in quote and quote in user for quote in quotes):
                 continue
             start = row['option_start']
-            option = visible[row['proposal']][start:start+row['option_length']]
+            option = selected_title(decision, visible[row['proposal']][start:start+row['option_length']])
             if option and not any(option in q or q in option for q in quotes):
                 return [option]
             break
