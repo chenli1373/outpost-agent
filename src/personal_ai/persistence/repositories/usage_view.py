@@ -1,0 +1,74 @@
+"""从调用记录投影用量。Trace 只提供时间，不将其计作额外调用。"""
+from datetime import datetime
+
+from ..database import Store
+
+
+def summarize(rows):
+    summary = Store.call_usage(rows)
+    if not rows:
+        status = 'unknown'
+    elif summary['tokens'] is not None:
+        status = 'reported'
+    elif any(r['pending'] for r in rows):
+        status = 'pending'
+    else:
+        status = 'partial' if summary['reported_tokens'] is not None else 'unknown'
+    return dict(summary, token_status=status)
+
+
+def conversation_calls(db, owner, *, main):
+    column, other = ('main_session_id', 'proactive_session_id') if main else ('proactive_session_id', 'main_session_id')
+    return [dict(row) for row in db.execute(f'''SELECT 'dispatch:'||c.id AS call_id,
+            g.id AS generation_id,g.message_id,g.source,c.stage,c.model,c.tokens,c.tokens_partial,
+            c.token_usage,c.elapsed_seconds,c.stop_reason='pending' AS pending,
+            (SELECT strftime('%Y-%m-%dT%H:%M:%SZ',min(o.created_at)) FROM trace_operations o
+             WHERE o.kind='dispatch' AND o.receipt=c.id) AS started_at
+        FROM main_conversation_generations g JOIN model_calls c ON c.owner=g.id AND c.kind='main_conversation'
+        WHERE g.{column}=? AND g.{other} IS NULL ORDER BY c.id''', (owner,))]
+
+
+def conversation_usage(db, owner, *, main, now):
+    calls = conversation_calls(db, owner, main=main)
+    today = now.astimezone().date()
+    dated = [row for row in calls if row['started_at'] and
+             datetime.fromisoformat(row['started_at']).astimezone().date() == today]
+    latest = db.execute('''SELECT id,message_id,status,started_at FROM main_conversation_generations
+        WHERE main_session_id IS ? AND proactive_session_id IS ? ORDER BY id DESC LIMIT 1''',
+        (owner if main else None, None if main else owner)).fetchone()
+    turn = [row for row in calls if latest and row['generation_id'] == latest['id']]
+    return dict(version=1, session_id=owner, role='main' if main else 'companion',
+                as_of=now.isoformat(), session=summarize(calls), today=summarize(dated),
+                undated_calls=sum(not r['started_at'] for r in calls),
+                latest=dict(latest) | summarize(turn) if latest else None,
+                calls=[{k:v for k,v in row.items() if k != 'token_usage'} for row in turn])
+
+
+def task_usage(db, task_id):
+    """一次物理调用只出现一次，压缩与审批独列，不从任务总量倒推本轮。"""
+    task = db.execute('''SELECT input_revision FROM runtime_tasks WHERE id=?
+        AND session_deleted_at IS NULL AND session_archived=0''', (task_id,)).fetchone()
+    if not task:
+        raise KeyError(task_id)
+    calls = [dict(r) for r in db.execute('''WITH summaries AS (
+        SELECT json_extract(detail,'$.model_call_id') AS id FROM runtime_events
+        WHERE task_id=:task AND type='context_summary_started')
+        SELECT 'runtime:'||c.id AS call_id,c.started_at,c.finished_at,c.status='started' AS pending,
+            c.tokens,c.tokens_partial,c.token_usage,s.attempt_id,c.session_id,
+            json_extract(c.model_selection,'$.model') AS model,
+            json_extract(e.detail,'$.task_revision') AS revision,
+            CASE WHEN c.id IN (SELECT id FROM summaries) THEN 'summary' ELSE 'worker' END AS role,
+            max(0,(julianday(c.finished_at)-julianday(c.started_at))*86400) AS elapsed_seconds
+        FROM runtime_model_calls c JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=c.task_id
+        LEFT JOIN runtime_events e ON e.id=c.input_event_id AND e.task_id=c.task_id AND e.type='user_message'
+        WHERE c.task_id=:task ORDER BY c.id''', {'task': task_id})]
+    reviews = [dict(r) for r in db.execute('''SELECT 'dispatch:'||id AS call_id,'approval' AS role,
+        model,tokens,tokens_partial,token_usage,elapsed_seconds,stop_reason='pending' AS pending,
+        (SELECT strftime('%Y-%m-%dT%H:%M:%SZ',min(created_at)) FROM trace_operations
+         WHERE kind='dispatch' AND receipt=c.id) AS started_at
+        FROM model_calls c WHERE kind='approval_review' AND owner=? ORDER BY id''', (task_id,))]
+    revision = task['input_revision']
+    return dict(version=1, task_id=task_id, revision=revision, total=summarize(calls),
+                current=summarize([r for r in calls if revision and r['revision'] == revision]),
+                summaries=summarize([r for r in calls if r['role'] == 'summary']), approvals=summarize(reviews),
+                calls=[{k:v for k,v in row.items() if k != 'token_usage'} for row in calls + reviews])

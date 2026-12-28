@@ -63,10 +63,12 @@ def work_preview_text(plan, channel, *, receipt=None):
               'output_limit': '输出被截断', 'iteration_limit': '轮次用尽'}
     labels = {row.get('project_label') for row in plan['candidates']}
     for row in plan['candidates']:
-        title = row['title'].partition('\n')[0].strip()[:48]
+        concise = (channel == 'desktop' and plan['intent'] in {'inspect', 'summarize'}
+                   and not requested and row.get('display_title'))
+        title = (row['display_title'] if concise else row['title']).partition('\n')[0].strip()[:48]
         if channel != 'wechat' and len(labels) > 1 and row.get('project_label'):
             title += ' · ' + row['project_label'].splitlines()[0][:48]
-        if channel != 'wechat' and (plan['intent'] in DISPLAY_POLICIES or plan['intent'] == 'inspect'):
+        if not concise and channel != 'wechat' and (plan['intent'] in DISPLAY_POLICIES or plan['intent'] == 'inspect'):
             if row.get('pinned'):
                 title += ' · 已固定'
             elif row.get('collapsed'):
@@ -88,7 +90,7 @@ def work_preview_text(plan, channel, *, receipt=None):
                     state += ' · 前置结果已换版，本项可能过期，未自动重做'
         if row.get('execution_wait_reason'):
             state = '排队中 · ' + row['execution_wait_reason']
-        if row.get('execution_priority') or plan['intent'] in PRIORITY_ACTIONS or plan['intent'] == 'inspect':
+        if row.get('execution_priority') or plan['intent'] in PRIORITY_ACTIONS or (plan['intent'] == 'inspect' and not concise):
             state += f" · {PRIORITY_LABELS[row.get('execution_priority', 0)]}优先级"
         if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
             state += ' · ' + reason
@@ -99,7 +101,7 @@ def work_preview_text(plan, channel, *, receipt=None):
             if row['status'] == 'completed' and desired != row.get('input_revision'):
                 state = '仍有要求排队'
             if desired == applied == result:
-                state += f' · 结果对应第 {result} 版要求'
+                state += '' if concise else f' · 结果对应第 {result} 版要求'
             else:
                 state += f' · 已接收第 {desired} 版要求'
                 if applied and row['status'] not in {'failed', 'cancelled', 'interrupted'}:
@@ -114,7 +116,7 @@ def work_preview_text(plan, channel, *, receipt=None):
             if (row['status'] == 'cancelled' and 'has_artifacts' in row and not row['has_artifacts']
                     and not row.get('latest_version') and not row.get('deliveries')):
                 state += ' · 没有登记产物'
-            if version := row.get('latest_version'):
+            if (version := row.get('latest_version')) and (not concise or not row.get('result_revision')):
                 state += f' · 最新回复第 {version} 版'
                 # 产物自增的版本不能证明这份回复采用了哪次用户输入。
                 if 'result_revision' in row and row['result_revision'] is None:
@@ -126,12 +128,19 @@ def work_preview_text(plan, channel, *, receipt=None):
                     state += (f" · 另有 {drafts['count']} 条补充要求保留为草稿，未生效"
                               f"（最近回执 #{drafts['latest_receipt']}），如仍需要请核对后重新提交")
                 for delivery in row.get('deliveries', ()):
+                    if concise:
+                        if delivery['status'] != '已保存在本机':
+                            state += f" · {delivery['channel']}：{delivery['status']}"
+                        continue
                     state += f" · 产物 #{delivery['artifact_id']}（第 {delivery['version']} 版）{delivery['channel']}：{delivery['status']}"
         if row.get('archive_warning'):
             state += ' · ' + row['archive_warning']
         sequence = row.get('dispatch_sequence')
         prefix = f'第 {sequence} 项 · ' if sequence is not None else ''
-        lines.append(f"{prefix}#{row['id']} · {title} · {state}")
+        if concise:
+            lines.append(f'{title}：{state}')
+        else:
+            lines.append(f"{prefix}#{row['id']} · {title} · {state}")
         if (channel != 'wechat' and plan['intent'] in {'inspect', 'summarize'} and str(row['id']) in requested
                 and row['status'] == 'completed'):
             if reason := row.get('excerpt_restriction'):

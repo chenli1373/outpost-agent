@@ -14,6 +14,8 @@ from ..database import StateConflict
 from .. import chat_schema
 from . import work_dreams, work_items, work_outputs
 from .session_inputs import SessionInputs
+from .usage_view import conversation_calls, conversation_usage, summarize
+from .work_presentation import attach_choices, attach_receipts
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -407,13 +409,21 @@ class ProactiveChatRecords(WorkContext):
             if state['daily_date'] != today:
                 state.update(daily_date=today, generated_count=0, sent_count=0)
             state['cost'] = {'status': 'unknown', 'amount': None}
-            rows = [dict(row) for row in db.execute("SELECT * FROM model_calls WHERE kind='main_conversation' ORDER BY id")]
-            state['usage'] = self.store.call_usage(rows)
             owner = (session_id or state['session_id']) if main else state['proactive_session_id']
+            state['usage'] = summarize(conversation_calls(db, owner, main=main))
             column = 'main_session_id' if main else 'proactive_session_id'
             state['generations'] = [dict(row) for row in db.execute(
                 f'SELECT * FROM main_conversation_generations WHERE {column}=? ORDER BY id DESC LIMIT 32', (owner,))]
             return state
+
+    def session_usage(self, owner, *, main):
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            if main:
+                self.require_main_session(owner, db=db, allow_archived=True)
+            elif not db.execute('SELECT 1 FROM proactive_chat_sessions WHERE session_id=?', (owner,)).fetchone():
+                raise KeyError(owner)
+            return conversation_usage(db, owner, main=main, now=self.clock())
 
     @staticmethod
     def _parse_clock(value):
@@ -1605,7 +1615,7 @@ class ProactiveChatRecords(WorkContext):
                 WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def messages(self, *, limit=None, before_id=None, session_id=None, proactive_session=False, display=False, include_notices=True):
+    def messages(self, *, limit=None, before_id=None, session_id=None, proactive_session=False, display=False, include_notices=True, structured=False):
         """Return visible conversation messages, optionally paging backwards by message id.
 
         ``limit`` and ``before_id`` are presentation concerns. Agent context callers keep
@@ -1630,7 +1640,15 @@ class ProactiveChatRecords(WorkContext):
                 params.append(before_id)
             if not include_notices:
                 visible += " AND source!='work_notice'"
-            if limit is None:
-                return [dict(row) for row in db.execute(visible + ' ORDER BY id', params)]
-            params.append(limit)
-            return list(reversed([dict(row) for row in db.execute(visible + ' ORDER BY id DESC LIMIT ?', params)]))
+            if limit is not None:
+                visible += ' ORDER BY id DESC LIMIT ?'
+                params.append(limit)
+            else:
+                visible += ' ORDER BY id'
+            rows = [dict(row) for row in db.execute(visible, params)]
+            if limit is not None:
+                rows.reverse()
+            if structured and display and not proactive_session:
+                attach_receipts(db, rows)
+                attach_choices(db, rows)
+            return rows

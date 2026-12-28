@@ -99,6 +99,8 @@ from ...personalization.persona import PersonaChange, PersonaStore
 from ...application.execution_slots import ExecutionSlots
 from ...runtime import RuntimeService, RuntimeStore
 from ...persistence.repositories.session_inputs import SessionInputs
+from ...persistence.repositories.work_presentation import requirement_history
+from ...persistence.repositories.usage_view import task_usage
 from ...application.agent_execution import AgentExecutionService, agent_budget
 from ...runtime.hooks import RuntimeHooks
 from ...runtime.docker_sandbox import DockerSandbox
@@ -2795,17 +2797,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             aliases = dict(db.execute('SELECT name,directory FROM runtime_project_aliases'))
             # 仅本机原总会话可用已接单的共同要求定位分项，材料重建后不再引用旧要求。
             topics = {}
+            rows = work_sessions(db, owner=owner)
             if local_topics and owner is not None:
-                for task, prefix, suffix in db.execute("""SELECT d.task,
+                by_id = {row['id']: row for row in rows}
+                for task, title, summary, prefix, suffix in db.execute("""SELECT d.task,
+                        json_extract(o.proposal,'$.display_title'),json_extract(o.proposal,'$.goal_summary'),
                         json_extract(o.proposal,'$.shared_prefix'),json_extract(o.proposal,'$.shared_suffix')
                         FROM work_dispatch_sequences d JOIN work_dispatch_operations o
                         ON o.receipt=d.first_receipt AND o.origin=d.origin
                         WHERE d.owner=? AND o.status='accepted' AND json_valid(o.proposal)
-                        AND json_extract(o.proposal,'$.kind')='new_task'
+                        AND json_extract(o.proposal,'$.action') IN ('current','project','reference','fork')
                         AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=d.task
                                         AND e.type='material_scope_reset')""", (owner,)):
-                    topics[task] = tuple(part for part in (prefix, suffix) if isinstance(part, str) and part)
-            return work_sessions(db, owner=owner), order, aliases, topics
+                    if task in by_id and (title or summary):
+                        by_id[task].update(display_title=title, goal_summary=summary)
+                    if prefix or suffix:
+                        topics[task] = tuple(part for part in (prefix, suffix) if isinstance(part, str) and part)
+            return rows, order, aliases, topics
 
         def work_progress_plan(request, suggestion, visible=None, route=None, *, snapshot=None, refinement=None, local_owner=None):
             if snapshot is None:
@@ -3010,6 +3018,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async def runtime_artifacts(task_id: int):
             runtime_service.runtime.task(task_id)
             return runtime_service.runtime.artifacts(task_id)
+
+        @app.get('/runtime/tasks/{task_id}/usage')
+        def runtime_task_usage(task_id: int):
+            with runtime_service.runtime.store.session() as db:
+                db.execute('BEGIN')
+                return task_usage(db, task_id)
 
         @app.get('/runtime/tasks/{task_id}/steps')
         async def runtime_task_steps(task_id: int, attempt_id: int | None = Query(default=None, gt=0)):
@@ -4022,8 +4036,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                     if not options:
                         raise StateConflict('没有可核对的来源，请检查原任务编号和名称。未执行。')
-                    lines = [f"#{row['id']} · {row['title'].splitlines()[0][:60]} · {Path(row['directory']).name}"
-                             for row in options]
+                    states = {'running': '处理中', 'completed': '已完成', 'blocked': '受阻', 'paused': '已暂停',
+                              'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
+                    lines = [f"{row['title'].splitlines()[0][:60]} · {Path(row['directory']).name} · "
+                             f"{states.get(row['status'], '待核对')} · {datetime.fromisoformat(row['updated_at']).astimezone():%m-%d %H:%M} "
+                             f"（#{row['id']}）" for row in options]
                     instruction = (f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'
                                    if batch_item else f'如果是这项，请回复「选 #{options[0]["id"]}」。' if len(options) == 1
                                    else '请回复「选 #编号」，填入你要选的任务编号。')
@@ -4142,7 +4159,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             try:
                 # prompt 已经按本项拆分，只包含共用要求和当前片段，不含兄弟任务。
                 name = normalize_session_name(title) if title and title in prompt else None
-                if not name and batch_item and route.get('shared_prefix'):
+                if not name and not route.get('display_title') and batch_item and route.get('shared_prefix'):
                     name = normalize_session_name(route['fragment'])
             except ValueError:
                 name = None
@@ -6045,6 +6062,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity,
                 'selected_only': policy.selected_only, 'companion_ids': policy.companion_ids}
 
+    @app.get('/main-conversation/{session_id}/usage')
+    def main_usage(session_id: int):
+        return proactive.session_usage(session_id, main=True)
+
+    @app.get('/proactive-chat/session/{session_id}/usage')
+    def companion_usage(session_id: int):
+        return proactive.session_usage(session_id, main=False)
+
+    @app.get('/main-conversation/{session_id}/tasks/{task_id}/requirements')
+    def main_task_requirements(session_id: int, task_id: int):
+        with store.session() as db:
+            db.execute('BEGIN')
+            proactive.require_main_session(session_id, db=db)
+            return requirement_history(db, session_id, task_id)
+
     @app.get('/main-conversation')
     async def main_conversation_history(limit: int | None = Query(default=None, ge=1, le=100),
                                  before_id: int | None = Query(default=None, gt=0, le=2**63 - 1),
@@ -6057,7 +6089,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         identity = selected_model_id(selection)
         memory_identity = main_conversation_memory_identity(selection)
         rows = proactive.messages(limit=(limit + 1 if limit is not None else None), before_id=before_id,
-                                  session_id=session_id, display=True)
+                                  session_id=session_id, display=True, structured=True)
         has_more = limit is not None and len(rows) > limit
         if has_more:
             rows = rows[-limit:]
@@ -6564,7 +6596,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def reply_history(owner):
             limit = request.history_limit
             rows = proactive.messages(session_id=owner, proactive_session=is_proactive, display=True,
-                                      limit=limit + 1 if limit else None)
+                                      structured=request.entry == 'desktop' and wechat_generation is None, limit=limit + 1 if limit else None)
             if not limit:
                 return {'messages': rows}
             return {'messages': rows[-limit:], 'history_has_more': len(rows) > limit}

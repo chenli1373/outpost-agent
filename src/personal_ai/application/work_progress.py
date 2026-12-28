@@ -135,8 +135,11 @@ def _abbreviated_topic(term, title):
 
 def _topic_rows(rows, target, text, shared_topics, *, query=False):
     term = target.casefold()
-    exact = [t for t in rows if term in t['title'].partition('\n')[0].casefold()
-             or term in (t.get('project_label') or '').casefold()]
+    # 模型概括不参与控制目标选择，查询时保留同名候选。
+    fields = ['title', 'project_label']
+    if query and term in text.casefold() and len(term) >= 2:
+        fields.extend(('display_title', 'goal_summary'))
+    exact = [row for row in rows if any(term in (row.get(k) or '').partition('\n')[0].casefold() for k in fields)]
     # 共同要求仅用于原文定位，不带入回执或执行输入。
     if not exact and shared_topics and len(target) >= 2 and term in text.casefold():
         exact = [t for t in rows if any(term in part.casefold() for part in shared_topics.get(t['id'], ()))]

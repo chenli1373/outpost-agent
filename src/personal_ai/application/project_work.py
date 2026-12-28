@@ -147,8 +147,10 @@ class ProjectWork:
                 scores.sort(key=lambda item: item[:2], reverse=True)
                 if topic != prompt or not target:
                     return [row for count, length, row in scores if (count, length) == scores[0][:2]][:8]
-                # 只有模型补写的编号、没有原文主题边界时，不把最相似的一条当成唯一选择。
-                return [row for count, length, row in scores if count > 1 or length > 2][:8]
+                # 模型补写编号时，按原文重合量保留相近候选，避免少量通用词挤入澄清列表。
+                # 即使仅剩一项，也必须经用户选择，不据相似度续办。
+                minimum = (scores[0][0] + 1) // 2
+                return [row for count, length, row in scores if count >= minimum and (count > 1 or length > 2)][:8]
             if target:
                 return []
         return candidates[-8:]

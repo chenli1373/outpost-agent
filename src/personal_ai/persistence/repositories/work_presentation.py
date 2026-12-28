@@ -1,0 +1,131 @@
+"""Main 展示投影。只读原始派发和执行证据，不解析回复文本，不进入模型上下文。"""
+import json
+from pathlib import Path
+
+
+def attach_receipts(db, messages):
+    ids = {m['id']: m for m in messages if m['role'] == 'assistant' and m['source'] in ('reply', 'work_receipt')}
+    if not ids or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
+        return
+    # 仅处理本页回执。输入、成果均须归属同一个任务；重建材料范围后不再展开旧引用。
+    rows = db.execute('''WITH receipts AS (
+        SELECT m.id, m.session_id, t.id AS task_id, t.session_name, o.origin, o.position,
+               json_extract(first.proposal,'$.display_title') AS display_title,
+               json_extract(first.proposal,'$.goal_summary') AS summary, q.status AS queue_status,
+               q.task_revision AS queued_revision, coalesce(l.input_id,q.runtime_message_id) AS input_id,
+               coalesce((SELECT max(id) FROM runtime_events WHERE task_id=t.id AND type='material_scope_reset'),0) AS boundary
+        FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
+        JOIN main_work_tasks l ON l.receipt=m.id JOIN runtime_tasks t ON t.id=l.task
+        LEFT JOIN work_receipt_queue rq ON rq.receipt=m.id
+        LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id AND q.task_id=t.id AND q.source='local'
+        LEFT JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='accepted'
+        LEFT JOIN work_dispatch_sequences d ON d.owner=m.session_id AND d.task=t.id
+        LEFT JOIN work_dispatch_operations first ON first.receipt=d.first_receipt AND first.origin=d.origin
+            AND first.status='accepted' AND json_valid(first.proposal)
+        WHERE t.session_deleted_at IS NULL AND NOT t.session_archived
+          AND (rq.queue_id IS NULL OR q.id IS NOT NULL)
+    ), bindings AS (
+        SELECT r.*, (SELECT json_extract(e.detail,'$.task_revision') FROM runtime_events e
+            WHERE e.task_id=r.task_id AND e.type='user_message' AND e.id>r.boundary
+              AND json_extract(e.detail,'$.input_id')=r.input_id ORDER BY e.id LIMIT 1) AS revision
+        FROM receipts r
+    ) SELECT b.*, a.id AS artifact_id, a.version FROM bindings b
+      LEFT JOIN runtime_artifacts a ON a.task_id=b.task_id AND a.kind='runtime_response' AND a.id=(
+        SELECT json_extract(e.detail,'$.artifact_id') FROM runtime_events e
+        WHERE e.task_id=b.task_id AND e.type='artifact_written' AND e.id>b.boundary
+          AND json_extract(e.detail,'$.task_revision')=b.revision ORDER BY e.id LIMIT 1)
+    ''', (json.dumps(list(ids)),))
+    for row in rows:
+        revision = row['revision']
+        if revision is None and not row['input_id'] and not row['boundary']:
+            revision = row['queued_revision']
+        if not revision:
+            continue
+        ref = dict(type='task', task_id=row['task_id'], revision=revision,
+                   origin=row['origin'], position=row['position'], queue_status=row['queue_status'],
+                   title=row['session_name'] or (None if row['boundary'] else row['display_title']),
+                   summary=None if row['boundary'] else row['summary'])
+        blocks = [ref]
+        if row['artifact_id']:
+            blocks.append(dict(type='artifact', task_id=row['task_id'], revision=revision,
+                               artifact_id=row['artifact_id'], version=row['version']))
+        ids[row['id']].update(blocks_version=1, space='main', session_id=row['session_id'], blocks=blocks)
+
+
+def requirement_history(db, owner, task_id):
+    """按原总会话回执定位输入，不读取 Worker 拼装后的提示或外部渠道队列。"""
+    messages = [dict(row) for row in db.execute('''SELECT m.id,m.role,m.source,m.created_at,
+            json_extract(o.proposal,'$.replace_current') AS replacement,
+            o.proposal
+        FROM main_work_tasks l JOIN main_conversation_messages m ON m.id=l.receipt
+        JOIN work_dispatch_operations o ON o.receipt=l.receipt AND o.status='accepted'
+        JOIN main_conversation_messages u ON u.id=o.origin AND u.session_id=m.session_id AND u.role='user'
+        WHERE l.task=? AND m.session_id=? AND json_valid(o.proposal) ORDER BY m.id''', (task_id, owner))]
+    attach_receipts(db, messages)
+    if not any('blocks' in m for m in messages):
+        raise KeyError(task_id)
+    events = db.execute('''SELECT type,detail,created_at FROM runtime_events WHERE task_id=? AND type IN
+        ('user_message','task_revision_applied','input_superseded','generation_replaced')
+        AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type='material_scope_reset'),0)
+        ORDER BY id''', (task_id, task_id))
+    inputs, evidence = {}, {}
+    for event in events:
+        data = json.loads(event['detail'])
+        key = data.get('input_id')
+        if event['type'] == 'user_message' and key:
+            inputs[key] = data.get('task_revision')
+        revision = inputs.get(key)
+        if not revision:
+            continue
+        record = evidence.setdefault(revision, {})
+        if event['type'] == 'task_revision_applied' and revision == data.get('task_revision'):
+            record.setdefault('applied_at', event['created_at'])
+        elif event['type'] == 'input_superseded':
+            record['replaced_by'] = data.get('replacement_revision')
+        elif event['type'] == 'generation_replaced':
+            record['completed_tools'] = len(data.get('completed_tool_ids', ()))
+    history = []
+    for message in messages:
+        if 'blocks' not in message:
+            continue
+        task, *results = message['blocks']
+        record = evidence.get(task['revision'], {})
+        status = task['queue_status'] or 'accepted'
+        if record.get('replaced_by'):
+            status = 'superseded'
+        elif record.get('applied_at'):
+            status = 'applied'
+        proposal = json.loads(message['proposal'])
+        text = '\n'.join(proposal[k] for k in ('shared_prefix', 'fragment', 'shared_suffix') if proposal.get(k))
+        history.append(dict(receipt=message['id'], revision=task['revision'], submitted_at=message['created_at'],
+                            text=text, status=status, artifacts=results,
+                            replace_current=message['replacement'], **record))
+    return dict(version=1, session_id=owner, task_id=task_id, requirements=history)
+
+
+def attach_choices(db, messages):
+    """选择按钮只指向原回执的有效候选；点击仍须由 WorkChoice 重验快照。"""
+    pending = {m['id']: m for m in messages if m['source'] == 'reply' and 'blocks' not in m}
+    if not pending or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
+        return
+    rows = db.execute('''SELECT m.id,m.session_id,t.id AS task_id,t.status,t.updated_at,p.directory,
+            coalesce(t.session_name,substr(t.goal,1,100)) AS title,c.expires_at
+        FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
+        JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='waiting'
+        JOIN conversation_pending_context c ON c.context_id='work-choice:desktop:'||m.session_id||':'||m.id
+            AND c.kind='choice' AND c.owner='desktop' AND c.conversation_id=m.session_id
+            AND c.expected_revision=cast(m.id AS TEXT) AND c.status='active' AND c.expires_at>CURRENT_TIMESTAMP
+        JOIN json_each(c.candidates,'$.items.tasks') item
+        JOIN runtime_tasks t ON t.id=item.key AND t.session_deleted_at IS NULL AND NOT t.session_archived
+        JOIN runtime_project_sessions p ON p.task_id=t.id
+        WHERE EXISTS (SELECT 1 FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
+                      WHERE l.task=t.id AND r.session_id=m.session_id)
+        AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset')
+        ''', (json.dumps(list(pending)),))
+    for row in rows:
+        message = pending[row['id']]
+        if 'blocks' not in message:
+            message.update(blocks_version=1, space='main', session_id=row['session_id'],
+                           blocks=[dict(type='task_choice', receipt=row['id'], expires_at=row['expires_at'], items=[])])
+        message['blocks'][0]['items'].append(dict(task_id=row['task_id'], title=row['title'],
+            project=Path(row['directory']).name, status=row['status'], updated_at=row['updated_at']))
