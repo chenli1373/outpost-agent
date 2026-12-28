@@ -262,6 +262,11 @@ def _output_limit(record):
                        token_usage=record.get('token_usage'), partial_text=partial)
 
 
+def _start_turn(deadline: asyncio.Timeout):
+    # 一次 Pi 调用可跨多个模型请求。只认原生回合边界，文本流和工具日志不延长请求。
+    deadline.reschedule(asyncio.get_running_loop().time() + PI_CALL_TIMEOUT)
+
+
 class PiRunner:
     def __init__(self, state: Path, provider: str, model: str, key: tuple[str, str] | None, *,
                  session_cwd: Path | None = None, replay_shell: bool = False, expected_thinking_level: str | None = None,
@@ -410,8 +415,6 @@ class PiRunner:
                             process.stdin.close()
                         else:
                             process.stdin.write(b'{"dispatch":true}\n')
-                if on_event is None:
-                    return first + await process.stdout.read()
                 output = bytearray()
                 line = first or await read_frame()
                 while line:
@@ -419,8 +422,11 @@ class PiRunner:
                         record = json.loads(line)
                     except json.JSONDecodeError:
                         record = {}
-                    if 'event' in record:
-                        if not stopping and blocked is None:
+                    if record == {'model_turn_started': True}:
+                        if not stopping and blocked is None and not deadline.expired():
+                            _start_turn(deadline)
+                    elif 'event' in record:
+                        if on_event is not None and not stopping and blocked is None:
                             try:
                                 on_event(record['event'])
                             except Exception as error:
@@ -438,9 +444,11 @@ class PiRunner:
                 raise blocked
             return stdout
 
+        deadline = asyncio.timeout(PI_CALL_TIMEOUT)
         exchange = asyncio.create_task(communicate())
         try:
-            stdout = await asyncio.wait_for(asyncio.shield(exchange), PI_CALL_TIMEOUT)
+            async with deadline:
+                stdout = await asyncio.shield(exchange)
         except (asyncio.CancelledError, TimeoutError) as error:
             stopping = True
             if process.returncode is None:
@@ -524,7 +532,7 @@ class PiSession:
         await self._start()
         process = self.process
         try:
-            async with asyncio.timeout(PI_CALL_TIMEOUT):
+            async with asyncio.timeout(PI_CALL_TIMEOUT) as deadline:
                 process.stdin.write(json.dumps({'prompt': prompt, **({'images': list(images)} if images else {})}).encode() + b'\n')
                 await process.stdin.drain()
                 while True:
@@ -532,7 +540,9 @@ class PiSession:
                     if not line:
                         raise WorkerError('Pi session closed before completing the request')
                     record = json.loads(line)
-                    if record.get('ready_to_dispatch'):
+                    if record == {'model_turn_started': True}:
+                        _start_turn(deadline)
+                    elif record.get('ready_to_dispatch'):
                         if on_dispatch is not None:
                             on_dispatch()
                         process.stdin.write(b'{"dispatch":true}\n')

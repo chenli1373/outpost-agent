@@ -93,7 +93,8 @@ class WorkContext:
             FROM scope JOIN main_conversation_messages m ON m.session_id=scope.origin AND m.id<=scope.through
             LEFT JOIN main_work_segments seg ON seg.message=m.id
             LEFT JOIN main_work_members w ON w.message=m.id
-            LEFT JOIN work_identities k ON k.origin=m.session_id AND k.number=w.number
+            LEFT JOIN main_work_items wi ON wi.owner=m.session_id AND wi.number=w.number
+            LEFT JOIN work_identities k ON k.origin=wi.origin AND k.number=w.number
             LEFT JOIN main_work_index i ON i.message=m.id
             LEFT JOIN main_question_answers q ON q.answer=m.id
             LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
@@ -276,7 +277,8 @@ class WorkContext:
             # 自动关联只提供接续索引，不等于用户手动切换焦点。保留正常对话的连续性。
             members = dict(db.execute('''SELECT w.message,w.number FROM main_work_members w
                 JOIN main_conversation_messages m ON m.id=w.message
-                LEFT JOIN work_identities k ON k.origin=m.session_id AND k.number=w.number
+                LEFT JOIN main_work_items wi ON wi.owner=m.session_id AND wi.number=w.number
+                LEFT JOIN work_identities k ON k.origin=wi.origin AND k.number=w.number
                 WHERE w.message BETWEEN ? AND ? AND (?!=0 OR coalesce(k.automatic,0)=0)''',
                 (history[0]['id'], history[-1]['id'], current)))
             segments = dict(db.execute('SELECT message,start FROM main_work_segments WHERE message BETWEEN ? AND ?',

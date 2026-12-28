@@ -85,6 +85,18 @@ class RuntimeHandle:
     project_rules_updated: bool = False
 
 
+@dataclass(frozen=True)
+class DesktopReview:
+    profile: str
+    reviewer: str | None
+    instruction: str
+    expires_at: datetime
+
+    def fingerprint(self, task_id, request_id):
+        # 排队期间只保存校验值，不缓存原话、目录授权或审批凭据。
+        return sha256(json.dumps([task_id, request_id, self.profile, self.reviewer, self.instruction]).encode()).digest()
+
+
 class RuntimeService:
     """Small async task manager shared by interactive and background callers."""
 
@@ -136,6 +148,7 @@ class RuntimeService:
         self._permissions: dict[int, object] = {}
         self._web_approvals: dict[int, tuple[dict, asyncio.Future]] = {}
         self._local_approvals = {}
+        self._queued_reviews: dict[int, tuple[datetime, bytes]] = {}
         self.approval_reviewer = None
         self._reviewing_web = set()
         self._progress: dict[int, deque] = {}
@@ -548,7 +561,31 @@ class RuntimeService:
         reviewer = self.approval_reviewer
         if profile['desktop_mode'] == 'auto' and not (reviewer and reviewer.delegated):
             return None  # independent review is never silently renewed on restart
-        return profile['revision'], reviewer.revision if reviewer else None, instruction
+        return DesktopReview(profile['revision'], reviewer.revision if reviewer else None, instruction,
+                             datetime.now(timezone.utc) + timedelta(minutes=30))
+
+    def enqueue_followup(self, task_id, request_id, prompt, *, desktop_review, record_queue, validate_target):
+        # 只在本服务内绑定首次成功入队的桌面指令。重放、重启和之后切换权限都不能续签。
+        created = False
+
+        def bind(db, number):
+            nonlocal created
+            record_queue(db, number)
+            created = True
+
+        queued = self.runtime.inputs.enqueue(task_id, request_id, prompt, validate_target=validate_target, record_queue=bind)
+        if created and desktop_review and prompt == desktop_review.instruction:
+            self._queued_reviews[queued['id']] = (desktop_review.expires_at, desktop_review.fingerprint(task_id, request_id))
+        return queued
+
+    def _queued_review(self, item):
+        binding = self._queued_reviews.pop(item['id'], None)
+        if not binding or binding[0] <= datetime.now(timezone.utc):
+            return None
+        current = self.desktop_review(item['prompt'])
+        if current and current.fingerprint(item['task_id'], item['request_id']) == binding[1]:
+            return replace(current, expires_at=binding[0])
+        return None
 
     def _project_permission(self, broker, task_id, root, access, *, checks=False, desktop_review=None, session_id=None):
         bound = self._bind_project_permission(broker, task_id, root, *access) if access else broker
@@ -558,24 +595,25 @@ class RuntimeService:
         if not profile:
             return bound
         mode = profile.get('desktop_mode')
-        deadline = datetime.now(timezone.utc) + timedelta(minutes=30)
+        deadline = desktop_review.expires_at if desktop_review else datetime.now(timezone.utc) + timedelta(minutes=30)
 
         def active():
             current = self.runtime.office_trust()
             return bool(current and current['revision'] == profile['revision'] and
                         (mode != 'auto' or self.approval_reviewer and self.approval_reviewer.delegated
-                         and self.approval_reviewer.revision == desktop_review[1]))
+                         and self.approval_reviewer.revision == desktop_review.reviewer))
 
         if mode:
-            if (not desktop_review or desktop_review[0] != profile['revision'] or not session_id
+            if (not desktop_review or desktop_review.profile != profile['revision'] or not session_id
+                    or deadline <= datetime.now(timezone.utc)
                     or not root or bound.effective_state != 'declared'):
                 return bound
             reviewer = self.approval_reviewer
             if mode == 'auto':
-                if not reviewer or not reviewer.delegated or reviewer.revision != desktop_review[1]:
+                if not reviewer or not reviewer.delegated or reviewer.revision != desktop_review.reviewer:
                     return bound
                 if access and access[1]:
-                    reviewer.bind_instruction(task_id, session_id, desktop_review[2])
+                    reviewer.bind_instruction(task_id, session_id, desktop_review.instruction)
             self.runtime.event(task_id, session_id, 'desktop_permission_bound', {
                 'mode': mode, 'trusted_project': bool(access and access[1]), 'expires_at': deadline.isoformat()})
             if not access:
@@ -809,6 +847,9 @@ class RuntimeService:
     async def dispatch_inputs(self, validate_model):
         """每个会话只取队首，沿用正常续办的权限、预算和模型检查。"""
         inputs = self.runtime.inputs
+        if self._queued_reviews:
+            now = datetime.now(timezone.utc)
+            self._queued_reviews = {k: v for k, v in self._queued_reviews.items() if v[0] > now}
         for item in inputs.ready():
             task_id = item['task_id']
             if task_id in self._jobs or self.is_compacting(task_id):
@@ -826,7 +867,7 @@ class RuntimeService:
                 handle = await self.followup(task_id, item['prompt'], record_input=accept,
                     batch_item=operation if 'kind' in operation else None,
                     after_completion=operation.get('replace_current') is False,
-                    requires_file=bool(operation.get('requires_file')),
+                    desktop_review=self._queued_review(item), requires_file=operation.get('requires_file'),
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
             except (StateConflict, KeyError, ValueError):
                 handle = None

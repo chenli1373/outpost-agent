@@ -1469,15 +1469,20 @@ class ProactiveChatRecords(WorkContext):
                            (f'回执 #{receipt} 已处理。{message}', receipt, confirmation['session_id']))
 
     def direct_work_candidates(self, receipt, *, connection=None):
-        """只返回当前回执所属总会话曾交办的、仍可定位的工作。"""
+        """从受理入口重算候选，不使用模型提供的会话或权限范围。"""
         if connection is None:
             with self.store.session() as db:
                 return self.direct_work_candidates(receipt, connection=db)
-        owner = connection.execute('SELECT session_id FROM main_conversation_messages WHERE id=?', (receipt,)).fetchone()
-        return self.session_work_candidates(owner[0], connection) if owner else []
+        binding = connection.execute('''SELECT m.session_id, d.entry FROM main_conversation_messages m
+            LEFT JOIN work_dispatch_operations o ON o.receipt=m.id
+            LEFT JOIN conversation_decisions d USING(request_id) WHERE m.id=?''', (receipt,)).fetchone()
+        if not binding:
+            return []
+        return self.session_work_candidates(binding[0], connection, local_main=binding[1] == 'desktop')
 
     @staticmethod
-    def session_work_candidates(owner, connection):
+    def session_work_candidates(owner, connection, *, local_main=False):
+        shared = work_identity.local_tasks(connection, owner) if local_main else {}
         # 排队也会在同一事务绑定回执，但不一定更新任务时间或生成结果。
         rows = connection.execute(f"""SELECT t.id, t.status, p.directory, t.updated_at,
                     coalesce({SessionInputs.DESIRED_SQL}, count(l.receipt)) AS dispatch_revision,
@@ -1494,9 +1499,17 @@ class ProactiveChatRecords(WorkContext):
                 JOIN main_work_tasks l ON l.receipt=m.id
                 JOIN runtime_tasks t ON t.id=l.task
                 JOIN runtime_project_sessions p ON p.task_id=t.id
-                WHERE m.session_id=? AND t.session_deleted_at IS NULL AND t.session_archived=0
-                    AND t.mode='interactive' GROUP BY t.id ORDER BY t.id""", (owner, owner))
-        return [dict(row) for row in rows]
+                WHERE ((m.session_id=? AND {work_identity.OWN_TASK_SQL}) OR l.task IN (SELECT value FROM json_each(?)))
+                    AND t.session_deleted_at IS NULL AND t.session_archived=0
+                    AND t.mode='interactive' GROUP BY t.id ORDER BY t.id""", (owner, owner, json.dumps(list(shared))))
+        candidates = []
+        for row in rows:
+            item = dict(row)
+            if link := shared.get(row['id']):
+                item.update(work_id=link['work_id'], work_revision=link['work_revision'],
+                            display_title=link['display_title'])
+            candidates.append(item)
+        return candidates
 
     @staticmethod
     def link_direct_work_receipt(db, message_id, task_id, *, input_id=None, queue_id=None):

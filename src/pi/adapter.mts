@@ -96,6 +96,7 @@ try {
         if (event.type === 'extension_error' && event.extensionPath === budgetExtension
             && event.event === 'context_with_system' && event.error === 'model_budget') budgetBlocked = true;
         usage.onEvent(event);
+        if (event.type === 'turn_start') console.log(JSON.stringify({ model_turn_started: true }));
         if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
           console.log(JSON.stringify({ event }));
         }

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from ..database import StateConflict
 from .session_inputs import SessionInputs
+from . import work_identity
 
 
 # t 为当前任务，o 为同一来源会话中、材料范围有效的首次派发。
@@ -64,14 +65,16 @@ def attach_receipts(db, messages):
 
 
 def requirement_history(db, owner, task_id):
-    """按原总会话回执定位输入，不读取 Worker 拼装后的提示或外部渠道队列。"""
-    messages = [dict(row) for row in db.execute('''SELECT m.id,m.role,m.source,m.created_at,
+    """按已参与工作的本机回执定位输入，不读取 Worker 拼装后的提示或外部渠道队列。"""
+    links = json.dumps(work_identity.linked_receipts(db, owner, task_id))
+    messages = [dict(row) for row in db.execute('''SELECT m.id,m.role,m.source,m.created_at,m.session_id,
             json_extract(o.proposal,'$.replace_current') AS replacement,
             o.proposal
         FROM main_work_tasks l JOIN main_conversation_messages m ON m.id=l.receipt
         JOIN work_dispatch_operations o ON o.receipt=l.receipt AND o.status='accepted'
         JOIN main_conversation_messages u ON u.id=o.origin AND u.session_id=m.session_id AND u.role='user'
-        WHERE l.task=? AND m.session_id=? AND json_valid(o.proposal) ORDER BY m.id''', (task_id, owner))]
+        WHERE l.task=? AND (m.session_id=? OR m.id IN (SELECT value FROM json_each(?)))
+          AND json_valid(o.proposal) ORDER BY m.id''', (task_id, owner, links))]
     attach_receipts(db, messages)
     if not any('blocks' in m for m in messages):
         raise KeyError(task_id)
@@ -109,6 +112,7 @@ def requirement_history(db, owner, task_id):
         proposal = json.loads(message['proposal'])
         text = '\n'.join(proposal[k] for k in ('shared_prefix', 'fragment', 'shared_suffix') if proposal.get(k))
         history.append(dict(receipt=message['id'], revision=task['revision'], submitted_at=message['created_at'],
+                            source_session_id=message['session_id'],
                             text=text, status=status, artifacts=results,
                             mode=proposal.get('edit_mode'), replace_current=message['replacement'], **record))
     return dict(version=1, session_id=owner, task_id=task_id, requirements=history,
@@ -116,24 +120,27 @@ def requirement_history(db, owner, task_id):
 
 
 def edit_base(db, owner, task_id):
-    # 只允许从当前可见的原回执修改；排队也会改变水位，不能仅校验已采用版本。
+    # 必须在当前会话有回执；水位同时覆盖其他已关联总会话的在途要求。
+    links = json.dumps(work_identity.linked_receipts(db, owner, task_id))
     row = db.execute(f"""SELECT t.status, {SessionInputs.DESIRED_SQL} AS revision,
             max(m.id) AS receipt, g.updated_at AS permission_at
         FROM runtime_tasks t JOIN runtime_permissions g ON g.task_id=t.id
         JOIN main_work_tasks l ON l.task=t.id JOIN main_conversation_messages m ON m.id=l.receipt
         WHERE t.id=? AND m.session_id=? AND t.mode='interactive' AND t.status IN ('running','completed')
+          AND ({work_identity.OWN_TASK_SQL} OR m.id IN (SELECT value FROM json_each(?)))
           AND NOT t.session_archived AND t.session_deleted_at IS NULL
           AND (g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
           AND EXISTS (SELECT 1 FROM main_work_tasks a JOIN main_conversation_messages r ON r.id=a.receipt
             LEFT JOIN work_receipt_queue w ON w.receipt=a.receipt
             LEFT JOIN runtime_input_queue q ON q.id=w.queue_id AND q.task_id=t.id
-            WHERE a.task=t.id AND r.session_id=m.session_id AND coalesce(a.input_id,q.runtime_message_id)=(
+            WHERE a.task=t.id AND (r.session_id=m.session_id OR r.id IN (SELECT value FROM json_each(?)))
+              AND coalesce(a.input_id,q.runtime_message_id)=(
                 SELECT json_extract(detail,'$.input_id') FROM runtime_events
                 WHERE task_id=t.id AND type='user_message' ORDER BY id DESC LIMIT 1))
           AND NOT EXISTS (SELECT 1 FROM runtime_input_queue q WHERE q.task_id=t.id AND q.status='queued'
             AND NOT EXISTS (SELECT 1 FROM work_receipt_queue w JOIN main_conversation_messages r ON r.id=w.receipt
-                WHERE w.queue_id=q.id AND r.session_id=m.session_id))
-        GROUP BY t.id""", (task_id, owner)).fetchone()
+                WHERE w.queue_id=q.id AND (r.session_id=m.session_id OR r.id IN (SELECT value FROM json_each(?)))))
+        GROUP BY t.id""", (task_id, owner, links, links, links)).fetchone()
     return dict(row) if row else None
 
 
@@ -147,8 +154,10 @@ def attach_choices(db, messages):
     pending = {m['id']: m for m in messages if m['source'] == 'reply' and 'blocks' not in m}
     if not pending or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
         return
-    rows = db.execute('''SELECT m.id,m.session_id,t.id AS task_id,t.status,t.updated_at,p.directory,
-            coalesce(t.session_name,substr(t.goal,1,100)) AS title,c.expires_at
+    rows = db.execute(f'''SELECT m.id,m.session_id,t.id AS task_id,t.status,t.updated_at,p.directory,
+            coalesce(t.session_name,substr(t.goal,1,100)) AS title,c.expires_at,
+            EXISTS (SELECT 1 FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
+                    WHERE l.task=t.id AND r.session_id=m.session_id AND {work_identity.OWN_TASK_SQL}) AS same_session
         FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
         JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='waiting'
         JOIN conversation_pending_context c ON c.context_id='work-choice:desktop:'||m.session_id||':'||m.id
@@ -159,16 +168,18 @@ def attach_choices(db, messages):
         JOIN runtime_project_sessions p ON p.task_id=t.id
         JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
             (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
-        WHERE EXISTS (SELECT 1 FROM main_work_tasks l JOIN main_conversation_messages r ON r.id=l.receipt
-                      WHERE l.task=t.id AND r.session_id=m.session_id)
-        AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset')
         ''', (json.dumps(list(pending)),))
     for row in rows:
+        link = work_identity.local_tasks(db, row['session_id'], task=row['task_id']).get(row['task_id'])
+        if not row['same_session'] and not link:
+            continue
         message = pending[row['id']]
         if 'blocks' not in message:
             message.update(blocks_version=1, space='main', session_id=row['session_id'],
                            blocks=[dict(type='task_choice', receipt=row['id'], expires_at=row['expires_at'], items=[])])
-        message['blocks'][0]['items'].append(dict(task_id=row['task_id'], title=row['title'],
+        message['blocks'][0]['items'].append(dict(task_id=row['task_id'],
+            title=(link or {}).get('display_title') or row['title'],
             project=Path(row['directory']).name, status=row['status'], updated_at=row['updated_at']))
 
 

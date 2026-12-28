@@ -127,8 +127,10 @@ class ProjectWork:
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
         if numbers:
             candidates = [row for row in candidates if str(row['id']) in numbers]
-        elif target and target in prompt and any(target in row['title'] for row in candidates):
-            candidates = [row for row in candidates if target in row['title']]
+        elif target and target in prompt and any(target in row['title'] or target in (row.get('display_title') or '')
+                                                  for row in candidates):
+            # 展示名只能用于候选消歧，不能当作模型授权的精确目标。
+            candidates = [row for row in candidates if target in row['title'] or target in (row.get('display_title') or '')]
         else:
             # 模型可能把话题改写成历史编号。只用本轮原文与可见标题生成澄清项，
             # 不能用提案中的编号选中任务，即使相关候选只有一项。

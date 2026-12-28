@@ -41,6 +41,7 @@ def work_failure_message(reason):
         'overwrite_requires_explicit_authorization': '覆盖文件需要单独确认。',
         'context_limit': '已达到上下文上限，请缩小材料范围。',
         'context_compaction_blocked': '上下文压缩受阻，请核对任务记录。',
+        'model_timeout': '模型请求超时，未能确认最终结果。请先核对已有产物和工具记录，再决定是否重试。',
         'output_limit': '已达到模型输出上限，未生成完整结果。',
         'max_turns': '已达到任务轮次上限，请核对已有结果和剩余额度。',
     }

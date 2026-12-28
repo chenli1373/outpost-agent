@@ -4289,8 +4289,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('任务状态已变化，未提交材料变更。')
                     def bind_queue(db, number):
                         input_ref['dispatch_sequence'] = proactive.link_direct_work_receipt(db, receipt, task_id, queue_id=number)
-                    queued = runtime_service.runtime.inputs.enqueue(
-                        task_id, request_id, prompt, validate_target=validate_target, record_queue=bind_queue)
+                    queued = runtime_service.enqueue_followup(
+                        task_id, request_id, prompt, desktop_review=desktop_review,
+                        validate_target=validate_target, record_queue=bind_queue)
                     if route.get('replace_current') and queued['status'] == 'queued':
                         try:
                             if runtime_service.replace_generation(task_id, queued['id']):
@@ -6845,7 +6846,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             with store.session() as db:
                 db.execute('BEGIN')
                 artifact_boundary = db.execute('SELECT coalesce(max(id),0) FROM runtime_artifacts').fetchone()[0]
-                original_tasks = proactive.session_work_candidates(bound_owner, db)
+                original_tasks = proactive.session_work_candidates(bound_owner, db,
+                    local_main=wechat_generation is None and request.entry == 'desktop' and proactive_session_id is None)
                 snapshot = progress_snapshot(db, bound_owner, local_topics=wechat_generation is None)
                 visible_at_input = {row['id'] for row in snapshot[0]}
                 if wechat_generation is not None:

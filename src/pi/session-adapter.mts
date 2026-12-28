@@ -67,6 +67,7 @@ async function runPrompt(input, model) {
     if (event.type === 'extension_error' && event.extensionPath === budgetExtension
         && event.event === 'context_with_system' && event.error === 'model_budget') budgetBlocked = true;
     usage.onEvent(event);
+    if (event.type === 'turn_start') output({ model_turn_started: true });
     if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') output({ event });
     if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
       output({ event: { type: 'text_delta', text: event.assistantMessageEvent.delta } });

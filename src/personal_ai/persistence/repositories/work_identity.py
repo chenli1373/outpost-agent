@@ -63,7 +63,7 @@ def _attach(db, owner, number, messages):
         work_dreams.touch(db, owner, number)
 
 
-def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None):
+def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None, link=None):
     if work_dreams.excluded(db, owner):
         return
     if not db.execute('''SELECT 1 FROM main_conversation_sessions s
@@ -85,6 +85,12 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
             JOIN main_work_items i ON i.owner=m.session_id AND i.number=w.number
             WHERE l.task=? AND m.session_id=? ORDER BY l.receipt DESC LIMIT 1''', (task, owner)).fetchone()
         number = previous[0] if previous else None
+    if link and not number:
+        # 只添加本会话的来源链接，不复制其他会话的讨论、要求、授权或整理策略。
+        number = link['number']
+        db.execute('''INSERT OR IGNORE INTO main_work_items(owner,number,title,state,note,revision,origin)
+            SELECT ?,number,title,'进行中','',0,origin FROM main_work_items WHERE owner=? AND number=?''',
+            (owner, link['origin'], number))
     number = number or _by_evidence(db, owner, origin, quotes)
     if number is None:
         number = _create(db, owner, title, discussion=task is None)
@@ -101,7 +107,7 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
 
 
 def accepted(db, receipt, task):
-    row = db.execute('''SELECT r.session_id,o.origin,o.proposal,
+    row = db.execute('''SELECT r.session_id,o.origin,o.proposal,d.entry,
         EXISTS(SELECT 1 FROM work_dispatch_operations b WHERE b.request_id=o.request_id AND b.position>1) AS batch
         FROM work_dispatch_operations o JOIN conversation_decisions d USING(request_id)
         JOIN main_conversation_messages r ON r.id=o.receipt
@@ -110,8 +116,11 @@ def accepted(db, receipt, task):
         return
     proposal = json.loads(row['proposal'])
     title = proposal.get('title') or proposal.get('display_title') or proposal.get('goal_summary') or ''
+    link = None
+    if row['entry'] == 'desktop' and proposal.get('action') == 'resume':
+        link = local_tasks(db, row['session_id'], task=task).get(task)
     bind(db, row['session_id'], row['origin'], receipt, title, proposal.get('context_quotes', ()),
-         task=task, batch=row['batch'])
+         task=task, batch=row['batch'], link=link)
 
 
 def _connect_choice(db, owner, origin, *, proposal, decision, option):
@@ -161,3 +170,60 @@ def selected_options(records, visible, quotes):
                 return [option]
             break
     return []
+
+
+# 续办回执不是任务所有权。只保留原会话（包括无跨会话记录的旧库）本身的入口。
+# 查询约定 t 是任务，m 是待判断的总会话消息。
+OWN_TASK_SQL = """NOT EXISTS (SELECT 1 FROM work_dispatch_sequences seq
+    WHERE seq.task=t.id AND seq.owner!=m.session_id)"""
+
+
+# 跨会话只沿本机派发的首张受理回执定位工作，不能从任务编号或目录反推可见性。
+# 历史快照不参与这个查询，撤权、更正、重建范围后不得借旧标题继续定位。
+_LOCAL_TASKS = '''SELECT d.task,k.id AS work_id,k.origin,k.number,k.revision AS work_revision,
+        nullif(trim(json_extract(o.proposal,'$.display_title')),'') AS display_title
+    FROM work_dispatch_sequences d
+    JOIN work_dispatch_operations o ON o.receipt=d.first_receipt AND o.origin=d.origin AND o.status='accepted'
+    JOIN conversation_decisions c ON c.request_id=o.request_id AND c.entry='desktop'
+    JOIN main_work_tasks l ON l.receipt=d.first_receipt AND l.task=d.task
+    JOIN main_work_members w ON w.message=l.receipt
+    JOIN work_identities k ON k.origin=d.owner AND k.number=w.number AND k.automatic=1
+    JOIN main_work_items i ON i.owner=k.origin AND i.number=k.number AND i.state NOT IN ('已取消','已完成','搁置')
+    JOIN main_conversation_sessions s ON s.id=k.origin AND s.archived=0 AND s.work_thread=0
+    JOIN runtime_tasks t ON t.id=d.task AND t.mode='interactive' AND t.session_deleted_at IS NULL AND NOT t.session_archived
+    JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
+        (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
+    WHERE NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions e WHERE e.owner=s.id)
+      AND NOT EXISTS (SELECT 1 FROM main_work_changes x WHERE x.owner=s.id AND x.message IN (o.origin,o.receipt))
+      AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=d.task AND e.type='material_scope_reset')'''
+
+
+def local_tasks(db, owner, *, task=None):
+    """实时的本机 Main 索引。仅用于候选与版本核对，不生成工具权限。"""
+    if not db.execute('''SELECT 1 FROM main_conversation_sessions s WHERE s.id=? AND s.work_thread=0
+        AND s.archived=0 AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
+        AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions e WHERE e.owner=s.id)''', (owner,)).fetchone():
+        return {}
+    rows = db.execute(_LOCAL_TASKS + (' AND d.task=?' if task is not None else ''),
+                      (task,) if task is not None else ())
+    return {row['task']: dict(row) for row in rows}
+
+
+def linked_receipts(db, owner, task):
+    """卡片只向实际参与该任务的本地总会话展示同一工作内的有效要求。"""
+    link = local_tasks(db, owner, task=task).get(task)
+    if not link:
+        return []
+    rows = db.execute('''SELECT m.session_id, l.receipt FROM main_work_tasks l
+        JOIN main_conversation_messages m ON m.id=l.receipt
+        JOIN main_conversation_sessions s ON s.id=m.session_id AND s.work_thread=0 AND s.archived=0
+        JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='accepted'
+        JOIN conversation_decisions c ON c.request_id=o.request_id AND c.entry='desktop'
+        JOIN main_work_members w ON w.message=l.receipt AND w.number=?
+        JOIN main_work_items i ON i.owner=s.id AND i.number=w.number AND i.origin=?
+        WHERE l.task=? AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions e WHERE e.owner=s.id)
+          AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
+          AND NOT EXISTS (SELECT 1 FROM main_work_changes x WHERE x.owner=s.id AND x.message IN (o.origin,o.receipt))''',
+        (link['number'], link['origin'], task)).fetchall()
+    return [row['receipt'] for row in rows] if any(row['session_id'] == owner for row in rows) else []
