@@ -24,8 +24,14 @@ CREATE TABLE IF NOT EXISTS main_dream_policy (
 );
 CREATE TABLE IF NOT EXISTS main_dream_queue (
     owner INTEGER, number INTEGER, stamp TEXT NOT NULL, status TEXT NOT NULL,
-    updated REAL NOT NULL, PRIMARY KEY(owner,number),
+    updated REAL NOT NULL,
+    PRIMARY KEY(owner,number),
     FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS main_dream_attempts (
+    owner INTEGER, number INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT, next_run REAL NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(owner,number), FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS main_dream_versions (
     owner INTEGER, number INTEGER, version INTEGER, through INTEGER NOT NULL,
@@ -40,6 +46,11 @@ def upgrade(db):
     # 只在校验旧版结构之后、签发新版升级记录之前执行。
     if 'progress' not in {row[1] for row in db.execute('PRAGMA table_info(main_dream_queue)')}:
         db.execute("ALTER TABLE main_dream_queue ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
+    db.execute('''CREATE TABLE IF NOT EXISTS main_dream_attempts (
+        owner INTEGER, number INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT, next_run REAL NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT (unixepoch()),
+        PRIMARY KEY(owner,number), FOREIGN KEY(owner,number) REFERENCES main_work_items(owner,number) ON DELETE CASCADE
+    )''')
     db.execute('DROP TRIGGER IF EXISTS dream_source_removed')
     db.execute("""CREATE TRIGGER dream_source_removed AFTER DELETE ON main_work_sources BEGIN
         DELETE FROM main_dream_versions WHERE owner=OLD.owner;
@@ -144,6 +155,8 @@ def touch(db, owner, number, *, invalidate=False):
         ON CONFLICT(owner,number) DO UPDATE SET stamp=excluded.stamp,status=excluded.status,updated=excluded.updated
         WHERE main_dream_queue.status NOT IN ('running','uncertain')''',
                (number, uuid4().hex, owner))
+    db.execute('''INSERT INTO main_dream_attempts(owner,number,attempts) VALUES (?,?,0)
+        ON CONFLICT(owner,number) DO UPDATE SET last_error=NULL,next_run=0''', (owner, number))
 
 
 def excluded(db, owner):
@@ -156,7 +169,7 @@ def exclude(db, owner):
         SELECT ? UNION SELECT owner FROM main_work_sources WHERE origin=?""", (owner, owner))
     db.execute('''DELETE FROM main_work_index WHERE message IN (SELECT id FROM main_conversation_messages
         WHERE session_id IN (SELECT owner FROM main_learning_exclusions))''')
-    for table in ('main_dream_versions', 'main_dream_queue', 'main_dream_policy'):
+    for table in ('main_dream_versions', 'main_dream_queue', 'main_dream_policy', 'main_dream_attempts'):
         db.execute(f'DELETE FROM {table} WHERE owner IN (SELECT owner FROM main_learning_exclusions)')
 
 
@@ -238,6 +251,7 @@ def control(db, owner, number, action, identity, idle):
         db.execute('DELETE FROM main_dream_versions WHERE owner=?', (owner,))
         db.execute('DELETE FROM main_dream_policy WHERE owner=?', (owner,))
         db.execute('DELETE FROM main_dream_queue WHERE owner=?', (owner,))
+        db.execute('DELETE FROM main_dream_attempts WHERE owner=?', (owner,))
     elif action == 'dream_retry':
         if not policy or identity != policy['identity'] or not number:
             raise StateConflict('请先选择工作并为当前模型开启空闲整理。')
@@ -256,8 +270,10 @@ def control(db, owner, number, action, identity, idle):
         db.execute("UPDATE main_dream_queue SET status='paused',progress='{}',stamp=? WHERE owner=? AND number=?",
                    (uuid4().hex, owner, number))
     policy = db.execute('SELECT * FROM main_dream_policy WHERE owner=?', (owner,)).fetchone()
-    rows = db.execute('''SELECT i.title,q.number,q.status FROM main_dream_queue q
-        JOIN main_work_items i USING(owner,number) WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
+    rows = db.execute('''SELECT i.title,q.number,q.status,a.attempts,a.last_error
+        FROM main_dream_queue q JOIN main_work_items i USING(owner,number)
+        LEFT JOIN main_dream_attempts a USING(owner,number)
+        WHERE q.owner=? ORDER BY i.revision DESC LIMIT 12''', (owner,))
     queue = [dict(r) for r in rows]
     sources = SourceFilter.load(db)
     for item in queue:
@@ -365,10 +381,22 @@ def still_authorized(records, job):
                     and (row['stamp'] == job['stamp'] or row['status'] == 'running'))
 
 
+def recover_stale(db, *, now=None, timeout=900):
+    """把进程重启后遗留的 running 批次变成需人工确认的 uncertain。
+
+    不自动重放已计费的调用，避免网络超时与进程崩溃造成重复整理。
+    """
+    now = datetime.now().timestamp() if now is None else float(now)
+    return db.execute("""UPDATE main_dream_queue
+        SET status='uncertain',stamp=hex(randomblob(16)),updated=?
+        WHERE status='running' AND updated<?""", (now, now - timeout)).rowcount
+
+
 def next_batch(records):
     with records.store.session() as db:
-        db.execute('BEGIN')
-        if not db.execute("SELECT 1 FROM main_dream_queue WHERE status IN ('pending','requested') LIMIT 1").fetchone():
+        db.execute('BEGIN IMMEDIATE')
+        recover_stale(db)
+        if not db.execute("SELECT 1 FROM main_dream_queue WHERE status IN ('pending','requested')").fetchone():
             return
         budget = background_budget(db)
         if not budget['remaining']:
@@ -376,9 +404,9 @@ def next_batch(records):
         activity = db.execute('SELECT activity_at FROM proactive_chat_state WHERE id=1').fetchone()[0]
         last = datetime.fromisoformat(activity).timestamp() if activity else 0
         rows = db.execute(_SCOPE + """ AND (q.status='requested' OR
-                (q.status='pending' AND max(q.updated,?)+p.idle<=?))
+                (q.status='pending' AND coalesce((SELECT next_run FROM main_dream_attempts a WHERE a.owner=q.owner AND a.number=q.number),0)<=? AND max(q.updated,?)+p.idle<=?))
             ORDER BY q.status='requested' DESC,q.updated,i.state='当前' DESC,i.revision DESC,q.owner,q.number
-            LIMIT 16""", (last, records.clock().timestamp())).fetchall()
+            LIMIT 16""", (records.clock().timestamp(), last, records.clock().timestamp())).fetchall()
         for row in rows:
             batch = _materialize(db, row)
             if isinstance(batch, dict):
@@ -469,7 +497,10 @@ def claim(db, job, stamp):
     budget = background_budget(db)
     if not budget['remaining'] or job['quota'] != (0, budget['bucket'], budget['limit']):
         raise DispatchBudgetReached('dream_budget_exhausted', 'Dreaming')
-    db.execute("UPDATE main_dream_queue SET status='running',stamp=? WHERE stamp=?", (stamp, job['stamp']))
+    db.execute("""UPDATE main_dream_queue SET status='running',stamp=?,updated=unixepoch() WHERE stamp=?""", (stamp, job['stamp']))
+    db.execute('''INSERT INTO main_dream_attempts(owner,number,attempts,last_error,next_run,updated)
+        VALUES (?,?,1,NULL,0,unixepoch()) ON CONFLICT(owner,number) DO UPDATE SET
+        attempts=attempts+1,last_error=NULL,next_run=0,updated=unixepoch()''', (job['owner'], job['number']))
 
 
 def check(db, job, *, dispatched=False):
@@ -484,6 +515,8 @@ def check(db, job, *, dispatched=False):
     if not isinstance(current, dict):
         raise StateConflict('空闲整理原文已失效')
     snapshot['status'] = row['status']
+    # 领取会更新运行心跳；这是调度元数据，不是本批次的语义输入。
+    snapshot.pop('updated', None)
     appended = False
     if dispatched:
         # 前台活动只阻止新派发，不丢弃已付费且依据不变的结果。只允许在原文末尾追加。
@@ -492,6 +525,8 @@ def check(db, job, *, dispatched=False):
         if not job['more']:
             appended = current['more'] or len(current['messages']) > count
             current = dict(current, messages=current['messages'][:count], more=False)
+    if isinstance(current, dict):
+        current.pop('updated', None)
     if current != snapshot:
         raise StateConflict('空闲整理依据已变更')
     return appended
@@ -552,7 +587,7 @@ def checkpoint(db, job, facts, *, dispatched, suggestions):
             suggestions = tuple(_candidates(db, *pair))
         db.executemany('INSERT INTO work_practice_candidates(owner,number,version,evidence) VALUES (?,?,?,?)',
                        ((*pair, version, key) for key in suggestions))
-    db.execute("UPDATE main_dream_queue SET status=?,stamp=?,progress='{}' WHERE stamp=?",
+    db.execute("UPDATE main_dream_queue SET status=?,stamp=?,progress='{}',updated=unixepoch() WHERE stamp=?",
                ('pending' if job['more'] else 'suggestions' if suggestions else 'done', uuid4().hex, job['stamp']))
 
 
@@ -561,9 +596,16 @@ def defer(store, job, status):
         transition(db, job, status)
 
 
-def transition(db, job, status):
-    db.execute("""UPDATE main_dream_queue SET status=?,updated=unixepoch() WHERE stamp=?
-                  AND status IN ('pending','requested','running')""", (status, job['stamp']))
+def transition(db, job, status, error=None):
+    """更新批次状态；失败原因只保存可审计的类别，不保存模型原文。"""
+    db.execute("""UPDATE main_dream_queue
+        SET status=?,updated=unixepoch()
+        WHERE stamp=? AND status IN ('pending','requested','running')""", (status, job['stamp']))
+    db.execute('''INSERT INTO main_dream_attempts(owner,number,last_error,next_run,updated)
+        VALUES (?,?,?,CASE WHEN ?='pending' THEN unixepoch() ELSE 0 END,unixepoch())
+        ON CONFLICT(owner,number) DO UPDATE SET last_error=excluded.last_error,
+        next_run=excluded.next_run,updated=excluded.updated''',
+        (job['owner'], job['number'], error, status))
 
 
 def maintain_next(db, after):
