@@ -398,7 +398,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     r'(?:喜欢|偏好|习惯|兴趣).{0,12}(?:以前|过去|原来|曾经|历史|之前)', query)))
                 if historical_query:
                     historical = memory.historical_context(memory_model)
-                    candidates = [*candidates, *historical]
+                    # 明确询问过去版本时只投影历史候选；当前偏好不能污染
+                    # “以前是什么”的回答，也不能被误说成过去的事实。
+                    candidates = historical
                     diagnostics['historical_query'] = True
                 if source == 'proactive' and available:
                     recent = records.last_proactive_interests()
@@ -539,8 +541,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
 
         def validate_chat_memory(db=None):
             revision, rows = memory.chat_snapshot(memory_model, companion=proactive_session, db=db)
+            # 历史回查的候选不属于当前画像，因此不能用默认快照单独
+            # 校验；在同一权限快照下补入历史版本，避免重启或并发整理
+            # 把已合法召回的历史记忆误判成共享偏好变化。
+            visible_rows = rows
+            if historical_query:
+                visible_rows = [*rows, *memory.historical_context(memory_model, db=db)]
             required = history_ids | {row['id'] for row in memories}
-            if not revision or revision != chat_revision or not required <= {row['id'] for row in rows}:
+            if not revision or revision != chat_revision or not required <= {row['id'] for row in visible_rows}:
                 raise StateConflict('聊天的共享偏好已变化，请重新发送。')
 
         def validate_sources(db):

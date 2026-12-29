@@ -151,7 +151,10 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             stats['unrelated'] += 1
             exclude('condition_mismatch')
             continue
-        core = bool(_CORE.search(text)) and not condition
+        # 历史回查是用户的明确意图：候选已经由 Memory.historical_context
+        # 按权限和查询门控筛出，不能再被当前偏好的核心名额挤掉。
+        historical = bool(row.get('historical'))
+        core = (historical or bool(_CORE.search(text))) and not condition
         if proactive and re.search(r'提醒我|别打扰|主动联系|打扰我', text):
             core = True
         if general and condition and text.startswith('我') and not _CORE.search(text):
@@ -193,7 +196,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                 recent = recent_matches(cutoff)
             older = row['id'] not in recent
         rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', not older, row['id'])
-        reason = ('condition' if condition else 'exact' if exact else 'keyword' if keyword else
+        reason = ('historical' if historical else 'condition' if condition else 'exact' if exact else 'keyword' if keyword else
                   'topic' if topic else 'core' if core else 'interest' if proactive and re.search(_TOPICS[0], text)
                   else 'legacy')
         ranked.append((rank, row, core and not direct, topic and not direct, reason))
