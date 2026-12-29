@@ -346,6 +346,18 @@ function scheduleLibrary(parent){
       const byId=new Map(counts.map(c=>[c.plan_id,c]));
       const visible=plans.filter(p=>scheduleTitle(p).toLowerCase().includes(query.value.trim().toLowerCase())&&(!onlyUnread||byId.get(p.id)?.unread));
       visible.sort((a,b)=>(byId.get(b.id)?.latest||0)-(byId.get(a.id)?.latest||0));
+      if (visible.length) {
+        const active=visible.filter(p=>p.state==='active').length;
+        const unread=visible.reduce((sum,p)=>sum+(byId.get(p.id)?.unread||0),0);
+        const hero=element(list,'section','','schedule-hero');
+        const copy=element(hero,'div','','schedule-hero-copy');
+        element(copy,'span','定时成果','memory-kicker');
+        element(copy,'strong',active?`${active} 个计划正在运行`:'计划已暂停');
+        element(copy,'small',unread?`${unread} 项新成果待查看 · 可按计划继续浏览`:'所有成果都已查看 · 可按计划浏览历史');
+        const count=element(hero,'div','','schedule-hero-count');
+        element(count,'strong',String(unread));
+        element(count,'small','未读成果');
+      }
       for(const [label,items] of [['我的计划',visible.filter(p=>p.state==='active')],['已暂停和已取消',visible.filter(p=>p.state!=='active')]]){
         if(!items.length)continue;
         const section=element(list,label==='我的计划'?'section':'details','','library-group');
@@ -613,6 +625,18 @@ function createWorkBoard(host,tab) {
     if(inbox&&rows.length)element(list,'p',restore?'恢复后会回到待处理或异常。':'收起仅隐藏提醒，不会批准或取消任务。','task-hint');
     const overview=state.filter==='概览'&&!state.query;
     const live=overview?rows.filter(row=>row.group!=='已结束'):[];
+    if (overview && rows.length) {
+      const completed=records.filter(row=>row.group==='已结束').length;
+      const pending=waiting+errors;
+      const hero=element(list,'section','','work-overview-card');
+      const copy=element(hero,'div','','work-overview-copy');
+      element(copy,'span','工作总览','memory-kicker');
+      element(copy,'strong',live.length?`${live.length} 项工作正在推进`:'最近工作已整理完');
+      element(copy,'small',pending?`${pending} 项需要你处理 · ${completed} 项已完成`:`${completed} 项已完成 · 继续查看下面的执行记录`);
+      const count=element(hero,'div','','work-overview-count');
+      element(count,'strong',String(live.length));
+      element(count,'small','进行中');
+    }
     if(live.length) {
       const section=boardSection(list,'正在处理',live.length,'active');
       for(const row of live)boardTask(section,row,tuck);
