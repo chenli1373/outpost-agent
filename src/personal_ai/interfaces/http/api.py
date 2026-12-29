@@ -270,7 +270,7 @@ class WorkNotificationPreference(BaseModel, extra='forbid'):
 class NoticeRead(BaseModel, extra='forbid'):
     session_id: int = Field(strict=True, gt=0, lt=2**63)
     through: int = Field(strict=True, gt=0, lt=2**63)
-    action: Literal['read', 'read_through', 'opened']
+    action: Literal['read', 'read_through', 'read_all', 'opened']
     artifact_id: int | None = Field(default=None, strict=True, gt=0, lt=2**63)
 
 
@@ -2891,8 +2891,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise HTTPException(422, '打开成果需指定对应的产物。')
             with store.session() as db:
                 db.execute('BEGIN IMMEDIATE')
-                work_notices.mark(db, request.session_id, request.through,
-                                  single=request.action != 'read_through', artifact=request.artifact_id)
+                if request.action == 'read_all':
+                    work_notices.mark_all(db, request.through)
+                else:
+                    work_notices.mark(db, request.session_id, request.through,
+                                      single=request.action != 'read_through', artifact=request.artifact_id)
                 return work_notices.page(db)
 
         @app.get('/runtime/work-progress')

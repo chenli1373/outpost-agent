@@ -86,3 +86,18 @@ def mark(db, owner, through, *, single, artifact=None):
     db.executemany('''UPDATE work_notice_state SET read_at=coalesce(read_at,CURRENT_TIMESTAMP),
         opened_at=CASE WHEN ? THEN coalesce(opened_at,CURRENT_TIMESTAMP) ELSE opened_at END
         WHERE message=?''', [(artifact is not None,row[0]) for row in rows])
+
+
+
+def mark_all(db, through):
+    """将当前可见通知在指定全局水位内标记为已读。
+
+    通知 ID 是跨会话单调递增的消息 ID，因此用全局水位而不是逐会话循环，
+    可以保持原子性，并且不会把水位之后新到达的通知误标为已读。
+    """
+    rows = db.execute('SELECT n.message '+_VISIBLE+_FILTER+
+        ' AND n.message<=? ORDER BY n.message', (through,)).fetchall()
+    if not any(row[0] == through for row in rows):
+        raise StateConflict('通知或成果已变化，请刷新后重试。')
+    db.executemany("""UPDATE work_notice_state SET read_at=coalesce(read_at,CURRENT_TIMESTAMP)
+        WHERE message=?""", [(row[0],) for row in rows])
