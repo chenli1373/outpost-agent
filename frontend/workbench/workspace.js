@@ -341,8 +341,10 @@ async function readClipboardImages() {
 }
 editor.addEventListener('paste', async event => {
   const direct = clipboardImageItems(event);
-  const hasImage = direct.length || [...(event.clipboardData?.types || [])].some(type => type.startsWith('image/'));
-  if (!hasImage && !event.clipboardData?.files?.length) return;
+  const clipboardTypes = [...(event.clipboardData?.types || [])];
+  const hasImage = direct.length || clipboardTypes.some(type => type.startsWith('image/'));
+  const mayContainFile = clipboardTypes.includes('Files') || Boolean(event.clipboardData?.files?.length);
+  if (!hasImage && !mayContainFile) return;
   event.preventDefault();
   const files = direct.length ? direct : [...(event.clipboardData?.files || [])].filter(file => file.type?.startsWith('image/'));
   const images = files.length ? files : await readClipboardImages();
