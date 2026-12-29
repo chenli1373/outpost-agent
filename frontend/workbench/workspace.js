@@ -1174,8 +1174,12 @@ async function mainSessionAction(session, kind) {
 }
 async function switchMainSession(sessionId) {
   if (!live || modelSaving || attachmentBusy || sessionId == null) return;
-  if (area !== 'daily') setArea('daily');
-  if (!busyFor('daily') && String(current.id) !== String(sessionId)) await sync(null, String(sessionId));
+  const session = sessions.find(item => String(item.id) === String(sessionId));
+  if (!session) return;
+  // Move the visible view immediately, then refresh it through the normal
+  // /switch request. The pinned navigation entry is intentionally untouched.
+  if (area !== 'daily' || current !== session) displaySession('daily', session);
+  if (!busyFor('daily')) await sync(null, String(sessionId));
   if (area === 'daily') editor.focus();
 }
 async function createMainSession() {
@@ -1216,6 +1220,9 @@ async function switchProactiveSession(sessionId, focus=true) {
   if (!live || modelSaving || busyFor('proactive') || attachmentBusy || !sessionId) return;
   const session = proactiveSessions.find(item => String(item.id) === String(sessionId));
   if (!session) return;
+  // Selecting a history row changes the visible conversation immediately;
+  // it does not promote the row into the pinned entry.
+  if (area !== 'proactive' || current !== session) displaySession('proactive', session);
   const selection = ++chatSelection, origin = current;
   try {
     const response = await fetch(`/proactive-session/${session.id}`, {headers:{'X-Preview':key}, signal:AbortSignal.timeout(10000), cache:'no-store'});
