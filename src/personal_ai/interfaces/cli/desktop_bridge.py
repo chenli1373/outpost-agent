@@ -803,19 +803,23 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     body = json.loads(self.rfile.read(size))
                     if not isinstance(body, dict):
                         return self.send_error(400)
-                if write and self.path == '/runtime/project-permissions':
+                if write and urlsplit(self.path).path == '/runtime/project-permissions':
                     from urllib.parse import urlencode
+                    session_id = body.get('session_id')
+                    if session_id is not None and (not isinstance(session_id, int) or session_id <= 0):
+                        return self.send_error(400)
                     mode = body.get('mode')
-                    if mode == 'ask' and set(body) == {'mode'}:
+                    if mode == 'ask' and set(body) <= {'mode', 'session_id'}:
                         query = {'mode': 'interactive'}
-                    elif (mode in ('auto', 'full') and set(body) == {'mode', 'fingerprint'}
+                    elif (mode in ('auto', 'full') and set(body) <= {'mode', 'fingerprint', 'session_id'}
                           and isinstance(body['fingerprint'], str) and re.fullmatch('[0-9a-f]{64}', body['fingerprint'])):
                         query = {'mode': 'smart', 'project_checks': True, 'desktop_mode': mode,
                                  'delegated': mode == 'auto', 'fingerprint': body['fingerprint']}
                     else:
                         return self.send_error(400)
-                    call(self.path + '?' + urlencode(query), 'PUT')
-                    data = call(self.path)
+                    call(urlsplit(self.path).path + '?' + urlencode(query), 'PUT')
+                    get_query = {'session_id': session_id} if session_id is not None else {}
+                    data = call('/runtime/project-permissions' + ('?' + urlencode(get_query) if get_query else ''))
                 else:
                     data = call(self.path, 'POST' if write else 'GET', body)
                 return self.reply(json.dumps(data, ensure_ascii=False).encode())
@@ -835,7 +839,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.send_error(403)
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
-                            r'|/runtime/(?:project-permissions|smart-trust\?desktop_mode=(?:auto|full))'
+                            r'|/runtime/(?:project-permissions(?:\?.*)?|smart-trust\?desktop_mode=(?:auto|full))'
                             r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?', self.path):
                 return self.workbench_data()
             if re.fullmatch(r'/conversation-models(?:/(?:main|work|proactive)/[0-9]{1,18})?|/conversations/work(?:/[1-9][0-9]{0,17})?|/console/(?:sandbox|system|recovery|trace/[1-9][0-9]*|budget|skills|connections|quality)|/model-connections', self.path):

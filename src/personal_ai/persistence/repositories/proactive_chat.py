@@ -72,6 +72,11 @@ class ProactiveChatRecords(WorkContext):
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS main_session_permission_modes (
+                    session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK(mode IN ('ask','auto','full')),
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS proactive_chat_sessions (
                     session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
                     parent_session_id INTEGER REFERENCES main_conversation_sessions(id) ON DELETE SET NULL,
@@ -644,6 +649,25 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             return self._active_session(db)
+
+    def session_permission_mode(self, session_id, *, db=None):
+        if not session_id:
+            return None
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            row = connection.execute('SELECT mode FROM main_session_permission_modes WHERE session_id=?',
+                                     (int(session_id),)).fetchone()
+            return row['mode'] if row else None
+
+    def set_session_permission_mode(self, session_id, mode, *, db=None):
+        if mode not in {'ask', 'auto', 'full'}:
+            raise ValueError('未知的会话权限')
+        with (self.store.session() if db is None else nullcontext(db)) as connection:
+            self.require_main_session(session_id, db=connection, allow_archived=True)
+            connection.execute("""INSERT INTO main_session_permission_modes(session_id,mode,updated_at)
+                                  VALUES(?,?,datetime('now'))
+                                  ON CONFLICT(session_id) DO UPDATE SET mode=excluded.mode,updated_at=excluded.updated_at""",
+                               (int(session_id), mode))
+            return mode
 
     def require_main_session(self, session_id, *, db=None, allow_work=False, allow_archived=False):
         with (self.store.session() if db is None else nullcontext(db)) as connection:

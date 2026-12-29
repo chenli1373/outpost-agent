@@ -589,9 +589,13 @@ class RuntimeService:
             return None
         return (*access, scheduled or self.runtime.project_permission_mode() == 'unattended', scheduled)
 
-    def desktop_review(self, instruction):
+    def desktop_review(self, instruction, *, session_permission=None):
         """Freeze the approval choice before preparing a local Main → Worker turn."""
         profile = self.runtime.office_trust()
+        if session_permission == 'ask':
+            return None
+        if session_permission in {'auto', 'full'} and (not profile or profile.get('desktop_mode') != session_permission):
+            return None
         if not profile or not profile.get('desktop_mode'):
             return None
         reviewer = self.approval_reviewer

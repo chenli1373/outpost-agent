@@ -4084,7 +4084,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'revision': reviewer.configure(enabled, search=search), 'remaining': reviewer.remaining}
 
         @app.get('/runtime/project-permissions')
-        def get_project_permissions(project_path: str | None = None):
+        def get_project_permissions(project_path: str | None = None, session_id: int | None = None):
             profile = runtime_service.runtime.office_trust()
             settings = {'mode': runtime_service.runtime.project_permission_mode()}
             if managed_runtime and runtime_service.approval_reviewer.delegated:
@@ -4096,6 +4096,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if settings['desktop_mode'] == 'auto' and not settings.get('delegated'):
                     settings['desktop_mode'] = 'ask'
                     settings['review_expired'] = True
+            if session_id:
+                proactive.require_main_session(session_id, allow_archived=True)
+                session_mode = proactive.session_permission_mode(session_id)
+                if session_mode:
+                    settings['desktop_mode'] = session_mode
+                    settings['session_bound'] = True
             if project_path:
                 settings.update(runtime_service.directory_trust(project_work().resolve(project_path)))
             return settings
@@ -4121,7 +4127,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         @app.put('/runtime/project-permissions')
         async def update_project_permissions(mode: Literal['interactive', 'unattended', 'smart'],
                                        fingerprint: str | None = None, project_checks: bool = False,
-                                       delegated: bool = False, desktop_mode: Literal['auto', 'full'] | None = None):
+                                       delegated: bool = False, desktop_mode: Literal['auto', 'full'] | None = None,
+                                       session_id: int | None = None):
             if desktop_mode and (not managed_runtime or mode != 'smart' or not project_checks
                                  or delegated != (desktop_mode == 'auto')):
                 raise HTTPException(422, '请重新核对工作权限和审批范围。')
@@ -4137,9 +4144,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             updated = runtime_service.runtime.project_permission_mode(mode, profile=profile)
             if managed_runtime:
                 revision = runtime_service.approval_reviewer.configure(delegated, delegated=delegated)
+                if session_id:
+                    proactive.set_session_permission_mode(session_id, desktop_mode or 'ask')
                 if delegated:
                     return {'mode': updated, 'revision': revision}
-            return {'mode': updated}
+            elif session_id:
+                proactive.set_session_permission_mode(session_id, desktop_mode or 'ask')
+            return {'mode': updated, 'desktop_mode': desktop_mode or 'ask', 'session_bound': bool(session_id)}
 
         @app.put('/runtime/project-trust')
         def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
@@ -4161,7 +4172,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
         async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
-                                    wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None):
+                                    wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None, session_permission=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -4288,7 +4299,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # worker transcript, quoted material or a model-generated assignment prompt.
             desktop_review = None
             if entry == 'desktop' and wechat_generation is None:
-                desktop_review = runtime_service.desktop_review(prompt)
+                desktop_review = runtime_service.desktop_review(prompt, session_permission=session_permission)
             if selected and action in {'reference', 'fork'}:
                 require_task_model(selected['id'])
                 source_file = route.get('source_file')
@@ -6956,6 +6967,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     result = await start_direct_work(request.prompt, proposal, receipt=receipt, entry=request.entry,
                         request_id=operation, original_tasks=[selected] if selected else [], selected=selected, edit=edit,
                         skill_version=request.skill_version,
+                        session_permission=proactive.session_permission_mode(bound_owner),
                         artifact_boundary=artifact_boundary, aliases=snapshot[2])
                 except (StateConflict, HTTPException) as error:
                     result = dict(started=False, message=str(error.detail if isinstance(error, HTTPException) else error))
@@ -7151,6 +7163,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
                                     original_tasks=original_tasks, artifact_boundary=artifact_boundary, aliases=snapshot[2],
                                     entry='wechat' if wechat_generation is not None else request.entry,
+                                    session_permission=proactive.session_permission_mode(bound_owner),
                                     wechat_generation=wechat_generation)
                         except (StateConflict, HTTPException) as error:
                             result = dict(started=False, status='rejected',
