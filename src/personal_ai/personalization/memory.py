@@ -29,6 +29,8 @@ class MemoryValue(BaseModel):
         'preference', 'project_fact', 'temporary_constraint',
     ]
     expires_at: AwareDatetime | None = None
+    # 固定只表示保留策略，不改变共享权限，也不绕过删除、撤权和过期。
+    pinned: bool = False
 
 
 class Memory:
@@ -87,9 +89,9 @@ class Memory:
             UNION ALL SELECT memory_id FROM memory_source_exclusions
         )""").fetchone()[0]
         recorded_at = int(datetime.now(timezone.utc).timestamp())
-        return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch,recorded_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (next_id, value.key, value.text, value.scope, canonical_memory_kind(value.kind), expiry,
-                                             status, source_ticket, replaced_id, source_batch, recorded_at)).lastrowid
+        return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch,recorded_at,pinned)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (next_id, value.key, value.text, value.scope, canonical_memory_kind(value.kind), expiry,
+                                             status, source_ticket, replaced_id, source_batch, recorded_at, int(value.pinned))).lastrowid
 
     def propose(self, value: MemoryValue, source_ticket: int):
         with self.store.session() as db:
@@ -119,7 +121,28 @@ class Memory:
                         or canonical_memory_kind(existing['kind']) != canonical_memory_kind(value.kind)):
                     raise StateConflict('A confirmed value exists; correct or disable it explicitly')
                 db.execute("UPDATE memories SET status='disabled' WHERE id=?", (existing['id'],))
-            return self.insert(db, value, 'confirmed', None, replaced_id=existing['id'] if existing else None)
+            memory_id = self.insert(db, value, 'confirmed', None, replaced_id=existing['id'] if existing else None)
+            self._record_confirmation(db, memory_id, value)
+            return memory_id
+
+    @staticmethod
+    def _record_confirmation(db, memory_id, value, *, source_digest=None, now=None):
+        """记录用户确认的独立证据；检索、复述和 Dreaming 不调用此方法。"""
+        timestamp = int(now if now is not None else datetime.now(timezone.utc).timestamp())
+        digest = source_digest or sha256(
+            json.dumps({'key': value.key, 'text': value.text, 'scope': value.scope},
+                       ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        db.execute("""INSERT OR IGNORE INTO memory_evidence
+            (memory_id,kind,source_digest,recorded_at) VALUES (?, 'user_confirmation', ?, ?)""",
+                   (memory_id, digest, timestamp))
+
+    def evidence(self, memory_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
+            row = db.execute("""SELECT COUNT(*) AS count, MAX(recorded_at) AS last_confirmed_at
+                FROM memory_evidence WHERE memory_id=? AND kind='user_confirmation'""", (memory_id,)).fetchone()
+            return dict(row)
 
     def sharing(self, source, model):
         with self.store.session() as db:
@@ -171,6 +194,10 @@ class Memory:
                 item = dict(row, category=canonical_memory_kind(row['kind']),
                             source='observation' if row['source_batch'] is not None else
                             'user' if row['source_ticket'] is None else 'ticket')
+                evidence = db.execute("""SELECT COUNT(*) AS count, MAX(recorded_at) AS last_confirmed_at
+                    FROM memory_evidence WHERE memory_id=? AND kind='user_confirmation'""", (row['id'],)).fetchone()
+                item['evidence_count'] = evidence['count']
+                item['last_confirmed_at'] = evidence['last_confirmed_at']
                 if row['key'].startswith('learned_') and row['status'] in ('candidate', 'confirmed'):
                     from .learning import valid, origin, evidence
                     if not valid(db, row):
@@ -637,18 +664,24 @@ class Memory:
                 db.execute("UPDATE memories SET expires_at=NULL WHERE id=?", (memory_id,))
                 db.execute("UPDATE learned_preferences SET decided=strftime('%s','now'),reason='confirm' WHERE memory_id=?", (memory_id,))
             db.execute("UPDATE memories SET status='confirmed' WHERE id=?", (memory_id,))
+            self._record_confirmation(db, memory_id, MemoryValue(
+                key=row['key'], text=row['value'], scope=row['scope'], kind=row['kind'],
+                pinned=bool(row['pinned']) if 'pinned' in row.keys() else False))
 
     def correct(self, memory_id: int, value: MemoryValue):
         with self.store.session() as db:
             row = db.execute("""UPDATE memories SET status='disabled' WHERE id=? AND status='confirmed'
-                RETURNING key,scope,source_ticket,source_batch""", (memory_id,)).fetchone()
+                RETURNING key,scope,source_ticket,source_batch,pinned""", (memory_id,)).fetchone()
             if row is None:
                 raise StateConflict('Only a confirmed memory can be corrected')
             if (value.key, value.scope) != (row['key'], row['scope']):
                 raise StateConflict('A correction must preserve the key and scope')
             retire(db, memory_id)
+            if 'pinned' in row.keys() and not value.pinned:
+                value = value.model_copy(update={'pinned': bool(row['pinned'])})
             updated = self.insert(db, value, 'confirmed', row['source_ticket'], replaced_id=memory_id,
                                   source_batch=row['source_batch'])
+            self._record_confirmation(db, updated, value)
             if value.key.startswith('learned_'):
                 db.execute('''INSERT INTO learned_preferences SELECT ?,scope,slot,setting,evidence,decided,'correct'
                               FROM learned_preferences WHERE memory_id=?''', (updated, memory_id))
@@ -684,6 +717,7 @@ class Memory:
             db.execute('''INSERT INTO memory_deletion_audit(memory_id,key_digest,scope_digest,dependency_count)
                           VALUES (?,?,?,?)''', (memory_id, sha256(row['key'].encode()).hexdigest(),
                                                   sha256(row['scope'].encode()).hexdigest(), dependency_count))
+            db.execute('DELETE FROM memory_evidence WHERE memory_id=?', (memory_id,))
             db.execute('DELETE FROM memories WHERE id=?', (memory_id,))
             return {'id': memory_id, 'deleted': True, 'mode': 'physical', 'dependency_count': dependency_count,
                     'status_before': row['status'], 'impact': {

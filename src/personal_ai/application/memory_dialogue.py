@@ -10,6 +10,7 @@ _TEMP = re.compile(r'这次|本次|这一轮|临时|这轮|这段对话|本会�
 _DAY = r'今天|明天|后天|本周末?|(?:本|这|下)?周[一二三四五六日天]|\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日'
 _END = re.compile(rf'(?:[，,；; ]*(?:有效期?[至到]|使用到|用到|保留到|截至|截止到)|[，,；; ]+到)\s*({_DAY})$')
 _START = re.compile(r'^(?:仅限|只在|仅在)?(今天|本周|这周)[，, ]*')
+_PIN = re.compile(r'(?:[，,；;、 ]*(?:这个对我很重要|请始终记住|始终记住|一直记住|长期记住))+$')
 
 
 def _duration(value, now):
@@ -92,6 +93,9 @@ def remember_request(text, *, project_key=None, now=None):
     if not match:
         return None
     value = match[1].strip(' \t，,。；;！!')
+    pinned = bool(_PIN.search(value))
+    if pinned:
+        value = _PIN.sub('', value).strip(' \t，,。；;！!')
     if re.search(r'密码|密钥|口令|私钥|cookie|api[ _-]?key|token|password|secret', value, re.I):
         raise ValueError('为保护隐私，不保存可能含有凭据的内容。')
     if _TEMP.search(value) or one_off_feedback(value):
@@ -113,7 +117,8 @@ def remember_request(text, *, project_key=None, now=None):
         value = _PROJECT.sub('', value, count=1).strip(' ，,：:')
     if not value or re.search('项目|电脑端|桌面端|手机端|仅限|只在|只对|只限|仅在|仅对|不要记|别记|自动批准|无需审批|跳过审批', value):
         raise ValueError('没有保存。请说明具体内容与范围，例如“请记住，只在当前项目里使用短标题”。记忆不能授予操作权限。')
-    return {'key': natural_key(value), 'text': value, 'scope': scope, 'kind': 'user', 'expires_at': expires_at}
+    return {'key': natural_key(value), 'text': value, 'scope': scope, 'kind': 'user',
+            'expires_at': expires_at, 'pinned': pinned}
 
 
 def candidates(rows, target, *, browsing=False):

@@ -37,7 +37,8 @@ def _save_plan(memory, db, prompt, target):
         raise StateConflict('已存在相同的个人记忆。' if current['value'] == value.text else
                             '已存在不同的偏好，没有覆盖。请先核对要更正的记忆。')
     duration = f"，有效至 {value.expires_at.astimezone():%Y-%m-%d %H:%M}" if value.expires_at else '，长期有效'
-    text = f'将保存为全局个人记忆{duration}：\n{value.text}\n沿用已有共享设置，不会开启新共享或后台学习；若当前会话未开启个人记忆共享，模型不会读取这条记忆。'
+    retention = '，并标记为固定记忆，不因低频使用而自然衰减' if value.pinned else ''
+    text = f'将保存为全局个人记忆{duration}{retention}：\n{value.text}\n沿用已有共享设置，不会开启新共享或后台学习；若当前会话未开启个人记忆共享，模型不会读取这条记忆。'
     return text, value, [value.model_dump(mode='json'), current['id'] if current else None]
 
 
@@ -78,6 +79,27 @@ def _correct_plan(memory, db, prompt, target):
 
 
 _PLANS = {'memory.remember': _save_plan, 'memory.delete': _delete_plan, 'memory.correct': _correct_plan}
+
+
+def _memory_identity(db, owner):
+    row = db.execute('SELECT model_selection FROM main_conversation_sessions WHERE id=?', (owner,)).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        selection = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    if not selection.get('protocol') or not selection.get('provider') or not selection.get('model'):
+        return None
+    identity = f"{selection['provider']}/{selection['model']}"
+    configuration = selection.get('configuration')
+    return f'{identity}:{configuration}' if configuration else identity
+
+
+def _saved_memory_receipt(memory, db, owner):
+    if memory.chat_policy(_memory_identity(db, owner))['enabled']:
+        return ('已保存这条个人记忆。当前总会话已开启个人记忆共享；主动聊天只读取单独授权的通用偏好。')
+    return ('已保存这条个人记忆。共享设置未改变；若当前会话未开启个人记忆共享，模型不会读取这条记忆。')
 
 
 def _saved_revision(db, number):
@@ -133,7 +155,7 @@ def save_reply(records, memory, route, origin, db, owner, receipt):
         # 保留给删除、更正、局部范围或无法唯一核对的操作。
         if route.target == 'memory.remember' and value.scope == 'global':
             saved = memory.remember(value, db=db)
-            text = '已保存这条个人记忆。共享设置未改变；若当前会话未开启个人记忆共享，模型不会读取这条记忆。'
+            text = _saved_memory_receipt(memory, db, owner)
             db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (text, receipt))
             records.local_control_pair(db, origin, receipt, prompt, text)
             ConversationLedger(records.store).record_pending(
@@ -163,7 +185,7 @@ def confirm(records, memory, owner, action, prompt):
         else:
             if action == 'memory.remember':
                 saved = memory.remember(value, db=db)
-                text = '已保存这条个人记忆。共享设置未改变；若当前会话未开启个人记忆共享，模型不会读取这条记忆。'
+                text = _saved_memory_receipt(memory, db, owner)
             elif action == 'memory.correct':
                 memory.disable(value, db=db)
                 text = '已停用这条个人偏好，不再作为当前偏好使用。历史版本保留。'
