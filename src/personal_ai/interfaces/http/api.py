@@ -8716,6 +8716,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/memories/{memory_id}/disable')
     async def disable(memory_id: int):
         memory.disable(memory_id)
+        cancel_dream()
         return {'id': memory_id, 'status': 'disabled'}
 
     @app.post('/memories/{memory_id}/delete')

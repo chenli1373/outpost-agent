@@ -43,6 +43,24 @@ def _duration(value, now):
     return value, midnight.astimezone(timezone.utc).isoformat()
 
 
+_CORRECTION = re.compile(
+    r'(?:(?:我)?(?:以前|之前|原来)?(?:喜欢|偏爱|爱好是|兴趣是)(?P<old>[一-鿿a-zA-Z0-9·-]{1,24})[，,；;]\s*)?'
+    r'(?:我)?(?:现在|如今|目前)?(?:不再?喜欢|不爱|不再偏爱)(?P<denied>[一-鿿a-zA-Z0-9·-]{0,24}?)了?'
+    r'(?:[，,；;]\s*(?:最近|近期)(?:在|开始)?(?P<recent>[^。；;？?\n]{1,100}))?'
+)
+
+
+def preference_correction(text):
+    """提取明确否定的旧值；条件、转述、疑问及互相矛盾的对象不作推断。"""
+    match = _CORRECTION.fullmatch(text.strip().rstrip('。！!'))
+    if not match:
+        return None
+    old = match['old'] or match['denied']
+    if not old or old.endswith(('吗', '呢', '吧')) or match['denied'] not in ('', old):
+        return None
+    return {'slot': '兴趣', 'old': old, 'recent': match['recent']}
+
+
 def explicit_memory_quote(original):
     """返回明确记忆请求中可核对的完整正文；普通聊天返回 None。
 

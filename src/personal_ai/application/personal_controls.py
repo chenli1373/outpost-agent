@@ -4,14 +4,16 @@ import re
 
 from . import desktop_approval as approval
 from .conversation_hardening import ConversationLedger
-from .memory_dialogue import personal_targets, remember_request, validate_memory_quote
+from .memory_dialogue import personal_targets, preference_correction, remember_request, validate_memory_quote
+from ..domain.preference import chat_preference
 from ..persistence.database import StateConflict
 from ..personalization.memory import MemoryValue
 from ..personalization.privacy import ensure_memory_safe
 from ..personalization.retirement import SourceFilter, revision
 
 
-_LABELS = {'memory.remember': '保存个人记忆', 'memory.delete': '删除个人记忆'}
+_LABELS = {'memory.remember': '保存个人记忆', 'memory.delete': '删除个人记忆',
+           'memory.correct': '更正个人偏好'}
 CONTROLS = tuple(_LABELS)
 _CONFIRM = {'确认' + label: action for action, label in _LABELS.items()}
 _LAST = r'(?:刚才(?:保存|记住)的)?这(?:件事|个(?:偏好|习惯)?|一?条(?:记忆|记录)?)'
@@ -56,7 +58,26 @@ def _delete_plan(memory, db, prompt, target):
     return text, row['id'], plan['revision']
 
 
-_PLANS = {'memory.remember': _save_plan, 'memory.delete': _delete_plan}
+def _correct_plan(memory, db, prompt, target):
+    validate_memory_quote(prompt, target)
+    correction = preference_correction(prompt)
+    if not correction:
+        raise StateConflict('无法核对旧偏好和更正范围；请说明“以前喜欢什么，现在不再喜欢什么”。')
+    expected = correction['slot'], correction['old']
+    matches = [row for row in memory.active_for('global', db=db)
+               if row['kind'] in ('user', 'preference', 'feedback') and chat_preference(row['value']) == expected]
+    if len(matches) != 1:
+        raise StateConflict('没有找到唯一的当前旧偏好；未停用任何记忆，也没有保存近期状态。')
+    row = matches[0]
+    plan = memory.personal_removal(row['id'], db=db)
+    recent = f"近期状态“{correction['recent']}”不会写入长期记忆。" if correction['recent'] else '本轮没有新的长期偏好写入。'
+    text = (f"将停用这条已确认的全局偏好（#{row['id']}）：\n{row['value']}\n"
+            '确认后立即停止当前召回，并屏蔽该版本可核对的旧来源。' + recent +
+            '原对话保留，其他记忆版本不变。')
+    return text, row['id'], plan['revision']
+
+
+_PLANS = {'memory.remember': _save_plan, 'memory.delete': _delete_plan, 'memory.correct': _correct_plan}
 
 
 def _saved_revision(db, number):
@@ -130,9 +151,14 @@ def confirm(records, memory, owner, action, prompt):
             if action == 'memory.remember':
                 saved = memory.remember(value, db=db)
                 text = '已保存这条个人记忆。共享设置未改变。'
-            else:
+            elif action == 'memory.correct':
+                memory.disable(value, db=db)
+                text = '已停用这条个人偏好，不再作为当前偏好使用。历史版本保留。'
+            elif action == 'memory.delete':
                 memory.personal_removal(value, confirmation=state, db=db)
                 text = '已删除这条个人记忆，停止引用该版本。原对话和备份仍保留。'
+            else:
+                raise StateConflict('不支持的个人记忆操作。')
         result = records.record_control_history(prompt, text, session_id=owner, db=db)
         records.local_control_pair(db, result['user_message_id'], result['reply_message_id'], prompt, text)
         if saved:

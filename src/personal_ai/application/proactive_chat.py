@@ -17,7 +17,7 @@ import logging
 from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError, WorkRoute
-from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
+from ..domain.client_controls import CLIENT_CONTROLS, DESKTOP_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE
@@ -292,6 +292,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                         controls = (*controls, *personal_controls.CONTROLS)
                         control += ('用户明确要求记住个人偏好时用 client_control 的 memory.remember，quote 为本轮去掉请求前缀的完整原话。'
                                     '明确要求忘掉或删除个人记忆时用 memory.delete，quote 为本轮原文中的目标，或 reference 为明确的记忆编号。'
+                                    '用户明确说以前的个人偏好已不再适用时用 memory.correct，quote 必须引用本轮完整更正原文；只停用唯一匹配的旧版本，不把近期状态写入长期记忆。'
                                     '用户明确要求忘掉这件事、删除这一条时也用 memory.delete，quote 原样引用指代词，由本机核对，不猜内容或编号。'
                                     '不要把临时要求、任务修改、停用或一般聊天当作保存或删除。系统会先核对并请求用户确认。')
                     controls = (*controls, *dream_dialogue.CONTROLS)
@@ -300,7 +301,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                 '只有明确要求改变设置、重试或撤销时才提议相应操作；系统会请求确认，不能自行确认或宣称成功。'
                                 '整理文件、编辑文档、普通任务和个人偏好不属于空闲整理。')
             else:
-                controls = tuple(key for key in CLIENT_CONTROLS if key not in {'schedule.edit','schedule.skip','schedule.redo'})
+                controls = tuple(key for key in CLIENT_CONTROLS if key not in DESKTOP_CONTROLS and key not in {'schedule.edit','schedule.skip','schedule.redo'})
             control += '明确要求定时执行或到时提醒时只调用 client_control 的 schedule.create，由调度器根据原文计算时间和生成确认，不查询系统时钟、不调用其他工具、不自行编写确认。管理已有计划使用相应 schedule 操作，不交办为普通后台工作。单期修改、跳过、重做与以后各期模板变更必须区分；范围不明确先询问。'
             if count := hints.get('shown_materials'):
                 control += f'本机刚展示了 {count} 份收件箱材料。若本轮指代这些材料，使用 inbox 工具，source=shown。文件正文未共享。'
@@ -634,6 +635,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             quote = memory_dialogue.explicit_memory_quote(previous['content'])
             if quote:
                 route = WorkRoute(action='client_control', target='memory.remember', quote=quote)
+            elif 'memory.correct' in controls and memory_dialogue.preference_correction(previous['content']):
+                route = WorkRoute(action='client_control', target='memory.correct', quote=previous['content'].strip())
         if network and network.proposal and not network.executed:
             route = None
             text = network.preview()

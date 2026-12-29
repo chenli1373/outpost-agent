@@ -703,8 +703,15 @@ class Memory:
             if db.execute("SELECT 1 FROM memories WHERE id=? AND key GLOB 'learned_*'", (memory_id,)).fetchone():
                 db.execute("UPDATE learned_preferences SET decided=strftime('%s','now'),reason='dismiss' WHERE memory_id=?", (memory_id,))
 
-    def disable(self, memory_id: int):
-        with self.store.session() as db:
-            if not db.execute("UPDATE memories SET status='disabled' WHERE id=? AND status IN ('candidate','confirmed')",
-                              (memory_id,)).rowcount:
+    def disable(self, memory_id: int, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT status FROM memories WHERE id=? AND status IN ('candidate','confirmed')",
+                             (memory_id,)).fetchone()
+            if row is None:
                 raise StateConflict('No active or candidate memory to disable')
+            # 停用不是删除：保留可审计的旧版本，但和删除一样立即
+            # 写入来源排除，防止历史原文、摘要或在途 Dreaming 重新注入。
+            retire(db, memory_id)
+            db.execute("UPDATE memories SET status='disabled' WHERE id=?", (memory_id,))

@@ -110,6 +110,10 @@ CLIENT_CONTROLS.update({f'watch.{key}': value for key, value in WATCH_ACTIONS.it
 CLIENT_CONTROLS.update({f'schedule.{key}': value for key, value in SCHEDULE_ACTIONS.items()})
 
 
+DESKTOP_CONTROLS = {'memory.correct': '用户明确否定已保存的偏好；quote 逐字引用本轮完整更正原话'}
+CLIENT_CONTROLS.update(DESKTOP_CONTROLS)
+
+
 def validate_control(target, reference, quote):
     if target not in CLIENT_CONTROLS:
         raise ValueError('未开放的本机操作')
@@ -123,6 +127,10 @@ def validate_control(target, reference, quote):
             raise ValueError('请明确要查看或改写的版本')
         return
     if group == 'rsi' and action in RSI_CHANGE and not quote:
+        return
+    if target in DESKTOP_CONTROLS:
+        if reference or not quote:
+            raise ValueError('请提供本轮完整原话')
         return
     if group == 'memory':
         memory_parameters(action, reference, quote)

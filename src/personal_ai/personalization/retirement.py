@@ -30,7 +30,9 @@ def retire(db, number):
         through = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()
     ticket = db.execute('SELECT coalesce(max(id),0) FROM tickets').fetchone()[0]
     if db.execute('''INSERT INTO memory_source_exclusions(memory_id,signature,through,ticket_through)
-                     VALUES (?,?,?,?) ON CONFLICT(memory_id) DO NOTHING''',
+                     VALUES (?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET
+                     through=max(through,excluded.through),ticket_through=max(ticket_through,excluded.ticket_through)
+                     WHERE through<excluded.through OR ticket_through<excluded.ticket_through''',
                   (number, fact_signature(row[0]), through[0] if through else 0, ticket)).rowcount:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('chat_source_epoch',hex(randomblob(16)))")
         # 主动聊天交接始终从原会话和当前排除范围重建，不能继续保留旧摘要副本。
