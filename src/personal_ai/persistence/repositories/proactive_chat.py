@@ -593,13 +593,15 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             replied = proactive_session and content is not None
+            # 先核对目标和回答关系，再切换 draft 绑定；失败请求不能污染当前会话
+            # 或使在途生成失效。校验目标必须使用请求指定的 session，而不是旧 current。
+            if content is not None and answer_to is not None:
+                owner = (session_id if proactive_session and session_id is not None
+                         else self._proactive_session(db) if proactive_session else session_id or self._current(db))
+                self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
             if replied and session_id is not None and session_id != self._proactive_session(db):
                 self._activate_proactive_session(db, session_id, now=now.isoformat())
                 row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
-            # 先核对目标和回答关系，再修改活动版本；失败请求不能污染当前会话或使在途生成失效。
-            if content is not None and answer_to is not None:
-                owner = self._proactive_session(db) if proactive_session else session_id or self._current(db)
-                self._validate_question(db, owner, answer_to, local=not proactive_session and session_id is None)
             db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
                 unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
                 activity_revision=activity_revision+CASE WHEN ? AND EXISTS (
