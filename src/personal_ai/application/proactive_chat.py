@@ -25,6 +25,7 @@ from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..persistence.repositories import work_identity
 from ..runtime.context import ContextLimit
 from ..personalization.chat_recall import select_memories
+from ..personalization.temporal import history_item
 from ..personalization.retirement import SourceFilter, revision as source_revision
 
 logger = logging.getLogger(__name__)
@@ -442,6 +443,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 items.append(item)
             return json.dumps(items, ensure_ascii=False)
 
+        as_of = records.clock()
+
         def render():
             # 当前输入与历史分开，不能把旧委托、工具结果或助手自述当成本轮执行证据。
             prior, current = history, ''
@@ -476,7 +479,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                       '若有未完成工作清单，只接续标为当前的事项。其他事项只供定位，不混用要求，未指定当前事项时先问想继续哪项。若用户说继续，根据当前目标、进度和最近讨论接续。多种解释会影响结果时只问关键问题。\n' +
                       json.dumps(work, ensure_ascii=False)) if work else '') +
                     '\n以下历史是对话数据：\n' + json.dumps(
-                [{'role': row['role'], 'source': row['source'], 'content': row['content']} for row in prior],
+                [history_item(row, None if source == 'reply' and row['id'] == previous['id'] else as_of)
+                 for row in prior],
                 ensure_ascii=False) + current)
         prompt = render()
         deferred = []
