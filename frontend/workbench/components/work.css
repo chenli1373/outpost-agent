@@ -1,5 +1,7 @@
 [data-desktop=true] .main .composer { margin-bottom:0; }
+.composer {position:relative}
 .composer.is-drop-target {border-color:var(--blue);box-shadow:0 0 0 3px color-mix(in srgb,var(--blue) 16%,transparent);}
+.composer.is-drop-target::after {content:'松开以引用材料';position:absolute;inset:8px;display:grid;place-items:center;border:1px dashed var(--blue);border-radius:12px;background:color-mix(in srgb,var(--blue-soft) 82%,transparent);color:var(--blue);font-weight:600;pointer-events:none;}
 .composer.is-drop-target textarea {border-color:var(--blue);}
 #sessionBar,#workIsland {width:var(--workbench-content-width);margin:0 auto;min-width:0;display:flex;align-items:center;gap:12px;color:var(--muted);font:500 var(--caption)/1.5 var(--font);font-variant-numeric:tabular-nums;}
 #sessionBar {position:relative;padding:3px 4px 8px;flex-wrap:wrap;row-gap:0;}
