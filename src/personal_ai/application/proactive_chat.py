@@ -384,7 +384,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 query = previous['content'] if previous and source == 'reply' else ''
                 if shared_binding is not None:
                     available = memory.shared_context(memory_model, shared_binding(), session_id)
+                    diagnostics['sharing'] = 'channel'
                 else:
+                    policy = memory.chat_policy(memory_model)
+                    diagnostics['sharing'] = ('selected' if policy['selected_only'] else
+                                              'enabled' if policy['enabled'] else 'off')
                     chat_revision, available = memory.chat_snapshot(memory_model, companion=proactive_session)
                 candidates = available
                 if source == 'proactive' and available:
