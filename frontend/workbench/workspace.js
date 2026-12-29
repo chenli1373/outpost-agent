@@ -4914,12 +4914,24 @@ function renderMemoryTab(tab, refresh) {
   const view = tab.view;
   view.replaceChildren();
   const box = element(view, 'section', '', 'memory-shelf');
-  const search = element(box, 'input');
+  const searchField = element(box, 'div', '', 'memory-search-field');
+  searchField.setAttribute('role', 'search');
+  const searchIcon = element(searchField, 'span', '', 'memory-search-icon');
+  searchIcon.setAttribute('aria-hidden', 'true');
+  searchIcon.innerHTML = '<svg viewBox="0 0 18 18" focusable="false"><circle cx="7.5" cy="7.5" r="4.75"></circle><path d="m11 11 4 4"></path></svg>';
+  const search = element(searchField, 'input', '', 'memory-search-input');
   search.type = 'search';
   search.placeholder = `搜索${tab.name}`;
   search.setAttribute('aria-label', search.placeholder);
   search.value = tab.query || '';
-  const summary = element(box, 'small');
+  const clear = button(searchField, '', () => {
+    search.value = '';
+    search.dispatchEvent(new Event('input', {bubbles: true}));
+    search.focus();
+  }, 'memory-search-clear');
+  clear.setAttribute('aria-label', '清除搜索');
+  clear.innerHTML = '<svg viewBox="0 0 18 18" focusable="false"><path d="m5 5 8 8M13 5l-8 8"></path></svg>';
+  const summary = element(box, 'small', '', 'memory-search-summary');
   summary.setAttribute('role', 'status');
   const list = element(box, 'div');
   const draw = () => {
@@ -4928,6 +4940,7 @@ function renderMemoryTab(tab, refresh) {
     const query = tab.query.trim().toLocaleLowerCase();
     const matches = tab.records.filter(item => item.text.toLocaleLowerCase().includes(query));
     summary.textContent = query ? `找到 ${matches.length} 条` : `已记住 ${matches.length} 条`;
+    clear.hidden = !search.value;
     let groupName;
     for (const item of matches) {
       if(item.group&&groupName!==item.group){groupName=item.group;element(list,'h3',groupName);}
