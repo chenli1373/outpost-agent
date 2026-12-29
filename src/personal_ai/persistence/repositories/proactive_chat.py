@@ -41,6 +41,12 @@ class ProactiveChatRecords(WorkContext):
                     sent_count INTEGER NOT NULL DEFAULT 0, unanswered_count INTEGER NOT NULL DEFAULT 0,
                     task_id INTEGER, generation_status TEXT NOT NULL DEFAULT 'idle', updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS proactive_topic_blocks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL UNIQUE, memory_id INTEGER,
+                    expires_at TEXT, source_message INTEGER, created_at TEXT NOT NULL, revoked_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS proactive_topic_blocks_memory
+                    ON proactive_topic_blocks(memory_id, revoked_at, expires_at);
                 CREATE TABLE IF NOT EXISTS main_conversation_messages (
                     id INTEGER PRIMARY KEY, role TEXT NOT NULL, source TEXT NOT NULL,
                     content TEXT NOT NULL, created_at TEXT NOT NULL
@@ -195,6 +201,13 @@ class ProactiveChatRecords(WorkContext):
             # 会在新版本代码查询新表时直接失败。
             work_dreams.upgrade(db)
             chat_schema.finish_upgrade(db, upgrade)
+            # 该表是独立的幂等业务迁移；不能只依赖旧 schema 指纹，
+            # 否则复用的桌面验收库会缺表。
+            db.execute("""CREATE TABLE IF NOT EXISTS proactive_topic_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL UNIQUE, memory_id INTEGER,
+                expires_at TEXT, source_message INTEGER, created_at TEXT NOT NULL, revoked_at TEXT
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS proactive_topic_blocks_memory ON proactive_topic_blocks(memory_id, revoked_at, expires_at)")
             work_notices.install(db)
             db.execute("""CREATE TABLE IF NOT EXISTS work_receipt_queue (
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
@@ -994,6 +1007,69 @@ class ProactiveChatRecords(WorkContext):
                     or has_runnable_work
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天触发条件已变化')
+
+    @staticmethod
+    def _topic_control(text):
+        text = (text or '').strip().rstrip('。！？!?')
+        if re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:这个|这个话题|这件事)', text):
+            return 'block', None
+        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:关于|有关)?(.{1,80})', text)
+        if match:
+            topic = match[1].strip(' ，,：:的话题主题')
+            return ('block', topic) if topic else (None, None)
+        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:可以|能|请继续)(?:主动)?(?:聊|提起|谈)(?:关于|有关)?(.{1,80})', text)
+        if match:
+            topic = match[1].strip(' ，,：:的话题主题')
+            return ('unblock', topic) if topic else (None, None)
+        return None, None
+
+    def proactive_topic_control(self, text, *, source_message=None):
+        """持久化主动聊天禁聊主题；用户主动询问不触发解除。"""
+        action, topic = self._topic_control(text)
+        if not action:
+            return None
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            owner = self._proactive_session(db)
+            ids = set()
+            if topic is None:
+                if owner:
+                    row = db.execute("""SELECT r.memory_ids,r.diagnostics FROM main_conversation_messages m
+                        JOIN main_conversation_memory_recall r ON r.message=m.id
+                        WHERE m.session_id=? AND m.source='proactive' ORDER BY m.id DESC LIMIT 1""", (owner,)).fetchone()
+                    if row:
+                        reasons = json.loads(row['diagnostics'] or '{}').get('sent_reasons', [])
+                        ids = {int(number) for number, reason in zip(json.loads(row['memory_ids'] or '[]'), reasons)
+                               if reason == 'interest'}
+                topic = '上一条主动聊天中的兴趣'
+            else:
+                matches = db.execute("""SELECT id FROM memories
+                    WHERE scope='global' AND status='confirmed' AND kind IN ('user','feedback','preference')
+                      AND instr(value,?)>0""", (topic,)).fetchall()
+                ids = {row['id'] for row in matches}
+            if action == 'block':
+                for memory_id in ids or {None}:
+                    db.execute("""INSERT INTO proactive_topic_blocks(topic,memory_id,source_message,created_at,revoked_at)
+                        VALUES (?,?,?,?,NULL) ON CONFLICT(topic) DO UPDATE SET memory_id=excluded.memory_id,
+                        source_message=excluded.source_message,created_at=excluded.created_at,revoked_at=NULL""",
+                               (topic if memory_id is None else f'{topic}#{memory_id}', memory_id,
+                                source_message, self.clock().isoformat()))
+                return {'action': action, 'topic': topic, 'memory_ids': sorted(ids)}
+            rows = db.execute("""SELECT id,topic,memory_id FROM proactive_topic_blocks
+                WHERE revoked_at IS NULL AND (topic=? OR memory_id IN (SELECT value FROM json_each(?)))""",
+                              (topic, json.dumps(sorted(ids)))).fetchall()
+            if rows:
+                db.executemany("UPDATE proactive_topic_blocks SET revoked_at=? WHERE id=?",
+                               ((self.clock().isoformat(), row['id']) for row in rows))
+            return {'action': action, 'topic': topic, 'memory_ids': sorted(ids), 'revoked': len(rows)}
+
+    def active_proactive_topic_blocks(self):
+        now = self.clock().isoformat()
+        with self.store.session() as db:
+            rows = db.execute("""SELECT topic,memory_id FROM proactive_topic_blocks
+                WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)""", (now,)).fetchall()
+            return {'memory_ids': {row['memory_id'] for row in rows if row['memory_id'] is not None},
+                    'topics': {row['topic'].split('#', 1)[0] for row in rows if row['memory_id'] is None}}
 
     def last_proactive_interests(self):
         with self.store.session() as db:

@@ -216,6 +216,18 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             history = [row for row in history if row['id'] not in work_sources or
                        (work_sources[row['id']] is not None and work_sources[row['id']] <= shared_tasks)]
         previous = history[-1] if history else None
+        if previous is None or previous['role'] != 'user':
+            raise StateConflict('缺少本轮用户输入')
+        topic_control = (records.proactive_topic_control(previous['content'], source_message=previous['id'])
+                         if source == 'reply' else None)
+        if topic_control:
+            if topic_control['action'] == 'block':
+                text = f'已记住：不再主动聊“{topic_control["topic"]}”。你以后主动问起时仍然可以正常讨论。'
+            else:
+                text = f'已解除主动聊天对“{topic_control["topic"]}”的禁止。'
+            message_id = records.complete(generation, text, proactive_session=proactive_session,
+                                          session_id=session_id)
+            return message_id
         if proactive_session:
             proactive_meta = records.proactive_session()
             handoff = proactive_meta.get('handoff_summary') or ''
@@ -405,10 +417,14 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 if source == 'proactive' and available:
                     recent = records.last_proactive_interests()
                     unanswered = records.unanswered_proactive_interests(window=2)
-                    suppressed = recent | unanswered
-                    candidates = [row for row in available if row['id'] not in suppressed]
+                    blocked = records.active_proactive_topic_blocks()
+                    suppressed = recent | unanswered | blocked['memory_ids']
+                    candidates = [row for row in available
+                                  if row['id'] not in suppressed
+                                  and not any(topic and topic in row['value'] for topic in blocked['topics'])]
                     diagnostics['recent_interest_skipped'] = len(available) - len(candidates)
                     diagnostics['unanswered_interest_skipped'] = len(unanswered & {row['id'] for row in available})
+                    diagnostics['blocked_interest_skipped'] = len(blocked['memory_ids'] & {row['id'] for row in available})
                 memories = select_memories(candidates, query, proactive=source == 'proactive', diagnostics=diagnostics,
                                            reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
                 diagnostics['wake_reason'] = ('explicit_historical_query' if historical_query else
