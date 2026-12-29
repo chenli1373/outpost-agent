@@ -393,6 +393,13 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                               'enabled' if policy['enabled'] else 'off')
                     chat_revision, available = memory.chat_snapshot(memory_model, companion=proactive_session)
                 candidates = available
+                historical_query = (not proactive_session and bool(re.search(
+                    r'(?:以前|过去|原来|曾经|历史|之前|旧的).{0,12}(?:喜欢|偏好|习惯|兴趣|记忆)|'
+                    r'(?:喜欢|偏好|习惯|兴趣).{0,12}(?:以前|过去|原来|曾经|历史|之前)', query)))
+                if historical_query:
+                    historical = memory.historical_context(memory_model)
+                    candidates = [*candidates, *historical]
+                    diagnostics['historical_query'] = True
                 if source == 'proactive' and available:
                     recent = records.last_proactive_interests()
                     candidates = [row for row in available if row['id'] not in recent]
@@ -439,6 +446,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             items = []
             for row in memories:
                 item = {'key': row['key'], 'content': row['value']}
+                if row.get('historical'):
+                    item['状态'] = '过去版本，仅用于回答历史偏好，不代表当前偏好'
                 if shared_binding:
                     item['范围'] = '微信专用' if row['scope'] == 'channel:wechat' else '全局'
                 items.append(item)

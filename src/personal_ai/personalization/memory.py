@@ -536,6 +536,38 @@ class Memory:
                 items.append(dict(id=row['id'], scope='global', key=slot, value=f'{slot}：{value}'))
         return items
 
+    def historical_context(self, model, *, db=None):
+        """返回已被新版本替代、但仍可核查的个人记忆；只用于明确历史查询。"""
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN')
+            broad, _, _ = self._chat_policy(db, model)
+            if not broad:
+                return []
+            rows = []
+            # 停用不等于删除：更正后的旧偏好仍可在明确历史查询中出现，
+            # 但必须显式标为过去版本，不能重新进入默认召回或当前画像。
+            for row in db.execute("""SELECT id,key,value,scope,status,recorded_at,expires_at,
+                    replaced_id,source_ticket,source_batch,pinned
+                FROM memories
+                WHERE scope='global' AND kind IN ('user','feedback','preference')
+                  AND status='disabled' AND value!='[已逻辑删除]'
+                ORDER BY id"""):
+                item = dict(row)
+                item['historical'] = True
+                item['current_id'] = None
+                # 旧版本本身的 ``replaced_id`` 通常为空；替代关系记录在新版本上。
+                # 因此必须从子版本反查，而不能用旧版本自己的 replaced_id 作为门槛。
+                children = db.execute("""SELECT id FROM memories
+                    WHERE replaced_id=? AND scope=? AND key=?
+                      AND kind IN ('user','feedback','preference')
+                      AND status='confirmed'
+                    ORDER BY id DESC LIMIT 1""",
+                                      (item['id'], item['scope'], item['key'])).fetchone()
+                item['current_id'] = children['id'] if children else None
+                rows.append(item)
+            return rows
+
     def main_context(self, model):
         return self.chat_snapshot(model, companion=False)[1]
 
