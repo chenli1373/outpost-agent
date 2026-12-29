@@ -247,10 +247,14 @@ function renderAttachments() {
   attachments.forEach((item, index) => {
     const chip = element(attachmentTray, 'div', '', 'attachment-chip');
     const label = item.kind === 'image' ? attachmentLabel(imageIndex++) : item.name;
+    chip.title = label;
     if (item.kind === 'image') {
       const image = element(chip, 'img'); image.src = item.preview; image.alt = label;
-    } else element(chip, 'span', '文', 'file-icon');
-    element(chip, 'span', label);
+    } else {
+      const icon = element(chip, 'span', '', 'file-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      element(chip, 'span', label);
+    }
     const remove = button(chip, '×', () => { if (item.preview) URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
     remove.setAttribute('aria-label', `删除${label}`);
     remove.title = `删除${label}`;
@@ -275,7 +279,7 @@ async function addImage(file) {
     if (!response.ok) throw Error();
     const stored = await response.json();
     attachments.push({kind:'image', path:stored.path, mime_type:stored.mime_type, preview:URL.createObjectURL(file)});
-    $('#notice').textContent = `已附加图片（${attachments.filter(item=>item.kind==='image').length} 张）`;
+    $('#notice').textContent = '';
     renderAttachments();
   } catch { $('#notice').textContent = '图片暂时无法添加，请重新复制或选择。'; }
   finally { attachmentBusy--; renderAttachments(); }
@@ -295,7 +299,7 @@ async function addFile(file) {
     if (!response.ok) throw Error();
     const stored = await response.json();
     attachments.push({kind:'file', path:stored.path, name:stored.name, mime_type:stored.mime_type});
-    $('#notice').textContent = `已附加材料（${attachments.length} 项）`;
+    $('#notice').textContent = '';
     renderAttachments();
   } catch { $('#notice').textContent = '材料暂时无法添加，请重新选择。'; }
   finally { attachmentBusy--; renderAttachments(); }
