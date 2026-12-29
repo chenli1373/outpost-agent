@@ -104,10 +104,12 @@ function workTotals(rows,now=performance.now()) {
 }
 
 function contextSnapshot(usage,catalog) {
-  const view=usage?.context_view, name=catalog?.name;
+  const view=usage?.context_view;
+  const selected=catalog?.models?.find(item=>item.alias===catalog.current) || catalog?.models?.[0];
+  const name=catalog?.name || selected?.model;
   if(!name)return null;
   if(!view) {
-    const capacity=Number(catalog.context);
+    const capacity=Number(catalog?.context ?? selected?.context);
     if(!Number.isSafeInteger(capacity)||capacity<=0)return null;
     return {model:name,capacity,input_tokens:0,utf8_bytes:0,components:{},observed_at:null,percent:0,empty:true};
   }
