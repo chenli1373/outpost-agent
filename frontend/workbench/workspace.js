@@ -1171,7 +1171,7 @@ async function switchProactiveSession(sessionId, focus=true) {
     // 不属于当前主动聊天目标，不发送越权的已读请求。
     const isCurrent = Boolean(data.session?.current || data.session?.is_current || session.current || session.is_current);
     const through = session.messages.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0);
-    if (isCurrent && through > 0 && (data.session?.unread || session.unread || proactiveUnread)) {
+    if (isCurrent && through > 0) {
       try {
         const read = await fetch('/proactive-read', {
           method: 'POST',
