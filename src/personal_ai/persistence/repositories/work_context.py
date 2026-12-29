@@ -324,7 +324,9 @@ class WorkContext:
                     reference = (current, discovered['revision'], discovered['first'], discovered['title'])
                 elif not reference:
                     candidates = work_identity.discussion_candidates(db, owner, history[-1]['id'])
-                    if candidates:
+                    if re.search(r'继续|接着|恢复|上次', history[-1]['content']):
+                        # 空结果也要显式记录“已核查但没有可恢复项”。否则模型只看到
+                        # 普通工作概览，可能把旧工作误当成用户当前要继续的目标。
                         hints['discussion_candidates'] = candidates
                 if reference:
                     hints['discussion_ref'] = reference
@@ -401,8 +403,8 @@ class WorkContext:
                             for item in overview if (title := policy.work_text(db, item['number'], item['title']))]
                 if overview:
                     earlier.append({'未完成工作': overview, '当前事项编号': current or None})
-                if (hints or {}).get('discussion_candidates'):
-                    earlier.append({'可继续的讨论候选': (hints or {})['discussion_candidates']})
+                if hints is not None and 'discussion_candidates' in hints:
+                    earlier.append({'可继续的讨论候选': hints['discussion_candidates']})
             return distinct_history(recent, earlier)
 
     def _summary(self, db, owner, number):

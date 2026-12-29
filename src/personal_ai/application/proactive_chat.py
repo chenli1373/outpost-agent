@@ -328,10 +328,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         elif history and not proactive_session and session_id is None:
             history, work = records.conversation_context(history, identity=memory_model, hints=hints,
                 byte_limit=min(24000, max(1500, budget.context_window - budget.output_reserve - 1024)))
-        if hints and hints.get('discussion_candidates'):
-            control += ('\n当前“继续”没有选定具体工作。以下候选只用于消歧：必须把候选用用户能理解的主题和状态列出来，'
-                        '要求用户明确选择；在选择前不得建立工作来源链接、继承旧授权、调用 delegate_work 或恢复 Runtime。'
-                        '如果用户随后点名了候选，再按该选择重新核对当前版本。')
+        if hints and 'discussion_candidates' in hints:
+            candidates = hints['discussion_candidates']
+            if candidates:
+                control += ('\n当前“继续”没有选定具体工作。以下候选只用于消歧：必须把候选用用户能理解的主题和状态列出来，'
+                            '要求用户明确选择；在选择前不得建立工作来源链接、继承旧授权、调用 delegate_work 或恢复 Runtime。'
+                            '如果用户随后点名了候选，再按该选择重新核对当前版本。')
+            else:
+                control += ('\n用户说了“继续”，但当前没有找到可核实的未完成工作或讨论。必须明确说明没有可恢复项，'
+                            '不要从普通历史、标题或记忆猜测目标，不得创建任务、恢复 Runtime 或继承旧授权；请用户提供具体主题。')
         if delegation_routes is not None:
             control += '在会话中代拟新文稿使用 compose_draft，不创建任务或文件。'
         if 'draft.revise' in controls:
