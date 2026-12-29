@@ -676,6 +676,8 @@ function boardTask(host,row,tuck,time) {
   const detail=activity.reason||step?.title;
   if(!done)element(body,'span',[label,detail].filter(Boolean).join(' · '),'task-status').dataset.tone=tone||'queued';
   const meta=element(body,'span','','task-info');
+  if(task.source_session_id&&task.source_session_id!==current.id)
+    element(meta,'span','来自其他会话','task-origin');
   const stamp=element(meta,'time',time??workClock(task));stamp.title=shortTime(task.updated_at);
   if(time==null&&task.timing)stamp.dataset.workClock=task.id;
   if(done&&time&&Number.isFinite(task.timing?.elapsed_seconds))element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
@@ -905,6 +907,8 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   host.previousElementSibling.classList.toggle('delivery-heading',completed);
   meta.dataset.tone=completed&&!waiting?'ok':live?'active':'warn';
   element(meta,'span',waiting?'上一版已完成':activity.label||states[task.status]||'待核对','work-chip');
+  if(task.source_session_id&&task.source_session_id!==current.id)
+    element(meta,'span','来自其他会话','task-origin');
   element(meta,'time',shortTime(task.updated_at));
   if(task.timing?.phase==='finished')element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
   else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
