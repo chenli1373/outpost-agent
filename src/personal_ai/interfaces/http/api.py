@@ -255,6 +255,12 @@ class WeChatMemorySharing(BaseModel):
 class WorkSnapshotRequest(BaseModel, extra='forbid'):
     known: dict[Annotated[str, Field(pattern=r'^[1-9][0-9]{0,18}$')],
                 Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(default_factory=dict, max_length=4096)
+    # 任务与成果是全局视图；筛选和游标只改变投影，不改变任务上下文或权限。
+    statuses: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=16)
+    query: str | None = Field(default=None, max_length=200)
+    before_updated_at: str | None = Field(default=None, max_length=64)
+    before_task_id: int | None = Field(default=None, gt=0, lt=2**63)
+    limit: int = Field(default=4096, ge=1, le=4096)
 
 
 class WorkNotificationPreference(BaseModel, extra='forbid'):
@@ -2848,10 +2854,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         @app.post('/main-conversation/{session_id}/work-snapshot')
         def main_work_snapshot(session_id: int, request: WorkSnapshotRequest):
+            if (request.before_updated_at is None) != (request.before_task_id is None):
+                raise HTTPException(422, '分页游标需要同时提供更新时间和任务标识。')
             with store.session() as db:
                 db.execute('BEGIN')
                 proactive.require_main_session(session_id, db=db)
-                return work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime)
+                return work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime,
+                                               statuses=request.statuses, query=request.query,
+                                               before_updated_at=request.before_updated_at,
+                                               before_task_id=request.before_task_id, limit=request.limit)
 
         @app.get('/runtime/work-notices/preferences')
         def notification_preferences():

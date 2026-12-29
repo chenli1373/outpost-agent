@@ -10,14 +10,54 @@ from .usage_view import task_usage
 from .work_presentation import WORK_TITLE_SQL
 
 
-def _index(db, owner):
-    return db.execute(f'''WITH owned AS (
-        SELECT l.task, max(m.id) AS latest_receipt FROM main_conversation_messages m
+def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before_task_id=None, limit=4096):
+    # 工作台是用户级的成果视图，而不是当前会话的消息附件列表。只从仍然可见的
+    # Main 会话回执建立索引；Companion、工作线程、归档/删除会话不能把成果带入这里。
+    conditions = ['t.session_deleted_at IS NULL', 'NOT t.session_archived']
+    params = []
+    if statuses:
+        placeholders = ','.join('?' for _ in statuses)
+        conditions.append(f't.status IN ({placeholders})')
+        params.extend(statuses)
+    if query and query.strip():
+        needle = f'%{query.strip().lower()}%'
+        # 标题是统一展示 SQL，项目名和摘要也必须进入搜索；搜索只过滤卡片，
+        # 不会把任何匹配文本注入当前会话。
+        conditions.append(f"lower(coalesce(({WORK_TITLE_SQL}), '') || ' ' || coalesce(json_extract(o.proposal,'$.goal_summary'), '') || ' ' || coalesce(p.directory, '')) LIKE ?")
+        params.append(needle)
+    if before_updated_at is not None:
+        if before_task_id is None:
+            raise ValueError('before_task_id is required with before_updated_at')
+        conditions.append('(t.updated_at < ? OR (t.updated_at=? AND t.id<?))')
+        params.extend((before_updated_at, before_updated_at, before_task_id))
+    where = ' AND '.join(conditions)
+    limit = max(1, min(int(limit), 4096))
+    params.append(limit + 1)
+    rows = db.execute(f'''WITH eligible_sessions AS (
+        SELECT s.id FROM main_conversation_sessions s
+        WHERE s.archived=0 AND s.work_thread=0
+          AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
+          AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions x WHERE x.owner=s.id)
+    ), ranked_receipts AS (
+        SELECT l.task,m.id AS latest_receipt,m.session_id AS source_session,
+               row_number() OVER (PARTITION BY l.task ORDER BY m.id DESC) AS receipt_rank
+        FROM main_conversation_messages m
+        JOIN eligible_sessions s ON s.id=m.session_id
         JOIN main_work_tasks l ON l.receipt=m.id
-        WHERE m.session_id=? AND m.role='assistant' GROUP BY l.task)
+        WHERE m.role='assistant'
+    ), owned AS (
+        SELECT task,latest_receipt,source_session FROM ranked_receipts WHERE receipt_rank=1
+    ), ranked_dispatches AS (
+        SELECT d.*, row_number() OVER (PARTITION BY d.task ORDER BY d.first_receipt,d.owner) AS dispatch_rank
+        FROM work_dispatch_sequences d
+        JOIN eligible_sessions s ON s.id=d.owner
+    ), dispatch AS (
+        SELECT * FROM ranked_dispatches WHERE dispatch_rank=1
+    )
         SELECT t.id,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
             {SessionInputs.DESIRED_SQL} AS desired_revision,t.execution_priority,t.work_display,
-            owned.latest_receipt,d.first_receipt,d.origin, p.directory,
+            owned.latest_receipt,dispatch.first_receipt,dispatch.origin,
+            coalesce(dispatch.owner,owned.source_session) AS source_session, p.directory,
             {WORK_TITLE_SQL} AS title,
             json_extract(o.proposal,'$.goal_summary') AS summary,
             (SELECT max(id) FROM runtime_events WHERE task_id=t.id) AS event_id,
@@ -34,12 +74,14 @@ def _index(db, owner):
         FROM owned JOIN runtime_tasks t ON t.id=owned.task
         LEFT JOIN runtime_permissions g ON g.task_id=t.id
         LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
-        LEFT JOIN work_dispatch_sequences d ON d.task=t.id AND d.owner=?
-        LEFT JOIN work_dispatch_operations o ON o.receipt=d.first_receipt AND o.status='accepted'
+        LEFT JOIN dispatch ON dispatch.task=t.id
+        LEFT JOIN work_dispatch_operations o ON o.receipt=dispatch.first_receipt AND o.status='accepted'
             AND json_valid(o.proposal) AND NOT EXISTS (SELECT 1 FROM runtime_events e
                 WHERE e.task_id=t.id AND e.type='material_scope_reset')
-        WHERE t.session_deleted_at IS NULL AND NOT t.session_archived
-        ORDER BY t.updated_at DESC,t.id DESC''', (owner, owner))
+        WHERE {where}
+        ORDER BY t.updated_at DESC,t.id DESC LIMIT ?''', params).fetchall()
+    has_more = len(rows) > limit
+    return rows[:limit], has_more
 
 
 def revision_artifacts(db, task, revision):
@@ -96,6 +138,7 @@ def _card(db, row):
     item = {key:row[key] for key in ('id', 'status', 'created_at', 'updated_at', 'latest_receipt', 'first_receipt',
             'origin', 'permission_state', 'input_revision', 'desired_revision', 'applied_revision', 'result_revision',
             'work_display', 'execution_priority', 'attempt_id')}
+    item['source_session_id'] = row['source_session']
     if row['permission_state'] not in ('declared', 'authorized'):
         return dict(item, restricted=True)
     task = row['id']
@@ -121,8 +164,11 @@ def _card(db, row):
     return item
 
 
-def snapshot(db, owner, known, runtime):
-    rows = list(_index(db, owner))
+def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
+             before_updated_at=None, before_task_id=None, limit=4096):
+    rows, has_more = _index(db, owner, statuses=statuses, query=query,
+                            before_updated_at=before_updated_at,
+                            before_task_id=before_task_id, limit=limit)
     visible = {r['id'] for r in rows}
     changed = []
     for row in rows:
@@ -135,10 +181,14 @@ def snapshot(db, owner, known, runtime):
         if item.get('timing', {}).get('phase') == 'queued':
             item['wait_reason'] = runtime.execution_wait_reason(row['id'], db=db)
         if row['status'] == 'blocked' and row['permission_state'] == 'declared':
-            item['initial_authorization'] = runtime.initial_authorization_binding(db, owner, row['id'])
+            item['initial_authorization'] = runtime.initial_authorization_binding(db, row['source_session'], row['id'])
         if deps and not item.get('restricted'):
             item['dependency_status'] = deps['dependency_status']
             item['depends_on'] = [r['task_id'] for r in deps['depends_on'] if r['task_id'] in visible]
         changed.append(dict(item, revision=revision))
-    return dict(version=1, session_id=owner, as_of=datetime.now(timezone.utc).isoformat(),
-                order=[r['id'] for r in rows], changed=changed, notices=work_notices.page(db))
+    next_before = None
+    if has_more and rows:
+        next_before = dict(updated_at=rows[-1]['updated_at'], task_id=rows[-1]['id'])
+    return dict(version=1, session_id=owner, scope='global', as_of=datetime.now(timezone.utc).isoformat(),
+                order=[r['id'] for r in rows], changed=changed, has_more=has_more,
+                next_before=next_before, notices=work_notices.page(db))
