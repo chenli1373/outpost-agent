@@ -236,7 +236,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
         if reasons is not None:
             reasons[row['id']] = reason
         limit -= cost
+    stats['selected_ids'] = [row['id'] for row in reversed(selected)]
     if diagnostics is not None:
         diagnostics.update(stats)
-    stats['selected_ids'] = [row['id'] for row in reversed(selected)]
     return selected[::-1]
