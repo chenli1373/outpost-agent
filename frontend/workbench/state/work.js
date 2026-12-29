@@ -18,11 +18,11 @@ class WorkStore {
     this.tasks.clear(); this.order=[]; this.notices=null; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
     this.ready=false;this.highlight=null;
-    if(id) {this.initial=this.refresh(); this.readUsage();}
+    if(id !== null && id !== undefined && id !== '') {this.initial=this.refresh(); this.readUsage();}
     return true;
   }
   async readUsage() {
-    if(!this.owner) return;
+    if(this.owner === null || this.owner === undefined || this.owner === '') return;
     const epoch=this.epoch, seq=++this.usageSeq;
     const path=this.space==='daily'?'main-conversation':'proactive-chat/session';
     try {
@@ -36,7 +36,7 @@ class WorkStore {
     this.changed('usage');
   }
   async refresh() {
-    if(this.space!=='daily'||!this.owner) return;
+    if(this.space!=='daily'||this.owner === null || this.owner === undefined || this.owner === '') return;
     if(this.loading) {this.again=true;return;}
     const epoch=this.epoch;
     this.loading=true;

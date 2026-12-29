@@ -300,17 +300,69 @@ async function addFile(file) {
   } catch { $('#notice').textContent = '材料暂时无法添加，请重新选择。'; }
   finally { attachmentBusy--; renderAttachments(); }
 }
+function droppedFiles(event) {
+  return [...(event.dataTransfer?.files || [])].filter(file => file && file.size >= 0);
+}
+function setDropTarget(active) {
+  editor.closest('.composer')?.classList.toggle('is-drop-target', active && area !== 'proactive');
+}
 function handleImageDrop(event) {
   event.preventDefault();
-  for (const file of event.dataTransfer?.files || []) addFile(file);
+  setDropTarget(false);
+  const files = droppedFiles(event);
+  if (!files.length) {
+    $('#notice').textContent = '请拖入文档或图片文件。';
+    return;
+  }
+  if (area === 'proactive') {
+    $('#notice').textContent = '主动聊天不发送工作材料。';
+    return;
+  }
+  files.forEach(addFile);
 }
-editor.addEventListener('paste', event => {
-  const images = [...(event.clipboardData?.items || [])].filter(item => item.kind === 'file' && item.type.startsWith('image/'));
-  if (!images.length) return;
+function clipboardImageItems(event) {
+  const items = [...(event.clipboardData?.items || [])];
+  return items.filter(item => item.kind === 'file' && item.type?.startsWith('image/'))
+    .map(item => item.getAsFile()).filter(Boolean);
+}
+async function readClipboardImages() {
+  if (!navigator.clipboard?.read) return [];
+  try {
+    const entries = await navigator.clipboard.read();
+    const files = [];
+    for (const entry of entries) {
+      const type = entry.types.find(item => item.startsWith('image/'));
+      if (!type) continue;
+      const blob = await entry.getType(type);
+      files.push(new File([blob], `粘贴图片-${Date.now()}-${files.length + 1}.${type.split('/')[1] || 'png'}`, {type}));
+    }
+    return files;
+  } catch { return []; }
+}
+editor.addEventListener('paste', async event => {
+  const direct = clipboardImageItems(event);
+  const hasImage = direct.length || [...(event.clipboardData?.types || [])].some(type => type.startsWith('image/'));
+  if (!hasImage && !event.clipboardData?.files?.length) return;
   event.preventDefault();
-  images.forEach(item => addImage(item.getAsFile()));
+  const files = direct.length ? direct : [...(event.clipboardData?.files || [])].filter(file => file.type?.startsWith('image/'));
+  const images = files.length ? files : await readClipboardImages();
+  if (!images.length) {
+    $('#notice').textContent = '剪贴板中没有可用的图片，请重新复制截图后再粘贴。';
+    return;
+  }
+  images.forEach(addImage);
 });
-editor.addEventListener('dragover', event => event.preventDefault());
+editor.addEventListener('dragenter', event => {
+  if (droppedFiles(event).length || event.dataTransfer?.types?.includes('Files')) {
+    event.preventDefault(); setDropTarget(true);
+  }
+});
+editor.addEventListener('dragover', event => {
+  if (event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropTarget(true); }
+});
+editor.addEventListener('dragleave', event => {
+  if (!editor.contains(event.relatedTarget)) setDropTarget(false);
+});
 editor.addEventListener('drop', handleImageDrop);
 $('#attachImage').onclick = () => imagePicker.click();
 imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
