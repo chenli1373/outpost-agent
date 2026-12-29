@@ -1069,7 +1069,6 @@ function navigate() {
       element(status, 'span', '', 'wechat-status-dot');
       element(status, 'span', connection === 'connected' ? '已连接' : connection === 'unknown' ? '无法确认' : '未连接');
     }
-    if (name === '设置' && proactiveUnread) element(item, 'span', '新', 'badge');
   }
 
   updateDesktopChrome();
@@ -1167,6 +1166,25 @@ async function switchProactiveSession(sessionId, focus=true) {
     session.messages = data.messages || [];
     session.title = data.session?.title || session.title || '聊天 Session';
     displaySession('proactive', session);
+    // 打开当前主动聊天就代表用户已经看到消息。必须通过正式的已读接口
+    // 清除服务端 unread，否则导航栏会在每次刷新后继续显示“新”。历史会话
+    // 不属于当前主动聊天目标，不发送越权的已读请求。
+    const isCurrent = Boolean(data.session?.current || session.current);
+    const through = session.messages.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0);
+    if (isCurrent && through > 0 && (data.session?.unread || session.unread || proactiveUnread)) {
+      try {
+        const read = await fetch('/proactive-read', {
+          method: 'POST',
+          headers: {'X-Preview': key, 'X-Session': stamp, 'Origin': location.origin, 'Content-Type': 'application/json'},
+          body: JSON.stringify({session_id: session.id, through})
+        });
+        if (read.ok) {
+          session.unread = false;
+          proactiveUnread = false;
+          navigate();
+        }
+      } catch { /* 已读失败不伪造本地状态，下一次打开继续核对。 */ }
+    }
   } catch { $('#notice').textContent = '聊天记录暂时无法读取，请重试。'; }
 }
 async function createProactiveChat() {
