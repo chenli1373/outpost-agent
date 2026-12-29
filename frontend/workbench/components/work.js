@@ -44,7 +44,7 @@ const barFields={time:'耗时',tokens:'Token',context:'上下文'};
 const barPreferences={daily:'standard',proactive:'compact',reduceMotion:false,metrics:true,time:true,tokens:true,context:true};
 function contextDetails(box,view) {
   const heading=element(box,'div','','context-heading');
-  element(heading,'strong','上轮上下文');
+  element(heading,'strong',view.empty?'当前上下文额度':'上轮上下文');
   if(!view){element(box,'p','当前模型暂无可核实的快照。');return;}
   const row=(host,label,value,unit)=>{
     const line=element(host,'div','','usage-line');
@@ -69,7 +69,7 @@ function contextDetails(box,view) {
   } else row(box,'请求大小',view.utf8_bytes,'字节');
   const meta=element(box,'small','','context-meta');
   element(meta,'span',view.model.split('/').at(-1)).title=view.model;
-  element(meta,'span',shortTime(view.observed_at));
+  element(meta,'span',view.empty?'尚未调用模型':shortTime(view.observed_at));
 }
 function setReducedMotion(enabled) {
   barPreferences.reduceMotion=enabled;
@@ -113,11 +113,12 @@ function sessionStatusBar() {
   bar.dataset.tone=failure?'warn':busy?'active':'ok';
   const lastTime=usage?.latest?.elapsed_call_seconds;
   $('#sessionPulse').textContent=state+(barPreferences.time&&bar.dataset.density==='standard'&&!busy&&!failure&&lastTime!=null?` · 上轮调用 ${workDuration(lastTime)}`:'');
-  $('#usageButton').textContent=`上轮 ${workTokens(usage?.latest)}`;
+  const sessionUsage=usage?.session || (usage ? {reported_tokens:0,tokens:0,attempted_dispatches:0} : null);
+  $('#usageButton').textContent=`本会话 ${workTokens(sessionUsage)}`;
   const view=contextSnapshot(usage,current.catalog);
   const gauge=$('#contextButton');
   gauge.hidden=!barPreferences.context;$('#usageButton').hidden=!barPreferences.tokens;
-  gauge.textContent=view?.percent!=null?`上轮上下文 ${view.percent}%`:'上下文';
+  gauge.textContent=view?.percent!=null?`${view.empty?'上下文额度':'上轮上下文'} ${view.percent}%`:'上下文';
   gauge.style.setProperty('--used',`${view?.percent??0}%`);
   const box=$('#usageBox');
   if(box.hidden)return;
@@ -128,7 +129,7 @@ function sessionStatusBar() {
   }
   box.contextKey=null;box.replaceChildren();
   element(box,'strong',area==='proactive'?'主动聊天 · 用量':'总会话 · 前台用量');
-  usageRow(box,'上轮',usage?.latest);usageRow(box,'本会话',usage?.session);usageRow(box,'本会话今日',usage?.today);
+  usageRow(box,'上轮',usage?.latest);usageRow(box,'本会话',sessionUsage);usageRow(box,'本会话今日',usage?.today);
   const breakdown=usage?.latest?.token_breakdown;
   for(const [key,label] of Object.entries({input:'输入',output:'输出',cache_read:'缓存命中',cache_write:'缓存写入',reasoning:'推理'})) {
     const item=breakdown?.[key];
