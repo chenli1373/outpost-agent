@@ -1483,13 +1483,14 @@ function syncPermissionPicker(force=false) {
 function displayPermission(mode,label) {
   permissionPicker.dataset.mode=mode||'legacy';
   permissionPicker.textContent=label;
-  permissionPicker.title=`全局工作权限：${label}`;
+  permissionPicker.title=`当前会话权限：${label}`;
   permissionPicker.setAttribute('aria-label',`选择工作权限，当前为${label}`);
 }
 async function readPermissions(open=false) {
   const read=++permissionRead;
   try {
-    const data=await desktopRequest(permissionPath,undefined,AbortSignal.timeout(10000));
+    const sessionId = session?.id ? `?session_id=${encodeURIComponent(session.id)}` : '';
+    const data=await desktopRequest(permissionPath+sessionId,undefined,AbortSignal.timeout(10000));
     if (read!==permissionRead) return;
     const {mode,label}=permissionChoice(data);
     displayPermission(mode,label);
@@ -1504,12 +1505,12 @@ async function readPermissions(open=false) {
 }
 function showPermissionModes(selected,data) {
   permissionMenu.replaceChildren();
-  element(permissionMenu,'strong','工作权限 · 所有总会话');
+  element(permissionMenu,'strong','工作权限 · 当前会话');
   if (!selected) element(permissionMenu,'small',`当前沿用旧设置：${permissionPicker.textContent}。选择后替换。`);
   if (data.review_expired) element(permissionMenu,'small','本次服务的代审未开启，已恢复询问。');
   const details=element(permissionMenu,'details');
   element(details,'summary','权限范围与模型用量');
-  element(details,'p','自动处理仅限本任务的产物目录，每轮 30 分钟。不会新增目录信任、开放任意命令或批准覆盖原件。切换会替换共享服务的项目审批设置并重置独立审批，不影响主动聊天。');
+  element(details,'p','自动处理仅限本任务的产物目录，每轮 30 分钟。不会新增目录信任、开放任意命令或批准覆盖原件。切换仅绑定当前总会话；新会话会单独记住自己的权限，不影响主动聊天。');
   element(details,'p','替我审批：始终信任的项目可复核局部编辑、单测及公开网页请求。最多 3 次模型审批。发送短指令及相对文件名、改动长度、依赖名或网址、搜索词，不附文件正文。明确指定的公开搜索词可交给 DeepSeek。');
   for (const [mode,[label,summary]] of Object.entries(permissionModes)) {
     const active=selected===mode;
@@ -1543,7 +1544,8 @@ async function savePermission(payload) {
   ++permissionRead;
   permissionPicker.textContent='核对权限…';
   try {
-    const data=await desktopRequest(permissionPath,payload,AbortSignal.timeout(15000));
+    const sessionId = current?.id ? {session_id:Number(current.id)} : {};
+    const data=await desktopRequest(permissionPath,{...payload,...sessionId},AbortSignal.timeout(15000));
     const {mode,label}=permissionChoice(data);
     if (mode!==payload.mode) throw Error('权限设置已变化，请重新核对。');
     displayPermission(mode,label);
@@ -1768,6 +1770,19 @@ function renderWorkspaceEnvironment(parent) {
   if (activeChat) {
     const note = element(sessionCard, 'p', '仅保留主动聊天历史，不读取工作目录和工作任务。', 'environment-session-note');
     note.setAttribute('role', 'note');
+    const companionFocus = element(parent, 'section', '', 'environment-card companion-focus-card');
+    const focusHeading = element(companionFocus, 'div', '', 'environment-card-heading');
+    element(focusHeading, 'strong', '聊天空间');
+    element(focusHeading, 'span', '轻量 · 私密', 'environment-badge');
+    element(companionFocus, 'p', '这里关注的是对话本身，而不是把它变成工作台。你可以随时聊天、放松或整理想法。');
+    const focusGrid = element(companionFocus, 'div', '', 'companion-focus-grid');
+    for (const [label, value] of [['工作任务', '不可见'], ['工作目录', '不可见'], ['通用偏好', '按共享范围使用']]) {
+      const item = element(focusGrid, 'div', '', 'companion-focus-item');
+      element(item, 'small', label); element(item, 'strong', value);
+    }
+    const privacy = element(parent, 'section', '', 'environment-card companion-privacy-card');
+    element(privacy, 'strong', '当前边界');
+    element(privacy, 'p', '主动聊天拥有独立上下文。工作任务、执行历史和文件不会进入这里；你仍可在总会话中继续工作。');
     return;
   }
 
@@ -4910,27 +4925,41 @@ function memoryScope(scope) {
 function memoryExpiry(value) {
   return value ? shortTime(value) : '长期有效';
 }
+function panelSearch(host, label, initial = '', close = null) {
+  const field = element(host, 'div', '', 'panel-search');
+  field.setAttribute('role', 'search');
+  navIcon(field, 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6');
+  const input = element(field, 'input');
+  input.type = 'search';
+  input.placeholder = label;
+  input.setAttribute('aria-label', label);
+  input.autocomplete = 'off';
+  input.value = initial;
+  function reset() {
+    input.value = '';
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    input.focus();
+  }
+  const clear = button(field, '', reset, 'panel-search-clear');
+  clear.type = 'button';
+  clear.setAttribute('aria-label', '清除搜索');
+  navIcon(clear, 'M6 6l12 12M18 6L6 18');
+  field.onclick = event => { if (!clear.contains(event.target)) input.focus(); };
+  field.onkeydown = event => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (input.value) reset();
+    else if (close) close();
+    else input.blur();
+  };
+  return {field, input, reset};
+}
 function renderMemoryTab(tab, refresh) {
   const view = tab.view;
   view.replaceChildren();
   const box = element(view, 'section', '', 'memory-shelf');
-  const searchField = element(box, 'div', '', 'memory-search-field');
-  searchField.setAttribute('role', 'search');
-  const searchIcon = element(searchField, 'span', '', 'memory-search-icon');
-  searchIcon.setAttribute('aria-hidden', 'true');
-  searchIcon.innerHTML = '<svg viewBox="0 0 18 18" focusable="false"><circle cx="7.5" cy="7.5" r="4.75"></circle><path d="m11 11 4 4"></path></svg>';
-  const search = element(searchField, 'input', '', 'memory-search-input');
-  search.type = 'search';
-  search.placeholder = `搜索${tab.name}`;
-  search.setAttribute('aria-label', search.placeholder);
-  search.value = tab.query || '';
-  const clear = button(searchField, '', () => {
-    search.value = '';
-    search.dispatchEvent(new Event('input', {bubbles: true}));
-    search.focus();
-  }, 'memory-search-clear');
-  clear.setAttribute('aria-label', '清除搜索');
-  clear.innerHTML = '<svg viewBox="0 0 18 18" focusable="false"><path d="m5 5 8 8M13 5l-8 8"></path></svg>';
+  const {input: search} = panelSearch(box, `搜索${tab.name}`, tab.query);
   const summary = element(box, 'small', '', 'memory-search-summary');
   summary.setAttribute('role', 'status');
   const list = element(box, 'div');
@@ -4940,7 +4969,6 @@ function renderMemoryTab(tab, refresh) {
     const query = tab.query.trim().toLocaleLowerCase();
     const matches = tab.records.filter(item => item.text.toLocaleLowerCase().includes(query));
     summary.textContent = query ? `找到 ${matches.length} 条` : `已记住 ${matches.length} 条`;
-    clear.hidden = !search.value;
     let groupName;
     for (const item of matches) {
       if(item.group&&groupName!==item.group){groupName=item.group;element(list,'h3',groupName);}
