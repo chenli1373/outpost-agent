@@ -817,6 +817,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                                  'delegated': mode == 'auto', 'fingerprint': body['fingerprint']}
                     else:
                         return self.send_error(400)
+                    if session_id is not None:
+                        query['session_id'] = session_id
                     call(urlsplit(self.path).path + '?' + urlencode(query), 'PUT')
                     get_query = {'session_id': session_id} if session_id is not None else {}
                     data = call('/runtime/project-permissions' + ('?' + urlencode(get_query) if get_query else ''))
