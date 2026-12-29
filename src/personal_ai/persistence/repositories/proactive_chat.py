@@ -190,8 +190,10 @@ class ProactiveChatRecords(WorkContext):
                 pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
-            if upgrade:
-                work_dreams.upgrade(db)
+            # Dreaming 自身也有独立的幂等升级（包括运行时元数据表）。
+            # 不能只在主 schema 版本变化时执行，否则已存在的旧验收库或生产库
+            # 会在新版本代码查询新表时直接失败。
+            work_dreams.upgrade(db)
             chat_schema.finish_upgrade(db, upgrade)
             work_notices.install(db)
             db.execute("""CREATE TABLE IF NOT EXISTS work_receipt_queue (
