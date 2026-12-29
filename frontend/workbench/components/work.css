@@ -190,6 +190,7 @@
 .task-copy strong{font-size:calc(var(--control) + 1px);font-weight:600}
 .task-info,.task-links{color:var(--muted);font-variant-numeric:tabular-nums;display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
 .task-info{font-size:var(--caption)}
+.task-origin{color:var(--blue);}
 .task-links{font-size:var(--label);grid-column:1/-1;padding-inline:calc(var(--tile) + var(--gutter) + 8px) 8px}
 .task-links:empty{display:none}
 .task-status{color:var(--signal);font-size:var(--label)}
