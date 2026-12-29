@@ -72,11 +72,6 @@ class ProactiveChatRecords(WorkContext):
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
                 );
-                CREATE TABLE IF NOT EXISTS main_session_permission_modes (
-                    session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
-                    mode TEXT NOT NULL CHECK(mode IN ('ask','auto','full')),
-                    updated_at TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS proactive_chat_sessions (
                     session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
                     parent_session_id INTEGER REFERENCES main_conversation_sessions(id) ON DELETE SET NULL,
