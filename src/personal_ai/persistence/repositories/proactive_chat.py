@@ -1113,11 +1113,20 @@ class ProactiveChatRecords(WorkContext):
                                 source_message, self.clock().isoformat()))
                 return {'action': action, 'topic': topic, 'memory_ids': sorted(ids)}
             rows = db.execute("""SELECT id,topic,memory_id FROM proactive_topic_blocks
-                WHERE revoked_at IS NULL AND (topic=? OR memory_id IN (SELECT value FROM json_each(?)))""",
-                              (topic, json.dumps(sorted(ids)))).fetchall()
+                WHERE revoked_at IS NULL AND (memory_id IN (SELECT value FROM json_each(?)) OR topic=?)""",
+                              (json.dumps(sorted(ids)), topic)).fetchall()
+            # 兼容旧版本把“摄影，我主动问时仍然可以聊”整句写成主题的记录。
+            # 只清理由已知控制例外短语构成的旧别名，不把用户真正定义的逗号主题误删。
+            legacy = re.compile(r'(?:我主动问|除非我先问|主动问时|仍然可以聊)')
+            if topic:
+                legacy_rows = db.execute("""SELECT id,topic,memory_id FROM proactive_topic_blocks
+                    WHERE revoked_at IS NULL AND memory_id IS NULL
+                      AND (topic LIKE ? OR topic LIKE ?)""", (topic + ',%', topic + '，%')).fetchall()
+                rows += [row for row in legacy_rows
+                         if legacy.search(row['topic'][len(topic) + 1:])]
             if rows:
                 db.executemany("UPDATE proactive_topic_blocks SET revoked_at=? WHERE id=?",
-                               ((self.clock().isoformat(), row['id']) for row in rows))
+                               ((self.clock().isoformat(), row['id']) for row in {row['id']: row for row in rows}.values()))
             return {'action': action, 'topic': topic, 'memory_ids': sorted(ids), 'revoked': len(rows)}
 
     def active_proactive_topic_blocks(self):
