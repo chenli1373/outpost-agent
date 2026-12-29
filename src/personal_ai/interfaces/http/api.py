@@ -6610,8 +6610,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/proactive-chat/session/{session_id}')
     async def proactive_session_history(session_id: int):
         require_proactive_session(session_id)
-        return {'session': next((row for row in proactive.proactive_sessions() if row['id'] == session_id), None),
-                'messages': proactive.proactive_history(session_id),
+        session = next((row for row in proactive.proactive_sessions() if row['id'] == session_id), None)
+        messages = proactive.proactive_history(session_id)
+        # Reading the currently bound conversation is itself an acknowledgement.
+        # Keep this server-side so desktop/browser entry points cannot leave an
+        # unread badge behind because their local navigation state raced startup.
+        if session and session.get('is_current'):
+            through = next((message['id'] for message in reversed(messages)
+                            if message.get('source') == 'proactive' and message.get('id') is not None), None)
+            if through is not None:
+                proactive.proactive_read(session_id, through)
+                if desktop_notifications is not None and not proactive.proactive_session()['unread']:
+                    desktop_notifications.withdraw_proactive()
+        return {'session': session, 'messages': messages,
                 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     @app.put('/proactive-chat/session/{session_id}/read/{through}')
