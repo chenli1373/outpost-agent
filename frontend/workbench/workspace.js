@@ -1489,7 +1489,7 @@ function displayPermission(mode,label) {
 async function readPermissions(open=false) {
   const read=++permissionRead;
   try {
-    const sessionId = session?.id ? `?session_id=${encodeURIComponent(session.id)}` : '';
+    const sessionId = current?.id ? `?session_id=${encodeURIComponent(current.id)}` : '';
     const data=await desktopRequest(permissionPath+sessionId,undefined,AbortSignal.timeout(10000));
     if (read!==permissionRead) return;
     const {mode,label}=permissionChoice(data);
