@@ -1067,13 +1067,16 @@ class ProactiveChatRecords(WorkContext):
         text = (text or '').strip().rstrip('。！？!?')
         if re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:这个|这个话题|这件事)', text):
             return 'block', None
-        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:关于|有关)?(.{1,80})', text)
+        # 用户常在同一句补充“我主动问时仍然可以聊”。主题只取控制动词
+        # 后的第一个分句，不能把后续例外条件一起写进禁聊主题。
+        topic_clause = r'(.{1,80}?)(?:[，,；;].*)?$'
+        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:关于|有关)?' + topic_clause, text)
         if match:
-            topic = match[1].strip(' ，,：:的话题主题')
+            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1]).strip(' ，,；;：:')
             return ('block', topic) if topic else (None, None)
-        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:可以|能|请继续)(?:主动)?(?:聊|提起|谈)(?:关于|有关)?(.{1,80})', text)
+        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:可以|能|请继续)(?:主动)?(?:聊|提起|谈)(?:关于|有关)?' + topic_clause, text)
         if match:
-            topic = match[1].strip(' ，,：:的话题主题')
+            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1]).strip(' ，,；;：:')
             return ('unblock', topic) if topic else (None, None)
         return None, None
 
