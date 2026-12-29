@@ -59,8 +59,19 @@ function profileView(host,items,state) {
     ['临时要求',item=>item.group==='临时要求'],
     ...['已暂停','已过期','临时覆盖中'].map(status=>[status,item=>item.state===status])]);
   const bar=element(host,'div','','profile-bar');
-  const search=element(bar,'input');search.type='search';search.placeholder='搜索记忆';search.value=state.query;
+  const searchField=element(bar,'div','','memory-search-field');
+  searchField.setAttribute('role','search');
+  const searchIcon=element(searchField,'span','','memory-search-icon');
+  searchIcon.setAttribute('aria-hidden','true');
+  searchIcon.innerHTML='<svg viewBox="0 0 18 18" focusable="false"><circle cx="7.5" cy="7.5" r="4.75"></circle><path d="m11 11 4 4"></path></svg>';
+  const search=element(searchField,'input','','memory-search-input');
+  search.type='search';search.placeholder='搜索记忆';search.value=state.query;
   search.setAttribute('aria-label','搜索记忆');
+  const clear=button(searchField,'',()=>{
+    search.value='';search.dispatchEvent(new Event('input',{bubbles:true}));search.focus();
+  },'memory-search-clear');
+  clear.setAttribute('aria-label','清除搜索');
+  clear.innerHTML='<svg viewBox="0 0 18 18" focusable="false"><path d="m5 5 8 8M13 5l-8 8"></path></svg>';
   const body=element(host,'div','','profile-body');
   const refresh=()=>memoryBoard(host,state);
   const go=(filter,page=0)=>{Object.assign(state,{filter,page,query:''});search.value='';draw();host.scrollTop=0;};
@@ -113,6 +124,7 @@ function profileView(host,items,state) {
     button(actions,'删除',()=>submit('delete'));
   }
   function draw() {
+    clear.hidden=!search.value;
     body.replaceChildren();const q=state.query.trim().toLocaleLowerCase();
     if(!q&&state.filter==='首页'){home();return;}
     const name=state.filter==='首页'?'全部':state.filter;
@@ -148,7 +160,9 @@ function profileView(host,items,state) {
       element(pager,'small',`${state.page+1} / ${last+1}`);button(pager,'下一页',()=>page(state.page+1)).disabled=state.page===last;
     }
   }
-  search.oninput=()=>{state.query=search.value;state.page=0;draw();};draw();
+  search.oninput=()=>{state.query=search.value;state.page=0;clear.hidden=!search.value;draw();};
+  clear.hidden=!search.value;
+  draw();
 }
 function workPanel(parent) {
   parent.dataset.environmentArea='work';
@@ -1186,6 +1200,8 @@ function createNoticeBoard(host) {
     caption.replaceChildren();
     button(caption,'‹ 任务与成果',()=>openWorkTab('动态'),'result-link');
     element(caption,'strong',latest.unread?`全部会话 · ${latest.unread} 条未读`:'全部会话 · 已读完');
+    const newest=latest.items[0];
+    if(newest&&latest.unread)button(caption,'全部已读',()=>markNotice(newest,'read_all'),'result-link');
     const first=latest.items.find(n=>n.session_id===current.id);
     if(first&&latest.by_session[current.id])button(caption,'本会话全部标已读',()=>markNotice(first,'read_through'),'result-link');
     load(state.cursors);
