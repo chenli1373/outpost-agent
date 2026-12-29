@@ -1169,7 +1169,7 @@ async function switchProactiveSession(sessionId, focus=true) {
     // 打开当前主动聊天就代表用户已经看到消息。必须通过正式的已读接口
     // 清除服务端 unread，否则导航栏会在每次刷新后继续显示“新”。历史会话
     // 不属于当前主动聊天目标，不发送越权的已读请求。
-    const isCurrent = Boolean(data.session?.current || session.current);
+    const isCurrent = Boolean(data.session?.current || data.session?.is_current || session.current || session.is_current);
     const through = session.messages.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0);
     if (isCurrent && through > 0 && (data.session?.unread || session.unread || proactiveUnread)) {
       try {
