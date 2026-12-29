@@ -1207,8 +1207,12 @@ async function loadProactiveSessions(selectId=null, activate=false) {
     for (const key of archivedSessions.keys()) if (key.startsWith('proactive:')) archivedSessions.delete(key);
     for (const item of data.sessions || []) if (item.archived) archivedSessions.set(`proactive:${item.id}`,{...item,proactive:true});
     const previous = new Map(proactiveSessions.map(item => [item.id,item]));
+    const pinnedEntry = proactiveSessions.find(item => String(item.id) === String(proactivePinnedId));
     proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item =>
       Object.assign(previous.get(item.id) || {messages:[]}, item, {work:false, proactive:true}));
+    if (pinnedEntry && !proactiveSessions.some(item => String(item.id) === String(pinnedEntry.id))) {
+      proactiveSessions.push(pinnedEntry);
+    }
     const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
     // The pinned companion entry is a navigation home, not the last session the
     // user merely opened. A historical session becomes pinned only after a
@@ -3375,6 +3379,11 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
     const saved = drafts.get(data.owner);
     const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
       draft:saved?.text, attachments:saved?.attachments, files:saved?.files,workView:saved?.workView, workbenchOpen:saved?.workbenchOpen, reading:dailyPositions.get(data.owner)};
+    // The first bootstrap uses a local placeholder (id 0), while later
+    // history reads must preserve the already pinned session even though the
+    // viewed owner changes. Capture that distinction before replacing rows.
+    const pinnedEntry = sessions.find(item => String(item.id) === String(dailyPinnedId));
+    const pinnedWasKnown = Number(dailyPinnedId) > 0 && Boolean(pinnedEntry);
     const existingSessions = new Map(sessions.map(item => [String(item.id), item]));
     sessions.length = 0;
     for (const item of data.sessions) {
@@ -3382,11 +3391,17 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       sessions.push(Object.assign(retained, item, {work:false}));
     }
     if (!sessions.includes(owner)) sessions.unshift(owner);
+    // Keep the pinned row available even if a bounded server session list
+    // omits it while returning the newly opened history session.
+    if (pinnedWasKnown && pinnedEntry && !sessions.some(item => String(item.id) === String(pinnedEntry.id))) {
+      sessions.push(pinnedEntry);
+    }
     applyConversationPage(owner, data);
     dailySession = owner;
-    // Opening history changes the viewed session, but only a confirmed new
-    // message changes the navigation's pinned entry.
-    if (text || target === 'new') dailyPinnedId = owner.id;
+    // Opening history changes the viewed session, but never the pinned entry.
+    // Bootstrap/new-session recovery and a confirmed new message are the only
+    // paths allowed to establish or promote the pinned entry.
+    if (text || target === 'new' || !pinnedWasKnown) dailyPinnedId = owner.id;
     stamp = `${owner.id}:${data.messages.at(-1)?.id || 0}`;
     owner.notice = !desktop && data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
     if (area === scope) {
