@@ -307,16 +307,39 @@ class Memory:
                 return items
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='main_conversation_memory_recall'").fetchone():
                 return items
-            stats = {row['id']: row for row in db.execute("""SELECT ids.value AS id,
-                count(*) AS sent, max(m.created_at) AS latest
-                FROM main_conversation_memory_recall r JOIN main_conversation_messages m ON m.id=r.message,
-                     json_each(r.memory_ids) ids
-                WHERE json_extract(r.diagnostics, '$.channel') IS NULL
-                  AND ids.value IN (SELECT value FROM json_each(?)) GROUP BY ids.value""",
-                (json.dumps([item['id'] for item in items]),))}
+            wanted = {item['id'] for item in items}
+            stats = {}
+            reason_labels = {
+                'exact': '与本轮问题直接匹配',
+                'keyword': '与本轮关键词匹配',
+                'condition': '适用条件与本轮问题匹配',
+                'topic': '与本轮主题相关',
+                'core': '属于基础沟通偏好',
+                'interest': '与主动聊天兴趣相关',
+                'legacy': '按历史兼容规则保留',
+            }
+            for recall in db.execute("""SELECT m.created_at,r.memory_ids,r.diagnostics
+                    FROM main_conversation_memory_recall r JOIN main_conversation_messages m ON m.id=r.message
+                    WHERE json_extract(r.diagnostics, '$.channel') IS NULL ORDER BY m.id DESC"""):
+                try:
+                    ids = json.loads(recall['memory_ids'] or '[]')
+                    reasons = json.loads(recall['diagnostics'] or '{}').get('sent_reasons', [])
+                except (TypeError, ValueError):
+                    continue
+                for number in ids:
+                    if number in wanted:
+                        stats.setdefault(number, dict(sent=0, latest=recall['created_at'],
+                                                      reason=None, reason_text='本轮已提供但未记录具体命中原因'))
+                        stats[number]['sent'] += 1
+                for number, reason in zip(ids, reasons):
+                    if number in wanted and stats[number]['reason'] is None:
+                        stats[number]['reason'] = reason
+                        stats[number]['reason_text'] = reason_labels.get(reason, '本轮相关记忆')
             for item in items:
                 row = stats.get(item['id'])
-                item.update(sent=row['sent'] if row else 0, last_sent=row['latest'] if row else None)
+                item.update(sent=row['sent'] if row else 0, last_sent=row['latest'] if row else None,
+                            last_reason=row['reason'] if row else None,
+                            last_reason_text=row['reason_text'] if row else None)
             return items
 
     def personal_removal(self, memory_id, *, confirmation=None, all_versions=False, db=None):
