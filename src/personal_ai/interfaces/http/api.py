@@ -6591,7 +6591,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async with lock:
             if request.action == 'rename' and not (request.title or '').strip():
                 raise StateConflict('请输入会话名称')
-            proactive.manage_conversation(space, number, request.action, (request.title or '').strip())
+            rebound = proactive.manage_conversation(space, number, request.action, (request.title or '').strip())
+            if space == 'proactive' and request.action == 'delete' and rebound:
+                cancel_proactive_chat()
             return {'ok': True}
 
     @app.get('/proactive-chat/sessions')
@@ -6602,9 +6604,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/proactive-chat/sessions')
     async def create_proactive_chat_session():
         async with companion_reply_lock:
-            cancel_proactive_chat()
             session = proactive.create_proactive_session()
-        return session | {'current': True, 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
+        return session | {'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
 
     @app.get('/proactive-chat/session/{session_id}')
     async def proactive_session_history(session_id: int):
@@ -6623,8 +6624,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.delete('/proactive-chat/session/{session_id}')
     async def remove_proactive_session(session_id: int):
         async with companion_reply_lock:
-            proactive.delete_proactive_session(session_id)
-            cancel_proactive_chat()
+            if proactive.delete_proactive_session(session_id):
+                cancel_proactive_chat()
         return {'deleted': True}
 
     @app.post('/proactive-chat/session/{session_id}')
@@ -7040,7 +7041,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             content = request.prompt
             origin = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
-                create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
+                create_proactive_session=wechat_generation is not None and is_proactive,
+                session_id=proactive_session_id if is_proactive else session_id,
                 answer_to=request.answer_to,
                 # 桌面模型可能把本轮识别为设置控制。普通工作在回复入库时一起唤醒整理。
                 defer_dream=request.entry == 'desktop' and not is_proactive and session_id is None)
