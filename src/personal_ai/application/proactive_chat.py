@@ -404,8 +404,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     diagnostics['historical_query'] = True
                 if source == 'proactive' and available:
                     recent = records.last_proactive_interests()
-                    candidates = [row for row in available if row['id'] not in recent]
+                    unanswered = records.unanswered_proactive_interests(window=2)
+                    suppressed = recent | unanswered
+                    candidates = [row for row in available if row['id'] not in suppressed]
                     diagnostics['recent_interest_skipped'] = len(available) - len(candidates)
+                    diagnostics['unanswered_interest_skipped'] = len(unanswered & {row['id'] for row in available})
                 memories = select_memories(candidates, query, proactive=source == 'proactive', diagnostics=diagnostics,
                                            reasons=reasons, recent_matches=lambda cutoff: records.recent_matches(cutoff, session_id, proactive=proactive_session))
                 diagnostics['wake_reason'] = ('explicit_historical_query' if historical_query else

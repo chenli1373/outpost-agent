@@ -1008,6 +1008,35 @@ class ProactiveChatRecords(WorkContext):
             reasons = json.loads(row['diagnostics'] or '{}').get('sent_reasons', [])
             return {n for n, reason in zip(json.loads(row['memory_ids']), reasons) if reason == 'interest'}
 
+    def unanswered_proactive_interests(self, *, window=2):
+        """返回最近连续未回复的主动兴趣，作为降频冷却而非厌恶判断。
+
+        只看同一主动会话中两条主动消息之间是否出现用户消息；用户回复
+        会自然解除该兴趣的冷却，未回复不会写入负面偏好。
+        """
+        with self.store.session() as db:
+            owner = self._proactive_session(db)
+            if not owner or work_dreams.excluded(db, owner):
+                return set()
+            rows = db.execute("""SELECT m.id,r.memory_ids,r.diagnostics
+                FROM main_conversation_messages m
+                JOIN main_conversation_memory_recall r ON r.message=m.id
+                WHERE m.session_id=? AND m.source='proactive'
+                ORDER BY m.id DESC LIMIT ?""", (owner, max(1, int(window)))).fetchall()
+            suppressed = set()
+            for row in rows:
+                next_proactive = db.execute("""SELECT min(id) FROM main_conversation_messages
+                    WHERE session_id=? AND source='proactive' AND id>?""", (owner, row['id'])).fetchone()[0]
+                answered = db.execute("""SELECT 1 FROM main_conversation_messages
+                    WHERE session_id=? AND role='user' AND id>? AND id<? LIMIT 1""",
+                    (owner, row['id'], next_proactive or 2**63-1)).fetchone()
+                if answered:
+                    break
+                reasons = json.loads(row['diagnostics'] or '{}').get('sent_reasons', [])
+                suppressed.update(number for number, reason in zip(json.loads(row['memory_ids'] or '[]'), reasons)
+                                 if reason == 'interest')
+            return suppressed
+
     def recent_matches(self, cutoff, session_id=None, *, proactive=False):
         """只看同会话同渠道最近的直接匹配，不让自动附带的条目自我强化。"""
         with self.store.session() as db:
