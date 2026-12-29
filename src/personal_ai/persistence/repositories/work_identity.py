@@ -201,23 +201,27 @@ def discover_discussion(db, owner, origin):
 
 
 def discussion_candidates(db, owner, origin):
-    """为无主题或多主题的“继续”只返回少量可选标题，不预选任何工作。"""
+    """为无主题或多主题的“继续”返回少量候选，不预选、不派发任何工作。
+
+    不能只列“讨论中”的自动工作：用户从总会话说“继续”时，可能指向已经派发但仍在进行、暂停或受阻的工作。候选只是消歧材料，直到用户明确选择之前，不建立来源链接、不恢复授权，也不启动 Runtime。
+    """
     message = db.execute("SELECT content FROM main_conversation_messages WHERE id=? AND session_id=? AND role='user'",
                          (origin, owner)).fetchone()
     if not message or not re.search(r'继续|接着|恢复|上次', message[0]):
         return []
     policy = SourceFilter.load(db)
     result = []
-    for row in db.execute("""SELECT i.owner,i.number,i.title,i.revision,min(m.id) AS first,max(m.id) AS through
+    for row in db.execute("""SELECT i.owner,i.number,i.title,i.state,i.revision,min(m.id) AS first,max(m.id) AS through
             FROM main_work_items i JOIN main_work_members w ON w.number=i.number
             JOIN main_conversation_messages m ON m.id=w.message AND m.session_id=i.owner
             JOIN main_conversation_sessions s ON s.id=i.owner AND s.archived=0 AND s.work_thread=0
-            JOIN work_identities k ON k.origin=i.origin AND k.number=i.number AND k.automatic=1
-            WHERE i.owner!=? AND i.state='讨论中' AND i.origin=i.owner
+            JOIN work_identities k ON k.origin=i.origin AND k.number=i.number
+            WHERE i.owner!=? AND i.state IN ('讨论中','进行中','当前','暂停','受阻','等待中') AND i.origin=i.owner
             GROUP BY i.owner,i.number ORDER BY through DESC LIMIT 12""", (owner,)):
         title = policy.project(row['first'], row['title'])
         if title and not policy.isolated_message(row['first']):
-            result.append({'标题': title, '来源会话': row['owner'], '最后消息': row['through']})
+            result.append({'标题': title, '状态': row['state'], '工作编号': row['number'],
+                           '来源会话': row['owner'], '最后消息': row['through']})
     return result
 
 
