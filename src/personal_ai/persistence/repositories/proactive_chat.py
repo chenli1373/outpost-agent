@@ -118,6 +118,11 @@ class ProactiveChatRecords(WorkContext):
                 created_at TEXT NOT NULL,
                 archived_at TEXT
             )''')
+            db.execute('''CREATE TABLE IF NOT EXISTS main_session_permission_modes (
+                session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL CHECK(mode IN ('ask','auto','full')),
+                updated_at TEXT NOT NULL
+            )''')
             if 'diagnostics' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_memory_recall)')}:
                 db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
             if 'changed_at' not in {row['name'] for row in db.execute('PRAGMA table_info(main_work_changes)')}:
