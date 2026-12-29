@@ -100,6 +100,7 @@ def _general_question(query):
 
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
+    started = time.perf_counter()
     stats = dict(limit_bytes=limit, candidates=0, selected=0, selected_bytes=0,
                  selected_ids=[], unrelated=0, weaker=0, duplicate=0, budget=0, exclusions={})
     def exclude(reason):
@@ -195,7 +196,12 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             if recent is None:
                 recent = recent_matches(cutoff)
             older = row['id'] not in recent
-        rank = (exact, overlap, core, topic, row['scope'] == 'channel:wechat', not older, row['id'])
+        # 固定记忆只在已经相关时参与排序，不能绕过范围和相关性过滤；
+        # 但在同等相关性下优先保留，避免重要约束被普通偏好挤掉。
+        # 当前查询命中的主题优先于常驻核心偏好；否则“我喜欢什么”
+        # 可能先注入称呼/格式偏好，反而漏掉真正的兴趣记录。
+        rank = (exact, overlap, topic, core, bool(row.get('pinned')),
+                row['scope'] == 'channel:wechat', not older, row['id'])
         reason = ('historical' if historical else 'condition' if condition else 'exact' if exact else 'keyword' if keyword else
                   'topic' if topic else 'core' if core else 'interest' if proactive and re.search(_TOPICS[0], text)
                   else 'legacy')
@@ -205,8 +211,8 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
     core_remaining = limit // 2
     indirect = 0
     for rank, row, ambient, weak, reason in sorted(ranked, reverse=True):
-        exact, overlap, core = rank[:3]
-        if ((not (core or exact) and strongest >= 3 and overlap * 2 < strongest)
+        exact, overlap, topic, core = rank[:4]
+        if ((not (core or topic or exact) and strongest >= 3 and overlap * 2 < strongest)
                 or (weak and indirect >= 3)):
             if weak and indirect >= 3 and not rank[-2]:
                 stats['older'] = stats.get('older', 0) + 1
@@ -240,6 +246,10 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             reasons[row['id']] = reason
         limit -= cost
     stats['selected_ids'] = [row['id'] for row in reversed(selected)]
+    eligible_ids = [row['id'] for _, row, _, _, _ in ranked]
+    stats['eligible_ids'] = eligible_ids
+    stats['omitted_relevant_ids'] = [number for number in eligible_ids if number not in stats['selected_ids']]
+    stats['elapsed_ms'] = round((time.perf_counter() - started) * 1000, 3)
     if diagnostics is not None:
         diagnostics.update(stats)
     return selected[::-1]
