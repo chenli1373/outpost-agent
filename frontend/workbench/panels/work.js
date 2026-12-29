@@ -58,23 +58,7 @@ function profileView(host,items,state) {
     ...groups.map(group=>[group,item=>active(item)&&item.group===group]),
     ['临时要求',item=>item.group==='临时要求'],
     ...['已暂停','已过期','临时覆盖中'].map(status=>[status,item=>item.state===status])]);
-  const bar=element(host,'div','','memory-search-row');
-  const searchHeading=element(bar,'div','','memory-search-heading');
-  element(searchHeading,'strong','记忆库');
-  element(searchHeading,'small',`${items.length} 条记忆`);
-  const searchField=element(bar,'div','','memory-search-field');
-  searchField.setAttribute('role','search');
-  const searchIcon=element(searchField,'span','','memory-search-icon');
-  searchIcon.setAttribute('aria-hidden','true');
-  searchIcon.innerHTML='<svg viewBox="0 0 18 18" focusable="false"><circle cx="7.5" cy="7.5" r="4.75"></circle><path d="m11 11 4 4"></path></svg>';
-  const search=element(searchField,'input','','memory-search-input');
-  search.type='search';search.placeholder='搜索记忆';search.value=state.query;
-  search.setAttribute('aria-label','搜索记忆');
-  const clear=button(searchField,'',()=>{
-    search.value='';search.dispatchEvent(new Event('input',{bubbles:true}));search.focus();
-  },'memory-search-clear');
-  clear.setAttribute('aria-label','清除搜索');
-  clear.innerHTML='<svg viewBox="0 0 18 18" focusable="false"><path d="m5 5 8 8M13 5l-8 8"></path></svg>';
+  const {field:bar,input:search}=panelSearch(host,'搜索记忆',state.query);
   const body=element(host,'div','','profile-body');
   const refresh=()=>memoryBoard(host,state);
   const go=(filter,page=0)=>{Object.assign(state,{filter,page,query:''});search.value='';draw();host.scrollTop=0;};
@@ -84,9 +68,14 @@ function profileView(host,items,state) {
   function home() {
     const confirmed=items.filter(active);
     const fields=confirmed.filter(i=>i.field&&!i.conflict&&i.scope==='global'&&!i.expires_at).slice(0,4);
-    const heading=element(body,'div','','profile-bar');element(heading,'strong','个人档案');
-    button(heading,`管理全部 · ${items.length}`,()=>go('全部'),'result-link');
-    for(const item of fields)link(body,item.field[0],item.field[1],()=>inspect(item));
+    const heading=element(body,'div','','memory-hero');
+    const heroText=element(heading,'div'); element(heroText,'span','个人档案','memory-kicker');
+    element(heroText,'strong','让 Outpost 更懂你');
+    element(heroText,'small','只展示已确认、仍在生效的个人信息；临时要求和项目记忆不会混在这里。');
+    const count=element(heading,'div','','memory-hero-count');element(count,'strong',String(confirmed.length));element(count,'small','条已确认');
+    const controls=element(body,'div','','memory-toolbar');
+    button(controls,`管理全部 · ${items.length}`,()=>go('全部'),'result-link');
+    button(controls,'刷新',refresh,'result-link');
     const sections=element(body,'div','','profile-groups');
     for(const [name,test] of filters){
       if(name==='全部')continue;
@@ -97,7 +86,6 @@ function profileView(host,items,state) {
     if(recent.length)element(body,'h3','最近更新');
     for(const item of recent)link(body,item.text,shortTime(item.created_at),()=>inspect(item));
     if(!recent.length&&fields.length)element(body,'small',`最近更新　${shortTime(fields[0].created_at)}`);
-    button(body,'刷新',refresh,'result-link');
   }
   function inspect(item) {
     const pos=host.scrollTop;
@@ -127,7 +115,6 @@ function profileView(host,items,state) {
     button(actions,'删除',()=>submit('delete'));
   }
   function draw() {
-    clear.hidden=!search.value;
     body.replaceChildren();const q=state.query.trim().toLocaleLowerCase();
     if(!q&&state.filter==='首页'){home();return;}
     const name=state.filter==='首页'?'全部':state.filter;
@@ -163,8 +150,7 @@ function profileView(host,items,state) {
       element(pager,'small',`${state.page+1} / ${last+1}`);button(pager,'下一页',()=>page(state.page+1)).disabled=state.page===last;
     }
   }
-  search.oninput=()=>{state.query=search.value;state.page=0;clear.hidden=!search.value;draw();};
-  clear.hidden=!search.value;
+  search.oninput=()=>{state.query=search.value;state.page=0;draw();};
   draw();
 }
 function workPanel(parent) {
@@ -583,18 +569,19 @@ function createWorkBoard(host,tab) {
   const notices=button(caption,'',()=>openWorkTab('通知'),'quiet-button task-notices');
   navIcon(notices,'M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4');
   const noticeLabel=element(notices,'strong');
-  const search=button(caption,'',()=>{
-    filter.hidden=!filter.hidden;
-    if(filter.hidden){filter.value='';filter.oninput();}else filter.focus();
-    search.setAttribute('aria-expanded',String(!filter.hidden));
-  },'quiet-button task-search');
-  navIcon(search,'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6');
+  const search=button(caption,'',()=>toggleSearch(field.hidden),'quiet-button task-search');
+  navIcon(search,'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6');
   search.title='搜索任务与成果';search.setAttribute('aria-label',search.title);
-  const filter=element(controls,'input','','work-search');filter.type='search';filter.hidden=!state.query;
-  search.setAttribute('aria-expanded',String(!filter.hidden));
+  const {field,input:filter,reset}=panelSearch(controls,'搜索任务、文件或项目',state.query,()=>toggleSearch(false));
+  field.hidden=!state.query;
+  search.setAttribute('aria-expanded',String(!field.hidden));
+  function toggleSearch(open){
+    if(!open&&filter.value)reset();
+    field.hidden=!open;
+    search.setAttribute('aria-expanded',String(open));
+    (open?filter:search).focus();
+  }
   const bulk=element(host,'button','','result-link');
-  filter.placeholder='搜索任务、文件或项目';
-  filter.setAttribute('aria-label',filter.placeholder);filter.value=state.query;
   const list=element(host,'div','','board-content');
   list.tabIndex=0;list.setAttribute('role','region');list.setAttribute('aria-label','任务列表');
   const footer=element(host,'footer','','board-footer');
@@ -721,9 +708,8 @@ function boardAsset(entry,task,asset) {
 }
 function boardUtilities(host) {
   const actions=element(host,'div','','button-row');
-  button(actions,'全部待办',()=>show('待我处理'));button(actions,'执行历史',()=>show('活动'));
-  button(actions,'交付记录',()=>show('产物'));
-  button(actions,'会话详情',()=>show('对话详情'));
+  const summary=element(host,'div','','board-footer-summary');
+  element(summary,'span','任务详情、执行过程和产物会在对应任务卡片中展开。');
   const sandbox=element(host,'details');const heading=element(sandbox,'summary','运行环境');
   const badge=element(heading,'span','','environment-header-status');
   element(badge,'span','核对中');
