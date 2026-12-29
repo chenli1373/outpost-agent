@@ -64,12 +64,21 @@ def conversation_usage(db, owner, *, main, now):
         WHERE main_session_id IS ? AND proactive_session_id IS ? ORDER BY id DESC LIMIT 1''',
         (owner if main else None, None if main else owner)).fetchone()
     turn = [row for row in calls if latest and row['generation_id'] == latest['id']]
+    # The newest generation can be a non-model lifecycle event (for example a
+    # queued/failed admission). In that case restricting the lookup to the
+    # newest generation loses the last valid context snapshot and the UI falls
+    # back to a misleading 0-token empty state. Use the newest persisted
+    # snapshot in this conversation instead; its observed_at tells the user
+    # exactly when it was measured.
+    session_filter = 'g.main_session_id=? AND g.proactive_session_id IS NULL' if main else \
+                     'g.main_session_id IS NULL AND g.proactive_session_id=?'
+    snapshot = db.execute(f"""SELECT c.context_view,c.model FROM model_calls c
+        JOIN main_conversation_generations g ON g.id=c.owner
+        WHERE c.kind='main_conversation' AND {session_filter}
+          AND c.context_view IS NOT NULL ORDER BY c.id DESC LIMIT 1""", (owner,)).fetchone()
     view = None
-    if turn:
-        snapshot = db.execute("""SELECT context_view FROM model_calls WHERE kind='main_conversation'
-            AND owner=? ORDER BY id DESC LIMIT 1""", (latest['id'],)).fetchone()
-        if snapshot and snapshot['context_view']:
-            view = dict(json.loads(snapshot['context_view']), model=turn[-1]['model'])
+    if snapshot and snapshot['context_view']:
+        view = dict(json.loads(snapshot['context_view']), model=snapshot['model'])
     return dict(version=1, context_view=view, **({'global_today': daily_usage(db, today)} if main else {}),
                 session_id=owner, role='main' if main else 'companion',
                 as_of=now.isoformat(), session=summarize(calls), today=summarize(dated),
