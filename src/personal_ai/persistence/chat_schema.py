@@ -6,7 +6,7 @@ import sqlite3
 from .database import StateConflict
 
 
-_VERSION = 6
+_VERSION = 7
 _KEY = f'main_conversation_schema_v{_VERSION}'
 _PREVIOUS = tuple(f'main_conversation_schema_v{i}' for i in range(1, _VERSION))
 _V3_SESSION_SUFFIX = ', custom_title TEXT, work_thread INTEGER NOT NULL DEFAULT 0, thinking_level TEXT)'

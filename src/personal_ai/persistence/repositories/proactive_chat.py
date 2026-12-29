@@ -72,6 +72,11 @@ class ProactiveChatRecords(WorkContext):
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     archived INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS main_session_permission_modes (
+                    session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK(mode IN ('ask','auto','full')),
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS proactive_chat_sessions (
                     session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
                     parent_session_id INTEGER REFERENCES main_conversation_sessions(id) ON DELETE SET NULL,
@@ -112,11 +117,6 @@ class ProactiveChatRecords(WorkContext):
                 handoff_summary TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 archived_at TEXT
-            )''')
-            db.execute('''CREATE TABLE IF NOT EXISTS main_session_permission_modes (
-                session_id INTEGER PRIMARY KEY REFERENCES main_conversation_sessions(id) ON DELETE CASCADE,
-                mode TEXT NOT NULL CHECK(mode IN ('ask','auto','full')),
-                updated_at TEXT NOT NULL
             )''')
             if 'diagnostics' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_memory_recall)')}:
                 db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
