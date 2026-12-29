@@ -867,8 +867,8 @@ def manage_personal_memory(action, call, choose, display, project_key=None, *, a
             display(f"有 {stats['hidden_replies']} 条旧回复关联的记忆已不可用，这次没有发给模型。原文仍在聊天记录里。")
         if stats.get('read_failed'):
             display('当时没能读取个人记忆，这次回复没有使用这部分资料。')
-        if stats.get('limit_bytes'):
-            display(f"个人记忆预算上限约 {stats['limit_bytes'] // 3} Token，实际费用以模型账单为准。")
+        if stats.get('token_budget'):
+            display(f"个人记忆预算上限约 {stats['token_budget']} Token（另有 {stats.get('byte_budget', stats.get('limit_bytes', 0))} 字节安全上限），实际费用以模型账单为准。")
         reasons = [(stats.get('unrelated'), '与问题无关'), (stats.get('weaker'), '相关性较低'),
                    (stats.get('older'), '较早的间接相关记录'), (stats.get('duplicate'), '内容重复'), (stats.get('budget'), '超过记忆预算'),
                    (stats.get('context_trimmed', record['selected'] - record['sent']), '对话空间不足')]

@@ -75,6 +75,12 @@ class Memory:
         ensure_memory_safe(value.key, value.text)
         if value.kind == 'temporary_constraint' and value.expires_at is None:
             raise StateConflict('Temporary memory requires an expiry')
+        if status == 'confirmed':
+            existing = db.execute("""SELECT id FROM memories
+                WHERE scope=? AND key=? AND status='confirmed' AND id!=COALESCE(?, -1)
+                LIMIT 1""", (value.scope, value.key, replaced_id)).fetchone()
+            if existing is not None:
+                raise StateConflict('同一范围已有生效值，请先明确更正、停用或替代关系。')
         expiry = int(value.expires_at.timestamp()) if value.expires_at else None
         if (parent := overridden_id(value.key)) is not None:
             base = db.execute("""SELECT key,value FROM memories WHERE id=? AND scope=? AND kind='user'
@@ -513,8 +519,26 @@ class Memory:
                     continue
                 available[row['id']] = dict(row)
             active = overrides(available.values(), now)
-            current = {row['key']: row for row in available.values() if row['id'] not in active
-                       and (overridden_id(row['key']) is None or overridden_id(row['key']) in available)}
+            # 同一 scope + key 的多个 confirmed 值不能靠 dict 的迭代顺序静默覆盖。
+            # 正常更正会停用旧值；遗留数据、导入或并发写入产生的歧义全部退出默认召回，
+            # 由记忆管理页和冲突诊断显式处理。
+            grouped = {}
+            for row in available.values():
+                if row['id'] in active or (overridden_id(row['key']) is not None
+                                           and overridden_id(row['key']) in available):
+                    continue
+                grouped.setdefault((row['scope'], row['key']), []).append(row)
+            ambiguous = {key for key, values in grouped.items() if len(values) > 1}
+            current = {}
+            for row in available.values():
+                if row['id'] in active or (row['scope'], row['key']) in ambiguous:
+                    continue
+                if overridden_id(row['key']) is not None and overridden_id(row['key']) in available:
+                    continue
+                # 项目范围覆盖同 key 的 global 值；这是显式 scope 优先级，不是冲突。
+                if row['key'] not in current or (current[row['key']]['scope'] == 'global'
+                                                 and row['scope'] != 'global'):
+                    current[row['key']] = row
             if not include_global or project_scope == 'global':
                 return list(current.values())
             local_slots = {preference_slot(row['value']) for row in current.values()
@@ -522,6 +546,22 @@ class Memory:
             local_slots.discard(None)
             return [row for row in current.values() if not (local_slots and row['scope'] == 'global'
                     and row['key'].startswith('natural_') and preference_slot(row['value']) in local_slots)]
+
+    def active_conflicts(self, project_scope: str = 'global', now: int | None = None, *, include_global=True, db=None):
+        """返回默认召回会排除的同 key 冲突，不返回已删除内容。"""
+        now = now or int(datetime.now(timezone.utc).timestamp())
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            rows = db.execute("""SELECT * FROM memories WHERE status='confirmed'
+                AND scope IN (SELECT value FROM json_each(?))
+                AND (expires_at IS NULL OR expires_at>?) ORDER BY id""",
+                (json.dumps(['global', project_scope] if include_global and project_scope != 'global'
+                            else [project_scope]), now)).fetchall()
+            groups = {}
+            for row in rows:
+                groups.setdefault((row['scope'], row['key']), []).append(dict(row))
+            return [dict(scope=scope, key=key, values=values,
+                         reason='同一范围存在多个未明确替代的有效值')
+                    for (scope, key), values in groups.items() if len(values) > 1]
 
     def chat_preferences(self, *, db=None, allowed=None):
         items = []
@@ -592,6 +632,29 @@ class Memory:
         except (TypeError, KeyError, ValueError):
             pass
         return broad, revision, set()
+
+    def agent_access_projection(self, model):
+        """返回三个 Agent 的真实记忆投影摘要，不包含记忆正文。"""
+        with self.store.session() as db:
+            broad, revision, ids = self._chat_policy(db, model)
+            main_rows = ([r for r in self.active_for('global', db=db)
+                          if canonical_memory_kind(r['kind']) in {'user', 'feedback'}]
+                         if broad else [])
+            companion_rows = self.chat_preferences(db=db, allowed=ids) if ids else []
+        return {
+            'revision': revision,
+            'agents': {
+                'main': {'mode': 'authorized_global_projection', 'can_read': bool(broad),
+                         'memory_ids': [r['id'] for r in main_rows],
+                         'summary': '读取已授权且与当前请求相关的全局个人偏好；不读取 Companion 私聊原文'},
+                'companion': {'mode': 'shared_preferences_only', 'can_read': bool(companion_rows),
+                              'memory_ids': [r['id'] for r in companion_rows],
+                              'summary': '只读取用户明确共享的通用互动偏好；不读取工作记忆和 Main 原文'},
+                'worker': {'mode': 'task_snapshot_only', 'can_read': False, 'memory_ids': [],
+                           'summary': '不直接读取全局个人记忆，只接收任务授权的工作/偏好快照'},
+            },
+            'global_controls': ['主动聊天开关', '免打扰设置', '跨入口共享授权'],
+        }
 
     def chat_policy(self, model):
         with self.store.session() as db:

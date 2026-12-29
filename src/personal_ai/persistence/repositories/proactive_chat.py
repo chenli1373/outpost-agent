@@ -1296,6 +1296,43 @@ class ProactiveChatRecords(WorkContext):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
+    def memory_usage_explanation(self, memory_id: int, *, limit=20):
+        """返回不含记忆正文的召回解释，供管理界面说明使用/过滤原因。"""
+        with self.store.session() as db:
+            rows = db.execute("""SELECT m.id,m.created_at,m.source,m.proactive_session_id,
+                    r.memory_ids,r.available,r.selected,r.estimated_tokens,r.diagnostics
+                FROM main_conversation_messages m JOIN main_conversation_memory_recall r ON r.message=m.id
+                WHERE m.role='assistant' ORDER BY m.id DESC LIMIT ?""", (max(1, min(limit, 100)),)).fetchall()
+        uses, omissions = [], []
+        for row in rows:
+            diagnostics = json.loads(row['diagnostics'] or '{}')
+            ordered_ids = json.loads(row['memory_ids'] or '[]')
+            ids = set(ordered_ids)
+            if memory_id in ids:
+                sent_reasons = diagnostics.get('sent_reasons') or []
+                position = ordered_ids.index(memory_id)
+                uses.append({'message_id': row['id'], 'created_at': row['created_at'],
+                             'agent': 'companion' if row['proactive_session_id'] is not None or row['source'] == 'proactive' else 'main',
+                             'scene': '主动聊天' if row['proactive_session_id'] is not None or row['source'] == 'proactive' else '总会话',
+                             'reason': sent_reasons[position] if 0 <= position < len(sent_reasons) else '已进入本轮记忆上下文',
+                             'estimated_tokens': row['estimated_tokens']})
+                continue
+            eligible = set(diagnostics.get('eligible_ids') or [])
+            if memory_id in eligible:
+                exclusions = diagnostics.get('exclusions') or {}
+                reason = '本轮相关但受预算或上下文空间限制'
+                if diagnostics.get('context_trimmed'):
+                    reason = '已选中，但因上下文空间不足裁剪'
+                elif exclusions.get('budget_tokens'):
+                    reason = '超过本轮记忆 Token 预算'
+                elif exclusions.get('budget_bytes'):
+                    reason = '超过本轮记忆字节安全上限'
+                omissions.append({'message_id': row['id'], 'created_at': row['created_at'], 'reason': reason})
+        return {'last_usage': uses[0] if uses else None, 'recent_uses': uses[:5],
+                'recent_omissions': omissions[:5],
+                'not_used_reason': (omissions[0]['reason'] if omissions else
+                                    '没有在最近的相关候选中命中' if not uses else None)}
+
     def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None):
         completed_at = self.clock()
         now = completed_at.isoformat()

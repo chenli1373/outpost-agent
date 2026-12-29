@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .token_estimate import estimate_tokens, token_budget_to_bytes
+
 
 # Covers the adapter's fixed system prompt and provider message framing.
 REQUEST_OVERHEAD = 2048
@@ -15,7 +17,7 @@ class ContextBudget:
 
     def fits(self, prompt):
         # 与 Pi 两个入口及工具桥一致；这是估算，不是账单 token。
-        return (len(prompt.encode('utf-8')) + 2) // 3 + REQUEST_OVERHEAD + self.output_reserve <= self.context_window
+        return estimate_tokens(prompt) + REQUEST_OVERHEAD + self.output_reserve <= self.context_window
 
 
 class ContextLimit(ValueError):
@@ -26,8 +28,8 @@ class ContextLimit(ValueError):
 
 def runtime_context_bytes(selection):
     if selection and 'context_window' in selection and 'max_output_tokens' in selection:
-        # Three UTF-8 bytes per token is the local estimate. Pi checks the final serialized request.
-        return max(1, selection['context_window'] - selection['max_output_tokens'] - REQUEST_OVERHEAD) * 3
+        # 统一估算器给出安全字节上限；Pi 仍会检查最终序列化请求。
+        return token_budget_to_bytes(max(1, selection['context_window'] - selection['max_output_tokens'] - REQUEST_OVERHEAD))
     return None
 
 

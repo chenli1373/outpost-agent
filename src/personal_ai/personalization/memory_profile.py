@@ -52,7 +52,17 @@ def profile_records(items, scope, now):
             history.append(prior)
             parent = prior
         records.append(dict(row, group=group, field=field, state=state, history=history))
+    key_groups = defaultdict(list)
+    for record in records:
+        if record['state'] == '已确认':
+            key_groups[(record['scope'], record['key'])].append(record)
     for record in records:
         pair = record['field']
-        record['conflict'] = bool(pair and record['state'] == '已确认' and len(fields[pair[0]]) > 1)
+        same_key = key_groups[(record['scope'], record['key'])]
+        record['conflict'] = bool(
+            (pair and record['state'] == '已确认' and len(fields[pair[0]]) > 1)
+            or len(same_key) > 1
+        )
+        if len(same_key) > 1:
+            record['conflict_reason'] = '同一范围存在多个未明确替代的有效值'
     return records

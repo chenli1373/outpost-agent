@@ -24,6 +24,7 @@ from ..domain.work_versions import DRAFT_GUIDE
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..persistence.repositories import work_identity
 from ..runtime.context import ContextLimit
+from ..runtime.context.token_estimate import estimate_tokens
 from ..personalization.chat_recall import select_memories
 from ..personalization.temporal import history_item
 from ..personalization.retirement import SourceFilter, revision as source_revision
@@ -664,7 +665,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             if history_ids:
                 diagnostics['history_memory_ids'] = sorted(history_ids)
             recall = dict(diagnostics=diagnostics, available=len(available), selected=selected, memory_ids=[row['id'] for row in memories],
-                          estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
+                          estimated_tokens=estimate_tokens(memory_payload()) if memories else 0)
         # 主模型只负责表达结构化工作请求；入口层会直接接入 Runtime，不创建交接草稿。
         route = delegation_routes[0] if delegation_routes else None
         # 明确的“请记住”请求不能依赖模型是否恰好选中控制工具。

@@ -1,5 +1,4 @@
 """在已授权的个人记忆中为本轮选取资料。"""
-import json
 import re
 import time
 import unicodedata
@@ -7,6 +6,7 @@ import unicodedata
 from ..domain.preference import FILE_FORMAT
 from .profile import context_subject
 from .retrieval import search_terms
+from ..runtime.context.token_estimate import ESTIMATOR_NAME, estimate_json_tokens
 
 _CORE = re.compile(r'叫我|称呼|昵称|喊我|叫法|回复|回答|语气|简短|简洁|分点|先给结论|措辞|(?:交流|沟通|默认|对话)语言|(?:用|使用)(?:中文|英文|汉语|英语)|不得|禁止|不要|必须|不能|只允许|不接受')
 _TOPICS = (
@@ -98,10 +98,19 @@ def _general_question(query):
     return bool(re.search(r'^(?:什么是|介绍|讲讲|科普|如何)|有什么|有哪些|一般|怎么|几点开|历史|有多少|为什么|是什么原因|的起源|谁发明|的原理|的做法|有几种|的区别|的规则|的标准|的含义|能.{1,12}吗', subject))
 
 
-def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
+def select_memories(rows, query, *, proactive=False, limit=2400, token_budget=None, byte_budget=None, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
     started = time.perf_counter()
-    stats = dict(limit_bytes=limit, candidates=0, selected=0, selected_bytes=0,
+    if byte_budget is None:
+        byte_budget = limit
+    if token_budget is None:
+        token_budget = byte_budget // 3
+    if token_budget < 0 or byte_budget < 0:
+        raise ValueError('memory budgets must be non-negative')
+    limit = byte_budget
+    stats = dict(limit_bytes=byte_budget, byte_budget=byte_budget, token_budget=token_budget,
+                 estimator=ESTIMATOR_NAME, candidates=0, selected=0, selected_bytes=0,
+                 selected_tokens=0,
                  selected_ids=[], unrelated=0, weaker=0, duplicate=0, budget=0, exclusions={})
     def exclude(reason):
         stats['exclusions'][reason] = stats['exclusions'].get(reason, 0) + 1
@@ -225,14 +234,18 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             exclude('budget_floor')
             continue
         key = _normalize(row['value'])
-        cost = len(json.dumps({'key': row['key'], 'content': row['value'], '范围': '微信专用'}, ensure_ascii=False).encode()) + 2
+        byte_cost, token_cost = estimate_json_tokens({'key': row['key'], 'content': row['value'], '范围': '微信专用'})
+        # 保留 byte_budget 作为硬安全上限，同时以估算 token 预算作为产品语义上的主预算。
+        cost = byte_cost + 2
+        token_cost += 1  # JSON 数组中的分隔符和本条记录的边界开销
         if key in seen:
             stats['duplicate'] += 1
             exclude('duplicate')
             continue
-        if cost > limit or (ambient and cost > core_remaining):
+        if (cost > limit or token_cost > token_budget
+                or (ambient and cost > core_remaining)):
             stats['budget'] += 1
-            exclude('budget_bytes')
+            exclude('budget_tokens' if token_cost > token_budget else 'budget_bytes')
             continue
         if ambient:
             core_remaining -= cost
@@ -242,10 +255,13 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
         selected.append(row)
         stats['selected'] += 1
         stats['selected_bytes'] += cost
+        stats['selected_tokens'] += token_cost
         if reasons is not None:
             reasons[row['id']] = reason
         limit -= cost
+        token_budget -= token_cost
     stats['selected_ids'] = [row['id'] for row in reversed(selected)]
+    stats['candidate_reasons'] = {str(row['id']): reason for _, row, _, _, reason in ranked}
     eligible_ids = [row['id'] for _, row, _, _, _ in ranked]
     stats['eligible_ids'] = eligible_ids
     stats['omitted_relevant_ids'] = [number for number in eligible_ids if number not in stats['selected_ids']]

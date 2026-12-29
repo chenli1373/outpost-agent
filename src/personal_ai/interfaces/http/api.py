@@ -6233,6 +6233,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 'items': [{'id': row['id'], 'text': row['value'], 'reason': reasons.get(row['id'])}
                           for row in visible if row['id'] in ids]}
 
+    @app.get('/main-conversation/memories/{memory_id}/explanation')
+    async def memory_usage_explanation(memory_id: int):
+        return proactive.memory_usage_explanation(memory_id)
+
+    @app.get('/main-conversation/memories/access')
+    async def memory_agent_access():
+        selection = daily_model_choice() if model_catalog is not None else native_selection()
+        identity = main_conversation_memory_identity(selection)
+        return memory.agent_access_projection(identity)
+
     @app.get('/main-conversation/memories/check')
     def check_personal_memories():
         return memory_maintenance.inspect(memory)
@@ -6265,7 +6275,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             rows.extend(row for row in memory.active_for('channel:wechat') if row['scope'] == 'channel:wechat')
         return {**({'last_check': memory_maintenance.receipt(memory)} if view == 'local' else {}),
                 'items': profile_items(rows), 'sharing': memory.chat_policy(identity)['enabled'],
-                'model': selected_model_id(selection)}
+                'model': selected_model_id(selection), 'agent_access': memory.agent_access_projection(identity)}
 
     @app.get('/main-conversation/memories/wechat')
     async def wechat_memory_policy():
