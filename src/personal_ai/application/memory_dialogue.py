@@ -43,6 +43,20 @@ def _duration(value, now):
     return value, midnight.astimezone(timezone.utc).isoformat()
 
 
+def explicit_memory_quote(original):
+    """返回明确记忆请求中可核对的完整正文；普通聊天返回 None。
+
+    入口层可用它在模型没有产出结构化控制时补上同一受控路由，
+    但最终保存仍必须经过 desktop approval 和用户确认。
+    """
+    source = original.strip().rstrip('。！!')
+    match = EXPLICIT_MEMORY.fullmatch(source)
+    if not match:
+        return None
+    value = match[1].strip(' \t，,。；;！!')
+    return value or None
+
+
 def validate_memory_quote(original, quote):
     """模型只能去掉请求前缀和句末标点，不能摘掉作用域或期限。"""
     from ..persistence.database import StateConflict

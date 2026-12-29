@@ -1,7 +1,7 @@
 """主会话回复、交办建议与受限的主动聊天。"""
 from .agent_execution import AgentProfile, AgentRole, agent_budget, execute_agent
 from .network_consent import NetworkConsent
-from . import dream_dialogue, personal_controls
+from . import dream_dialogue, personal_controls, memory_dialogue
 from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, work_failure_message
 from .project_work import ProjectWork
 
@@ -16,7 +16,7 @@ import json
 import logging
 from sqlite3 import OperationalError
 
-from ..adapters.pi.runner import WorkerError
+from ..adapters.pi.runner import WorkerError, WorkRoute
 from ..domain.client_controls import CLIENT_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
@@ -617,6 +617,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                           estimated_tokens=(len(memory_payload().encode()) + 2) // 3 if memories else 0)
         # 主模型只负责表达结构化工作请求；入口层会直接接入 Runtime，不创建交接草稿。
         route = delegation_routes[0] if delegation_routes else None
+        # 明确的“请记住”请求不能依赖模型是否恰好选中控制工具。
+        # 仍先经过完整 Agent Loop；这里只在模型漏产出结构化路由时，
+        # 将同一原文补入已有的受控审批链，避免把记忆写入做成旁路。
+        if (route is None and delegation_routes is not None and hints
+                and hints.get('channel') == 'desktop' and not proactive_session
+                and session_id is None and previous and previous['role'] == 'user'):
+            quote = memory_dialogue.explicit_memory_quote(previous['content'])
+            if quote:
+                route = WorkRoute(action='client_control', target='memory.remember', quote=quote)
         if network and network.proposal and not network.executed:
             route = None
             text = network.preview()
