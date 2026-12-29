@@ -130,10 +130,10 @@ async def consolidate(records, job, resolve, busy, budget):
             runner, model, identity = resolve()
         except StateConflict:
             # 会话绑定模型已失效，不让旧条目在每次轮询中抢占其他会话。
-            dreams.defer(store, job, 'model_changed')
+            dreams.defer(store, job, 'model_changed', 'model_changed')
             return
         if identity != job['identity'] or runner is None:
-            dreams.defer(store, job, 'model_changed')
+            dreams.defer(store, job, 'model_changed', 'model_changed')
             return
         runner = copy(runner)
         runner.session_cwd = None
@@ -141,7 +141,7 @@ async def consolidate(records, job, resolve, busy, budget):
         budget = await agent_budget(runner, budget)
         prompt = prompt_for(job)
         if not budget or not budget.fits(prompt):
-            dreams.defer(store, job, 'oversize')
+            dreams.defer(store, job, 'oversize', 'context_oversize')
             return
         # 模式扫描只读且可能较慢，不占用模型回执的写事务。
         suggestions = await asyncio.to_thread(dreams.pending_methods, store, job)
@@ -154,7 +154,8 @@ async def consolidate(records, job, resolve, busy, budget):
                 dreams.checkpoint(db, claimed, facts, dispatched=True, suggestions=suggestions)
             except (ValueError, StateConflict) as error:
                 db.execute('ROLLBACK TO dream_result')
-                dreams.transition(db, claimed, 'uncertain' if isinstance(error, StateConflict) else 'failed')
+                dreams.transition(db, claimed, 'uncertain' if isinstance(error, StateConflict) else 'failed',
+                                   'authorization_changed' if isinstance(error, StateConflict) else 'invalid_result')
                 logger.warning('工作摘要未采纳（%s）', type(error).__name__)
             finally:
                 db.execute('RELEASE dream_result')
@@ -165,15 +166,15 @@ async def consolidate(records, job, resolve, busy, budget):
                             dispatch_budget=job['quota'], authorize=authorize, save_result=persist,
                             authorize_in_transaction=lambda db: dreams.claim(db, job, claimed['stamp']))
     except asyncio.CancelledError:
-        dreams.defer(store, claimed, 'uncertain')
+        dreams.defer(store, claimed, 'uncertain', 'cancelled')
         raise
     except StateConflict:
-        dreams.defer(store, claimed, 'uncertain')
-        dreams.defer(store, job, 'pending')
+        dreams.defer(store, claimed, 'uncertain', 'authorization_changed')
+        dreams.defer(store, job, 'pending', 'authorization_changed')
     except DispatchBudgetReached:
         # 领取和计费在同一事务内回滚，保留原来的状态和就绪时间。
         return
     except Exception as error:
         logger.warning('工作摘要未更新（%s）', type(error).__name__)
-        dreams.defer(store, claimed, 'failed')
-        dreams.defer(store, job, 'failed')
+        dreams.defer(store, claimed, 'failed', 'unexpected_error')
+        dreams.defer(store, job, 'failed', 'unexpected_error')

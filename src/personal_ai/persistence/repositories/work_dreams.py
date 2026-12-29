@@ -591,9 +591,9 @@ def checkpoint(db, job, facts, *, dispatched, suggestions):
                ('pending' if job['more'] else 'suggestions' if suggestions else 'done', uuid4().hex, job['stamp']))
 
 
-def defer(store, job, status):
+def defer(store, job, status, error=None):
     with store.session() as db:
-        transition(db, job, status)
+        transition(db, job, status, error)
 
 
 def transition(db, job, status, error=None):
