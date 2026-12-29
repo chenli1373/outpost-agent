@@ -42,16 +42,17 @@ function openWorkTab(tab){
 async function memoryBoard(host,state={filter:'首页',query:'',page:0}) {
   host.replaceChildren();element(host,'p','正在读取记忆…');
   try {
-    const {items}=await desktopRequest('/memory-profile',null,AbortSignal.timeout(15000));
+    const profile=await desktopRequest('/memory-profile',null,AbortSignal.timeout(15000));
+    const {items,agent_access:agentAccess}=profile;
     if(!host.isConnected)return;
     host.replaceChildren();
     if(!items.length){stateCard(host,'还没有记忆','确认保存后，你的偏好和个人信息会出现在这里。','刷新',()=>memoryBoard(host));return;}
-    profileView(host,items,state);
+    profileView(host,items,state,agentAccess);
   } catch {
     host.replaceChildren();stateCard(host,'记忆暂时无法读取','','重试',()=>memoryBoard(host,state),'error');
   }
 }
-function profileView(host,items,state) {
+function profileView(host,items,state,agentAccess) {
   const active=item=>item.state==='已确认'&&item.group!=='临时要求';
   const groups=['关于你','沟通偏好','工作习惯','兴趣与生活','项目记忆','参考信息'];
   const filters=new Map([['全部',()=>true],['待核对',item=>item.conflict],
@@ -73,6 +74,17 @@ function profileView(host,items,state) {
     element(heroText,'strong','让 Outpost 更懂你');
     element(heroText,'small','只展示已确认、仍在生效的个人信息；临时要求和项目记忆不会混在这里。');
     const count=element(heading,'div','','memory-hero-count');element(count,'strong',String(confirmed.length));element(count,'small','条已确认');
+    if(agentAccess?.agents){
+      const access=element(body,'div','','memory-access-card');
+      element(access,'strong','记忆会去哪儿');
+      element(access,'small','不同 Agent 只会看到与其职责和授权匹配的记忆，不共享私聊原文。');
+      const grid=element(access,'div','','memory-access-grid');
+      for(const [agent,label] of [['main','总会话'],['companion','主动聊天'],['worker','后台任务']]){
+        const item=agentAccess.agents[agent]||{};const card=element(grid,'div','','memory-access-item');
+        element(card,'span',label);element(card,'strong',agent==='worker'?'任务快照':item.can_read?'已授权':'未共享');
+        element(card,'small',item.summary||'按当前授权和任务范围读取');
+      }
+    }
     const controls=element(body,'div','','memory-toolbar');
     button(controls,`管理全部 · ${items.length}`,()=>go('全部'),'result-link');
     button(controls,'刷新',refresh,'result-link');
@@ -100,6 +112,18 @@ function profileView(host,items,state) {
     if(item.history.length){
       const history=element(body,'details');element(history,'summary',`修改历史 · ${item.history.length}`);
       for(const old of item.history){element(history,'small',shortTime(old.created_at));element(history,'p',old.text);}
+    }
+    const explanation=element(body,'div','','memory-explanation');
+    element(explanation,'strong','使用情况');element(explanation,'small','正在核对最近的召回记录…');
+    desktopRequest(`/memory-explanation/${item.id}`,null,AbortSignal.timeout(10000)).then(data=>{
+      if(!explanation.isConnected)return;explanation.replaceChildren();element(explanation,'strong','使用情况');
+      const last=data.last_usage;
+      if(last)element(explanation,'small',`${last.scene} · ${shortTime(last.created_at)} · ${last.reason||'已进入上下文'}`);
+      else element(explanation,'small',data.not_used_reason||'最近没有使用这条记忆');
+      if(data.recent_omissions?.length)element(explanation,'small',`最近有 ${data.recent_omissions.length} 次相关但未使用，通常是预算或上下文空间限制。`);
+    }).catch(()=>{if(explanation.isConnected){explanation.replaceChildren();element(explanation,'strong','使用情况');element(explanation,'small','暂时无法核对最近的使用记录');}});
+    if(item.conflict_reason){
+      const warning=element(body,'div','','memory-conflict');element(warning,'strong','需要核对');element(warning,'small',item.conflict_reason);
     }
     const actions=element(body,'div','','button-row');
     const submit=(op,text)=>memoryAction(item.id,op,actions,{key:item.key,scope:item.scope,kind:item.kind,expires_at:item.expires_at,text},refresh);
