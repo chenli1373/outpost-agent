@@ -105,7 +105,13 @@ function workTotals(rows,now=performance.now()) {
 
 function contextSnapshot(usage,catalog) {
   const view=usage?.context_view, name=catalog?.name;
-  if(!view||!name||!(view.model===name||view.model?.endsWith('/'+name)))return null;
+  if(!name)return null;
+  if(!view) {
+    const capacity=Number(catalog.context);
+    if(!Number.isSafeInteger(capacity)||capacity<=0)return null;
+    return {model:name,capacity,input_tokens:0,utf8_bytes:0,components:{},observed_at:null,percent:0,empty:true};
+  }
+  if(!(view.model===name||view.model?.endsWith('/'+name)))return null;
   const used=view.input_tokens, capacity=view.capacity;
   const measurable=Number.isSafeInteger(used)&&used>=0&&Number.isSafeInteger(capacity)&&capacity>0&&used<=capacity;
   return {...view,percent:measurable?Math.round(1000*used/capacity)/10:null};
